@@ -12,9 +12,65 @@ function line(svg, x1, y1, x2, y2, className = "plot-axis") {
 }
 function label(svg, x, y, value, className = "plot-label") {
   svg.append(shape("text", {x, y, class: className}, value));
-}
+};
 const maskText = support => support === true ? "SUPPORTED" :
   support === false ? "UNSUPPORTED" : "NOT ACQUIRED";
+
+// Render per-phase rows for one electrical location (inverter or PCC)
+function renderPhaseCalculations(table, phase, map, location, snapshot,
+                                 supportFor, getQId, getNId, getPfId) {
+  const q = map.get(getQId(phase));
+  const n = snapshot?.derived?.[getNId(phase)];
+  const pf = snapshot?.derived?.[getPfId(phase)];
+  const qSupport = supportFor(getQId(phase));
+  const row = document.createElement("div");
+  row.className = "pq-calc-row";
+  if (n?.classification === "reported_zero_with_material_n") row.classList.add("pq-warning");
+  row.append(
+    Object.assign(document.createElement("span"), {textContent: phase.toUpperCase()}),
+    Object.assign(document.createElement("span"), {
+      textContent: q ? `${signed(q.value)} var` : "—",
+      title: q ? `raw words: ${JSON.stringify(q.raw_words)}` : "not acquired"}),
+    Object.assign(document.createElement("span"), {
+      textContent: n?.value === null ? "WITHHELD (P>U·I)" :
+        n ? `${n.value.toFixed(1)} var` : "—",
+      title: n?.assumption || "no same-block U/I/P"}),
+    Object.assign(document.createElement("span"), {
+      textContent: pf ? pf.value.toFixed(3) : "—"}),
+    Object.assign(document.createElement("span"), {
+      textContent: maskText(qSupport),
+      className: qSupport === false ? "pq-warning" : ""}));
+  table.append(row);
+}
+
+// Render total row for one electrical location
+function renderTotalCalculations(table, map, location, snapshot,
+                                 supportFor, getQId, getNId, getPfId) {
+  const totalQ = map.get(getQId("total"));
+  const totalS = map.get("inverter_apparent_power_total_reported"); // reuse key for generic total S
+  const triangle = snapshot?.derived?.inverter_total_power_triangle;
+  const totalRow = document.createElement("div");
+  totalRow.className = "pq-calc-row pq-total";
+  totalRow.append(
+    Object.assign(document.createElement("span"), {textContent: "TOTAL"}),
+    Object.assign(document.createElement("span"), {
+      textContent: totalQ ? `${signed(totalQ.value)} var` : "—"}),
+    Object.assign(document.createElement("span"), {
+      textContent: totalS ? `S ${signed(totalS.value)} VA` : "N unavailable"}),
+    Object.assign(document.createElement("span"), {
+      textContent: triangle ? `ΔS ${triangle.difference_va.toFixed(1)} VA` : "—"}),
+    Object.assign(document.createElement("span"), {
+      textContent: maskText(supportFor(getQId("total"))),
+      className: supportFor(getQId("total")) === false ? "pq-warning" : ""}));
+  table.append(totalRow);
+  if (triangle?.reported_s_zero_with_nonzero_p) {
+    const warning = document.createElement("div");
+    warning.className = "plot-note";
+    warning.textContent = "TOTAL S REPORTED ZERO WITH NONZERO P · NO RECONCILIATION APPLIED";
+    table.append(warning);
+  }
+}
+
 export function renderQuadrant(snapshot) {
   const svg = document.getElementById("pq-plot");
   svg.replaceChildren();
@@ -22,10 +78,13 @@ export function renderQuadrant(snapshot) {
   const capability = snapshot?.ac_capability;
   const supportFor = id => capability?.available
     ? capability.registers?.find(r => r.measurement_id === id)?.supported ?? null : null;
+
+  // —— Vector legend: one entry per visible phase, for the selected location ———
   const vectors = ["l1", "l2", "l3", "total"].map(phase => ({
     phase, p: map.get(`${location}_active_power_${phase}`),
     q: map.get(`${location}_reactive_power_${phase}`),
   })).filter(v => v.p && v.q && document.getElementById(`show-${v.phase}`).checked);
+
   // Scale geometry, not evidence. One common scale across all visible vectors.
   const peak = Math.max(1, ...vectors.flatMap(v => [Math.abs(v.p.value), Math.abs(v.q.value)]));
   const scale = 10 ** Math.floor(Math.log10(peak));
@@ -39,6 +98,7 @@ export function renderQuadrant(snapshot) {
   const legend = document.getElementById("pq-legend");
   legend.replaceChildren();
   const placed = [];
+
   for (const v of vectors) {
     const x = 190 + v.p.value / limit * 150, y = 205 - v.q.value / limit * 150;
     line(svg, 190, 205, x, y, "vector");
@@ -66,8 +126,11 @@ export function renderQuadrant(snapshot) {
       "font-size": 12, "font-weight": 800}, v.phase.toUpperCase()));
     const nKey = `inverter_non_active_power_${v.phase}`;
     const n = snapshot?.derived?.[nKey];
-    const qSupport = location === "inverter"
-      ? supportFor(`inverter_reactive_power_${v.phase}`) : null;
+    // Determine Q register ID based on location
+    const qId = location === "inverter"
+      ? `inverter_reactive_power_${v.phase}`
+      : `pcc_reactive_power_${v.phase}`;
+    const qSupport = supportFor(qId);
     const item = document.createElement("span");
     item.style.color = COLORS[v.phase];
     item.textContent = `${v.phase.toUpperCase()} P ${signed(v.p.value)} W · ` +
@@ -78,6 +141,8 @@ export function renderQuadrant(snapshot) {
       (n ? `${n.assumption}. N is not plotted because it has no verified sign.` : "");
     legend.append(item);
   }
+
+  // Summary note
   const qPeak = Math.max(0, ...vectors.map(v => Math.abs(v.q.value)));
   const note = document.createElement("span");
   note.className = "plot-note";
@@ -87,59 +152,75 @@ export function renderQuadrant(snapshot) {
     : "VECTORS USE REPORTED Q ONLY · UNSIGNED N IS SHOWN SEPARATELY BELOW";
   legend.append(note);
 
+  // —— Calculations table: one section for inverter, one for PCC ———
   const table = document.getElementById("pq-calculations");
   if (!table) return;
   table.replaceChildren();
+
   const heading = document.createElement("div");
   heading.className = "pq-calc-head";
   for (const text of ["PHASE", "Q REPORTED", "N CALC (UNSIGNED)", "PF CALC", "MASK"])
     heading.append(Object.assign(document.createElement("span"), {textContent: text}));
   table.append(heading);
+
+  // Inverter section
+  const invTable = document.createElement("div");
+  invTable.className = "pq-calc-section";
+  const invHeading = document.createElement("div");
+  invHeading.className = "pq-calc-subhead";
+  invHeading.textContent = "INVERTER AC";
+  invTable.append(invHeading);
   for (const phase of ["l1", "l2", "l3"]) {
-    const q = map.get(`inverter_reactive_power_${phase}`);
-    const n = snapshot?.derived?.[`inverter_non_active_power_${phase}`];
-    const pf = snapshot?.derived?.[`inverter_calculated_pf_${phase}`];
-    const qSupport = supportFor(`inverter_reactive_power_${phase}`);
-    const row = document.createElement("div");
-    row.className = "pq-calc-row";
-    if (n?.classification === "reported_zero_with_material_n") row.classList.add("pq-warning");
-    row.append(
-      Object.assign(document.createElement("span"), {textContent: phase.toUpperCase()}),
-      Object.assign(document.createElement("span"), {
-        textContent: q ? `${signed(q.value)} var` : "—",
-        title: q ? `raw words: ${JSON.stringify(q.raw_words)}` : "not acquired"}),
-      Object.assign(document.createElement("span"), {
-        textContent: n?.value === null ? "WITHHELD (P>U·I)" :
-          n ? `${n.value.toFixed(1)} var` : "—",
-        title: n?.assumption || "no same-block U/I/P"}),
-      Object.assign(document.createElement("span"), {
-        textContent: pf ? pf.value.toFixed(3) : "—"}),
-      Object.assign(document.createElement("span"), {
-        textContent: maskText(qSupport),
-        className: qSupport === false ? "pq-warning" : ""}));
-    table.append(row);
+    renderPhaseCalculations(invTable, phase, map, "inverter", snapshot,
+      supportFor,
+      p => `inverter_reactive_power_${p}`,
+      p => `inverter_non_active_power_${p}`,
+      p => `inverter_calculated_pf_${p}`);
   }
-  const totalQ = map.get("inverter_reactive_power_total");
-  const totalS = map.get("inverter_apparent_power_total_reported");
-  const triangle = snapshot?.derived?.inverter_total_power_triangle;
-  const totalRow = document.createElement("div");
-  totalRow.className = "pq-calc-row pq-total";
-  totalRow.append(
+  renderTotalCalculations(invTable, map, "inverter", snapshot,
+    supportFor,
+    p => `inverter_reactive_power_${p}`,
+    p => `inverter_non_active_power_${p}`,
+    p => `inverter_calculated_pf_${p}`);
+  table.append(invTable);
+
+  // PCC section
+  const pccTable = document.createElement("div");
+  pccTable.className = "pq-calc-section";
+  const pccHeading = document.createElement("div");
+  pccHeading.className = "pq-calc-subhead";
+  pccHeading.textContent = "PCC";
+  pccTable.append(pccHeading);
+  for (const phase of ["l1", "l2", "l3"]) {
+    renderPhaseCalculations(pccTable, phase, map, "pcc", snapshot,
+      supportFor,
+      p => `pcc_reactive_power_${p}`,
+      p => `pcc_non_active_power_${p}`,
+      p => `pcc_calculated_pf_${p}`);
+  }
+  // Note: PCC total apparent power uses the reported register
+  const pccTotalS = map.get("pcc_apparent_power_total_reported");
+  const pccTotalQ = map.get("pcc_reactive_power_total");
+  const pccTriangle = snapshot?.derived?.pcc_total_power_triangle;
+  const pccTotalRow = document.createElement("div");
+  pccTotalRow.className = "pq-calc-row pq-total";
+  pccTotalRow.append(
     Object.assign(document.createElement("span"), {textContent: "TOTAL"}),
     Object.assign(document.createElement("span"), {
-      textContent: totalQ ? `${signed(totalQ.value)} var` : "—"}),
+      textContent: pccTotalQ ? `${signed(pccTotalQ.value)} var` : "—"}),
     Object.assign(document.createElement("span"), {
-      textContent: totalS ? `S ${signed(totalS.value)} VA` : "N unavailable"}),
+      textContent: pccTotalS ? `S ${signed(pccTotalS.value)} VA` : "N unavailable"}),
     Object.assign(document.createElement("span"), {
-      textContent: triangle ? `ΔS ${triangle.difference_va.toFixed(1)} VA` : "—"}),
+      textContent: pccTriangle ? `ΔS ${pccTriangle.difference_va.toFixed(1)} VA` : "—"}),
     Object.assign(document.createElement("span"), {
-      textContent: maskText(supportFor("inverter_reactive_power_total")),
-      className: supportFor("inverter_reactive_power_total") === false ? "pq-warning" : ""}));
-  table.append(totalRow);
-  if (triangle?.reported_s_zero_with_nonzero_p) {
+      textContent: maskText(supportFor("pcc_reactive_power_total")),
+      className: supportFor("pcc_reactive_power_total") === false ? "pq-warning" : ""}));
+  pccTable.append(pccTotalRow);
+  if (pccTriangle?.reported_s_zero_with_nonzero_p) {
     const warning = document.createElement("div");
     warning.className = "plot-note";
     warning.textContent = "TOTAL S REPORTED ZERO WITH NONZERO P · NO RECONCILIATION APPLIED";
-    table.append(warning);
+    pccTable.append(warning);
   }
+  table.append(pccTable);
 }

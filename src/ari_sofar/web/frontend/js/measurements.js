@@ -3,8 +3,9 @@ import {formatValue, signClass} from "./formatting.js";
 const rows = [
   ["U", "ac_voltage", "V"], ["I INV", "inverter_current", "A"],
   ["P INV", "inverter_active_power", "W"], ["Q INV", "inverter_reactive_power", "var"],
-  ["PF? INV", "inverter_power_factor", "1"], ["I PCC", "pcc_current", "A"],
+  ["PF INV", "power_factor_total_reported", "1"], ["I PCC", "pcc_current", "A"],
   ["P PCC", "pcc_active_power", "W"], ["Q PCC", "pcc_reactive_power", "var"],
+  ["PF PCC", "pcc_power_factor_l1", "1"],  // will show per-phase below
 ];
 const dcRows = {
   "pv-measurements": [["PV1 U", "pv1_voltage"], ["PV1 I", "pv1_current"],
@@ -57,7 +58,9 @@ export function renderMeasurements(snapshot, device = null) {
           ["P INV", "inverter_active_power_total"], ["Q INV", "inverter_reactive_power_total"],
           ["S INV", "inverter_apparent_power_total_reported"],
           ["PF INV", "power_factor_total_reported"],
-          ["P PCC", "pcc_active_power_total"], ["Q PCC", "pcc_reactive_power_total"]])
+          ["P PCC", "pcc_active_power_total"], ["Q PCC", "pcc_reactive_power_total"],
+          ["PF PCC", "pcc_power_factor_total"],
+          ["S PCC", "pcc_apparent_power_total_reported"]])
           table.append(createRow(label, channel));
       } else {
         for (const [label, prefix] of rows) {
@@ -66,7 +69,8 @@ export function renderMeasurements(snapshot, device = null) {
         }
         for (const [label, key] of [["S INV*", `inverter_apparent_power_${phase}`],
           ["N INV*", `inverter_non_active_power_${phase}`],
-          ["PF CALC*", `inverter_calculated_pf_${phase}`]]) {
+          ["PF CALC*", `inverter_calculated_pf_${phase}`],
+          ["PF PCC*", `pcc_power_factor_${phase}`]]) {
           const row = createRow(label, key);
           row.classList.add("derived");
           table.append(row);

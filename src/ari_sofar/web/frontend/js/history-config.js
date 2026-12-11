@@ -7,11 +7,16 @@ export const FIELDS = Object.freeze({ac: ["P", "Q", "U", "I", "S", "N", "PF", "f
 export function channelFor(group, location, field, phase) {
   if (group === "ac") {
     if (field === "f") return phase === "total" ? "ac_frequency" : null;
-    if (location === "pcc" && field === "U") return null;
+    if (location === "pcc") {
+      if (field === "U") return null;
+      if (field === "S") return phase === "total" ? "pcc_apparent_power_total_reported" : null;
+      if (field === "I") return phase === "total" ? null : `${location}_current_${phase}`;
+      if (field === "P") return phase === "total" ? "pcc_active_power_total" : `${location}_active_power_${phase}`;
+      if (field === "Q") return phase === "total" ? "pcc_reactive_power_total" : `${location}_reactive_power_${phase}`;
+    }
     if (field === "U") return phase === "total" ? null : `ac_voltage_${phase}`;
     if (field === "I") return phase === "total" ? null : `${location}_current_${phase}`;
-    if (field === "S") return phase === "total" ? "inverter_apparent_power_total_reported" :
-      `inverter_apparent_power_${phase}`;
+    if (field === "S") return phase === "total" ? "inverter_apparent_power_total_reported" : `inverter_apparent_power_${phase}`;
     if (field === "N") return location === "inverter" && phase !== "total" ?
       `inverter_non_active_power_${phase}` : null;
     if (field === "PF") {
@@ -47,6 +52,15 @@ export function seriesFor(group, location, field, available) {
         available.has(`inverter_active_power_${s.phase}`) &&
         available.has(`inverter_current_${s.phase}`) &&
         available.has(`ac_voltage_${s.phase}`)) ||
+      (s.channel.startsWith("pcc_") &&
+        (available.has(s.channel) ||
+         (s.channel.startsWith("pcc_apparent_power") &&
+          available.has(`pcc_current_${s.phase.replace(/pcc_/, "")}`) ||
+          available.has(`pcc_active_power_${s.phase.replace(/pcc_/, "")}`)) ||
+         (s.channel.startsWith("pcc_power_factor") &&
+          available.has(`pcc_active_power_${s.phase.replace(/pcc_/, "")}`)) ||
+         (s.channel.startsWith("pcc_non_active_power") &&
+          available.has(`pcc_active_power_${s.phase.replace(/pcc_/, "")}`))))) ||
       (s.channel === "pv_interface_combined_power" &&
         available.has("pv1_power") && available.has("pv2_power"))));
 }
