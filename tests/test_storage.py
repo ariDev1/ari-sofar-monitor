@@ -78,7 +78,7 @@ def test_v1_database_migrates_without_changing_original_measurement_evidence(tmp
     original_raw = db.execute("select raw_words_json from blocks").fetchone()[0]
     db.close()
     store = Store(path)
-    assert store.db.execute("select version from schema_info").fetchone()[0] == 4
+    assert store.db.execute("select version from schema_info").fetchone()[0] == 5
     assert store.db.execute("select m.device_id,c.started_at,m.raw_words_json,m.value from measurements m join cycles c using(cycle_id)").fetchone() == original
     assert store.db.execute("select raw_words_json from blocks").fetchone()[0] == original_raw
     assert store.db.execute("select block_id from measurements").fetchone()[0] is not None

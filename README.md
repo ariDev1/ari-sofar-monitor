@@ -1,6 +1,6 @@
 # ARI SOFAR Monitor
 
-Version 0.1.2 is a local-first, read-only acquisition and research foundation. Raw response blocks are committed before decoding; decoded evidence references its block and carries per-device catalogue and decoder provenance. No GUI or cloud integration is included.
+Version 0.2.0 adds a local ARI electrical research workstation to the v0.1.2 evidence-first acquisition foundation. The browser only reads persisted SQLite evidence; closing a tab does not stop independent inverter workers. No cloud integration, external assets or Node build is required.
 
 ## Install
 
@@ -15,6 +15,22 @@ cp config.example.toml config.toml
 ```
 
 Set `ARI_SOFAR_CONFIG` or pass `--config PATH` to use another configuration. The database path is configurable in TOML.
+
+## Workstation
+
+```bash
+./start-sofar-monitor.sh
+# or after installation:
+ari-sofar --config config.toml serve --host 127.0.0.1 --port 8788
+```
+
+Open `http://127.0.0.1:8788/`. The startup script does not overwrite your configuration or database. It installs the pinned runtime and transport dependencies in `.venv` if necessary. Stop with Ctrl+C. **One application service per configured logger per workstation** is enforced locally; do not run the CLI acquisition concurrently with the service. Local locks cannot coordinate another computer accessing the same inverter. Assign one authoritative acquisition workstation at a time.
+
+For private-network access, set `ARI_SOFAR_WEB_TOKEN` to a strong local secret and pass `--host` with a private interface address. HTTP Basic authentication on plain HTTP does **not** encrypt credentials; use a trusted network or a secure tunnel. Never expose the server or logger ports to the public internet. Default loopback binding requires no token. No endpoint performs Modbus writes or scanning.
+
+The interface uses the same user-specified ARI dark instrumentation tokens as Emonio Viewer, with independently implemented SOFAR-specific measurement panels and drawers. The reference has a **source-available license restricting company use**; no reference source code is copied. See [visual compatibility](docs/design-compatibility.md), [API](docs/web-api.md), and [architecture](docs/architecture.md).
+
+Run offline checks with `python -m pytest -q`; optional Chromium browser tests require `pip install -e '.[browser]'` and `python -m playwright install chromium` (testing only, not runtime). For deliberately bounded, **physical** read-only acceptance, see `python tools/hardware_acceptance.py --help`. Do not run physical acceptance if another workstation owns acquisition.
 
 ## CLI
 
@@ -34,7 +50,7 @@ ari-sofar export --device inverter_lab --raw --format jsonl
 
 Acquisition is read-only, uses only function code 03, and requests the three tested blocks serially per cycle. `--once` and `--cycles N` are bounded attempts and terminate even when connection establishment fails. `--raw` with `acquire` includes response words in terminal output. Each device resolves and validates its own catalogue; equal values on separate devices are not assumed to have equal semantics.
 
-The database schema is versioned. Opening a schema-v1/v2/v3 database runs additive transactions which leave original raw words, signed decoded values, device IDs and timestamps unchanged; schema v4 audits and repairs only provenance-link metadata. Back up valuable databases before upgrades. See [architecture](docs/architecture.md) for export and migration details.
+The database schema is versioned. Schema v5 adds read-only history indexes to schema v4; earlier migrations leave original raw words, signed decoded values, device IDs and timestamps unchanged, with auditable provenance-link metadata repair only. Back up valuable databases before upgrades. See [architecture](docs/architecture.md) for export and migration details.
 
 The tracked laboratory fixture is a sanitized public test copy: its logger serial is replaced, while electrical register words and timestamps are retained. The unmodified original remains local under the ignored `.private-evidence/` directory. The original fixture was included in the already-published v0.1.0 commit; removing it from the current tree does not erase the old public Git object. Repository owners should treat that serial as previously exposed and rotate/assess it as appropriate. Git history is not rewritten automatically.
 

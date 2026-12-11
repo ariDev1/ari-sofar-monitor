@@ -18,6 +18,7 @@ poll_interval = 1.0
 enabled = false
 catalogue = "sofar_hyd_g3"
 experimental_configuration = "10 kW rated; 10.24 kWh battery, 2 x BTS 5K; no PV panels; PV1 experimental diode-plug; 3 x 10 uF delta AC capacitor network; 230/400 V 50 Hz"
+battery_capacity_kwh = 10.24
 
 [[devices]]
 id = "inverter_lab"

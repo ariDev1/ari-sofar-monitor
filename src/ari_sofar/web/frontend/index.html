@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ARI SOFAR Monitor · Electrical research</title>
+  <link rel="stylesheet" href="/static/css/base.css">
+  <link rel="stylesheet" href="/static/css/layout.css">
+  <link rel="stylesheet" href="/static/css/measurements.css">
+  <link rel="stylesheet" href="/static/css/science.css">
+  <script type="module" src="/static/js/app.js"></script>
+</head>
+<body>
+<main class="workstation">
+  <header class="status-bar">
+    <div class="identity"><span class="eyebrow">ARI SOFAR MONITOR · v0.2.0</span><strong id="device-name">NO DEVICE</strong></div>
+    <div class="status-items">
+      <span>TARGET<strong id="target-address">—</strong></span>
+      <span>TRANSPORT<strong id="transport">—</strong></span>
+      <span>DEVICE<strong id="device-state">—</strong></span>
+      <span>ACQUISITION<strong id="acquisition-state">—</strong></span>
+      <span>STREAM<strong id="stream-state">CONNECTING</strong></span>
+      <span>QUALITY<strong id="quality-state">NO SAMPLE</strong></span>
+      <span>AGE<strong id="sample-age">—</strong></span>
+      <span>POLL<strong id="poll-interval">—</strong></span>
+      <span>FIRMWARE<strong id="firmware">—</strong></span>
+      <span>LATENCY<strong id="latency">—</strong></span>
+    </div>
+    <nav class="utility-controls" aria-label="Evidence utilities">
+      <button type="button" class="utility-button" data-open="diagnostics"><small>DIAG</small><strong id="diag-summary">NO DATA</strong><span>ACQUISITION</span></button>
+      <button type="button" class="utility-button" data-open="raw"><small>RAW</small><strong id="raw-summary">NO BLOCK</strong><span>REGISTER WORDS</span></button>
+      <button type="button" class="utility-button" data-open="export"><small>EXPORT</small><strong>CSV / JSONL</strong><span>EVIDENCE</span></button>
+    </nav>
+  </header>
+  <section class="device-strip">
+    <label for="device-select">ACTIVE INVERTER</label>
+    <select id="device-select" aria-label="Select visualization device"></select>
+    <div id="device-chips" class="device-chips" aria-label="Configured inverter states"></div>
+    <span class="strip-state" id="strip-state">VISUALIZATION ONLY · BOTH WORKERS INDEPENDENT</span>
+  </section>
+  <section class="phase-grid" aria-label="Three-phase electrical measurements">
+    <article class="phase-panel" data-phase="l1"><h2>L1</h2><div class="measurement-table"></div></article>
+    <article class="phase-panel" data-phase="l2"><h2>L2</h2><div class="measurement-table"></div></article>
+    <article class="phase-panel" data-phase="l3"><h2>L3</h2><div class="measurement-table"></div></article>
+    <article class="phase-panel total-panel" data-phase="total"><h2>TOTAL</h2><div class="measurement-table"></div><div id="phase-sums" class="derived-values"></div></article>
+  </section>
+  <section class="dc-grid" aria-label="DC interface measurements">
+    <article class="dc-panel"><div class="section-title"><span class="eyebrow">EXPERIMENTAL INPUTS</span><h2>PV INTERFACES · NOT SOLAR ATTRIBUTION</h2></div><div id="pv-measurements" class="dc-table"></div></article>
+    <article class="dc-panel"><div class="section-title"><span class="eyebrow">BATTERY INTERFACE</span><h2>BATTERY · SIGN DIRECTION UNVALIDATED</h2></div><div id="battery-measurements" class="dc-table"></div></article>
+  </section>
+  <section class="science-grid">
+    <article class="science-panel quadrant-panel">
+      <div class="section-title"><span class="eyebrow">SIGNED P / Q · PROVISIONAL REACTIVE REGISTERS</span><h2>Four-quadrant vectors</h2></div>
+      <div class="inline-controls"><label for="pq-location">LOCATION</label><select id="pq-location"><option value="inverter">INVERTER AC</option><option value="pcc">PCC</option></select><label><input id="show-l1" type="checkbox" checked> L1</label><label><input id="show-l2" type="checkbox" checked> L2</label><label><input id="show-l3" type="checkbox" checked> L3</label><label><input id="show-total" type="checkbox" checked> TOTAL</label></div>
+      <svg id="pq-plot" viewBox="0 0 430 390" role="img" aria-label="Measured signed P/Q vectors with common axis scale"></svg>
+      <div id="pq-legend" class="legend"></div>
+    </article>
+    <article class="science-panel history-panel">
+      <div class="section-title history-title"><div><span class="eyebrow">EXACT STORED SAMPLES · UTC TIME BASE</span><h2>Measurement history</h2></div><strong id="history-mode">LIVE FOLLOW</strong></div>
+      <div class="history-meta"><span>WINDOW<strong id="window-label">2 min</strong></span><span>VISIBLE / PAGE<strong id="history-count">0 / 0</strong></span><span>LAST SAMPLE<strong id="history-last">—</strong></span><span>RENDER<strong>DISCRETE ONLY</strong></span></div>
+      <div class="history-controls">
+        <select id="history-channel" aria-label="History measurement channel"></select>
+        <select id="history-window" aria-label="History window"><option value="30">30 s</option><option value="60">1 min</option><option value="120" selected>2 min</option><option value="300">5 min</option><option value="600">10 min</option><option value="900">15 min</option><option value="1800">30 min</option><option value="3600">60 min</option></select>
+        <button id="history-pause" type="button">PAUSE VIEW</button><button id="history-live" type="button">RETURN LIVE</button>
+        <button id="history-older" type="button" title="Previous bounded page">OLDER</button>
+      </div>
+      <div id="energy-meta" class="energy-meta" aria-label="Separate mathematical energy integration">ENERGY · SELECT A REPORTED ACTIVE-POWER CHANNEL</div>
+      <div class="history-workspace">
+        <div class="chart-wrap"><div class="chart-heading"><strong id="chart-title">P(t)</strong><span id="chart-scale">EXACT TIMESTAMPS · NO INTERPOLATION</span></div><svg id="history-plot" viewBox="0 0 760 270" tabindex="0" role="img" aria-label="Exact persisted measurement points; arrow keys inspect"></svg></div>
+        <section class="sample-inspector" aria-label="Exact stored sample">
+          <div class="inspector-heading"><div><span class="eyebrow">EXACT STORED SAMPLE</span><h3>Sample inspector</h3></div><button id="copy-sample" type="button">COPY</button></div>
+          <dl id="sample-details"><dt>STATE</dt><dd>Select a stored point</dd></dl>
+        </section>
+      </div>
+    </article>
+  </section>
+  <footer class="footer"><strong>ARI SOFAR MONITOR</strong><span id="footer-cycle">NO ACQUISITION HISTORY</span><span>READ-ONLY FUNCTION 03 · EVIDENCE FIRST</span><button type="button" data-open="catalogue">CATALOGUE</button><button type="button" data-open="device">DEVICE</button></footer>
+</main>
+<aside class="drawer" data-drawer="diagnostics" hidden aria-label="Communication diagnostics"><header><span>DIAG · ACQUISITION EVIDENCE</span><button data-close type="button">CLOSE</button></header><div id="diagnostics-body" class="drawer-body"></div></aside>
+<aside class="drawer" data-drawer="raw" hidden aria-label="Raw register evidence"><header><span>RAW · ORIGINAL REGISTER WORDS</span><button data-close type="button">CLOSE</button></header><div class="drawer-controls"><label for="raw-block">BLOCK</label><select id="raw-block"><option value="all">ALL</option><option value="ac">AC</option><option value="pv">PV</option><option value="battery">BATTERY</option></select><button id="copy-raw" type="button">COPY</button></div><div id="raw-body" class="drawer-body"></div></aside>
+<aside class="drawer" data-drawer="catalogue" hidden aria-label="Register catalogue"><header><span>CATALOGUE · READ ONLY</span><button data-close type="button">CLOSE</button></header><div id="catalogue-body" class="drawer-body"></div></aside>
+<aside class="drawer" data-drawer="device" hidden aria-label="Device configuration"><header><span>DEVICE · RESEARCH CONTEXT</span><button data-close type="button">CLOSE</button></header><div id="device-body" class="drawer-body"></div></aside>
+<aside class="drawer" data-drawer="export" hidden aria-label="Evidence export"><header><span>EXPORT · ORIGINAL EVIDENCE</span><button data-close type="button">CLOSE</button></header><form id="export-form" class="drawer-body export-form"><label>FROM UTC<input type="datetime-local" name="start" required></label><label>TO UTC<input type="datetime-local" name="end" required></label><label>LAYER<select name="layer"><option value="decoded">DECODED MEASUREMENTS</option><option value="raw">RAW REGISTER BLOCKS</option></select></label><label>FORMAT<select name="format"><option value="csv">CSV</option><option value="jsonl">JSONL (RAW ONLY)</option></select></label><p>Exports come directly from persisted evidence, not from chart pixels.</p><button type="submit">DOWNLOAD EVIDENCE</button></form></aside>
+</body>
+</html>

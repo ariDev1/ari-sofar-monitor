@@ -15,3 +15,8 @@ Measurement first. Interpretation second. Never the other way around.
 - Use only catalogues explicitly assigned to each device; retain catalogue and decoder identities with evidence.
 - Database schema changes require versioned additive migrations and evidence-preservation tests.
 - Public fixtures must not contain device/logger serials or private network configuration.
+- The graphical service owns acquisition once per configured local physical channel; browsers only query persisted evidence and must never start workers or invoke Modbus.
+- Browser/WebSocket notifications are not measurement truth. Latest displayed snapshots must come from completed persisted cycles; historical points must resolve to exact stored measurements.
+- Original raw words, decoded rows and backend-calculated quantities remain separate even when rendered together. Plot geometry may scale axes but must not alter evidence values.
+- Cross-workstation logger ownership is operational, not guaranteed by local locks; do not claim distributed serialization.
+- Keep reference Emonio source separate: its source-available license restricts company use. Do not copy reference code without appropriate licensing permission.

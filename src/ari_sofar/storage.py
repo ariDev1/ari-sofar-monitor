@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from .measurements import BlockResult, DecodedMeasurement, iso
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 class Store:
@@ -61,6 +61,9 @@ class Store:
         if current[0] == 3:
             self._migrate_v3_to_v4()
             current = (4,)
+        if current[0] == 4:
+            self._migrate_v4_to_v5()
+            current = (5,)
         if current[0] != SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported database schema version {current[0]}")
 
@@ -177,6 +180,20 @@ class Store:
         """Historical unresolved and repaired links, with original linkage retained."""
         return self.db.execute("""SELECT measurement_id,previous_block_id,resolved_block_id,status
                                   FROM provenance_audit ORDER BY measurement_id""").fetchall()
+
+    def _migrate_v4_to_v5(self):
+        """Only add query indexes; all evidence and provenance remain untouched."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute("""CREATE INDEX IF NOT EXISTS measurements_history
+              ON measurements(device_id,name,response_received_at,measurement_id)""")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS measurements_cycle
+              ON measurements(cycle_id,measurement_id)""")
+            self.db.execute("UPDATE schema_info SET version=5")
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
 
     def begin_cycle(self, cycle_id: str, device_id: str, started_at: str,
                     catalogue_id: str, catalogue_version: str, decoder_version: str,

@@ -1,0 +1,218 @@
+"""Single-owner aiohttp service; browser connections never own acquisition."""
+import asyncio
+import base64
+import binascii
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+from datetime import datetime, timezone
+import hmac
+import json
+import os
+from pathlib import Path
+import threading
+
+from aiohttp import web, WSMsgType
+
+from ari_sofar import __version__
+from ari_sofar.acquisition import run_worker
+from ari_sofar.cli import _load_device_catalogue, _transport
+from ari_sofar.devices import load_settings
+from ari_sofar.storage import Store
+from .ownership import ServiceOwnership
+from .keys import RUNTIME, ACCESS_TOKEN, BIND_HOST
+from .queries import EvidenceQueries
+from .routes import register_routes
+
+FRONTEND = Path(__file__).parent / "frontend"
+
+
+@web.middleware
+async def local_security(request, handler):
+    from urllib.parse import urlsplit
+    requested_host = urlsplit("//" + request.host).hostname
+    bound_host = request.app[BIND_HOST]
+    if bound_host in ("127.0.0.1", "::1", "localhost"):
+        if requested_host not in ("127.0.0.1", "::1", "localhost"):
+            raise web.HTTPForbidden(text="Unexpected Host header")
+    elif bound_host not in ("0.0.0.0", "::") and requested_host != bound_host:
+        raise web.HTTPForbidden(text="Unexpected Host header")
+    origin = request.headers.get("Origin")
+    if origin:
+        parsed = urlsplit(origin)
+        if (parsed.scheme not in ("http", "https") or
+            parsed.netloc.lower() != request.host.lower()):
+            raise web.HTTPForbidden(text="Cross-origin access is not allowed")
+    token = request.app[ACCESS_TOKEN]
+    if token:
+        header = request.headers.get("Authorization", "")
+        try:
+            scheme, encoded = header.split(" ", 1)
+            username, password = base64.b64decode(encoded, validate=True).decode().split(":", 1)
+        except (ValueError, UnicodeError, binascii.Error):
+            scheme = username = password = ""
+        if scheme.lower() != "basic" or not hmac.compare_digest(password, token):
+            raise web.HTTPUnauthorized(headers={"WWW-Authenticate": 'Basic realm="ARI SOFAR Monitor"'})
+    response = await handler(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+    return response
+
+
+class MonitorRuntime:
+    def __init__(self, settings, catalogues, database, *, transport_factory=_transport,
+                 cycles=None):
+        self.settings = settings
+        self.catalogues = catalogues
+        self.queries = EvidenceQueries(database)
+        self.transport_factory = transport_factory
+        self.cycles = cycles
+        self.stop = threading.Event()
+        self.workers = {}
+        self.last_errors = {}
+        self.ownership = None
+        self.subscribers = set()
+        self.loop = None
+        self.executor = ThreadPoolExecutor(max_workers=max(2, len(catalogues) + 1),
+                                           thread_name_prefix="sofar-worker")
+
+    def publish(self, device_id, cycle_id, **errors):
+        if errors:
+            self.last_errors[device_id] = {key: str(value) for key, value in errors.items()}
+        event = {"type": "cycle" if cycle_id else "worker_error", "device_id": device_id,
+                 "cycle_id": cycle_id, "errors": {k: str(v) for k, v in errors.items()}}
+        for queue in tuple(self.subscribers):
+            if queue.full():
+                queue.get_nowait()  # A missed notification never deletes persisted evidence.
+            queue.put_nowait(event)
+
+    def _run(self, device):
+        store = Store(self.queries.path)
+        def report(cycle, blocks, overrun, **errors):
+            self.loop.call_soon_threadsafe(self.publish, device.id, cycle, **errors)
+        try:
+            run_worker(device, self.transport_factory, self.catalogues[device.id],
+                       store, cycles=self.cycles, stop_event=self.stop, report=report)
+        finally:
+            store.close()
+
+    async def start(self):
+        self.loop = asyncio.get_running_loop()
+        devices = [d for d in self.settings.devices if d.id in self.catalogues]
+        self.ownership = ServiceOwnership(devices)
+        try:
+            for device in devices:
+                self.workers[device.id] = self.loop.run_in_executor(self.executor, self._run, device)
+        except BaseException:
+            await self.close()
+            raise
+
+    async def close(self):
+        self.stop.set()
+        if self.workers:
+            await asyncio.gather(*self.workers.values(), return_exceptions=True)
+            self.workers.clear()
+        self.executor.shutdown(wait=True)
+        if self.ownership:
+            self.ownership.close()
+            self.ownership = None
+
+
+def create_app(settings, catalogues, database, *, start_workers=True,
+               access_token=None, transport_factory=_transport, cycles=None, bind_host="127.0.0.1"):
+    runtime = MonitorRuntime(settings, catalogues, database,
+                             transport_factory=transport_factory, cycles=cycles)
+    app = web.Application(middlewares=[local_security], client_max_size=16_384)
+    app[RUNTIME] = runtime
+    app[ACCESS_TOKEN] = access_token
+    app[BIND_HOST] = bind_host
+
+    async def index(request):
+        return web.FileResponse(FRONTEND / "index.html")
+
+    async def static(request):
+        category, filename = request.match_info["category"], request.match_info["filename"]
+        if category not in ("css", "js") or not filename.endswith(
+                ".css" if category == "css" else ".js") or "/" in filename or ".." in filename:
+            raise web.HTTPNotFound()
+        path = FRONTEND / category / filename
+        if not path.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(path)
+
+    async def websocket(request):
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1024)
+        await ws.prepare(request)
+        queue = asyncio.Queue(maxsize=2)
+        runtime.subscribers.add(queue)
+        async def send():
+            while not ws.closed:
+                event = await queue.get()
+                await ws.send_json(event)
+        sender = asyncio.create_task(send())
+        try:
+            async for message in ws:
+                if message.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
+                    break
+                # The socket accepts no acquisition or physical control commands.
+        finally:
+            runtime.subscribers.discard(queue)
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+        return ws
+
+    app.router.add_get("/", index)
+    app.router.add_get("/static/{category}/{filename}", static)
+    app.router.add_get("/ws/v1/measurements", websocket)
+    register_routes(app)
+    if start_workers:
+        async def context(app):
+            await runtime.start()
+            try:
+                yield
+            finally:
+                await runtime.close()
+        app.cleanup_ctx.append(context)
+    else:
+        async def context_without_workers(app):
+            try:
+                yield
+            finally:
+                await runtime.close()
+        app.cleanup_ctx.append(context_without_workers)
+    return app
+
+
+def main(argv=None):
+    import argparse
+    from ari_sofar.cli import parser as cli_parser
+    parser = argparse.ArgumentParser(prog="ari-sofar serve")
+    parser.add_argument("--config", default=os.environ.get("ARI_SOFAR_CONFIG", "config.toml"))
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8788)
+    args = parser.parse_args(argv)
+    if not 1 <= args.port <= 65535:
+        parser.error("port must be 1..65535")
+    local_hosts = ("127.0.0.1", "::1", "localhost")
+    token = os.environ.get("ARI_SOFAR_WEB_TOKEN")
+    if args.host not in local_hosts and not token:
+        parser.error("private-network binding requires ARI_SOFAR_WEB_TOKEN (HTTP Basic password)")
+    settings = load_settings(args.config)
+    store = Store(settings.database)
+    store.close()
+    catalogues = {}
+    for device in settings.devices:
+        if device.enabled and device.address and device.address != "SET_LOCALLY":
+            try:
+                catalogues[device.id] = _load_device_catalogue(settings, device, args.config)
+            except (OSError, ValueError, KeyError) as exc:
+                print(f"{device.id}: configuration error: {exc}", flush=True)
+    if not catalogues:
+        parser.error("no valid enabled and configured devices")
+    print(f"ARI SOFAR Monitor v{__version__}: http://{args.host}:{args.port}/ "
+          f"({len(catalogues)} independent workers)", flush=True)
+    web.run_app(create_app(settings, catalogues, settings.database, access_token=token,
+                           bind_host=args.host),
+                host=args.host, port=args.port, print=None, handle_signals=True)

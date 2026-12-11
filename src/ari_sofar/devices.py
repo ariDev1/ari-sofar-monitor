@@ -21,6 +21,7 @@ class Device:
     enabled: bool
     catalogue: str
     experimental_configuration: str
+    battery_capacity_kwh: float | None = None
 
 
 @dataclass(frozen=True)
@@ -46,7 +47,10 @@ def load_settings(path: str | Path) -> Settings:
                 not isinstance(device.logger_serial, int) or
                 not isinstance(device.port, int) or not 1 <= device.port <= 65535 or
                 not isinstance(device.slave_id, int) or not 1 <= device.slave_id <= 247 or
-                not isinstance(device.poll_interval, (int, float)) or device.poll_interval <= 0):
+                not isinstance(device.poll_interval, (int, float)) or device.poll_interval <= 0 or
+                (device.battery_capacity_kwh is not None and
+                 (not isinstance(device.battery_capacity_kwh, (int, float)) or
+                  not 0 < device.battery_capacity_kwh < 1000))):
                 raise ValueError("Invalid device fields or polling interval")
             devices.append(device)
         except (TypeError, ValueError) as exc:

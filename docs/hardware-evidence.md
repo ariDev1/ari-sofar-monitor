@@ -4,7 +4,24 @@ The public fixture `tests/fixtures/sofar_lab_test.jsonl` is a sanitized copy of 
 
 Supplied project evidence states that the home device completed 60 one-second cycles with 180 successful requests, 3,240 raw words, no communication errors, typical total duration 230–250 ms, and max 847 ms. These are user-provided historical results, not tests executed by this implementation.
 
-No live hardware result should be claimed unless a controlled read/acquisition is run from a configured reachable local network. The home network may not be reachable from the lab. Exact lab inverter model, serial, firmware, rated power and experiment configuration remain unverified.
+No live hardware result should be claimed unless a controlled read/acquisition is run from a configured reachable local network. Both device networks are currently accessible from both workstations; only one workstation may own acquisition at a time. Exact lab inverter model, serial, firmware, rated power and experiment configuration remain unverified.
+
+## v0.2.0 graphical-service acceptance — 2026-12-11
+
+After **66/66 offline tests** passed at the time of the hardware run (59 v0.1.2 regression tests and 7 new API/browser tests), the operational schema-v4 database was backed up using SQLite's backup API. Subsequent ownership/API/configuration tests brought the final offline suite to **72/72**. The **copy** migrated to schema v5: cycles 123→123, blocks 369→369, measurements 5,166→5,166, provenance issues 0, `integrity_check=ok`, foreign-key violations 0. Only history indexes were added. Subsequently, the operational DB was migrated safely at application startup.
+
+`python tools/hardware_acceptance.py --config config.toml --cycles 60` ran the **actual aiohttp service and both independent workers**, with one shared operational SQLite database, using only existing read-only function-03 acquisition. The acceptance script recorded each run using new cycle row IDs, not earlier stored cycles:
+
+| Device | Cycles / successful | Successful / failed requests | Raw words | Decoded rows | Negative decoded rows | Overruns | Request latency min–max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `inverter_home` | 60 / 60 | 180 / 0 | 3,240 | 2,520 | 274 | 1 | 55.87–934.34 ms |
+| `inverter_lab` | 60 / 60 | 180 / 0 | 3,240 | 2,520 | 125 | 1 | 85.99–2,023.92 ms |
+
+Both devices had 0 provenance word mismatches, missing timestamps, decoder errors and storage errors. Operational SQLite integrity was `ok`, with 0 foreign-key violations. A separate normal `ari-sofar serve` run connected two simultaneous Chromium browser tabs to the local WebSocket service: both reported `CONNECTED` and `RUNNING`. Switching the first tab between home and laboratory updated its device-specific phase panels, raw evidence and diagnostics without stopping the other worker. Each selected device showed 42 latest decoded measurements from a **completed** cycle, and its displayed signed total agreed with its independently queried persisted total. Screenshots from this live run are stored privately at `/tmp/opencode/sofar-live-final-inverter_home-1366x768.png`, `/tmp/opencode/sofar-live-final-inverter_lab-1366x768.png` and `/tmp/opencode/sofar-live-final-home-1920x1080.png` and are **not committed** to the public repository.
+
+This proves read-only communication, local persistence, independent workers and device-specific graphical retrieval for these sessions; it does **not** independently validate physical measurement accuracy, register semantic assignments, battery flow sign, laboratory model identity, or Emonio cross-instrument comparison. Request latencies above 1 second explain occasional overruns. Local locks cannot prevent another computer from simultaneously polling the same logger.
+
+After the graphical service shut down, the existing CLI was also exercised with `acquire --all --once`. Each device stored one successful cycle with 54 original raw words and 42 decoded rows. This separate smoke test was **not** included in the 60-cycle service-run counts above.
 
 ## v0.1.0 implementation validation
 

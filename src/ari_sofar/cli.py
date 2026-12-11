@@ -63,6 +63,9 @@ def parser():
     acquire.add_argument("--cycles", type=int)
     acquire.add_argument("--raw", action="store_true")
     commands.add_parser("status")
+    serve = commands.add_parser("serve")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8788)
     export = commands.add_parser("export")
     export.add_argument("--device", required=True)
     export.add_argument("--output")
@@ -102,6 +105,9 @@ def _print_cycle(device, catalogue, cycle_id, blocks, overrun, raw=False, **erro
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.command == "serve":
+        from .web.application import main as serve_main
+        return serve_main(["--config", args.config, "--host", args.host, "--port", str(args.port)])
     store = None
     try:
         settings = load_settings(args.config)
@@ -124,7 +130,9 @@ def main(argv=None):
             if not device.enabled:
                 raise ValueError(f"{device.id} is disabled")
             catalogue = _load_device_catalogue(settings, device, args.config)
-            values = diagnostic_session(device, _transport)
+            from .web.ownership import ServiceOwnership
+            with ServiceOwnership([device]):
+                values = diagnostic_session(device, _transport)
             print(f"{device.id}: function 03 read 0x0404 returned {values}; "
                   "operating-state semantics are provisional")
             return 0
@@ -217,25 +225,31 @@ def main(argv=None):
                     had_errors[0] = True
                     print(f"{device.id}: acquisition/storage error: {type(exc).__name__}: {exc}",
                           file=sys.stderr)
-            for device, catalogue in prepared:
-                # Independent connections may safely share one WAL SQLite database.
-                worker_store = Store(settings.database)
-                thread = threading.Thread(target=execute,
-                    args=(device, catalogue, worker_store), name=f"acquire-{device.id}")
-                threads.append((thread, worker_store))
-                thread.start()
-            try:
-                for thread, _ in threads:
-                    thread.join()
-            except KeyboardInterrupt:
-                stop.set()
-                for thread, _ in threads:
-                    thread.join()
-                print("Graceful shutdown requested.", file=sys.stderr)
-                return 130
-            finally:
-                for _, worker_store in threads:
-                    worker_store.close()
+            from .web.ownership import ServiceOwnership
+            with ServiceOwnership([device for device, _ in prepared]):
+                try:
+                    for device, catalogue in prepared:
+                        # Independent connections may safely share one WAL SQLite database.
+                        worker_store = Store(settings.database)
+                        thread = threading.Thread(target=execute,
+                            args=(device, catalogue, worker_store), name=f"acquire-{device.id}")
+                        threads.append((thread, worker_store))
+                        thread.start()
+                    try:
+                        for thread, _ in threads:
+                            thread.join()
+                    except KeyboardInterrupt:
+                        stop.set()
+                        for thread, _ in threads:
+                            thread.join()
+                        print("Graceful shutdown requested.", file=sys.stderr)
+                        return 130
+                finally:
+                    stop.set()
+                    for thread, worker_store in threads:
+                        if thread.is_alive():
+                            thread.join()
+                        worker_store.close()
             return 2 if had_errors[0] else 0
     except KeyboardInterrupt:
         print("Acquisition stopped.", file=sys.stderr)

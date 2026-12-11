@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+- Add a single-owner local aiohttp research service with independent persistent acquisition workers, bounded WebSocket notifications and versioned read-only SQLite API.
+- Add independently implemented ARI-style native HTML/CSS/JS workstation: device selection, signed phase/PCC/PV/battery evidence, SVG P/Q vectors and discrete historical samples with exact provenance inspector.
+- Add raw-word, catalogue, diagnostics and export utility drawers; backend-only derived quantities and gap/failure-aware signed energy calculation.
+- Add additive schema-v5 history indexes without rewriting evidence; keep CLI acquisition/export and v0.1.2 transport unchanged.
+- Add synthetic API, database-compatibility, security and Chromium interaction tests (72 passing offline tests total). Document the source-available Emonio reference licensing and cross-workstation ownership limitation.
+
 ## 0.1.2
 - Serialize diagnostics, connections and teardown through bounded local channel locks; classify coordination errors separately and reconnect after all-block failures without double-counting reporting exceptions.
 - Audit and repair historical provenance metadata in transactional schema v4 using complete-word, full-range, device/cycle and unique-match checks; never rewrite measurement evidence.
