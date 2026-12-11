@@ -1,6 +1,7 @@
 """Bounded read-only SQLite access. Each query opens an isolated RO connection."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import json
 from pathlib import Path
 import sqlite3
@@ -111,6 +112,127 @@ class EvidenceQueries:
             yield db
         finally:
             db.close()
+
+    def auxiliary_snapshots(self, device_id, limit=30):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT * FROM auxiliary_snapshots WHERE device_id=?
+                   ORDER BY started_at DESC,snapshot_id DESC LIMIT ?""",
+                (device_id, limit))]
+
+    def auxiliary_snapshot(self, device_id, snapshot_id):
+        with self.connect() as db:
+            snapshot = db.execute(
+                "SELECT * FROM auxiliary_snapshots WHERE device_id=? AND snapshot_id=?",
+                (device_id, snapshot_id)).fetchone()
+            if snapshot is None:
+                return None
+            blocks = []
+            for row in db.execute("""SELECT b.*,v.value_id,v.value_json,v.unit,
+              v.interpretation,v.semantic_status,v.definition_source,v.decoder_version
+              FROM auxiliary_blocks b LEFT JOIN auxiliary_values v ON v.block_id=b.block_id
+              WHERE b.snapshot_id=? ORDER BY b.block_id""", (snapshot_id,)):
+                entry = dict(row)
+                entry["raw_words"] = (json.loads(entry.pop("raw_words_json"))
+                                      if entry["raw_words_json"] is not None else None)
+                entry["value"] = (json.loads(entry.pop("value_json"))
+                                  if entry["value_json"] is not None else None)
+                if isinstance(entry["value"], int) and abs(entry["value"]) > 2**53 - 1:
+                    # Preserve earlier candidate1 U64 mask JSON values when
+                    # crossing into JavaScript's imprecise numeric range.
+                    entry["value"] = str(entry["value"])
+                blocks.append(entry)
+            return {"snapshot": dict(snapshot), "blocks": blocks}
+
+    def operating_transitions(self, device_id, start, end, limit=100):
+        """Adjacent observed state samples; never infer the physical edge time."""
+        with self.connect() as db:
+            preceding = db.execute("""SELECT m.measurement_id,m.value,m.cycle_id,
+              m.response_received_at,m.raw_words_json,m.catalogue_id,m.catalogue_version
+              FROM measurements m JOIN cycles c ON c.cycle_id=m.cycle_id
+              WHERE m.device_id=? AND m.name='inverter_operating_state'
+              AND m.response_received_at<? AND c.completed_at IS NOT NULL
+              ORDER BY m.response_received_at DESC,m.measurement_id DESC LIMIT 1""",
+              (device_id, start)).fetchone()
+            rows = db.execute("""SELECT m.measurement_id,m.value,m.cycle_id,
+              m.response_received_at,m.raw_words_json,m.catalogue_id,m.catalogue_version
+              FROM measurements m JOIN cycles c ON c.cycle_id=m.cycle_id
+              WHERE m.device_id=? AND m.name='inverter_operating_state'
+              AND m.response_received_at>=? AND m.response_received_at<=?
+              AND c.completed_at IS NOT NULL
+              ORDER BY m.response_received_at,m.measurement_id LIMIT 5001""",
+              (device_id, start, end)).fetchall()
+        truncated = len(rows) > 5000
+        previous = preceding
+        events = []
+        for row in rows[:5000]:
+            if previous is not None and row["value"] != previous["value"]:
+                events.append({"previous_state": {
+                    **dict(previous), "raw_words": json.loads(previous["raw_words_json"])},
+                    "first_observed_state": {
+                    **dict(row), "raw_words": json.loads(row["raw_words_json"])},
+                    "physical_transition_time": None,
+                    "previous_completed_cycle": self.cycle(device_id, previous["cycle_id"]),
+                    "first_observed_completed_cycle": self.cycle(device_id, row["cycle_id"])})
+                for key in ("previous_state", "first_observed_state"):
+                    events[-1][key].pop("raw_words_json")
+                if len(events) >= limit:
+                    truncated = True
+                    break
+            previous = row
+        return {"device_id": device_id, "transitions": events,
+                "truncated": truncated, "observation_interval": {"start": start, "end": end}}
+
+    def auxiliary_counter_increments(self, device_id, start_id, end_id):
+        """Backend-only calculated layer, separate from persisted counters/words."""
+        start = self.auxiliary_snapshot(device_id, start_id)
+        end = self.auxiliary_snapshot(device_id, end_id)
+        if start is None or end is None:
+            return None
+        earlier = {b["parameter_id"]: b for b in start["blocks"]}
+        results = []
+        for last in end["blocks"]:
+            name = last["parameter_id"]
+            if not name.endswith("_daily") or name not in earlier:
+                continue
+            first = earlier[name]
+            compatible = (start["snapshot"]["catalogue_id"] ==
+                          end["snapshot"]["catalogue_id"] and
+                          start["snapshot"]["catalogue_version"] ==
+                          end["snapshot"]["catalogue_version"] and
+                          first["definition_source"] == last["definition_source"] and
+                          first["decoder_version"] == last["decoder_version"] and
+                          first["unit"] == last["unit"])
+            times = (first["response_received_at"], last["response_received_at"])
+            result = {"parameter_id": name, "start_block_id": first["block_id"],
+                      "end_block_id": last["block_id"],
+                      "start_raw_words": first["raw_words"], "end_raw_words": last["raw_words"],
+                      "start_value": first["value"], "end_value": last["value"],
+                      "unit": last["unit"], "start_observed_at": times[0],
+                      "end_observed_at": times[1], "difference": None,
+                      "duration_seconds": None}
+            if first["outcome"] != "success" or last["outcome"] != "success":
+                result["state"] = "unavailable"
+            elif not compatible:
+                result["state"] = "not_comparable"
+            elif not all(times) or datetime.fromisoformat(times[1]) <= datetime.fromisoformat(times[0]):
+                result["state"] = "invalid_interval"
+            elif times[0][:10] != times[1][:10]:
+                result["state"] = "daily_reset_boundary"
+            elif first["value"] is None or last["value"] is None:
+                result["state"] = "decode_unavailable"
+            else:
+                difference = Decimal(str(last["value"])) - Decimal(str(first["value"]))
+                result["difference"] = str(difference)
+                result["duration_seconds"] = (
+                    datetime.fromisoformat(times[1]) -
+                    datetime.fromisoformat(times[0])).total_seconds()
+                result["state"] = ("reset_or_rollover_unresolved" if difference < 0
+                                   else "observed_increment_semantics_unverified")
+            results.append(result)
+        return {"device_id": device_id, "start_snapshot_id": start_id,
+                "end_snapshot_id": end_id, "calculation": "decimal_difference_of_stored_endpoints",
+                "increments": results}
 
     def latest(self, device_id):
         with self.connect() as db:

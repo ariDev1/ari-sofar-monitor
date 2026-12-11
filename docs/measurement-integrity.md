@@ -1,5 +1,9 @@
 # Measurement integrity
 
+## v0.3.0 research evidence
+
+The user-reported On Grid isolation experiment is a physical observation, **not** a locally recorded transition. Optional state reads have independent timestamps and only establish the first observed change between completed cycles. Auxiliary raw words are committed before decoding, including malformed lengths and failed requests. `unsupported_by_mask`, `mask_not_acquired`, and `deferred_for_electrical_priority` indicate **no request took place**, not an inverter response or a measured zero. Auxiliary snapshots retain catalogue/decoder identities and unknown firmware applicability. A raw difference in settings does not imply comparable semantic definitions or prove electrical causation. Unknown enum values stay numeric; unusual readings and repeated unchanged snapshots remain evidence. Previously recorded candidate1 U64 mask JSON values are returned as decimal strings over HTTP to avoid JavaScript 53-bit precision loss; raw four-word arrays remain authoritative. New decoders format masks as hex strings without modifying past rows.
+
 The requirements in `AGENTS.md` are mandatory. Raw unsigned register words are stored exactly as returned, including unchanged consecutive values. Signed interpretation occurs only in a versioned decoded layer using two's-complement rules specified by the catalogue. No sign inversion or replacement of missing values occurs.
 
 Communication success means a Modbus response was received with the requested word count; it does not prove the physical quantity or semantic mapping is accurate. Missing/failed blocks are represented as communication outcomes with no fabricated measurement rows. A successful response can still have unverified physical semantics.

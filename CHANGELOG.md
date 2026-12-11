@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 — research foundation (not full milestone acceptance)
+- Add separate versioned auxiliary register candidates and source-specific decoders, capability-masked bounded FC03 investigation, additive schema-v6 raw-first auxiliary snapshots and read-only snapshot/comparison endpoints.
+- Add opt-in per-cycle inverter operating-state acquisition and an exact adjacent-cycle observed-transition API; the old live catalogue and three-block schedule remain unchanged unless the new catalogue is explicitly assigned.
+- Add compact, read-only SETTINGS/ENERGY drawers for persisted snapshots, evidence, comparisons and observed daily counter increments. Browser refresh only requeries SQLite; it cannot start a physical request.
+- Document protocol ambiguities and user-reported On Grid isolation experiment without treating either as local proof of physical cause.
+- Incomplete milestone: persistent auxiliary scheduling, broader battery/firmware interpretation, validated comparable semantics and live transition capture still need work; do not treat this version label as hardware acceptance.
+
 ## 0.2.1
 - Refine the existing workstation with compact AC/PV/battery history controls, simultaneous phase/reported-total plots, stable pinned sample identities, bounded newest-first pagination and incremental live retrieval.
 - Add manual/automatic vertical scaling, visible zero and missing-evidence markers, phase-consistent SVG vectors/legends, and an expandable exact-provenance inspector.

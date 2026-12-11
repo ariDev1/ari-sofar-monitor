@@ -13,7 +13,7 @@
 <body>
 <main class="workstation">
   <header class="status-bar">
-    <div class="identity"><span class="eyebrow">ARI SOFAR MONITOR · v0.2.1</span><strong id="device-name">NO DEVICE</strong></div>
+    <div class="identity"><span class="eyebrow">ARI SOFAR MONITOR · v0.3.0 RESEARCH</span><strong id="device-name">NO DEVICE</strong></div>
     <div class="status-items">
       <span>TARGET<strong id="target-address">—</strong></span>
       <span>TRANSPORT<strong id="transport">—</strong></span>
@@ -30,6 +30,8 @@
       <button type="button" class="utility-button" data-open="diagnostics"><small>DIAG</small><strong id="diag-summary">NO DATA</strong><span>ACQUISITION</span></button>
       <button type="button" class="utility-button" data-open="raw"><small>RAW</small><strong id="raw-summary">NO BLOCK</strong><span>REGISTER WORDS</span></button>
       <button type="button" class="utility-button" data-open="export"><small>EXPORT</small><strong>CSV / JSONL</strong><span>EVIDENCE</span></button>
+      <button type="button" class="utility-button" data-open="settings"><small>SETTINGS</small><strong>READ ONLY</strong><span>STORED SNAPSHOTS</span></button>
+      <button type="button" class="utility-button" data-open="energy-counters"><small>ENERGY</small><strong>COUNTERS</strong><span>NOT INTEGRATION</span></button>
     </nav>
   </header>
   <section class="device-strip">
@@ -87,5 +89,7 @@
 <aside class="drawer" data-drawer="catalogue" hidden aria-label="Register catalogue"><header><span>CATALOGUE · READ ONLY</span><button data-close type="button">CLOSE</button></header><div id="catalogue-body" class="drawer-body"></div></aside>
 <aside class="drawer" data-drawer="device" hidden aria-label="Device configuration"><header><span>DEVICE · RESEARCH CONTEXT</span><button data-close type="button">CLOSE</button></header><div id="device-body" class="drawer-body"></div></aside>
 <aside class="drawer" data-drawer="export" hidden aria-label="Evidence export"><header><span>EXPORT · ORIGINAL EVIDENCE</span><button data-close type="button">CLOSE</button></header><form id="export-form" class="drawer-body export-form"><label>FROM UTC<input type="datetime-local" name="start" required></label><label>TO UTC<input type="datetime-local" name="end" required></label><label>LAYER<select name="layer"><option value="decoded">DECODED MEASUREMENTS</option><option value="raw">RAW REGISTER BLOCKS</option></select></label><label>FORMAT<select name="format"><option value="csv">CSV</option><option value="jsonl">JSONL (RAW ONLY)</option></select></label><p>Exports come directly from persisted evidence, not from chart pixels.</p><button type="submit">DOWNLOAD EVIDENCE</button></form></aside>
+<aside class="drawer" data-drawer="settings" hidden aria-label="Read-only settings research"><header><span>SETTINGS · STORED EVIDENCE ONLY</span><button data-close type="button">CLOSE</button></header><div class="drawer-controls"><button id="settings-refresh" type="button" title="Requery SQLite only; no physical request">REFRESH STORED EVIDENCE</button><button id="settings-compare" type="button">COMPARE DEVICES</button><select id="settings-filter" aria-label="Comparison filter"><option value="all">ALL PARAMETERS</option><option value="different">CONFIRMED DIFFERENCES</option><option value="observed_raw">DIFFERENT WORDS · UNVERIFIED</option><option value="identical">IDENTICAL</option><option value="unavailable">UNAVAILABLE</option><option value="semantics_unverified">UNVERIFIED</option><option value="firmware">FIRMWARE</option><option value="regulation">REGULATION</option><option value="battery">BATTERY</option></select></div><div class="drawer-controls"><button id="settings-copy" type="button">COPY STORED EVIDENCE</button><button id="settings-export" type="button">EXPORT JSON</button></div><div id="settings-body" class="drawer-body"></div></aside>
+<aside class="drawer" data-drawer="energy-counters" hidden aria-label="Separate energy counter evidence"><header><span>ENERGY · ORIGINAL COUNTERS</span><button data-close type="button">CLOSE</button></header><div class="drawer-controls"><button id="energy-refresh" type="button" title="Requery SQLite only; no physical request">REFRESH STORED EVIDENCE</button></div><div id="energy-counters-body" class="drawer-body"></div></aside>
 </body>
 </html>

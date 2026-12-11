@@ -1,0 +1,62 @@
+# Additions only. The physical candidate1 catalogue file and evidence identity
+# remain unchanged and loadable.
+catalogue_id = "sofar_g3_aux_122_research"
+version = "0.3.0-candidate2"
+extends = "sofar_g3_aux_122.toml"
+
+[[register]]
+id = "internal_measurement_mask"
+category = "protocol_capabilities"
+address = 0x06C0
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 224; 2021 PDF internal information"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "dc_bus_voltage"
+category = "internal_measurements"
+address = 0x06CC
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 232; 2021 PDF internal information 0x06CC"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "config_battery_mask"
+category = "protocol_capabilities"
+address = 0x1040
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 535; 2021 PDF 0x1040"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "pcc_measurement_source_mode"
+category = "measurement_system"
+address = 0x1060
+count = 1
+data_type = "U16"
+scale = 1
+unit = "mode"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 560; 2021 PDF Basic Configuration 0x1060"
+applicability = "unknown; 4 collector is V1.22-only, and mode does not describe full meter/CT wiring"
+[register.enum]
+0 = "not used"
+1 = "meter"
+2 = "CT"
+3 = "ARPC"

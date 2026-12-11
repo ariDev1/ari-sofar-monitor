@@ -139,6 +139,9 @@ def test_v3_migration_audits_wrong_and_ambiguous_provenance(tmp_path):
           VALUES('cycle','device','test',100,?,0,'W','decoder','unknown','1',?)""",
           (words, block))
     store.db.execute("DROP TABLE provenance_audit")
+    store.db.execute("DROP TABLE auxiliary_values")
+    store.db.execute("DROP TABLE auxiliary_blocks")
+    store.db.execute("DROP TABLE auxiliary_snapshots")
     store.db.execute("UPDATE schema_info SET version=3")
     store.db.commit()
     store.close()

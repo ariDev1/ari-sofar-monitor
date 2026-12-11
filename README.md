@@ -1,6 +1,6 @@
 # ARI SOFAR Monitor
 
-Version 0.2.1 refines the local ARI electrical research workstation built on the v0.1.2 evidence-first acquisition foundation. The browser only reads persisted SQLite evidence; closing a tab does not stop independent inverter workers. No cloud integration, external assets or Node build is required.
+Version 0.3.0 is a **research foundation** that preserves the accepted v0.2.1 local ARI electrical workstation built on the v0.1.2 evidence-first acquisition foundation. The browser only reads persisted SQLite evidence; closing a tab does not stop independent inverter workers. No cloud integration, external assets or Node build is required. Full v0.3.0 milestone acceptance is **still pending**.
 
 ## Install
 
@@ -32,6 +32,19 @@ The interface uses the same user-specified ARI dark instrumentation tokens as Em
 
 The history workspace plots available L1/L2/L3 and independently reported TOTAL channels together. Choose AC, PV INTERFACE or BATTERY; AC offers P/Q/U/I/S/PF/f and INVERTER AC/PCC location controls. Unavailable combinations (such as PCC voltage or total current) are disabled, not fabricated. Phase visibility, windows from 30 seconds to 60 minutes, manual Y bounds, keyboard sample navigation, pause, live return and a compact inspector with expandable complete provenance are independent of acquisition. A clicked sample remains pinned until explicitly changed or the measurement/device context changes. Identity colors describe phases; green/yellow signed number colors describe **arithmetic signs only**. Displays round to engineering precision, while original values and exports remain unchanged. The energy panel reports signed E+/E−/net **per visible measured power series** and coverage against the complete requested time interval; it never extrapolates beyond observed samples.
 
+The new SETTINGS and ENERGY utility drawers inspect **stored read-only auxiliary snapshots** and daily counters, with exact original words in expandable evidence. Browser “refresh stored evidence” requeries SQLite; it **does not acquire settings from an inverter**. Comparison marks raw-word differences separately from confirmed comparable differences; firmware applicability and physical semantics remain provisional. The DEVICE drawer labels locally configured reference separately from physically acquired inverter values.
+
+For **opt-in** one-second operating-state capture, set each private `[[devices]].catalogue` to `sofar_hyd_g3_v03` in your ignored `config.toml` after backing up the database, then restart the service. This adds a documented FC03 `0x0404` read **after** the established AC/PV/battery requests per cycle; it does not change inverter settings. The old catalogue remains intact and retains the old three-request schedule. `/api/v1/devices/{device_id}/operating-transitions` reports exact adjacent completed cycles when a state code changes; it cannot know the actual physical instant of a transition.
+
+Only with explicit operator confirmation of sole cross-workstation logger ownership and the service stopped, a separately bounded research run can be performed from the repository root:
+
+```bash
+python tools/auxiliary_acceptance.py --config config.toml --confirm-exclusive-ownership
+python tools/state_transition_acceptance.py --config config.toml --confirm-exclusive-ownership --cycles 20
+```
+
+Both tools use local ownership locks, function code 03 only, raw-first evidence storage and two independent device threads; they are **not** unrestricted register scanners. The first uses a reviewed capability-gated allowlist with at most one auxiliary read after each electrical cycle. Neither tool is invoked by a browser. Do not start them while another workstation owns either logger or while the local service is running. See [protocol definitions](docs/inverter-configuration-registers.md), [firmware compatibility](docs/firmware-compatibility.md), [auxiliary scheduling](docs/auxiliary-acquisition.md), [transition research](docs/on-grid-transition-research.md) and [unresolved definitions](docs/unresolved-register-definitions.md).
+
 Run offline checks with `python -m pytest -q`; optional Chromium browser tests require `pip install -e '.[browser]'` and `python -m playwright install chromium` (testing only, not runtime). For deliberately bounded, **physical** read-only acceptance, see `python tools/hardware_acceptance.py --help`. Do not run physical acceptance if another workstation owns acquisition.
 
 ## CLI
@@ -52,7 +65,7 @@ ari-sofar export --device inverter_lab --raw --format jsonl
 
 Acquisition is read-only, uses only function code 03, and requests the three tested blocks serially per cycle. `--once` and `--cycles N` are bounded attempts and terminate even when connection establishment fails. `--raw` with `acquire` includes response words in terminal output. Each device resolves and validates its own catalogue; equal values on separate devices are not assumed to have equal semantics.
 
-The database schema is versioned. Schema v5 adds read-only history indexes to schema v4; earlier migrations leave original raw words, signed decoded values, device IDs and timestamps unchanged, with auditable provenance-link metadata repair only. Back up valuable databases before upgrades. See [architecture](docs/architecture.md) for export and migration details.
+The database schema is versioned. Schema v6 additively adds auxiliary snapshots and raw blocks without rewriting schema-v5 electrical measurements; earlier migrations preserve original words, signs and timestamps. Back up valuable databases before upgrades. See [configuration evidence](docs/configuration-evidence.md) and [architecture](docs/architecture.md).
 
 The tracked laboratory fixture is a sanitized public test copy: its logger serial is replaced, while electrical register words and timestamps are retained. The unmodified original remains local under the ignored `.private-evidence/` directory. The original fixture was included in the already-published v0.1.0 commit; removing it from the current tree does not erase the old public Git object. Repository owners should treat that serial as previously exposed and rotate/assess it as appropriate. Git history is not rewritten automatically.
 

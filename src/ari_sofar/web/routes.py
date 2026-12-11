@@ -6,6 +6,11 @@ import json
 from aiohttp import web
 from .keys import RUNTIME
 
+# Repository-root research catalogue. Installed deployments may not ship it;
+# comparison then reports only stored definitions rather than inventing one.
+AUXILIARY_COMPARISON_CATALOGUE = (
+    "registers/sofar_g3_aux_122_candidate3.toml")
+
 
 def _runtime(request):
     return request.app[RUNTIME]
@@ -253,7 +258,105 @@ async def energy(request):
         raise web.HTTPBadRequest(text="Energy interval must have positive duration")
     maximum_gap = float(device.poll_interval) * 2
     return web.json_response(await _query(request, "energy", device.id, channel,
-                                          start, end, maximum_gap))
+                                           start, end, maximum_gap))
+
+
+async def auxiliary_snapshots(request):
+    device = _device(request)
+    limit = _bounded_int(request.query.get("limit", 30), "limit", 100, 1)
+    return web.json_response({"device_id": device.id,
+        "snapshots": await _query(request, "auxiliary_snapshots", device.id, limit)})
+
+
+async def auxiliary_snapshot(request):
+    device = _device(request)
+    result = await _query(request, "auxiliary_snapshot", device.id,
+                          request.match_info["snapshot_id"])
+    if result is None:
+        raise web.HTTPNotFound()
+    return web.json_response(result)
+
+
+async def auxiliary_comparison(request):
+    """Persisted observations only. Never infer compatibility from equal raw words."""
+    from ari_sofar.auxiliary import compare_auxiliary, load_auxiliary
+    from pathlib import Path
+    devices = [d.id for d in _runtime(request).settings.devices if d.enabled]
+    if len(devices) != 2:
+        raise web.HTTPBadRequest(text="Comparison requires two enabled devices")
+    snapshots = {}
+    for device_id in devices:
+        rows = await _query(request, "auxiliary_snapshots", device_id, 1)
+        snapshots[device_id] = (
+            await _query(request, "auxiliary_snapshot", device_id, rows[0]["snapshot_id"])
+            if rows else None)
+    path = Path(__file__).parents[3] / AUXILIARY_COMPARISON_CATALOGUE
+    if path.is_file():
+        definitions = {d.id: d for d in load_auxiliary(path).definitions}
+    else:
+        # Installed wheels may point their private registry at a different
+        # catalogue directory. Compare only stored definitions, never invent a
+        # current catalogue definition from a missing file.
+        definitions = {}
+    values = {}
+    for device_id, evidence in snapshots.items():
+        blocks = {b["parameter_id"]: b for b in evidence["blocks"]} if evidence else {}
+        values[device_id] = blocks
+    names = sorted(set(definitions) | set(values[devices[0]]) | set(values[devices[1]]))
+    rows = []
+    for parameter in names:
+        definition = definitions.get(parameter)
+        pair = []
+        for device_id in devices:
+            evidence = snapshots[device_id]
+            block = values[device_id].get(parameter)
+            pair.append(None if block is None else {
+                **block, "parameter_id": parameter,
+                "status": block["outcome"] if block["decode_outcome"] == "success"
+                else "decode_" + block["decode_outcome"],
+                "definition_key": (f'{evidence["snapshot"]["catalogue_id"]}@'
+                                   f'{evidence["snapshot"]["catalogue_version"]}:'
+                                   f'{block["definition_source"]}'),
+                "snapshot_id": evidence["snapshot"]["snapshot_id"],
+                "catalogue_id": evidence["snapshot"]["catalogue_id"],
+                "catalogue_version": evidence["snapshot"]["catalogue_version"],
+                "compatibility_status": evidence["snapshot"]["compatibility_status"]})
+        same_raw_definition = (all(p and p["status"] == "success" for p in pair) and
+                               pair[0]["definition_key"] == pair[1]["definition_key"] and
+                               pair[0]["decoder_version"] == pair[1]["decoder_version"] and
+                               pair[0]["unit"] == pair[1]["unit"])
+        rows.append({"parameter_id": parameter,
+                     "category": definition.category if definition else "historical_definition_only",
+                     devices[0]: pair[0], devices[1]: pair[1],
+                     "comparison": compare_auxiliary(*pair),
+                     "observed_raw_relation": (
+                         "same_original_words" if pair[0]["raw_words"] == pair[1]["raw_words"]
+                         else "different_original_words") if same_raw_definition else None})
+    return web.json_response({"devices": devices, "parameters": rows,
+                              "physical_request": False})
+
+
+async def operating_transitions(request):
+    device = _device(request)
+    start, end = _range(request)
+    if datetime.fromisoformat(end) - datetime.fromisoformat(start) > timedelta(hours=1):
+        raise web.HTTPBadRequest(text="Transition window must be no longer than 60 minutes")
+    limit = _bounded_int(request.query.get("limit", 100), "limit", 200, 1)
+    return web.json_response(await _query(
+        request, "operating_transitions", device.id, start, end, limit))
+
+
+async def auxiliary_counter_increments(request):
+    device = _device(request)
+    start_id = request.query.get("start_snapshot")
+    end_id = request.query.get("end_snapshot")
+    if not start_id or not end_id or len(start_id) > 80 or len(end_id) > 80:
+        raise web.HTTPBadRequest(text="Two bounded snapshot IDs are required")
+    result = await _query(request, "auxiliary_counter_increments",
+                          device.id, start_id, end_id)
+    if result is None:
+        raise web.HTTPNotFound()
+    return web.json_response(result)
 
 
 async def export(request):
@@ -289,4 +392,12 @@ def register_routes(app):
     app.router.add_get("/api/v1/devices/{device_id}/diagnostics", diagnostics)
     app.router.add_get("/api/v1/devices/{device_id}/derived", derived)
     app.router.add_get("/api/v1/devices/{device_id}/energy", energy)
+    app.router.add_get("/api/v1/devices/{device_id}/auxiliary/snapshots", auxiliary_snapshots)
+    app.router.add_get("/api/v1/devices/{device_id}/auxiliary/snapshots/{snapshot_id}",
+                       auxiliary_snapshot)
+    app.router.add_get("/api/v1/auxiliary/comparison", auxiliary_comparison)
+    app.router.add_get("/api/v1/devices/{device_id}/operating-transitions",
+                       operating_transitions)
+    app.router.add_get("/api/v1/devices/{device_id}/auxiliary/counter-increments",
+                       auxiliary_counter_increments)
     app.router.add_get("/api/v1/export", export)

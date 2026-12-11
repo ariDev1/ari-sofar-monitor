@@ -1,0 +1,203 @@
+# Research candidates ONLY. This file is NOT a physical-read allowlist.
+# Frozen source: SOFAR_Modbus_Protocol_English_G3_V1.22.only.3PH.xlsx,
+# sheet 3, rows identified per definition; no 1.08/1.36 firmware applicability proven.
+catalogue_id = "sofar_g3_aux_122_research"
+version = "0.3.0-candidate1"
+
+[[register]]
+id = "config_basic_mask"
+category = "protocol_capabilities"
+address = 0x1000
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 489; mask order sheet 11 row 11"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "parallel_control"
+category = "phase_regulation"
+address = 0x1035
+count = 1
+data_type = "U16"
+scale = 1
+unit = "mode"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 524"
+applicability = "unknown for both physical firmware generations"
+[register.enum]
+0 = "disabled"
+1 = "AC parallel"
+2 = "AC and battery parallel"
+
+[[register]]
+id = "unbalanced_support"
+category = "phase_regulation"
+address = 0x1038
+count = 1
+data_type = "U16"
+scale = 1
+unit = "mode"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 2021 PDF Basic Configuration 0x1038; G3 V1.22 sheet 3 row 527"
+applicability = "unknown for both physical firmware generations"
+[register.enum]
+0 = "disabled"
+1 = "enabled"
+
+[[register]]
+id = "export_limitation_mode"
+category = "grid_export"
+address = 0x1023
+count = 1
+data_type = "U16"
+scale = 1
+unit = "mode"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 506; 2021 PDF 0x1023 differs"
+applicability = "unknown; revision-dependent enum; interpret only 0 and 1 common to both"
+[register.enum]
+0 = "disabled"
+1 = "default anti-backflow"
+
+[[register]]
+id = "export_power_limit"
+category = "grid_export"
+address = 0x1024
+count = 1
+data_type = "U16"
+scale = 100
+unit = "W"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 507; 2021 PDF 0x1024"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "remote_control_mask"
+category = "protocol_capabilities"
+address = 0x1100
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 609"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "power_control_flags"
+category = "reactive_power"
+address = 0x1105
+count = 1
+data_type = "U16"
+scale = 1
+unit = "bitmask"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 611; bits 3-4 absent in 2021 PDF"
+applicability = "unknown; only bit0 active, bit1 reactive and bit2 PF mode common"
+
+[[register]]
+id = "reactive_power_setpoint"
+category = "reactive_power"
+address = 0x1108
+count = 1
+data_type = "I16"
+scale = 0.1
+unit = "%"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 2021 PDF Remote Control 0x1108; G3 V1.22 sheet 3 row 614"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "energy_storage_mode"
+category = "energy_management"
+address = 0x1110
+count = 1
+data_type = "U16"
+scale = 1
+unit = "mode"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 2021 PDF Remote Control 0x1110; G3 V1.22 sheet 3 row 620"
+applicability = "unknown; enum values 5 and 6 only in V1.22, intentionally unresolved"
+[register.enum]
+0 = "self consumption"
+1 = "time-of-use tariff"
+2 = "timed charging/discharging"
+3 = "passive"
+4 = "peak shaving"
+
+[[register]]
+id = "energy_statistics_mask"
+category = "protocol_capabilities"
+address = 0x0680
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 207"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "grid_purchase_daily"
+category = "energy_counters"
+address = 0x068c
+count = 2
+data_type = "U32"
+scale = 0.01
+unit = "kWh"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 212; low address high word, daily reset"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "grid_feed_in_daily"
+category = "energy_counters"
+address = 0x0690
+count = 2
+data_type = "U32"
+scale = 0.01
+unit = "kWh"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 214; low address high word, daily reset"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "battery_charge_daily"
+category = "energy_counters"
+address = 0x0694
+count = 2
+data_type = "U32"
+scale = 0.01
+unit = "kWh"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 216; low address high word, daily reset"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "battery_discharge_daily"
+category = "energy_counters"
+address = 0x0698
+count = 2
+data_type = "U32"
+scale = 0.01
+unit = "kWh"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 218; low address high word, daily reset"
+applicability = "unknown for both physical firmware generations"

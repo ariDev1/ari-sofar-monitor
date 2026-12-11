@@ -20,3 +20,6 @@ Measurement first. Interpretation second. Never the other way around.
 - Original raw words, decoded rows and backend-calculated quantities remain separate even when rendered together. Plot geometry may scale axes but must not alter evidence values.
 - Cross-workstation logger ownership is operational, not guaranteed by local locks; do not claim distributed serialization.
 - Keep reference Emonio source separate: its source-available license restricts company use. Do not copy reference code without appropriate licensing permission.
+- Auxiliary/configuration research must gate optional multiword reads on documented per-device capability masks and a reviewed FC03 allowlist; a catalogue entry is not physical-read authorization. Never read reset-on-read/undocumented registers or write page/schedule selectors.
+- A user-reported app value or physical experiment is reference context, not locally acquired Modbus evidence. The first observed state change is not the physical change instant. Preserve distinct source labels and unknown firmware applicability.
+- Configuration snapshots, inverter serials and experimental results are private operational data. Do not commit raw snapshots, private reports or live screenshots.

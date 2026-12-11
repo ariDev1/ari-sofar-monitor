@@ -51,9 +51,26 @@ class Catalogue:
 
 
 def load_catalogue(path: str | Path) -> Catalogue:
-    with Path(path).open("rb") as stream:
+    path = Path(path)
+    with path.open("rb") as stream:
         data = tomllib.load(stream)
-    definitions = tuple(RegisterDefinition(**row) for row in data["register"])
+    base = data.get("extends")
+    if base:
+        # A new identity/version can add definitions without editing or copying
+        # immutable historical definitions. No arbitrary path traversal/includes.
+        if (not isinstance(base, str) or not base.endswith(".toml") or
+                not base.removesuffix(".toml").replace("_", "").isalnum() or
+                base == path.name):
+            raise ValueError("Invalid catalogue base")
+        parent = path.parent / base
+        with parent.open("rb") as stream:
+            inherited = tomllib.load(stream)
+        if "extends" in inherited:
+            raise ValueError("Nested catalogue inheritance is not supported")
+        rows = inherited["register"] + data.get("register", [])
+    else:
+        rows = data["register"]
+    definitions = tuple(RegisterDefinition(**row) for row in rows)
     ids = [d.id for d in definitions]
     if len(set(ids)) != len(ids):
         raise ValueError("Catalogue measurement identifiers must be unique")

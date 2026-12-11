@@ -107,7 +107,11 @@ def acquire_cycle(device, transport, catalogue, store):
     store.begin_cycle(cycle_id, device.id, _iso(started), catalogue.id,
                       catalogue.version, DECODER_VERSION, compatibility_status)
     results = []
-    for name, address, count in BLOCKS:
+    # Optional documented state sample is appended after all accepted
+    # electrical reads, and only for the explicitly assigned new catalogue.
+    blocks = (BLOCKS + (("state", 0x0404, 1),)
+              if catalogue.id == "sofar_hyd_g3_v03" else BLOCKS)
+    for name, address, count in blocks:
         try:
             with _serialized_channel(device):
                 request_at = datetime.now(timezone.utc)

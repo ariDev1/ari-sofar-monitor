@@ -1,0 +1,186 @@
+# Firmware, identity, bus and protocol additions; candidate1/2 remain immutable.
+catalogue_id = "sofar_g3_aux_122_research"
+version = "0.3.0-candidate3"
+extends = "sofar_g3_aux_122_candidate2.toml"
+
+[[register]]
+id = "general_capability_mask"
+category = "protocol_capabilities"
+address = 0x0040
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 3; 2021 PDF general area"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "modbus_protocol_version"
+category = "firmware_protocol"
+address = 0x0044
+count = 1
+data_type = "BCD16"
+scale = 1
+unit = "version"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 7; BCD major.minor, preserve 2 digits each"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "system_info_capability_mask"
+category = "protocol_capabilities"
+address = 0x0440
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 40; 2021 PDF system information"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "inverter_serial_14"
+category = "inverter_identification"
+address = 0x0445
+count = 7
+data_type = "ASCII"
+scale = 1
+unit = "identifier"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 rows 42,75; 14-char serial uses first seven words"
+applicability = "unknown; private identifier, never publish original value"
+
+[[register]]
+id = "hardware_version"
+category = "inverter_identification"
+address = 0x044D
+count = 2
+data_type = "ASCII"
+scale = 1
+unit = "version"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 43; four ASCII characters"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "communication_chip_firmware"
+category = "firmware_protocol"
+address = 0x044F
+count = 4
+data_type = "VERSION4"
+scale = 1
+unit = "version"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 rows 44-47; communication chip, NOT proven ARM"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "dsp_master_firmware"
+category = "firmware_protocol"
+address = 0x0453
+count = 4
+data_type = "VERSION4"
+scale = 1
+unit = "version"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 rows 48-51; master controller"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "dsp_slave_firmware"
+category = "firmware_protocol"
+address = 0x0457
+count = 4
+data_type = "VERSION4"
+scale = 1
+unit = "version"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 rows 52-55; slave controller"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "inverter_rated_power"
+category = "inverter_identification"
+address = 0x06ED
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "kW"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 242; rated inverter power"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "battery_depth_of_discharge"
+category = "battery_configuration"
+address = 0x104D
+count = 1
+data_type = "U16"
+scale = 1
+unit = "%"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 545; grid-connected discharge threshold"
+applicability = "unknown; battery configuration selector not written"
+
+[[register]]
+id = "battery_end_of_discharge"
+category = "battery_configuration"
+address = 0x104E
+count = 1
+data_type = "U16"
+scale = 1
+unit = "%"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 546; off-grid discharge threshold"
+applicability = "unknown; battery configuration selector not written"
+
+[[register]]
+id = "active_export_limit"
+category = "grid_export"
+address = 0x1106
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "%"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 2021 PDF remote control 0x1106; V1.22 sheet 3 row 612"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "active_import_limit"
+category = "grid_export"
+address = 0x1107
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "%"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 2021 PDF remote control 0x1107; V1.22 sheet 3 row 613"
+applicability = "unknown for both physical firmware generations"
+
+[[register]]
+id = "power_factor_setpoint"
+category = "reactive_power"
+address = 0x1109
+count = 1
+data_type = "I16"
+scale = 0.01
+unit = "p.u."
+access = "RW"
+function_code = 3
+source = "SOFAR G3 2021 PDF remote control 0x1109; V1.22 sheet 3 row 615"
+applicability = "unknown for both physical firmware generations"

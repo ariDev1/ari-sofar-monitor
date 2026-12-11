@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from .measurements import BlockResult, DecodedMeasurement, iso
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 class Store:
@@ -63,6 +63,9 @@ class Store:
         if current[0] == 4:
             self._migrate_v4_to_v5()
             current = (5,)
+        if current[0] == 5:
+            self._migrate_v5_to_v6()
+            current = (6,)
         if current[0] != SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported database schema version {current[0]}")
 
@@ -193,6 +196,81 @@ class Store:
         except Exception:
             self.db.rollback()
             raise
+
+    def _migrate_v5_to_v6(self):
+        """Only additive auxiliary tables; keep every electrical row untouched."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute("""CREATE TABLE auxiliary_snapshots(
+              snapshot_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, kind TEXT NOT NULL,
+              started_at TEXT NOT NULL, completed_at TEXT,
+              catalogue_id TEXT NOT NULL, catalogue_version TEXT NOT NULL,
+              decoder_version TEXT NOT NULL, compatibility_status TEXT NOT NULL)""")
+            self.db.execute("""CREATE TABLE auxiliary_blocks(
+              block_id INTEGER PRIMARY KEY,
+              snapshot_id TEXT NOT NULL REFERENCES auxiliary_snapshots(snapshot_id),
+              parameter_id TEXT NOT NULL, start_address INTEGER NOT NULL,
+              register_count INTEGER NOT NULL, request_started_at TEXT NOT NULL,
+              response_received_at TEXT, latency_ms REAL, outcome TEXT NOT NULL,
+              error TEXT, raw_words_json TEXT, decode_outcome TEXT NOT NULL DEFAULT 'not_run',
+              decode_error TEXT, storage_outcome TEXT NOT NULL DEFAULT 'success',
+              storage_error TEXT)""")
+            self.db.execute("""CREATE TABLE auxiliary_values(
+              value_id INTEGER PRIMARY KEY,
+              block_id INTEGER NOT NULL UNIQUE REFERENCES auxiliary_blocks(block_id),
+              value_json TEXT NOT NULL, unit TEXT NOT NULL,
+              interpretation TEXT, semantic_status TEXT NOT NULL,
+              definition_source TEXT NOT NULL, decoder_version TEXT NOT NULL)""")
+            self.db.execute("""CREATE INDEX auxiliary_device_history
+              ON auxiliary_snapshots(device_id,kind,started_at,snapshot_id)""")
+            self.db.execute("UPDATE schema_info SET version=6")
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def begin_auxiliary(self, snapshot_id, device_id, kind, started_at,
+                        catalogue_id, catalogue_version, decoder_version,
+                        compatibility_status="unknown_firmware_applicability"):
+        self.db.execute("""INSERT INTO auxiliary_snapshots(
+          snapshot_id,device_id,kind,started_at,catalogue_id,catalogue_version,
+          decoder_version,compatibility_status) VALUES(?,?,?,?,?,?,?,?)""",
+          (snapshot_id, device_id, kind, started_at, catalogue_id, catalogue_version,
+           decoder_version, compatibility_status))
+        self.db.commit()
+
+    def add_auxiliary_block(self, snapshot_id, parameter_id, block: BlockResult):
+        """Commit full received words before attempting any interpretation."""
+        cursor = self.db.execute("""INSERT INTO auxiliary_blocks(
+          snapshot_id,parameter_id,start_address,register_count,request_started_at,
+          response_received_at,latency_ms,outcome,error,raw_words_json)
+          VALUES(?,?,?,?,?,?,?,?,?,?)""",
+          (snapshot_id, parameter_id, block.address, block.count,
+           iso(block.request_started_at), iso(block.response_received_at),
+           block.latency_ms, block.outcome, block.error,
+           json.dumps(block.raw) if block.raw is not None else None))
+        self.db.commit()
+        return cursor.lastrowid
+
+    def add_auxiliary_value(self, block_id, value, unit, interpretation,
+                            semantic_status, definition_source, decoder_version):
+        try:
+            self.db.execute("""INSERT INTO auxiliary_values(
+              block_id,value_json,unit,interpretation,semantic_status,
+              definition_source,decoder_version) VALUES(?,?,?,?,?,?,?)""",
+              (block_id, json.dumps(value), unit, interpretation, semantic_status,
+               definition_source, decoder_version))
+            self.db.execute("""UPDATE auxiliary_blocks SET decode_outcome='success'
+              WHERE block_id=?""", (block_id,))
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def finish_auxiliary(self, snapshot_id, completed_at):
+        self.db.execute("UPDATE auxiliary_snapshots SET completed_at=? WHERE snapshot_id=?",
+                        (completed_at, snapshot_id))
+        self.db.commit()
 
     def begin_cycle(self, cycle_id: str, device_id: str, started_at: str,
                     catalogue_id: str, catalogue_version: str, decoder_version: str,

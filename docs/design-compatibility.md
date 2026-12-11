@@ -1,4 +1,6 @@
-# Emonio Viewer design compatibility — v0.2.1
+# Emonio Viewer design compatibility — v0.2.1 baseline, v0.3.0 research additions
+
+**v0.3.0 research additions:** SETTINGS and ENERGY use the existing right-side native-JavaScript utility drawer and dark instrumentation typography; the accepted phase/PV/battery chart grid is unchanged. Read-only data retrieval is explicit, and the settings comparison remains neutral when definition/firmware semantics are unverified. Serial identifiers are withheld from the DEVICE/SETTINGS views even though they remain in local evidence. No new external assets or reference code were copied. Synthetic browser regressions and private checks at 1366×768 and 1920×1080 showed no page errors; formal visual acceptance of the v0.3.0 milestone is still pending.
 
 Pinned reference: `ari-emonio-viewer` commit `a0c19118f5a83fb61c559c1470b6aeb0950f058e` (v0.4.14 Candidate). A separate, unmodified checkout was inspected, including `frontend/index.html`, the listed CSS and JS modules, backend aiohttp/WebSocket sources, launcher, tests, README, LICENSE and `ari-emonio-viewer_v047.png`. The reference `AGENTS.md` does not exist.
 

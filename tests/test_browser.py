@@ -1,7 +1,8 @@
 """Optional real-browser integrity checks; no device access or Node build required."""
 import asyncio
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 import threading
 
@@ -11,6 +12,7 @@ from aiohttp import web
 from ari_sofar.acquisition import acquire_cycle
 from ari_sofar.catalogue import load_catalogue
 from ari_sofar.devices import get_device, load_settings, Settings
+from ari_sofar.measurements import BlockResult
 from ari_sofar.storage import Store
 from ari_sofar.web.application import create_app
 
@@ -36,6 +38,31 @@ def browser_service(tmp_path):
     store = Store(database)
     for device, raw in ((first, 65534), (first, 65534), (second, 2)):
         acquire_cycle(device, Transport(raw), cat, store)
+    base_time = datetime.now(timezone.utc)
+    for index, raw in enumerate((75, 76), start=1):
+        when = base_time + timedelta(minutes=index)
+        snapshot_id = f"synthetic-counter-{index}"
+        store.begin_auxiliary(snapshot_id, first.id, "counters", when.isoformat(),
+                              "candidate", "0.3.0", "synthetic-decoder")
+        block_id = store.add_auxiliary_block(
+            snapshot_id, "battery_charge_daily",
+            BlockResult("battery_charge_daily", 0x0694, 2, when, when, 1,
+                        (0, raw), "success"))
+        store.add_auxiliary_value(
+            block_id, float(Decimal(raw) * Decimal("0.01")), "kWh", None,
+            "documented_unverified", "synthetic shared definition",
+            "synthetic-decoder")
+        if index == 2:
+            serial_words = (0x5359, 0x4E54, 0x4845, 0x5449, 0x434F, 0x4E4C, 0x5931)
+            serial_id = store.add_auxiliary_block(
+                snapshot_id, "inverter_serial_14",
+                BlockResult("inverter_serial_14", 0x0445, 7, when, when, 1,
+                            serial_words, "success"))
+            store.add_auxiliary_value(
+                serial_id, "SYNTHETICONLY1", "identifier", None,
+                "documented_unverified", "synthetic serial definition",
+                "synthetic-decoder")
+        store.finish_auxiliary(snapshot_id, when.isoformat())
     store.close()
     app = create_app(Settings(str(database), "", (first, second)),
                      {first.id: cat, second.id: cat}, database, start_workers=False)
@@ -114,6 +141,41 @@ def test_browser_multiple_tabs_do_not_start_workers(browser_service):
             assert page.locator("#acquisition-state").inner_text() == "NOT RUNNING"
         for page in pages:
             page.close()
+        browser.close()
+
+
+def test_browser_auxiliary_drawers_remain_read_only_without_snapshots(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1366, "height": 768})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(browser_service)
+        page.locator("[data-open=settings]").click()
+        page.locator("#settings-body").get_by_text("NOT A PHYSICAL REFRESH").wait_for()
+        page.locator("#settings-compare").click()
+        page.locator("[data-drawer=settings] .comparison-table").wait_for()
+        page.locator("#settings-filter").select_option("different")
+        page.locator("#settings-refresh").click()
+        assert "SYNTHETICONLY1" not in page.locator("#settings-body").inner_text()
+        assert page.locator("#acquisition-state").inner_text() == "NOT RUNNING"
+        page.locator("[data-drawer=settings] [data-close]").click()
+        page.locator("[data-open=energy-counters]").click()
+        page.locator("#energy-counters-body").get_by_text("NOT A PHYSICAL REFRESH").wait_for()
+        page.locator("#energy-refresh").click()
+        increment = page.locator("#energy-counters-body .aux-increment").first
+        increment.get_by_text("COUNTER INTERVAL").wait_for()
+        text = increment.inner_text()
+        assert "0.01" in text
+        assert "observed_increment_semantics_unverified" in text
+        assert page.locator("#acquisition-state").inner_text() == "NOT RUNNING"
+        page.locator("[data-drawer=energy-counters] [data-close]").click()
+        page.locator("[data-open=device]").click()
+        page.locator("#device-body").get_by_text("SERIAL EVIDENCE WITHHELD").wait_for()
+        assert "SYNTHETICONLY1" not in page.locator("#device-body").inner_text()
+        assert not errors
+        page.close()
         browser.close()
 
 

@@ -19,3 +19,10 @@ export const energy = (id, channel, start, end) => get(
   `${path(id)}/energy?${new URLSearchParams({channel, start, end})}`);
 export const series = (id, channel, start, end, limit = 1200, cursor = {}, signal) => get(
   `${path(id)}/history/series?${new URLSearchParams({channel, start, end, limit, ...cursor})}`, signal);
+export const auxiliarySnapshots = id => get(`${path(id)}/auxiliary/snapshots`);
+export const auxiliarySnapshot = (id, snapshotId) => get(
+  `${path(id)}/auxiliary/snapshots/${encodeURIComponent(snapshotId)}`);
+export const auxiliaryComparison = () => get("/api/v1/auxiliary/comparison");
+export const auxiliaryCounterIncrements = (id, start, end) => get(
+  `${path(id)}/auxiliary/counter-increments?${new URLSearchParams({
+    start_snapshot: start, end_snapshot: end})}`);
