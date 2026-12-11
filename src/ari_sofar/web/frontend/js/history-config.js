@@ -39,28 +39,32 @@ export function channelFor(group, location, field, phase) {
   return null;
 }
 export function seriesFor(group, location, field, available) {
-  return PHASES.map(phase => ({phase, channel: channelFor(group, location, field, phase)}))
-    .filter(s => s.channel && (available.has(s.channel) ||
-      (s.channel.startsWith("inverter_apparent_power_") &&
-        available.has(`ac_voltage_${s.phase}`) &&
-        available.has(`inverter_current_${s.phase}`)) ||
-      (s.channel.startsWith("inverter_calculated_pf_") &&
-        available.has(`inverter_active_power_${s.phase}`) &&
-        available.has(`inverter_current_${s.phase}`) &&
-        available.has(`ac_voltage_${s.phase}`)) ||
-      (s.channel.startsWith("inverter_non_active_power_") &&
-        available.has(`inverter_active_power_${s.phase}`) &&
-        available.has(`inverter_current_${s.phase}`) &&
-        available.has(`ac_voltage_${s.phase}`)) ||
-      (s.channel.startsWith("pcc_") &&
-        (available.has(s.channel) ||
-         (s.channel.startsWith("pcc_apparent_power") &&
-          available.has(`pcc_current_${s.phase.replace(/pcc_/, "")}`) ||
-          available.has(`pcc_active_power_${s.phase.replace(/pcc_/, "")}`)) ||
-         (s.channel.startsWith("pcc_power_factor") &&
-          available.has(`pcc_active_power_${s.phase.replace(/pcc_/, "")}`)) ||
-         (s.channel.startsWith("pcc_non_active_power") &&
-          available.has(`pcc_active_power_${s.phase.replace(/pcc_/, "")}`))))) ||
-      (s.channel === "pv_interface_combined_power" &&
-        available.has("pv1_power") && available.has("pv2_power"))));
+  return PHASES
+    .map(phase => ({
+      phase,
+      channel: channelFor(group, location, field, phase)
+    }))
+    .filter(({ phase, channel }) => {
+      if (!channel) return false;
+      if (available.has(channel)) return true;
+
+      const hasU = available.has(`ac_voltage_${phase}`);
+      const hasI = available.has(`inverter_current_${phase}`);
+      const hasP = available.has(`inverter_active_power_${phase}`);
+
+      if (channel === `inverter_apparent_power_${phase}`)
+        return hasU && hasI;
+
+      if (channel === `inverter_calculated_pf_${phase}`)
+        return hasU && hasI && hasP;
+
+      if (channel === `inverter_non_active_power_${phase}`)
+        return hasU && hasI && hasP;
+
+      if (channel === "pv_interface_combined_power")
+        return available.has("pv1_power") &&
+               available.has("pv2_power");
+
+      return false;
+    });
 }
