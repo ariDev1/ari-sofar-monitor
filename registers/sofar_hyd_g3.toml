@@ -2,6 +2,10 @@ catalogue_id = "sofar_hyd_g3"
 version = "0.1.0"
 description = "Initial candidate G3 register definitions; accessibility is hardware-evidenced only for documented tested blocks."
 
+[compatibility]
+models = ["*"]
+firmware = ["*"]
+
 [[register]]
 id="ac_frequency"
 address=0x0484

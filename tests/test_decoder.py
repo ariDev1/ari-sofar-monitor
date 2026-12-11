@@ -17,6 +17,8 @@ def test_required_vectors(raw, data_type, scale, expected):
 def test_u32_word_order():
     assert decode_words([1, 2], "U32") == 65538
     assert decode_words([1, 2], "U32", word_order="low_first") == 131073
+    with pytest.raises(ValueError, match="word order"):
+        decode_words([1, 2], "U32", word_order="reverse")
 
 
 def test_missing_is_not_zero():

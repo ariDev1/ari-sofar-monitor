@@ -14,3 +14,13 @@ def test_unknown_device():
     settings = load_settings(Path(__file__).parents[1] / "config.example.toml")
     with pytest.raises(KeyError):
         get_device(settings, "missing")
+
+
+def test_duplicate_configured_endpoint_is_rejected(tmp_path):
+    source = (Path(__file__).parents[1] / "config.example.toml").read_text()
+    # Give both configured entries a real endpoint rather than the placeholder.
+    source = source.replace('address = "SET_LOCALLY"', 'address = "192.0.2.10"')
+    config = tmp_path / "duplicate.toml"
+    config.write_text(source)
+    with pytest.raises(ValueError, match="Duplicate logger endpoint"):
+        load_settings(config)

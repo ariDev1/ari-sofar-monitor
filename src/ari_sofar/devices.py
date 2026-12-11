@@ -39,6 +39,19 @@ def load_settings(path: str | Path) -> Settings:
         raise ValueError("Device IDs must be unique")
     if any(device.poll_interval <= 0 for device in devices):
         raise ValueError("Polling interval must be greater than zero")
+    identities = {}
+    endpoints = {}
+    for device in devices:
+        identity = device.logger_serial
+        endpoint = (device.address, device.port, device.slave_id)
+        if identity in identities and identities[identity] != (device.address, device.port):
+            raise ValueError(f"Duplicate logger identity configured for {device.id}")
+        if endpoint in endpoints and endpoints[endpoint] != identity:
+            raise ValueError(f"Duplicate logger endpoint configured for {device.id}")
+        if endpoint in endpoints and device.address != "SET_LOCALLY":
+            raise ValueError(f"Duplicate logger endpoint configured for {device.id}")
+        identities[identity] = (device.address, device.port)
+        endpoints[endpoint] = identity
     return Settings(data.get("database", "ari-sofar.sqlite"),
                     data.get("catalogue", "registers/sofar_hyd_g3.toml"), devices)
 

@@ -2,7 +2,7 @@
 from .catalogue import Catalogue, RegisterDefinition
 from .measurements import DecodedMeasurement
 
-DECODER_VERSION = "ari-sofar-decoder/0.1.0"
+DECODER_VERSION = "ari-sofar-decoder/0.1.1"
 
 
 def decode_words(raw: tuple[int, ...] | list[int], data_type: str,
@@ -12,6 +12,10 @@ def decode_words(raw: tuple[int, ...] | list[int], data_type: str,
     words = tuple(raw)
     if any(not isinstance(word, int) or not 0 <= word <= 65535 for word in words):
         raise ValueError("Raw register values must be unsigned 16-bit integers")
+    if word_order not in ("high_first", "low_first"):
+        raise ValueError(f"Unsupported word order: {word_order}")
+    if not isinstance(scale, (int, float)) or not __import__("math").isfinite(scale) or scale <= 0:
+        raise ValueError("Scale must be finite and strictly positive")
     if data_type in ("U16", "I16"):
         if len(words) != 1:
             raise ValueError(f"{data_type} requires exactly one register")

@@ -19,4 +19,4 @@ def test_unconfigured_device_fails_without_retry(tmp_path, capsys):
     result = main(["--config", str(config_path), "acquire", "--device",
                    "inverter_lab", "--once"])
     assert result == 2
-    assert "SET_LOCALLY" in capsys.readouterr().err
+    assert "reachable logger address" in capsys.readouterr().err

@@ -1,5 +1,7 @@
 """Optional calculations kept separate from measured quantities."""
 from datetime import datetime
+from dataclasses import dataclass
+from datetime import timedelta
 from typing import Iterable
 
 
@@ -22,7 +24,7 @@ def apparent_power_va(voltage_v: float, current_a: float, *,
 
 
 def signed_power_factor(active_power_w: float, apparent_power_va_value: float) -> float | None:
-    """Return P/S for positive S, preserving the active-power sign."""
+    """Return P/S for positive S; preserve unexpected magnitudes without clamping."""
     if apparent_power_va_value <= 0:
         return None
     return active_power_w / apparent_power_va_value
@@ -33,15 +35,81 @@ def pv_interface_total_power(power_values_w: Iterable[float]) -> float:
     return sum(power_values_w)
 
 
-def signed_energy_kwh(samples: Iterable[tuple[datetime, float]]) -> float | None:
-    """Trapezoidally integrate signed power samples using actual elapsed seconds."""
+@dataclass(frozen=True)
+class EnergyIntegration:
+    positive_kwh: float
+    negative_kwh: float
+    net_kwh: float
+    coverage_seconds: float
+    total_seconds: float
+    coverage_fraction: float | None
+    missing_intervals: tuple[tuple[datetime, datetime], ...]
+    max_interval: timedelta
+
+
+@dataclass(frozen=True)
+class PowerFactorAssessment:
+    value: float | None
+    assumption: str
+    outside_unit_interval: bool
+
+
+def assess_signed_power_factor(active_power_w: float,
+                               apparent_power_va_value: float) -> PowerFactorAssessment:
+    """Assess P/S without clamping; |P/S|>1 is preserved and explicitly flagged."""
+    assumption = "P and S are co-located and time-aligned; apparent power is positive"
+    value = (active_power_w / apparent_power_va_value
+             if apparent_power_va_value > 0 else None)
+    return PowerFactorAssessment(value, assumption,
+                                 value is not None and abs(value) > 1)
+
+
+def integrate_signed_energy(samples: Iterable[tuple[datetime, float]], *,
+                            max_interval: timedelta) -> EnergyIntegration | None:
+    """Integrate only adjacent observations no farther apart than max_interval.
+
+    Linear interpolation is an explicit assumption within covered intervals. Zero
+    crossings split positive and negative energy exactly; acquired powers are untouched.
+    """
+    if max_interval <= timedelta(0):
+        raise ValueError("max_interval must be strictly positive")
     points = list(samples)
     if len(points) < 2:
         return None
-    energy = 0.0
+    positive = negative = covered = total = 0.0
+    missing = []
     for (t0, p0), (t1, p1) in zip(points, points[1:]):
         seconds = (t1 - t0).total_seconds()
         if seconds < 0:
             raise ValueError("Sample timestamps must be nondecreasing")
-        energy += (p0 + p1) * 0.5 * seconds / 3_600_000
-    return energy
+        total += seconds
+        if seconds == 0:
+            continue
+        if t1 - t0 > max_interval:
+            missing.append((t0, t1))
+            continue
+        covered += seconds
+        if p0 >= 0 and p1 >= 0:
+            positive += (p0 + p1) * 0.5 * seconds / 3_600_000
+        elif p0 <= 0 and p1 <= 0:
+            negative += (p0 + p1) * 0.5 * seconds / 3_600_000
+        else:
+            # The zero-crossing time is linear in measured endpoint values.
+            frac = abs(p0) / (abs(p0) + abs(p1))
+            first_seconds = seconds * frac
+            second_seconds = seconds - first_seconds
+            if p0 > 0:
+                positive += 0.5 * p0 * first_seconds / 3_600_000
+                negative -= 0.5 * abs(p1) * second_seconds / 3_600_000
+            else:
+                negative -= 0.5 * abs(p0) * first_seconds / 3_600_000
+                positive += 0.5 * p1 * second_seconds / 3_600_000
+    return EnergyIntegration(positive, negative, positive + negative, covered, total,
+                            covered / total if total else None, tuple(missing), max_interval)
+
+
+def signed_energy_kwh(samples: Iterable[tuple[datetime, float]], *,
+                      max_interval: timedelta = timedelta(seconds=2)) -> float | None:
+    """Compatibility helper returning net kWh with an explicit default gap limit."""
+    result = integrate_signed_energy(samples, max_interval=max_interval)
+    return result.net_kwh if result else None

@@ -15,6 +15,10 @@ class BlockResult:
     raw: tuple[int, ...] | None
     outcome: str
     error: str | None = None
+    decoding_outcome: str = "not_run"
+    storage_outcome: str = "not_attempted"
+    decoding_error: str | None = None
+    storage_error: str | None = None
 
 
 @dataclass(frozen=True)

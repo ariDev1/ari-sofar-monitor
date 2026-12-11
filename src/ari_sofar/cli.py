@@ -1,14 +1,12 @@
-"""Command-line entry point."""
+"""Command-line entry point for read-only acquisition and evidence export."""
 import argparse
-import csv
 import os
 from pathlib import Path
 import sys
 import threading
-from datetime import datetime, timezone
 
 from . import __version__
-from .acquisition import acquire_cycle, run_worker
+from .acquisition import run_worker
 from .catalogue import load_catalogue
 from .decoder import decode_block
 from .devices import get_device, load_settings
@@ -22,6 +20,29 @@ def _transport(device):
     if device.address == "SET_LOCALLY":
         raise ValueError(f"Set a reachable logger address for {device.id} in your local config.toml")
     return SolarmanV5Transport(device.address, device.logger_serial, device.port, device.slave_id)
+
+
+def _load_device_catalogue(settings, device, config_path):
+    candidates = [
+        Path(config_path).parent / "registers" / f"{device.catalogue}.toml",
+        Path("registers") / f"{device.catalogue}.toml",
+    ]
+    if settings.catalogue_path:
+        candidates.extend((Path(config_path).parent / settings.catalogue_path,
+                           Path(settings.catalogue_path)))
+    catalogue = None
+    for path in dict.fromkeys(candidates):
+        if path.exists():
+            candidate = load_catalogue(path)
+            if candidate.id == device.catalogue:
+                catalogue = candidate
+                break
+    if catalogue is None:
+        raise ValueError(f"{device.id}: catalogue {device.catalogue!r} is missing or has a different identity")
+    compatible, status = catalogue.compatibility(device.model, device.firmware)
+    if not compatible:
+        raise ValueError(f"{device.id}: {status}")
+    return catalogue
 
 
 def parser():
@@ -45,58 +66,72 @@ def parser():
     export = commands.add_parser("export")
     export.add_argument("--device", required=True)
     export.add_argument("--output")
+    export.add_argument("--raw", action="store_true", help="Export raw blocks rather than decoded measurements")
+    export.add_argument("--format", choices=("csv", "jsonl"), default="csv")
     return root
 
 
-def _print_cycle(cycle_id, blocks, overrun, raw=False):
-    print(f"cycle {cycle_id}" + (" [overrun]" if overrun else ""))
+def _display_number(value):
+    return format(value, ".12g")
+
+
+def _print_cycle(device, catalogue, cycle_id, blocks, overrun, raw=False, **errors):
+    if cycle_id:
+        print(f"{device.id} cycle {cycle_id}" + (" [overrun]" if overrun else ""))
     for block in blocks:
         if block.outcome != "success":
             print(f"  {block.name}: COMMUNICATION ERROR: {block.error}")
             continue
-        decoded = decode_block(_PRINT_CATALOGUE, block.address, block.raw or ())
-        if decoded:
-            print(f"  {block.name} ({block.latency_ms:.1f} ms)")
-            for value in decoded:
-                print(f"    {value.measurement_id}: {_display_number(value.value)} {value.unit} "
-                      f"[{value.semantic_status}]")
+        print(f"  {block.name} ({block.latency_ms:.1f} ms)")
+        if block.decoding_outcome == "error":
+            print(f"    DECODING ERROR: {block.decoding_error}")
+        else:
+            try:
+                for value in decode_block(catalogue, block.address, block.raw or ()):
+                    print(f"    {value.measurement_id}: {_display_number(value.value)} {value.unit} "
+                          f"[{value.semantic_status}]")
+            except Exception as exc:
+                print(f"    DECODING ERROR: {type(exc).__name__}: {exc}")
+        if block.storage_outcome == "error":
+            print(f"    STORAGE ERROR: {block.storage_error}")
         if raw:
             print(f"    raw @0x{block.address:04X}: {list(block.raw or ())}")
-
-
-_PRINT_CATALOGUE = None
-
-
-def _display_number(value):
-    """Render scaled register values without exposing binary-float representation noise."""
-    return format(value, ".12g")
+    for key, error in errors.items():
+        print(f"{device.id}: {key.replace('_', ' ')}: {error}", file=sys.stderr)
 
 
 def main(argv=None):
-    global _PRINT_CATALOGUE
     args = parser().parse_args(argv)
+    store = None
     try:
         settings = load_settings(args.config)
-        catalogue_path = Path(args.config).parent / settings.catalogue_path
-        if not catalogue_path.exists():
-            catalogue_path = Path(settings.catalogue_path)
-        catalogue = load_catalogue(catalogue_path)
-        _PRINT_CATALOGUE = catalogue
         if args.command == "devices":
             if args.devices_command == "list":
                 for d in settings.devices:
-                    print(f"{d.id}\t{d.name}\t{'enabled' if d.enabled else 'disabled'}\t{d.address}")
+                    try:
+                        catalogue = _load_device_catalogue(settings, d, args.config)
+                        _, validation = catalogue.compatibility(d.model, d.firmware)
+                        catalogue_label = f"{catalogue.id}@{catalogue.version} [{validation}]"
+                    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                        catalogue_label = f"INVALID [{exc}]"
+                    print(f"{d.id}\t{d.name}\t{'enabled' if d.enabled else 'disabled'}\t"
+                          f"{d.address}\t{catalogue_label}")
                 return 0
             device = get_device(settings, args.device)
+            catalogue = _load_device_catalogue(settings, device, args.config)
             transport = _transport(device)
             try:
                 values = transport.read_holding_registers(0x0404, 1)
                 print(f"{device.id}: function 03 read 0x0404 returned {values}; "
-                      "operating-state semantics are not validated by connectivity alone")
+                      "operating-state semantics are provisional")
             finally:
                 transport.disconnect()
             return 0
         if args.command == "registers":
+            selected = settings.devices[0] if settings.devices else None
+            if not selected:
+                raise ValueError("No device is configured to select a catalogue")
+            catalogue = _load_device_catalogue(settings, selected, args.config)
             for d in catalogue.definitions:
                 print(f"0x{d.address:04X}\t{d.id}\t{d.data_type} x{d.count}\t"
                       f"{d.scale} {d.unit}\t{d.semantic_status}\t{d.sign_status}")
@@ -104,20 +139,29 @@ def main(argv=None):
             return 0
         store = Store(settings.database)
         if args.command == "status":
-            for row in store.status():
+            rows = store.status()
+            for row in rows:
                 print(f"{row[0]}: {row[1]} cycles; last started {row[2]}")
-            if not store.status():
+                for block, state in store.freshness(row[0]).items():
+                    print(f"  {block}: {state}")
+            if not rows:
                 print("No acquisition cycles stored.")
-            store.close()
             return 0
         if args.command == "export":
             output = open(args.output, "w", newline="", encoding="utf-8") if args.output else sys.stdout
             try:
-                store.export_csv(args.device, output)
+                if args.raw:
+                    if args.format == "jsonl":
+                        store.export_raw_jsonl(args.device, output)
+                    else:
+                        store.export_raw_csv(args.device, output)
+                else:
+                    if args.format != "csv":
+                        raise ValueError("Decoded measurement export currently supports CSV only")
+                    store.export_csv(args.device, output)
             finally:
                 if args.output:
                     output.close()
-                store.close()
             return 0
         if args.command == "acquire":
             if args.cycles is not None and args.cycles <= 0:
@@ -130,81 +174,63 @@ def main(argv=None):
                         [d for d in settings.devices if d.enabled] if args.all or not args.device else [])
             if not selected:
                 raise ValueError("Select --device or --all; --all uses enabled devices only")
-            for device in selected:
-                if not device.address or device.address == "SET_LOCALLY":
-                    raise ValueError(
-                        f"Set a reachable logger address for {device.id} in {args.config} "
-                        "(the example configuration uses SET_LOCALLY)."
-                    )
             count = 1 if args.once else args.cycles
-            if len(selected) == 1:
-                device = selected[0]
-                transport = None
+            prepared = []
+            errors = []
+            for device in selected:
                 try:
-                    done = 0
-                    import time
-                    deadline = time.monotonic()
-                    reconnect_backoff = 1.0
-                    while count is None or done < count:
-                        if transport is None:
-                            try:
-                                transport = _transport(device)
-                            except Exception as exc:
-                                print(f"{device.id}: connection unavailable: {exc}", file=sys.stderr)
-                                wait = min(reconnect_backoff, 60.0)
-                                reconnect_backoff = min(reconnect_backoff * 2, 60.0)
-                                time.sleep(wait)
-                                continue
-                        cycle_id, blocks, overrun = acquire_cycle(device, transport, catalogue, store)
-                        _print_cycle(cycle_id, blocks, overrun, args.raw)
-                        done += 1
-                        if any(block.outcome == "success" for block in blocks):
-                            reconnect_backoff = 1.0
-                        else:
-                            transport.disconnect()
-                            transport = None
-                            reconnect_backoff = min(reconnect_backoff * 2, 60.0)
-                        if count is None or done < count:
-                            deadline += device.poll_interval
-                            delay = deadline - time.monotonic()
-                            if delay > 0:
-                                time.sleep(delay)
-                            else:
-                                deadline = time.monotonic()
-                            if transport is None:
-                                time.sleep(min(reconnect_backoff, 60.0))
-                finally:
-                    if transport is not None:
-                        transport.disconnect()
-            else:
-                threads = []
-                stop = threading.Event()
-                for device in selected:
-                    worker_store = Store(settings.database)
-                    def work(d=device, s=worker_store):
-                        try:
-                            run_worker(d, _transport, catalogue, s, count, stop)
-                        finally:
-                            s.close()
-                    thread = threading.Thread(target=work, daemon=True)
-                    threads.append(thread)
-                    thread.start()
+                    if not device.address or device.address == "SET_LOCALLY":
+                        raise ValueError(f"Set a reachable logger address for {device.id} in {args.config}")
+                    prepared.append((device, _load_device_catalogue(settings, device, args.config)))
+                except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                    errors.append(exc)
+                    print(f"{device.id}: configuration error: {exc}", file=sys.stderr)
+            if not prepared:
+                return 2
+            stop = threading.Event()
+            threads = []
+            had_errors = [bool(errors)]
+            def execute(device, catalogue, worker_store):
+                def report(cycle, blocks, overrun, **kw):
+                    _print_cycle(device, catalogue, cycle, blocks, overrun, args.raw, **kw)
+                    if kw or any(b.outcome != "success" or b.decoding_outcome == "error"
+                                 or b.storage_outcome == "error" for b in blocks):
+                        had_errors[0] = True
                 try:
-                    for thread in threads:
-                        thread.join()
-                except KeyboardInterrupt:
-                    stop.set()
-                    for thread in threads:
-                        thread.join()
-                    print("Graceful shutdown requested.", file=sys.stderr)
-            store.close()
-            return 0
+                    run_worker(device, _transport, catalogue, worker_store, count, stop, report)
+                except Exception as exc:
+                    had_errors[0] = True
+                    print(f"{device.id}: acquisition/storage error: {type(exc).__name__}: {exc}",
+                          file=sys.stderr)
+            for device, catalogue in prepared:
+                # Independent connections may safely share one WAL SQLite database.
+                worker_store = Store(settings.database)
+                thread = threading.Thread(target=execute,
+                    args=(device, catalogue, worker_store), name=f"acquire-{device.id}")
+                threads.append((thread, worker_store))
+                thread.start()
+            try:
+                for thread, _ in threads:
+                    thread.join()
+            except KeyboardInterrupt:
+                stop.set()
+                for thread, _ in threads:
+                    thread.join()
+                print("Graceful shutdown requested.", file=sys.stderr)
+                return 130
+            finally:
+                for _, worker_store in threads:
+                    worker_store.close()
+            return 2 if had_errors[0] else 0
     except KeyboardInterrupt:
         print("Acquisition stopped.", file=sys.stderr)
         return 130
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         print(f"ari-sofar: {exc}", file=sys.stderr)
         return 2
+    finally:
+        if store is not None:
+            store.close()
     return 0
 
 
