@@ -100,6 +100,24 @@ def test_browser_signed_samples_drawers_device_isolation_and_pause(browser_servi
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(browser_service)
         page.locator("#history-count").get_by_text("8 / 8").wait_for()
+        layout = page.evaluate("""() => {
+          const panel = document.querySelector('.quadrant-panel');
+          const plot = document.querySelector('#pq-plot').getBoundingClientRect();
+          const readout = document.querySelector('#pq-calculations').getBoundingClientRect();
+          const older = document.querySelector('#history-older').getBoundingClientRect();
+          const nav = document.querySelector('.history-navigation').getBoundingClientRect();
+          return {
+            overflow: panel.scrollHeight - panel.clientHeight,
+            plotHeight: plot.height,
+            readoutBelowPlot: readout.top >= plot.bottom - 1,
+            readoutInsidePanel: readout.bottom <= panel.getBoundingClientRect().bottom + 1,
+            olderInNav: older.top >= nav.top && older.bottom <= nav.bottom + 1
+          };
+        }""")
+        assert layout["overflow"] <= 1, layout
+        assert layout["plotHeight"] >= 260, layout
+        assert layout["readoutBelowPlot"] and layout["readoutInsidePanel"], layout
+        assert layout["olderInNav"], layout
         assert page.locator("[data-phase=l1] [data-channel=inverter_active_power_l1] strong").inner_text() == "-20"
         assert page.locator("#history-plot circle[data-measurement-id]").count() == 8
         assert {page.locator("#history-plot circle[data-series]").nth(i).get_attribute("data-series")
@@ -371,6 +389,16 @@ def test_quadrant_visual_states(browser_service, viewport):
         page.goto(browser_service)
         page.locator("#history-count").get_by_text("8 / 8").wait_for()
         from pathlib import Path
+        layout = page.evaluate("""() => {
+          const panel = document.querySelector('.quadrant-panel');
+          const readout = document.querySelector('#pq-calculations').getBoundingClientRect();
+          return {
+            overflow: panel.scrollHeight - panel.clientHeight,
+            visible: readout.bottom <= panel.getBoundingClientRect().bottom + 1,
+            plotHeight: document.querySelector('#pq-plot').getBoundingClientRect().height
+          };
+        }""")
+        assert layout["overflow"] <= 1 and layout["visible"] and layout["plotHeight"] >= 260, layout
         page.screenshot(path=str(Path("/tmp/opencode") /
                                  f"sofar-synthetic-{viewport[0]}-full.png"),
                         full_page=True)
@@ -454,4 +482,6 @@ def test_history_l3_negative_visible_without_changing_evidence(browser_service):
         assert values["count"] == 2
         assert all(49 <= y <= 222 for y in values["y"])
         assert all("-180 W" in label for label in values["labels"])
+        markers = page.locator("#history-plot circle[data-series=inverter_active_power_l3]")
+        assert all(markers.nth(i).get_attribute("fill") == "#ffd166" for i in range(2))
         browser.close()

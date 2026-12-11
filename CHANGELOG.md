@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.5 — graphical refinement
+- Keep the quadrant diagram and its selected-phase P/Q/S/N/PF/angle readout visible without an internal scrollbar; improve axis contrast and label size while preserving equal P/Q scaling and expandable evidence.
+- Identify the calculated angle as `atan2(reported Q, reported P)`, never a measured voltage-current phase angle.
+- Use compact solid discrete history markers with enlarged selection, concise phase legends and channel-ID tooltips; preserve gaps, timestamps, signed values and individual point identity.
+- Group history controls into stable context/quantity/phase and window/range/navigation rows; prioritize timestamp, selected quantity, phase values, location and communication validity in the inspector. Detailed provenance remains expandable.
+- Synthetic Playwright screenshots inspected at 1920×1080 and 1366×768; no live logger validation.
+
 ## 0.3.4 — visualization quality restoration
 - Restore a large centered four-quadrant coordinate system with equal P/Q scaling, single-phase selector, optional manual scale and concise location-specific engineering readout; move register and capability evidence behind an expandable section.
 - Show active-power-only geometry when signed Q is unavailable, without claiming a quadrant, angle or reactive zero. Suppress unsupported register values in the main measurement panel while retaining raw/decoded evidence in storage and tooltips.

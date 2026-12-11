@@ -7,9 +7,9 @@
 .total-panel { border-color: var(--border-strong); }
 .measurement-table { display: grid; grid-template-columns: 1fr 1fr; gap: 0 9px; padding: 4px 8px; }
 .measurement-row { display: grid; grid-template-columns: minmax(44px, 1fr) auto auto; align-items: baseline; gap: 3px; min-height: 21px; border-bottom: 1px solid #44566a45; }
-.measurement-row .label { color: var(--muted); font-size: .56rem; letter-spacing: .06em; white-space: nowrap; }
-.measurement-row strong { text-align: right; white-space: nowrap; font-family: var(--mono); font-size: .74rem; }
-.measurement-row .unit { min-width: 19px; color: var(--muted); font-size: .53rem; }
+.measurement-row .label { color: #a4bbcb; font-size: .63rem; letter-spacing: .04em; white-space: nowrap; }
+.measurement-row strong { text-align: right; white-space: nowrap; font-family: var(--mono); font-size: .82rem; }
+.measurement-row .unit { min-width: 19px; color: var(--muted); font-size: .60rem; }
 .measurement-row .uncertainty { color: var(--warning); cursor: help; font-size: .56rem; }
 .measurement-row.location-heading { grid-column: 1 / -1; min-height: 17px; color: var(--accent); border: 0; font-size: .55rem; font-weight: 800; letter-spacing: .08em; }
 .derived-values { display: grid; grid-template-columns: repeat(2, 1fr); gap: 2px 6px; padding: 5px 8px; border-top: 1px solid var(--border); font: .58rem var(--mono); }

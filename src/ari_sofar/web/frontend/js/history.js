@@ -250,10 +250,10 @@ export function renderPlot() {
   for (const s of state.series.filter(s => state.visible.has(s.phase))) {
     const segment = document.createElement("span");
     segment.style.color = COLORS[s.phase];
-    segment.textContent = `${s.phase.toUpperCase()} · ${s.channel}${s.channel.includes("calculated") ||
+    segment.textContent = `${s.phase.toUpperCase()}${s.channel.includes("calculated") ||
       s.channel.includes("combined") || s.channel === `inverter_apparent_power_${s.phase}` ||
-      s.channel.includes("non_active_power") ? " * CALC" :
-      s.channel.includes("candidate") ? " ? PROVISIONAL" : ""}`;
+      s.channel.includes("non_active_power") ? " *" : ""}`;
+    segment.title = `${s.channel} · ${s.channel.includes("candidate") ? "provisional definition" : "exact stored channel"}`;
     legend.append(segment);
     for (const failure of state.failures.get(s.channel)?.markers || []) {
       const fx = x(Date.parse(failure.at));
@@ -277,13 +277,13 @@ export function renderPlot() {
       if (point.value < minimum || point.value > maximum) outside++;
       const selected = state.selected && identity({...point, series_id: s.channel}) ===
         identity(state.selected);
-      // Concentric outlines keep coincident phase samples (notably L3 and
-      // TOTAL at zero) identifiable without shifting timestamps or values.
+      // Small solid points; slight radius differences expose coincident L3
+      // and TOTAL samples without changing timestamps or evidence values.
       const circle = node("circle", {cx: px, cy: py,
-        r: selected ? 6 : {l1: 3, l2: 4, l3: 5, total: 2.3}[s.phase],
-        fill: s.phase === "total" ? COLORS[s.phase] : "none",
+        r: selected ? 5 : {l1: 2.7, l2: 3, l3: 3.5, total: 2.5}[s.phase],
+        fill: COLORS[s.phase],
         opacity: point.capability_status === "unsupported" ? .35 : 1,
-        stroke: selected ? "#edf3f8" : COLORS[s.phase], "stroke-width": 1.5,
+        stroke: selected ? "#edf3f8" : "none", "stroke-width": 1.4,
         "data-measurement-id": point.measurement_id, "data-series": s.channel,
         "data-outside-range": actualY !== py,
         "data-capability": point.capability_status || "unknown"});
@@ -318,10 +318,8 @@ export async function select(item, pin = true) {
     if (color) { span.style.color = color; span.classList.add("sample-marker"); }
     summary.append(span);
   };
-  add("DEVICE", pinned.device_id);
   add("RESPONSE UTC", pinned.response_received_at);
-  add("QUANTITY", `${state.field}(t) · ${pinned.series_id}`);
-  add("LOCATION", pinned.location || "Historical definition unavailable");
+  add("MEASUREMENT", `${pinned.phase.toUpperCase()} ${state.field}(t) · ${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`);
   for (const phase of PHASES) {
     const channel = channelFor(state.group, state.location, state.field, phase);
     const row = byName.get(channel);
@@ -329,17 +327,13 @@ export async function select(item, pin = true) {
     add(phase.toUpperCase(), value ? `${formatValue(value.value, channel, value.unit)} ${value.unit}` : "—",
       COLORS[phase]);
   }
-  const prefix = `${state.location}_${state.field === "P" ? "active" : "reactive"}`;
-  if (state.group === "ac" && ["P", "Q"].includes(state.field)) {
-    for (const [suffix, title] of [["phase_sum", "Σ PHASES *"], ["difference", "Δ REPORT *"]]) {
-      const value = related.derived?.[`${prefix}_${suffix}`];
-      add(title, value ? `${formatValue(value.value, `${prefix}_${suffix}`, value.unit)} ${value.unit}` : "—");
-    }
-  }
-  add("QUALITY", `${exact.communication_outcome} · ${exact.semantic_status} · ${exact.sign_status} · capability ${exact.capability_status || "unknown"}`);
+  add("LOCATION", pinned.location || "Historical definition unavailable");
+  add("ACQUISITION", exact.communication_outcome);
   const details = element("sample-details"); details.replaceChildren();
   const values = {
     "MEASUREMENT ID": exact.measurement_id, DEVICE: exact.device_id, CYCLE: exact.cycle_id,
+    CAPABILITY: exact.capability_status || "unknown",
+    "SAME-CYCLE DERIVED": JSON.stringify(related.derived || {}),
     "RAW BLOCK": exact.block_id, CHANNEL: pinned.series_id, "SERIES ID": identity(pinned),
     "REGISTER": `0x${exact.raw_address.toString(16).toUpperCase()}`,
     "ORIGINAL WORDS": JSON.stringify(exact.raw_words),

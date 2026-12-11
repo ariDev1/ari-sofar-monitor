@@ -102,7 +102,9 @@ export function renderQuadrant(snapshot) {
     n?.assumption || "No co-located inverter calculation");
   readout(pf?.sources ? "PF · CALCULATED" : "PF · REPORTED",
     validPf ? validPf.value.toFixed(3) : "—");
-  readout("ANGLE", p && validQ ? `${(Math.atan2(q.value, p.value) * 180 / Math.PI).toFixed(1)}°` : "—");
+  readout("P/Q ANGLE · CALC", p && validQ ?
+    `${(Math.atan2(q.value, p.value) * 180 / Math.PI).toFixed(1)}°` : "—",
+    "Calculated atan2(reported Q, reported P); not a measured voltage-current phase angle");
   readout("QUADRANT", p && validQ && p.value !== 0 && q.value !== 0 ?
     `Q${p.value > 0 ? q.value > 0 ? 1 : 4 : q.value > 0 ? 2 : 3}` : "—");
 
