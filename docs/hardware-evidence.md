@@ -23,6 +23,21 @@ This proves read-only communication, local persistence, independent workers and 
 
 After the graphical service shut down, the existing CLI was also exercised with `acquire --all --once`. Each device stored one successful cycle with 54 original raw words and 42 decoded rows. This separate smoke test was **not** included in the 60-cycle service-run counts above.
 
+## v0.2.1 scientific-history acceptance — 2026-12-11
+
+The user confirmed that neither logger was being acquired from another workstation before this bounded local run. After **78 passing offline/browser tests** at the start of the run, `python tools/hardware_acceptance.py --config config.toml --cycles 60` ran the actual aiohttp service and both independent workers using existing private configuration and only read-only Modbus function 03. The script selected only newly persisted cycle IDs, without altering older evidence:
+
+| Device | Successful cycles | Successful requests | Original raw words | Decoded rows | Negative decoded rows | Overruns | Request latency min–max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `inverter_home` | 60/60 | 180/180 | 3,240 | 2,520 | 252 | 0 | 54.38–758.42 ms |
+| `inverter_lab` | 60/60 | 180/180 | 3,240 | 2,520 | 125 | 0 | 86.83–325.58 ms |
+
+Both runs reported **zero** provenance-word mismatches, missing timestamps, decoder errors, storage errors, failed requests and SQLite foreign-key violations; `integrity_check=ok`. Two Chromium tabs remained connected to the same service while acquisition continued. Browser interaction switched between devices and INVERTER AC/PCC, exercised P/Q phase and total history plus PV/battery history, pinned an exact stored sample, opened raw evidence and expanded the provenance inspector. Both device views reported RUNNING with 42 measurements from a completed cycle. Browser page errors: **zero**. Live screenshots are private `/tmp/opencode/sofar-v021-live-*.png` files, not committed. This verifies communications and persisted/displayed signed readings during the run, **not** the physical correctness of provisional sign/semantic definitions or the identity of the laboratory hardware.
+
+A separate bounded **15-cycle per inverter** local run verified browser selection over newly arriving cycles: one clicked measurement ID and its expanded evidence remained unchanged while the latest persisted cycle advanced, acquisition advanced again while the browser view was paused, and RETURN LIVE restored the rolling viewport. Both devices completed 15/15 successful cycles, 45/45 requests each, with 810 original raw words and 630 decoded rows per device; zero mismatches, errors, or overruns. This supplemental run is **not included** in the 60-cycle counts above. Final offline regression result: **82 passing tests**.
+
+With acquisition stopped, a read-only HTTP export spot-check against the operational database compared every line of a one-hour raw JSONL response with the shared CLI/web serializer: **identical** for 1,773 home blocks and 1,710 lab blocks, including catalogue-compatibility fields. Those export counts span pre-existing database evidence as well as this milestone's cycles; they are **not** additional acquisition counts. No private export was committed.
+
 ## v0.1.0 implementation validation
 
 On 2026-12-11, from the configured laboratory workstation:

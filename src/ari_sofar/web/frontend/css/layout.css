@@ -24,6 +24,8 @@
 .device-chips { display: flex; gap: 5px; flex-wrap: wrap; }
 .device-chips button { padding: 5px 7px; font-family: var(--mono); font-size: .56rem; }
 .device-chips button.active { border-color: var(--accent); }
+.device-configuration-error { padding: 5px 7px; color: var(--danger); border: 1px solid var(--danger); font: .56rem var(--mono); }
+#device-state, #quality-state { white-space: normal; overflow-wrap: anywhere; font-size: .56rem; }
 .strip-state { margin-left: auto; }
 .phase-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
 .dc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }

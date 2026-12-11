@@ -1,0 +1,43 @@
+// Independent SOFAR channel mapping; unavailable quantities are never synthesized.
+export const COLORS = Object.freeze({l1: "#70d7ff", l2: "#76e2a0",
+  l3: "#ffd166", total: "#ff8bd1"});
+export const PHASES = ["l1", "l2", "l3", "total"];
+export const FIELDS = Object.freeze({ac: ["P", "Q", "U", "I", "S", "PF", "f"],
+  pv: ["P", "U", "I"], battery: ["P", "U", "I", "SOC", "SOH", "TEMP"]});
+export function channelFor(group, location, field, phase) {
+  if (group === "ac") {
+    if (field === "f") return phase === "total" ? "ac_frequency" : null;
+    if (location === "pcc" && ["U", "S", "PF"].includes(field)) return null;
+    if (field === "U") return phase === "total" ? null : `ac_voltage_${phase}`;
+    if (field === "I") return phase === "total" ? null : `${location}_current_${phase}`;
+    if (field === "S") return phase === "total" ? null : `inverter_apparent_power_${phase}`;
+    if (field === "PF") return location === "inverter" ?
+      (phase === "total" ? "inverter_power_factor_total_candidate" :
+        `inverter_calculated_pf_${phase}`) : null;
+    return `${location}_${field === "P" ? "active" : "reactive"}_power_${phase}`;
+  }
+  if (group === "pv") {
+    if (phase === "total") return field === "P" ? "pv_interface_combined_power" : null;
+    if (phase === "l3") return null;
+    return `pv${phase === "l1" ? "1" : "2"}_${{P: "power", U: "voltage", I: "current"}[field]}`;
+  }
+  if (group === "battery") {
+    if (phase !== "total") return null;
+    return `battery1_${{P: "power", U: "voltage", I: "current",
+      SOC: "soc", SOH: "soh", TEMP: "temperature"}[field]}`;
+  }
+  return null;
+}
+export function seriesFor(group, location, field, available) {
+  return PHASES.map(phase => ({phase, channel: channelFor(group, location, field, phase)}))
+    .filter(s => s.channel && (available.has(s.channel) ||
+      (s.channel.startsWith("inverter_apparent_power_") &&
+        available.has(`ac_voltage_${s.phase}`) &&
+        available.has(`inverter_current_${s.phase}`)) ||
+      (s.channel.startsWith("inverter_calculated_pf_") &&
+        available.has(`inverter_active_power_${s.phase}`) &&
+        available.has(`inverter_current_${s.phase}`) &&
+        available.has(`ac_voltage_${s.phase}`)) ||
+      (s.channel === "pv_interface_combined_power" &&
+        available.has("pv1_power") && available.has("pv2_power"))));
+}

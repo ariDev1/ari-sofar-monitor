@@ -13,7 +13,7 @@
 <body>
 <main class="workstation">
   <header class="status-bar">
-    <div class="identity"><span class="eyebrow">ARI SOFAR MONITOR · v0.2.0</span><strong id="device-name">NO DEVICE</strong></div>
+    <div class="identity"><span class="eyebrow">ARI SOFAR MONITOR · v0.2.1</span><strong id="device-name">NO DEVICE</strong></div>
     <div class="status-items">
       <span>TARGET<strong id="target-address">—</strong></span>
       <span>TRANSPORT<strong id="transport">—</strong></span>
@@ -58,18 +58,24 @@
     <article class="science-panel history-panel">
       <div class="section-title history-title"><div><span class="eyebrow">EXACT STORED SAMPLES · UTC TIME BASE</span><h2>Measurement history</h2></div><strong id="history-mode">LIVE FOLLOW</strong></div>
       <div class="history-meta"><span>WINDOW<strong id="window-label">2 min</strong></span><span>VISIBLE / PAGE<strong id="history-count">0 / 0</strong></span><span>LAST SAMPLE<strong id="history-last">—</strong></span><span>RENDER<strong>DISCRETE ONLY</strong></span></div>
-      <div class="history-controls">
-        <select id="history-channel" aria-label="History measurement channel"></select>
-        <select id="history-window" aria-label="History window"><option value="30">30 s</option><option value="60">1 min</option><option value="120" selected>2 min</option><option value="300">5 min</option><option value="600">10 min</option><option value="900">15 min</option><option value="1800">30 min</option><option value="3600">60 min</option></select>
-        <button id="history-pause" type="button">PAUSE VIEW</button><button id="history-live" type="button">RETURN LIVE</button>
-        <button id="history-older" type="button" title="Previous bounded page">OLDER</button>
-      </div>
-      <div id="energy-meta" class="energy-meta" aria-label="Separate mathematical energy integration">ENERGY · SELECT A REPORTED ACTIVE-POWER CHANNEL</div>
+       <div class="history-controls">
+         <select id="history-group" aria-label="History measurement group"><option value="ac">AC</option><option value="pv">PV INTERFACE</option><option value="battery">BATTERY</option></select>
+         <select id="history-location" aria-label="Electrical measurement location"><option value="inverter">INVERTER AC</option><option value="pcc">PCC</option></select>
+         <div id="history-fields" class="history-field-buttons" aria-label="Electrical quantity"></div>
+         <div id="history-phases" class="history-phase-controls" aria-label="Phase visibility"></div>
+         <select id="history-window" aria-label="History window"><option value="30">30 s</option><option value="60">1 min</option><option value="120" selected>2 min</option><option value="300">5 min</option><option value="600">10 min</option><option value="900">15 min</option><option value="1800">30 min</option><option value="3600">60 min</option></select>
+         <label for="history-min">Y MIN</label><input id="history-min" type="number" step="any" placeholder="AUTO" aria-label="Manual vertical minimum">
+         <label for="history-max">Y MAX</label><input id="history-max" type="number" step="any" placeholder="AUTO" aria-label="Manual vertical maximum">
+         <button id="history-pause" type="button">PAUSE VIEW</button><button id="history-live" type="button">RETURN LIVE</button>
+         <button id="history-older" type="button" title="Previous bounded page">OLDER</button>
+       </div>
+       <div id="energy-meta" class="energy-meta" aria-label="Separate mathematical energy integration">ENERGY · SELECT P(t)</div>
       <div class="history-workspace">
-        <div class="chart-wrap"><div class="chart-heading"><strong id="chart-title">P(t)</strong><span id="chart-scale">EXACT TIMESTAMPS · NO INTERPOLATION</span></div><svg id="history-plot" viewBox="0 0 760 270" tabindex="0" role="img" aria-label="Exact persisted measurement points; arrow keys inspect"></svg></div>
+         <div class="chart-wrap"><div class="chart-heading"><strong id="chart-title">P(t)</strong><span id="chart-scale">EXACT TIMESTAMPS · NO INTERPOLATION</span></div><div id="history-legend" class="history-legend"></div><svg id="history-plot" viewBox="0 0 760 270" tabindex="0" role="img" aria-label="Exact persisted measurement points; arrow keys inspect"></svg></div>
         <section class="sample-inspector" aria-label="Exact stored sample">
-          <div class="inspector-heading"><div><span class="eyebrow">EXACT STORED SAMPLE</span><h3>Sample inspector</h3></div><button id="copy-sample" type="button">COPY</button></div>
-          <dl id="sample-details"><dt>STATE</dt><dd>Select a stored point</dd></dl>
+           <div class="inspector-heading"><div><span class="eyebrow">EXACT STORED SAMPLE</span><h3>Sample inspector</h3></div><span id="inspector-state">LIVE FOLLOW</span><button id="copy-sample" type="button">COPY</button></div>
+           <div id="sample-summary">Select a stored point</div>
+           <details id="sample-evidence"><summary>FULL ORIGINAL EVIDENCE</summary><dl id="sample-details"><dt>STATE</dt><dd>Select a stored point</dd></dl></details>
         </section>
       </div>
     </article>

@@ -1,6 +1,6 @@
 # ARI SOFAR Monitor
 
-Version 0.2.0 adds a local ARI electrical research workstation to the v0.1.2 evidence-first acquisition foundation. The browser only reads persisted SQLite evidence; closing a tab does not stop independent inverter workers. No cloud integration, external assets or Node build is required.
+Version 0.2.1 refines the local ARI electrical research workstation built on the v0.1.2 evidence-first acquisition foundation. The browser only reads persisted SQLite evidence; closing a tab does not stop independent inverter workers. No cloud integration, external assets or Node build is required.
 
 ## Install
 
@@ -29,6 +29,8 @@ Open `http://127.0.0.1:8788/`. The startup script does not overwrite your config
 For private-network access, set `ARI_SOFAR_WEB_TOKEN` to a strong local secret and pass `--host` with a private interface address. HTTP Basic authentication on plain HTTP does **not** encrypt credentials; use a trusted network or a secure tunnel. Never expose the server or logger ports to the public internet. Default loopback binding requires no token. No endpoint performs Modbus writes or scanning.
 
 The interface uses the same user-specified ARI dark instrumentation tokens as Emonio Viewer, with independently implemented SOFAR-specific measurement panels and drawers. The reference has a **source-available license restricting company use**; no reference source code is copied. See [visual compatibility](docs/design-compatibility.md), [API](docs/web-api.md), and [architecture](docs/architecture.md).
+
+The history workspace plots available L1/L2/L3 and independently reported TOTAL channels together. Choose AC, PV INTERFACE or BATTERY; AC offers P/Q/U/I/S/PF/f and INVERTER AC/PCC location controls. Unavailable combinations (such as PCC voltage or total current) are disabled, not fabricated. Phase visibility, windows from 30 seconds to 60 minutes, manual Y bounds, keyboard sample navigation, pause, live return and a compact inspector with expandable complete provenance are independent of acquisition. A clicked sample remains pinned until explicitly changed or the measurement/device context changes. Identity colors describe phases; green/yellow signed number colors describe **arithmetic signs only**. Displays round to engineering precision, while original values and exports remain unchanged. The energy panel reports signed E+/E−/net **per visible measured power series** and coverage against the complete requested time interval; it never extrapolates beyond observed samples.
 
 Run offline checks with `python -m pytest -q`; optional Chromium browser tests require `pip install -e '.[browser]'` and `python -m playwright install chromium` (testing only, not runtime). For deliberately bounded, **physical** read-only acceptance, see `python tools/hardware_acceptance.py --help`. Do not run physical acceptance if another workstation owns acquisition.
 

@@ -1,5 +1,4 @@
 """Append-only SQLite evidence storage with explicit, loss-preserving migrations."""
-import csv
 import json
 import sqlite3
 from datetime import datetime, timezone
@@ -331,81 +330,17 @@ class Store:
                 "semantic_uncertainty": uncertain,
                 "blocks": self.freshness(device_id, max_age_seconds=max_age_seconds, now=now)}
 
-    def _export_measurements(self, device_id: str):
-        return self.db.execute("""SELECT m.device_id,m.cycle_id,m.block_id,m.name,m.raw_address,
-          m.raw_words_json,c.started_at,m.request_started_at,m.response_received_at,
-          m.communication_latency_ms,m.catalogue_id,m.catalogue_version,
-          c.catalogue_compatibility_status,m.decoder_version,
-          m.semantic_status,m.validation_status,m.sign_status,c.communication_outcome,
-          b.outcome AS block_communication_outcome,b.decode_outcome,b.storage_outcome,m.value,m.unit
-          FROM measurements m JOIN cycles c ON c.cycle_id=m.cycle_id
-          LEFT JOIN blocks b ON b.block_id=m.block_id
-          WHERE m.device_id=? ORDER BY c.started_at,m.measurement_id""", (device_id,))
-
     def export_csv(self, device_id: str, destination) -> None:
-        writer = csv.writer(destination)
-        writer.writerow(("device_id", "cycle_id", "block_id", "measurement_id", "register_address",
-                         "original_register_words", "cycle_started_at", "request_timestamp",
-                         "response_timestamp", "communication_latency_ms", "catalogue_id",
-                         "catalogue_version", "catalogue_compatibility_status", "decoder_version",
-                          "semantic_status",
-                          "validation_status", "sign_status",
-                         "cycle_communication_outcome", "communication_outcome",
-                         "decoding_outcome", "storage_outcome", "value", "unit"))
-        cursor = self._export_measurements(device_id)
-        while rows := cursor.fetchmany(1000):
-            writer.writerows(rows)
+        from .evidence_export import export_lines
+        destination.writelines(export_lines(self.db, device_id))
 
     def export_raw_csv(self, device_id: str, destination) -> None:
-        writer = csv.writer(destination)
-        writer.writerow(("device_id", "cycle_id", "block_id", "block_name", "register_address",
-                         "register_count", "word_offset", "original_register_word", "request_timestamp",
-                          "response_timestamp", "communication_latency_ms", "catalogue_id",
-                          "catalogue_version", "catalogue_compatibility_status", "decoder_version",
-                          "communication_outcome",
-                          "decoding_outcome", "storage_outcome", "communication_error",
-                          "decoding_error", "storage_error"))
-        cursor = self.db.execute("""SELECT b.device_id,b.cycle_id,b.block_id,b.name,b.start_address,
-          b.register_count,b.request_started_at,b.response_received_at,b.latency_ms,b.raw_words_json,
-          b.catalogue_id,b.catalogue_version,b.decoder_version,b.outcome,b.decode_outcome,
-          b.storage_outcome,b.error,b.decode_error,b.storage_error,c.catalogue_compatibility_status
-          FROM blocks b JOIN cycles c ON c.cycle_id=b.cycle_id WHERE b.device_id=?
-          ORDER BY c.started_at,b.block_id""", (device_id,))
-        while rows := cursor.fetchmany(250):
-            for row in rows:
-                device, cycle, block_id, name, address, count, req, resp, latency, raw, cat, ver, dec, comm, decoding, storage, error, decode_error, storage_error, compatibility = row
-                words = json.loads(raw) if raw is not None else []
-                offsets = range(max(count, len(words))) if count or words else (None,)
-                for offset in offsets:
-                    word = words[offset] if offset is not None and offset < len(words) else None
-                    writer.writerow((device, cycle, block_id, name,
-                                     address + offset if offset is not None else address,
-                                     count, offset, word, req, resp, latency,
-                                      cat, ver, compatibility, dec, comm, decoding, storage,
-                                      error, decode_error, storage_error))
+        from .evidence_export import export_lines
+        destination.writelines(export_lines(self.db, device_id, "raw"))
 
     def export_raw_jsonl(self, device_id: str, destination) -> None:
-        cursor = self.db.execute("""SELECT b.device_id,b.cycle_id,b.block_id,b.name,b.start_address,
-          b.register_count,b.request_started_at,b.response_received_at,b.latency_ms,b.raw_words_json,
-          b.catalogue_id,b.catalogue_version,b.decoder_version,b.outcome,b.decode_outcome,
-          b.storage_outcome,b.error,b.decode_error,b.storage_error,
-          c.catalogue_compatibility_status,c.started_at
-          FROM blocks b JOIN cycles c ON c.cycle_id=b.cycle_id
-          WHERE b.device_id=? ORDER BY c.started_at,b.block_id""", (device_id,))
-        while rows := cursor.fetchmany(250):
-            for r in rows:
-                raw = json.loads(r[9]) if r[9] is not None else None
-                destination.write(json.dumps({
-                    "device_id": r[0], "cycle_id": r[1], "block_id": r[2], "block_name": r[3],
-                    "register_address": r[4], "register_count": r[5], "raw_words": raw,
-                     "cycle_started_at": r[20], "request_timestamp": r[6],
-                    "response_timestamp": r[7], "communication_latency_ms": r[8],
-                    "catalogue_id": r[10], "catalogue_version": r[11],
-                    "catalogue_compatibility_status": r[19], "decoder_version": r[12],
-                    "communication_outcome": r[13], "decoding_outcome": r[14],
-                    "storage_outcome": r[15], "communication_error": r[16],
-                    "decoding_error": r[17], "storage_error": r[18]
-                }) + "\n")
+        from .evidence_export import export_lines
+        destination.writelines(export_lines(self.db, device_id, "raw", "jsonl"))
 
     def close(self) -> None:
         self.db.close()

@@ -44,6 +44,42 @@ def test_energy_zero_crossing_splits_positive_and_negative():
     assert result.net_kwh == pytest.approx(0)
 
 
+def test_energy_coverage_uses_requested_bounds_without_extrapolation():
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    sample = lambda seconds, power: (t0 + timedelta(seconds=seconds), power)
+    result = integrate_signed_energy(
+        [sample(10, -1000), sample(11, -1000), sample(15, 1000),
+         sample(18, 1000), sample(19, 1000)],
+        max_interval=timedelta(seconds=2), requested_start=t0,
+        requested_end=t0 + timedelta(seconds=20))
+    assert result.total_seconds == 20
+    assert result.coverage_seconds == 2
+    assert result.coverage_fraction == .1
+    assert [r[2] for r in result.excluded_intervals] == [
+        "missing_leading", "timestamp_gap", "timestamp_gap", "missing_trailing"]
+    empty = integrate_signed_energy([], max_interval=timedelta(seconds=2),
+        requested_start=t0, requested_end=t0 + timedelta(seconds=20))
+    assert empty.coverage_seconds == 0
+    assert empty.coverage_fraction == 0
+    assert empty.excluded_intervals == ((t0, t0 + timedelta(seconds=20), "no_observations"),)
+
+
+def test_energy_complete_requested_interval_and_failure_are_independent():
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    points = [(t0, 1000), (t0 + timedelta(seconds=1), -1000),
+              (t0 + timedelta(seconds=2), -1000)]
+    complete = integrate_signed_energy(points, max_interval=timedelta(seconds=2),
+        requested_start=t0, requested_end=t0 + timedelta(seconds=2))
+    assert complete.coverage_fraction == 1
+    assert complete.positive_kwh > 0 and complete.negative_kwh < 0
+    failed = integrate_signed_energy(points, max_interval=timedelta(seconds=2),
+        failures=[(t0 + timedelta(milliseconds=500), "communication_error")],
+        requested_start=t0, requested_end=t0 + timedelta(seconds=2))
+    assert failed.coverage_fraction == .5
+    assert failed.excluded_intervals[0][2].startswith("acquisition_failure")
+    assert failed.negative_kwh < 0 and failed.positive_kwh == 0
+
+
 def test_calculated_power_quantities_are_separate_and_signed():
     total = phase_power_sum([100, -60, -20])
     assert total == 20

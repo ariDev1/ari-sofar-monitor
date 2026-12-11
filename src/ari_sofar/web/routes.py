@@ -1,8 +1,6 @@
 """Versioned read-only HTTP API. No physical device commands are exposed."""
 import asyncio
-import csv
 from datetime import datetime, timedelta, timezone
-import io
 import json
 
 from aiohttp import web
@@ -96,7 +94,53 @@ async def history(request):
     limit = _bounded_int(request.query.get("limit", 300), "limit", 1000, 1)
     cursor = _bounded_int(request.query.get("cursor", 0), "cursor", 2**63 - 1)
     return web.json_response(await _query(request, "history", device.id, channel,
-                                          start, end, limit, cursor))
+                                           start, end, limit, cursor))
+
+
+async def series(request):
+    device = _device(request)
+    channel = request.query.get("channel")
+    catalogue = _runtime(request).catalogues.get(device.id)
+    calculated = (channel and
+                  (channel in {"pv_interface_combined_power"} or
+                   channel in {f"inverter_{kind}_{phase}" for kind in
+                               ("apparent_power", "calculated_pf")
+                               for phase in ("l1", "l2", "l3")}))
+    if not catalogue or (channel not in {d.id for d in catalogue.definitions} and not calculated):
+        raise web.HTTPBadRequest(text="Unknown measurement channel")
+    start, end = _range(request)
+    if datetime.fromisoformat(end) - datetime.fromisoformat(start) > timedelta(hours=1):
+        raise web.HTTPBadRequest(text="History window must be no longer than 60 minutes")
+    limit = _bounded_int(request.query.get("limit", 1200), "limit", 5000, 1)
+    before = request.query.get("before")
+    after = request.query.get("after")
+    if before and after:
+        raise web.HTTPBadRequest(text="Choose before or after")
+    cursor = _bounded_int(before or after, "cursor", 2**63 - 1, 1) if before or after else None
+    if calculated:
+        result = await _query(request, "calculated_series", device.id, channel,
+                              start, end, limit, cursor if before else None,
+                              cursor if after else None, catalogue.id, catalogue.version)
+    else:
+        result = await _query(request, "series", device.id, channel, start, end, limit,
+                              cursor if before else None, cursor if after else None)
+    result["failures"] = await _query(request, "series_failures", device.id, channel, start, end)
+    # Historical definitions are not reconstructed from the current catalogue.
+    for measurement in result["samples"]:
+        if calculated:
+            measurement["location"] = ("PV interface" if channel.startswith("pv_")
+                                        else "inverter AC")
+            measurement["definition_status"] = "calculated_from_stored_sources"
+            continue
+        if (measurement["catalogue_id"], measurement["catalogue_version"]) == (
+                catalogue.id, catalogue.version):
+            definition = next((d for d in catalogue.definitions if d.id == channel), None)
+            measurement["location"] = definition.location if definition else None
+            measurement["definition_status"] = "current_catalogue_identity_matches"
+        else:
+            measurement["location"] = None
+            measurement["definition_status"] = "historical_definition_unavailable"
+    return web.json_response(result)
 
 
 async def sample(request):
@@ -200,9 +244,13 @@ async def energy(request):
     channel = request.query.get("channel")
     catalogue = _runtime(request).catalogues.get(device.id)
     if not catalogue or channel not in {d.id for d in catalogue.definitions
-                                         if d.unit == "W" and "active_power" in d.id}:
+                                         if d.unit == "W" and
+                                         ("active_power" in d.id or
+                                          d.id in {"pv1_power", "pv2_power", "battery1_power"})}:
         raise web.HTTPBadRequest(text="Select an active-power channel in watts")
     start, end = _range(request)
+    if start == end:
+        raise web.HTTPBadRequest(text="Energy interval must have positive duration")
     maximum_gap = float(device.poll_interval) * 2
     return web.json_response(await _query(request, "energy", device.id, channel,
                                           start, end, maximum_gap))
@@ -216,64 +264,15 @@ async def export(request):
             layer == "decoded" and format_ != "csv"):
         raise web.HTTPBadRequest(text="Unsupported export layer/format")
     start, end = _range(request)
+    from ari_sofar.evidence_export import export_lines
     response = web.StreamResponse(headers={"Content-Type":
         "application/x-ndjson; charset=utf-8" if format_ == "jsonl"
         else "text/csv; charset=utf-8", "Content-Disposition":
         f'attachment; filename="ari-sofar-{device.id}-{layer}.{format_}"'})
     await response.prepare(request)
-    # Read-only cursor with bounded batches, using existing evidence fields directly.
     with _runtime(request).queries.connect() as db:
-        if layer == "decoded":
-            from .queries import MEASUREMENT_COLUMNS, MEASUREMENT_KEYS, _measurement
-            columns = [k if k != "raw_words_json" else "raw_words" for k in MEASUREMENT_KEYS]
-            cursor = db.execute(f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
-                JOIN cycles c ON c.cycle_id=m.cycle_id
-                LEFT JOIN blocks b ON b.block_id=m.block_id
-                WHERE m.device_id=? AND c.started_at>=? AND c.started_at<=?
-                ORDER BY c.started_at,m.measurement_id""", (device.id, start, end))
-        else:
-            cursor = db.execute("""SELECT b.* FROM blocks b
-                JOIN cycles c ON c.cycle_id=b.cycle_id
-                WHERE b.device_id=? AND c.started_at>=? AND c.started_at<=?
-                ORDER BY c.started_at,b.block_id""", (device.id, start, end))
-        if format_ == "csv":
-            buffer = io.StringIO()
-            writer = csv.writer(buffer)
-            if layer == "raw":
-                columns = ("device_id", "cycle_id", "block_id", "name", "start_address",
-                           "register_count", "word_offset", "original_register_word",
-                           "request_started_at", "response_received_at", "latency_ms",
-                           "outcome", "error", "catalogue_id", "catalogue_version", "decoder_version")
-            writer.writerow(columns)
-            await response.write(buffer.getvalue().encode())
-            buffer.seek(0)
-            buffer.truncate()
-        while rows := cursor.fetchmany(250):
-            for row in rows:
-                if layer == "decoded":
-                    item = _measurement(row)
-                    writer.writerow([json.dumps(item[k]) if isinstance(item[k], list) else item[k]
-                                     for k in columns])
-                else:
-                    item = dict(row)
-                    words = json.loads(item["raw_words_json"]) if item["raw_words_json"] is not None else None
-                    if format_ == "jsonl":
-                        item["raw_words"] = words
-                        del item["raw_words_json"]
-                        await response.write((json.dumps(item) + "\n").encode())
-                    else:
-                        for offset in range(max(item["register_count"], len(words) if words is not None else 0)
-                                            or 1):
-                            writer.writerow((item["device_id"], item["cycle_id"], item["block_id"],
-                                item["name"], item["start_address"] + offset, item["register_count"],
-                                offset, words[offset] if words is not None and offset < len(words) else None,
-                                item["request_started_at"], item["response_received_at"],
-                                item["latency_ms"], item["outcome"], item["error"], item["catalogue_id"],
-                                item["catalogue_version"], item["decoder_version"]))
-            if format_ == "csv":
-                await response.write(buffer.getvalue().encode())
-                buffer.seek(0)
-                buffer.truncate()
+        for line in export_lines(db, device.id, layer, format_, start, end):
+            await response.write(line.encode())
     await response.write_eof()
     return response
 
@@ -282,6 +281,7 @@ def register_routes(app):
     app.router.add_get("/api/v1/devices", devices)
     app.router.add_get("/api/v1/devices/{device_id}/latest", latest)
     app.router.add_get("/api/v1/devices/{device_id}/history", history)
+    app.router.add_get("/api/v1/devices/{device_id}/history/series", series)
     app.router.add_get("/api/v1/devices/{device_id}/samples/{measurement_id}", sample)
     app.router.add_get("/api/v1/devices/{device_id}/cycles/{cycle_id}", cycle)
     app.router.add_get("/api/v1/devices/{device_id}/raw", raw)

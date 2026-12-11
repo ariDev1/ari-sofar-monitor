@@ -1,8 +1,10 @@
 import asyncio
 import base64
+import csv
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
+import io
 from pathlib import Path
 import sqlite3
 
@@ -15,6 +17,7 @@ from ari_sofar.devices import get_device, load_settings, Settings
 from ari_sofar.storage import Store
 from ari_sofar.web.application import create_app
 from ari_sofar.web.routes import _metadata
+from ari_sofar.web.queries import derived
 from ari_sofar.web.ownership import ServiceOwnership, ServiceOwnershipError, service_active
 from ari_sofar.web.keys import RUNTIME
 
@@ -28,6 +31,21 @@ def test_configured_battery_capacity_is_device_specific():
     home = get_device(load_settings(ROOT / "config.example.toml"), "inverter_home")
     assert _metadata(home)["battery_capacity_kwh"] == 10.24
     assert _metadata(DEVICE)["battery_capacity_kwh"] is None
+
+
+def test_backend_calculated_pf_preserves_unexpected_value_and_sources():
+    rows = [{"name": name, "value": value, "measurement_id": index,
+             "block_id": 7, "response_received_at": "2026-01-01T00:00:00+00:00"}
+            for index, (name, value) in enumerate((
+                ("ac_voltage_l1", 10), ("inverter_current_l1", 1),
+                ("inverter_active_power_l1", 20)), start=1)]
+    result = derived(rows)["inverter_calculated_pf_l1"]
+    assert result["value"] == 2
+    assert result["outside_expected_range"]
+    assert {source["measurement_id"] for source in result["sources"]} == {1, 2, 3}
+    assert "inverter_calculated_pf_l1" not in derived([
+        {**row, "block_id": 8 if row["name"] == "inverter_current_l1" else 7}
+        for row in rows])
 
 
 class EvidenceTransport:
@@ -136,6 +154,103 @@ def test_historical_raw_does_not_inherit_new_catalogue_mapping(tmp_path):
     asyncio.run(check())
 
 
+def test_series_pages_newest_first_and_preserves_historical_definition_identity(tmp_path):
+    settings, database = fixture(tmp_path)
+    with sqlite3.connect(database) as db:
+        db.execute("""UPDATE measurements SET catalogue_version='historical'
+            WHERE device_id=? AND name='inverter_active_power_l1'""", (DEVICE.id,))
+    async def check():
+        async with TestClient(TestServer(create_app(settings, {DEVICE.id: CAT}, database,
+                                               start_workers=False))) as client:
+            path = f"/api/v1/devices/{DEVICE.id}/history/series"
+            params = {"channel": "inverter_active_power_total", "limit": 1,
+                      "start": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+                      "end": (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()}
+            first = await (await client.get(path, params=params)).json()
+            assert first["has_more"]
+            second = await (await client.get(path, params={
+                **params, "before": first["oldest_id"]})).json()
+            assert len(second["samples"]) == 1 and not second["has_more"]
+            assert first["samples"][0]["measurement_id"] > second["samples"][0]["measurement_id"]
+            tail = await (await client.get(path, params={
+                **params, "after": second["newest_id"]})).json()
+            assert tail["samples"][0]["measurement_id"] == first["samples"][0]["measurement_id"]
+            historical = await (await client.get(path, params={
+                **params, "channel": "inverter_active_power_l1"})).json()
+            assert historical["samples"][0]["definition_status"] == "historical_definition_unavailable"
+            assert historical["samples"][0]["location"] is None
+            calculated = await (await client.get(path, params={
+                **params, "channel": "inverter_apparent_power_l1"})).json()
+            assert calculated["samples"][0]["calculated"]
+            assert len(calculated["samples"][0]["sources"]) == 2
+            assert calculated["samples"][0]["derivation"]["unit"] == "VA"
+            pf = await (await client.get(path, params={
+                **params, "channel": "inverter_calculated_pf_l1"})).json()
+            assert pf["samples"] == []
+            assert (await client.get(path, params={
+                **params, "channel": "pcc_apparent_power_l1"})).status == 400
+    asyncio.run(check())
+
+
+def test_missing_phase_is_not_filled_and_reported_total_remains_independent(tmp_path):
+    settings, database = fixture(tmp_path)
+    with sqlite3.connect(database) as db:
+        latest = db.execute("""SELECT cycle_id FROM cycles WHERE device_id=?
+            ORDER BY started_at DESC,cycle_id DESC LIMIT 1""", (DEVICE.id,)).fetchone()[0]
+        db.execute("""DELETE FROM measurements WHERE device_id=? AND cycle_id=?
+            AND name='inverter_active_power_l2'""", (DEVICE.id, latest))
+    async def check():
+        async with TestClient(TestServer(create_app(settings, {DEVICE.id: CAT}, database,
+                                               start_workers=False))) as client:
+            snapshot = await (await client.get(f"/api/v1/devices/{DEVICE.id}/latest")).json()
+            names = {m["name"] for m in snapshot["measurements"]}
+            assert "inverter_active_power_l2" not in names
+            assert "inverter_active_power_total" in names
+            assert "inverter_active_phase_sum" not in snapshot["derived"]
+            query = {"start": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+                     "end": (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()}
+            path = f"/api/v1/devices/{DEVICE.id}/history/series"
+            l2 = await (await client.get(path, params={
+                **query, "channel": "inverter_active_power_l2"})).json()
+            total = await (await client.get(path, params={
+                **query, "channel": "inverter_active_power_total"})).json()
+            assert len(l2["samples"]) == 1
+            assert len(total["samples"]) == 2
+    asyncio.run(check())
+
+
+def test_oversized_history_window_pages_without_silent_sample_loss(tmp_path):
+    settings, database = fixture(tmp_path)
+    store = Store(database)
+    for _ in range(1200):
+        acquire_cycle(DEVICE, EvidenceTransport(), CAT, store)
+    store.close()
+    async def check():
+        async with TestClient(TestServer(create_app(settings, {DEVICE.id: CAT}, database,
+                                               start_workers=False))) as client:
+            path = f"/api/v1/devices/{DEVICE.id}/history/series"
+            params = {"channel": "inverter_active_power_total", "limit": 1200,
+                      "start": (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat(),
+                      "end": (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()}
+            # 60-minute maximum is enforced; use an exact one-hour interval.
+            params["start"] = (datetime.fromisoformat(params["end"]) -
+                               timedelta(hours=1)).isoformat()
+            first = await (await client.get(path, params=params)).json()
+            assert len(first["samples"]) == 1200 and first["has_more"]
+            with sqlite3.connect(database) as db:
+                one = first["samples"][0]
+                original = db.execute("""SELECT response_received_at FROM measurements
+                    WHERE measurement_id=?""", (one["measurement_id"],)).fetchone()[0]
+                assert one["response_received_at"] == original
+            second = await (await client.get(path, params={
+                **params, "before": first["oldest_id"]})).json()
+            assert len(second["samples"]) == 2 and not second["has_more"]
+            ids = [r["measurement_id"] for r in first["samples"] + second["samples"]]
+            assert len(set(ids)) == 1202
+            assert all(sample["value"] == -20 for sample in first["samples"] + second["samples"])
+    asyncio.run(check())
+
+
 def test_export_streams_original_words_and_signed_values(tmp_path):
     settings, database = fixture(tmp_path)
     async def check():
@@ -149,6 +264,65 @@ def test_export_streams_original_words_and_signed_values(tmp_path):
             params.update(layer="decoded", format="csv")
             output = await (await client.get("/api/v1/export", params=params)).text()
             assert "inverter_active_power_total" in output and "-20.0" in output
+            store = Store(database)
+            try:
+                decoded = io.StringIO()
+                store.export_csv(DEVICE.id, decoded)
+                assert output == decoded.getvalue()
+                for layer, fmt, cli_method in (
+                    ("raw", "csv", store.export_raw_csv),
+                    ("raw", "jsonl", store.export_raw_jsonl),
+                ):
+                    params.update(layer=layer, format=fmt)
+                    web_output = await (await client.get("/api/v1/export",
+                                                           params=params)).text()
+                    cli_output = io.StringIO()
+                    cli_method(DEVICE.id, cli_output)
+                    assert web_output == cli_output.getvalue()
+                    assert "catalogue_compatibility_status" in web_output
+                    assert "decode_error" in web_output or "decoding_error" in web_output
+            finally:
+                store.close()
+    asyncio.run(check())
+
+
+def test_web_export_keeps_malformed_received_words_and_failed_request_metadata(tmp_path):
+    settings, database = fixture(tmp_path)
+    class Malformed:
+        def read_holding_registers(self, address, count):
+            if address == 0x0484:
+                return list(range(count + 2))
+            if address == 0x0584:
+                raise TimeoutError("synthetic transport timeout")
+            return [0] * count
+        def disconnect(self):
+            pass
+    store = Store(database)
+    acquire_cycle(DEVICE, Malformed(), CAT, store)
+    store.close()
+    async def check():
+        async with TestClient(TestServer(create_app(settings, {DEVICE.id: CAT}, database,
+                                               start_workers=False))) as client:
+            params = {"device": DEVICE.id, "start": "2020-01-01T00:00:00Z",
+                      "end": "2040-01-01T00:00:00Z", "layer": "raw", "format": "jsonl"}
+            exported = [json.loads(line) for line in (await (
+                await client.get("/api/v1/export", params=params)).text()).splitlines()]
+            ac = next(r for r in exported if r["block_name"] == "ac" and
+                      r["communication_outcome"] == "communication_error")
+            assert ac["register_count"] == 42 and len(ac["raw_words"]) == 44
+            assert ac["raw_words"][-2:] == [42, 43]
+            assert "Expected 42 words, received 44" in ac["communication_error"]
+            pv = next(r for r in exported if r["block_name"] == "pv" and
+                      r["communication_outcome"] == "communication_error")
+            assert pv["raw_words"] is None
+            assert "TimeoutError" in pv["communication_error"]
+            params["format"] = "csv"
+            csv_rows = list(csv.DictReader(io.StringIO(await (
+                await client.get("/api/v1/export", params=params)).text())))
+            assert any(r["register_address"] == str(0x0484 + 43) and
+                       r["original_register_word"] == "43" for r in csv_rows)
+            assert any(r["block_name"] == "pv" and r["original_register_word"] == "" and
+                       r["communication_error"] for r in csv_rows)
     asyncio.run(check())
 
 
@@ -252,10 +426,39 @@ def test_energy_excludes_known_failure_even_inside_gap_limit(tmp_path):
             payload = await (await client.get(f"/api/v1/devices/{DEVICE.id}/energy", params={
                 "channel": "inverter_active_power_total",
                 "start": "2025-12-31T23:59:59Z", "end": "2026-01-01T00:00:03Z"})).json()
-            assert payload["status"] == "calculated"
+            assert payload["status"] == "no_coverage"
             assert payload["coverage_seconds"] == 0
-            assert payload["negative_kwh"] == 0
-            assert payload["excluded_intervals"][0][2].startswith("acquisition_failure")
+            assert payload["negative_kwh"] is None
+            assert any(r[2].startswith("acquisition_failure") for r in payload["excluded_intervals"])
+    asyncio.run(check())
+
+
+def test_energy_channels_do_not_merge_phase_and_reported_total(tmp_path):
+    settings, database = fixture(tmp_path)
+    with sqlite3.connect(database) as db:
+        rows = db.execute("""SELECT measurement_id,cycle_id FROM measurements
+            WHERE device_id=? AND name IN ('inverter_active_power_total','inverter_active_power_l1')
+            ORDER BY measurement_id""", (DEVICE.id,)).fetchall()
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        for mid, cycle_id in rows:
+            order = db.execute("SELECT started_at FROM cycles WHERE cycle_id=?", (cycle_id,)).fetchone()[0]
+            at = start if order == db.execute("""SELECT min(started_at) FROM cycles
+                WHERE device_id=?""", (DEVICE.id,)).fetchone()[0] else start + timedelta(seconds=1)
+            db.execute("UPDATE measurements SET response_received_at=? WHERE measurement_id=?",
+                       (at.isoformat(), mid))
+    async def check():
+        async with TestClient(TestServer(create_app(settings, {DEVICE.id: CAT}, database,
+                                               start_workers=False))) as client:
+            results = {}
+            for name in ("inverter_active_power_total", "inverter_active_power_l1"):
+                results[name] = await (await client.get(f"/api/v1/devices/{DEVICE.id}/energy",
+                    params={"channel": name, "start": start.isoformat(),
+                            "end": (start + timedelta(seconds=1)).isoformat()})).json()
+            total, phase = results.values()
+            assert total["status"] == phase["status"] == "calculated"
+            assert total["coverage_fraction"] == phase["coverage_fraction"] == 1
+            assert total["negative_kwh"] != phase["negative_kwh"]
+            assert total["channel"] != phase["channel"]
     asyncio.run(check())
 
 

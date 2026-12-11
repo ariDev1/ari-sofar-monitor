@@ -66,8 +66,10 @@ def assess_signed_power_factor(active_power_w: float,
 
 
 def integrate_signed_energy(samples: Iterable[tuple[datetime, float]], *,
-                             max_interval: timedelta,
-                             failures: Iterable[tuple[datetime, str]] = ()) -> EnergyIntegration | None:
+                              max_interval: timedelta,
+                              failures: Iterable[tuple[datetime, str]] = (),
+                              requested_start: datetime | None = None,
+                              requested_end: datetime | None = None) -> EnergyIntegration | None:
     """Integrate only adjacent observations no farther apart than max_interval.
 
     Linear interpolation is an explicit assumption within covered intervals. Zero
@@ -77,16 +79,33 @@ def integrate_signed_energy(samples: Iterable[tuple[datetime, float]], *,
         raise ValueError("max_interval must be strictly positive")
     points = list(samples)
     known_failures = sorted(failures, key=lambda failure: failure[0])
-    if len(points) < 2:
+    if (requested_start is None) != (requested_end is None):
+        raise ValueError("Both requested bounds must be provided")
+    if requested_start is not None and requested_start >= requested_end:
+        raise ValueError("Requested interval must have positive duration")
+    if requested_start is not None and any(
+            at < requested_start or at > requested_end for at, _ in points):
+        raise ValueError("Samples must be inside requested interval")
+    if len(points) < 2 and requested_start is None:
         return None
     positive = negative = covered = total = 0.0
     missing = []
     excluded = []
+    if requested_start is not None:
+        total = (requested_end - requested_start).total_seconds()
+        if not points:
+            missing.append((requested_start, requested_end))
+            excluded.append((requested_start, requested_end, "no_observations"))
+        elif requested_start < points[0][0]:
+            boundary = min(points[0][0], requested_end)
+            missing.append((requested_start, boundary))
+            excluded.append((requested_start, boundary, "missing_leading"))
     for (t0, p0), (t1, p1) in zip(points, points[1:]):
         seconds = (t1 - t0).total_seconds()
         if seconds < 0:
             raise ValueError("Sample timestamps must be nondecreasing")
-        total += seconds
+        if requested_start is None:
+            total += seconds
         if seconds == 0:
             continue
         reasons = [reason for at, reason in known_failures if t0 < at < t1]
@@ -114,6 +133,11 @@ def integrate_signed_energy(samples: Iterable[tuple[datetime, float]], *,
             else:
                 negative -= 0.5 * abs(p0) * first_seconds / 3_600_000
                 positive += 0.5 * p1 * second_seconds / 3_600_000
+    if requested_end is not None and points and points[-1][0] < requested_end:
+        boundary = max(points[-1][0], requested_start)
+        if boundary < requested_end:
+            missing.append((boundary, requested_end))
+            excluded.append((boundary, requested_end, "missing_trailing"))
     return EnergyIntegration(positive, negative, positive + negative, covered, total,
                              covered / total if total else None, tuple(missing), max_interval,
                              tuple(excluded))

@@ -1,6 +1,6 @@
 """Bounded read-only SQLite access. Each query opens an isolated RO connection."""
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -9,7 +9,6 @@ from ari_sofar.calculations import (apparent_power_va, phase_power_sum,
                                     pv_interface_total_power, signed_power_factor,
                                     integrate_signed_energy,
                                     total_power_difference)
-from datetime import timedelta
 
 MEASUREMENT_COLUMNS = """m.measurement_id,m.device_id,m.cycle_id,m.block_id,m.name,
  m.raw_address,m.raw_words_json,m.value,m.unit,m.decoder_version,m.semantic_status,
@@ -40,6 +39,12 @@ def _block(row):
 def derived(measurements):
     """Only calculate explicitly co-located quantities; never reconcile measured totals."""
     by_name = {m["name"]: m["value"] for m in measurements}
+    evidence = {m["name"]: m for m in measurements}
+    def sources(*names):
+        return [{"measurement_id": evidence[name]["measurement_id"],
+                 "block_id": evidence[name]["block_id"],
+                 "response_received_at": evidence[name]["response_received_at"]}
+                for name in names]
     out = {}
     for location in ("inverter", "pcc"):
         for phase in ("l1", "l2", "l3"):
@@ -47,32 +52,49 @@ def derived(measurements):
             voltage = by_name.get(f"ac_voltage_{phase}")
             current = by_name.get(f"{location}_current_{phase}")
             # AC voltage is inverter-side; no PCC voltage has been identified.
-            if location == "inverter" and voltage is not None and current is not None:
+            if (location == "inverter" and voltage is not None and current is not None and
+                    evidence[f"ac_voltage_{phase}"]["block_id"] is not None and
+                    evidence[f"ac_voltage_{phase}"]["block_id"] ==
+                    evidence[f"inverter_current_{phase}"]["block_id"]):
                 s = apparent_power_va(voltage, current,
                                       voltage_location=f"inverter {phase}",
                                       current_location=f"inverter {phase}")
                 out[f"inverter_apparent_power_{phase}"] = {"value": s, "unit": "VA",
-                    "assumption": "Inverter AC voltage and inverter current are co-located"}
-                if p is not None:
+                    "assumption": "Inverter AC voltage and inverter current are co-located",
+                    "sources": sources(f"ac_voltage_{phase}", f"inverter_current_{phase}")}
+                if (p is not None and evidence[f"inverter_active_power_{phase}"]["block_id"] ==
+                        evidence[f"ac_voltage_{phase}"]["block_id"]):
                     pf = signed_power_factor(p, s)
                     if pf is not None:
                         out[f"inverter_calculated_pf_{phase}"] = {"value": pf, "unit": "1",
+                            "outside_expected_range": abs(pf) > 1,
+                            "sources": sources(f"inverter_active_power_{phase}",
+                                f"ac_voltage_{phase}", f"inverter_current_{phase}"),
                             "assumption": "P/S from inverter-side voltage and current"}
         for quantity in ("active", "reactive"):
             keys = [f"{location}_{quantity}_power_{phase}" for phase in ("l1", "l2", "l3")]
-            if all(key in by_name for key in keys):
+            if (all(key in by_name for key in keys) and
+                    len({evidence[key]["block_id"] for key in keys}) == 1 and
+                    evidence[keys[0]]["block_id"] is not None):
                 total = phase_power_sum(by_name[key] for key in keys)
                 out[f"{location}_{quantity}_phase_sum"] = {"value": total,
-                    "unit": "W" if quantity == "active" else "var", "assumption": "Sum of three reported phases"}
+                    "unit": "W" if quantity == "active" else "var",
+                    "sources": sources(*keys), "assumption": "Sum of three reported phases"}
                 reported = by_name.get(f"{location}_{quantity}_power_total")
-                if reported is not None:
+                if (reported is not None and
+                        evidence[f"{location}_{quantity}_power_total"]["block_id"] ==
+                        evidence[keys[0]]["block_id"]):
                     out[f"{location}_{quantity}_difference"] = {
                         "value": total_power_difference(total, reported),
                         "unit": "W" if quantity == "active" else "var",
+                        "sources": sources(*keys, f"{location}_{quantity}_power_total"),
                         "assumption": "Phase sum minus independently reported total"}
-    if "pv1_power" in by_name and "pv2_power" in by_name:
+    if ("pv1_power" in by_name and "pv2_power" in by_name and
+            evidence["pv1_power"]["block_id"] is not None and
+            evidence["pv1_power"]["block_id"] == evidence["pv2_power"]["block_id"]):
         out["pv_interface_combined_power"] = {"value": pv_interface_total_power(
             (by_name["pv1_power"], by_name["pv2_power"])), "unit": "W",
+            "sources": sources("pv1_power", "pv2_power"),
             "assumption": "Sum of two PV-interface power channels; not solar attribution"}
     return out
 
@@ -124,6 +146,112 @@ class EvidenceQueries:
                     "next_cursor": page[-1]["measurement_id"] if len(rows) > limit else None,
                     "limit": limit}
 
+    def series(self, device_id, name, start, end, limit, before=None, after=None):
+        """Newest page or incremental tail for one exact stored channel."""
+        with self.connect() as db:
+            clause = "AND m.measurement_id<?" if before is not None else (
+                "AND m.measurement_id>?" if after is not None else "")
+            args = [device_id, name, start, end]
+            if before is not None or after is not None:
+                args.append(before if before is not None else after)
+            rows = db.execute(f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
+                JOIN cycles c ON c.cycle_id=m.cycle_id
+                LEFT JOIN blocks b ON b.block_id=m.block_id
+                WHERE m.device_id=? AND m.name=? AND m.response_received_at>=?
+                  AND m.response_received_at<=? {clause}
+                ORDER BY m.measurement_id DESC LIMIT ?""",
+                (*args, limit + 1)).fetchall()
+            items = [_measurement(r) for r in rows[:limit]]
+            items.sort(key=lambda m: (m["response_received_at"], m["measurement_id"]))
+            return {"device_id": device_id, "channel": name, "samples": items,
+                    "has_more": len(rows) > limit, "limit": limit,
+                    "oldest_id": min((m["measurement_id"] for m in items), default=None),
+                    "newest_id": max((m["measurement_id"] for m in items), default=None)}
+
+    def series_failures(self, device_id, name, start, end):
+        """Bounded explicit missing-evidence markers, never synthetic measurements."""
+        block_name = ("pv" if name == "pv_interface_combined_power" else "ac"
+                      if name.startswith("inverter_apparent_power_") or
+                         name.startswith("inverter_calculated_pf_") else None)
+        with self.connect() as db:
+            if block_name is None:
+                row = db.execute("""SELECT b.name FROM measurements m
+                    JOIN blocks b ON b.block_id=m.block_id WHERE m.device_id=?
+                    AND m.name=? ORDER BY m.measurement_id DESC LIMIT 1""",
+                    (device_id, name)).fetchone()
+                block_name = row[0] if row else None
+            blocks = db.execute("""SELECT request_started_at,outcome,decode_outcome,
+                storage_outcome FROM blocks WHERE device_id=? AND
+                (name=? OR name='connection') AND request_started_at>=?
+                AND request_started_at<=? AND
+                (outcome!='success' OR decode_outcome='error'
+                  OR storage_outcome NOT IN ('success','legacy_unknown'))
+                ORDER BY request_started_at LIMIT 2001""",
+                (device_id, block_name, start, end)).fetchall()
+            return {"markers": [{"at": r[0], "reason": "/".join(r[1:])}
+                                for r in blocks[:2000]], "truncated": len(blocks) > 2000}
+
+    def calculated_series(self, device_id, name, start, end, limit, before=None, after=None,
+                          catalogue_id=None, catalogue_version=None):
+        """One calculation per eligible raw block, with exact source measurement IDs."""
+        block_name = "pv" if name == "pv_interface_combined_power" else "ac"
+        with self.connect() as db:
+            clause = "AND block_id<?" if before is not None else (
+                "AND block_id>?" if after is not None else "")
+            args = [device_id, block_name, start, end, catalogue_id, catalogue_version]
+            if before is not None or after is not None:
+                args.append(before if before is not None else after)
+            blocks = db.execute(f"""SELECT block_id,response_received_at FROM blocks
+                WHERE device_id=? AND name=? AND response_received_at>=?
+                  AND response_received_at<=? AND catalogue_id=?
+                  AND catalogue_version=? AND outcome='success' {clause}
+                ORDER BY block_id DESC LIMIT ?""", (*args, limit + 1)).fetchall()
+            selected = blocks[:limit]
+            if not selected:
+                return {"device_id": device_id, "channel": name, "samples": [],
+                        "has_more": False, "oldest_id": None, "newest_id": None}
+            identifiers = [b[0] for b in selected]
+            placeholders = ",".join("?" for _ in identifiers)
+            if name == "pv_interface_combined_power":
+                source_names = ("pv1_power", "pv2_power")
+            else:
+                phase = name.rsplit("_", 1)[-1]
+                source_names = (f"ac_voltage_{phase}", f"inverter_current_{phase}",
+                                f"inverter_active_power_{phase}")
+            names_sql = ",".join("?" for _ in source_names)
+            rows = db.execute(f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
+                JOIN cycles c ON c.cycle_id=m.cycle_id
+                JOIN blocks b ON b.block_id=m.block_id
+                WHERE m.device_id=? AND m.block_id IN ({placeholders})
+                AND m.name IN ({names_sql})
+                ORDER BY m.block_id,m.measurement_id""", (device_id, *identifiers, *source_names))
+            groups = {}
+            for row in rows:
+                item = _measurement(row)
+                if (item["catalogue_id"], item["catalogue_version"]) != (
+                        catalogue_id, catalogue_version):
+                    continue
+                groups.setdefault(item["block_id"], []).append(item)
+            samples = []
+            for block_id, at in selected:
+                measurements = groups.get(block_id, [])
+                calculation = derived(measurements).get(name)
+                if calculation:
+                    source = next(m for m in measurements if m["measurement_id"] ==
+                                  calculation["sources"][0]["measurement_id"])
+                    samples.append({
+                        "device_id": device_id, "measurement_id": source["measurement_id"],
+                        "series_id": name, "cycle_id": source["cycle_id"], "block_id": block_id,
+                        "response_received_at": at, "value": calculation["value"],
+                        "unit": calculation["unit"], "calculated": True,
+                        "derivation": calculation, "sources": calculation["sources"],
+                        "catalogue_id": source["catalogue_id"],
+                        "catalogue_version": source["catalogue_version"]})
+            samples.sort(key=lambda m: (m["response_received_at"], m["block_id"]))
+            return {"device_id": device_id, "channel": name, "samples": samples,
+                    "has_more": len(blocks) > limit,
+                    "oldest_id": min(identifiers), "newest_id": max(identifiers)}
+
     def sample(self, device_id, measurement_id):
         with self.connect() as db:
             row = db.execute(f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
@@ -148,7 +276,8 @@ class EvidenceQueries:
                 LEFT JOIN blocks b ON b.block_id=m.block_id
                 WHERE m.device_id=? AND m.cycle_id=? ORDER BY m.measurement_id""",
                 (device_id, cycle_id))]
-            return {"cycle": dict(cycle), "blocks": blocks, "measurements": measurements}
+            return {"cycle": dict(cycle), "blocks": blocks, "measurements": measurements,
+                    "derived": derived(measurements)}
 
     def raw(self, device_id, cycle_id=None):
         with self.connect() as db:
@@ -228,25 +357,35 @@ class EvidenceQueries:
                 WHERE m.device_id=? AND m.name=? ORDER BY m.measurement_id DESC LIMIT 1""",
                 (device_id, name)).fetchone()
             block_name = definition[0] if definition else None
-            failures = db.execute("""SELECT request_started_at,outcome FROM blocks
+            failures = db.execute("""SELECT request_started_at,outcome,decode_outcome,storage_outcome FROM blocks
                 WHERE device_id=? AND (name=? OR name='connection')
                 AND (outcome!='success' OR decode_outcome='error'
                      OR storage_outcome NOT IN ('success','legacy_unknown'))
                 AND request_started_at>? AND request_started_at<?
                 ORDER BY request_started_at LIMIT 3602""",
                 (device_id, block_name, start, end)).fetchall()
-            if len(failures) > 3601:
+            coordination = db.execute("""SELECT started_at,communication_outcome FROM cycles
+                WHERE device_id=? AND communication_outcome='coordination_error'
+                AND started_at>? AND started_at<?
+                ORDER BY started_at LIMIT 3602""", (device_id, start, end)).fetchall()
+            if len(failures) > 3601 or len(coordination) > 3601:
                 return {"device_id": device_id, "channel": name, "status": "window_too_dense"}
             points = [(datetime.fromisoformat(r[0]), r[1]) for r in samples]
-            failures = [(datetime.fromisoformat(r[0]), r[1]) for r in failures]
+            failures = [(datetime.fromisoformat(r[0]),
+                         f"{r[1]}/{r[2]}/{r[3]}") for r in failures]
+            failures.extend((datetime.fromisoformat(r[0]), r[1]) for r in coordination)
+            bounds = (datetime.fromisoformat(start), datetime.fromisoformat(end))
             result = integrate_signed_energy(points, max_interval=timedelta(
-                seconds=max_interval_seconds), failures=failures)
-            if result is None:
-                return {"device_id": device_id, "channel": name, "status": "insufficient_coverage",
-                        "sample_count": len(points)}
-            return {"device_id": device_id, "channel": name, "status": "calculated",
-                "sample_count": len(points), "positive_kwh": result.positive_kwh,
-                "negative_kwh": result.negative_kwh, "net_kwh": result.net_kwh,
+                seconds=max_interval_seconds), failures=failures,
+                requested_start=bounds[0], requested_end=bounds[1])
+            return {"device_id": device_id, "channel": name,
+                "status": "calculated" if result.coverage_seconds else "no_coverage",
+                "sample_count": len(points), "positive_kwh": result.positive_kwh if result.coverage_seconds else None,
+                "negative_kwh": result.negative_kwh if result.coverage_seconds else None,
+                "net_kwh": result.net_kwh if result.coverage_seconds else None,
+                "requested_start": start, "requested_end": end,
+                "first_sample_at": samples[0][0] if samples else None,
+                "last_sample_at": samples[-1][0] if samples else None,
                 "coverage_seconds": result.coverage_seconds, "total_seconds": result.total_seconds,
                 "coverage_fraction": result.coverage_fraction,
                 "excluded_intervals": [(a.isoformat(), b.isoformat(), reason)

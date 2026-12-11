@@ -1,6 +1,6 @@
 import {byName, signed} from "./measurements.js";
+import {COLORS} from "./history-config.js";
 const SVG = "http://www.w3.org/2000/svg";
-const colors = {l1: "#70d7ff", l2: "#76e2a0", l3: "#ffd166", total: "#ff8bd1"};
 const shape = (tag, attributes, label) => {
   const el = document.createElementNS(SVG, tag);
   for (const [key, value] of Object.entries(attributes)) el.setAttribute(key, value);
@@ -30,18 +30,40 @@ export function renderQuadrant(snapshot) {
   label(svg, 196, 44, "+Q"); label(svg, 196, 378, "−Q");
   for (const [x, y, q] of [[270, 125, "Q1"], [105, 125, "Q2"],
     [105, 295, "Q3"], [270, 295, "Q4"]]) label(svg, x, y, q, "plot-quadrant");
-  label(svg, 290, 28, `SCALE ±${signed(limit)} W / var`);
+  label(svg, 290, 28, `SCALE ±${Math.abs(limit)} W / var`);
   const legend = document.getElementById("pq-legend");
   legend.replaceChildren();
+  const placed = [];
   for (const v of vectors) {
     const x = 190 + v.p.value / limit * 150, y = 205 - v.q.value / limit * 150;
     line(svg, 190, 205, x, y, "vector");
-    svg.lastChild.setAttribute("stroke", colors[v.phase]);
+    svg.lastChild.setAttribute("stroke", COLORS[v.phase]);
     svg.lastChild.setAttribute("stroke-width", "2");
-    svg.append(shape("circle", {cx: x, cy: y, r: 4, fill: colors[v.phase]}));
-    label(svg, x + 5, y - 5, v.phase.toUpperCase(), "plot-legend");
+    const length = Math.hypot(x - 190, y - 205);
+    if (length > 8) {
+      const ux = (x - 190) / length, uy = (y - 205) / length;
+      svg.append(shape("polygon", {points:
+        `${x},${y} ${x - ux * 10 - uy * 4},${y - uy * 10 + ux * 4} ` +
+        `${x - ux * 10 + uy * 4},${y - uy * 10 - ux * 4}`,
+        fill: COLORS[v.phase]}));
+    }
+    svg.append(shape("circle", {cx: x, cy: y, r: 4, fill: COLORS[v.phase]}));
+    let lx = Math.max(12, Math.min(350, x + 7)), ly = Math.max(55, Math.min(350, y - 8));
+    let attempts = 0;
+    while (placed.some(p => Math.abs(p.x - lx) < 34 && Math.abs(p.y - ly) < 15) &&
+           attempts++ < 10) {
+      ly = Math.min(355, ly + 16);
+      if (ly >= 355) { lx = Math.max(12, lx - 38); ly = Math.max(55, y - 8); }
+    }
+    placed.push({x: lx, y: ly});
+    if (Math.hypot(lx - x, ly - y) > 15) {
+      line(svg, x, y, lx, ly, "chart-grid");
+    }
+    const endpoint = shape("text", {x: lx, y: ly, fill: COLORS[v.phase],
+      "font-size": 12, "font-weight": 800}, v.phase.toUpperCase());
+    svg.append(endpoint);
     const item = document.createElement("span");
-    item.style.color = colors[v.phase];
+    item.style.color = COLORS[v.phase];
     item.textContent = `${v.phase.toUpperCase()} P ${signed(v.p.value)} W · Q ${signed(v.q.value)} var`;
     item.title = `Reactive register: ${v.q.semantic_status}; sign: ${v.q.sign_status}`;
     legend.append(item);

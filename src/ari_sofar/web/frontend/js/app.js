@@ -8,6 +8,22 @@ const devices = new Map();
 let selected = null, generation = 0, socket = null, snapshot = null;
 let refreshTimer = null, reconnectTimer = null;
 function current(id, token) { return selected === id && generation === token; }
+function workerLabel(device, status) {
+  if (!device?.enabled) return "DISABLED";
+  if (!status?.worker_running) return "NO WORKER";
+  if (status.last_communication_failure?.request_started_at > (status.last_success_at || ""))
+    return "COMM ERROR";
+  return status.fresh ? "ONLINE" : status.has_history ? "STALE" : "WAITING";
+}
+function setChip(id, status) {
+  const chip = [...document.querySelectorAll(".device-chips button")].find(b => b.dataset.id === id);
+  if (!chip) return;
+  const device = devices.get(id);
+  chip.textContent = `${id.toUpperCase()} · ${workerLabel(device, status)}`;
+  chip.title = `${device.name} · ${workerLabel(device, status)} · ` +
+    `last success ${status?.last_success_at || "never"} · ` +
+    `last failure ${status?.last_communication_failure?.error || "none"}`;
+}
 async function refresh(id = selected, token = generation) {
   if (!id) return;
   const [data, status] = await Promise.all([latest(id), diagnostic(id)]);
@@ -18,23 +34,30 @@ async function refresh(id = selected, token = generation) {
   renderMeasurements(data, devices.get(id));
   renderQuadrant(data);
   const device = devices.get(id), cycle = data.cycle;
+  setChip(id, status);
   text("device-name", device?.name || id);
+  document.getElementById("device-name").title = device?.name || id;
   text("target-address", device?.address);
   text("transport", device?.transport?.toUpperCase());
   text("device-state", !status.worker_running ? "NO WORKER" :
     status.last_communication_failure?.request_started_at > (status.last_success_at || "")
       ? "COMMUNICATION ERROR" : status.fresh ? "ONLINE" :
       status.has_history ? "NO FRESH RESPONSE" : "NO HISTORY");
+  document.getElementById("device-state").title = workerLabel(device, status) +
+    ` · ${status.last_communication_failure?.error || "no recorded failure"}`;
   text("acquisition-state", status.worker_running ? "RUNNING" : "NOT RUNNING");
   text("quality-state", cycle ? `${cycle.communication_outcome} · ${
     !data.measurements.length ? "NO MEASUREMENTS" :
     data.measurements.some(m => m.semantic_status !== "validated" ||
       !["validated", "not_applicable"].includes(m.sign_status)) ? "PROVISIONAL" : "VALIDATED"}` : "NO SAMPLE");
+  document.getElementById("quality-state").title = document.getElementById("quality-state").textContent;
   text("sample-age", status.age_seconds == null ? "—" : `${status.age_seconds.toFixed(2)} s`);
   text("poll-interval", `${device?.poll_interval ?? "—"} s`);
   text("firmware", device?.firmware);
+  document.getElementById("firmware").title = device?.firmware || "unknown";
   text("latency", data.blocks.map(b => b.latency_ms).filter(v => v != null)
     .reduce((a, v) => a + v, 0).toFixed(1) + " ms / cycle");
+  document.getElementById("latency").title = document.getElementById("latency").textContent;
   text("diag-summary", status.fresh ? "FRESH" : status.has_history ? "OUTDATED" : "NO DATA");
   text("raw-summary", `${data.blocks.reduce((n, b) => n + (b.raw_words?.length || 0), 0)} WORDS`);
   text("footer-cycle", cycle ? `${id} · ${cycle.cycle_id} · ${cycle.communication_outcome}` : "NO ACQUISITION HISTORY");
@@ -58,18 +81,8 @@ async function select(id) {
   try { response = await catalogue(id); }
   catch (error) { if (devices.get(id)?.enabled) throw error; response = {definitions: []}; }
   if (!current(id, token)) return;
-  const channels = document.getElementById("history-channel");
-  channels.replaceChildren();
-  for (const definition of response.definitions) {
-    const option = document.createElement("option");
-    option.value = definition.id;
-    option.textContent = `${definition.id} · ${definition.location}`;
-    option.dataset.location = definition.location;
-    channels.append(option);
-  }
-  historyState.channel = response.definitions.some(d => d.id === "inverter_active_power_total")
-    ? "inverter_active_power_total" : response.definitions[0]?.id;
-  channels.value = historyState.channel;
+  resetHistory(id, response.definitions);
+  historyState.pollInterval = devices.get(id)?.poll_interval || 1;
   await refresh(id, token);
 }
 function connect() {
@@ -84,7 +97,8 @@ function connect() {
       refresh(selected, token).catch(showError);
     }
     const chip = document.querySelector(`.device-chips button[data-id="${CSS.escape(payload.device_id)}"]`);
-    if (chip) chip.title = `${payload.type} · ${payload.cycle_id || payload.errors?.detail || "no cycle"}`;
+    if (chip && payload.device_id !== selected)
+      diagnostic(payload.device_id).then(status => setChip(payload.device_id, status)).catch(showError);
   };
   socket.onclose = () => {
     text("stream-state", "RECONNECTING");
@@ -102,10 +116,6 @@ async function init() {
   for (const name of ["pq-location", "show-l1", "show-l2", "show-l3", "show-total"])
     document.getElementById(name).addEventListener("change", () => renderQuadrant(snapshot));
   document.getElementById("device-select").addEventListener("change", event => select(event.target.value).catch(showError));
-  document.getElementById("history-channel").addEventListener("change", event => {
-    historyState.channel = event.target.value; historyState.index = -1; refreshHistory().catch(showError);
-  });
-  document.getElementById("history-window").addEventListener("change", () => refreshHistory().catch(showError));
   const result = await registry();
   const selector = document.getElementById("device-select"), chips = document.getElementById("device-chips");
   for (const device of result.devices) {
@@ -121,6 +131,16 @@ async function init() {
     chip.addEventListener("click", () => select(device.id).catch(showError));
     chips.append(chip);
   }
+  for (const [id, reason] of result.invalid_devices || []) {
+    const chip = document.createElement("span");
+    chip.className = "device-configuration-error";
+    chip.textContent = `${id.toUpperCase()} · CONFIG ERROR`;
+    chip.title = reason;
+    chips.append(chip);
+  }
+  await Promise.all(result.devices.map(async device => {
+    try { setChip(device.id, await diagnostic(device.id)); } catch (error) { showError(error); }
+  }));
   if (result.devices.length) await select(result.devices.find(d => d.enabled)?.id || result.devices[0].id);
   connect();
   refreshTimer = setInterval(() => {

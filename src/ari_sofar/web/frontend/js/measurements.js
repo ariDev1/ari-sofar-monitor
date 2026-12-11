@@ -1,4 +1,5 @@
 // SOFAR labels map to stable catalogue IDs, never to inferred flow directions.
+import {formatValue, signClass} from "./formatting.js";
 const rows = [
   ["U", "ac_voltage", "V"], ["I INV", "inverter_current", "A"],
   ["P INV", "inverter_active_power", "W"], ["Q INV", "inverter_reactive_power", "var"],
@@ -13,14 +14,7 @@ const dcRows = {
     ["BAT P", "battery1_power"], ["SOC", "battery1_soc"], ["SOH", "battery1_soh"],
     ["TEMP", "battery1_temperature"]],
 };
-const text = value => {
-  if (value == null) return "—";
-  const valueText = Number(value).toPrecision(6);
-  return (value > 0 ? "+" : "") + (valueText.includes(".")
-    ? valueText.replace(/(\.\d*?[1-9])0+(?=$|e)/, "$1").replace(/\.0+(?=$|e)/, "")
-    : valueText);
-};
-export function signed(value) { return text(value); }
+export function signed(value) { return formatValue(value, "active_power", "W"); }
 export function byName(snapshot) { return new Map((snapshot?.measurements || []).map(m => [m.name, m])); }
 function createRow(label, id) {
   const element = document.createElement("div");
@@ -38,10 +32,16 @@ function createRow(label, id) {
 }
 function setRow(element, m) {
   const number = element.querySelector("strong");
-  number.textContent = m ? text(m.value) : "—";
-  number.classList.toggle("positive", m?.value > 0);
-  number.classList.toggle("negative", m?.value < 0);
-  number.title = m ? `${m.semantic_status}; sign: ${m.sign_status}; ${m.response_received_at}` : "No acquired measurement in latest cycle";
+  number.textContent = m ? formatValue(m.value, element.dataset.channel, m.unit) : "—";
+  const color = signClass(m?.value, element.dataset.channel, m?.unit);
+  number.classList.toggle("positive", color === "positive");
+  number.classList.toggle("negative", color === "negative");
+  number.title = m ? `${m.semantic_status}; sign: ${m.sign_status}; ${m.response_received_at || "calculation"}${
+    m.outside_expected_range ? "; OUTSIDE EXPECTED |PF| ≤ 1 (unchanged)" : ""}` :
+    "No acquired measurement in latest cycle";
+  element.querySelector(".label").title = m?.outside_expected_range ?
+    "Unexpected calculated PF magnitude; original P/S is preserved" : "";
+  element.classList.toggle("unexpected", Boolean(m?.outside_expected_range));
   element.querySelector(".unit").textContent = m?.unit === "1" ? "" : m?.unit || "";
 }
 export function renderMeasurements(snapshot, device = null) {
@@ -100,7 +100,8 @@ export function renderMeasurements(snapshot, device = null) {
     ["pcc_active_difference", "ΔP PCC"]]) {
     const span = document.createElement("span");
     const strong = document.createElement("strong");
-    strong.textContent = derived[name] ? `${signed(derived[name].value)} ${derived[name].unit}` : "—";
+    strong.textContent = derived[name] ? `${formatValue(derived[name].value, name, derived[name].unit)} ${derived[name].unit}` : "—";
+    strong.className = signClass(derived[name]?.value, name, derived[name]?.unit);
     span.append(label, strong);
     sums.append(span);
   }

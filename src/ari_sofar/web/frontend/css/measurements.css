@@ -1,5 +1,9 @@
 .phase-panel, .dc-panel { overflow: hidden; }
 .phase-panel h2 { padding: 5px 9px; border-bottom: 1px solid var(--border); background: var(--surface-2); }
+.phase-panel[data-phase=l1] h2 { border-left: 3px solid #70d7ff; }
+.phase-panel[data-phase=l2] h2 { border-left: 3px solid #76e2a0; }
+.phase-panel[data-phase=l3] h2 { border-left: 3px solid #ffd166; }
+.phase-panel[data-phase=total] h2 { border-left: 3px solid #ff8bd1; }
 .total-panel { border-color: var(--border-strong); }
 .measurement-table { display: grid; grid-template-columns: 1fr 1fr; gap: 0 9px; padding: 4px 8px; }
 .measurement-row { display: grid; grid-template-columns: minmax(44px, 1fr) auto auto; align-items: baseline; gap: 3px; min-height: 21px; border-bottom: 1px solid #44566a45; }
@@ -26,3 +30,4 @@
 .raw-table td, .raw-table th { padding: 4px 5px; border-bottom: 1px solid var(--border); }
 .raw-table td:nth-child(2), .raw-table td:nth-child(3) { color: var(--accent); }
 @media (max-width: 1500px) { .measurement-table { grid-template-columns: 1fr; } }
+.measurement-row.unexpected .label::after { content: " !"; color: var(--danger); }

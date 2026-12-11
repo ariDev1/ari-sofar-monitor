@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+- Refine the existing workstation with compact AC/PV/battery history controls, simultaneous phase/reported-total plots, stable pinned sample identities, bounded newest-first pagination and incremental live retrieval.
+- Add manual/automatic vertical scaling, visible zero and missing-evidence markers, phase-consistent SVG vectors/legends, and an expandable exact-provenance inspector.
+- Centralize engineering-only display formatting; preserve exact stored and exported values. Mark unexpected calculated PF without clipping or correcting it.
+- Correct energy coverage to the complete requested interval, distinguishing zero coverage from zero energy, with leading/trailing gaps and channel-specific failures.
+- Consolidate CLI/web exports through one bounded serializer with complete raw provenance and explicit response/request timestamp filtering. Historical catalogue definitions are never silently substituted.
+- Retain SQLite schema v5 and function-03-only acquisition.
+
 ## 0.2.0
 - Add a single-owner local aiohttp research service with independent persistent acquisition workers, bounded WebSocket notifications and versioned read-only SQLite API.
 - Add independently implemented ARI-style native HTML/CSS/JS workstation: device selection, signed phase/PCC/PV/battery evidence, SVG P/Q vectors and discrete historical samples with exact provenance inspector.
