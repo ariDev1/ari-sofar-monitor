@@ -6,7 +6,7 @@ import sys
 import threading
 
 from . import __version__
-from .acquisition import run_worker
+from .acquisition import run_worker, diagnostic_session
 from .catalogue import load_catalogue
 from .decoder import decode_block
 from .devices import get_device, load_settings
@@ -105,6 +105,9 @@ def main(argv=None):
     store = None
     try:
         settings = load_settings(args.config)
+        if settings.invalid_devices:
+            for name, reason in settings.invalid_devices:
+                print(f"{name}: invalid device configuration: {reason}", file=sys.stderr)
         if args.command == "devices":
             if args.devices_command == "list":
                 for d in settings.devices:
@@ -118,14 +121,12 @@ def main(argv=None):
                           f"{d.address}\t{catalogue_label}")
                 return 0
             device = get_device(settings, args.device)
+            if not device.enabled:
+                raise ValueError(f"{device.id} is disabled")
             catalogue = _load_device_catalogue(settings, device, args.config)
-            transport = _transport(device)
-            try:
-                values = transport.read_holding_registers(0x0404, 1)
-                print(f"{device.id}: function 03 read 0x0404 returned {values}; "
-                      "operating-state semantics are provisional")
-            finally:
-                transport.disconnect()
+            values = diagnostic_session(device, _transport)
+            print(f"{device.id}: function 03 read 0x0404 returned {values}; "
+                  "operating-state semantics are provisional")
             return 0
         if args.command == "registers":
             selected = settings.devices[0] if settings.devices else None
@@ -140,10 +141,22 @@ def main(argv=None):
         store = Store(settings.database)
         if args.command == "status":
             rows = store.status()
+            seen = set()
             for row in rows:
+                seen.add(row[0])
                 print(f"{row[0]}: {row[1]} cycles; last started {row[2]}")
-                for block, state in store.freshness(row[0]).items():
+                details = store.freshness_details(row[0])
+                print(f"  last successful acquisition: {details['last_success_at']}")
+                print(f"  last communication failure: {details['last_communication_failure']}")
+                print(f"  semantically uncertain measurements: {len(details['semantic_uncertainty'])}")
+                for block, state in details["blocks"].items():
                     print(f"  {block}: {state}")
+            for device in settings.devices:
+                if device.id not in seen:
+                    print(f"{device.id}: no acquisition history")
+            issues = store.provenance_issues()
+            if issues:
+                print(f"Historical provenance audit: {len(issues)} unresolved or repaired links")
             if not rows:
                 print("No acquisition cycles stored.")
             return 0
@@ -170,6 +183,8 @@ def main(argv=None):
                 raise ValueError("Choose --device or --all, not both")
             if args.once and args.cycles is not None:
                 raise ValueError("Choose --once or --cycles, not both")
+            if args.device and not get_device(settings, args.device).enabled:
+                raise ValueError(f"{args.device} is disabled")
             selected = ([get_device(settings, args.device)] if args.device else
                         [d for d in settings.devices if d.enabled] if args.all or not args.device else [])
             if not selected:
@@ -189,7 +204,7 @@ def main(argv=None):
                 return 2
             stop = threading.Event()
             threads = []
-            had_errors = [bool(errors)]
+            had_errors = [bool(errors) or bool(settings.invalid_devices)]
             def execute(device, catalogue, worker_store):
                 def report(cycle, blocks, overrun, **kw):
                     _print_cycle(device, catalogue, cycle, blocks, overrun, args.raw, **kw)

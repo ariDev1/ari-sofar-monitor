@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from dataclasses import replace
 from contextlib import contextmanager
 import hashlib
+import fcntl
 import os
 from pathlib import Path
 import tempfile
@@ -16,6 +17,7 @@ from .measurements import BlockResult
 BLOCKS = (("ac", 0x0484, 42), ("pv", 0x0584, 6), ("battery", 0x0604, 6))
 _channel_locks_guard = threading.Lock()
 _channel_locks: dict[tuple, threading.Lock] = {}
+LOCK_TIMEOUT = 5.0
 
 
 class ChannelLockError(RuntimeError):
@@ -34,7 +36,9 @@ def _channel_lock(device):
 
 
 @contextmanager
-def _serialized_channel(device):
+def _serialized_channel(device, *, timeout=None):
+    if timeout is None:
+        timeout = LOCK_TIMEOUT
     key = (device.address, device.port, device.logger_serial)
     thread_lock = _channel_lock(device)
     lock_dir = Path(tempfile.gettempdir()) / "ari-sofar-monitor-channel-locks"
@@ -44,24 +48,53 @@ def _serialized_channel(device):
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     except OSError as exc:
         raise ChannelLockError(f"Unable to create local channel lock: {exc}") from exc
-    with thread_lock:
+    deadline = time.monotonic() + timeout
+    acquired = thread_lock.acquire(timeout=max(0, deadline - time.monotonic()))
+    if not acquired:
+        os.close(fd)
+        raise ChannelLockError("Timed out waiting for local thread channel lock")
+    locked = False
+    try:
         try:
-            try:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            except ImportError:
-                # The in-process lock still protects threaded workers on platforms
-                # without POSIX flock; cross-process serialization requires POSIX.
-                pass
-            except OSError as exc:
-                raise ChannelLockError(f"Unable to acquire local channel lock: {exc}") from exc
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise ChannelLockError("Timed out waiting for local process channel lock")
+                    time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+                except OSError as exc:
+                    raise ChannelLockError(f"Unable to acquire local channel lock: {exc}") from exc
             yield
         finally:
-            try:
-                if "fcntl" in locals():
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+            if locked:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        thread_lock.release()
+        os.close(fd)
+
+
+def diagnostic_read(device, transport, address=0x0404, count=1):
+    """The same channel ownership as acquisition; function 03 only."""
+    with _serialized_channel(device):
+        return transport.read_holding_registers(address, count)
+
+
+def diagnostic_session(device, transport_factory, address=0x0404, count=1):
+    """Keep connection setup, read and teardown under one channel lease."""
+    with _serialized_channel(device):
+        transport = transport_factory(device)
+        try:
+            return transport.read_holding_registers(address, count)
+        finally:
+            transport.disconnect()
+
+
+def _disconnect(device, transport):
+    with _serialized_channel(device):
+        transport.disconnect()
 
 
 def acquire_cycle(device, transport, catalogue, store):
@@ -75,27 +108,33 @@ def acquire_cycle(device, transport, catalogue, store):
                       catalogue.version, DECODER_VERSION, compatibility_status)
     results = []
     for name, address, count in BLOCKS:
-        with _serialized_channel(device):
-            request_at = datetime.now(timezone.utc)
-            monotonic_start = time.monotonic()
-            try:
-                raw = tuple(transport.read_holding_registers(address, count))
-            except Exception as exc:
-                communication = BlockResult(
-                    name, address, count, request_at, datetime.now(timezone.utc),
-                    (time.monotonic() - monotonic_start) * 1000, None, "communication_error",
-                    f"{type(exc).__name__}: {exc}")
-            else:
-                response_at = datetime.now(timezone.utc)
-                latency = (time.monotonic() - monotonic_start) * 1000
-                if len(raw) != count:
+        try:
+            with _serialized_channel(device):
+                request_at = datetime.now(timezone.utc)
+                monotonic_start = time.monotonic()
+                try:
+                    raw = tuple(transport.read_holding_registers(address, count))
+                except Exception as exc:
                     communication = BlockResult(
-                        name, address, count, request_at, response_at, latency, raw,
-                        "communication_error", f"Expected {count} words, received {len(raw)}")
+                        name, address, count, request_at, datetime.now(timezone.utc),
+                        (time.monotonic() - monotonic_start) * 1000, None, "communication_error",
+                        f"{type(exc).__name__}: {exc}")
                 else:
-                    communication = BlockResult(name, address, count, request_at, response_at,
-                                                latency, raw, "success")
+                    response_at = datetime.now(timezone.utc)
+                    latency = (time.monotonic() - monotonic_start) * 1000
+                    if len(raw) != count:
+                        communication = BlockResult(
+                            name, address, count, request_at, response_at, latency, raw,
+                            "communication_error", f"Expected {count} words, received {len(raw)}")
+                    else:
+                        communication = BlockResult(name, address, count, request_at, response_at,
+                                                    latency, raw, "success")
 
+        except ChannelLockError as exc:
+            # A local contention is not a request or a response.
+            store.finish_cycle(cycle_id, _iso(datetime.now(timezone.utc)), False,
+                               "coordination_error")
+            raise
         # Persist the response before invoking any decoder. A local storage failure
         # raises as a storage error and is never converted into a communication error.
         block_id = store.add_block(cycle_id, device.id, communication, catalogue.id,
@@ -144,25 +183,44 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
     deadline = time.monotonic()
     backoff = 1.0
     transport = None
+    def notify(cycle, blocks, overrun, **errors):
+        if report:
+            try:
+                report(cycle, blocks, overrun, **errors)
+            except Exception:
+                # Reporting is not an acquisition attempt or a physical failure.
+                pass
+    def release():
+        nonlocal transport
+        if transport is not None:
+            try:
+                _disconnect(device, transport)
+            except Exception as exc:
+                notify(None, (), False, **({"coordination_error" if isinstance(exc, ChannelLockError)
+                                           else "disconnect_error": exc}))
+            finally:
+                transport = None
     try:
         while cycles is None or attempts < cycles:
             if stop_event and stop_event.is_set():
                 break
             try:
                 if transport is None:
-                    transport = transport_factory(device)
+                    with _serialized_channel(device):
+                        transport = transport_factory(device)
                 cycle_id, blocks, overrun = acquire_cycle(device, transport, catalogue, store)
                 attempts += 1
-                if report:
-                    report(cycle_id, blocks, overrun)
+                notify(cycle_id, blocks, overrun)
                 if any(block.outcome == "success" for block in blocks):
                     backoff = 1.0
                 else:
-                    transport.disconnect()
-                    transport = None
+                    release()
+                    wait = min(backoff, 60.0)
                     backoff = min(backoff * 2, 60.0)
                 deadline += device.poll_interval
                 delay = deadline - time.monotonic()
+                if not any(block.outcome == "success" for block in blocks):
+                    delay = max(delay, wait)
                 if delay > 0 and (cycles is None or attempts < cycles):
                     if stop_event:
                         stop_event.wait(delay)
@@ -175,7 +233,9 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
             except Exception as exc:
                 # This includes connection establishment and local storage errors,
                 # reported distinctly and recorded when connection establishment failed.
-                if transport is None:
+                if isinstance(exc, ChannelLockError):
+                    notify(None, (), False, coordination_error=exc)
+                elif transport is None:
                     now = datetime.now(timezone.utc).isoformat()
                     failure_outcome = ("connection_error" if isinstance(exc, OSError)
                                        else "configuration_error")
@@ -185,23 +245,16 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                             DECODER_VERSION, f"{type(exc).__name__}: {exc}",
                             catalogue.compatibility(device.model, device.firmware)[1],
                             failure_outcome)
-                        if report:
-                            report(None, (), False, **{failure_outcome: exc})
+                        notify(None, (), False, **{failure_outcome: exc})
                     except Exception as storage_exc:
-                        if report:
-                            report(None, (), False, storage_error=storage_exc)
-                        else:
+                        notify(None, (), False, storage_error=storage_exc)
+                        if not report:
                             raise
-                elif report:
-                    report(None, (), False, storage_error=exc)
+                else:
+                    notify(None, (), False, storage_error=exc)
                 attempts += 1
                 if transport is not None:
-                    try:
-                        transport.disconnect()
-                    except Exception as disconnect_exc:
-                        if report:
-                            report(None, (), False, disconnect_error=disconnect_exc)
-                    transport = None
+                    release()
                 if cycles is not None and attempts >= cycles:
                     break
                 wait = min(backoff, 60.0)
@@ -212,5 +265,5 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     time.sleep(wait)
     finally:
         if transport is not None:
-            transport.disconnect()
+            release()
     return attempts

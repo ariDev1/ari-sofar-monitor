@@ -45,6 +45,7 @@ class EnergyIntegration:
     coverage_fraction: float | None
     missing_intervals: tuple[tuple[datetime, datetime], ...]
     max_interval: timedelta
+    excluded_intervals: tuple[tuple[datetime, datetime, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -65,7 +66,8 @@ def assess_signed_power_factor(active_power_w: float,
 
 
 def integrate_signed_energy(samples: Iterable[tuple[datetime, float]], *,
-                            max_interval: timedelta) -> EnergyIntegration | None:
+                             max_interval: timedelta,
+                             failures: Iterable[tuple[datetime, str]] = ()) -> EnergyIntegration | None:
     """Integrate only adjacent observations no farther apart than max_interval.
 
     Linear interpolation is an explicit assumption within covered intervals. Zero
@@ -74,10 +76,12 @@ def integrate_signed_energy(samples: Iterable[tuple[datetime, float]], *,
     if max_interval <= timedelta(0):
         raise ValueError("max_interval must be strictly positive")
     points = list(samples)
+    known_failures = sorted(failures, key=lambda failure: failure[0])
     if len(points) < 2:
         return None
     positive = negative = covered = total = 0.0
     missing = []
+    excluded = []
     for (t0, p0), (t1, p1) in zip(points, points[1:]):
         seconds = (t1 - t0).total_seconds()
         if seconds < 0:
@@ -85,8 +89,14 @@ def integrate_signed_energy(samples: Iterable[tuple[datetime, float]], *,
         total += seconds
         if seconds == 0:
             continue
+        reasons = [reason for at, reason in known_failures if t0 < at < t1]
         if t1 - t0 > max_interval:
             missing.append((t0, t1))
+            excluded.append((t0, t1, "timestamp_gap"))
+            continue
+        if reasons:
+            missing.append((t0, t1))
+            excluded.append((t0, t1, "acquisition_failure: " + ", ".join(reasons)))
             continue
         covered += seconds
         if p0 >= 0 and p1 >= 0:
@@ -105,7 +115,8 @@ def integrate_signed_energy(samples: Iterable[tuple[datetime, float]], *,
                 negative -= 0.5 * abs(p0) * first_seconds / 3_600_000
                 positive += 0.5 * p1 * second_seconds / 3_600_000
     return EnergyIntegration(positive, negative, positive + negative, covered, total,
-                            covered / total if total else None, tuple(missing), max_interval)
+                             covered / total if total else None, tuple(missing), max_interval,
+                             tuple(excluded))
 
 
 def signed_energy_kwh(samples: Iterable[tuple[datetime, float]], *,

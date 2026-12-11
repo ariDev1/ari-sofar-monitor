@@ -1,6 +1,6 @@
 # ARI SOFAR Monitor
 
-Version 0.1.1 is a local-first, read-only acquisition and research foundation. Raw response blocks are committed before decoding; decoded evidence references its block and carries per-device catalogue and decoder provenance. No GUI or cloud integration is included.
+Version 0.1.2 is a local-first, read-only acquisition and research foundation. Raw response blocks are committed before decoding; decoded evidence references its block and carries per-device catalogue and decoder provenance. No GUI or cloud integration is included.
 
 ## Install
 
@@ -34,7 +34,7 @@ ari-sofar export --device inverter_lab --raw --format jsonl
 
 Acquisition is read-only, uses only function code 03, and requests the three tested blocks serially per cycle. `--once` and `--cycles N` are bounded attempts and terminate even when connection establishment fails. `--raw` with `acquire` includes response words in terminal output. Each device resolves and validates its own catalogue; equal values on separate devices are not assumed to have equal semantics.
 
-The database schema is versioned. Opening a schema-v1 or schema-v2 database runs additive transactions which leave original raw words, signed decoded values, device IDs and timestamps unchanged. Back up valuable databases before upgrades. See [architecture](docs/architecture.md) for export and migration details.
+The database schema is versioned. Opening a schema-v1/v2/v3 database runs additive transactions which leave original raw words, signed decoded values, device IDs and timestamps unchanged; schema v4 audits and repairs only provenance-link metadata. Back up valuable databases before upgrades. See [architecture](docs/architecture.md) for export and migration details.
 
 The tracked laboratory fixture is a sanitized public test copy: its logger serial is replaced, while electrical register words and timestamps are retained. The unmodified original remains local under the ignored `.private-evidence/` directory. The original fixture was included in the already-published v0.1.0 commit; removing it from the current tree does not erase the old public Git object. Repository owners should treat that serial as previously exposed and rotate/assess it as appropriate. Git history is not rewritten automatically.
 

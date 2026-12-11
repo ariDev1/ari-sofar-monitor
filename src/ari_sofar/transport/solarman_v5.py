@@ -15,8 +15,6 @@ class SolarmanV5Transport(RegisterTransport):
 
     def read_holding_registers(self, register_addr: int, quantity: int) -> list[int]:
         result = self._logger.read_holding_registers(register_addr=register_addr, quantity=quantity)
-        if len(result) != quantity:
-            raise IOError(f"Expected {quantity} registers at 0x{register_addr:04X}, received {len(result)}")
         return list(result)
 
     def disconnect(self) -> None:

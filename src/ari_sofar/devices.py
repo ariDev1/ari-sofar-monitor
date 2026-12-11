@@ -28,32 +28,50 @@ class Settings:
     database: str
     catalogue_path: str
     devices: tuple[Device, ...]
+    invalid_devices: tuple[tuple[str, str], ...] = ()
 
 
 def load_settings(path: str | Path) -> Settings:
     with Path(path).open("rb") as stream:
         data = tomllib.load(stream)
-    devices = tuple(Device(**row) for row in data.get("devices", []))
+    if not isinstance(data.get("devices", []), list):
+        raise ValueError("Invalid global devices configuration")
+    devices = []
+    invalid = []
+    for row in data.get("devices", []):
+        label = str(row.get("id", "<missing>")) if isinstance(row, dict) else "<missing>"
+        try:
+            device = Device(**row)
+            if (not device.id or not isinstance(device.enabled, bool) or
+                not isinstance(device.logger_serial, int) or
+                not isinstance(device.port, int) or not 1 <= device.port <= 65535 or
+                not isinstance(device.slave_id, int) or not 1 <= device.slave_id <= 247 or
+                not isinstance(device.poll_interval, (int, float)) or device.poll_interval <= 0):
+                raise ValueError("Invalid device fields or polling interval")
+            devices.append(device)
+        except (TypeError, ValueError) as exc:
+            invalid.append((label, str(exc)))
+    devices = tuple(devices)
     ids = [device.id for device in devices]
     if len(set(ids)) != len(ids):
         raise ValueError("Device IDs must be unique")
-    if any(device.poll_interval <= 0 for device in devices):
-        raise ValueError("Polling interval must be greater than zero")
-    identities = {}
-    endpoints = {}
+    channels = {}
+    serials = {}
     for device in devices:
-        identity = device.logger_serial
-        endpoint = (device.address, device.port, device.slave_id)
-        if identity in identities and identities[identity] != (device.address, device.port):
-            raise ValueError(f"Duplicate logger identity configured for {device.id}")
-        if endpoint in endpoints and endpoints[endpoint] != identity:
-            raise ValueError(f"Duplicate logger endpoint configured for {device.id}")
-        if endpoint in endpoints and device.address != "SET_LOCALLY":
-            raise ValueError(f"Duplicate logger endpoint configured for {device.id}")
-        identities[identity] = (device.address, device.port)
-        endpoints[endpoint] = identity
+        if not device.enabled or not device.address or device.address == "SET_LOCALLY":
+            continue
+        channel = (device.address, device.port)
+        for index, seen in ((channels, channel), (serials, device.logger_serial)):
+            if seen in index:
+                invalid.extend(((device.id, "Duplicate physical communication channel"),
+                                (index[seen], "Duplicate physical communication channel")))
+            else:
+                index[seen] = device.id
+    unsafe = {name for name, _ in invalid}
     return Settings(data.get("database", "ari-sofar.sqlite"),
-                    data.get("catalogue", "registers/sofar_hyd_g3.toml"), devices)
+                     data.get("catalogue", "registers/sofar_hyd_g3.toml"),
+                     tuple(d for d in devices if d.id not in unsafe),
+                     tuple(dict.fromkeys(invalid)))
 
 
 def get_device(settings: Settings, device_id: str) -> Device:

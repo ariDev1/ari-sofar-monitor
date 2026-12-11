@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from .measurements import BlockResult, DecodedMeasurement, iso
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class Store:
@@ -49,15 +49,18 @@ class Store:
         """)
         current = self.db.execute("SELECT version FROM schema_info LIMIT 1").fetchone()
         if current is None:
-            self.db.execute("INSERT INTO schema_info VALUES (?)", (SCHEMA_VERSION,))
+            self.db.execute("INSERT INTO schema_info VALUES (3)")
             self.db.commit()
-            current = (SCHEMA_VERSION,)
+            current = (3,)
         if current[0] == 1:
             self._migrate_v1_to_v2()
             current = (2,)
         if current[0] == 2:
             self._migrate_v2_to_v3()
             current = (3,)
+        if current[0] == 3:
+            self._migrate_v3_to_v4()
+            current = (4,)
         if current[0] != SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported database schema version {current[0]}")
 
@@ -79,20 +82,12 @@ class Store:
             self.db.execute("ALTER TABLE measurements ADD COLUMN communication_latency_ms REAL")
             self.db.execute("ALTER TABLE measurements ADD COLUMN sign_status TEXT NOT NULL DEFAULT 'legacy_unknown'")
             self.db.execute("ALTER TABLE measurements ADD COLUMN validation_status TEXT NOT NULL DEFAULT 'legacy_unknown'")
-            # Link only when exact words and their decoded register address fall in the
-            # original successful raw block. This is linkage metadata, not changed evidence.
-            self.db.execute("""
-              UPDATE measurements SET block_id=(
-                SELECT b.block_id FROM blocks b
-                WHERE b.cycle_id=measurements.cycle_id AND b.device_id=measurements.device_id
-                  AND b.outcome='success'
-                  AND measurements.raw_address>=b.start_address
-                  AND measurements.raw_address < b.start_address+b.register_count
-                  AND json_extract(b.raw_words_json,
-                    '$[' || (measurements.raw_address-b.start_address) || ']') =
-                    json_extract(measurements.raw_words_json, '$[0]')
-                ORDER BY b.block_id LIMIT 1)
-            """)
+            for mid, cycle, device, address, words in self.db.execute(
+                    "SELECT measurement_id,cycle_id,device_id,raw_address,raw_words_json FROM measurements"):
+                matches = self._matching_blocks(cycle, device, address, words)
+                if len(matches) == 1:
+                    self.db.execute("UPDATE measurements SET block_id=? WHERE measurement_id=?",
+                                    (matches[0], mid))
             self.db.execute("UPDATE measurements SET catalogue_id=(SELECT catalogue_id FROM cycles WHERE cycles.cycle_id=measurements.cycle_id)")
             self.db.execute("""UPDATE measurements SET
               request_started_at=(SELECT request_started_at FROM blocks WHERE block_id=measurements.block_id),
@@ -115,6 +110,73 @@ class Store:
         except Exception:
             self.db.rollback()
             raise
+
+    def _matching_blocks(self, cycle, device, address, words):
+        try:
+            expected = json.loads(words)
+        except (ValueError, TypeError):
+            return []
+        if not isinstance(expected, list) or not expected:
+            return []
+        matches = []
+        for bid, start, count, raw in self.db.execute(
+                """SELECT block_id,start_address,register_count,raw_words_json FROM blocks
+                   WHERE cycle_id=? AND device_id=? AND outcome='success'
+                   AND start_address<=? AND start_address+register_count>=?""",
+                (cycle, device, address, address + len(expected))):
+            try:
+                received = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            offset = address - start
+            if isinstance(received, list) and len(received) >= offset + len(expected) and \
+                    received[offset:offset + len(expected)] == expected:
+                matches.append(bid)
+        return matches
+
+    def _migrate_v3_to_v4(self):
+        """Audit previous linkage; repair only metadata, retaining original links in audit."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute("""CREATE TABLE provenance_audit(
+              measurement_id INTEGER PRIMARY KEY, previous_block_id INTEGER,
+              resolved_block_id INTEGER, status TEXT NOT NULL,
+              audited_at TEXT NOT NULL)""")
+            rows = self.db.execute("""SELECT measurement_id,cycle_id,device_id,raw_address,
+                                            raw_words_json,block_id FROM measurements""").fetchall()
+            at = datetime.now(timezone.utc).isoformat()
+            for mid, cycle, device, address, words, old in rows:
+                matches = self._matching_blocks(cycle, device, address, words)
+                resolved = matches[0] if len(matches) == 1 else None
+                status = ("verified" if old == resolved and old is not None else
+                          "ambiguous" if len(matches) > 1 else
+                          "unverified" if not matches else "relinked")
+                if old != resolved:
+                    self.db.execute("UPDATE measurements SET block_id=?,request_started_at=NULL,"
+                                    "response_received_at=NULL,communication_latency_ms=NULL "
+                                    "WHERE measurement_id=?", (resolved, mid))
+                    if resolved is not None:
+                        self.db.execute("""UPDATE measurements SET
+                          request_started_at=(SELECT request_started_at FROM blocks WHERE block_id=?),
+                          response_received_at=(SELECT response_received_at FROM blocks WHERE block_id=?),
+                          communication_latency_ms=(SELECT latency_ms FROM blocks WHERE block_id=?)
+                          WHERE measurement_id=?""", (resolved, resolved, resolved, mid))
+                if status != "verified":
+                    self.db.execute("INSERT INTO provenance_audit VALUES(?,?,?,?,?)",
+                                    (mid, old, resolved, status, at))
+            self.db.execute("CREATE INDEX IF NOT EXISTS blocks_device_name_latest ON blocks(device_id,name,block_id DESC)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS blocks_device_outcome_latest ON blocks(device_id,outcome,block_id DESC)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS measurements_block_lookup ON measurements(block_id)")
+            self.db.execute("UPDATE schema_info SET version=4")
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def provenance_issues(self):
+        """Historical unresolved and repaired links, with original linkage retained."""
+        return self.db.execute("""SELECT measurement_id,previous_block_id,resolved_block_id,status
+                                  FROM provenance_audit ORDER BY measurement_id""").fetchall()
 
     def begin_cycle(self, cycle_id: str, device_id: str, started_at: str,
                     catalogue_id: str, catalogue_version: str, decoder_version: str,
@@ -192,19 +254,18 @@ class Store:
                                   GROUP BY device_id ORDER BY device_id""").fetchall()
 
     def freshness(self, device_id: str, *, max_age_seconds: float = 10.0,
-                  now: datetime | None = None) -> dict[str, str]:
-        """Report per-block acquisition/availability without treating repetition as stale."""
+                   now: datetime | None = None) -> dict[str, str]:
+        """Report communication freshness independently of unchanged values."""
         now = now or datetime.now(timezone.utc)
-        cursor = self.db.execute("""SELECT b.name,b.outcome,b.decode_outcome,b.storage_outcome,
-          b.raw_words_json,b.response_received_at,b.error,b.decode_error,b.block_id
-          FROM blocks b JOIN cycles c ON c.cycle_id=b.cycle_id
-          WHERE b.device_id=? ORDER BY c.started_at DESC,b.block_id DESC""", (device_id,))
-        latest = {}
-        for row in cursor:
-            latest.setdefault(row[0], row)
+        names = [r[0] for r in self.db.execute(
+            "SELECT DISTINCT name FROM blocks WHERE device_id=?", (device_id,))]
         states = {}
-        for name, row in latest.items():
-            _, outcome, decoding, storage, raw, response, error, decode_error, block_id = row
+        for name in names:
+            row = self.db.execute("""SELECT outcome,decode_outcome,storage_outcome,
+              raw_words_json,response_received_at,error,block_id
+              FROM blocks WHERE device_id=? AND name=? ORDER BY block_id DESC LIMIT 1""",
+              (device_id, name)).fetchone()
+            outcome, decoding, storage, raw, response, error, block_id = row
             if outcome == "connection_error":
                 state = "unavailable_device"
             elif outcome == "configuration_error":
@@ -215,21 +276,43 @@ class Store:
                 state = "storage_failure"
             elif decoding == "error":
                 state = "decoding_failure"
-            elif self.db.execute("SELECT count(*) FROM measurements WHERE block_id=?",
-                                 (block_id,)).fetchone()[0] == 0:
+            elif not self.db.execute("SELECT 1 FROM measurements WHERE block_id=? LIMIT 1",
+                                     (block_id,)).fetchone():
                 state = "unverified_register_functionality"
             elif response and (now - datetime.fromisoformat(response)).total_seconds() > max_age_seconds:
                 state = "outdated_last_success"
             else:
                 previous = self.db.execute("""SELECT raw_words_json FROM blocks
                   WHERE device_id=? AND name=? AND outcome='success' AND raw_words_json IS NOT NULL
-                    AND block_id < (SELECT max(block_id) FROM blocks
-                                    WHERE device_id=? AND name=?)
-                  ORDER BY block_id DESC LIMIT 1""", (device_id, name, device_id, name)).fetchone()
+                    AND block_id < ? ORDER BY block_id DESC LIMIT 1""",
+                    (device_id, name, block_id)).fetchone()
                 state = ("successful_identical" if previous and previous[0] == raw
                          else "successful_changed")
             states[name] = state
         return states
+
+    def freshness_details(self, device_id: str, *, max_age_seconds: float = 10.0,
+                          now: datetime | None = None):
+        """Bounded latest-success/failure lookups; absence is not a measured zero."""
+        success = self.db.execute("""SELECT response_received_at FROM blocks
+            WHERE device_id=? AND outcome='success' ORDER BY block_id DESC LIMIT 1""",
+            (device_id,)).fetchone()
+        failure = self.db.execute("""SELECT request_started_at,outcome,error FROM blocks
+            WHERE device_id=? AND outcome IN ('communication_error','connection_error')
+            ORDER BY block_id DESC LIMIT 1""", (device_id,)).fetchone()
+        uncertain = self.db.execute("""SELECT DISTINCT m.name,m.semantic_status,m.sign_status
+            FROM measurements m WHERE m.block_id IN (
+              SELECT max(b.block_id) FROM blocks b
+              WHERE b.device_id=? AND b.outcome='success' GROUP BY b.name)
+            AND (m.semantic_status NOT IN ('validated','confirmed')
+                 OR m.sign_status NOT IN ('validated','confirmed'))""",
+            (device_id,)).fetchall()
+        return {"has_history": bool(self.db.execute(
+                    "SELECT 1 FROM cycles WHERE device_id=? LIMIT 1", (device_id,)).fetchone()),
+                "last_success_at": success[0] if success else None,
+                "last_communication_failure": failure,
+                "semantic_uncertainty": uncertain,
+                "blocks": self.freshness(device_id, max_age_seconds=max_age_seconds, now=now)}
 
     def _export_measurements(self, device_id: str):
         return self.db.execute("""SELECT m.device_id,m.cycle_id,m.block_id,m.name,m.raw_address,
@@ -248,8 +331,8 @@ class Store:
                          "original_register_words", "cycle_started_at", "request_timestamp",
                          "response_timestamp", "communication_latency_ms", "catalogue_id",
                          "catalogue_version", "catalogue_compatibility_status", "decoder_version",
-                         "semantic_validation_status",
-                         "sign_validation_status", "sign_convention_status",
+                          "semantic_status",
+                          "validation_status", "sign_status",
                          "cycle_communication_outcome", "communication_outcome",
                          "decoding_outcome", "storage_outcome", "value", "unit"))
         cursor = self._export_measurements(device_id)
@@ -274,8 +357,8 @@ class Store:
         while rows := cursor.fetchmany(250):
             for row in rows:
                 device, cycle, block_id, name, address, count, req, resp, latency, raw, cat, ver, dec, comm, decoding, storage, error, decode_error, storage_error, compatibility = row
-                words = json.loads(raw) if raw is not None else [None] * count
-                offsets = range(count) if count else (None,)
+                words = json.loads(raw) if raw is not None else []
+                offsets = range(max(count, len(words))) if count or words else (None,)
                 for offset in offsets:
                     word = words[offset] if offset is not None and offset < len(words) else None
                     writer.writerow((device, cycle, block_id, name,
@@ -298,7 +381,7 @@ class Store:
                 destination.write(json.dumps({
                     "device_id": r[0], "cycle_id": r[1], "block_id": r[2], "block_name": r[3],
                     "register_address": r[4], "register_count": r[5], "raw_words": raw,
-                    "unmapped_words": raw, "cycle_started_at": r[20], "request_timestamp": r[6],
+                     "cycle_started_at": r[20], "request_timestamp": r[6],
                     "response_timestamp": r[7], "communication_latency_ms": r[8],
                     "catalogue_id": r[10], "catalogue_version": r[11],
                     "catalogue_compatibility_status": r[19], "decoder_version": r[12],
