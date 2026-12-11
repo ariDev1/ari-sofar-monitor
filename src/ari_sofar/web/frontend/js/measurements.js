@@ -37,6 +37,8 @@ function setRow(element, m) {
   number.classList.toggle("positive", color === "positive");
   number.classList.toggle("negative", color === "negative");
   number.title = m ? `${m.semantic_status}; sign: ${m.sign_status}; ${m.response_received_at || "calculation"}${
+    m.assumption ? `; ${m.assumption}` : ""}${
+    m.p_exceeds_s ? "; P MAGNITUDE EXCEEDS U·I (N withheld, not clamped)" : ""}${
     m.outside_expected_range ? "; OUTSIDE EXPECTED |PF| ≤ 1 (unchanged)" : ""}` :
     "No acquired measurement in latest cycle";
   element.querySelector(".label").title = m?.outside_expected_range ?
@@ -53,7 +55,8 @@ export function renderMeasurements(snapshot, device = null) {
       if (phase === "total") {
         for (const [label, channel] of [["f", "ac_frequency"],
           ["P INV", "inverter_active_power_total"], ["Q INV", "inverter_reactive_power_total"],
-          ["PF? INV", "inverter_power_factor_total_candidate"],
+          ["S INV", "inverter_apparent_power_total_reported"],
+          ["PF INV", "power_factor_total_reported"],
           ["P PCC", "pcc_active_power_total"], ["Q PCC", "pcc_reactive_power_total"]])
           table.append(createRow(label, channel));
       } else {
@@ -62,6 +65,7 @@ export function renderMeasurements(snapshot, device = null) {
           table.append(createRow(label, `${prefix}_${suffix}`));
         }
         for (const [label, key] of [["S INV*", `inverter_apparent_power_${phase}`],
+          ["N INV*", `inverter_non_active_power_${phase}`],
           ["PF CALC*", `inverter_calculated_pf_${phase}`]]) {
           const row = createRow(label, key);
           row.classList.add("derived");
@@ -72,7 +76,8 @@ export function renderMeasurements(snapshot, device = null) {
     for (const row of table.querySelectorAll("[data-channel]")) {
       const calculation = snapshot?.derived?.[row.dataset.channel];
       setRow(row, map.get(row.dataset.channel) ||
-        (calculation ? {...calculation, semantic_status: "calculated", sign_status: "assumed co-location"} : null));
+        (calculation ? {...calculation, semantic_status: "calculated",
+          sign_status: calculation.sign || "assumed co-location"} : null));
     }
   }
   for (const [target, definitions] of Object.entries(dcRows)) {

@@ -30,8 +30,8 @@ def test_raw_export_contains_unmapped_words_failed_requests_and_provenance(tmp_p
     raw = io.StringIO()
     store.export_raw_csv(device.id, raw)
     rows = list(csv.DictReader(io.StringIO(raw.getvalue())))
-    assert len(rows) == 42 + 6 + 6
-    assert any(r["original_register_word"] == "6" and r["register_address"] == str(0x048A)
+    assert len(rows) == 62 + 6 + 6
+    assert any(r["original_register_word"] == "12" and r["register_address"] == str(0x048C)
                for r in rows)  # includes words not mapped as measurements
     failed = [r for r in rows if r["communication_outcome"] == "communication_error"]
     assert len(failed) == 6 and all(r["original_register_word"] == "" for r in failed)

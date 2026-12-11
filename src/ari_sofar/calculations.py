@@ -2,6 +2,7 @@
 from datetime import datetime
 from dataclasses import dataclass
 from datetime import timedelta
+import math
 from typing import Iterable
 
 
@@ -28,6 +29,34 @@ def signed_power_factor(active_power_w: float, apparent_power_va_value: float) -
     if apparent_power_va_value <= 0:
         return None
     return active_power_w / apparent_power_va_value
+
+
+@dataclass(frozen=True)
+class NonActivePower:
+    """Unsigned non-active magnitude; never a capacitive/inductive statement."""
+    value: float | None
+    assumption: str
+    p_exceeds_s: bool
+
+
+def non_active_power_var(voltage_v: float, current_a: float, active_power_w: float, *,
+                         voltage_location: str, current_location: str) -> NonActivePower:
+    """N = sqrt((U*I)^2 - P^2) from co-located, same-block evidence.
+
+    No sign is assigned. The magnitude includes distortion and therefore is not
+    interchangeable with a fundamental reactive-power reading. If |P| exceeds
+    U*I the triangle is inconsistent; the value is withheld, not clamped.
+    """
+    apparent = apparent_power_va(voltage_v, current_a,
+                                 voltage_location=voltage_location,
+                                 current_location=current_location)
+    assumption = ("N = sqrt((U*I)^2 - P^2); same-block co-located U, I and P; "
+                  "magnitude only; sign unresolved; distortion included")
+    if active_power_w * active_power_w > apparent * apparent:
+        return NonActivePower(None, assumption, True)
+    return NonActivePower(math.sqrt(max(0.0, apparent * apparent -
+                                         active_power_w * active_power_w)),
+                          assumption, False)
 
 
 def pv_interface_total_power(power_values_w: Iterable[float]) -> float:

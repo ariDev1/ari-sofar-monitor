@@ -52,10 +52,11 @@
   </section>
   <section class="science-grid">
     <article class="science-panel quadrant-panel">
-      <div class="section-title"><span class="eyebrow">SIGNED P / Q · PROVISIONAL REACTIVE REGISTERS</span><h2>Four-quadrant vectors</h2></div>
+      <div class="section-title"><span class="eyebrow">SIGNED P / Q · REPORTED REGISTERS KEPT SEPARATE FROM CALCULATIONS</span><h2>Four-quadrant vectors</h2></div>
       <div class="inline-controls"><label for="pq-location">LOCATION</label><select id="pq-location"><option value="inverter">INVERTER AC</option><option value="pcc">PCC</option></select><label><input id="show-l1" type="checkbox" checked> L1</label><label><input id="show-l2" type="checkbox" checked> L2</label><label><input id="show-l3" type="checkbox" checked> L3</label><label><input id="show-total" type="checkbox" checked> TOTAL</label></div>
       <svg id="pq-plot" viewBox="0 0 430 390" role="img" aria-label="Measured signed P/Q vectors with common axis scale"></svg>
       <div id="pq-legend" class="legend"></div>
+      <div id="pq-calculations" class="pq-calculations" aria-label="Reported reactive power, calculated unsigned non-active power, calculated power factor and capability-mask support"></div>
     </article>
     <article class="science-panel history-panel">
       <div class="section-title history-title"><div><span class="eyebrow">EXACT STORED SAMPLES · UTC TIME BASE</span><h2>Measurement history</h2></div><strong id="history-mode">LIVE FOLLOW</strong></div>

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 
 from aiohttp import web
+from .capability import ac_capability
 from .keys import RUNTIME
 
 # Repository-root research catalogue. Installed deployments may not ship it;
@@ -84,7 +85,13 @@ async def devices(request):
 
 async def latest(request):
     device = _device(request)
-    return web.json_response(await _query(request, "latest", device.id))
+    snapshot = await _query(request, "latest", device.id)
+    catalogue = _runtime(request).catalogues.get(device.id)
+    ac_block = next((block for block in snapshot["blocks"]
+                     if block["name"] == "ac"), None)
+    snapshot["ac_capability"] = ac_capability(
+        ac_block, catalogue.definitions if catalogue else ())
+    return web.json_response(snapshot)
 
 
 async def history(request):
@@ -109,7 +116,7 @@ async def series(request):
     calculated = (channel and
                   (channel in {"pv_interface_combined_power"} or
                    channel in {f"inverter_{kind}_{phase}" for kind in
-                               ("apparent_power", "calculated_pf")
+                               ("apparent_power", "calculated_pf", "non_active_power")
                                for phase in ("l1", "l2", "l3")}))
     if not catalogue or (channel not in {d.id for d in catalogue.definitions} and not calculated):
         raise web.HTTPBadRequest(text="Unknown measurement channel")

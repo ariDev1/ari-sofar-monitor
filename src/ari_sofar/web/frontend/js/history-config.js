@@ -2,18 +2,23 @@
 export const COLORS = Object.freeze({l1: "#70d7ff", l2: "#76e2a0",
   l3: "#ffd166", total: "#ff8bd1"});
 export const PHASES = ["l1", "l2", "l3", "total"];
-export const FIELDS = Object.freeze({ac: ["P", "Q", "U", "I", "S", "PF", "f"],
+export const FIELDS = Object.freeze({ac: ["P", "Q", "U", "I", "S", "N", "PF", "f"],
   pv: ["P", "U", "I"], battery: ["P", "U", "I", "SOC", "SOH", "TEMP"]});
 export function channelFor(group, location, field, phase) {
   if (group === "ac") {
     if (field === "f") return phase === "total" ? "ac_frequency" : null;
-    if (location === "pcc" && ["U", "S", "PF"].includes(field)) return null;
+    if (location === "pcc" && field === "U") return null;
     if (field === "U") return phase === "total" ? null : `ac_voltage_${phase}`;
     if (field === "I") return phase === "total" ? null : `${location}_current_${phase}`;
-    if (field === "S") return phase === "total" ? null : `inverter_apparent_power_${phase}`;
-    if (field === "PF") return location === "inverter" ?
-      (phase === "total" ? "inverter_power_factor_total_candidate" :
-        `inverter_calculated_pf_${phase}`) : null;
+    if (field === "S") return phase === "total" ? "inverter_apparent_power_total_reported" :
+      `inverter_apparent_power_${phase}`;
+    if (field === "N") return location === "inverter" && phase !== "total" ?
+      `inverter_non_active_power_${phase}` : null;
+    if (field === "PF") {
+      if (phase === "total") return location === "inverter" ? "power_factor_total_reported" : null;
+      return location === "inverter" ? `inverter_calculated_pf_${phase}` :
+        `pcc_power_factor_${phase}`;
+    }
     return `${location}_${field === "P" ? "active" : "reactive"}_power_${phase}`;
   }
   if (group === "pv") {
@@ -35,6 +40,10 @@ export function seriesFor(group, location, field, available) {
         available.has(`ac_voltage_${s.phase}`) &&
         available.has(`inverter_current_${s.phase}`)) ||
       (s.channel.startsWith("inverter_calculated_pf_") &&
+        available.has(`inverter_active_power_${s.phase}`) &&
+        available.has(`inverter_current_${s.phase}`) &&
+        available.has(`ac_voltage_${s.phase}`)) ||
+      (s.channel.startsWith("inverter_non_active_power_") &&
         available.has(`inverter_active_power_${s.phase}`) &&
         available.has(`inverter_current_${s.phase}`) &&
         available.has(`ac_voltage_${s.phase}`)) ||

@@ -10,7 +10,8 @@ ROOT = Path(__file__).parents[1]
 def test_catalogue_loads_and_has_expected_sections():
     catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3.toml")
     assert catalogue.id == "sofar_hyd_g3"
-    assert catalogue.at(0x0487).semantic_status == "candidate"
+    assert catalogue.at(0x0487).id == "inverter_apparent_power_total_reported"
+    assert catalogue.at(0x04BD).id == "power_factor_total_reported"
     assert catalogue.at(0x0684).count == 2
     assert catalogue.at(0x0586).description.find("not automatically solar") >= 0
     assert catalogue.compatibility("unverified model", "unverified firmware") == (

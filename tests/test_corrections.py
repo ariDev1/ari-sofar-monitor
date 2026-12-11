@@ -30,7 +30,7 @@ def test_diagnostic_serializes_with_acquisition(tmp_path):
         def read_holding_registers(self, address, count):
             active[0] += 1
             peak[0] = max(peak[0], active[0])
-            if address == 0x0484:
+            if address == 0x0480:
                 entered.set()
                 assert gate.wait(2)
             active[0] -= 1

@@ -37,9 +37,9 @@ def test_serialized_blocks_and_partial_cycle(tmp_path):
     transport = FakeTransport(fail_at=0x0584)
     store = Store(tmp_path / "test.sqlite")
     _, blocks, _ = acquire_cycle(device, transport, catalogue, store)
-    assert transport.calls == [(0x0484, 42), (0x0584, 6), (0x0604, 6)]
+    assert transport.calls == [(0x0480, 62), (0x0584, 6), (0x0604, 6)]
     assert [b.outcome for b in blocks] == ["success", "communication_error", "success"]
-    assert json.loads(store.db.execute("select raw_words_json from blocks where name='ac'").fetchone()[0]) == [0] * 42
+    assert json.loads(store.db.execute("select raw_words_json from blocks where name='ac'").fetchone()[0]) == [0] * 62
     assert store.db.execute("select count(*) from measurements").fetchone()[0] > 0
     assert store.db.execute("select count(*) from measurements where name like 'pv%'").fetchone()[0] == 0
     store.close()
@@ -55,7 +55,7 @@ def test_repeated_values_and_decoder_traceability(tmp_path):
     assert store.db.execute("select count(*) from blocks where name='ac'").fetchone()[0] == 2
     row = store.db.execute("select decoder_version,catalogue_version,raw_words_json from measurements limit 1").fetchone()
     assert row[0] == "ari-sofar-decoder/0.1.1"
-    assert row[1] == "0.1.0"
+    assert row[1] == "0.2.0"
     assert row[2] == "[0]"
     store.close()
 
@@ -160,7 +160,7 @@ def test_raw_block_survives_decoder_failure(tmp_path, monkeypatch):
     assert blocks[0].storage_outcome == "success"
     row = store.db.execute("select outcome,decode_outcome,decode_error,raw_words_json from blocks where name='ac'").fetchone()
     assert row[0:3] == ("success", "error", "ValueError: decoder injected")
-    assert json.loads(row[3]) == [0] * 42
+    assert json.loads(row[3]) == [0] * 62
     assert store.db.execute("select count(*) from measurements").fetchone()[0] == 0
     store.close()
 
@@ -176,7 +176,7 @@ def test_raw_block_survives_decoded_insert_failure(tmp_path, monkeypatch):
     acquire_cycle(device, FakeTransport(), catalogue, store)
     row = store.db.execute("select outcome,decode_outcome,storage_outcome,storage_error,raw_words_json from blocks where name='ac'").fetchone()
     assert row[:4] == ("success", "success", "decoded_insert_error", "OSError: injected insert failure")
-    assert json.loads(row[4]) == [0] * 42
+    assert json.loads(row[4]) == [0] * 62
     store.close()
 
 

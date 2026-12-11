@@ -7,7 +7,14 @@
 .plot-label { fill: var(--muted); font: 12px var(--mono); }
 .plot-quadrant { fill: var(--muted); opacity: .44; font: 16px var(--mono); }
 .plot-legend { fill: var(--muted); font: 11px var(--mono); }
-.legend { display: flex; justify-content: center; gap: 12px; font: .58rem var(--mono); }
+.legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; font: .58rem var(--mono); }
+.plot-note { flex-basis: 100%; text-align: center; color: var(--warning); }
+.pq-calculations { display: grid; gap: 1px; font: .56rem var(--mono); }
+.pq-calc-head, .pq-calc-row { display: grid; grid-template-columns: .7fr 1fr 1.2fr 1fr .9fr; gap: 4px; padding: 3px 5px; }
+.pq-calc-head { color: var(--muted); border-bottom: 1px solid var(--border); }
+.pq-calc-row { border-bottom: 1px dotted #25313d; }
+.pq-calc-row.pq-total { border-top: 1px solid var(--border); color: var(--text); }
+.pq-warning { color: var(--warning); }
 .history-panel { display: grid; grid-template-rows: auto auto auto auto minmax(0, 1fr); gap: 5px; }
 .energy-meta { padding: 3px 6px; border-left: 2px solid var(--accent); color: var(--muted); font: .56rem var(--mono); }
 .history-title { display: flex; align-items: center; justify-content: space-between; }

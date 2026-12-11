@@ -31,9 +31,9 @@ def browser_service(tmp_path):
             self.value = value
         def read_holding_registers(self, address, count):
             words = [0] * count
-            if address == 0x0484:
-                words[1] = self.value
-                words[11] = self.value
+            if address == 0x0480:
+                words[5] = self.value
+                words[15] = self.value
             return words
     store = Store(database)
     for device, raw in ((first, 65534), (first, 65534), (second, 2)):
@@ -188,6 +188,10 @@ def test_browser_scientific_controls_formatting_and_stable_selection(browser_ser
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(browser_service)
         page.locator("#history-count").get_by_text("8 / 8").wait_for()
+        note = page.locator("#pq-legend .plot-note")
+        note.wait_for()
+        assert "VECTOR HEIGHT IS NOT CLIPPED" in note.inner_text()
+        assert "raw words: [0]" in page.locator("#pq-legend span").first.get_attribute("title")
         assert page.locator("[data-phase=l1] [data-channel=ac_voltage_l1] strong").inner_text() == "0.0"
         assert "positive" not in (page.locator(
             "[data-phase=l1] [data-channel=ac_voltage_l1] strong").get_attribute("class") or "")

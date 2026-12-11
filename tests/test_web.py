@@ -54,10 +54,10 @@ class EvidenceTransport:
     def read_holding_registers(self, address, count):
         self.calls.append((address, count))
         words = [0] * count
-        if address == 0x0484:
-            words[1] = 0xfffe  # I16 total: -20 W; do not normalize.
-            words[2] = 0       # Measured Q=0, provisional semantics.
-            words[11] = 0xfffd # I16 inverter L1 P: -30 W.
+        if address == 0x0480:
+            words[5] = 0xfffe  # 0x0485 I16 total: -20 W; do not normalize.
+            words[6] = 0       # 0x0486 measured Q=0, provisional semantics.
+            words[15] = 0xfffd # 0x048F I16 inverter L1 P: -30 W.
         return words
     def disconnect(self):
         pass
@@ -87,6 +87,10 @@ def test_persisted_api_history_sample_raw_and_isolation(tmp_path):
             assert signed["semantic_status"] == "provisional"
             assert next(m for m in latest["measurements"] if m["name"] == "inverter_reactive_power_total")["value"] == 0
             assert latest["derived"]["inverter_active_phase_sum"]["value"] != signed["value"]
+            assert latest["ac_capability"]["available"] is True
+            assert latest["ac_capability"]["raw_words"] == [0, 0, 0, 0]
+            assert next(r for r in latest["ac_capability"]["registers"]
+                        if r["measurement_id"] == "inverter_reactive_power_l1")["supported"] is False
             energy = await (await client.get(f"/api/v1/devices/{DEVICE.id}/energy",
                 params={"channel": "inverter_active_power_total",
                         "start": "2020-01-01T00:00:00Z",
@@ -114,10 +118,10 @@ def test_persisted_api_history_sample_raw_and_isolation(tmp_path):
             assert exact["request_started_at"] and exact["response_received_at"]
             assert (await client.get(f"/api/v1/devices/{OTHER.id}/samples/{mid}")).status == 404
             raw = await (await client.get(f"/api/v1/devices/{DEVICE.id}/raw")).json()
-            assert raw["blocks"][0]["raw_words"][1] == 65534
+            assert raw["blocks"][0]["raw_words"][5] == 65534
             assert any(r["definition"] is None for r in raw["blocks"][0]["registers"])
-            assert raw["blocks"][0]["registers"][1]["decoded_value"] == -20
-            assert raw["blocks"][0]["registers"][1]["decoded_original_words"] == [65534]
+            assert raw["blocks"][0]["registers"][5]["decoded_value"] == -20
+            assert raw["blocks"][0]["registers"][5]["decoded_original_words"] == [65534]
             cycle = await (await client.get(
                 f"/api/v1/devices/{DEVICE.id}/cycles/{latest['cycle']['cycle_id']}")).json()
             assert cycle["measurements"] and cycle["blocks"]
@@ -146,7 +150,7 @@ def test_historical_raw_does_not_inherit_new_catalogue_mapping(tmp_path):
             result = await (await client.get(f"/api/v1/devices/{DEVICE.id}/raw")).json()
             block = result["blocks"][0]
             assert not block["current_catalogue_mapping_matches_evidence"]
-            original = block["registers"][1]
+            original = block["registers"][5]
             assert original["word"] == 65534
             assert original["definition"] is None
             assert original["decoded_measurement_id"] == "inverter_active_power_total"
@@ -260,7 +264,7 @@ def test_export_streams_original_words_and_signed_values(tmp_path):
                       "end": "2040-01-01T00:00:00Z", "layer": "raw", "format": "jsonl"}
             response = await client.get("/api/v1/export", params=params)
             blocks = [json.loads(line) for line in (await response.text()).splitlines()]
-            assert len(blocks) == 6 and blocks[0]["raw_words"][1] == 65534
+            assert len(blocks) == 6 and blocks[0]["raw_words"][5] == 65534
             params.update(layer="decoded", format="csv")
             output = await (await client.get("/api/v1/export", params=params)).text()
             assert "inverter_active_power_total" in output and "-20.0" in output
@@ -290,7 +294,7 @@ def test_web_export_keeps_malformed_received_words_and_failed_request_metadata(t
     settings, database = fixture(tmp_path)
     class Malformed:
         def read_holding_registers(self, address, count):
-            if address == 0x0484:
+            if address == 0x0480:
                 return list(range(count + 2))
             if address == 0x0584:
                 raise TimeoutError("synthetic transport timeout")
@@ -309,9 +313,9 @@ def test_web_export_keeps_malformed_received_words_and_failed_request_metadata(t
                 await client.get("/api/v1/export", params=params)).text()).splitlines()]
             ac = next(r for r in exported if r["block_name"] == "ac" and
                       r["communication_outcome"] == "communication_error")
-            assert ac["register_count"] == 42 and len(ac["raw_words"]) == 44
-            assert ac["raw_words"][-2:] == [42, 43]
-            assert "Expected 42 words, received 44" in ac["communication_error"]
+            assert ac["register_count"] == 62 and len(ac["raw_words"]) == 64
+            assert ac["raw_words"][-2:] == [62, 63]
+            assert "Expected 62 words, received 64" in ac["communication_error"]
             pv = next(r for r in exported if r["block_name"] == "pv" and
                       r["communication_outcome"] == "communication_error")
             assert pv["raw_words"] is None
@@ -319,8 +323,8 @@ def test_web_export_keeps_malformed_received_words_and_failed_request_metadata(t
             params["format"] = "csv"
             csv_rows = list(csv.DictReader(io.StringIO(await (
                 await client.get("/api/v1/export", params=params)).text())))
-            assert any(r["register_address"] == str(0x0484 + 43) and
-                       r["original_register_word"] == "43" for r in csv_rows)
+            assert any(r["register_address"] == str(0x0480 + 63) and
+                       r["original_register_word"] == "63" for r in csv_rows)
             assert any(r["block_name"] == "pv" and r["original_register_word"] == "" and
                        r["communication_error"] for r in csv_rows)
     asyncio.run(check())

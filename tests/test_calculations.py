@@ -1,7 +1,9 @@
 from datetime import datetime, timedelta, timezone
+import math
 import pytest
 from ari_sofar.calculations import (
-    apparent_power_va, assess_signed_power_factor, integrate_signed_energy, phase_power_sum, pv_interface_total_power,
+    apparent_power_va, assess_signed_power_factor, integrate_signed_energy,
+    non_active_power_var, phase_power_sum, pv_interface_total_power,
     signed_energy_kwh, signed_power_factor, total_power_difference,
 )
 
@@ -100,3 +102,18 @@ def test_apparent_power_rejects_mismatched_locations():
     with pytest.raises(ValueError):
         apparent_power_va(230, 2, voltage_location="inverter L1",
                           current_location="PCC L1")
+
+
+def test_non_active_power_is_unsigned_and_withheld_when_triangle_is_inconsistent():
+    n = non_active_power_var(230, 2, 300, voltage_location="inverter L1",
+                             current_location="inverter L1")
+    assert n.value == pytest.approx(math.sqrt(460 ** 2 - 300 ** 2))
+    assert not n.p_exceeds_s
+    assert "sign unresolved" in n.assumption
+    assert "distortion included" in n.assumption
+    bad = non_active_power_var(230, 2, 500, voltage_location="inverter L1",
+                               current_location="inverter L1")
+    assert bad.value is None and bad.p_exceeds_s  # withheld, never clamped
+    with pytest.raises(ValueError):
+        non_active_power_var(230, 2, 100, voltage_location="inverter L1",
+                             current_location="PCC L1")

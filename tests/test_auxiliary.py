@@ -332,7 +332,7 @@ def test_new_catalogue_preserves_old_identity_and_detects_observed_state_edge(tm
     assert edge["physical_transition_time"] is None
     for key in ("previous_completed_cycle", "first_observed_completed_cycle"):
         assert len(edge[key]["blocks"]) == 4
-        assert len(edge[key]["measurements"]) == 43
+        assert len(edge[key]["measurements"]) == 50
     assert old.at(0x0404) is not None  # documented, but not part of old schedule
 
 

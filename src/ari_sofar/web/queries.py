@@ -3,12 +3,13 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
+import math
 from pathlib import Path
 import sqlite3
 
-from ari_sofar.calculations import (apparent_power_va, phase_power_sum,
-                                    pv_interface_total_power, signed_power_factor,
-                                    integrate_signed_energy,
+from ari_sofar.calculations import (apparent_power_va, non_active_power_var,
+                                    phase_power_sum, pv_interface_total_power,
+                                    signed_power_factor, integrate_signed_energy,
                                     total_power_difference)
 
 MEASUREMENT_COLUMNS = """m.measurement_id,m.device_id,m.cycle_id,m.block_id,m.name,
@@ -72,6 +73,30 @@ def derived(measurements):
                             "sources": sources(f"inverter_active_power_{phase}",
                                 f"ac_voltage_{phase}", f"inverter_current_{phase}"),
                             "assumption": "P/S from inverter-side voltage and current"}
+                    # Unsigned non-active magnitude, separate from any reported Q.
+                    n = non_active_power_var(voltage, current, p,
+                                             voltage_location=f"inverter {phase}",
+                                             current_location=f"inverter {phase}")
+                    entry = {"value": n.value, "unit": "var", "sign": "unresolved",
+                             "p_exceeds_s": n.p_exceeds_s,
+                             "sources": sources(f"inverter_active_power_{phase}",
+                                 f"ac_voltage_{phase}", f"inverter_current_{phase}"),
+                             "assumption": n.assumption}
+                    q = by_name.get(f"inverter_reactive_power_{phase}")
+                    if (q is not None and
+                            evidence[f"inverter_reactive_power_{phase}"]["block_id"] ==
+                            evidence[f"ac_voltage_{phase}"]["block_id"]):
+                        entry["reported_q_var"] = q
+                        if n.value is not None:
+                            tolerance = max(1.0, 0.02 * s)
+                            entry["difference_from_abs_q_var"] = n.value - abs(q)
+                            entry["classification"] = (
+                                "reported_zero_with_material_n"
+                                if abs(q) < 0.5 and n.value > tolerance else
+                                "reported_q_exceeds_calculated_n"
+                                if abs(q) > n.value + tolerance else
+                                "within_calculated_magnitude")
+                    out[f"inverter_non_active_power_{phase}"] = entry
         for quantity in ("active", "reactive"):
             keys = [f"{location}_{quantity}_power_{phase}" for phase in ("l1", "l2", "l3")]
             if (all(key in by_name for key in keys) and
@@ -90,6 +115,36 @@ def derived(measurements):
                         "unit": "W" if quantity == "active" else "var",
                         "sources": sources(*keys, f"{location}_{quantity}_power_total"),
                         "assumption": "Phase sum minus independently reported total"}
+    # Total P/Q/S consistency: compare only same-block reported values. This
+    # never repairs a zero word and never replaces the reported apparent power.
+    p_total = by_name.get("inverter_active_power_total")
+    q_total = by_name.get("inverter_reactive_power_total")
+    s_total = by_name.get("inverter_apparent_power_total_reported")
+    if (p_total is not None and q_total is not None and
+            evidence["inverter_active_power_total"]["block_id"] is not None and
+            evidence["inverter_active_power_total"]["block_id"] ==
+            evidence["inverter_reactive_power_total"]["block_id"]):
+        s_from_pq = math.hypot(p_total, q_total)
+        out["inverter_apparent_power_total_from_pq"] = {
+            "value": s_from_pq, "unit": "VA",
+            "sources": sources("inverter_active_power_total",
+                               "inverter_reactive_power_total"),
+            "assumption": "hypot(P, Q) from same-block reported totals"}
+        if (s_total is not None and
+                evidence["inverter_apparent_power_total_reported"]["block_id"] ==
+                evidence["inverter_active_power_total"]["block_id"]):
+            difference = s_total - s_from_pq
+            out["inverter_total_power_triangle"] = {
+                "reported_s_va": s_total, "s_from_pq_va": s_from_pq,
+                "difference_va": difference,
+                "difference_fraction": (abs(difference) / max(s_total, s_from_pq)
+                                        if max(s_total, s_from_pq) > 0 else None),
+                "reported_s_zero_with_nonzero_p": s_total == 0 and p_total != 0,
+                "sources": sources("inverter_active_power_total",
+                                   "inverter_reactive_power_total",
+                                   "inverter_apparent_power_total_reported"),
+                "assumption": "Reported apparent power minus hypot(reported P, reported Q); "
+                              "no reconciliation"}
     if ("pv1_power" in by_name and "pv2_power" in by_name and
             evidence["pv1_power"]["block_id"] is not None and
             evidence["pv1_power"]["block_id"] == evidence["pv2_power"]["block_id"]):
@@ -294,7 +349,8 @@ class EvidenceQueries:
         """Bounded explicit missing-evidence markers, never synthetic measurements."""
         block_name = ("pv" if name == "pv_interface_combined_power" else "ac"
                       if name.startswith("inverter_apparent_power_") or
-                         name.startswith("inverter_calculated_pf_") else None)
+                         name.startswith("inverter_calculated_pf_") or
+                         name.startswith("inverter_non_active_power_") else None)
         with self.connect() as db:
             if block_name is None:
                 row = db.execute("""SELECT b.name FROM measurements m

@@ -14,7 +14,10 @@ import uuid
 from .decoder import DECODER_VERSION, decode_block
 from .measurements import BlockResult
 
-BLOCKS = (("ac", 0x0484, 42), ("pv", 0x0584, 6), ("battery", 0x0604, 6))
+# One documented FC03 request now starts at the grid-output capability mask
+# (0x0480-0x0483) and continues through total power factor (0x04BD). This keeps
+# the request count and 1 s schedule unchanged while preserving the mask words.
+BLOCKS = (("ac", 0x0480, 62), ("pv", 0x0584, 6), ("battery", 0x0604, 6))
 _channel_locks_guard = threading.Lock()
 _channel_locks: dict[tuple, threading.Lock] = {}
 LOCK_TIMEOUT = 5.0

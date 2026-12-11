@@ -1,8 +1,9 @@
-# The original sofar_hyd_g3/0.1.0 file remains immutable.
-# The inherited 0x0404 definition is unchanged. The new identity opts into
-# one extra FC03 request per cycle AFTER the accepted AC/PV/battery requests.
+# Inherits the corrected sofar_hyd_g3/0.2.0 definitions (the frozen 0.1.0
+# file remains available separately). The inherited 0x0404 definition is
+# unchanged. The new identity opts into one extra FC03 request per cycle AFTER
+# the accepted AC/PV/battery requests.
 catalogue_id = "sofar_hyd_g3_v03"
-version = "0.3.0-candidate1"
+version = "0.3.0-candidate2"
 extends = "sofar_hyd_g3.toml"
 description = "Existing immutable definitions, with scheduled timestamped state reads."
 
