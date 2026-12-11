@@ -113,7 +113,7 @@ function showError(error) {
 async function init() {
   setupDrawers();
   setupHistory();
-  for (const name of ["pq-location", "show-l1", "show-l2", "show-l3", "show-total"])
+  for (const name of ["pq-location", "show-l1", "show-l2", "show-l3", "show-total", "pq-scale"])
     document.getElementById(name).addEventListener("change", () => renderQuadrant(snapshot));
   document.getElementById("device-select").addEventListener("change", event => select(event.target.value).catch(showError));
   const result = await registry();

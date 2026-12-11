@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.4 — visualization quality restoration
+- Restore a large centered four-quadrant coordinate system with equal P/Q scaling, single-phase selector, optional manual scale and concise location-specific engineering readout; move register and capability evidence behind an expandable section.
+- Show active-power-only geometry when signed Q is unavailable, without claiming a quadrant, angle or reactive zero. Suppress unsupported register values in the main measurement panel while retaining raw/decoded evidence in storage and tooltips.
+- Keep coincident L3/history samples visible with concentric phase markers without shifting timestamps or changing evidence values.
+- Inspect the ARI Emonio Viewer design proportions as reference only; implement SOFAR markup/styles/plot independently, without copying reference code.
+- Synthetic Chromium visual scenarios at 1920×1080 and 1366×768; screenshots kept outside Git. No live hardware acceptance is claimed.
+
 ## 0.3.3 — viewer regression repair
 - Repair frontend phase/total register IDs: retain provisional inverter phase PF, display reported PCC phase PF once, and show reported PCC total apparent power without inventing a PCC total PF.
 - Keep inverter-derived unsigned non-active magnitude (VA) out of PCC vectors; show reported PCC PF from stored measurements and omit physical vectors for capability-declared unsupported Q.

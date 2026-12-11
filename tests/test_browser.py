@@ -191,8 +191,8 @@ def test_browser_scientific_controls_formatting_and_stable_selection(browser_ser
         page.locator("#history-count").get_by_text("8 / 8").wait_for()
         note = page.locator("#pq-legend .plot-note")
         note.wait_for()
-        assert "VECTOR HEIGHT IS NOT CLIPPED" in note.inner_text()
-        assert "raw words: [0]" in page.locator("#pq-legend span").first.get_attribute("title")
+        assert "REPORTED P / Q" in note.inner_text()
+        assert "raw words: [0]" in note.get_attribute("title")
         assert page.locator("[data-phase=l1] [data-channel=ac_voltage_l1] strong").inner_text() == "0.0"
         assert "positive" not in (page.locator(
             "[data-phase=l1] [data-channel=ac_voltage_l1] strong").get_attribute("class") or "")
@@ -326,8 +326,8 @@ def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
           };
         }""")
         assert quadrant["vectors"] == 0
-        assert "UNSUPPORTED · NO VECTOR" in quadrant["legend"]
-        assert "0 · UNSUPPORTED" in quadrant["q"]
+        assert "Signed reactive power unavailable" in quadrant["legend"]
+        assert quadrant["q"] == "—"
         for field in ("P", "Q", "S", "N", "PF"):
             button = page.locator(f"#history-fields button[data-field={field}]")
             assert button.is_enabled()
@@ -356,4 +356,102 @@ def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
         assert not errors, errors
         assert not console_errors, console_errors
         assert not module_failures, module_failures
+        browser.close()
+
+
+@pytest.mark.parametrize("viewport", [(1920, 1080), (1366, 768)])
+def test_quadrant_visual_states(browser_service, viewport):
+    """Synthetic-only render states; screenshots stay outside the repository."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": viewport[0], "height": viewport[1]})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(browser_service)
+        page.locator("#history-count").get_by_text("8 / 8").wait_for()
+        from pathlib import Path
+        page.screenshot(path=str(Path("/tmp/opencode") /
+                                 f"sofar-synthetic-{viewport[0]}-full.png"),
+                        full_page=True)
+        for scenario in ("positive", "negative_p", "negative_q", "zero",
+                         "unsupported", "missing", "pcc"):
+            result = page.evaluate("""async scenario => {
+              const {renderQuadrant} = await import('/static/js/quadrant.js');
+              const snapshot = await (await fetch('/api/v1/devices/synthetic_a/latest')).json();
+              const location = scenario === 'pcc' ? 'pcc' : 'inverter';
+              document.querySelector('#pq-location').value = location;
+              document.querySelector('#show-total').checked = true;
+              const p = snapshot.measurements.find(m => m.name === `${location}_active_power_total`);
+              const q = snapshot.measurements.find(m => m.name === `${location}_reactive_power_total`);
+              if (p) p.value = scenario === 'negative_p' ? -120 : scenario === 'zero' ? 0 : 120;
+              if (q) q.value = scenario === 'negative_q' ? -75 : scenario === 'zero' ? 0 : 75;
+              if (scenario === 'missing')
+                snapshot.measurements = snapshot.measurements.filter(m => m !== p && m !== q);
+              if (scenario === 'unsupported')
+                snapshot.ac_capability.registers.find(r =>
+                  r.measurement_id === 'inverter_reactive_power_total').supported = false;
+              renderQuadrant(snapshot);
+              return {
+                vector: document.querySelectorAll('#pq-plot .vector').length,
+                active: document.querySelectorAll('#pq-plot .active-only').length,
+                quadrant: [...document.querySelectorAll('#pq-calculations span')]
+                  .find(row => row.querySelector('b')?.textContent === 'QUADRANT')
+                  ?.querySelector('strong')?.textContent
+              };
+            }""", scenario)
+            if scenario in ("positive", "negative_p", "negative_q", "zero", "pcc"):
+                assert result["vector"] == 1
+            elif scenario == "unsupported":
+                assert result["vector"] == 0 and result["active"] == 1
+                assert result["quadrant"] == "—"
+            else:
+                assert result["vector"] == result["active"] == 0
+            if scenario == "zero":
+                assert result["quadrant"] == "—"
+            if scenario == "positive":
+                page.locator("#pq-scale").fill("50")
+                scaled = page.evaluate("""async () => {
+                  const {renderQuadrant} = await import('/static/js/quadrant.js');
+                  const snapshot = await (await fetch('/api/v1/devices/synthetic_a/latest')).json();
+                  snapshot.measurements.find(m => m.name === 'inverter_active_power_total').value = 120;
+                  snapshot.measurements.find(m => m.name === 'inverter_reactive_power_total').value = 75;
+                  renderQuadrant(snapshot);
+                  return document.querySelector('#pq-plot').textContent;
+                }""")
+                assert "OUTSIDE DISPLAY SCALE" in scaled
+                assert "+120 W" in page.locator("#pq-calculations").inner_text()
+                page.locator("#pq-scale").fill("")
+            from pathlib import Path
+            page.locator(".quadrant-panel").screenshot(path=str(
+                Path("/tmp/opencode") / f"sofar-synthetic-{viewport[0]}-{scenario}.png"))
+        assert not errors, errors
+        browser.close()
+
+
+def test_history_l3_negative_visible_without_changing_evidence(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1366, "height": 768})
+        page.goto(browser_service)
+        page.locator("#history-count").get_by_text("8 / 8").wait_for()
+        values = page.evaluate("""async () => {
+          const history = await import('/static/js/history.js');
+          // Synthetic render-only case, never persisted or sent to the backend.
+          for (const point of history.state.samples)
+            if (point.phase === 'l3') point.value = -180;
+          for (const point of history.state.pages.get('inverter_active_power_l3'))
+            point.value = -180;
+          history.renderPlot();
+          const points = [...document.querySelectorAll('#history-plot circle[data-series=inverter_active_power_l3]')];
+          return {
+            count: points.length,
+            y: points.map(point => Number(point.getAttribute('cy'))),
+            labels: points.map(point => point.getAttribute('aria-label'))
+          };
+        }""")
+        assert values["count"] == 2
+        assert all(49 <= y <= 222 for y in values["y"])
+        assert all("-180 W" in label for label in values["labels"])
         browser.close()

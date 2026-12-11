@@ -29,7 +29,7 @@
 .strip-state { margin-left: auto; }
 .phase-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
 .dc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-.science-grid { display: grid; grid-template-columns: clamp(370px, 30vw, 560px) minmax(0, 1fr); gap: 6px; min-height: 0; overflow: hidden; }
+.science-grid { display: grid; grid-template-columns: minmax(490px, 38%) minmax(0, 1fr); gap: 6px; min-height: 0; overflow: hidden; }
 .science-panel { min-height: 0; padding: 6px 8px; overflow: hidden; }
 .section-title { margin-bottom: 5px; }
 .section-title h2 { margin-top: 2px; }

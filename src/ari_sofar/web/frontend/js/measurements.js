@@ -34,7 +34,8 @@ function createRow(label, id) {
 function setRow(element, m) {
   const number = element.querySelector("strong");
   number.textContent = m ? formatValue(m.value, element.dataset.channel, m.unit) : "—";
-  if (m?.capability_status === "unsupported") number.textContent += " · UNSUPPORTED";
+  if (m?.capability_status === "unsupported") number.textContent = "—";
+  else if (m?.capability_status === "unknown") number.textContent += " ?";
   const color = signClass(m?.value, element.dataset.channel, m?.unit);
   number.classList.toggle("positive", color === "positive");
   number.classList.toggle("negative", color === "negative");
@@ -52,11 +53,12 @@ export function renderMeasurements(snapshot, device = null) {
   const map = byName(snapshot);
   const support = snapshot?.ac_capability;
   for (const [name, measurement] of map) {
-    if (!name.includes("_reactive_power_")) continue;
     const sameBlock = support?.available && support.block_id === measurement.block_id;
     const declared = sameBlock ? support.registers?.find(r => r.measurement_id === name) : null;
-    map.set(name, {...measurement, capability_status: declared ?
-      (declared.supported ? "supported" : "unsupported") : "unknown"});
+    if (declared || name.includes("_reactive_power_") ||
+        name.includes("apparent_power_total_reported") || name.includes("power_factor"))
+      map.set(name, {...measurement, capability_status: declared ?
+        (declared.supported ? "supported" : "unsupported") : "unknown"});
   }
   for (const panel of document.querySelectorAll(".phase-panel")) {
     const phase = panel.dataset.phase;

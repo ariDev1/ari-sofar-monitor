@@ -277,9 +277,13 @@ export function renderPlot() {
       if (point.value < minimum || point.value > maximum) outside++;
       const selected = state.selected && identity({...point, series_id: s.channel}) ===
         identity(state.selected);
-      const circle = node("circle", {cx: px, cy: py, r: selected ? 5 : 3.2,
-        fill: COLORS[s.phase], opacity: point.capability_status === "unsupported" ? .35 : 1,
-        stroke: selected ? "#edf3f8" : "none",
+      // Concentric outlines keep coincident phase samples (notably L3 and
+      // TOTAL at zero) identifiable without shifting timestamps or values.
+      const circle = node("circle", {cx: px, cy: py,
+        r: selected ? 6 : {l1: 3, l2: 4, l3: 5, total: 2.3}[s.phase],
+        fill: s.phase === "total" ? COLORS[s.phase] : "none",
+        opacity: point.capability_status === "unsupported" ? .35 : 1,
+        stroke: selected ? "#edf3f8" : COLORS[s.phase], "stroke-width": 1.5,
         "data-measurement-id": point.measurement_id, "data-series": s.channel,
         "data-outside-range": actualY !== py,
         "data-capability": point.capability_status || "unknown"});
