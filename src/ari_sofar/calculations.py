@@ -33,7 +33,7 @@ def signed_power_factor(active_power_w: float, apparent_power_va_value: float) -
 
 @dataclass(frozen=True)
 class NonActivePower:
-    """Unsigned non-active magnitude; never a capacitive/inductive statement."""
+    """Unsigned non-active magnitude in VA; never a capacitive/inductive statement."""
     value: float | None
     assumption: str
     p_exceeds_s: bool

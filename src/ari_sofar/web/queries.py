@@ -38,6 +38,36 @@ def _block(row):
     return item
 
 
+def _annotate_ac_support(db, items):
+    """Use only the original response block's mask, never the current mask."""
+    from .capability import AC_MASK_ADDRESS, AC_MASK_WORDS
+    from ari_sofar.auxiliary import mask_supports
+
+    q_items = [m for m in items if "_reactive_power_" in m["name"] and m["block_id"] is not None]
+    ids = list({m["block_id"] for m in q_items})
+    if not ids:
+        return
+    blocks = {r["block_id"]: r for r in db.execute(
+        f"SELECT block_id,start_address,raw_words_json FROM blocks "
+        f"WHERE block_id IN ({','.join('?' for _ in ids)})", ids)}
+    for item in q_items:
+        block = blocks.get(item["block_id"])
+        item["capability_status"] = "unknown"
+        if not block or block["raw_words_json"] is None:
+            continue
+        words = json.loads(block["raw_words_json"])
+        start = block["start_address"]
+        offset = AC_MASK_ADDRESS - start
+        if offset < 0 or offset + AC_MASK_WORDS > len(words):
+            continue
+        try:
+            supported = mask_supports(tuple(words[offset:offset + AC_MASK_WORDS]),
+                                      AC_MASK_ADDRESS, item["raw_address"])
+        except ValueError:
+            continue
+        item["capability_status"] = "supported" if supported else "unsupported"
+
+
 def derived(measurements):
     """Only calculate explicitly co-located quantities; never reconcile measured totals."""
     by_name = {m["name"]: m["value"] for m in measurements}
@@ -77,7 +107,7 @@ def derived(measurements):
                     n = non_active_power_var(voltage, current, p,
                                              voltage_location=f"inverter {phase}",
                                              current_location=f"inverter {phase}")
-                    entry = {"value": n.value, "unit": "var", "sign": "unresolved",
+                    entry = {"value": n.value, "unit": "VA", "sign": "unresolved",
                              "p_exceeds_s": n.p_exceeds_s,
                              "sources": sources(f"inverter_active_power_{phase}",
                                  f"ac_voltage_{phase}", f"inverter_current_{phase}"),
@@ -339,6 +369,7 @@ class EvidenceQueries:
                 ORDER BY m.measurement_id DESC LIMIT ?""",
                 (*args, limit + 1)).fetchall()
             items = [_measurement(r) for r in rows[:limit]]
+            _annotate_ac_support(db, items)
             items.sort(key=lambda m: (m["response_received_at"], m["measurement_id"]))
             return {"device_id": device_id, "channel": name, "samples": items,
                     "has_more": len(rows) > limit, "limit": limit,
@@ -437,7 +468,11 @@ class EvidenceQueries:
                 LEFT JOIN blocks b ON b.block_id=m.block_id
                 WHERE m.device_id=? AND m.measurement_id=?""",
                 (device_id, measurement_id)).fetchone()
-            return _measurement(row) if row else None
+            if row:
+                item = _measurement(row)
+                _annotate_ac_support(db, [item])
+                return item
+            return None
 
     def cycle(self, device_id, cycle_id):
         with self.connect() as db:

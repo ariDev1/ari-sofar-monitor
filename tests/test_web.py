@@ -18,6 +18,7 @@ from ari_sofar.storage import Store
 from ari_sofar.web.application import create_app
 from ari_sofar.web.routes import _metadata
 from ari_sofar.web.queries import derived
+from ari_sofar.web.queries import EvidenceQueries
 from ari_sofar.web.ownership import ServiceOwnership, ServiceOwnershipError, service_active
 from ari_sofar.web.keys import RUNTIME
 
@@ -25,6 +26,35 @@ ROOT = Path(__file__).parents[1]
 CAT = load_catalogue(ROOT / "registers/sofar_hyd_g3.toml")
 DEVICE = get_device(load_settings(ROOT / "config.example.toml"), "inverter_lab")
 OTHER = replace(DEVICE, id="independent", address="192.0.2.19", logger_serial=987654)
+
+
+def test_historical_q_capability_uses_its_own_block_only(tmp_path):
+    settings, database = fixture(tmp_path)
+    with sqlite3.connect(database) as db:
+        blocks = db.execute("""SELECT block_id,raw_words_json FROM blocks
+            WHERE device_id=? AND name='ac' ORDER BY block_id""",
+            (DEVICE.id,)).fetchall()
+        assert len(blocks) == 2
+        supported_words = json.loads(blocks[0][1])
+        supported_words[:4] = [0xffff] * 4
+        db.execute("UPDATE blocks SET raw_words_json=? WHERE block_id=?",
+                   (json.dumps(supported_words), blocks[0][0]))
+        # Older blocks without mask words must remain unknown, not inherit
+        # either the current mask or the mask of the other stored cycle.
+        unknown_words = json.loads(blocks[1][1])
+        db.execute("UPDATE blocks SET raw_words_json=?,start_address=? WHERE block_id=?",
+                   (json.dumps(unknown_words[4:46]), 0x0484, blocks[1][0]))
+        start = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        end = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+    samples = EvidenceQueries(database).series(
+        DEVICE.id, "inverter_reactive_power_total", start, end, 10)["samples"]
+    assert [s["capability_status"] for s in samples] == ["supported", "unknown"]
+    assert all(s["value"] == 0 and s["raw_words"] == [0] for s in samples)
+    unsupported = EvidenceQueries(database).series(
+        OTHER.id, "inverter_reactive_power_total", start, end, 10)["samples"]
+    assert len(unsupported) == 1
+    assert unsupported[0]["capability_status"] == "unsupported"
+    assert unsupported[0]["value"] == 0 and unsupported[0]["raw_words"] == [0]
 
 
 def test_configured_battery_capacity_is_device_specific():

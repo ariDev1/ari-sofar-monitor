@@ -6,7 +6,7 @@ const shape = (tag, attributes, label) => {
   for (const [key, value] of Object.entries(attributes)) el.setAttribute(key, value);
   if (label !== undefined) el.textContent = label;
   return el;
-};
+}
 function line(svg, x1, y1, x2, y2, className = "plot-axis") {
   svg.append(shape("line", {x1, y1, x2, y2, class: className}));
 }
@@ -20,23 +20,27 @@ const maskText = support => support === true ? "SUPPORTED" :
 function renderPhaseCalculations(table, phase, map, location, snapshot,
                                  supportFor, getQId, getNId, getPfId) {
   const q = map.get(getQId(phase));
-  const n = snapshot?.derived?.[getNId(phase)];
-  const pf = snapshot?.derived?.[getPfId(phase)];
+  const n = location === "inverter" ? snapshot?.derived?.[getNId(phase)] : null;
+  const pf = location === "inverter" ? snapshot?.derived?.[getPfId(phase)] :
+    map.get(`pcc_power_factor_${phase}`);
   const qSupport = supportFor(getQId(phase));
   const row = document.createElement("div");
   row.className = "pq-calc-row";
-  if (n?.classification === "reported_zero_with_material_n") row.classList.add("pq-warning");
+  if (qSupport === true && n?.classification === "reported_zero_with_material_n")
+    row.classList.add("pq-warning");
   row.append(
     Object.assign(document.createElement("span"), {textContent: phase.toUpperCase()}),
     Object.assign(document.createElement("span"), {
-      textContent: q ? `${signed(q.value)} var` : "—",
+        textContent: q ? `${signed(q.value)} var${qSupport === false ? " (UNSUPPORTED)" : ""}` : "—",
       title: q ? `raw words: ${JSON.stringify(q.raw_words)}` : "not acquired"}),
     Object.assign(document.createElement("span"), {
       textContent: n?.value === null ? "WITHHELD (P>U·I)" :
-        n ? `${n.value.toFixed(1)} var` : "—",
+        n ? `${n.value.toFixed(1)} VA` : "—",
       title: n?.assumption || "no same-block U/I/P"}),
     Object.assign(document.createElement("span"), {
-      textContent: pf ? pf.value.toFixed(3) : "—"}),
+      textContent: pf ? pf.value.toFixed(3) : "—",
+      title: pf ? (location === "inverter" ? "Calculated inverter P/S" :
+        `Reported PCC PF; raw words: ${JSON.stringify(pf.raw_words)}`) : "unavailable"}),
     Object.assign(document.createElement("span"), {
       textContent: maskText(qSupport),
       className: qSupport === false ? "pq-warning" : ""}));
@@ -47,14 +51,15 @@ function renderPhaseCalculations(table, phase, map, location, snapshot,
 function renderTotalCalculations(table, map, location, snapshot,
                                  supportFor, getQId, getNId, getPfId) {
   const totalQ = map.get(getQId("total"));
-  const totalS = map.get("inverter_apparent_power_total_reported"); // reuse key for generic total S
-  const triangle = snapshot?.derived?.inverter_total_power_triangle;
+  const totalS = map.get(`${location}_apparent_power_total_reported`);
+  const triangle = location === "inverter" ?
+    snapshot?.derived?.inverter_total_power_triangle : null;
   const totalRow = document.createElement("div");
   totalRow.className = "pq-calc-row pq-total";
   totalRow.append(
     Object.assign(document.createElement("span"), {textContent: "TOTAL"}),
     Object.assign(document.createElement("span"), {
-      textContent: totalQ ? `${signed(totalQ.value)} var` : "—"}),
+      textContent: totalQ ? `${signed(totalQ.value)} var${supportFor(getQId("total")) === false ? " (UNSUPPORTED)" : ""}` : "—"}),
     Object.assign(document.createElement("span"), {
       textContent: totalS ? `S ${signed(totalS.value)} VA` : "N unavailable"}),
     Object.assign(document.createElement("span"), {
@@ -83,10 +88,14 @@ export function renderQuadrant(snapshot) {
   const vectors = ["l1", "l2", "l3", "total"].map(phase => ({
     phase, p: map.get(`${location}_active_power_${phase}`),
     q: map.get(`${location}_reactive_power_${phase}`),
+    support: supportFor(`${location}_reactive_power_${phase}`),
   })).filter(v => v.p && v.q && document.getElementById(`show-${v.phase}`).checked);
+  // Unsupported decoded words remain visible in the legend, but cannot form a
+  // physical vector. Unknown capability is shown as provisional, not supported.
+  const drawable = vectors.filter(v => v.support !== false);
 
   // Scale geometry, not evidence. One common scale across all visible vectors.
-  const peak = Math.max(1, ...vectors.flatMap(v => [Math.abs(v.p.value), Math.abs(v.q.value)]));
+  const peak = Math.max(1, ...drawable.flatMap(v => [Math.abs(v.p.value), Math.abs(v.q.value)]));
   const scale = 10 ** Math.floor(Math.log10(peak));
   const limit = Math.ceil(peak * 1.12 / scale) * scale;
   line(svg, 35, 205, 345, 205); line(svg, 190, 48, 190, 362);
@@ -100,6 +109,14 @@ export function renderQuadrant(snapshot) {
   const placed = [];
 
   for (const v of vectors) {
+    if (v.support === false) {
+      const item = document.createElement("span");
+      item.className = "pq-warning";
+      item.textContent = `${location.toUpperCase()} ${v.phase.toUpperCase()} Q ${signed(v.q.value)} var REPORTED · UNSUPPORTED · NO VECTOR`;
+      item.title = `raw words: ${JSON.stringify(v.q.raw_words)}; decoded evidence only`;
+      legend.append(item);
+      continue;
+    }
     const x = 190 + v.p.value / limit * 150, y = 205 - v.q.value / limit * 150;
     line(svg, 190, 205, x, y, "vector");
     svg.lastChild.setAttribute("stroke", COLORS[v.phase]);
@@ -124,8 +141,8 @@ export function renderQuadrant(snapshot) {
     if (Math.hypot(lx - x, ly - y) > 15) line(svg, x, y, lx, ly, "chart-grid");
     svg.append(shape("text", {x: lx, y: ly, fill: COLORS[v.phase],
       "font-size": 12, "font-weight": 800}, v.phase.toUpperCase()));
-    const nKey = `inverter_non_active_power_${v.phase}`;
-    const n = snapshot?.derived?.[nKey];
+    const n = location === "inverter" && v.phase !== "total" ?
+      snapshot?.derived?.[`inverter_non_active_power_${v.phase}`] : null;
     // Determine Q register ID based on location
     const qId = location === "inverter"
       ? `inverter_reactive_power_${v.phase}`
@@ -133,9 +150,9 @@ export function renderQuadrant(snapshot) {
     const qSupport = supportFor(qId);
     const item = document.createElement("span");
     item.style.color = COLORS[v.phase];
-    item.textContent = `${v.phase.toUpperCase()} P ${signed(v.p.value)} W · ` +
+    item.textContent = `${location.toUpperCase()} ${v.phase.toUpperCase()} P ${signed(v.p.value)} W · ` +
       `Q ${signed(v.q.value)} var REPORTED` +
-      (n ? ` · N ${n.value === null ? "WITHHELD" : `${n.value.toFixed(0)} var`} CALC` : "");
+      (n ? ` · N ${n.value === null ? "WITHHELD" : `${n.value.toFixed(0)} VA`} CALC` : "");
     item.title = `Measured Q register: ${v.q.semantic_status}; sign: ${v.q.sign_status}; ` +
       `raw words: ${JSON.stringify(v.q.raw_words)}; mask: ${maskText(qSupport)}. ` +
       (n ? `${n.assumption}. N is not plotted because it has no verified sign.` : "");
@@ -143,10 +160,12 @@ export function renderQuadrant(snapshot) {
   }
 
   // Summary note
-  const qPeak = Math.max(0, ...vectors.map(v => Math.abs(v.q.value)));
+  const qPeak = Math.max(0, ...drawable.map(v => Math.abs(v.q.value)));
   const note = document.createElement("span");
   note.className = "plot-note";
-  note.textContent = (vectors.length && qPeak < limit * 0.02)
+  note.textContent = location === "pcc" ?
+    "PCC VECTORS USE REPORTED Q ONLY · NO CO-LOCATED PCC N IS AVAILABLE" :
+    (drawable.length && qPeak < limit * 0.02)
     ? "MEASURED Q IS ZERO/NEGLIGIBLE RELATIVE TO P · VECTOR HEIGHT IS NOT CLIPPED · " +
       "UNSIGNED N IS SHOWN SEPARATELY BELOW, NOT PLOTTED"
     : "VECTORS USE REPORTED Q ONLY · UNSIGNED N IS SHOWN SEPARATELY BELOW";
@@ -159,7 +178,7 @@ export function renderQuadrant(snapshot) {
 
   const heading = document.createElement("div");
   heading.className = "pq-calc-head";
-  for (const text of ["PHASE", "Q REPORTED", "N CALC (UNSIGNED)", "PF CALC", "MASK"])
+  for (const text of ["PHASE", "Q REPORTED", "N CALC (VA)", "PF CALC / PCC REPORTED", "MASK"])
     heading.append(Object.assign(document.createElement("span"), {textContent: text}));
   table.append(heading);
 
@@ -201,26 +220,19 @@ export function renderQuadrant(snapshot) {
   // Note: PCC total apparent power uses the reported register
   const pccTotalS = map.get("pcc_apparent_power_total_reported");
   const pccTotalQ = map.get("pcc_reactive_power_total");
-  const pccTriangle = snapshot?.derived?.pcc_total_power_triangle;
   const pccTotalRow = document.createElement("div");
   pccTotalRow.className = "pq-calc-row pq-total";
   pccTotalRow.append(
     Object.assign(document.createElement("span"), {textContent: "TOTAL"}),
     Object.assign(document.createElement("span"), {
-      textContent: pccTotalQ ? `${signed(pccTotalQ.value)} var` : "—"}),
+      textContent: pccTotalQ ? `${signed(pccTotalQ.value)} var${supportFor("pcc_reactive_power_total") === false ? " (UNSUPPORTED)" : ""}` : "—"}),
     Object.assign(document.createElement("span"), {
       textContent: pccTotalS ? `S ${signed(pccTotalS.value)} VA` : "N unavailable"}),
     Object.assign(document.createElement("span"), {
-      textContent: pccTriangle ? `ΔS ${pccTriangle.difference_va.toFixed(1)} VA` : "—"}),
+      textContent: "—"}),
     Object.assign(document.createElement("span"), {
       textContent: maskText(supportFor("pcc_reactive_power_total")),
       className: supportFor("pcc_reactive_power_total") === false ? "pq-warning" : ""}));
   pccTable.append(pccTotalRow);
-  if (pccTriangle?.reported_s_zero_with_nonzero_p) {
-    const warning = document.createElement("div");
-    warning.className = "plot-note";
-    warning.textContent = "TOTAL S REPORTED ZERO WITH NONZERO P · NO RECONCILIATION APPLIED";
-    pccTable.append(warning);
-  }
   table.append(pccTable);
 }

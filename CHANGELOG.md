@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.3 — viewer regression repair
+- Repair frontend phase/total register IDs: retain provisional inverter phase PF, display reported PCC phase PF once, and show reported PCC total apparent power without inventing a PCC total PF.
+- Keep inverter-derived unsigned non-active magnitude (VA) out of PCC vectors; show reported PCC PF from stored measurements and omit physical vectors for capability-declared unsupported Q.
+- Keep historical Q capability labels tied to each sample's own raw AC block, with unknown when the mask was not acquired; preserve reported decoded values.
+- Validate all eight JavaScript modules as ES modules and exercise real Chromium initialization, channel mappings, device switching, visualization, history controls and read-only drawers against synthetic persisted evidence. No physical hardware acceptance is claimed.
+
 ## 0.3.0 — research foundation (not full milestone acceptance)
 - Add separate versioned auxiliary register candidates and source-specific decoders, capability-masked bounded FC03 investigation, additive schema-v6 raw-first auxiliary snapshots and read-only snapshot/comparison endpoints.
 - Add opt-in per-cycle inverter operating-state acquisition and an exact adjacent-cycle observed-transition API; the old live catalogue and three-block schedule remain unchanged unless the new catalogue is explicitly assigned.

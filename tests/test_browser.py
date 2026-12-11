@@ -32,6 +32,7 @@ def browser_service(tmp_path):
         def read_holding_registers(self, address, count):
             words = [0] * count
             if address == 0x0480:
+                words[:4] = [0xffff] * 4  # Synthetic declared support.
                 words[5] = self.value
                 words[15] = self.value
             return words
@@ -261,4 +262,98 @@ def test_browser_engineering_formatting_preserves_source_number(browser_service)
         assert values == ["219.6", "-1430", "+1720", "0", "—",
                           "1464.7", "-1.235", "50.01", "", "negative"]
         page.close()
+        browser.close()
+
+
+def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
+    """Chromium must load every module and render only valid measurement IDs."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1920, "height": 1080})
+        errors, console_errors, module_failures = [], [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda message: console_errors.append(message.text)
+                if message.type == "error" else None)
+        page.on("response", lambda response: module_failures.append(
+            (response.status, response.url)) if "/static/js/" in response.url
+            and response.status >= 400 else None)
+        page.goto(browser_service)
+        page.locator("#history-count").get_by_text("8 / 8").wait_for()
+        definitions = page.evaluate("""async () => {
+          const r = await fetch('/api/v1/devices/synthetic_a/catalogue');
+          return (await r.json()).definitions.map(d => d.id);
+        }""")
+        allowed = set(definitions) | {
+            f"inverter_{kind}_{phase}" for kind in
+            ("apparent_power", "non_active_power", "calculated_pf")
+            for phase in ("l1", "l2", "l3")}
+        for phase in ("l1", "l2", "l3", "total"):
+            panel = page.locator(f"[data-phase={phase}]")
+            ids = panel.locator(".measurement-table [data-channel]").evaluate_all(
+                "(rows) => rows.map(row => row.dataset.channel)")
+            assert ids and len(ids) == len(set(ids)) and set(ids) <= allowed
+            if phase != "total":
+                assert f"inverter_power_factor_{phase}_candidate" in ids
+                assert f"pcc_power_factor_{phase}" in ids
+                reported = panel.locator(f"[data-channel=pcc_power_factor_{phase}]")
+                assert "derived" not in (reported.get_attribute("class") or "")
+                assert "PF PCC" in reported.inner_text()
+            else:
+                assert "pcc_apparent_power_total_reported" in ids
+                assert "pcc_power_factor_total" not in ids
+        page.locator("#pq-location").select_option("pcc")
+        assert all(" · N " not in text for text in
+                   page.locator("#pq-legend span:not(.plot-note)").all_inner_texts())
+        assert page.locator("#pq-calculations").get_by_text("PCC", exact=True).count() == 1
+        page.locator("#pq-location").select_option("inverter")
+        # A decoded zero remains evidence but declared-unsupported Q cannot
+        # produce an apparently valid physical vector.
+        quadrant = page.evaluate("""async () => {
+          const m = await import('/static/js/quadrant.js');
+          const measurements = await import('/static/js/measurements.js');
+          const r = await fetch('/api/v1/devices/synthetic_a/latest');
+          const snapshot = await r.json();
+          for (const register of snapshot.ac_capability.registers)
+            if (register.measurement_id.includes('_reactive_power_'))
+              register.supported = false;
+          m.renderQuadrant(snapshot);
+          measurements.renderMeasurements(snapshot);
+          return {
+            legend: document.querySelector('#pq-legend').innerText,
+            vectors: document.querySelectorAll('#pq-plot .vector').length,
+            q: document.querySelector('[data-phase=l1] [data-channel=inverter_reactive_power_l1] strong').textContent
+          };
+        }""")
+        assert quadrant["vectors"] == 0
+        assert "UNSUPPORTED · NO VECTOR" in quadrant["legend"]
+        assert "0 · UNSUPPORTED" in quadrant["q"]
+        for field in ("P", "Q", "S", "N", "PF"):
+            button = page.locator(f"#history-fields button[data-field={field}]")
+            assert button.is_enabled()
+            button.click()
+            if field not in ("N", "PF"):
+                page.locator("#history-plot circle").first.wait_for()
+        page.locator("#history-location").select_option("pcc")
+        for field in ("P", "Q", "S", "PF"):
+            button = page.locator(f"#history-fields button[data-field={field}]")
+            assert button.is_enabled()
+            button.click()
+            page.locator("#history-plot circle").first.wait_for()
+        assert page.locator("#history-fields button[data-field=N]").is_disabled()
+        assert page.locator("#history-phases label[data-series=l1] input").is_enabled()
+        page.locator("[data-open=settings]").click()
+        page.locator("#settings-body").get_by_text("NOT A PHYSICAL REFRESH").wait_for()
+        page.keyboard.press("Escape")
+        for drawer, selector in (("device", "#device-body"),
+                                 ("raw", "[data-drawer=raw] .raw-table"),
+                                 ("energy-counters", "#energy-counters-body")):
+            page.locator(f"[data-open={drawer}]").click()
+            page.locator(selector).first.wait_for()
+            page.keyboard.press("Escape")
+        page.locator("#device-select").select_option("synthetic_b")
+        page.locator("#footer-cycle").get_by_text("synthetic_b", exact=False).wait_for()
+        assert not errors, errors
+        assert not console_errors, console_errors
+        assert not module_failures, module_failures
         browser.close()

@@ -3,9 +3,9 @@ import {formatValue, signClass} from "./formatting.js";
 const rows = [
   ["U", "ac_voltage", "V"], ["I INV", "inverter_current", "A"],
   ["P INV", "inverter_active_power", "W"], ["Q INV", "inverter_reactive_power", "var"],
-  ["PF INV", "power_factor_total_reported", "1"], ["I PCC", "pcc_current", "A"],
+  ["PF? INV", "inverter_power_factor", "1"], ["I PCC", "pcc_current", "A"],
   ["P PCC", "pcc_active_power", "W"], ["Q PCC", "pcc_reactive_power", "var"],
-  ["PF PCC", "pcc_power_factor_l1", "1"],  // will show per-phase below
+  ["PF PCC", "pcc_power_factor", "1"],
 ];
 const dcRows = {
   "pv-measurements": [["PV1 U", "pv1_voltage"], ["PV1 I", "pv1_current"],
@@ -34,10 +34,11 @@ function createRow(label, id) {
 function setRow(element, m) {
   const number = element.querySelector("strong");
   number.textContent = m ? formatValue(m.value, element.dataset.channel, m.unit) : "—";
+  if (m?.capability_status === "unsupported") number.textContent += " · UNSUPPORTED";
   const color = signClass(m?.value, element.dataset.channel, m?.unit);
   number.classList.toggle("positive", color === "positive");
   number.classList.toggle("negative", color === "negative");
-  number.title = m ? `${m.semantic_status}; sign: ${m.sign_status}; ${m.response_received_at || "calculation"}${
+  number.title = m ? `${m.semantic_status}; sign: ${m.sign_status}; capability: ${m.capability_status || "unknown"}; ${m.response_received_at || "calculation"}${
     m.assumption ? `; ${m.assumption}` : ""}${
     m.p_exceeds_s ? "; P MAGNITUDE EXCEEDS U·I (N withheld, not clamped)" : ""}${
     m.outside_expected_range ? "; OUTSIDE EXPECTED |PF| ≤ 1 (unchanged)" : ""}` :
@@ -49,6 +50,14 @@ function setRow(element, m) {
 }
 export function renderMeasurements(snapshot, device = null) {
   const map = byName(snapshot);
+  const support = snapshot?.ac_capability;
+  for (const [name, measurement] of map) {
+    if (!name.includes("_reactive_power_")) continue;
+    const sameBlock = support?.available && support.block_id === measurement.block_id;
+    const declared = sameBlock ? support.registers?.find(r => r.measurement_id === name) : null;
+    map.set(name, {...measurement, capability_status: declared ?
+      (declared.supported ? "supported" : "unsupported") : "unknown"});
+  }
   for (const panel of document.querySelectorAll(".phase-panel")) {
     const phase = panel.dataset.phase;
     const table = panel.querySelector(".measurement-table");
@@ -57,9 +66,8 @@ export function renderMeasurements(snapshot, device = null) {
         for (const [label, channel] of [["f", "ac_frequency"],
           ["P INV", "inverter_active_power_total"], ["Q INV", "inverter_reactive_power_total"],
           ["S INV", "inverter_apparent_power_total_reported"],
-          ["PF INV", "power_factor_total_reported"],
+          ["PF TOTAL", "power_factor_total_reported"],
           ["P PCC", "pcc_active_power_total"], ["Q PCC", "pcc_reactive_power_total"],
-          ["PF PCC", "pcc_power_factor_total"],
           ["S PCC", "pcc_apparent_power_total_reported"]])
           table.append(createRow(label, channel));
       } else {
@@ -69,8 +77,7 @@ export function renderMeasurements(snapshot, device = null) {
         }
         for (const [label, key] of [["S INV*", `inverter_apparent_power_${phase}`],
           ["N INV*", `inverter_non_active_power_${phase}`],
-          ["PF CALC*", `inverter_calculated_pf_${phase}`],
-          ["PF PCC*", `pcc_power_factor_${phase}`]]) {
+          ["PF CALC*", `inverter_calculated_pf_${phase}`]]) {
           const row = createRow(label, key);
           row.classList.add("derived");
           table.append(row);

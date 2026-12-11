@@ -251,7 +251,8 @@ export function renderPlot() {
     const segment = document.createElement("span");
     segment.style.color = COLORS[s.phase];
     segment.textContent = `${s.phase.toUpperCase()} · ${s.channel}${s.channel.includes("calculated") ||
-      s.channel.includes("combined") || s.channel.includes("apparent") ? " * CALC" :
+      s.channel.includes("combined") || s.channel === `inverter_apparent_power_${s.phase}` ||
+      s.channel.includes("non_active_power") ? " * CALC" :
       s.channel.includes("candidate") ? " ? PROVISIONAL" : ""}`;
     legend.append(segment);
     for (const failure of state.failures.get(s.channel)?.markers || []) {
@@ -277,11 +278,13 @@ export function renderPlot() {
       const selected = state.selected && identity({...point, series_id: s.channel}) ===
         identity(state.selected);
       const circle = node("circle", {cx: px, cy: py, r: selected ? 5 : 3.2,
-        fill: COLORS[s.phase], stroke: selected ? "#edf3f8" : "none",
+        fill: COLORS[s.phase], opacity: point.capability_status === "unsupported" ? .35 : 1,
+        stroke: selected ? "#edf3f8" : "none",
         "data-measurement-id": point.measurement_id, "data-series": s.channel,
-        "data-outside-range": actualY !== py});
+        "data-outside-range": actualY !== py,
+        "data-capability": point.capability_status || "unknown"});
       circle.setAttribute("aria-label", `${s.phase} ${point.response_received_at} ` +
-        `${point.value} ${point.unit}${actualY !== py ? " outside vertical range" : ""}`);
+        `${point.value} ${point.unit} · capability ${point.capability_status || "unknown"}${actualY !== py ? " outside vertical range" : ""}`);
       circle.addEventListener("click", () => select({...point, phase: s.phase, series_id: s.channel}));
       svg.append(circle);
       previous = point;
@@ -329,7 +332,7 @@ export async function select(item, pin = true) {
       add(title, value ? `${formatValue(value.value, `${prefix}_${suffix}`, value.unit)} ${value.unit}` : "—");
     }
   }
-  add("QUALITY", `${exact.communication_outcome} · ${exact.semantic_status} · ${exact.sign_status}`);
+  add("QUALITY", `${exact.communication_outcome} · ${exact.semantic_status} · ${exact.sign_status} · capability ${exact.capability_status || "unknown"}`);
   const details = element("sample-details"); details.replaceChildren();
   const values = {
     "MEASUREMENT ID": exact.measurement_id, DEVICE: exact.device_id, CYCLE: exact.cycle_id,

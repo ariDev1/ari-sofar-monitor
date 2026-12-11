@@ -6,13 +6,15 @@ export const FIELDS = Object.freeze({ac: ["P", "Q", "U", "I", "S", "N", "PF", "f
   pv: ["P", "U", "I"], battery: ["P", "U", "I", "SOC", "SOH", "TEMP"]});
 export function channelFor(group, location, field, phase) {
   if (group === "ac") {
-    if (field === "f") return phase === "total" ? "ac_frequency" : null;
+    if (field === "f") return location === "inverter" && phase === "total" ? "ac_frequency" : null;
     if (location === "pcc") {
       if (field === "U") return null;
       if (field === "S") return phase === "total" ? "pcc_apparent_power_total_reported" : null;
       if (field === "I") return phase === "total" ? null : `${location}_current_${phase}`;
       if (field === "P") return phase === "total" ? "pcc_active_power_total" : `${location}_active_power_${phase}`;
       if (field === "Q") return phase === "total" ? "pcc_reactive_power_total" : `${location}_reactive_power_${phase}`;
+      if (field === "N") return null;
+      if (field === "PF") return phase === "total" ? null : `pcc_power_factor_${phase}`;
     }
     if (field === "U") return phase === "total" ? null : `ac_voltage_${phase}`;
     if (field === "I") return phase === "total" ? null : `${location}_current_${phase}`;
@@ -21,8 +23,7 @@ export function channelFor(group, location, field, phase) {
       `inverter_non_active_power_${phase}` : null;
     if (field === "PF") {
       if (phase === "total") return location === "inverter" ? "power_factor_total_reported" : null;
-      return location === "inverter" ? `inverter_calculated_pf_${phase}` :
-        `pcc_power_factor_${phase}`;
+      return `inverter_calculated_pf_${phase}`;
     }
     return `${location}_${field === "P" ? "active" : "reactive"}_power_${phase}`;
   }
