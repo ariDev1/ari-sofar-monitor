@@ -1,6 +1,11 @@
 """One authoritative, serialized, read-only acquisition engine."""
 from datetime import datetime, timezone
 from dataclasses import replace
+from contextlib import contextmanager
+import hashlib
+import os
+from pathlib import Path
+import tempfile
 import threading
 import time
 import uuid
@@ -13,6 +18,11 @@ _channel_locks_guard = threading.Lock()
 _channel_locks: dict[tuple, threading.Lock] = {}
 
 
+class ChannelLockError(RuntimeError):
+    """Local channel-lock failure; never report it as device communication."""
+
+
+
 def _iso(dt: datetime) -> str:
     return dt.isoformat()
 
@@ -21,6 +31,37 @@ def _channel_lock(device):
     key = (device.address, device.port, device.logger_serial)
     with _channel_locks_guard:
         return _channel_locks.setdefault(key, threading.Lock())
+
+
+@contextmanager
+def _serialized_channel(device):
+    key = (device.address, device.port, device.logger_serial)
+    thread_lock = _channel_lock(device)
+    lock_dir = Path(tempfile.gettempdir()) / "ari-sofar-monitor-channel-locks"
+    lock_path = lock_dir / (hashlib.sha256(repr(key).encode()).hexdigest() + ".lock")
+    try:
+        lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        raise ChannelLockError(f"Unable to create local channel lock: {exc}") from exc
+    with thread_lock:
+        try:
+            try:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except ImportError:
+                # The in-process lock still protects threaded workers on platforms
+                # without POSIX flock; cross-process serialization requires POSIX.
+                pass
+            except OSError as exc:
+                raise ChannelLockError(f"Unable to acquire local channel lock: {exc}") from exc
+            yield
+        finally:
+            try:
+                if "fcntl" in locals():
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 def acquire_cycle(device, transport, catalogue, store):
@@ -33,27 +74,27 @@ def acquire_cycle(device, transport, catalogue, store):
     store.begin_cycle(cycle_id, device.id, _iso(started), catalogue.id,
                       catalogue.version, DECODER_VERSION, compatibility_status)
     results = []
-    lock = _channel_lock(device)
     for name, address, count in BLOCKS:
-        request_at = datetime.now(timezone.utc)
-        monotonic_start = time.monotonic()
-        try:
-            with lock:
+        with _serialized_channel(device):
+            request_at = datetime.now(timezone.utc)
+            monotonic_start = time.monotonic()
+            try:
                 raw = tuple(transport.read_holding_registers(address, count))
-            response_at = datetime.now(timezone.utc)
-            latency = (time.monotonic() - monotonic_start) * 1000
-            if len(raw) != count:
+            except Exception as exc:
                 communication = BlockResult(
-                    name, address, count, request_at, response_at, latency, raw,
-                    "communication_error", f"Expected {count} words, received {len(raw)}")
+                    name, address, count, request_at, datetime.now(timezone.utc),
+                    (time.monotonic() - monotonic_start) * 1000, None, "communication_error",
+                    f"{type(exc).__name__}: {exc}")
             else:
-                communication = BlockResult(name, address, count, request_at, response_at,
-                                            latency, raw, "success")
-        except Exception as exc:
-            communication = BlockResult(
-                name, address, count, request_at, datetime.now(timezone.utc),
-                (time.monotonic() - monotonic_start) * 1000, None, "communication_error",
-                f"{type(exc).__name__}: {exc}")
+                response_at = datetime.now(timezone.utc)
+                latency = (time.monotonic() - monotonic_start) * 1000
+                if len(raw) != count:
+                    communication = BlockResult(
+                        name, address, count, request_at, response_at, latency, raw,
+                        "communication_error", f"Expected {count} words, received {len(raw)}")
+                else:
+                    communication = BlockResult(name, address, count, request_at, response_at,
+                                                latency, raw, "success")
 
         # Persist the response before invoking any decoder. A local storage failure
         # raises as a storage error and is never converted into a communication error.
