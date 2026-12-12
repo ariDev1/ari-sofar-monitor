@@ -118,6 +118,26 @@ def test_latest_mask_excludes_other_unsupported_aggregate_inputs(tmp_path):
     assert original["value"] == -20 and original["raw_words"] == [65534]
 
 
+def test_cycle_endpoint_applies_the_same_mask_exclusions_as_latest(tmp_path):
+    settings, database = fixture(tmp_path)
+    async def check():
+        async with TestClient(TestServer(create_app(settings, {DEVICE.id: CAT, OTHER.id: CAT},
+                                                    database, start_workers=False))) as client:
+            base = f"/api/v1/devices/{DEVICE.id}"
+            latest = await (await client.get(f"{base}/latest")).json()
+            cycle = await (await client.get(
+                f"{base}/cycles/{latest['cycle']['cycle_id']}")).json()
+            for payload in (latest, cycle):
+                # A decoded unsupported zero stays evidence, yet it must not
+                # become a phase sum, a difference or an apparent power.
+                assert "inverter_reactive_phase_sum" not in payload["derived"]
+                assert "inverter_reactive_difference" not in payload["derived"]
+                assert "inverter_apparent_power_total_from_pq" not in payload["derived"]
+            assert cycle["derived"]["inverter_active_phase_sum"] == \
+                latest["derived"]["inverter_active_phase_sum"]
+    asyncio.run(check())
+
+
 class EvidenceTransport:
     def __init__(self):
         self.calls = []
@@ -164,8 +184,13 @@ def test_persisted_api_history_sample_raw_and_isolation(tmp_path):
             assert latest["derived"]["inverter_active_phase_sum"]["value"] != signed["value"]
             assert latest["ac_capability"]["available"] is True
             assert latest["ac_capability"]["raw_words"] != [0, 0, 0, 0]
-            assert next(r for r in latest["ac_capability"]["registers"]
-                        if r["measurement_id"] == "inverter_reactive_power_l1")["supported"] is False
+            registers = {r["measurement_id"]: r
+                         for r in latest["ac_capability"]["registers"]}
+            assert registers["inverter_reactive_power_l1"]["supported"] is False
+            # The mask word and the measurement's own word come from one block.
+            assert registers["inverter_reactive_power_l1"]["raw_word"] == 0
+            assert registers["inverter_active_power_l1"]["raw_word"] == 0xFFFD
+            assert registers["inverter_active_power_l1"]["address"] == 0x048F
             assert "inverter_reactive_phase_sum" not in latest["derived"]
             assert "inverter_reactive_difference" not in latest["derived"]
             assert "inverter_apparent_power_total_from_pq" not in latest["derived"]

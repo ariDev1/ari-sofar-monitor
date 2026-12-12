@@ -19,10 +19,10 @@ unless a device is explicitly assigned the reviewed candidate3 catalogue.
 |---|---|---|
 | 0x0040 protocol | Optional general mask and BCD protocol version; unknown firmware applicability | Validate on each device; do not infer transport or logger firmware. |
 | 0x0400 identity | Optional system mask, 14-character serial (stored privately), hardware and distinct communication/master/slave firmware | Manufacturer and exact model not established by these registers; do not infer from serial prefixes without independent validation. |
-| 0x0480 AC | 62-word live block; 52 live catalogue definitions overall across AC/PV/battery; per-value mask-aware derived quantities | Verify physical sign convention and PCC voltage applicability. |
+| 0x0480 AC | 62-word live block; 52 live catalogue definitions overall across AC/PV/battery; per-value mask-aware derived quantities | Per-phase Q/PF, PCC Q and reported S are mask-declared unsupported and return `0x0000` on both devices; only device_1 total Q is exposed. See [reactive power investigation](reactive-power-investigation.md). Verify physical sign convention and PCC voltage applicability. |
 | 0x0500 off-grid | No assigned catalogue or authorized reads | Documented candidate only; needs per-device support and review. |
 | 0x0580 PV | Live bounded 0x0584–0x0589; original responses preserved | Other PV strings and masks not acquired; no unrestricted scan. |
-| 0x0600 battery | Live bounded 0x0604–0x0609 (electrical/status readings) | No validated Ah, nominal kWh, usable kWh, remaining energy, limits or chemistry. |
+| 0x0600 battery | Live bounded 0x0604–0x0609 (electrical/status readings); a battery is locally observed on both devices by varying voltage, current and SOC | No validated Ah, nominal kWh, usable kWh, remaining energy, limits or chemistry. See [battery and BMS coverage](battery-bms-coverage.md). |
 | 0x0680 energy/internal | Versioned auxiliary masks and guarded counters; optional rated-power 0x06ED through 0x06C0 mask | Counters not automatically refreshed; energy origin not independently validated. |
 | 0x1000 settings | Versioned auxiliary research catalogue and reviewed read-only investigation | Settings applicability and BMS configuration require further validation. |
 | 0x1100 power management | Versioned auxiliary research catalogue and reviewed read-only investigation | No setting is written; never read page/schedule selectors. |
@@ -64,6 +64,10 @@ documents local collector access, not an independent battery register
 validation. No reference implementation code was copied.
 
 ## Prioritized physical validation
+
+The exact addresses, counts, document references and prerequisites are kept in
+the [bounded acquisition plan](acquisition-plan.md); the independent electrical
+comparison is in the [Emonio validation procedure](emonia-validation.md).
 
 1. With explicit site authorization, validate the *already reviewed* optional
    inverter identity plan for each assigned device; compare raw words, masks

@@ -71,6 +71,13 @@ def _annotate_ac_support(db, items, all_ac=False):
         item["capability_status"] = "supported" if supported else "unsupported"
 
 
+def calculation_inputs(db, measurements):
+    """Copy rows and annotate their own response mask before any derivation."""
+    inputs = [dict(m) for m in measurements]
+    _annotate_ac_support(db, inputs, all_ac=True)
+    return inputs
+
+
 def derived(measurements):
     """Only calculate explicitly co-located quantities; never reconcile measured totals."""
     # Preserve unsupported decoded rows as evidence, but do not use them as
@@ -389,10 +396,9 @@ class EvidenceQueries:
             blocks = [_block(r) for r in db.execute(
                 "SELECT * FROM blocks WHERE device_id=? AND cycle_id=? ORDER BY block_id",
                 (device_id, cycle["cycle_id"]))]
-            calculation_inputs = [dict(m) for m in measurements]
-            _annotate_ac_support(db, calculation_inputs, all_ac=True)
             return {"device_id": device_id, "cycle": dict(cycle), "measurements": measurements,
-                    "blocks": blocks, "derived": derived(calculation_inputs)}
+                    "blocks": blocks,
+                    "derived": derived(calculation_inputs(db, measurements))}
 
     def history(self, device_id, name, start, end, limit, cursor=0):
         with self.connect() as db:
@@ -548,7 +554,7 @@ class EvidenceQueries:
                 WHERE m.device_id=? AND m.cycle_id=? ORDER BY m.measurement_id""",
                 (device_id, cycle_id))]
             return {"cycle": dict(cycle), "blocks": blocks, "measurements": measurements,
-                    "derived": derived(measurements)}
+                    "derived": derived(calculation_inputs(db, measurements))}
 
     def raw(self, device_id, cycle_id=None):
         with self.connect() as db:

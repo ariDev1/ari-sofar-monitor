@@ -707,12 +707,14 @@ def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
           return {
             legend: document.querySelector('#pq-legend').innerText,
             vectors: document.querySelectorAll('#pq-plot .vector').length,
-            q: document.querySelector('[data-phase=l1] [data-channel=inverter_reactive_power_l1] strong').textContent
+            q: document.querySelector('[data-phase=l1] [data-channel=inverter_reactive_power_l1] strong').textContent,
+            qTitle: document.querySelector('[data-phase=l1] [data-channel=inverter_reactive_power_l1] strong').title
           };
         }""")
         assert quadrant["vectors"] == 0
         assert "Signed reactive power unavailable" in quadrant["legend"]
         assert quadrant["q"] == "—"
+        assert "original word 0x0000" in quadrant["qTitle"]
         for field in ("P", "Q", "S", "N", "PF"):
             button = page.locator(f"#history-fields button[data-field={field}]")
             assert button.is_enabled()

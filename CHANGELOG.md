@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.9 — reactive power investigation and stored-evidence coverage
+- Investigate every requested Q, PF and reported-S register on both inverters from the **already stored** read-only evidence: acquisition inclusion, samples, original words, signed range, distinct values, zero frequency, time variation, mask status, decoder/storage status and viewer visibility. No new acquisition session, request, selector or write is started.
+- Confirm that per-phase Q, PCC Q, reported apparent power and per-phase PF return the original word `0x0000` in every sample and are declared unsupported by each device's static AC capability mask; this is a device/firmware exposure limit, not a decoding, storage or API defect. Only device_1 total inverter Q (`0x0486`) is exposed (7 distinct signed values, 10 var resolution).
+- Identify `0x04BD` as a constant negative near-unity word (`−1.000`/`−0.999`) across import, export and zero power; keep it as unresolved evidence and never as a measured PF.
+- Correct a confirmed defect: the single-cycle endpoint derived ΣQ, ΔQ and P/Q-derived apparent power without annotating the response mask, unlike `latest` and the calculated series. Both now withhold the same quantities and a regression test covers it.
+- Add `raw_word` per catalogue definition to `ac_capability`, so a declared-unsupported row shows its original word in the measurement tooltip; a nonzero word against a zero mask bit is stated explicitly as an unresolved contradiction rather than hidden.
+- Add a private per-register evidence report script (`scripts/analyze_ac_evidence.py`), and document the investigation, battery/BMS coverage, per-device firmware matrix, bounded acquisition plan and independent Emonio validation procedure.
+- Report the unresolved capability-mask semantics found on device_2 (declared-unsupported per-phase active power still returns words consistent with the reported total). No mask bit, stored word, sign or derived value is rewritten.
+- Regression tests run against synthetic data and stored evidence only; no live-device validation, sign-convention proof or per-phase Q/PF availability is claimed.
+
 ## 0.3.8 — responsive measurement workspace
 - Allow the main document and science workspace to grow and scroll instead of clipping the plot, history chart or sample inspector inside a fixed-height desktop grid.
 - Size plot/readout and chart/inspector arrangements from their own panel widths; reserve a readable history-chart height and keep the footer after document content.

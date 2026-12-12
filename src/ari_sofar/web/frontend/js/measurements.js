@@ -37,13 +37,20 @@ function setRow(element, m) {
   const color = signClass(m?.value, element.dataset.channel, m?.unit);
   number.classList.toggle("positive", color === "positive");
   number.classList.toggle("negative", color === "negative");
-  number.title = m ? `${m.semantic_status}; sign: ${m.sign_status}; capability: ${m.capability_status || "unknown"}; ${m.response_received_at || "calculation"}${
+  const word = m?.capability_word;
+  number.title = m ? `${m.semantic_status}; sign: ${m.sign_status}; capability: ${m.capability_status || "unknown"}${
+    word == null ? "" : `; original word 0x${word.toString(16).toUpperCase().padStart(4, "0")}`}${
+    m.capability_status === "unsupported" && word ?
+      "; mask declares unsupported but the device returned a non-zero word (unresolved)" : ""}; ${
+    m.response_received_at || "calculation"}${
     m.assumption ? `; ${m.assumption}` : ""}${
     m.p_exceeds_s ? "; P MAGNITUDE EXCEEDS U·I (N withheld, not clamped)" : ""}${
     m.outside_expected_range ? "; OUTSIDE EXPECTED |PF| ≤ 1 (unchanged)" : ""}` :
     "No acquired measurement in latest cycle";
   element.querySelector(".label").title = m?.outside_expected_range ?
     "Unexpected calculated PF magnitude; original P/S is preserved" :
+    m?.capability_status === "unsupported" ?
+      "Declared unsupported by this response's capability mask; the original word remains stored" :
     element.dataset.channel.includes("power_factor_") &&
     element.dataset.channel.endsWith("_candidate") ?
       "Candidate inverter power-factor definition; validation pending" : "";
@@ -62,7 +69,8 @@ export function renderMeasurements(snapshot, device = null) {
     if (declared || name.includes("_reactive_power_") ||
         name.includes("apparent_power_total_reported") || name.includes("power_factor"))
       map.set(name, {...measurement, capability_status: declared ?
-        (declared.supported ? "supported" : "unsupported") : "unknown"});
+        (declared.supported ? "supported" : "unsupported") : "unknown",
+        capability_word: declared?.raw_word ?? null});
   }
   for (const panel of document.querySelectorAll(".phase-panel")) {
     const phase = panel.dataset.phase;

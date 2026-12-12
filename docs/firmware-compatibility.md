@@ -10,3 +10,55 @@ The SOFAR application observations supplied by the user show two distinct invert
 The manufacturer-looking 2021 G3 protocol and V1.22 workbook are **documented candidates**, not firmware release notes. The [manufacturer download center](https://downloads.sofarsolar.eu/) has product/firmware materials, but no verified mapping from these protocol documents to both physical firmware builds or the Austrian safety profile has been established. Auxiliary candidate1/2/3 snapshots retain *unknown firmware applicability* despite successful local reads. Bounded FC03 reads of 0x0044 and the master/slave and communication-chip version blocks matched the user's previously reported protocol/DSP strings on both devices; the communication-chip value also matched those strings but is **not proof** of an ARM firmware identity. The historical live electrical catalogue `sofar_hyd_g3/0.1.0` is unchanged. Reject cross-revision physical-semantic comparison when interpretation or units diverge. Documented mask accessibility alone does not establish physical correctness.
 
 An application error when attempting to enable Unbalanced Support at home does **not** prove the current stored state, reveal the rejecting component, or prove firmware causation. Disabled Parallel Control is already satisfied as a reported prerequisite. No repeated operation, writes, firmware change, or physical setting change is proposed.
+
+## Per-device capability matrix (v0.3.9)
+
+Classification used below, per register and per device:
+
+| Term | Meaning |
+|---|---|
+| Documented | Present in an inspected protocol document; no local device answer claimed |
+| Read-verified | The device physically answered FC03 with original words at that address |
+| Semantically validated | The interpretation was independently checked against a physical reference |
+| Unsupported | The device's own capability mask declares the address unsupported |
+| Unavailable | No validated, applicable definition exists |
+| Unresolved | Evidence exists but interpretation, applicability or mask meaning is open |
+
+No register in this matrix is semantically validated: there is no independent
+electrical reference for sign, scale or measurement point yet. "Read-verified"
+does not imply correctness.
+
+| Region / register | device_1 (V120005, 1.36) | device_2 (V112351, 1.08) |
+|---|---|---|
+| `0x0044` protocol BCD | Read-verified `01.36` | Read-verified `01.08` |
+| `0x0445` serial, `0x044D` hardware, `0x044F/0453/0457` versions | Read-verified; all three version fields returned the same string; distinct identities unresolved | Same; same-string observation unresolved |
+| `0x0480–0x0483` AC mask | Read-verified, one static value per device | Read-verified, one static value per device |
+| `0x0484` frequency, `0x0485/0488` total P, `0x048D-0x048F` L1, `0x0498-0x049A` L2, `0x04A3-0x04A5` L3 voltage/current/active power, `0x04AE/04AF` reported external/load P | Mask-supported, varying words | Mask declares the per-phase active-power addresses unsupported, yet they return varying words consistent with the total (unresolved) |
+| `0x0485/0486/0489` totals and Q | `0x0486` supported; 4 distinct mask-era values (−10…20 var); `0x0489` unsupported and zero | All declared unsupported; `0x0486` nonzero in 10 of 16,353 mask-era samples (unresolved) |
+| Per-phase Q, PF candidates, reported S | Declared unsupported, word `0x0000` only | Declared unsupported, word `0x0000` only |
+| `0x04BD` reported PF | Declared unsupported, constant `−1.000` | Declared unsupported, constant `−0.999` |
+| `0x0584–0x0589` PV | Read-verified | Read-verified |
+| `0x0604–0x0609` battery U/I/P/T/SOC/SOH | Read-verified, varying | Read-verified, varying |
+| `0x06C0` internal mask, `0x06CC` DC bus | Mask read; DC bus read-verified | Mask read was deferred for electrical priority; DC bus unresolved |
+| `0x0680` energy mask, `0x068C–0x0698` daily counters | Read-verified | Read-verified |
+| `0x06ED` rated power | Unsupported by mask, not requested | Mask not acquired, not requested |
+| `0x1040` battery-config mask | Read-verified | Read-verified; same value as device_1 |
+| `0x104D/104E` battery DoD/EoD | Read-verified | Read-verified |
+| `0x1060` PCC sample source | Unsupported by mask, not requested | Unsupported by mask, not requested |
+| `0x1100–0x1110` remote control and energy mode | Read-verified | Read-verified |
+| BMS `0x9000` mask and candidates | Documented only, not authorized | Documented only, not authorized |
+
+The two devices share identical general, system-information, energy-statistics,
+internal (device_1 measured), remote-control and battery-configuration masks.
+The AC masks differ only in four bits (`0x0486` total Q and the three per-phase
+inverter active-power addresses). That is the only observed firmware-linked
+capability difference in the AC region; it must not be generalized into a
+protocol-version rule without more devices.
+
+The same three version fields (communication chip, master, slave) returning an
+identical string on a device is a known anomaly. It does not establish that the
+fields are independent firmware identities of the corresponding processors.
+
+No cross-revision semantic comparison is claimed. Equal addresses on 1.08 and
+1.36 are documented with equal meaning, but only the local words and mask are
+evidence.

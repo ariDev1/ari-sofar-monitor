@@ -29,11 +29,16 @@ def ac_capability(block, definitions):
     registers = []
     for definition in definitions:
         if AC_MASK_ADDRESS <= definition.address < AC_MASK_ADDRESS + AC_MASK_SPAN:
+            word_offset = definition.address - base
             registers.append({
                 "measurement_id": definition.id,
                 "address": definition.address,
                 "supported": mask_supports(words, AC_MASK_ADDRESS,
                                            definition.address),
+                # The original word from the same response, so an "unsupported"
+                # declaration can be read next to what the device actually sent.
+                "raw_word": (raw[word_offset]
+                             if 0 <= word_offset < len(raw) else None),
                 "semantic_status": definition.semantic_status,
             })
     return {
