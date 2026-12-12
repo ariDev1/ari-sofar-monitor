@@ -1,7 +1,6 @@
 """Bounded read-only SQLite access. Each query opens an isolated RO connection."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 import json
 import math
 from pathlib import Path
@@ -507,6 +506,8 @@ class EvidenceQueries:
 
     def auxiliary_counter_increments(self, device_id, start_id, end_id):
         """Backend-only calculated layer, separate from persisted counters/words."""
+        from ari_sofar.counters import compare_counter_endpoints
+
         start = self.auxiliary_snapshot(device_id, start_id)
         end = self.auxiliary_snapshot(device_id, end_id)
         if start is None or end is None:
@@ -518,40 +519,10 @@ class EvidenceQueries:
             if not name.endswith("_daily") or name not in earlier:
                 continue
             first = earlier[name]
-            compatible = (start["snapshot"]["catalogue_id"] ==
-                          end["snapshot"]["catalogue_id"] and
-                          start["snapshot"]["catalogue_version"] ==
-                          end["snapshot"]["catalogue_version"] and
-                          first["definition_source"] == last["definition_source"] and
-                          first["decoder_version"] == last["decoder_version"] and
-                          first["unit"] == last["unit"])
-            times = (first["response_received_at"], last["response_received_at"])
-            result = {"parameter_id": name, "start_block_id": first["block_id"],
-                      "end_block_id": last["block_id"],
-                      "start_raw_words": first["raw_words"], "end_raw_words": last["raw_words"],
-                      "start_value": first["value"], "end_value": last["value"],
-                      "unit": last["unit"], "start_observed_at": times[0],
-                      "end_observed_at": times[1], "difference": None,
-                      "duration_seconds": None}
-            if first["outcome"] != "success" or last["outcome"] != "success":
-                result["state"] = "unavailable"
-            elif not compatible:
-                result["state"] = "not_comparable"
-            elif not all(times) or datetime.fromisoformat(times[1]) <= datetime.fromisoformat(times[0]):
-                result["state"] = "invalid_interval"
-            elif times[0][:10] != times[1][:10]:
-                result["state"] = "daily_reset_boundary"
-            elif first["value"] is None or last["value"] is None:
-                result["state"] = "decode_unavailable"
-            else:
-                difference = Decimal(str(last["value"])) - Decimal(str(first["value"]))
-                result["difference"] = str(difference)
-                result["duration_seconds"] = (
-                    datetime.fromisoformat(times[1]) -
-                    datetime.fromisoformat(times[0])).total_seconds()
-                result["state"] = ("reset_or_rollover_unresolved" if difference < 0
-                                   else "observed_increment_semantics_unverified")
-            results.append(result)
+            comparison = compare_counter_endpoints(
+                earlier_snapshot=start["snapshot"], later_snapshot=end["snapshot"],
+                first=first, last=last)
+            results.append(comparison)
         return {"device_id": device_id, "start_snapshot_id": start_id,
                 "end_snapshot_id": end_id, "calculation": "decimal_difference_of_stored_endpoints",
                 "increments": results}

@@ -1,4 +1,4 @@
-# Capability-mask semantics (v0.4.3a)
+# Capability-mask semantics (v0.4.3a1)
 
 The inverter answers every address in a bulk read, usually with zeros for
 registers it does not implement. Each 64-address block therefore opens with a
@@ -15,8 +15,14 @@ means `block_base + n`.
   "answers a register it does not serve rather than refusing it, usually with
   zeros but not always, so the mask is the only dependable statement of what a
   model supports" (`masks.py`).
-* A mask is accepted as usable only when its own four self-bits (base+0..base+3)
-  are set; otherwise it is treated as unavailable, not as "nothing supported".
+* The offline analysis validates the self-bits before reading individual bits
+  and exports the raw words of any unusable mask.
+* A mask is usable only when its own four self-bits (base+0..base+3) are set;
+  otherwise it is treated as unavailable, not as "nothing supported". The rule
+  is implemented as `auxiliary.mask_self_bits_set` and enforced by the offline
+  electrical consistency analysis. The graphical capability annotation still
+  reports the declared bits without an additional self-bit gate in this
+  milestone; changing that display policy is out of scope here.
 
 ## Observed behaviour
 

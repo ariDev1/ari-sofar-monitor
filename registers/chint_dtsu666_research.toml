@@ -20,7 +20,7 @@ unit = "V"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2000 Uab, line voltage L1-L2"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x UrAt x 0.1 (0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x (UrAt x 0.1) applied once; UrAt already encodes the 0.1 factor"
 
 [[register]]
 id = "grid_voltage_ubc"
@@ -33,7 +33,7 @@ unit = "V"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2002 Ubc, line voltage L2-L3"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x UrAt x 0.1 (0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x (UrAt x 0.1) applied once; UrAt already encodes the 0.1 factor"
 
 [[register]]
 id = "grid_voltage_uca"
@@ -46,7 +46,7 @@ unit = "V"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2004 Uca, line voltage L3-L1"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x UrAt x 0.1 (0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x (UrAt x 0.1) applied once; UrAt already encodes the 0.1 factor"
 
 [[register]]
 id = "grid_voltage_ua"
@@ -59,7 +59,7 @@ unit = "V"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2006 Ua, phase voltage A-N"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x UrAt x 0.1 (0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x (UrAt x 0.1) applied once; UrAt already encodes the 0.1 factor"
 
 [[register]]
 id = "grid_voltage_ub"
@@ -72,7 +72,7 @@ unit = "V"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2008 Ub, phase voltage B-N"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x UrAt x 0.1 (0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x (UrAt x 0.1) applied once; UrAt already encodes the 0.1 factor"
 
 [[register]]
 id = "grid_voltage_uc"
@@ -85,7 +85,7 @@ unit = "V"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x200A Uc, phase voltage C-N"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x UrAt x 0.1 (0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x (UrAt x 0.1) applied once; UrAt already encodes the 0.1 factor"
 
 [[register]]
 id = "grid_current_ia"
@@ -98,7 +98,7 @@ unit = "A"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x200C Ia, phase current A"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt (0x0006)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt applied once"
 
 [[register]]
 id = "grid_current_ib"
@@ -111,7 +111,7 @@ unit = "A"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x200E Ib, phase current B"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt (0x0006)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt applied once"
 
 [[register]]
 id = "grid_current_ic"
@@ -124,7 +124,7 @@ unit = "A"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2010 Ic, phase current C"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt (0x0006)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt applied once"
 
 [[register]]
 id = "grid_active_power_total"
@@ -137,7 +137,7 @@ unit = "W"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2012 Pt, combined active power"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"
 
 [[register]]
 id = "grid_active_power_a"
@@ -150,7 +150,7 @@ unit = "W"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2014 Pa, phase A active power"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"
 
 [[register]]
 id = "grid_active_power_b"
@@ -163,7 +163,7 @@ unit = "W"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2016 Pb, phase B active power"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"
 
 [[register]]
 id = "grid_active_power_c"
@@ -176,7 +176,7 @@ unit = "W"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2018 Pc, phase C active power"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"
 
 [[register]]
 id = "grid_reactive_power_total"
@@ -189,7 +189,7 @@ unit = "var"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x201A Qt, combined reactive power"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"
 
 [[register]]
 id = "grid_reactive_power_a"
@@ -202,7 +202,7 @@ unit = "var"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x201C Qa, phase A reactive power"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"
 
 [[register]]
 id = "grid_reactive_power_b"
@@ -215,7 +215,7 @@ unit = "var"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x201E Qb, phase B reactive power"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"
 
 [[register]]
 id = "grid_reactive_power_c"
@@ -228,7 +228,7 @@ unit = "var"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2020 Qc, phase C reactive power"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"
 
 [[register]]
 id = "grid_power_factor_total"
@@ -306,7 +306,7 @@ unit = "kvarh"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x1032 Q1Eq, total reactive energy, quadrant 1"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"
 
 [[register]]
 id = "reactive_energy_q2"
@@ -319,7 +319,7 @@ unit = "kvarh"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x103C Q2Eq, total reactive energy, quadrant 2"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"
 
 [[register]]
 id = "reactive_energy_q3"
@@ -332,7 +332,7 @@ unit = "kvarh"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x1046 Q3Eq, total reactive energy, quadrant 3"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"
 
 [[register]]
 id = "reactive_energy_q4"
@@ -345,7 +345,7 @@ unit = "kvarh"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x1050 Q4Eq, total reactive energy, quadrant 4"
-applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"
 
 [[register]]
 id = "meter_software_version"
@@ -411,7 +411,7 @@ unit = "kWh"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 manual ZTY0.464.1002, section 4.3: 101EH ImpEp positive total active energy"
-applicability = "CHINT DTSU666/DTSU666-CT; no local read; positive/reverse direction is not mapped to import/export by this manual; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; no local read; positive/reverse direction is not mapped to import/export by this manual; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"
 
 [[register]]
 id = "active_energy_negative_total"
@@ -424,4 +424,4 @@ unit = "kWh"
 access = "R"
 function_code = 3
 source = "CHINT DTSU666 manual ZTY0.464.1002, section 4.3: 1028H ExpEp negative total active energy"
-applicability = "CHINT DTSU666/DTSU666-CT; no local read; positive/reverse direction is not mapped to import/export by this manual; secondary-side value: primary = read x IrAt x UrAt x 0.1 (0x0006, 0x0007)"
+applicability = "CHINT DTSU666/DTSU666-CT; no local read; positive/reverse direction is not mapped to import/export by this manual; secondary-side value: primary = read x IrAt x (UrAt x 0.1) applied once each"

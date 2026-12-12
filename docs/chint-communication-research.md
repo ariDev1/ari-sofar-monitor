@@ -1,4 +1,4 @@
-# CHINT DTSU666 communication research (v0.4.3a)
+# CHINT DTSU666 communication research (v0.4.3a1)
 
 Scope: determine whether the existing SOLARMAN V5 / SOFAR inverter path can
 reach the CHINT DTSU666 meters that the operator confirms are installed on both
@@ -15,7 +15,8 @@ installation reference, not acquired metadata.
 | Register namespace | In which address space do the CHINT registers live? | Meter-side `0x0000/0x1000/0x2000` space from CHINT manual ZTY0.464.1002. It is **not** the inverter's `0x0xxx/0x1xxx/0x2xxx` space and shares no mask semantics. |
 
 Changing a slave ID or the SOLARMAN frame type moves within the first two
-layers only; it cannot change the register namespace the inverter forwards.
+layers only; it does not by itself change the register namespace the inverter
+forwards.
 
 ## Evidence sources
 
@@ -167,12 +168,15 @@ layers only; it cannot change the register namespace the inverter forwards.
 
 ### Conclusion
 
-Frame type `0x02` identifies the inverter/logger tunnel. It is not an
-equipment-category selector for the CHINT meter, and changing it or the slave ID
-does not cross from the inverter's RS485 port to the meter bus. No documented
-inverter or logger proxy for CHINT register requests was found. The only
-evidenced route to raw CHINT registers is a separate meter-side RS485 master,
-which requires physical/ownership review and is **not** implemented.
+Frame type `0x02` is documented and implemented as the inverter/logger tunnel.
+No document in the reviewed sources assigns it an equipment-category meaning for
+the CHINT meter, and no documented mechanism lets a changed frame type or slave
+ID cross from the inverter's RS485 port to the meter bus. **No documented and
+applicable mechanism for meter-register forwarding was found.** This is an
+evidence-supported negative result, not a proof that forwarding is impossible in
+undocumented firmware. The only documented route to raw CHINT registers is a
+separate meter-side RS485 master, which requires physical/ownership review and
+is **not** implemented.
 
 ## CHINT catalogue review
 
@@ -183,16 +187,37 @@ against ZTY0.464.1002:
 * Values are **IEEE-754 single precision, two registers each**; the manual's
   note states "single-precision floating point mode is assumed to be 0,
   ABCD (high type in the front, low byte behind)", which is why the decoder
-  reads the high word first. FC03 read only. Scales: voltage ×0.1 V, current
-  ×0.001 A, active/reactive power ×0.1 W/var, PF ×0.001, frequency ×0.01 Hz.
+  reads the high word first. FC03 read only.
+* **Two different scaling layers must not be conflated.** (1) A *fixed*
+  engineering-unit factor is part of each register definition: voltage ×0.1 V,
+  current ×0.001 A, active/reactive power ×0.1 W/var, PF ×0.001, frequency
+  ×0.01 Hz. The catalogue stores exactly these factors and nothing else.
+  (2) A *dynamic* transformer-ratio correction depends on the installed CT/PT
+  settings and is **not** part of the stored value.
 * The register table is explicitly **secondary-side data** ("Electricity data
   on the secondary side", "Power secondary side data"), and the manual's
   troubleshooting table confirms that communicated values are secondary-side
-  and must be multiplied by the transformer ratios. Primary values are
-  therefore: voltage × UrAt × 0.1 (`0x0007`), current × IrAt (`0x0006`), and
-  power/energy × IrAt × UrAt × 0.1. PF and frequency are not ratio-scaled.
-  The installed CT/PT settings are not read locally, so primary-side values
-  remain unavailable and no ratio is assumed.
+  and must be multiplied by the transformer ratios. The canonical formulas,
+  each applied **once**, are:
+
+  | Quantity | Primary value |
+  |---|---|
+  | Voltage | `read × (UrAt × 0.1)` (`0x0007`) |
+  | Current | `read × IrAt` (`0x0006`) |
+  | Active/reactive power, energy | `read × IrAt × (UrAt × 0.1)` |
+  | Power factor, frequency | unscaled (dimensionless / already Hz) |
+
+  `UrAt` is itself a ×0.1-encoded ratio: a 1:1 PT reads `UrAt = 10`
+  (10 × 0.1 = 1). The `0.1` belongs **inside** the UrAt factor. Applying both
+  `UrAt` and an additional `× 0.1`, or applying the factor to a value the
+  firmware already ratio-corrected, would double-count the PT ratio. The
+  catalogue records "applied once" with each definition to make that explicit.
+* Unresolved dependencies: the installed `IrAt`/`UrAt` values are not read
+  locally; the manual's display section describes primary-side display data
+  while the register section is secondary-side; and it is not established
+  whether any firmware variant ratio-corrects communication values. Until a
+  meter-side read and the ratio registers confirm the behaviour, no
+  primary-side value is claimed and no ratio is assumed.
 * Line voltages `0x2000/0x2002/0x2004`; phase voltages `0x2006/0x2008/0x200A`;
   phase currents `0x200C/0x200E/0x2010`; active power total/phases
   `0x2012–0x2018`; reactive power `0x201A–0x2020`; PF `0x202A–0x2030`;

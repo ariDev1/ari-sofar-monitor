@@ -13,7 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from ari_sofar.auxiliary import (
     compare_auxiliary, counter_increment, decode_auxiliary, load_auxiliary,
-    mask_supports, power_control_bits)
+    mask_self_bits_set, mask_supports, power_control_bits)
 from ari_sofar.measurements import BlockResult
 from ari_sofar.auxiliary_probe import bounded_investigation, auxiliary_read
 from ari_sofar.acquisition import acquire_cycle
@@ -97,6 +97,15 @@ def test_mask_word_order_and_common_revision_bit_fields():
     assert power_control_bits(0b10111) == {
         "active_enabled": True, "reactive_enabled": True,
         "reactive_mode": "PF", "uninterpreted_bits": 0b10000}
+
+
+def test_mask_self_bits_are_required_before_individual_bits():
+    # base+0..base+3 must all be set for the mask to be usable.
+    assert mask_self_bits_set((0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF), 0x0480)
+    assert mask_self_bits_set((0x0000, 0x0000, 0xFFFF, 0xFFFF), 0x0480)
+    # Self-bits clear while other bits are set: capability stays unknown.
+    assert not mask_self_bits_set((0xFFFF, 0xFFFF, 0xFFFF, 0xFFF0), 0x0480)
+    assert not mask_self_bits_set((0xFFFF, 0xFFFF, 0xFFFF, 0x0000), 0x0480)
 
 
 def test_comparison_requires_validated_shared_definition():
@@ -421,6 +430,50 @@ def test_backend_counter_increments_keep_exact_endpoints_and_reset_unknown(tmp_p
     assert reset["increments"][0]["difference"] == "-0.71"
 
 
+def test_backend_counter_policy_preserves_compatibility_rules(tmp_path):
+    database = tmp_path / "counters-policy.sqlite"
+    store = Store(database)
+
+    def add(snapshot, when, raw, *, catalogue_version="1", unit="kWh",
+            definition_source="synthetic definition", decoder="counter-decoder"):
+        store.begin_auxiliary(snapshot, "device", "counters", when.isoformat(),
+                              "counter-catalogue", catalogue_version, decoder)
+        block = store.add_auxiliary_block(
+            snapshot, "battery_charge_daily",
+            BlockResult("battery_charge_daily", 0x0694, 2, when, when, 1,
+                        (0, raw), "success"))
+        store.add_auxiliary_value(block, float(Decimal(raw) * Decimal("0.01")),
+                                  unit, None, "documented_unverified",
+                                  definition_source, decoder)
+        store.finish_auxiliary(snapshot, when.isoformat())
+
+    add("late", datetime(2026, 12, 11, 23, 59, tzinfo=timezone.utc), 74)
+    add("early", datetime(2026, 12, 12, 0, 1, tzinfo=timezone.utc), 75)
+    add("next-version", datetime(2026, 12, 12, 0, 3, tzinfo=timezone.utc), 76,
+        catalogue_version="2")
+    add("different-unit", datetime(2026, 12, 12, 0, 5, tzinfo=timezone.utc), 77,
+        unit="Wh")
+    store.close()
+    queries = EvidenceQueries(database)
+    expected_keys = {
+        "parameter_id", "start_block_id", "end_block_id", "start_raw_words",
+        "end_raw_words", "start_value", "end_value", "unit",
+        "start_observed_at", "end_observed_at", "difference",
+        "duration_seconds", "state"}
+    boundary = queries.auxiliary_counter_increments("device", "late", "early")
+    observation = boundary["increments"][0]
+    assert set(observation) == expected_keys
+    assert observation["state"] == "daily_reset_boundary"
+    assert observation["difference"] is None
+    versioned = queries.auxiliary_counter_increments("device", "early", "next-version")
+    assert versioned["increments"][0]["state"] == "not_comparable"
+    units = queries.auxiliary_counter_increments("device", "next-version",
+                                                 "different-unit")
+    assert units["increments"][0]["state"] == "not_comparable"
+    same = queries.auxiliary_counter_increments("device", "late", "early")
+    assert same["calculation"] == "decimal_difference_of_stored_endpoints"
+
+
 def _f32_definition(scale=1.0):
     from ari_sofar.auxiliary import AuxiliaryDefinition
     return AuxiliaryDefinition(
@@ -495,8 +548,14 @@ def test_chint_dtsu666_catalogue_is_research_only():
     assert "secondary-side" in by_id["grid_voltage_ua"].applicability
     assert "UrAt" in by_id["grid_voltage_ua"].applicability
     assert "IrAt" in by_id["grid_current_ia"].applicability
-    assert "IrAt x UrAt" in by_id["grid_active_power_total"].applicability
+    assert "IrAt x (UrAt x 0.1)" in by_id["grid_active_power_total"].applicability
     assert "dimensionless" in by_id["grid_power_factor_total"].applicability
+    # The dynamic CT/PT correction is applied once; UrAt already encodes x0.1
+    # and must not be combined with a second x0.1 factor.
+    voltage_note = by_id["grid_voltage_uab"].applicability
+    assert "applied once" in voltage_note
+    assert voltage_note.count("(UrAt x 0.1)") == 1 and "x 0.1 x" not in voltage_note
+    assert "applied once each" in by_id["grid_active_power_total"].applicability
 
 
 def test_auxiliary_catalogue_rejects_non_finite_scale(tmp_path):

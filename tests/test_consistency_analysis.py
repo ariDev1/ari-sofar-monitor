@@ -1,10 +1,13 @@
 import importlib.util
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
+from ari_sofar.catalogue import load_catalogue
+from ari_sofar.measurements import BlockResult
 from ari_sofar.storage import Store
 
 ROOT = Path(__file__).parents[1]
@@ -19,119 +22,377 @@ def load_module():
     return module
 
 
-def build_database(path, device="inverter_test"):
-    store = Store(path)
-    db = store.db
-    mask = [0x0000, 0x0000, 0xFFFF, 0xFFFF]
-    cycles = [
-        ("cycle-1", "2026-12-12T12:00:00+00:00", 60.0, 10.0, 20.0),
-        ("cycle-2", "2026-12-12T12:00:06+00:00", 60.0, 10.0, 20.0),
-        ("cycle-3", "2026-12-12T12:00:12+00:00", 80.0, 0.0, 20.0),
-    ]
-    for cycle_id, started_at, total, p1, p2 in cycles:
-        db.execute(
+class Dataset:
+    """Minimal persisted evidence builder with exact provenance fields."""
+
+    def __init__(self, path):
+        self.store = Store(path)
+        self.db = self.store.db
+        self.device = "inverter_test"
+        catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3.toml")
+        self.address = {d.id: d.address for d in catalogue.definitions}
+        self.base = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+        self.counter_index = 0
+
+    def when(self, offset):
+        return self.base + timedelta(seconds=offset)
+
+    def add_cycle(self, cycle_id, offset, *, complete=True):
+        when = self.when(offset)
+        self.db.execute(
             "INSERT INTO cycles(cycle_id, device_id, started_at, completed_at, "
-            "catalogue_id, catalogue_version, decoder_version) "
-            "VALUES (?, ?, ?, ?, 'cat', '1', '1')",
-            (cycle_id, device, started_at, started_at))
-        words = list(mask) + [0] * 58
-        db.execute(
+            "catalogue_id, catalogue_version, decoder_version, overrun) "
+            "VALUES (?, ?, ?, ?, 'cat', '1', 'decoder-1', 0)",
+            (cycle_id, self.device, when.isoformat(),
+             (when + timedelta(seconds=2)).isoformat() if complete else None))
+        return when
+
+    def add_block(self, cycle_id, when, *, name="ac", address=0x0480, count=62,
+                  outcome="success", request=None, response=None, raw=None):
+        if raw is None and name == "ac":
+            raw = [0xFFFF] * 4 + [0] * (count - 4)
+        cursor = self.db.execute(
             "INSERT INTO blocks(cycle_id, device_id, name, start_address, "
             "register_count, request_started_at, response_received_at, outcome, "
-            "raw_words_json) VALUES (?, ?, 'ac', 0x0480, 62, ?, ?, 'success', ?)",
-            (cycle_id, device, started_at, started_at, json.dumps(words)))
-        db.execute(
-            "INSERT INTO blocks(cycle_id, device_id, name, start_address, "
-            "register_count, request_started_at, response_received_at, outcome) "
-            "VALUES (?, ?, 'pv', 0x0580, 50, ?, ?, 'success')",
-            (cycle_id, device, started_at, started_at))
-        db.execute(
-            "INSERT INTO blocks(cycle_id, device_id, name, start_address, "
-            "register_count, request_started_at, response_received_at, outcome) "
-            "VALUES (?, ?, 'battery', 0x0600, 50, ?, ?, 'success')",
-            (cycle_id, device, started_at, started_at))
-        values = {
-            "inverter_active_power_total": total,
-            "inverter_active_power_l1": p1,
-            "inverter_active_power_l2": p2,
-            "inverter_active_power_l3": 0.0,
-            "pcc_active_power_total": 0.0,
-            "pcc_active_power_l1": 0.0,
-            "pcc_active_power_l2": 0.0,
-            "pcc_active_power_l3": 0.0,
-            "ac_voltage_l1": 230.0,
-            "ac_voltage_l2": 230.0,
-            "ac_voltage_l3": 230.0,
-            "inverter_current_l1": 1.0,
-            "inverter_current_l2": 1.0,
-            "inverter_current_l3": 1.0,
-            "pcc_current_l1": 0.0,
-            "pcc_current_l2": 0.0,
-            "pcc_current_l3": 0.0,
-            "inverter_reactive_power_total": 0.0,
-            "inverter_apparent_power_total_reported": 0.0,
-            "pcc_apparent_power_total_reported": 0.0,
-            "pv1_power": 100.0,
-            "pv2_power": 0.0,
-            "battery1_power": 50.0,
-        }
+            "raw_words_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (cycle_id, self.device, name, address, count,
+             (request or when).isoformat(),
+             (response or when + timedelta(seconds=0.2)).isoformat() if outcome == "success"
+             else (response or when + timedelta(seconds=5)).isoformat(),
+             outcome, json.dumps(raw) if raw is not None else None))
+        return self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+    def add_measurement(self, cycle_id, block_id, name, value, when, *,
+                        response=None, address=None, raw_words=None,
+                        catalogue_version="1", decoder_version="decoder-1",
+                        semantic_status="measured"):
+        address = self.address[name] if address is None else address
+        self.db.execute(
+            "INSERT INTO measurements(cycle_id, device_id, name, raw_address, "
+            "raw_words_json, value, unit, decoder_version, semantic_status, "
+            "catalogue_version, block_id, request_started_at, response_received_at, "
+            "catalogue_id) VALUES (?, ?, ?, ?, ?, ?, 'W', ?, ?, ?, ?, ?, ?, 'cat')",
+            (cycle_id, self.device, name, address,
+             json.dumps(raw_words if raw_words is not None else [0]),
+             value, decoder_version, semantic_status, catalogue_version,
+             block_id, when.isoformat(),
+             (response or when + timedelta(seconds=0.2)).isoformat()))
+
+    def add_ac_cycle(self, cycle_id, offset, *, phases=(40.0, 30.0, 30.0),
+                     voltages=(250.0, 250.0, 250.0),
+                     currents=(1.0, 1.0, 1.0), total=None,
+                     mask=None, block_outcome="success", response=None,
+                     extra=(), add_pv_battery=False,
+                     pcc_power=(0.0, 0.0, 0.0), pcc_current=(0.0, 0.0, 0.0)):
+        when = self.add_cycle(cycle_id, offset)
+        raw = None
+        if mask is not None:
+            raw = list(mask) + [0] * 58
+        block_id = self.add_block(
+            cycle_id, when, outcome=block_outcome, response=response, raw=raw)
+        if block_outcome != "success":
+            return when, block_id
+        values = {}
+        for index, phase in enumerate(("l1", "l2", "l3")):
+            values[f"ac_voltage_{phase}"] = voltages[index]
+            values[f"inverter_current_{phase}"] = currents[index]
+            values[f"inverter_active_power_{phase}"] = phases[index]
+            values[f"pcc_current_{phase}"] = pcc_current[index]
+            values[f"pcc_active_power_{phase}"] = pcc_power[index]
+        values["inverter_active_power_total"] = (
+            sum(phases) if total is None else total)
+        values["inverter_reactive_power_total"] = 0.0
+        values["inverter_apparent_power_total_reported"] = 0.0
+        values["pcc_active_power_total"] = sum(pcc_power)
+        values["pcc_apparent_power_total_reported"] = 0.0
+        for name, value in extra:
+            values[name] = value
         for name, value in values.items():
-            db.execute(
-                "INSERT INTO measurements(cycle_id, device_id, name, raw_address, "
-                "raw_words_json, value, unit, decoder_version, semantic_status, "
-                "catalogue_version, request_started_at, response_received_at) "
-                "VALUES (?, ?, ?, 0, '[]', ?, 'W', '1', 'measured', '1', ?, ?)",
-                (cycle_id, device, name, value, started_at, started_at))
-    db.commit()
-    snapshot = db.execute("SELECT COUNT(*) FROM measurements").fetchone()[0]
-    store.db.close()
-    return snapshot
+            self.add_measurement(cycle_id, block_id, name, value, when,
+                                 response=response)
+        if add_pv_battery:
+            pv_request = when + timedelta(seconds=4)
+            pv_response = when + timedelta(seconds=0.6)
+            battery_request = when + timedelta(seconds=8)
+            battery_response = when + timedelta(seconds=1.0)
+            pv = self.add_block(cycle_id, when, name="pv", address=0x0580,
+                                count=6, raw=[0] * 6, request=pv_request,
+                                response=pv_response)
+            battery = self.add_block(cycle_id, when, name="battery",
+                                     address=0x0600, count=6, raw=[0] * 6,
+                                     request=battery_request,
+                                     response=battery_response)
+            self.add_measurement(cycle_id, pv, "pv1_power", 100.0, pv_request,
+                                 response=pv_response)
+            self.add_measurement(cycle_id, pv, "pv2_power", 0.0, pv_request,
+                                 response=pv_response)
+            self.add_measurement(cycle_id, battery, "battery1_power", 40.0,
+                                 battery_request, response=battery_response)
+        return when, block_id
+
+    def add_counter(self, parameter, value, when, *, catalogue_version="1",
+                    unit="kWh", definition_source="synthetic definition",
+                    decoder_version="counter-decoder"):
+        self.counter_index += 1
+        snapshot = f"snapshot-{self.counter_index}"
+        self.store.begin_auxiliary(snapshot, self.device, "counters",
+                                   when.isoformat(), "counter-catalogue",
+                                   catalogue_version, decoder_version)
+        block = self.store.add_auxiliary_block(
+            snapshot, parameter,
+            BlockResult(parameter, 0x0694, 2, when, when, 1,
+                        (0, int(round(value * 100))), "success"))
+        self.store.add_auxiliary_value(block, value, unit, None,
+                                       "documented_unverified",
+                                       definition_source, decoder_version)
+        self.store.finish_auxiliary(snapshot, when.isoformat())
+        return snapshot
+
+    def close(self):
+        self.db.commit()
+        self.store.db.close()
 
 
-def table_fingerprint(path):
+def analyze(path, *, start=None, end=None, poll=1.0):
+    module = load_module()
+    start = start or "2026-12-12T11:59:00+00:00"
+    end = end or "2026-12-13T13:00:00+00:00"
+    return module.analyze(str(path), "inverter_test", start, end, poll)
+
+
+def fingerprint(path):
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
-        return {
-            table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in ("cycles", "blocks", "measurements")
-        } | {"dump": db.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]}
+        return {table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in ("cycles", "blocks", "measurements")}
     finally:
         db.close()
 
 
-def test_analyze_uses_persisted_evidence_read_only(tmp_path):
-    module = load_module()
-    database = tmp_path / "history.sqlite"
-    build_database(database)
-    before = table_fingerprint(database)
-    result = module.analyze(
-        str(database), "inverter_test",
-        "2026-12-12T12:00:00+00:00", "2026-12-12T13:00:00+00:00", 6.0)
-    assert table_fingerprint(database) == before
-    assert result["coverage"]["cycles"] == 3
-    assert result["coverage"]["ac_blocks_analysed"] == 3
-    assert result["coverage"]["failed_blocks"] == 0
-    # Phase sum vs reported total: (10+20) - 60, (10+20) - 60, (0+20) - 80.
-    assert result["phase_total_difference_reported"]["max"] == -30.0
-    assert result["phase_total_difference_reported"]["min"] == -60.0
-    # The synthetic mask declares bits 0..31, so L1 (base+15) and L2 (base+26)
-    # are supported while L3 (base+37) is declared unsupported.
-    assert result["phase_mask_status"] == {"supported": 6, "unsupported": 3}
-    assert result["phase_power_sum_mask_supported"]["count"] == 0
-    # Contradictory values are still reported as observations.
-    assert result["phase_power_sum_reported"]["count"] == 3
-    assert result["energy_integration"]["coverage_seconds"] > 0
-    assert "never labelled a conversion loss" in result["residual_note"]
+def test_analysis_reads_evidence_without_writing(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    data.add_ac_cycle("cycle-1", 0)
+    data.add_ac_cycle("cycle-2", 60)
+    data.close()
+    before = fingerprint(path)
+    result, anomalies = analyze(path)
+    assert fingerprint(path) == before
+    assert result["coverage"]["cycles"] == 2
+    assert result["coverage"]["ac_blocks_analysed"] == 2
+    assert result["phase_power"]["reported"]["sum"]["count"] == 2
+    # 100 W reported total vs 100 W phase sum in every synthetic cycle.
+    assert result["phase_power"]["reported"]["difference_vs_total"]["max"] == 0
+    assert "nominal_policy" in result["energy_integration"]
+    assert anomalies.export() == {}
 
 
-def test_reports_are_reproducible_for_the_same_interval(tmp_path):
-    module = load_module()
-    database = tmp_path / "history.sqlite"
-    build_database(database)
-    start, end = "2026-12-12T12:00:00+00:00", "2026-12-12T13:00:00+00:00"
-    first = module.analyze(str(database), "inverter_test", start, end, 6.0)
-    second = module.analyze(str(database), "inverter_test", start, end, 6.0)
+def test_report_is_reproducible_for_the_same_interval(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    data.add_ac_cycle("cycle-1", 0)
+    data.close()
+    first, _ = analyze(path)
+    second, _ = analyze(path)
     assert first == second
+
+
+def test_power_exceeds_apparent_keeps_sign_and_provenance(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    data.add_ac_cycle("positive", 0, phases=(300.0, 0.0, 0.0))
+    data.add_ac_cycle("negative", 60, phases=(-300.0, 0.0, 0.0))
+    data.close()
+    result, anomalies = analyze(path)
+    comparison = result["apparent_power"]["power_over_apparent"]
+    assert comparison["positive"] == 1  # phase L1 of the positive cycle
+    assert comparison["negative"] == 1
+    assert comparison["comparison"] == "abs(P) > S"
+    assert comparison["positive_measurement_qualified"] == 1
+    assert comparison["negative_measurement_qualified"] == 1
+    ratio = result["apparent_power"]["ratio"]
+    # Sign belongs to the signed statistic; the absolute statistic cannot be
+    # negative at any percentile.
+    assert ratio["signed"]["all_valid"]["min"] < 0
+    assert ratio["signed"]["all_valid"]["p05"] < 0
+    assert ratio["absolute"]["all_valid"]["min"] >= 0
+    assert ratio["absolute"]["all_valid"]["p05"] >= 0
+    assert ratio["absolute"]["all_valid"]["max"] > 1
+    # Nonactive power is unavailable for the offending phase; nothing is clamped.
+    assert result["apparent_power"]["nonactive"]["invalid_radicand_count"] == 2
+    records = anomalies.export()["power_magnitude_exceeds_apparent"]["records"]
+    assert {record["sign"] for record in records} == {"positive", "negative"}
+    assert all(record["power"]["measurement_id"] for record in records)
+    assert all(record["power"]["raw_words"] == [0] for record in records)
+    assert all(record["phase"] == "l1" for record in records)
+    assert all(record["calculation_eligibility"] == "mask_supported_diagnostic"
+               for record in records)
+    assert all(record["capability"]["mask_state"] == "available"
+               for record in records)
+
+
+def test_boundary_zero_and_zero_apparent_cases(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    data.add_ac_cycle("boundary", 0, phases=(250.0, -250.0, 250.0))
+    data.add_ac_cycle("zero", 60, phases=(0.0, 0.0, 0.0),
+                      voltages=(0.0, 0.0, 0.0), currents=(0.0, 0.0, 0.0))
+    data.add_ac_cycle("nonzero_power_zero_apparent", 120,
+                      phases=(100.0, 100.0, 100.0),
+                      voltages=(0.0, 0.0, 0.0), currents=(0.0, 0.0, 0.0))
+    data.close()
+    result, anomalies = analyze(path)
+    comparison = result["apparent_power"]["power_over_apparent"]
+    nonactive = result["apparent_power"]["nonactive"]
+    assert nonactive["valid_radicand_count"] == 3  # boundary cycle phases
+    assert nonactive["value"]["max"] == 0.0
+    assert nonactive["unit"] == "VA"
+    zero = result["apparent_power"]["zero_apparent"]
+    assert zero["zero_current"] == 6
+    assert zero["zero_voltage"] == 6
+    assert zero["zero_power_with_zero_apparent"] == 3
+    assert zero["nonzero_power_with_zero_apparent"] == 3
+    # abs(P) == S is mathematically consistent, not an inconsistency; nonzero P
+    # with zero apparent power is an inconsistency, never a division.
+    assert comparison["positive"] == 3 and comparison["negative"] == 0
+    assert result["apparent_power"]["ratio"]["signed"]["all_valid"]["count"] == 3
+    assert anomalies.export()["nonzero_power_zero_apparent"]["count"] == 3
+
+
+def test_invalid_mask_self_bits_are_not_interpreted(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    # Self-bits (base+0..3) clear while other bits are set.
+    data.add_ac_cycle("cycle", 0, mask=[0xFFFF, 0xFFFF, 0xFFFF, 0xFFF0])
+    data.close()
+    result, anomalies = analyze(path)
+    assert result["capability"]["mask_states"]["self_bits_clear"] == 1
+    assert result["capability"]["phase_register_status"] == {"unknown": 3}
+    assert result["phase_power"]["mask_supported"]["sum"]["count"] == 0
+    export = anomalies.export()["invalid_capability_mask"]
+    assert export["count"] == 1
+    assert export["records"][0]["reason"].startswith("self-bits")
+
+
+def test_failed_ac_block_is_excluded_and_breaks_integration(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    data.add_ac_cycle("before", 0)
+    data.add_ac_cycle("failed", 1, block_outcome="failed")
+    data.add_ac_cycle("after", 2)
+    data.close()
+    result, _ = analyze(path)
+    energy = result["energy_integration"]
+    assert energy["samples"]["count"] == 2
+    assert energy["failures"]["reasons"] == {"ac_request_failed": 1}
+    assert result["coverage"]["ac_block_outcomes"]["failed"] == 1
+    nominal = energy["nominal_policy"]
+    assert nominal["coverage_seconds"] == 0
+    assert any("acquisition_failure" in interval["reason"]
+               for interval in nominal["excluded_intervals"])
+
+
+def test_request_and_response_offsets_are_reported_separately(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    data.add_ac_cycle("cycle", 0, add_pv_battery=True)
+    data.close()
+    result, _ = analyze(path)
+    offsets = result["acquisition_offsets_seconds"]
+    # Request starts span 8 s; responses span 2 s because latency varies.
+    assert offsets["request_start"]["median"] == 8.0
+    assert offsets["response_received"]["median"] == 0.8
+    first = result["energy_integration"]["samples"]["first_response_at"]
+    assert first.startswith("2026-12-12T12:00:00.200000")
+
+
+def test_counter_reset_and_daily_boundary_never_count_as_increments(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    base = data.base
+    data.add_counter("battery_charge_daily", 0.74, base)
+    data.add_counter("battery_charge_daily", 0.75, base + timedelta(minutes=1))
+    data.add_counter("battery_charge_daily", 0.04, base + timedelta(minutes=2))
+    data.add_counter("battery_charge_daily", 0.05, base + timedelta(days=1))
+    data.close()
+    result, _ = analyze(path)
+    counter = result["counter_increments"]["battery_charge_daily"]
+    assert counter["not_comparable_identities"] is False
+    series = counter["series"][0]
+    kinds = [event["kind"] for event in series["events"]]
+    assert "reset_or_rollover_unresolved" in kinds
+    assert "daily_reset_boundary" in kinds
+    increment_segments = [segment for segment in series["segments"]
+                          if segment["difference"] not in (None, "0")]
+    # Only 74 -> 75 is countable; the reset and the day boundary are not.
+    assert [segment["difference"] for segment in increment_segments] == ["0.01"]
+    assert all(segment["start"]["block_id"] and segment["end"]["block_id"]
+               for segment in increment_segments)
+
+
+def test_mixed_counter_catalogue_versions_are_not_comparable(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    data.add_counter("battery_charge_daily", 10.0, data.base,
+                     catalogue_version="1")
+    data.add_counter("battery_charge_daily", 11.0,
+                     data.base + timedelta(minutes=1), catalogue_version="2")
+    data.close()
+    result, anomalies = analyze(path)
+    counter = result["counter_increments"]["battery_charge_daily"]
+    assert counter["not_comparable_identities"] is True
+    assert len(counter["identities"]) == 2
+    assert all(not series["segments"] for series in counter["series"])
+    assert anomalies.export()["incompatible_counter_definitions"]["count"] == 1
+
+
+def test_cycle_without_blocks_is_counted_and_blocks_integration(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    data.add_cycle("empty", 30)
+    data.close()
+    result, _ = analyze(path)
+    assert result["coverage"]["cycles_without_blocks"] == 1
+    assert result["energy_integration"]["failures"]["reasons"] == {
+        "cycle_without_blocks": 1}
+
+
+def test_duplicate_measurement_identity_is_not_silently_overwritten(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    when, block = data.add_ac_cycle("cycle", 0)
+    data.add_measurement("cycle", block, "inverter_active_power_l1", 999.0, when)
+    data.close()
+    result, anomalies = analyze(path)
+    assert result["coverage"]["duplicate_measurement_names"] == 1
+    record = anomalies.export()["duplicate_measurement_identity"]["records"][0]
+    assert len(record["measurement_ids"]) == 2
+    assert result["phase_power"]["reported"]["sum"]["count"] == 0
+
+
+def test_measurement_context_mismatch_is_excluded(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    _, first_block = data.add_ac_cycle("first", 0)
+    when, _ = data.add_ac_cycle("second", 60)
+    data.add_measurement("second", first_block, "inverter_active_power_l1",
+                         999.0, when)
+    data.close()
+    result, anomalies = analyze(path)
+    assert anomalies.export()["measurement_context_mismatch"]["count"] >= 1
+    assert result["phase_power"]["reported"]["sum"]["count"] == 2
+
+
+def test_anomaly_examples_are_bounded_but_full_export_is_complete():
+    module = load_module()
+    anomalies = module.Anomalies(limit=1)
+    anomalies.add("example", {"measurement_id": 1})
+    anomalies.add("example", {"measurement_id": 2})
+    inline = anomalies.export()["example"]
+    assert inline["count"] == 2 and inline["truncated"] is True
+    assert len(inline["records"]) == 1
+    full = anomalies.full_export()["example"]
+    assert [record["measurement_id"] for record in full] == [1, 2]
 
 
 def test_quantization_report_preserves_observed_grid():
@@ -145,9 +406,11 @@ def test_quantization_report_preserves_observed_grid():
 
 def test_open_read_only_rejects_writes(tmp_path):
     module = load_module()
-    database = tmp_path / "history.sqlite"
-    build_database(database)
-    db = module.open_read_only(str(database))
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    data.add_ac_cycle("cycle", 0)
+    data.close()
+    db = module.open_read_only(str(path))
     try:
         with pytest.raises(sqlite3.OperationalError):
             db.execute("DELETE FROM measurements")

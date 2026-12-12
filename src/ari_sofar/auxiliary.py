@@ -168,6 +168,16 @@ def mask_supports(words: tuple[int, int, int, int], mask_address: int,
     return bool((sum(w << (16 * (3 - i)) for i, w in enumerate(words)) >> offset) & 1)
 
 
+def mask_self_bits_set(words: tuple[int, int, int, int], mask_address: int) -> bool:
+    """A mask is usable only when its own four self-bits (base+0..base+3) are set.
+
+    Individual bits describe other addresses; without the self-bits the mask is
+    treated as unavailable rather than as "nothing supported".
+    """
+    return all(mask_supports(words, mask_address, mask_address + index)
+               for index in range(4))
+
+
 def power_control_bits(word: int):
     """Only bits documented in both inspected protocol revisions."""
     if not isinstance(word, int) or not 0 <= word <= 65535:

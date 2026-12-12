@@ -1,37 +1,39 @@
 """Offline electrical consistency report from persisted SQLite evidence.
 
-Read-only. Never contacts a device. Devices are labelled positionally. The
-output is diagnostic: contradictory values (e.g. Labor mask-unsupported phase
-active power) are reported as observations and never promoted to production
-calculations or energy integration.
+Read-only. Never contacts a device. Devices are labelled positionally. Every
+aggregate is diagnostic: contradictions (for example Labor mask-unsupported
+phase active power) are preserved as observations and never promoted to
+production calculations or energy integration.
 
 Usage:
   .venv/bin/python scripts/analyze_electrical_consistency.py \
       --database ari-sofar.sqlite --config config.toml \
       --start 2026-12-12T12:00:00Z --end 2026-12-12T17:00:00Z \
-      --output /tmp/opencode/consistency.json
+      --output /tmp/opencode/consistency.json \
+      --anomalies /tmp/opencode/consistency-anomalies.json
 """
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import json
 import math
 import sqlite3
 import statistics
 
-from ari_sofar.auxiliary import mask_supports
+from ari_sofar.auxiliary import mask_self_bits_set, mask_supports
 from ari_sofar.calculations import integrate_signed_energy
+from ari_sofar.counters import (DAILY_STATE, RESET_STATE,
+                                compare_counter_endpoints, counter_identity)
 from ari_sofar.devices import load_settings
 
 MASK_ADDRESS = 0x0480
-PHASE_ADDRESSES = {
-    "inverter_active_power_l1": 0x048F,
-    "inverter_active_power_l2": 0x049A,
-    "inverter_active_power_l3": 0x04A5,
-}
+AC_LAYOUT = (0x0480, 62)
+PHASE_POWER_NAMES = ("inverter_active_power_l1", "inverter_active_power_l2",
+                     "inverter_active_power_l3")
+PHASE_ADDRESSES = dict(zip(PHASE_POWER_NAMES, (0x048F, 0x049A, 0x04A5)))
 MEASUREMENT_NAMES = (
-    "inverter_active_power_total", "inverter_active_power_l1",
-    "inverter_active_power_l2", "inverter_active_power_l3",
+    "inverter_active_power_total", *PHASE_POWER_NAMES,
     "pcc_active_power_total", "pcc_active_power_l1",
     "pcc_active_power_l2", "pcc_active_power_l3",
     "pcc_current_l1", "pcc_current_l2", "pcc_current_l3",
@@ -42,11 +44,15 @@ MEASUREMENT_NAMES = (
     "pcc_apparent_power_total_reported",
     "pv1_power", "pv2_power", "battery1_power",
 )
+PV_BATTERY_BLOCKS = {"pv1_power": "pv", "pv2_power": "pv",
+                     "battery1_power": "battery"}
+AC_ONLY_NAMES = set(MEASUREMENT_NAMES) - set(PV_BATTERY_BLOCKS)
 COUNTER_NAMES = (
     "battery_charge_daily", "battery_discharge_daily",
     "battery_charge_total_lifetime", "battery_discharge_total_lifetime",
     "grid_purchase_daily", "grid_feed_in_daily",
 )
+ANOMALY_EXAMPLE_LIMIT = 25
 
 
 def parse_time(value):
@@ -97,6 +103,33 @@ def quantization_report(counts):
     }
 
 
+class Anomalies:
+    """Machine-readable anomaly records with provenance and a bounded inline copy."""
+
+    def __init__(self, limit=ANOMALY_EXAMPLE_LIMIT):
+        self.limit = limit
+        self.entries = {}
+        self.all_records = {}
+
+    def add(self, kind, record):
+        entry = self.entries.setdefault(
+            kind, {"count": 0, "records": [], "truncated": False})
+        entry["count"] += 1
+        if len(entry["records"]) < self.limit:
+            entry["records"].append(record)
+        else:
+            entry["truncated"] = True
+        self.all_records.setdefault(kind, []).append(record)
+
+    def export(self):
+        """Bounded inline examples for the main report."""
+        return json.loads(json.dumps(self.entries))
+
+    def full_export(self):
+        """Complete records for reproducible anomaly analysis."""
+        return json.loads(json.dumps(self.all_records))
+
+
 def open_read_only(database):
     db = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
@@ -104,240 +137,651 @@ def open_read_only(database):
     return db
 
 
-def supported(mask, address):
-    try:
-        return mask_supports(mask, MASK_ADDRESS, address)
-    except (ValueError, TypeError):
-        return None
-
-
 def load_evidence(database, device, start, end):
+    """Load every input from one consistent read-only snapshot."""
     db = open_read_only(database)
     try:
+        # A deferred read transaction gives all queries below one snapshot.
+        db.execute("BEGIN")
         cycles = db.execute("""
-            SELECT cycle_id, started_at, completed_at, overrun
+            SELECT cycle_id, started_at, completed_at, overrun,
+                   communication_outcome, catalogue_id, catalogue_version,
+                   decoder_version
             FROM cycles
             WHERE device_id=? AND started_at>=? AND started_at<=?
-            ORDER BY started_at
+            ORDER BY started_at, cycle_id
         """, (device, start, end)).fetchall()
         blocks = db.execute("""
-            SELECT b.block_id, b.cycle_id, b.name, b.start_address,
-                   b.register_count, b.request_started_at, b.outcome,
-                   b.error, b.raw_words_json
+            SELECT b.block_id, b.cycle_id, b.device_id, b.name, b.start_address,
+                   b.register_count, b.request_started_at, b.response_received_at,
+                   b.outcome, b.error, b.raw_words_json, b.decode_outcome,
+                   b.storage_outcome, b.catalogue_id, b.catalogue_version,
+                   b.decoder_version
             FROM blocks b JOIN cycles c ON c.cycle_id=b.cycle_id
             WHERE b.device_id=? AND c.started_at>=? AND c.started_at<=?
             ORDER BY c.started_at, b.block_id
         """, (device, start, end)).fetchall()
         placeholders = ",".join("?" for _ in MEASUREMENT_NAMES)
         measurements = db.execute(f"""
-            SELECT cycle_id, name, value
-            FROM measurements
-            WHERE device_id=? AND response_received_at>=? AND response_received_at<=?
-              AND name IN ({placeholders})
+            SELECT m.measurement_id, m.cycle_id, m.device_id, m.block_id,
+                   m.name, m.value, m.unit, m.raw_address, m.raw_words_json,
+                   m.request_started_at, m.response_received_at,
+                   m.catalogue_id, m.catalogue_version, m.decoder_version,
+                   m.semantic_status, m.sign_status, m.validation_status,
+                   b.name AS block_name, b.cycle_id AS block_cycle_id,
+                   b.device_id AS block_device_id, b.start_address,
+                   b.register_count, b.outcome AS block_outcome,
+                   b.raw_words_json AS block_raw_words_json
+            FROM measurements m
+            LEFT JOIN blocks b ON b.block_id=m.block_id
+            WHERE m.device_id=? AND m.response_received_at>=?
+              AND m.response_received_at<=?
+              AND m.name IN ({placeholders})
         """, (device, start, end, *MEASUREMENT_NAMES)).fetchall()
+        null_timestamps = db.execute(f"""
+            SELECT COUNT(*) FROM measurements m
+            JOIN cycles c ON c.cycle_id=m.cycle_id
+            WHERE m.device_id=? AND c.started_at>=? AND c.started_at<=?
+              AND m.name IN ({placeholders})
+              AND m.response_received_at IS NULL
+        """, (device, start, end, *MEASUREMENT_NAMES)).fetchone()[0]
         placeholders = ",".join("?" for _ in COUNTER_NAMES)
         counters = db.execute(f"""
-            SELECT s.completed_at, b.parameter_id, v.value_json, v.unit
+            SELECT s.snapshot_id, s.catalogue_id, s.catalogue_version,
+                   s.decoder_version AS snapshot_decoder, s.completed_at,
+                   s.compatibility_status,
+                   b.block_id, b.parameter_id, b.start_address,
+                   b.register_count, b.request_started_at,
+                   b.response_received_at, b.outcome, b.error,
+                   b.raw_words_json, b.decode_outcome,
+                   v.value_json, v.unit, v.interpretation,
+                   v.semantic_status, v.definition_source, v.decoder_version
             FROM auxiliary_snapshots s
             JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
-            JOIN auxiliary_values v ON v.block_id=b.block_id
+            LEFT JOIN auxiliary_values v ON v.block_id=b.block_id
             WHERE s.device_id=? AND s.completed_at>=? AND s.completed_at<=?
               AND b.parameter_id IN ({placeholders})
-            ORDER BY s.completed_at
+            ORDER BY COALESCE(b.response_received_at, s.completed_at), b.block_id
         """, (device, start, end, *COUNTER_NAMES)).fetchall()
-        return cycles, blocks, measurements, counters
+        return cycles, blocks, measurements, counters, null_timestamps
     finally:
         db.close()
 
 
-def analyze(database, device, start, end, poll_interval):
-    cycles, blocks, measurements, counters = load_evidence(database, device, start, end)
-    interval_start, interval_end = parse_time(start), parse_time(end)
-    by_cycle = {}
+def measurement_provenance(row):
+    return {
+        "measurement_id": row["measurement_id"],
+        "cycle_id": row["cycle_id"],
+        "block_id": row["block_id"],
+        "name": row["name"],
+        "raw_address": f"0x{row['raw_address']:04X}",
+        "raw_words": json.loads(row["raw_words_json"]),
+        "value": row["value"],
+        "unit": row["unit"],
+        "request_started_at": row["request_started_at"],
+        "response_received_at": row["response_received_at"],
+        "catalogue_id": row["catalogue_id"],
+        "catalogue_version": row["catalogue_version"],
+        "decoder_version": row["decoder_version"],
+        "semantic_status": row["semantic_status"],
+        "sign_status": row["sign_status"],
+        "validation_status": row["validation_status"],
+    }
+
+
+def index_measurements(measurements, blocks_by_id, device, anomalies):
+    """Index decoded rows, validating context and refusing silent overwrites."""
+    by_cycle = defaultdict(dict)
+    ambiguous = set()
+    used = 0
     for row in measurements:
-        by_cycle.setdefault(row["cycle_id"], {})[row["name"]] = row["value"]
-    ac_blocks = [b for b in blocks
-                 if b["name"] == "ac" and b["start_address"] == MASK_ADDRESS
-                 and b["register_count"] == 62]
-    analysed_ids = {b["block_id"] for b in ac_blocks}
-    other_ac = [b for b in blocks
-                if b["name"] == "ac" and b["block_id"] not in analysed_ids]
+        block = blocks_by_id.get(row["block_id"])
+        problems = []
+        if block is None:
+            problems.append("block_not_in_interval")
+        else:
+            if block["cycle_id"] != row["cycle_id"]:
+                problems.append("block_cycle_mismatch")
+            if block["device_id"] != device or row["device_id"] != device:
+                problems.append("device_mismatch")
+            expected = PV_BATTERY_BLOCKS.get(row["name"], "ac")
+            if block["name"] != expected:
+                problems.append("block_name_mismatch")
+            if not (block["start_address"] <= row["raw_address"] <
+                    block["start_address"] + block["register_count"]):
+                problems.append("address_outside_block")
+        if problems:
+            anomalies.add("measurement_context_mismatch", {
+                **measurement_provenance(row), "problems": problems,
+                "block_name": block["name"] if block else None})
+            continue
+        key = (row["cycle_id"], row["name"])
+        if key in ambiguous:
+            anomalies.add("duplicate_measurement_identity", {
+                **measurement_provenance(row),
+                "resolution": "already ambiguous; this row is excluded too"})
+            continue
+        if row["name"] in by_cycle[row["cycle_id"]]:
+            existing = by_cycle[row["cycle_id"]][row["name"]]
+            ambiguous.add(key)
+            by_cycle[row["cycle_id"]][row["name"]] = None
+            anomalies.add("duplicate_measurement_identity", {
+                "cycle_id": row["cycle_id"], "name": row["name"],
+                "measurement_ids": [existing["measurement_id"],
+                                    row["measurement_id"]],
+                "block_ids": [existing["block_id"], row["block_id"]],
+                "resolution": "both excluded; neither is silently chosen"})
+            continue
+        by_cycle[row["cycle_id"]][row["name"]] = row
+        used += 1
+    return by_cycle, used, len(ambiguous)
+
+
+def mask_interpretation(block, anomalies):
+    """Validate the mask's own self-bits before reading individual bits."""
+    raw = json.loads(block["raw_words_json"]) if block["raw_words_json"] else None
+    if raw is None or len(raw) < 4:
+        return {"state": "unavailable", "words": None, "value": None}
+    words = tuple(raw[:4])
+    try:
+        usable = mask_self_bits_set(words, MASK_ADDRESS)
+    except ValueError:
+        usable = False
+    value = sum(word << (16 * (3 - index)) for index, word in enumerate(words))
+    if not usable:
+        anomalies.add("invalid_capability_mask", {
+            "block_id": block["block_id"], "cycle_id": block["cycle_id"],
+            "mask_address": f"0x{MASK_ADDRESS:04X}",
+            "raw_words": list(words), "mask_value": f"0x{value:016X}",
+            "self_bits": f"0x{value & 0xF:X}",
+            "reason": "self-bits base+0..base+3 are not all set",
+            "resolution": "capability unknown; individual bits not interpreted"})
+        return {"state": "self_bits_clear", "words": words,
+                "value": f"0x{value:016X}"}
+    return {"state": "available", "words": words, "value": f"0x{value:016X}"}
+
+
+def capability_of(row, mask):
+    if row is None or mask["state"] != "available":
+        return None
+    try:
+        return mask_supports(mask["words"], MASK_ADDRESS, row["raw_address"])
+    except ValueError:
+        return None
+
+
+def record_inconsistency(anomalies, kind, *, phase, power, apparent,
+                         power_row, voltage_row, current_row, block,
+                         capability, qualified):
+    anomalies.add(kind, {
+        "phase": phase,
+        "sign": "positive" if power > 0 else "negative",
+        "power_value": power, "apparent_value": apparent,
+        "power": measurement_provenance(power_row),
+        "voltage": measurement_provenance(voltage_row),
+        "current": measurement_provenance(current_row),
+        "block_id": block["block_id"], "cycle_id": block["cycle_id"],
+        "capability": capability,
+        "calculation_eligibility": ("mask_supported_diagnostic"
+                                    if qualified else "diagnostic_only"),
+    })
+
+
+def analyze(database, device, start, end, poll_interval):
+    cycles, blocks, measurements, counters, null_timestamps = load_evidence(
+        database, device, start, end)
+    interval_start, interval_end = parse_time(start), parse_time(end)
+    anomalies = Anomalies()
+    blocks_by_id = {b["block_id"]: b for b in blocks}
+    by_cycle, used_measurements, ambiguous_names = index_measurements(
+        measurements, blocks_by_id, device, anomalies)
+
+    cycle_ids = {c["cycle_id"] for c in cycles}
+    cycle_block_names = defaultdict(dict)
+    for block in blocks:
+        cycle_block_names[block["cycle_id"]][block["name"]] = block
     block_counts = Counter(b["name"] for b in blocks)
-    cycle_block_names = {}
-    for b in blocks:
-        cycle_block_names.setdefault(b["cycle_id"], {})[b["name"]] = b
+    failed_blocks = Counter(b["name"] for b in blocks if b["outcome"] != "success")
+
+    # AC blocks in the current 0x0480/62 layout; a duplicate per cycle is an
+    # ambiguity, not a choice.
+    ac_by_cycle, duplicate_ac_cycles = {}, set()
+    other_ac = 0
+    current_layout_blocks = 0
+    for block in blocks:
+        if block["name"] != "ac":
+            continue
+        if (block["start_address"], block["register_count"]) != AC_LAYOUT:
+            other_ac += 1
+            continue
+        current_layout_blocks += 1
+        if block["cycle_id"] in ac_by_cycle:
+            duplicate_ac_cycles.add(block["cycle_id"])
+            anomalies.add("duplicate_ac_block", {
+                "cycle_id": block["cycle_id"],
+                "block_ids": [ac_by_cycle[block["cycle_id"]]["block_id"],
+                              block["block_id"]],
+                "resolution": "cycle excluded from AC metrics"})
+            continue
+        ac_by_cycle[block["cycle_id"]] = block
+
+    reported_mismatches = set()
+
+    def ac_row(values, name, block):
+        row = values.get(name)
+        if row is None:
+            return None
+        if row["block_id"] != block["block_id"]:
+            key = (name, row["measurement_id"], block["block_id"])
+            if key not in reported_mismatches:
+                reported_mismatches.add(key)
+                anomalies.add("measurement_block_mismatch", {
+                    **measurement_provenance(row),
+                    "expected_block_id": block["block_id"]})
+            return None
+        return row
 
     p_sum, p_diff, p_sum_sup, p_diff_sup = [], [], [], []
-    pcc_sum, pcc_diff = [], []
-    inv_ratio, pcc_ratio = [], []
-    p_over_ui, mix_source = 0, 0
-    n_eligible, n_values = 0, []
-    q_values, s_reported, pcc_s_reported = [], [], []
-    quantization = Counter()
-    p_values = set()
+    p_sum_diag, p_diff_diag = [], []
     phase_support = Counter()
+    ratio_values, ratio_qualified = [], []
+    pcc_ratio = []
+    pcc_sum, pcc_diff = [], []
+    p_over_positive = p_over_negative = 0
+    p_over_positive_qualified = p_over_negative_qualified = 0
+    valid_inputs = qualified_inputs = 0
+    zero_current = zero_voltage = zero_apparent_nonzero_power = 0
+    zero_apparent_zero_power = 0
+    invalid_radicand = 0
+    nonactive_values, nonactive_qualified = [], []
+    q_values, q_support = [], Counter()
+    s_reported, pcc_s_reported = [], []
+    quantization = Counter()
     energy_samples = []
-    for block in ac_blocks:
-        raw = json.loads(block["raw_words_json"]) if block["raw_words_json"] else []
-        mask = tuple(raw[:4]) if len(raw) >= 4 else None
-        values = by_cycle.get(block["cycle_id"], {})
-        p_total = values.get("inverter_active_power_total")
-        phases = [values.get("inverter_active_power_l1"),
-                  values.get("inverter_active_power_l2"),
-                  values.get("inverter_active_power_l3")]
-        if all(v is not None for v in phases):
-            p_sum.append(sum(phases))
-            if p_total is not None:
-                p_diff.append(sum(phases) - p_total)
-            flags = [supported(mask, address) for address in PHASE_ADDRESSES.values()]
-            if all(flag is True for flag in flags):
-                p_sum_sup.append(sum(phases))
-                if p_total is not None:
-                    p_diff_sup.append(sum(phases) - p_total)
-            for flag in flags:
-                phase_support["supported" if flag else
-                              "unsupported" if flag is False else "unknown"] += 1
-        pcc_phases = [values.get("pcc_active_power_l1"),
-                      values.get("pcc_active_power_l2"),
-                      values.get("pcc_active_power_l3")]
-        if all(v is not None for v in pcc_phases):
-            pcc_sum.append(sum(pcc_phases))
-            pcc_total = values.get("pcc_active_power_total")
-            if pcc_total is not None:
-                pcc_diff.append(sum(pcc_phases) - pcc_total)
-        for index, name in enumerate(("l1", "l2", "l3"), 1):
-            voltage = values.get(f"ac_voltage_{name}")
-            current = values.get(f"inverter_current_{name}")
-            pcc_current = values.get(f"pcc_current_{name}")
-            power = values.get(f"inverter_active_power_{name}")
-            if None not in (voltage, current, power) and current > 0:
-                apparent = voltage * current
-                if apparent > 0:
-                    inv_ratio.append(power / apparent)
-                    if power > apparent:
-                        p_over_ui += 1
-                    n_eligible += 1
-                    n_values.append(math.sqrt(max(0.0, apparent ** 2 - power ** 2)))
-            pcc_power = values.get(f"pcc_active_power_{name}")
-            if None not in (voltage, pcc_current, pcc_power) and pcc_current > 0:
-                apparent = voltage * pcc_current
-                if apparent > 0:
-                    # Mixed source: inverter phase voltage with PCC phase current.
-                    mix_source += 1
-                    pcc_ratio.append(pcc_power / apparent)
-        q_total = values.get("inverter_reactive_power_total")
-        if q_total is not None:
-            q_values.append(q_total)
-        s_total = values.get("inverter_apparent_power_total_reported")
-        if s_total is not None:
-            s_reported.append(s_total)
-        pcc_s = values.get("pcc_apparent_power_total_reported")
-        if pcc_s is not None:
-            pcc_s_reported.append(pcc_s)
-        if p_total is not None:
-            quantization[p_total] += 1
-            p_values.add(p_total)
-            observed_at = parse_time(block["request_started_at"])
-            if interval_start <= observed_at <= interval_end:
-                energy_samples.append((observed_at, p_total))
+    offsets_request, offsets_response = [], []
+    mask_counts = Counter()
+    ac_block_outcomes = Counter()
+    ac_blocks_used = 0
 
-    # Coverage window: the graphical service uses two polling intervals. The
-    # observed acquisition cadence (cycle start to cycle start) is measured
-    # explicitly; when a full cycle takes longer than two nominal poll
-    # intervals, the window is widened to 1.5 x the observed median cadence so
-    # normal cycles are not excluded. The measured cadence and the resulting
-    # window are both reported.
+    for cycle_id, block in sorted(ac_by_cycle.items(),
+                                  key=lambda item: item[1]["block_id"]):
+        if cycle_id in duplicate_ac_cycles:
+            continue
+        values = by_cycle.get(cycle_id, {})
+        ac_block_outcomes[block["outcome"]] += 1
+        if block["outcome"] != "success":
+            continue
+        ac_blocks_used += 1
+        mask = mask_interpretation(block, anomalies)
+        mask_counts[mask["state"]] += 1
+        flags = {name: capability_of(ac_row(values, name, block), mask)
+                 for name in PHASE_POWER_NAMES}
+        for flag in flags.values():
+            phase_support["supported" if flag else
+                          "unsupported" if flag is False else "unknown"] += 1
+
+        phase_rows = [ac_row(values, name, block) for name in PHASE_POWER_NAMES]
+        total_row = ac_row(values, "inverter_active_power_total", block)
+        if all(row is not None for row in phase_rows):
+            phase_values = [row["value"] for row in phase_rows]
+            if all(math.isfinite(v) for v in phase_values):
+                reported_sum = sum(phase_values)
+                p_sum.append(reported_sum)
+                if total_row is not None and math.isfinite(total_row["value"]):
+                    p_diff.append(reported_sum - total_row["value"])
+                if all(flag is True for flag in flags.values()):
+                    p_sum_sup.append(reported_sum)
+                    if total_row is not None and math.isfinite(total_row["value"]):
+                        p_diff_sup.append(reported_sum - total_row["value"])
+                if any(flag is False for flag in flags.values()):
+                    p_sum_diag.append(reported_sum)
+                    if total_row is not None and math.isfinite(total_row["value"]):
+                        p_diff_diag.append(reported_sum - total_row["value"])
+
+        pcc_rows = [ac_row(values, name, block) for name in
+                    ("pcc_active_power_l1", "pcc_active_power_l2",
+                     "pcc_active_power_l3")]
+        if all(row is not None for row in pcc_rows):
+            pcc_values = [row["value"] for row in pcc_rows]
+            if all(math.isfinite(v) for v in pcc_values):
+                pcc_sum.append(sum(pcc_values))
+                pcc_total_row = ac_row(values, "pcc_active_power_total", block)
+                if pcc_total_row is not None and math.isfinite(pcc_total_row["value"]):
+                    pcc_diff.append(sum(pcc_values) - pcc_total_row["value"])
+
+        for phase in ("l1", "l2", "l3"):
+            voltage_row = ac_row(values, f"ac_voltage_{phase}", block)
+            current_row = ac_row(values, f"inverter_current_{phase}", block)
+            power_row = ac_row(values, f"inverter_active_power_{phase}", block)
+            pcc_current_row = ac_row(values, f"pcc_current_{phase}", block)
+            pcc_power_row = ac_row(values, f"pcc_active_power_{phase}", block)
+            if None in (voltage_row, current_row, power_row):
+                continue
+            voltage, current, power = (voltage_row["value"],
+                                       current_row["value"],
+                                       power_row["value"])
+            if not all(math.isfinite(v) for v in (voltage, current, power)):
+                continue
+            apparent = voltage * current
+            if current == 0:
+                zero_current += 1
+            if voltage == 0:
+                zero_voltage += 1
+            flags_for_input = [flags[f"inverter_active_power_{phase}"],
+                               capability_of(voltage_row, mask),
+                               capability_of(current_row, mask)]
+            qualified = all(flag is True for flag in flags_for_input)
+            if apparent > 0:
+                valid_inputs += 1
+                if qualified:
+                    qualified_inputs += 1
+                ratio_values.append(power / apparent)
+                if qualified:
+                    ratio_qualified.append(power / apparent)
+                if abs(power) > apparent:
+                    if power > 0:
+                        p_over_positive += 1
+                        p_over_positive_qualified += int(qualified)
+                    else:
+                        p_over_negative += 1
+                        p_over_negative_qualified += int(qualified)
+                    record_inconsistency(
+                        anomalies, "power_magnitude_exceeds_apparent",
+                        phase=phase, power=power, apparent=apparent,
+                        power_row=power_row, voltage_row=voltage_row,
+                        current_row=current_row, block=block,
+                        capability={"power": flags_for_input[0],
+                                    "voltage": flags_for_input[1],
+                                    "current": flags_for_input[2],
+                                    "mask_state": mask["state"]},
+                        qualified=qualified)
+                radicand = apparent ** 2 - power ** 2
+                if radicand < 0:
+                    invalid_radicand += 1
+                    anomalies.add("negative_nonactive_radicand", {
+                        "phase": phase, "power_value": power,
+                        "apparent_value": apparent,
+                        "radicand": radicand,
+                        "power": measurement_provenance(power_row),
+                        "voltage": measurement_provenance(voltage_row),
+                        "current": measurement_provenance(current_row),
+                        "block_id": block["block_id"],
+                        "cycle_id": block["cycle_id"],
+                        "resolution": ("non-active magnitude unavailable; "
+                                       "not clamped")})
+                else:
+                    nonactive_values.append(math.sqrt(radicand))
+                    if qualified:
+                        nonactive_qualified.append(math.sqrt(radicand))
+            elif power == 0:
+                zero_apparent_zero_power += 1
+            else:
+                zero_apparent_nonzero_power += 1
+                # Still an abs(P) > S inconsistency, but apparent power is zero:
+                # count the sign, never divide and never invent a ratio.
+                if power > 0:
+                    p_over_positive += 1
+                    p_over_positive_qualified += int(qualified)
+                else:
+                    p_over_negative += 1
+                    p_over_negative_qualified += int(qualified)
+                record_inconsistency(
+                    anomalies, "nonzero_power_zero_apparent", phase=phase,
+                    power=power, apparent=apparent, power_row=power_row,
+                    voltage_row=voltage_row, current_row=current_row,
+                    block=block,
+                    capability={"power": flags_for_input[0],
+                                "voltage": flags_for_input[1],
+                                "current": flags_for_input[2],
+                                "mask_state": mask["state"]},
+                    qualified=qualified)
+            if None not in (pcc_current_row, pcc_power_row):
+                pcc_current = pcc_current_row["value"]
+                pcc_power = pcc_power_row["value"]
+                pcc_apparent = voltage * pcc_current
+                if (math.isfinite(pcc_current) and math.isfinite(pcc_power)
+                        and pcc_apparent > 0):
+                    # Mixed source: inverter phase voltage with PCC phase
+                    # current. Diagnostic only, never a qualified PF.
+                    pcc_ratio.append(pcc_power / pcc_apparent)
+
+        q_row = ac_row(values, "inverter_reactive_power_total", block)
+        if q_row is not None and math.isfinite(q_row["value"]):
+            q_values.append(q_row["value"])
+            flag = capability_of(q_row, mask)
+            q_support["supported" if flag else
+                      "unsupported" if flag is False else "unknown"] += 1
+        for name, target in (
+                ("inverter_apparent_power_total_reported", s_reported),
+                ("pcc_apparent_power_total_reported", pcc_s_reported)):
+            row = ac_row(values, name, block)
+            if row is not None and math.isfinite(row["value"]):
+                target.append(row["value"])
+        if total_row is not None and math.isfinite(total_row["value"]):
+            quantization[total_row["value"]] += 1
+
+        names = cycle_block_names.get(cycle_id, {})
+        request_times = [parse_time(names[name]["request_started_at"])
+                         for name in ("ac", "pv", "battery") if name in names]
+        response_times = [parse_time(names[name]["response_received_at"])
+                          for name in ("ac", "pv", "battery")
+                          if name in names and names[name]["response_received_at"]]
+        if len(request_times) >= 2:
+            offsets_request.append(
+                (max(request_times) - min(request_times)).total_seconds())
+        if len(response_times) >= 2:
+            offsets_response.append(
+                (max(response_times) - min(response_times)).total_seconds())
+
+    # ---- Energy integration -------------------------------------------------
+    # Samples use the original decoded measurement timestamp, not the request
+    # time, and only successful current-layout AC measurements.
+    for cycle_id, block in sorted(ac_by_cycle.items(),
+                                  key=lambda item: item[1]["block_id"]):
+        if cycle_id in duplicate_ac_cycles or block["outcome"] != "success":
+            continue
+        values = by_cycle.get(cycle_id, {})
+        row = ac_row(values, "inverter_active_power_total", block)
+        if row is None or not math.isfinite(row["value"]):
+            continue
+        observed_at = parse_time(row["response_received_at"])
+        if observed_at is None or not interval_start <= observed_at <= interval_end:
+            continue
+        energy_samples.append((observed_at, row["value"],
+                               row["measurement_id"], row["block_id"]))
+    energy_samples.sort(key=lambda item: (item[0], item[2]))
+    for (t0, _, _, _), (t1, _, _, _) in zip(energy_samples, energy_samples[1:]):
+        if t1 < t0:
+            raise ValueError("Energy samples are not ordered")
+
+    failures, failure_counts = [], Counter()
+    for cycle in cycles:
+        cycle_id = cycle["cycle_id"]
+        reason = None
+        if cycle_id not in cycle_block_names:
+            reason = "cycle_without_blocks"
+        elif cycle["completed_at"] is None:
+            reason = "cycle_incomplete"
+        elif cycle_id in duplicate_ac_cycles:
+            reason = "duplicate_ac_block"
+        else:
+            block = ac_by_cycle.get(cycle_id)
+            if block is None:
+                reason = ("ac_block_other_layout"
+                          if cycle_block_names[cycle_id].get("ac") else
+                          "ac_block_absent")
+            elif block["outcome"] != "success":
+                reason = "ac_request_failed"
+            else:
+                values = by_cycle.get(cycle_id, {})
+                row = ac_row(values, "inverter_active_power_total", block)
+                if row is None or not math.isfinite(row["value"]):
+                    reason = "ac_measurement_unavailable"
+        if reason:
+            at = parse_time(cycle["started_at"])
+            if at is not None:
+                failures.append((at, reason))
+                failure_counts[reason] += 1
+
     cycle_intervals = sorted(
         (parse_time(b["started_at"]) - parse_time(a["started_at"])).total_seconds()
         for a, b in zip(cycles, cycles[1:]))
     median_cadence = statistics.median(cycle_intervals) if cycle_intervals else None
     nominal_window = float(poll_interval) * 2
-    max_gap_seconds = (max(nominal_window, 1.5 * median_cadence)
+    adaptive_window = (max(nominal_window, 1.5 * median_cadence)
                        if median_cadence else nominal_window)
-    energy = None
-    failures = [(parse_time(c["started_at"]), "cycle_incomplete")
-                for c in cycles if c["completed_at"] is None]
-    if len(energy_samples) >= 2:
+
+    def integrate(window):
+        if len(energy_samples) < 2:
+            return None
         result = integrate_signed_energy(
-            energy_samples, max_interval=timedelta(seconds=max_gap_seconds),
-            failures=failures,
+            [(at, value) for at, value, _, _ in energy_samples],
+            max_interval=timedelta(seconds=window), failures=failures,
             requested_start=interval_start, requested_end=interval_end)
-        if result:
-            energy = {
-                "positive_kwh": result.positive_kwh,
-                "negative_kwh": result.negative_kwh,
-                "net_kwh": result.net_kwh,
-                "coverage_seconds": result.coverage_seconds,
-                "coverage_fraction": result.coverage_fraction,
-                "missing_intervals": len(result.missing_intervals),
-                "excluded_intervals": len(result.excluded_intervals),
-            }
-
-    offsets, gaps = [], []
-    previous = None
-    overruns = 0
-    for cycle in cycles:
-        if cycle["overrun"]:
-            overruns += 1
-        at = parse_time(cycle["started_at"])
-        if previous and (at - previous).total_seconds() > max_gap_seconds:
-            gaps.append((at - previous).total_seconds())
-        previous = at
-    for names in cycle_block_names.values():
-        times = [parse_time(names[name]["request_started_at"]) for name in
-                 ("ac", "pv", "battery") if name in names]
-        if len(times) >= 2:
-            offsets.append((max(times) - min(times)).total_seconds())
-
-    counter_results = {}
-    grouped = {}
-    for row in counters:
-        grouped.setdefault(row["parameter_id"], []).append(row)
-    for name, rows in grouped.items():
-        if len(rows) < 2:
-            continue
-        first, last = rows[0], rows[-1]
-        delta = json.loads(last["value_json"]) - json.loads(first["value_json"])
-        counter_results[name] = {
-            "first": {"at": first["completed_at"], "value": json.loads(first["value_json"])},
-            "last": {"at": last["completed_at"], "value": json.loads(last["value_json"])},
-            "delta": delta,
-            "state": "observed_increment" if delta >= 0 else "reset_or_rollover_unresolved",
-            "unit": last["unit"],
+        if result is None:
+            return None
+        return {
+            "max_interval_seconds": window,
+            "positive_kwh": result.positive_kwh,
+            "negative_kwh": result.negative_kwh,
+            "net_kwh": result.net_kwh,
+            "coverage_seconds": result.coverage_seconds,
+            "coverage_fraction": result.coverage_fraction,
+            "missing_intervals": len(result.missing_intervals),
+            "excluded_intervals": [
+                {"start": start_at.isoformat(), "end": end_at.isoformat(),
+                 "reason": reason}
+                for start_at, end_at, reason in result.excluded_intervals],
         }
 
-    # Candidate AC/DC residual from sequentially acquired blocks. Diagnostic.
+    energy = {
+        "samples": {
+            "count": len(energy_samples),
+            "first_response_at": (energy_samples[0][0].isoformat()
+                                  if energy_samples else None),
+            "last_response_at": (energy_samples[-1][0].isoformat()
+                                 if energy_samples else None),
+            "timestamp_source": "measurement.response_received_at",
+            "first_measurement_id": (energy_samples[0][2]
+                                     if energy_samples else None),
+            "first_block_id": (energy_samples[0][3]
+                               if energy_samples else None),
+            "last_measurement_id": (energy_samples[-1][2]
+                                    if energy_samples else None),
+            "last_block_id": (energy_samples[-1][3] if energy_samples else None),
+        },
+        "failures": {
+            "count": len(failures),
+            "reasons": dict(failure_counts),
+            "note": ("failed AC requests, cycles without blocks, incomplete "
+                     "measurements and duplicate AC blocks exclude their "
+                     "interval; missing coverage is never treated as zero"),
+        },
+        "nominal_policy": integrate(nominal_window),
+        "adaptive_diagnostic": integrate(adaptive_window),
+        "note": ("nominal = 2 x configured poll interval, the accepted graphical "
+                 "policy; adaptive is diagnostic only and is not a production "
+                 "policy"),
+    }
+
+    # ---- Cycles, gaps and offsets -------------------------------------------
+    gaps_nominal, gaps_adaptive = [], []
+    previous = None
+    for cycle in cycles:
+        at = parse_time(cycle["started_at"])
+        if previous is not None:
+            seconds = (at - previous).total_seconds()
+            if seconds > nominal_window:
+                gaps_nominal.append(seconds)
+            if seconds > adaptive_window:
+                gaps_adaptive.append(seconds)
+        previous = at
+
+    # ---- Counters ------------------------------------------------------------
+    counter_report = analyze_counters(counters, anomalies)
+
+    # ---- Candidate AC/DC residual (sequential blocks) ------------------------
     residuals = []
-    for block in ac_blocks:
-        values = by_cycle.get(block["cycle_id"], {})
-        p_total = values.get("inverter_active_power_total")
-        pv = (values["pv1_power"] + values["pv2_power"]
-              if None not in (values.get("pv1_power"), values.get("pv2_power")) else None)
-        battery = values.get("battery1_power")
-        if None in (p_total, pv, battery):
+    for cycle_id, block in sorted(ac_by_cycle.items(),
+                                  key=lambda item: item[1]["block_id"]):
+        if cycle_id in duplicate_ac_cycles or block["outcome"] != "success":
             continue
-        residuals.append(p_total - (pv - battery))
+        values = by_cycle.get(cycle_id, {})
+        p_total = ac_row(values, "inverter_active_power_total", block)
+        pv1 = values.get("pv1_power")
+        pv2 = values.get("pv2_power")
+        battery = values.get("battery1_power")
+        if None in (p_total, pv1, pv2, battery):
+            continue
+        components = [p_total["value"], pv1["value"], pv2["value"],
+                      battery["value"]]
+        if not all(math.isfinite(v) for v in components):
+            continue
+        residuals.append(p_total["value"] - ((pv1["value"] + pv2["value"])
+                                             - battery["value"]))
+
+    difference_signs = Counter()
+    for value in p_diff:
+        difference_signs["positive" if value > 0 else
+                         "negative" if value < 0 else "zero"] += 1
 
     return {
         "interval": {"start": start, "end": end},
+        "classification": {
+            "production_consistent": ["energy_integration.nominal_policy"],
+            "diagnostic_only": [
+                "phase_power.mask_unsupported_diagnostic",
+                "apparent_power.power_over_apparent",
+                "apparent_power.nonactive",
+                "pcc_mixed_source_ratio",
+                "ac_dc_residual_w",
+                "counter_increments",
+            ],
+            "measurement_qualified_diagnostic": [
+                "phase_power.mask_supported",
+                "apparent_power.measurement_qualified_inputs",
+                "apparent_power.nonactive.measurement_qualified_value",
+            ],
+            "note": ("classification is about this report only; it never changes "
+                     "production measurement qualification or eligibility"),
+        },
         "coverage": {
             "cycles": len(cycles),
             "cycles_complete": sum(1 for c in cycles if c["completed_at"]),
-            "overrun_cycles": overruns,
+            "overrun_cycles": sum(1 for c in cycles if c["overrun"]),
             "blocks": dict(block_counts),
+            "failed_blocks": dict(failed_blocks),
+            "failed_blocks_total": sum(failed_blocks.values()),
+            "cycles_without_blocks": len(cycle_ids - set(cycle_block_names)),
             "cycles_without_ac": sum(1 for names in cycle_block_names.values()
                                      if "ac" not in names),
+            "cycles_with_ac_other_layout": len({
+                block["cycle_id"] for block in blocks if block["name"] == "ac"
+                and (block["start_address"], block["register_count"]) != AC_LAYOUT}),
             "cycles_without_pv": sum(1 for names in cycle_block_names.values()
                                      if "pv" not in names),
             "cycles_without_battery": sum(1 for names in cycle_block_names.values()
                                           if "battery" not in names),
-            "failed_blocks": sum(1 for b in blocks if b["outcome"] != "success"),
-            "ac_blocks_analysed": len(ac_blocks),
-            "ac_blocks_other_layout": len(other_ac),
+            "measurements_loaded": len(measurements),
+            "measurements_without_response_timestamp": null_timestamps,
+            "measurements_used": used_measurements,
+            "duplicate_measurement_names": ambiguous_names,
+            "ac_blocks_current_layout": current_layout_blocks,
+            "ac_blocks_analysed": ac_blocks_used,
+            "ac_block_outcomes": dict(ac_block_outcomes),
+            "ac_blocks_other_layout": other_ac,
             "ac_blocks_other_layout_note": (
                 "historical AC blocks with a different start address/count are "
                 "outside the current 0x0480/62-word layout and were not pooled"),
-            "ac_failed_blocks": sum(1 for b in ac_blocks if b["outcome"] != "success"),
+            "ac_failed_blocks": failed_blocks.get("ac", 0),
+            "duplicate_ac_cycles": len(duplicate_ac_cycles),
+        },
+        "capability": {
+            "mask_states": dict(mask_counts),
+            "phase_register_status": dict(phase_support),
+            "total_q_register_status": dict(q_support),
+            "self_bits_rule": ("a mask is interpreted only when base+0..base+3 "
+                               "are all set; otherwise capability stays unknown"),
         },
         "cycle_cadence_seconds": {
             "median": median_cadence,
@@ -345,41 +789,252 @@ def analyze(database, device, start, end, poll_interval):
             "max": cycle_intervals[-1] if cycle_intervals else None,
         },
         "gaps_exceeding_coverage_window": {
-            "nominal_policy_seconds": nominal_window,
-            "used_threshold_seconds": max_gap_seconds,
-            "count": len(gaps), "max_seconds": max(gaps) if gaps else None,
+            "nominal_policy": {"threshold_seconds": nominal_window,
+                               "count": len(gaps_nominal),
+                               "max_seconds": max(gaps_nominal) if gaps_nominal else None},
+            "adaptive_diagnostic": {
+                "threshold_seconds": adaptive_window,
+                "count": len(gaps_adaptive),
+                "max_seconds": max(gaps_adaptive) if gaps_adaptive else None},
         },
-        "phase_power_sum_reported": summary(p_sum),
-        "phase_total_difference_reported": summary(p_diff),
-        "phase_power_sum_mask_supported": summary(p_sum_sup),
-        "phase_total_difference_mask_supported": summary(p_diff_sup),
-        "phase_mask_status": dict(phase_support),
-        "pcc_phase_power_sum": summary(pcc_sum),
-        "pcc_phase_total_difference": summary(pcc_diff),
-        "p_over_ui_count": p_over_ui,
-        "p_over_ui_percent": (100 * p_over_ui / len(inv_ratio) if inv_ratio else None),
-        "inverter_p_over_ui_ratio": summary(inv_ratio),
-        "pcc_mixed_source_ratio": {
-            "note": ("PCC phase power / (inverter phase voltage x PCC phase "
-                     "current); mixed source, diagnostic only"),
-            "samples": mix_source, **summary(pcc_ratio)},
-        "nonactive_eligible_count": n_eligible,
-        "nonactive_value": summary(n_values),
+        "phase_power": {
+            "reported": {"sum": summary(p_sum),
+                         "difference_vs_total": summary(p_diff)},
+            "mask_supported": {"sum": summary(p_sum_sup),
+                               "difference_vs_total": summary(p_diff_sup)},
+            "mask_unsupported_diagnostic": {
+                "sum": summary(p_sum_diag),
+                "difference_vs_total": summary(p_diff_diag),
+                "note": ("reported words whose capability mask declares one or "
+                         "more phase registers unsupported; diagnostic only")},
+            "difference_signs": dict(difference_signs),
+            "note": ("phase sum and independently reported total are preserved "
+                     "separately; the difference is not a correction"),
+        },
+        "pcc_phase_power": {"sum": summary(pcc_sum),
+                            "difference_vs_total": summary(pcc_diff)},
+        "apparent_power": {
+            "valid_inputs": valid_inputs,
+            "measurement_qualified_inputs": qualified_inputs,
+            "power_over_apparent": {
+                "positive": p_over_positive,
+                "negative": p_over_negative,
+                "total": p_over_positive + p_over_negative,
+                "percent_of_valid_inputs": (
+                    100 * (p_over_positive + p_over_negative) / valid_inputs
+                    if valid_inputs else None),
+                "positive_measurement_qualified": p_over_positive_qualified,
+                "negative_measurement_qualified": p_over_negative_qualified,
+                "comparison": "abs(P) > S",
+                "resolution": ("preserved with sign and provenance; values are "
+                               "not clamped or rescaled"),
+            },
+            "zero_apparent": {
+                "zero_current": zero_current,
+                "zero_voltage": zero_voltage,
+                "nonzero_power_with_zero_apparent": zero_apparent_nonzero_power,
+                "zero_power_with_zero_apparent": zero_apparent_zero_power,
+            },
+            "ratio": {
+                "signed": {
+                    "note": ("P / (U x I); the sign follows active power and "
+                             "negative percentiles are expected"),
+                    "all_valid": summary(ratio_values),
+                    "measurement_qualified": summary(ratio_qualified),
+                },
+                "absolute": {
+                    "note": ("|P| / (U x I); non-negative by construction, so "
+                             "every percentile is non-negative"),
+                    "all_valid": summary([abs(v) for v in ratio_values]),
+                    "measurement_qualified": summary(
+                        [abs(v) for v in ratio_qualified]),
+                },
+            },
+            "pcc_mixed_source_ratio": {
+                "note": ("PCC phase power / (inverter phase voltage x PCC phase "
+                         "current); mixed source, diagnostic only"),
+                "value": summary(pcc_ratio)},
+            "nonactive": {
+                "unit": "VA",
+                "quantity": "unsigned non-active magnitude sqrt(S^2 - P^2)",
+                "valid_radicand_count": len(nonactive_values),
+                "measurement_qualified_count": len(nonactive_qualified),
+                "invalid_radicand_count": invalid_radicand,
+                "unavailable_note": ("a negative radicand returns unavailable "
+                                     "non-active magnitude; nothing is clamped"),
+                "value": summary(nonactive_values),
+                "measurement_qualified_value": summary(nonactive_qualified),
+            },
+        },
         "reactive_power_total": {
             **summary(q_values),
             "changes": sum(1 for a, b in zip(q_values, q_values[1:]) if a != b),
             "nonzero": sum(1 for v in q_values if v != 0),
+            "note": ("a zero total Q is an observation, not by itself evidence "
+                     "of measurement failure"),
         },
         "p_total_quantization": quantization_report(quantization),
         "reported_s_total": summary(s_reported),
         "reported_pcc_s_total": summary(pcc_s_reported),
         "energy_integration": energy,
-        "counter_increments": counter_results,
-        "acquisition_offsets_seconds": summary(offsets),
+        "counter_increments": counter_report,
+        "acquisition_offsets_seconds": {
+            "request_start": summary(offsets_request),
+            "response_received": summary(offsets_response),
+            "note": ("AC/PV/battery blocks are sequential; these are acquisition "
+                     "offsets, not proof of simultaneity"),
+        },
         "ac_dc_residual_w": summary(residuals),
         "residual_note": ("P_ac - (P_pv - P_battery) from sequentially acquired "
                           "blocks; diagnostic candidate only, never labelled a "
                           "conversion loss"),
+    }, anomalies
+
+
+def analyze_counters(counters, anomalies):
+    """Split series by identity, close segments on any reset, never net across."""
+    grouped = defaultdict(list)
+    failed = defaultdict(list)
+    for row in counters:
+        if row["outcome"] == "success" and row["value_json"] is not None:
+            grouped[row["parameter_id"]].append(row)
+        else:
+            failed[row["parameter_id"]].append(row)
+    report = {}
+    for parameter in sorted(set(grouped) | set(failed)):
+        series = defaultdict(list)
+        for row in grouped.get(parameter, []):
+            snapshot = {"catalogue_id": row["catalogue_id"],
+                        "catalogue_version": row["catalogue_version"]}
+            series[counter_identity(snapshot, {
+                "definition_source": row["definition_source"],
+                "decoder_version": row["decoder_version"],
+                "parameter_id": row["parameter_id"], "unit": row["unit"]})].append(row)
+        output = {
+            "identities": [{"catalogue_id": key[0], "catalogue_version": key[1],
+                            "definition_source": key[2], "decoder_version": key[3],
+                            "parameter_id": key[4], "unit": key[5]}
+                           for key in series],
+            "not_comparable_identities": len(series) > 1,
+            "failed_blocks": len(failed.get(parameter, [])),
+            "series": [],
+            "note": ("identities are never merged; each series is compared only "
+                     "within itself and no reset is counted as an increment"),
+        }
+        if len(series) > 1:
+            anomalies.add("incompatible_counter_definitions", {
+                "parameter_id": parameter,
+                "identities": output["identities"],
+                "resolution": "series kept separate; no cross-identity increment"})
+        failed_times = sorted(
+            parse_time(row["response_received_at"] or row["request_started_at"]
+                       or row["completed_at"])
+            for row in failed.get(parameter, []))
+        for key, samples in series.items():
+            samples.sort(key=lambda row: (row["response_received_at"] or "",
+                                          row["block_id"]))
+            run = None
+            segments, events = [], []
+            unpaired = 0
+            for earlier, later in zip(samples, samples[1:]):
+                start_at = parse_time(earlier["response_received_at"])
+                end_at = parse_time(later["response_received_at"])
+                interrupted = any(
+                    at is not None and start_at is not None and end_at is not None
+                    and start_at < at < end_at for at in failed_times)
+                comparison = compare_counter_endpoints(
+                    earlier_snapshot={"catalogue_id": key[0],
+                                      "catalogue_version": key[1]},
+                    later_snapshot={"catalogue_id": key[0],
+                                    "catalogue_version": key[1]},
+                    first=_counter_endpoint(earlier), last=_counter_endpoint(later))
+                if interrupted:
+                    if run is not None:
+                        segments.append(_segment(run, "failed_observation_between"))
+                    events.append({"kind": "failed_observation_between",
+                                   "from_block_id": earlier["block_id"],
+                                   "to_block_id": later["block_id"],
+                                   "from_observed_at": earlier["response_received_at"],
+                                   "to_observed_at": later["response_received_at"]})
+                    run = _new_run(later)
+                    continue
+                if run is None:
+                    run = _new_run(earlier)
+                if comparison["state"] == "observed_increment_semantics_unverified":
+                    run["difference"] += Decimal(comparison["difference"])
+                    run["end"] = later
+                    continue
+                segments.append(_segment(run, comparison["state"]))
+                if comparison["state"] in (RESET_STATE, DAILY_STATE):
+                    events.append({"kind": comparison["state"],
+                                   "from_block_id": earlier["block_id"],
+                                   "to_block_id": later["block_id"],
+                                   "from_value": comparison["start_value"],
+                                   "to_value": comparison["end_value"],
+                                   "difference": comparison["difference"],
+                                   "from_observed_at": comparison["start_observed_at"],
+                                   "to_observed_at": comparison["end_observed_at"]})
+                run = _new_run(later)
+            if run is not None:
+                if run["end"] is run["start"]:
+                    unpaired += 1
+                else:
+                    segments.append(_segment(run, None))
+            output["series"].append({
+                "identity": {"catalogue_id": key[0],
+                             "catalogue_version": key[1],
+                             "definition_source": key[2],
+                             "decoder_version": key[3],
+                             "parameter_id": key[4], "unit": key[5]},
+                "sample_count": len(samples),
+                "unpaired_observations": unpaired,
+                "segments": segments,
+                "events": events,
+            })
+        report[parameter] = output
+    return report
+
+
+def _counter_endpoint(row):
+    return {"parameter_id": row["parameter_id"], "block_id": row["block_id"],
+            "outcome": row["outcome"],
+            "raw_words": json.loads(row["raw_words_json"]),
+            "value": _counter_value(row), "unit": row["unit"],
+            "definition_source": row["definition_source"],
+            "decoder_version": row["decoder_version"],
+            "response_received_at": row["response_received_at"]}
+
+
+def _new_run(row):
+    return {"start": row, "end": row, "difference": Decimal("0")}
+
+
+def _counter_value(row):
+    return json.loads(row["value_json"]) if row["value_json"] is not None else None
+
+
+def _segment(run, state):
+    if run is None:
+        return None
+    start, end = run["start"], run["end"]
+    return {
+        "start": {"block_id": start["block_id"],
+                  "snapshot_id": start["snapshot_id"],
+                  "value": _counter_value(start),
+                  "raw_words": json.loads(start["raw_words_json"]),
+                  "unit": start["unit"],
+                  "observed_at": start["response_received_at"] or start["completed_at"]},
+        "end": {"block_id": end["block_id"],
+                "snapshot_id": end["snapshot_id"],
+                "value": _counter_value(end),
+                "raw_words": json.loads(end["raw_words_json"]),
+                "unit": end["unit"],
+                "observed_at": end["response_received_at"] or end["completed_at"]},
+        "state": state or "observed_increment_semantics_unverified",
+        "difference": str(run["difference"]),
+        "note": ("observed increment only; endpoint semantics unverified"
+                 if state is None else
+                 "no increment counted across this segment"),
     }
 
 
@@ -402,9 +1057,10 @@ def main():
     parser.add_argument("--start", help="inclusive UTC ISO interval start")
     parser.add_argument("--end", help="inclusive UTC ISO interval end")
     parser.add_argument("--output")
+    parser.add_argument("--anomalies",
+                        help="write the complete anomaly export to this path")
     args = parser.parse_args()
     start, end = resolve_interval(args.database, args.start, args.end)
-    # Normalise to explicit UTC so the provenance is unambiguous.
     start = parse_time(start).isoformat()
     end = parse_time(end).isoformat()
     if parse_time(start) >= parse_time(end):
@@ -416,28 +1072,43 @@ def main():
         "provenance": {
             "source": "persisted SQLite evidence",
             "read_only": True,
+            "snapshot": "one deferred read transaction per device",
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "device_labels": "positional; no serials or network identifiers",
             "interval": {"start": start, "end": end},
             "classification": ("diagnostic; no value is promoted to production "
                                "qualification or energy integration"),
             "qualification": ("every aggregate here is diagnostic. Production "
-                              "measurement eligibility, mask policy and the "
-                              "graphical energy endpoint are unchanged; "
-                              "mask-unsupported words are reported as "
+                              "measurement eligibility, mask policy, integration "
+                              "window and the graphical energy endpoint are "
+                              "unchanged; mask-unsupported words are reported as "
                               "observations, never as qualified inputs"),
         },
         "devices": {},
+        "anomalies": {},
     }
+    exports = {}
     for index, device in enumerate(settings.devices, 1):
-        report["devices"][f"device_{index}"] = analyze(
+        label = f"device_{index}"
+        result, anomalies = analyze(
             args.database, device.id, start, end, device.poll_interval)
+        report["devices"][label] = result
+        export = anomalies.export()
+        report["anomalies"][label] = export
+        exports[label] = anomalies.full_export()
     output = json.dumps(report, indent=2, sort_keys=True)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as stream:
             stream.write(output + "\n")
     else:
         print(output)
+    anomaly_path = args.anomalies
+    if anomaly_path is None and args.output:
+        anomaly_path = args.output + ".anomalies.json"
+    if anomaly_path:
+        payload = {"provenance": report["provenance"], "devices": exports}
+        with open(anomaly_path, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
 if __name__ == "__main__":
