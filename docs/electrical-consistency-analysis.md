@@ -153,6 +153,16 @@ production qualification.
   These are associations only: phase Q is never inferred from total Q, and a
   zero total Q is not proof that no reactive or non-active phenomenon exists.
 
+## Internal DC bus and state correlations
+
+When stored `dc_bus_voltage` measurements exist, the analysis reports their
+count/distribution, values by operating-state category, and diagnostic
+correlations with total active power, summed phase current, PV power, battery
+power and the unsigned phase non-active magnitude. The bus remains a
+provisional documented candidate; correlations are not causal, and the
+non-active sum is not signed or qualified reactive power. State-conditioned
+sections use only same-cycle observations.
+
 ## Counter continuity
 
 `counters.compare_counter_endpoints` distinguishes an **endpoint difference**

@@ -79,8 +79,9 @@ def test_baseline_plan_and_metrics_are_separate_from_operational_db(tmp_path):
     assert metrics["cycle_duration_complete_summary_ms"]["count"] == 2
     assert metrics["cycle_start_interval_summary_ms"]["count"] == 1
     assert metrics["transport_interface_call_count"] == 6
-    assert metrics["expected_scheduled_block_count"] == 6
+    assert metrics["maximum_scheduled_block_count"] == 6
     assert metrics["interface_retry_count"] == 0
+    assert metrics["unused_scheduled_capacity"] == 0
     assert metrics["wire_request_count_verified"] is False
     assert metrics["latency_summary"]["ac"]["count"] == 2
     assert metrics["unexpected_requests"] == []
@@ -210,6 +211,12 @@ def test_adaptive_margins_are_identity_based_and_budget_is_enforced():
         module.validate_interface_budget(61, plan, 2)
     with pytest.raises(ValueError, match="exceed"):
         module.validate_interface_budget(60, plan, 3)
+    integrated = module.expected_plan("integrated")
+    assert module.validate_interface_budget(
+        30, integrated, 2, module.MAX_INTEGRATED_INTERFACE_CALLS) == 360
+    with pytest.raises(ValueError, match="exceed"):
+        module.validate_interface_budget(
+            31, integrated, 2, module.MAX_INTEGRATED_INTERFACE_CALLS)
 
 
 def test_adaptive_deferral_is_visible_without_fabricated_state_evidence(tmp_path):
@@ -227,6 +234,43 @@ def test_adaptive_deferral_is_visible_without_fabricated_state_evidence(tmp_path
     try:
         assert store.db.execute(
             "select count(*) from blocks where name='state'").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+def test_integrated_mode_requests_state_mask_and_bus(tmp_path):
+    module = load_module()
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v05.toml")
+    assert module.validate_catalogue("integrated", catalogue) == module.expected_plan(
+        "integrated")
+
+    class InternalTransport(FakeTransport):
+        def read_holding_registers(self, address, count):
+            self.calls.append((address, count))
+            if address == 0x06C0:
+                return [0, 504, 1, 65535]
+            if address == 0x06CC:
+                return [6843]
+            if address == 0x0404:
+                return [2]
+            return [0] * count
+
+    transport = InternalTransport()
+    metrics = module.run_device(
+        device(), catalogue, tmp_path / "integrated.sqlite", "integrated", 1,
+        transport_factory=lambda _: transport, adaptive_margin=0.05)
+    assert [(a, c) for a, c in transport.calls] == [
+        (0x0480, 62), (0x0584, 6), (0x0604, 6), (0x0404, 1),
+        (0x06C0, 4), (0x06CC, 1)]
+    store = Store(tmp_path / "integrated.sqlite")
+    try:
+        names = {row[0] for row in store.db.execute(
+            "select name from measurements where name in "
+            "('inverter_operating_state','dc_bus_voltage')")}
+        assert names == {"inverter_operating_state", "dc_bus_voltage"}
+        assert store.db.execute(
+            "select raw_words_json from measurements where name='dc_bus_voltage'"
+        ).fetchone()[0] == "[6843]"
     finally:
         store.close()
 

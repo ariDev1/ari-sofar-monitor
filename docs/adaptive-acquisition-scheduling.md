@@ -2,8 +2,8 @@
 
 Scope: a reusable, per-device scheduler for explicitly reviewed optional
 measurements after the essential AC/PV/battery sequence. Operating state
-`0x0404/1` is the first supported optional measurement. The internal DC bus
-`0x06CC/1` is **not activated**. No physical request is made by this design.
+`0x0404/1` and the internal DC bus `0x06CC/1` are supported; the bus policy is
+disabled by default and no physical bus request is made by this configuration.
 
 ## 1. Architecture
 

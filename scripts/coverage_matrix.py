@@ -13,6 +13,7 @@ from ari_sofar.catalogue import load_catalogue
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = (
     ("live", ROOT / "registers/sofar_hyd_g3.toml"),
+    ("live_v05", ROOT / "registers/sofar_hyd_g3_v05.toml"),
     ("auxiliary", ROOT / "registers/sofar_g3_aux_122_candidate5.toml"),
     ("pcc_research", ROOT / "registers/sofar_g3_pcc_4b0_research.toml"),
     ("meter_research", ROOT / "registers/chint_dtsu666_research.toml"),
@@ -42,13 +43,13 @@ REVIEWED_METADATA = {
 
 def rows():
     for kind, path in SOURCES:
-        catalogue = load_catalogue(path) if kind == "live" else load_auxiliary(path)
+        catalogue = load_catalogue(path) if kind in ("live", "live_v05") else load_auxiliary(path)
         for definition in catalogue.definitions:
             address = definition.address
             yield {
                 "parameter": definition.id,
                 "physical_meaning": getattr(definition, "description",
-                                            definition.category if kind != "live" else ""),
+                                            getattr(definition, "category", getattr(definition, "location", ""))),
                 "address": f"0x{address:04X}",
                 "words": definition.count,
                 "data_type": definition.data_type,
@@ -60,9 +61,9 @@ def rows():
                     "CHINT DTSU666/DTSU666-CT meter-side manual; not an inverter model"
                     if kind == "meter_research" else
                     "G3 catalogue, device-specific applicability unverified"
-                    if kind != "live" else
+                    if kind not in ("live", "live_v05") else
                     ", ".join(catalogue.compatible_models)),
-                "firmware_applicability": (definition.applicability if kind != "live" else
+                "firmware_applicability": (definition.applicability if kind not in ("live", "live_v05") else
                                           ", ".join(catalogue.compatible_firmware)),
                 "capability_mask": (
                     "not applicable; meter address space"

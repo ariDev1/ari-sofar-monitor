@@ -2,9 +2,11 @@
 
 Python 3.12 package layers are device registry (`devices`), per-device catalogue and pure decoder, read-only transport, one authoritative worker engine, SQLite evidence store, separate calculations and CLI. Transport exposes only holding-register reads and disconnect; RTU can implement the same contract later.
 
-## Accepted v0.4.2 baseline and v0.4.3b5 research
+## Accepted v0.4.2 baseline and v0.5.0 functional release
 
 v0.4.2 documents and preserves the complete measurement-source architecture: inverter-internal AC, the inverter's separate PCC register block, the configured PCC sample mode, BMS/battery evidence, energy counters and the logger transport. `0x1060` is recorded as **inverter configuration**, not meter identity, presence, wiring or communication status; the operator-confirmed CHINT DTSU666 meters on both installations are installation reference, not acquired metadata. Raw words, decoded rows and calculated quantities remain separate layers.
+
+v0.5.0 adds one reviewed live catalogue extension, `sofar_hyd_g3_v05/0.5.0`, which inherits every base definition and defines `dc_bus_voltage` at `0x06CC`. The adaptive scheduler now supports the state and internal DC-bus optional measurements with independent latency, freshness, deferral and capability state. The DC bus is capability-gated by `0x06C0` bit 12 and is disabled by default; no policy is activated in this release. The latest API, Device details, historical Internal group and offline analysis expose state and (when stored) bus evidence without treating historical values as live. Essential AC/PV/battery acquisition remains first and the base `sofar_hyd_g3/0.2.0` catalogue remains valid for state-only operation.
 
 v0.4.3b5 prepares productive adaptive operating-state acquisition on the existing `sofar_hyd_g3/0.2.0` catalogue without changing its identity, definitions or essential electrical layout. It documents reversible private activation/rollback, adds state observation-interval/max-gap diagnostics, and prepares a capability-gated internal DC-bus integration and compact visualization path without activating `0x06CC`.
 

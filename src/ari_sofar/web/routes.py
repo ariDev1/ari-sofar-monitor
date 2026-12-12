@@ -8,7 +8,7 @@ from ari_sofar import __version__
 from ari_sofar.battery import (configured_capacity_estimate,
                                decode_served_pack,
                                inferred_nominal_capacity)
-from .capability import ac_capability
+from .capability import ac_capability, internal_status
 from .keys import RUNTIME
 
 # Repository-root research catalogue. Installed deployments may not ship it;
@@ -295,6 +295,12 @@ async def latest(request):
                      if block["name"] == "ac"), None)
     snapshot["ac_capability"] = ac_capability(
         ac_block, catalogue.definitions if catalogue else ())
+    mask_block = next((block for block in snapshot["blocks"]
+                       if block["name"] == "internal_mask"
+                       and block["outcome"] == "success"), None)
+    if mask_block is None:
+        mask_block = await _query(request, "latest_internal_mask", device.id)
+    snapshot["internal"] = internal_status(snapshot, mask_block)
     return web.json_response(snapshot)
 
 

@@ -1,4 +1,4 @@
-import {diagnostic, raw, catalogue, cycle, auxiliarySnapshots,
+import {diagnostic, raw, catalogue, cycle, latest as latestSnapshot, auxiliarySnapshots,
   auxiliarySnapshot, auxiliaryComparison, auxiliaryCounterIncrements} from "./api.js";
 import {displayUnit, hexWord, onlineGroups, setBitList, packLayoutText} from "./measurements.js";
 let currentDevice = null, currentCycle = null, generation = 0, lastRaw = null;
@@ -239,6 +239,41 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     const cycleCard = card("Latest completed cycle", {cycle_id: cycleId});
     cycleCard.classList.add("current-cycle");
     body(name).append(cycleCard);
+    try {
+      const snapshot = await latestSnapshot(deviceId);
+      if (version !== generation) return;
+      const internal = snapshot.internal || {};
+      const state = internal.state || {};
+      const bus = internal.dc_bus || {};
+      const stateMeasurement = state.measurement;
+      const busMeasurement = bus.measurement;
+      const internalCard = card("Internal measurements · stored evidence", {
+        "Operating state": stateMeasurement ?
+          `${stateMeasurement.value} code · acquired · ${stateMeasurement.response_received_at}` :
+          "Not observed in this cycle · no last-known value shown here",
+        "State raw words": stateMeasurement ?
+          `${JSON.stringify(stateMeasurement.raw_words)} · ${stateMeasurement.catalogue_id}/${stateMeasurement.catalogue_version} · ${stateMeasurement.decoder_version} · ${stateMeasurement.semantic_status}` :
+          "Not acquired",
+        "DC bus voltage": busMeasurement ?
+          `${Number(busMeasurement.value.toPrecision(8))} ${busMeasurement.unit} · ${busMeasurement.response_received_at}` :
+          `Not observed · ${bus.status}`,
+        "DC bus raw words": busMeasurement ?
+          `${JSON.stringify(busMeasurement.raw_words)} · provisional candidate` :
+          "Not acquired",
+        "DC bus capability": `${bus.capability || "not_acquired"}${bus.capability_supported === true ? " · bit 12 set" : ""}`,
+        "Internal mask words": bus.mask_words ? JSON.stringify(bus.mask_words) : "Not acquired",
+        "Mask observed": bus.mask_observed_at || "Not acquired",
+        "Limitation": bus.note || "State and bus are stored evidence, not independently validated physical measurements",
+      });
+      internalCard.classList.add("current-cycle");
+      body(name).append(internalCard);
+    } catch (error) {
+      const internalCard = card("Internal measurements · stored evidence", {
+        status: `Stored evidence unavailable: ${error.message}`,
+      });
+      internalCard.classList.add("current-cycle");
+      body(name).append(internalCard);
+    }
     const discovery = currentDevice?.discovery;
     const values = discovery?.values || {};
     const acquired = {};

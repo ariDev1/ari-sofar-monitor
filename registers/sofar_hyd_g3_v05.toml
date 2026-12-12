@@ -1,0 +1,27 @@
+# Live electrical catalogue extension for the reviewed internal DC-bus measurement.
+# Inherits every sofar_hyd_g3/0.2.0 definition unchanged and adds only 0x06CC.
+catalogue_id = "sofar_hyd_g3_v05"
+version = "0.5.0"
+extends = "sofar_hyd_g3.toml"
+description = "Base G3 electrical definitions plus the documented internal DC bus candidate."
+
+[compatibility]
+models = ["*"]
+firmware = ["*"]
+
+[[register]]
+id = "dc_bus_voltage"
+address = 0x06CC
+function_code = 3
+count = 1
+data_type = "U16"
+byte_order = "big"
+word_order = "high_first"
+scale = 0.1
+unit = "V"
+location = "internal"
+description = "Internal DC bus voltage candidate; capability-gated by 0x06C0 bit 12; physical semantics not independently validated"
+documentation_source = "SOFAR G3 V1.22 sheet 3 row 232; 2021 PDF internal information 0x06CC"
+accessibility = "read_verified"
+semantic_status = "provisional"
+sign_status = "not_applicable"

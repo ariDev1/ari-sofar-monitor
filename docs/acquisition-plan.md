@@ -154,3 +154,13 @@ A per-device scheduler now decides whether a reviewed optional measurement
 monotonic deadlines and a conservative latency estimate. See
 [adaptive acquisition scheduling](adaptive-acquisition-scheduling.md). The
 internal DC bus remains inactive, and no arbitrary-register mechanism exists.
+
+
+## v0.5.0 internal DC bus integration
+
+`sofar_hyd_g3_v05/0.5.0` adds only the reviewed `0x06CC/1` U16 ×0.1 V
+definition to the base catalogue. The adaptive scheduler can acquire it after
+the essential electrical and operating-state sequence only when
+`dc_bus_policy = "adaptive"` (default five-second `dc_bus_interval_s`) and the cached `0x06C0/4` mask bit 12 is set. The
+policy is disabled by default and no bus request is included in the current
+operational configuration. See [v0.5.0 acceptance](v0.5.0-acceptance.md).

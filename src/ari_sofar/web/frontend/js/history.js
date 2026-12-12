@@ -56,7 +56,9 @@ function renderEnergy(results) {
     name.className = "energy-phase";
     name.style.color = COLORS[phase];
     name.textContent = state.group === "pv" ? {l1: "PV1", l2: "PV2", total: "Total"}[phase] :
-      state.group === "battery" ? "Battery" : phase === "total" ? "Total" : phase.toUpperCase();
+      state.group === "battery" ? "Battery" :
+      state.group === "internal" ? "Internal" :
+      phase === "total" ? "Total" : phase.toUpperCase();
     name.title = `${energy?.channel || "Unavailable"} · values integrated from that channel's own stored samples`;
     tr.append(name);
     for (const key of ["positive_kwh", "negative_kwh", "net_kwh"]) {
@@ -136,7 +138,8 @@ function updateControls() {
   controls.replaceChildren();
   const available = seriesFor(state.group, state.location, state.field, state.available);
   for (const phase of PHASES) {
-    if (state.group === "battery" && phase !== "total") continue;
+    if ((state.group === "battery" || state.group === "internal") &&
+        phase !== "total") continue;
     const check = document.createElement("input");
     check.type = "checkbox"; check.checked = state.visible.has(phase);
     check.disabled = !available.some(s => s.phase === phase);
@@ -155,6 +158,7 @@ function updateControls() {
     controls.append(l);
   }
   state.series = available;
+  element("energy-meta").hidden = state.group === "internal";
   mode();
 }
 function changeContext(change) {
@@ -300,7 +304,8 @@ export function renderPlot() {
   label(svg, 742, 250, new Date(end).toISOString().slice(11, 19) + " UTC", "end");
   element("chart-title").textContent = `${state.field}(t) · ${
     state.group === "ac" ? state.location === "pcc" ? "Grid (PCC)" : "Inverter AC" :
-      state.group === "pv" ? "DC input" : "Battery"}`;
+      state.group === "pv" ? "DC input" :
+      state.group === "internal" ? "Internal" : "Battery"}`;
   element("chart-scale").textContent = `${unit} · ${signed ? "Signed" : "Observed"} · Discrete samples` +
     (state.partial ? " · More samples available" : "") +
     (state.field === "PF" && values.some(v => Math.abs(v) > 1) ?
@@ -311,7 +316,8 @@ export function renderPlot() {
     const segment = document.createElement("span");
     segment.style.color = COLORS[s.phase];
     segment.textContent = `${state.group === "pv" ? {l1: "PV1", l2: "PV2", total: "Total"}[s.phase] :
-      state.group === "battery" ? "Battery" : s.phase.toUpperCase()}${s.channel.includes("calculated") ||
+      state.group === "battery" ? "Battery" :
+      state.group === "internal" ? "Internal" : s.phase.toUpperCase()}${s.channel.includes("calculated") ||
       s.channel.includes("combined") || s.channel === `inverter_apparent_power_${s.phase}` ||
       s.channel.includes("non_active_power") ? " *" : ""}`;
     segment.title = `${s.channel} · ${s.channel.includes("candidate") ? "provisional definition" : "exact stored channel"}`;
@@ -380,14 +386,16 @@ export async function select(item, pin = true) {
     summary.append(span);
   };
   const domainName = state.group === "battery" ? "Battery" :
-    state.group === "pv" ? "DC input" : "AC";
+    state.group === "pv" ? "DC input" :
+    state.group === "internal" ? "Internal" : "AC";
   const phaseName = phase => state.group === "battery" ? "Battery" :
     state.group === "pv" ? {l1: "PV1", l2: "PV2", l3: "—", total: "Total"}[phase] :
-      phase.toUpperCase();
+    state.group === "internal" ? "Internal" : phase.toUpperCase();
   add("Timestamp (UTC)", pinned.response_received_at);
-  const phasePrefix = state.group === "battery" ? "" : `${phaseName(pinned.phase)} `;
+  const phasePrefix = state.group === "battery" || state.group === "internal" ?
+    "" : `${phaseName(pinned.phase)} `;
   add("Measurement", `${domainName} · ${phasePrefix}${state.field}(t) · ${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`);
-  if (state.group !== "battery") {
+  if (state.group !== "battery" && state.group !== "internal") {
     for (const phase of PHASES) {
       if (phaseName(phase) === "—") continue;
       const channel = channelFor(state.group, state.location, state.field, phase);
@@ -399,6 +407,7 @@ export async function select(item, pin = true) {
   }
   add("Measurement point", state.group === "battery" ? "Battery (inverter-reported)" :
     state.group === "pv" ? "DC input (inverter-reported)" :
+    state.group === "internal" ? "Internal (documented candidate)" :
     pinned.location || "Historical definition unavailable");
   add("Data acquisition", exact.communication_outcome);
   const details = element("sample-details"); details.replaceChildren();

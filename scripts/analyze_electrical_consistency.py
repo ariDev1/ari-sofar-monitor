@@ -64,14 +64,15 @@ MEASUREMENT_NAMES = (
     "pv1_power", "pv2_power", "pv1_voltage", "pv1_current",
     "pv2_voltage", "pv2_current",
     "battery1_voltage", "battery1_current", "battery1_soc",
-    "battery1_power", "inverter_operating_state",
+    "battery1_power", "inverter_operating_state", "dc_bus_voltage",
 )
 EXPECTED_BLOCKS = {"pv1_power": "pv", "pv2_power": "pv",
                    "pv1_voltage": "pv", "pv1_current": "pv",
                    "pv2_voltage": "pv", "pv2_current": "pv",
                    "battery1_voltage": "battery", "battery1_current": "battery",
                    "battery1_power": "battery", "battery1_soc": "battery",
-                   "inverter_operating_state": "state"}
+                   "inverter_operating_state": "state",
+                   "dc_bus_voltage": "dc_bus_voltage"}
 AC_ONLY_NAMES = set(MEASUREMENT_NAMES) - set(EXPECTED_BLOCKS)
 COUNTER_NAMES = (
     "battery_charge_daily", "battery_discharge_daily",
@@ -703,6 +704,7 @@ def operating_state_report(cycles, by_cycle, cycle_block_names,
                 ("pv1_power", "pv_input_power_w"),
                 ("inverter_active_power_total", "total_active_power_w"),
                 ("inverter_reactive_power_total", "total_reactive_power_var"),
+                ("dc_bus_voltage", "dc_bus_voltage_v"),
                 ("inverter_apparent_power_total_reported",
                  "inverter_reported_apparent_power_va"),
                 ("pcc_apparent_power_total_reported",
@@ -739,6 +741,8 @@ def operating_state_report(cycles, by_cycle, cycle_block_names,
                     values.get("total_active_power_w", [])),
                 "total_reactive_power_var": summary(
                     values.get("total_reactive_power_var", [])),
+                "dc_bus_voltage_v": summary(
+                    values.get("dc_bus_voltage_v", [])),
                 "inverter_reported_apparent_power_va": summary(
                     values.get("inverter_reported_apparent_power_va", [])),
             },
@@ -1479,6 +1483,92 @@ def analyze(database, device, start, end, poll_interval, firmware=""):
         residuals.append(p_total["value"] - ((pv1["value"] + pv2["value"])
                                              - battery["value"]))
 
+    def correlation(left, right):
+        pairs = [(a, b) for a, b in zip(left, right)
+                 if a is not None and b is not None]
+        if len(pairs) < 2:
+            return {"count": len(pairs), "pearson": None}
+        xs = [a for a, _ in pairs]
+        ys = [b for _, b in pairs]
+        mx, my = statistics.fmean(xs), statistics.fmean(ys)
+        dx = sum((x - mx) ** 2 for x in xs)
+        dy = sum((y - my) ** 2 for y in ys)
+        if not dx or not dy:
+            return {"count": len(pairs), "pearson": None}
+        covariance = sum((x - mx) * (y - my) for x, y in pairs)
+        return {"count": len(pairs),
+                "pearson": covariance / (dx ** 0.5 * dy ** 0.5)}
+
+    bus_values, bus_p, bus_current, bus_pv, bus_battery, bus_nonactive = ([] for _ in range(6))
+    bus_by_state = defaultdict(list)
+    for cycle_id, block in ac_by_cycle.items():
+        if block["outcome"] != "success":
+            continue
+        values = by_cycle.get(cycle_id, {})
+        bus_row = values.get("dc_bus_voltage")
+        if bus_row is None or not math.isfinite(bus_row["value"]):
+            continue
+        bus = bus_row["value"]
+        total = values.get("inverter_active_power_total")
+        battery = values.get("battery1_power")
+        pv1 = values.get("pv1_power")
+        pv2 = values.get("pv2_power")
+        currents = [values.get(f"inverter_current_{phase}") for phase in
+                    ("l1", "l2", "l3")]
+        phase_nonactive = []
+        for phase in ("l1", "l2", "l3"):
+            voltage = values.get(f"ac_voltage_{phase}")
+            current = values.get(f"inverter_current_{phase}")
+            power = values.get(f"inverter_active_power_{phase}")
+            if None in (voltage, current, power):
+                continue
+            apparent = voltage["value"] * current["value"]
+            radicand = apparent ** 2 - power["value"] ** 2
+            if radicand >= 0:
+                phase_nonactive.append(math.sqrt(radicand))
+        state = state_classification(
+            values, cycle_block_names.get(cycle_id, {}).get("state"))
+        bus_by_state[state["category"]].append(bus)
+        bus_values.append(bus)
+        if total is not None and math.isfinite(total["value"]):
+            bus_p.append((bus, total["value"]))
+        if all(row is not None and math.isfinite(row["value"]) for row in currents):
+            if len(currents) == 3:
+                bus_current.append((bus, sum(row["value"] for row in currents)))
+        if pv1 is not None and pv2 is not None and math.isfinite(pv1["value"]) and math.isfinite(pv2["value"]):
+            bus_pv.append((bus, pv1["value"] + pv2["value"]))
+        if battery is not None and math.isfinite(battery["value"]):
+            bus_battery.append((bus, battery["value"]))
+        if phase_nonactive:
+            bus_nonactive.append((bus, sum(phase_nonactive)))
+
+    internal = {
+        "dc_bus_voltage": {
+            "samples": len(bus_values),
+            "summary": summary(bus_values),
+            "by_state": {category: summary(values)
+                         for category, values in bus_by_state.items()},
+            "correlations": {
+                "total_active_power_w": correlation(
+                    [value for value, _ in bus_p], [p for _, p in bus_p]),
+                "phase_current_sum_a": correlation(
+                    [value for value, _ in bus_current],
+                    [current for _, current in bus_current]),
+                "pv_power_w": correlation(
+                    [value for value, _ in bus_pv], [p for _, p in bus_pv]),
+                "battery_power_w": correlation(
+                    [value for value, _ in bus_battery],
+                    [p for _, p in bus_battery]),
+                "diagnostic_nonactive_sum_va": correlation(
+                    [value for value, _ in bus_nonactive],
+                    [n for _, n in bus_nonactive]),
+            },
+            "note": ("documented internal DC-bus candidate; provisional "
+                     "semantics; correlations are diagnostic and not causal; "
+                     "the non-active sum is unsigned and not qualified Q"),
+        },
+    }
+
     difference_signs = Counter()
     for value in p_diff:
         difference_signs["positive" if value > 0 else
@@ -1508,6 +1598,7 @@ def analyze(database, device, start, end, poll_interval, firmware=""):
         "operating_state": operating_state,
         "current_floor": current_floor,
         "reactive_power": reactive_power,
+        "internal_measurements": internal,
         "anomaly_summary": {
             kind: entry["count"] for kind, entry in anomalies.entries.items()},
         "classification": {

@@ -463,6 +463,25 @@ def test_state_statuses_and_last_known_state_are_not_same_cycle(tmp_path):
     assert categories == {"grid_connected", "state_not_observed"}
 
 
+def test_internal_dc_bus_is_included_with_state_conditioning(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    when, block = data.add_ac_cycle("cycle", 0, state=2, reactive_power=0.0)
+    bus_block = data.add_block("cycle", when, name="dc_bus_voltage",
+                               address=0x06CC, count=1, raw=[6843])
+    data.add_measurement("cycle", bus_block, "dc_bus_voltage", 684.3, when,
+                         address=0x06CC, raw_words=[6843])
+    data.close()
+    result, _ = analyze(path)
+    internal = result["internal_measurements"]["dc_bus_voltage"]
+    assert internal["samples"] == 1
+    assert abs(internal["summary"]["median"] - 684.3) < 1e-9
+    assert internal["by_state"]["grid_connected"]["count"] == 1
+    assert internal["correlations"]["total_active_power_w"]["count"] == 1
+    assert internal["correlations"]["total_active_power_w"]["pearson"] is None
+    assert "not causal" in internal["note"]
+
+
 def test_operating_segments_break_on_catalogue_version(tmp_path):
     path = tmp_path / "history.sqlite"
     data = Dataset(path)

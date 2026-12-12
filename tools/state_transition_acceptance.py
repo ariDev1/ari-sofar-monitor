@@ -53,10 +53,20 @@ MODES = {
         "plan": (("ac", 0x0480, 62), ("pv", 0x0584, 6),
                  ("battery", 0x0604, 6), ("state", 0x0404, 1)),
     },
+    "integrated": {
+        "catalogue": ROOT / "registers/sofar_hyd_g3_v05.toml",
+        "catalogue_id": "sofar_hyd_g3_v05",
+        "catalogue_version": "0.5.0",
+        "plan": (("ac", 0x0480, 62), ("pv", 0x0584, 6),
+                 ("battery", 0x0604, 6), ("state", 0x0404, 1),
+                 ("internal_mask", 0x06C0, 4), ("dc_bus_voltage", 0x06CC, 1)),
+    },
 }
 ELECTRICAL = ("ac", "pv", "battery")
 MAX_CYCLES = 60
+MAX_INTEGRATED_CYCLES = 30
 MAX_INTERFACE_CALLS = 480
+MAX_INTEGRATED_INTERFACE_CALLS = 360
 ADAPTIVE_MARGINS = {"inverter_home": 0.05, "inverter_lab": 0.10}
 ACCEPTANCE_VERSION = "0.4.3b4"
 
@@ -93,11 +103,11 @@ def adaptive_margin_for(device_id):
     return ADAPTIVE_MARGINS[device_id]
 
 
-def validate_interface_budget(cycles, plan, device_count):
+def validate_interface_budget(cycles, plan, device_count, limit=MAX_INTERFACE_CALLS):
     scheduled = cycles * len(plan) * device_count
-    if scheduled > MAX_INTERFACE_CALLS:
+    if scheduled > limit:
         raise ValueError(
-            f"Scheduled interface calls {scheduled} exceed {MAX_INTERFACE_CALLS}")
+            f"Scheduled interface calls {scheduled} exceed {limit}")
     return scheduled
 
 
@@ -109,11 +119,12 @@ def validate_catalogue(mode, catalogue):
     if catalogue.version != expected["catalogue_version"]:
         raise ValueError(f"{mode}: catalogue version {catalogue.version!r} does not "
                          f"match {expected['catalogue_version']!r}")
-    plan = tuple(acquisition_plan(catalogue))
-    if plan != expected["plan"]:
-        raise ValueError(f"{mode}: acquisition plan {plan!r} does not match "
-                         f"{expected['plan']!r}")
-    return plan
+    if mode != "integrated":
+        plan = tuple(acquisition_plan(catalogue))
+        if plan != expected["plan"]:
+            raise ValueError(f"{mode}: acquisition plan {plan!r} does not match "
+                             f"{expected['plan']!r}")
+    return expected["plan"]
 
 
 class Recorder:
@@ -235,16 +246,19 @@ def run_device(device, catalogue, database, mode, cycles, *,
     store = Store(database)
     recorder = Recorder()
     unexpected = []
-    if mode == "adaptive":
+    if mode in ("adaptive", "integrated"):
         scheduled_device = replace(
             device, state_policy="adaptive",
             state_margin_s=(0.05 if adaptive_margin is None else adaptive_margin),
-            state_latency_factor=2.0, state_max_deferrals=5)
+            state_latency_factor=2.0, state_max_deferrals=5,
+            dc_bus_policy=("adaptive" if mode == "integrated" else "disabled"),
+            dc_bus_margin_s=0.15, dc_bus_latency_factor=2.0,
+            dc_bus_max_deferrals=5)
     else:
         scheduled_device = replace(
             device,
             state_policy=("disabled" if mode == "baseline" else "every_cycle"),
-            state_interval_s=None)
+            state_interval_s=None, dc_bus_policy="disabled")
     scheduler = StateScheduler(scheduled_device, catalogue)
     metrics["scheduler"]["state_policy"] = scheduled_device.state_policy
     metrics["scheduler"]["settings"] = {
@@ -490,11 +504,14 @@ def run_device(device, catalogue, database, mode, cycles, *,
             name: summarize(values)
             for name, values in metrics["latency_ms"].items()}
         metrics["transport_interface_call_count"] = len(recorder.calls)
-        metrics["expected_scheduled_block_count"] = (
+        metrics["maximum_scheduled_block_count"] = (
             metrics["cycles_completed"] * len(plan))
-        metrics["interface_retry_count"] = (
-            metrics["transport_interface_call_count"] -
-            metrics["expected_scheduled_block_count"])
+        metrics["interface_retry_count"] = max(
+            0, metrics["transport_interface_call_count"] -
+            metrics["maximum_scheduled_block_count"])
+        metrics["unused_scheduled_capacity"] = max(
+            0, metrics["maximum_scheduled_block_count"] -
+            metrics["transport_interface_call_count"])
         metrics["wire_request_count_verified"] = False
         metrics["wire_request_count_note"] = (
             "transport-interface calls only; internal transport retries are "
@@ -535,7 +552,7 @@ def build_report(mode, catalogue, database, cycles, devices, results,
         "catalogue": {"id": catalogue.id, "version": catalogue.version},
         "approved_plan": [
             {"name": name, "address": f"0x{address:04X}", "count": count}
-            for name, address, count in acquisition_plan(catalogue)],
+            for name, address, count in expected_plan(mode)],
         "database": str(database),
         "cycle_limit": cycles,
         "metadata_discovery": "disabled",
@@ -561,6 +578,8 @@ def main():
     args = parser.parse_args()
     if not args.confirm_exclusive_ownership or not 1 <= args.cycles <= MAX_CYCLES:
         parser.error(f"Confirm exclusive ownership and choose 1..{MAX_CYCLES} cycles")
+    if args.mode == "integrated" and args.cycles > MAX_INTEGRATED_CYCLES:
+        parser.error(f"Integrated acceptance is limited to {MAX_INTEGRATED_CYCLES} cycles")
     if not 1 <= args.max_consecutive_failures <= 10:
         parser.error("Choose 1..10 consecutive failures")
     if not 1 <= args.socket_timeout <= 30:
@@ -576,7 +595,10 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     try:
-        validate_interface_budget(args.cycles, plan, len(devices))
+        validate_interface_budget(
+            args.cycles, plan, len(devices),
+            limit=(MAX_INTERFACE_CALLS if args.mode != "integrated"
+                   else MAX_INTEGRATED_INTERFACE_CALLS))
     except ValueError as exc:
         parser.error(str(exc))
     try:
@@ -595,7 +617,7 @@ def main():
     started_at = datetime.now(timezone.utc).isoformat()
     results = []
 
-    if args.mode == "adaptive":
+    if args.mode in ("adaptive", "integrated"):
         try:
             adaptive_margins = {
                 device.id: adaptive_margin_for(device.id)

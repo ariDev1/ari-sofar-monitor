@@ -3,7 +3,8 @@ export const COLORS = Object.freeze({l1: "#70d7ff", l2: "#76e2a0",
   l3: "#ffd166", total: "#ff8bd1"});
 export const PHASES = ["l1", "l2", "l3", "total"];
 export const FIELDS = Object.freeze({ac: ["P", "Q", "U", "I", "S", "N", "PF", "f"],
-  pv: ["P", "U", "I"], battery: ["P", "U", "I", "SOC", "SOH", "TEMP"]});
+  pv: ["P", "U", "I"], battery: ["P", "U", "I", "SOC", "SOH", "TEMP"],
+  internal: ["STATE", "BUS"]});
 export function channelFor(group, location, field, phase) {
   if (group === "ac") {
     if (field === "f") return location === "inverter" && phase === "total" ? "ac_frequency" : null;
@@ -36,6 +37,11 @@ export function channelFor(group, location, field, phase) {
     if (phase !== "total") return null;
     return `battery1_${{P: "power", U: "voltage", I: "current",
       SOC: "soc", SOH: "soh", TEMP: "temperature"}[field]}`;
+  }
+  if (group === "internal") {
+    if (phase !== "total") return null;
+    return field === "STATE" ? "inverter_operating_state" :
+      field === "BUS" ? "dc_bus_voltage" : null;
   }
   return null;
 }

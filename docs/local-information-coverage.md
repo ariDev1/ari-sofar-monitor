@@ -1,8 +1,9 @@
 # Local information coverage and safe acquisition plan
 
-The **complete register-level matrix** is produced from all 52 live definitions,
-63 versioned auxiliary definitions (candidate5), 13 documented `0x04B0` PCC
-candidates and 32 research-only CHINT DTSU666 meter-side definitions. The
+The **complete register-level matrix** is produced from 52 base live
+definitions, 53 `sofar_hyd_g3_v05` live definitions (base plus the internal DC
+bus), 63 versioned auxiliary definitions (candidate5), 13 documented `0x04B0`
+PCC candidates and 32 research-only CHINT DTSU666 meter-side definitions. The
 separate research-only BMS candidates and the meter-side catalogue are kept out
 of any inverter request list:
 
@@ -29,6 +30,7 @@ unless a device is explicitly assigned the reviewed candidate3 catalogue.
 | 0x0500 off-grid | No assigned catalogue or authorized reads | Documented candidate only; needs per-device support and review. |
 | 0x0580 PV | Live bounded 0x0584–0x0589; original responses preserved | Other PV strings and masks not acquired; no unrestricted scan. |
 | 0x0600 battery | Live bounded 0x0604–0x0609; block mask `0x0600`, cycle count `0x060A`, battery totals `0x0667–0x0669`, lifetime charge/discharge `0x0696`/`0x069A` read on both devices; charge-positive direction documented and observed | No device-reported nominal kWh, usable energy, chemistry or BMS dynamic limits; a 10.24 kWh nominal figure is a **calculated documented candidate**. Inverter-held configuration (200 Ah / 450 V) contradicts the installation and is not used. See [battery and BMS coverage](battery-bms-coverage.md). |
+| 0x06C0/0x06CC internal | Reviewed v05 catalogue adds `0x06CC`; capability-gated optional acquisition is implemented but disabled by default; mask raw block cached per worker | Bus semantics remain provisional; no live bus value in the base configuration; UI internal group shows only stored evidence |
 | 0x0680 energy/internal | Versioned auxiliary masks and guarded counters; `0x06C0` mask read on both devices | `0x06ED` rated power is mask-declared unsupported on both (no request); counters not automatically refreshed; energy origin not independently validated. |
 | 0x1000 settings | Versioned auxiliary research catalogues; `0x1060` PCC sample mode and `0x1062` CT ratio read on both devices (reviewed exception for `0x1060`); separate CHINT DTSU666 research catalogue | `0x1060` is an inverter configuration, not meter presence or communication; no meter identity/status register exists. Meter-side registers are outside the inverter address space. |
 | 0x1100 power management | Versioned auxiliary research catalogue and reviewed read-only investigation | No setting is written; never read page/schedule selectors. |

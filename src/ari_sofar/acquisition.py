@@ -13,7 +13,7 @@ import uuid
 
 from .decoder import DECODER_VERSION, decode_block
 from .measurements import BlockResult
-from .scheduling import StateScheduler
+from .scheduling import DcBusScheduler, StateScheduler
 
 # One documented FC03 request now starts at the grid-output capability mask
 # (0x0480-0x0483) and continues through total power factor (0x04BD). This keeps
@@ -118,7 +118,8 @@ def _disconnect(device, transport):
 
 
 def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
-                  next_deadline=None, metadata_reserve=0.0):
+                  optional_schedulers=None, next_deadline=None,
+                  metadata_reserve=0.0):
     compatible, compatibility_status = catalogue.compatibility(device.model, device.firmware)
     if not compatible:
         raise ValueError(f"{device.id}: {compatibility_status}")
@@ -193,31 +194,45 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
         results.append(result)
         return result
 
-    if state_scheduler is None:
+    if optional_schedulers is None and state_scheduler is not None:
+        optional_schedulers = [state_scheduler]
+    if optional_schedulers is None:
         for name, address, count in acquisition_plan(catalogue):
             perform(name, address, count)
     else:
         # Essential electrical sequence is always attempted first.
         for name, address, count in BLOCKS:
             perform(name, address, count)
-        if state_scheduler.enabled:
-            now = state_scheduler.clock()
-            decision = state_scheduler.decide(
-                now, next_deadline, metadata_reserve=metadata_reserve)
-            if decision["request"]:
-                state_scheduler.record_attempt(now)
-                result = perform(state_scheduler.measurement.name,
-                                 state_scheduler.measurement.address,
-                                 state_scheduler.measurement.count)
-                if result.outcome != "success":
-                    status = "communication_failed"
-                elif result.decoding_outcome == "error":
-                    status = "decode_failed"
-                elif result.storage_outcome == "error":
-                    status = "storage_failed"
+        for scheduler in optional_schedulers:
+            if not scheduler.enabled:
+                continue
+            if scheduler.requires_mask and scheduler.mask_words is None:
+                mask_result = perform("internal_mask", 0x06C0, 4)
+                if (mask_result.outcome == "success"
+                        and mask_result.raw is not None
+                        and len(mask_result.raw) == 4):
+                    scheduler.set_mask(
+                        mask_result.raw, mask_result.response_received_at)
                 else:
-                    status = "acquired"
-                state_scheduler.record_result(status, result.latency_ms)
+                    scheduler.set_capability_unknown()
+            now = scheduler.clock()
+            decision = scheduler.decide(
+                now, next_deadline, metadata_reserve=metadata_reserve)
+            if not decision["request"]:
+                continue
+            scheduler.record_attempt(now)
+            result = perform(scheduler.measurement.name,
+                             scheduler.measurement.address,
+                             scheduler.measurement.count)
+            if result.outcome != "success":
+                status = "communication_failed"
+            elif result.decoding_outcome == "error":
+                status = "decode_failed"
+            elif result.storage_outcome == "error":
+                status = "storage_failed"
+            else:
+                status = "acquired"
+            scheduler.record_result(status, result.latency_ms)
 
     completed = datetime.now(timezone.utc)
     elapsed = time.monotonic() - started_mono
@@ -234,6 +249,9 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
     if cycles is not None and cycles <= 0:
         raise ValueError("cycles must be positive or None")
     scheduler = state_scheduler or StateScheduler(device, catalogue)
+    optional_schedulers = [scheduler]
+    if device.dc_bus_policy != "disabled":
+        optional_schedulers.append(DcBusScheduler(device, catalogue))
     attempts = 0
     deadline = time.monotonic()
     backoff = 1.0
@@ -263,6 +281,8 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                 if transport is None:
                     with _serialized_channel(device):
                         transport = transport_factory(device)
+                    for optional in optional_schedulers:
+                        optional.invalidate_capability()
                     if metadata_job:
                         metadata_job.reconnect(store)
                 cycle_started = time.monotonic()
@@ -272,7 +292,8 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     deadline, device.poll_interval)
                 cycle_id, blocks, overrun = acquire_cycle(
                     device, transport, catalogue, store,
-                    state_scheduler=scheduler, next_deadline=next_deadline,
+                    optional_schedulers=optional_schedulers,
+                    next_deadline=next_deadline,
                     metadata_reserve=metadata_reserve)
                 attempts += 1
                 notify(cycle_id, blocks, overrun)

@@ -590,6 +590,15 @@ class EvidenceQueries:
         }
         return comparison
 
+    def latest_internal_mask(self, device_id):
+        with self.connect() as db:
+            row = db.execute("""
+                SELECT * FROM blocks WHERE device_id=? AND name='internal_mask'
+                  AND outcome='success' AND raw_words_json IS NOT NULL
+                ORDER BY block_id DESC LIMIT 1
+            """, (device_id,)).fetchone()
+            return _block(row) if row is not None else None
+
     def latest(self, device_id):
         with self.connect() as db:
             cycle = db.execute("""SELECT * FROM cycles WHERE device_id=? AND completed_at IS NOT NULL

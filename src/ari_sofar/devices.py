@@ -31,6 +31,11 @@ class Device:
     state_margin_s: float = 0.05
     state_latency_factor: float = 2.0
     state_max_deferrals: int = 5
+    dc_bus_policy: str = "disabled"
+    dc_bus_interval_s: float = 5.0
+    dc_bus_margin_s: float = 0.15
+    dc_bus_latency_factor: float = 2.0
+    dc_bus_max_deferrals: int = 5
 
 
 @dataclass(frozen=True)
@@ -79,7 +84,16 @@ def load_settings(path: str | Path) -> Settings:
                  not isinstance(device.state_latency_factor, (int, float)) or
                  not 1 <= device.state_latency_factor <= 10 or
                  not isinstance(device.state_max_deferrals, int) or
-                 not 1 <= device.state_max_deferrals <= 100):
+                 not 1 <= device.state_max_deferrals <= 100 or
+                 device.dc_bus_policy not in {"disabled", "adaptive"} or
+                 not isinstance(device.dc_bus_interval_s, (int, float)) or
+                 device.dc_bus_interval_s <= 0 or
+                 not isinstance(device.dc_bus_margin_s, (int, float)) or
+                 not 0 <= device.dc_bus_margin_s <= 5 or
+                 not isinstance(device.dc_bus_latency_factor, (int, float)) or
+                 not 1 <= device.dc_bus_latency_factor <= 10 or
+                 not isinstance(device.dc_bus_max_deferrals, int) or
+                 not 1 <= device.dc_bus_max_deferrals <= 100):
                 raise ValueError("Invalid device fields or polling interval")
             devices.append(device)
         except (TypeError, ValueError) as exc:

@@ -18,6 +18,7 @@ from ari_sofar.storage import Store
 from ari_sofar.web.application import create_app
 from ari_sofar.web.routes import _metadata
 from ari_sofar.web.queries import derived
+from ari_sofar.web.capability import internal_status
 from ari_sofar.web.queries import EvidenceQueries
 from ari_sofar.web.ownership import (ServiceOwnership, ServiceOwnershipError,
                                      owning_process, service_active)
@@ -618,3 +619,37 @@ def test_v4_copy_migration_adds_only_indexes(tmp_path):
     assert migrated.db.execute("SELECT cycle_id,device_id,name,raw_words_json,value FROM measurements").fetchall() == evidence
     assert migrated.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     migrated.close()
+
+
+def _internal_measurement(name, value, unit, raw, measurement_id=1):
+    return {"measurement_id": measurement_id, "name": name, "value": value,
+            "unit": unit, "raw_words": raw,
+            "request_started_at": "2026-01-01T00:00:00+00:00",
+            "response_received_at": "2026-01-01T00:00:01+00:00",
+            "catalogue_id": "sofar_hyd_g3_v05", "catalogue_version": "0.5.0",
+            "decoder_version": "ari-sofar-decoder/0.1.1",
+            "semantic_status": "provisional", "validation_status": "provisional"}
+
+
+def test_internal_status_distinguishes_state_bus_and_capability():
+    state = _internal_measurement("inverter_operating_state", 2, "code", [2], 1)
+    bus = _internal_measurement("dc_bus_voltage", 684.3, "V", [6843], 2)
+    snapshot = {"measurements": [state, bus]}
+    mask = {"raw_words": [0, 504, 1, 65535],
+            "response_received_at": "2026-01-01T00:00:00+00:00",
+            "block_id": 9}
+    result = internal_status(snapshot, mask)
+    assert result["state"]["status"] == "acquired"
+    assert result["state"]["measurement"]["raw_words"] == [2]
+    assert result["dc_bus"]["status"] == "acquired"
+    assert result["dc_bus"]["capability"] == "supported"
+    assert result["dc_bus"]["mask_words"] == [0, 504, 1, 65535]
+
+    clear = internal_status({"measurements": [state]},
+                            {"raw_words": [0, 0, 0, 0x0FFF], "response_received_at": "t",
+                             "block_id": 10})
+    assert clear["dc_bus"]["status"] == "mask_declared_unsupported"
+    unknown = internal_status({"measurements": []}, None)
+    assert unknown["dc_bus"]["status"] == "not_acquired"
+    assert unknown["dc_bus"]["capability"] == "not_acquired"
+    assert unknown["state"]["status"] == "not_observed"

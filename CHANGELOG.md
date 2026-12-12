@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0 — complete internal measurement integration
+- Add `sofar_hyd_g3_v05/0.5.0`, inheriting all 52 base definitions and adding only the documented `dc_bus_voltage` at `0x06CC` (U16 ×0.1 V, provisional). Base catalogue identity and existing operational adaptive state settings remain unchanged.
+- Generalize the deadline-aware scheduler to multiple explicitly reviewed optional measurements with independent policy, bounded latency/failure history, freshness and deferral diagnostics. Add disabled-by-default `dc_bus_policy` settings and capability gating from the cached `0x06C0` mask (bit 12); the mask raw block is preserved and read once per worker session. No arbitrary-register configuration.
+- Preserve essential AC/PV/battery priority, one worker/transport, raw-first storage, exact timestamps and catalogue/decoder provenance. Clear masks produce `mask_declared_unsupported`; unavailable masks `capability_unknown`; no bus block is fabricated.
+- Expose latest state/bus evidence and capability status in the existing Device details drawer, add an Internal history group (state code and DC bus) with existing sample inspector/gaps/provenance, and keep historical bus values distinct from live measurements.
+- Extend offline analysis with state observation intervals/max gaps and internal DC-bus summaries, state-conditioned values and diagnostic correlations with active power, phase current, PV/battery and unsigned non-active magnitude. No causal or qualified-Q claim.
+- Add a consolidated measurement availability inventory, v0.5.0 acceptance/activation procedure and tests for base-catalogue state, v05 inheritance, mask gating/caching, multi-optional acquisition, API/UI/history and analysis.
+- Integrated physical acceptance was completed under separate operator authorization and exclusive ownership: both installations returned valid capability masks and stored original DC-bus words with v05 provenance, and operational adaptive DC-bus monitoring was activated. Device-specific results and configuration remain in local private evidence and are not committed.
+- No database migration, CHINT acquisition, writes, scans or production calculation-eligibility change. Regression: see the release report.
+
 ## 0.4.3b5 — operational state acquisition and DC bus integration preparation
 - Verify offline that explicit adaptive state scheduling works with the existing base `sofar_hyd_g3/0.2.0` catalogue: 62-word AC layout, all 52 definitions, base catalogue provenance, state raw words, and unchanged AC measurement series. No catalogue identity change is required.
 - Document exact private per-device adaptive settings for ARI/Labor, preserving all other parameters, plus an external backup and rollback procedure. Private configuration is not modified.
