@@ -251,7 +251,7 @@ class EvidenceQueries:
                 ORDER BY started_at DESC LIMIT 1""", (device_id,)).fetchone()
             rows = db.execute("""SELECT b.parameter_id,b.start_address,b.response_received_at,
                 b.raw_words_json,
-                v.value_json,v.unit,v.semantic_status,v.definition_source,v.decoder_version,
+                v.value_json,v.unit,v.interpretation,v.semantic_status,v.definition_source,v.decoder_version,
                 s.snapshot_id,s.completed_at,s.catalogue_id,s.catalogue_version
                 FROM auxiliary_blocks b
                 JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id
@@ -286,6 +286,7 @@ class EvidenceQueries:
         return {
             "value": json.loads(row["value_json"]), "unit": row["unit"],
             "source": "device_reported_provisional",
+            "interpretation": row["interpretation"],
             "validation_status": row["semantic_status"],
             "observed_at": row["response_received_at"],
             "register": row["start_address"],
@@ -320,7 +321,7 @@ class EvidenceQueries:
                 ORDER BY started_at DESC LIMIT 1""", (device_id,)).fetchone()
             rows = db.execute(f"""SELECT b.parameter_id,b.start_address,
                 b.response_received_at,b.raw_words_json,
-                v.value_json,v.unit,v.semantic_status,v.definition_source,v.decoder_version,
+                v.value_json,v.unit,v.interpretation,v.semantic_status,v.definition_source,v.decoder_version,
                 s.snapshot_id,s.started_at,s.completed_at,s.catalogue_id,s.catalogue_version
                 FROM auxiliary_snapshots s
                 JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
@@ -376,7 +377,7 @@ class EvidenceQueries:
                 return None
             rows = db.execute(f"""SELECT b.parameter_id,b.start_address,
                 b.response_received_at,b.raw_words_json,
-                v.value_json,v.unit,v.semantic_status,v.definition_source,
+                v.value_json,v.unit,v.interpretation,v.semantic_status,v.definition_source,
                 v.decoder_version,s.snapshot_id,s.completed_at,
                 s.catalogue_id,s.catalogue_version
                 FROM auxiliary_blocks b
@@ -404,6 +405,41 @@ class EvidenceQueries:
                     "served_pack": {"raw": raw[0], "before": raw[0],
                                     "after": raw[-1],
                                     "identical": len(set(raw)) == 1},
+                    "values": values}
+
+    PCC_SOURCE_VALUES = ("pcc_measurement_source_mode", "ct_ratio")
+
+    def pcc_source_evidence(self, device_id):
+        """Latest stored PCC sample-mode/CT-ratio observation, any snapshot kind."""
+        placeholders = ",".join("?" for _ in self.PCC_SOURCE_VALUES)
+        with self.connect() as db:
+            snapshot = db.execute(f"""SELECT s.snapshot_id,s.started_at,s.completed_at,
+                s.discovery_status,s.kind
+                FROM auxiliary_snapshots s
+                JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
+                WHERE s.device_id=? AND b.parameter_id='pcc_measurement_source_mode'
+                AND b.outcome='success'
+                ORDER BY s.started_at DESC LIMIT 1""", (device_id,)).fetchone()
+            if snapshot is None:
+                return None
+            rows = db.execute(f"""SELECT b.parameter_id,b.start_address,
+                b.response_received_at,b.raw_words_json,
+                v.value_json,v.unit,v.interpretation,v.semantic_status,
+                v.definition_source,v.decoder_version,s.snapshot_id,s.completed_at,
+                s.catalogue_id,s.catalogue_version
+                FROM auxiliary_blocks b
+                JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id
+                JOIN auxiliary_values v ON v.block_id=b.block_id
+                WHERE b.snapshot_id=? AND b.parameter_id IN ({placeholders})
+                AND b.outcome='success' AND b.decode_outcome='success'
+                ORDER BY b.block_id""", (snapshot["snapshot_id"],
+                                         *self.PCC_SOURCE_VALUES)).fetchall()
+            values = {row["parameter_id"]: self._metadata_value(row) for row in rows}
+            return {"snapshot_id": snapshot["snapshot_id"],
+                    "kind": snapshot["kind"],
+                    "started_at": snapshot["started_at"],
+                    "completed_at": snapshot["completed_at"],
+                    "discovery_status": snapshot["discovery_status"],
                     "values": values}
 
     def auxiliary_snapshot(self, device_id, snapshot_id):

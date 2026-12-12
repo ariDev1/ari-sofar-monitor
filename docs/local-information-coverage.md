@@ -1,8 +1,9 @@
 # Local information coverage and safe acquisition plan
 
-The **complete register-level matrix** is produced from all 52 live definitions
-and 50 versioned auxiliary definitions (candidate4), with the separate
-research-only BMS candidates kept out of any request list:
+The **complete register-level matrix** is produced from all 52 live definitions,
+63 versioned auxiliary definitions (candidate5) and 13 documented `0x04B0`
+PCC candidates, with the separate research-only BMS candidates kept out of any
+request list:
 
 ```sh
 .venv/bin/python scripts/coverage_matrix.py > /tmp/ari-coverage.csv
@@ -20,12 +21,12 @@ unless a device is explicitly assigned the reviewed candidate3 catalogue.
 |---|---|---|
 | 0x0040 protocol | Optional general mask and BCD protocol version; unknown firmware applicability | Validate on each device; do not infer transport or logger firmware. |
 | 0x0400 identity | Optional system mask, 14-character serial (stored privately), hardware and distinct communication/master/slave firmware | Manufacturer and exact model not established by these registers; do not infer from serial prefixes without independent validation. |
-| 0x0480 AC | 62-word live block; 52 live catalogue definitions overall across AC/PV/battery; per-value mask-aware derived quantities | Per-phase Q/PF, PCC Q and reported S are mask-declared unsupported and return `0x0000` on both devices; only device_1 total Q is exposed. See [reactive power investigation](reactive-power-investigation.md). Verify physical sign convention and PCC voltage applicability. |
+| 0x0480 AC | 62-word live block; 52 live catalogue definitions overall across AC/PV/battery; per-value mask-aware derived quantities; documented `0x04B0–0x04BC` grid/CT words are inside the block | Per-phase Q/PF, PCC Q and reported S are mask-declared unsupported and return `0x0000` on both devices; only device_1 total Q is exposed. `0x04B0–0x04BC` are zero and mask-unsupported, so PCC phase voltage is unavailable. `0x1060` says ARI uses a power meter and Labor no external source; no meter identity register exists. `0x04BD` is documented total PF but constant and unresolved. See [measurement-source architecture](measurement-source-architecture.md). |
 | 0x0500 off-grid | No assigned catalogue or authorized reads | Documented candidate only; needs per-device support and review. |
 | 0x0580 PV | Live bounded 0x0584–0x0589; original responses preserved | Other PV strings and masks not acquired; no unrestricted scan. |
-| 0x0600 battery | Live bounded 0x0604–0x0609; block mask `0x0600`, cycle count `0x060A`, battery totals `0x0667–0x0669`, lifetime charge/discharge `0x0696`/`0x069A` read on both devices; a battery is locally observed by varying voltage, current and SOC | No device-reported nominal kWh, usable energy, chemistry or BMS dynamic limits; a 10.24 kWh nominal figure is a **calculated documented candidate** (2 × BTS 5K × 5.12 kWh). Inverter-held configuration (200 Ah / 450 V) contradicts the installation and is not used. See [battery and BMS coverage](battery-bms-coverage.md). |
+| 0x0600 battery | Live bounded 0x0604–0x0609; block mask `0x0600`, cycle count `0x060A`, battery totals `0x0667–0x0669`, lifetime charge/discharge `0x0696`/`0x069A` read on both devices; charge-positive direction documented and observed | No device-reported nominal kWh, usable energy, chemistry or BMS dynamic limits; a 10.24 kWh nominal figure is a **calculated documented candidate**. Inverter-held configuration (200 Ah / 450 V) contradicts the installation and is not used. See [battery and BMS coverage](battery-bms-coverage.md). |
 | 0x0680 energy/internal | Versioned auxiliary masks and guarded counters; `0x06C0` mask read on both devices | `0x06ED` rated power is mask-declared unsupported on both (no request); counters not automatically refreshed; energy origin not independently validated. |
-| 0x1000 settings | Versioned auxiliary research catalogue and reviewed read-only investigation | Settings applicability and BMS configuration require further validation. |
+| 0x1000 settings | Versioned auxiliary research catalogues; `0x1060` PCC sample mode and `0x1062` CT ratio read on both devices (reviewed exception for `0x1060`) | `0x1060` is a configuration, not a meter identity; no meter manufacturer/model/status register exists. |
 | 0x1100 power management | Versioned auxiliary research catalogue and reviewed read-only investigation | No setting is written; never read page/schedule selectors. |
 | 0x9000 BTS tower | Mask, module string, version, cell type, pack layout, alarm words and online-group bitmap `0x9022` **read on both devices**; served pack `0x9044` and pack block `0x9072–0x9074` read without a selector write | Version/cell-type/alarm encodings unresolved; `0x9022` answered with a clear mask bit. Other packs and cell data need the selector write: excluded. See [battery and BMS coverage](battery-bms-coverage.md). |
 

@@ -202,7 +202,37 @@ def _battery_pack(device, evidence):
     }
 
 
-def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None):
+PCC_MODE_LABELS = {0: "not used (no meter/CT)", 1: "power meter",
+                   2: "CT", 3: "ARPC", 4: "collector"}
+
+
+def _pcc_source(evidence):
+    if not evidence:
+        return None
+    values = evidence.get("values", {})
+    mode = values.get("pcc_measurement_source_mode")
+    if not mode:
+        return None
+    raw = mode.get("value")
+    label = (PCC_MODE_LABELS.get(raw) or mode.get("interpretation") or
+             "unrecognised")
+    ratio = values.get("ct_ratio")
+    return {
+        "mode": raw,
+        "label": label,
+        "register": mode.get("register"),
+        "observed_at": mode.get("observed_at"),
+        "snapshot_id": mode.get("snapshot_id"),
+        "raw_words": mode.get("raw_words"),
+        "ct_ratio": ratio.get("value") if ratio else None,
+        "ct_ratio_register": ratio.get("register") if ratio else None,
+        "note": ("Inverter PCC sample-mode configuration; not a meter identity, "
+                 "firmware or communication-status measurement"),
+    }
+
+
+def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None,
+              pcc_evidence=None):
     # Do not expose logger or inverter serials in the browser or exported fixtures.
     discovery = discovery or {"values": {}, "last_attempt_at": None,
                               "attempt": None,
@@ -225,6 +255,7 @@ def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None
                                         else None),
             "battery_capacity_inferred": _battery_capacity(device, capacity_evidence),
             "battery_pack": _battery_pack(device, pack_evidence),
+            "pcc_source": _pcc_source(pcc_evidence),
             "installation_description": (device.installation_description or
                                          device.experimental_configuration),
             "discovery": discovery,
@@ -245,11 +276,12 @@ async def devices(request):
                                  device.inverter_serial)
         evidence = await _query(request, "battery_capacity_evidence", device.id)
         pack = await _query(request, "battery_pack_evidence", device.id)
-        return discovery, evidence, pack
+        pcc = await _query(request, "pcc_source_evidence", device.id)
+        return discovery, evidence, pack, pcc
 
     collected = await asyncio.gather(*(collect(d) for d in devices))
-    return web.json_response({"devices": [_metadata(d, discovery, evidence, pack)
-                                          for d, (discovery, evidence, pack)
+    return web.json_response({"devices": [_metadata(d, discovery, evidence, pack, pcc)
+                                          for d, (discovery, evidence, pack, pcc)
                                           in zip(devices, collected)],
                               "invalid_devices": list(runtime.settings.invalid_devices),
                               "workers": list(runtime.workers)})

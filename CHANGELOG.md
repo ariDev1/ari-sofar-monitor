@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.2 — measurement-source architecture and battery direction
+- Document the complete local measurement-source architecture: inverter internal AC, the inverter's PCC registers, external meter/CT source selection, BMS, energy counters and logger transport. The V1.22 protocol and the 2021 protocol are both used as evidence.
+- Read the documented `0x1060` PCC sample mode and `0x1062` CT ratio on both inverters (FC03, one request each, operator-authorized). **ARI: mode 1 = power meter; Labor: mode 0 = not used; CT ratio 40 on both.** `0x1060` answered although its mask bit is clear (third confirmed contradiction). No meter manufacturer/model/address/status register exists in the inspected protocols; automatic meter identity is not supported by this interface.
+- Inspect the documented grid/CT measurement words already present in the `0x0480/62` block: `0x04B0–0x04BC` (L1N/L2N voltage, CT currents, line voltages) are **zero in every stored sample** and mask-unsupported. No PCC phase-voltage source exists, so PCC phase S/N/PF remain unavailable and inverter voltage is not substituted.
+- Correct the reported-PF interpretation: `0x04BD` **is** documented as total PF in V1.22 (the 2021 protocol leaves it empty); the constant `−1.000`/`−0.999` is consistent with a default/placeholder or unity displacement PF and remains unresolved. It is never used as a measurement input.
+- Validate battery power/current direction from the 2021 protocol (`0x0605/0x0606`: charge positive, discharge negative) and stored observations (SOC, lifetime counters). The Battery panel now states the documented convention and shows a compact Charging/Discharging/Idle direction; stored signed values are unchanged.
+- Add `candidate5` with the `0x1062` CT-ratio definition and a research inventory for the documented `0x04B0–0x04BC` candidates; include both in the coverage matrix. No live acquisition catalogue was silently rewritten.
+- Expose the stored PCC source observation in `/api/v1/devices` and the existing Device details / PCC matrix header. No repeated polling of the mask-exception register.
+- Regression: 177 passed.
+
 ## 0.4.1 — extended battery topology, metadata integrity and scheduling
 - Fix a confirmed metadata-integrity defect: battery capacity could combine a module identity and a pack layout from different discovery snapshots, and a stale calculation could look current. Capacity inputs now come from one completed snapshot with per-input snapshot IDs, timestamps, catalogue/decoder identities and explicit `current` / `last_known` / `stale` / interrupted-refresh states. A newer refresh without capacity inputs keeps the last-known value labelled as such.
 - Acquire the documented online-group bitmap `0x9022` and the read-only served-pack block on both inverters, without any selector write. `0x9022` answered although the acquired BMS mask declares its bit clear; it is a group bitmap, not a module count.

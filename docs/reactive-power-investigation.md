@@ -1,4 +1,4 @@
-# Reactive power and power factor: stored-evidence investigation (v0.3.9)
+# Reactive power and power factor: stored-evidence investigation (v0.3.9, extended through v0.4.2)
 
 This investigation answers why signed reactive power (Q) and power factor (PF)
 are missing for individual phases on both connected inverters. It used the
@@ -208,6 +208,33 @@ different sources were reviewed:
 
 No additional local signed-Q or PCC phase-voltage source was found. The
 unavailable quantities remain unavailable; no substitute is derived.
+
+## v0.4.2 measurement-source evidence
+
+The V1.22 three-phase workbook documents additional grid/PCC words inside the
+already-read `0x0480/62` block:
+
+* `0x04B0` / `0x04B5` — grid L1-N / L2-N RMS voltage.
+* `0x04B1` / `0x04B6` — L1/L2 output current.
+* `0x04B2` / `0x04B7` — L1/L2 output active power.
+* `0x04B3` / `0x04B8` — L1/L2 CT current.
+* `0x04B4` / `0x04B9` — L1/L2 PCC active power.
+* `0x04BA–0x04BC` — line voltages L1/L2/L3.
+
+Every stored sample on both inverters contains the original word `0x0000` for
+`0x04B0–0x04BC`, and the corresponding mask bits are clear. No additional
+physical request is needed to establish this: the words are already in the
+response. The documented grid/CT voltage path is therefore not populated on
+either installation. `0x04BD` is documented as `Power_Factor` in V1.22 while the
+2021 protocol leaves it empty; both devices return a constant `−1.000`/`−0.999`
+with a clear mask bit. It is consistent with a default/placeholder or a unity
+displacement PF and remains unresolved; it is not treated as a measured PF and
+not used in any calculation.
+
+The `0x1060` sample mode was read with operator authorization: ARI is configured
+for a power meter, Labor for no external source. `0x1062` CT ratio is 40 on both.
+No alternative local signed-Q source was found; per-phase and PCC Q remain
+unavailable, and no vector is drawn from unsigned nonactive power.
 
 ## Remaining unresolved definitions
 

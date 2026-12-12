@@ -1,4 +1,4 @@
-# Battery and BMS coverage (v0.4.1)
+# Battery and BMS coverage (v0.4.2)
 
 Two independent HYD inverters were read with a bounded, reviewed, FC03-only
 sequence: the BMS area `0x9000`, the BMS pack layout, the battery block masks,
@@ -134,6 +134,23 @@ which supports the cycle-count interpretation without proving it.
 therefore labels the pack identity as provisional. No selector (`0x9020`) was
 written, so only the currently served pack is visible and complete module
 coverage is **not** claimed.
+
+## Battery power direction (v0.4.2)
+
+The 2021 SOFAR protocol documents `0x0605 Current_Bat1` and `0x0606 Power_Bat1`
+as **charge positive, discharge negative**. Stored observations agree:
+
+* ARI: every stored battery power sample is non-negative; SOC rose 15→21 %,
+  lifetime charge 3.0→3.2 kWh, lifetime discharge stayed 0.6 kWh.
+* Labor: net integrated battery power is positive; SOC moved 87→88 % and back,
+  lifetime charge 1326.2→1326.3 kWh, discharge stayed 360.8 kWh. Brief negative
+  samples therefore correspond to discharge, but the counters did not cross a
+  0.1 kWh step in the observed window.
+
+The viewer now states the documented sign convention and shows a compact
+Charging / Discharging / Idle direction derived only from the latest signed
+battery power. Stored current and power words are not inverted. The direction
+is documented and observationally consistent, not independently meter-validated.
 
 ## Coverage matrix
 

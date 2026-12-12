@@ -319,6 +319,19 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     const batteryObserved = card("Battery observations · equipment-reported candidates", battery);
     batteryObserved.classList.add("acquired-identity");
     body(name).append(batteryObserved);
+    const pcc = currentDevice?.pcc_source;
+    if (pcc) {
+      const source = card("PCC measurement source · stored observation", {
+        "Sample mode": `${pcc.mode} · ${pcc.label}`,
+        "Register": `0x${pcc.register.toString(16).toUpperCase()}`,
+        "CT ratio": pcc.ct_ratio ?? "Not acquired",
+        "Observed": pcc.observed_at,
+        "Snapshot": pcc.snapshot_id,
+        "Limitation": pcc.note,
+      });
+      source.classList.add("acquired-identity");
+      body(name).append(source);
+    }
     const listing = await auxiliarySnapshots(deviceId);
     if (version !== generation) return;
     if (!listing.snapshots.length) {

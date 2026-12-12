@@ -40,7 +40,8 @@ REVIEWED = ("config_basic_mask", "unbalanced_support", "parallel_control",
             "battery_max_discharge_current", "battery_configured_capacity_ah",
             "battery_rated_voltage", "battery_config_cell_type",
             "battery_eps_buffer", "battery_charge_total_lifetime",
-            "battery_discharge_total_lifetime", "bms_online_groups")
+            "battery_discharge_total_lifetime", "bms_online_groups",
+            "ct_ratio")
 # BMS and battery-metadata items are requested only after their own mask answered.
 BATTERY_READS = ("battery_block_mask", "battery_cycle_count",
                  "battery_totals_mask", "battery_power_total_raw",
@@ -88,6 +89,7 @@ MASK_FOR = {
     "battery_eps_buffer": "config_battery_mask",
     "battery_charge_total_lifetime": "energy_statistics_mask",
     "battery_discharge_total_lifetime": "energy_statistics_mask",
+    "ct_ratio": "config_battery_mask",
     "export_limitation_mode": "config_basic_mask",
     "export_power_limit": "config_basic_mask",
     "battery_depth_of_discharge": "config_battery_mask",
@@ -156,7 +158,8 @@ def auxiliary_read(device, transport, definition, store, snapshot_id):
 
 
 def bounded_investigation(device, transport, electrical_catalogue, auxiliary_catalogue,
-                          store, *, ids=REVIEWED, min_slack=0.25, report=None):
+                          store, *, ids=REVIEWED, min_slack=0.25, report=None,
+                          ignore_mask_for=()):
     """One auxiliary read after each complete electrical cycle, with reserved slack.
 
     Run with a ServiceOwnership lease held for the device. Never retry a failed
@@ -184,7 +187,7 @@ def bounded_investigation(device, transport, electrical_catalogue, auxiliary_cat
             if report:
                 report({"cycle_id": cycle_id, "overrun": overrun,
                         "electrical_requests": len(blocks), "device_id": device.id})
-            gate = MASK_FOR.get(name)
+            gate = None if name in ignore_mask_for else MASK_FOR.get(name)
             if gate:
                 evidence = masks.get(gate)
                 if evidence is None:

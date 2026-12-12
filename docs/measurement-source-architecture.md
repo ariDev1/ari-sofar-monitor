@@ -1,0 +1,109 @@
+# Electrical measurement-source architecture (v0.4.2)
+
+This page records which component supplies each locally visible quantity. It is
+based on the SOFAR 2021 protocol, the V1.22 three-phase workbook, the stored
+local evidence and the reviewed open-source mappings. It does not claim that a
+register name alone establishes the physical measurement point.
+
+## Sources by quantity
+
+| Quantity | Registers | Source / location | Status |
+|---|---|---|---|
+| Inverter phase voltage | `0x048D/0498/04A3` | Inverter internal AC measurement | Read-verified, varying |
+| Inverter phase current | `0x048E/0499/04A4` | Inverter output current measurement | Read-verified, varying |
+| Inverter phase active power | `0x048F/049A/04A5` | Inverter output (signed) | Read-verified; Labor mask contradiction |
+| Inverter total active power | `0x0485` | Inverter output total | Read-verified |
+| Inverter total reactive power | `0x0486` | Inverter output total | Read-verified on ARI only; sign convention provisional |
+| Inverter per-phase Q / PF | `0x0490/0491`, `0x049B/049C`, `0x04A6/04A7` | Documented inverter output | Zero words, mask-unsupported |
+| PCC total active power | `0x0488` | Inverter PCC register; source depends on `0x1060` | Read-verified, varying |
+| PCC phase current | `0x0492/049D/04A8` | Inverter PCC register; meter/CT or inverter estimate | Read-verified |
+| PCC phase active power | `0x0493/049E/04A9` | Inverter PCC register; source depends on `0x1060` | Read-verified |
+| PCC total/phase Q and PF | `0x0489/0494/049F/04AA`, `0x0495/04A0/04AB` | Documented PCC meter/CT values | Zero words, mask-unsupported |
+| Grid phase-to-neutral voltage | `0x04B0/04B5` | Documented grid/CT block | Mask-unsupported, **zero in every stored sample** |
+| CT phase current | `0x04B3/04B8` | Documented CT current | Mask-unsupported, zero |
+| Grid line voltage | `0x04BA/04BB/04BC` | Documented line voltages | Mask-unsupported, zero |
+| Reported total PF | `0x04BD` | V1.22 `Power_Factor`; 2021 PDF leaves it empty | Constant `−1.000`/`−0.999`, mask-unsupported; unresolved |
+| Battery voltage/current/power/SOC/SOH/temperature | `0x0604–0x0609` | Inverter battery block (BMS/inverter) | Read-verified; charge positive documented |
+| Battery cycle count | `0x060A` | Inverter battery block | Read-verified |
+| Battery energy counters | `0x0694/0698`, `0x0696/069A` | Inverter energy statistics | Read-verified |
+| BMS identity/status/pack | `0x9000–0x9017`, `0x9022`, served-pack block | BMS via inverter | Read-verified; encodings partly unresolved |
+
+## PCC source configuration
+
+The V1.22 workbook documents `0x1060` `PCCSampleMode` (0 not used, 1 power
+meter, 2 CT, 3 ARPC, 4 collector) and `0x1062` `CT_rate`. Both were read on
+2026-12-12 with operator authorization:
+
+| Device | `0x1060` | Interpretation | `0x1062` CT ratio |
+|---|---|---|---|
+| ARI | `1` | power meter configured | 40 |
+| Labor | `0` | not used (no meter/CT) | 40 |
+
+`0x1060` answered although the acquired battery-configuration mask declares its
+bit clear: a third confirmed mask/behaviour contradiction. `0x1062` is
+mask-supported. Both are configuration values, not meter identity.
+
+**No meter manufacturer, model, address, firmware or communication-status
+register is documented in the inspected protocols.** The only local
+identification is the sample-mode configuration. Automatic meter-model
+identification is therefore **not supported** by this interface; a meter can be
+present, absent or forwarding only part of the data without a local identity
+field.
+
+## Consequences
+
+* On ARI, the PCC registers are configured to be fed by a power meter. On Labor,
+  no PCC sample source is configured; its PCC registers are not meter-fed and
+  must not be described as external-meter measurements.
+* The documented grid/CT voltage and CT-current words are zero on both devices.
+  No PCC phase voltage source is established, so PCC phase S/N/PF remain
+  **unavailable** and inverter voltage is never substituted.
+* PCC Q/PF per phase and total remain zero and mask-unsupported. No alternative
+  local signed-Q region was found.
+* `0x04BD` is documented as total PF in V1.22 but is empty in the 2021 protocol.
+  Its constant negative near-unity value is consistent with a default/placeholder
+  or unity displacement PF; it remains **unresolved** and is not used as a
+  measurement or an input.
+* The logger is a transparent transport in the tested SOLARMAN V5 configuration;
+  no additional local measurement registers were observed through it. This does
+  not prove that no other transport exposes more; no alternative transport was
+  implemented.
+
+## Battery direction
+
+The 2021 protocol documents `0x0605 Current_Bat1` and `0x0606 Power_Bat1` as
+**charge positive, discharge negative**. Stored observations agree:
+
+* ARI: positive battery power throughout the long window, SOC 15→21 %, lifetime
+  charge 3.0→3.2 kWh, lifetime discharge 0.6 kWh unchanged.
+* Labor: net positive integrated battery power, SOC 87→88 %, lifetime charge
+  1326.2→1326.3 kWh, discharge 360.8 kWh unchanged.
+
+The UI therefore labels the sign convention and a compact Charging/Discharging/
+Idle direction while leaving every stored signed value untouched. This is
+documented and observationally consistent, not independently meter-validated.
+
+## Alternative local interfaces
+
+* **SOLARMAN V5 transparent Modbus** is the current transport. It forwards FC03
+  requests to the inverter map; no additional local measurement registers were
+  observed through it.
+* **Direct inverter RS485 / Modbus RTU** documents the same register map. It is
+  not implemented here; it would require a separate transport and physical
+  wiring/ownership review, and must not introduce a second master on the
+  inverter-meter bus.
+* **Meter-side Modbus RTU** would require a known meter model, address and
+  wiring. No local meter identity is exposed, and no meter-side connection is
+  attempted.
+* **Modbus TCP gateways** change transport, not the inverter register space.
+
+No evidence was found that another transport exposes a larger measurement map.
+The application keeps the existing SOLARMAN V5 path and does not require any
+additional adapter, meter, cloud account or credential.
+
+## SOLARMAN parity
+
+The official application may show cloud-side calculations or values from a
+meter/battery that are not present in the local inverter map. No local register
+was found for a meter identity, meter phase voltage or a second signed-Q source.
+No cloud access or credential handling is introduced.

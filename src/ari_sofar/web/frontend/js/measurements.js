@@ -234,6 +234,8 @@ export function renderBatteryInfo(target, device) {
     if (observation) add(label, `${observation.value} kWh`,
       `${provenance(observation)} · device energy counter, not sample-derived`);
   }
+  add("Direction convention", "Charge positive",
+    "SOFAR 2021 protocol 0x0605/0x0606: charge is positive, discharge negative; observationally consistent with stored SOC and lifetime counters, not independently meter-validated");
   add("Charge cycles", values.battery_cycle_count ?
     `${values.battery_cycle_count.value}` : "Not acquired",
     values.battery_cycle_count ? `${provenance(values.battery_cycle_count)} · interpretation provisional` :
@@ -534,12 +536,23 @@ function bindAcVisibility() {
     scheduleAcAnimation();
   });
 }
-function renderAcWorkspace(snapshot, map, deviceId, stale = false) {
+function renderAcWorkspace(snapshot, map, deviceId, stale = false, pccSource = null) {
   if (!acBuilt || !document.getElementById("ac-matrices")?.childElementCount)
     buildAcWorkspace();
   bindAcVisibility();
   const section = document.querySelector(".ac-section");
   const badge = document.getElementById("ac-stale");
+  const pccNote = document.querySelector(
+    '.ac-matrix[data-location=pcc] .matrix-note');
+  if (pccNote) {
+    const label = pccSource?.label || "not identified";
+    pccNote.textContent = `PCC source: ${label} · PCC voltage not identified`;
+    pccNote.title = pccSource ?
+      `Sample mode ${pccSource.mode} · 0x${pccSource.register.toString(16).toUpperCase()} · ${
+        pccSource.observed_at} · CT ratio ${pccSource.ct_ratio ?? "not acquired"} · ${
+        pccSource.note}` :
+      "No stored PCC sample-mode observation; PCC voltage remains unidentified";
+  }
   if (!snapshot) {
     acPersistence.reset();
     for (const item of acCells) {
@@ -609,7 +622,7 @@ export function renderMeasurements(snapshot, device = null, status = null) {
   const stale = Boolean(status && status.fresh === false) ||
     Boolean(snapshot?.cycle?.communication_outcome &&
             snapshot.cycle.communication_outcome !== "success");
-  renderAcWorkspace(snapshot, map, deviceId, stale);
+  renderAcWorkspace(snapshot, map, deviceId, stale, device?.pcc_source || null);
   const pv = document.getElementById("pv-measurements");
   if (!pv.childElementCount) {
     for (const input of ["pv1", "pv2"])
@@ -632,7 +645,9 @@ export function renderMeasurements(snapshot, device = null, status = null) {
       "Calculated from equipment-reported module identity and pack layout; not a measured register";
     const identification = createRow("Battery identification", "battery_identification");
     identification.dataset.derived = "identification";
-    electrical.append(capacity, identification);
+    const direction = createRow("Direction", "battery_direction");
+    direction.dataset.derived = "direction";
+    electrical.append(capacity, identification, direction);
     const soc = document.createElement("div");
     soc.className = "soc-indicator";
     soc.dataset.derived = "soc";
@@ -662,6 +677,20 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     identification ? String(identification.value).trim() : "—", "",
     identification ? `${provenance(identification)} · provisionally decoded module string; manufacturer semantics not established` :
       "No equipment module string acquired", Boolean(identification));
+  const batteryPower = map.get("battery1_power");
+  const directionRow = battery.querySelector("[data-derived=direction]");
+  if (directionRow) {
+    const power = batteryPower && Number.isFinite(Number(batteryPower.value)) ?
+      Number(batteryPower.value) : null;
+    const directionText = power == null ? "—" :
+      power > 0 ? "Charging" : power < 0 ? "Discharging" : "Idle";
+    const strong = directionRow.querySelector("strong");
+    strong.textContent = directionText;
+    strong.title = power == null ? "Battery power unavailable" :
+      "Positive battery power/current = charging; documented by SOFAR 0x0605/0x0606 and consistent with stored SOC and lifetime counters; not independently meter-validated";
+    directionRow.querySelector(".unit").textContent = "";
+    directionRow.classList.add("derived");
+  }
   const socMeasurement = map.get("battery1_soc");
   const socValue = socMeasurement && Number.isFinite(Number(socMeasurement.value)) ?
     Math.max(0, Math.min(100, Number(socMeasurement.value))) : null;

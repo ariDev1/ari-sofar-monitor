@@ -13,7 +13,8 @@ from ari_sofar.catalogue import load_catalogue
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = (
     ("live", ROOT / "registers/sofar_hyd_g3.toml"),
-    ("auxiliary", ROOT / "registers/sofar_g3_aux_122_candidate4.toml"),
+    ("auxiliary", ROOT / "registers/sofar_g3_aux_122_candidate5.toml"),
+    ("pcc_research", ROOT / "registers/sofar_g3_pcc_4b0_research.toml"),
     ("bms_research", ROOT / "registers/sofar_bts_9000_research.toml"),
 )
 
@@ -33,7 +34,8 @@ REVIEWED_METADATA = {
     "battery_cycle_count", "battery_totals_mask", "battery_power_total_raw",
     "battery_capacity_total", "battery_soh_total", "battery_string_count",
     "bms_pack_mask", "bms_served_pack", "bms_pack_remaining_ah",
-    "bms_pack_full_ah", "bms_pack_cycles",
+    "bms_pack_full_ah", "bms_pack_cycles", "ct_ratio",
+    "pcc_measurement_source_mode",
 }
 
 

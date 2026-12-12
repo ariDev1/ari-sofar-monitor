@@ -1,0 +1,176 @@
+# Documented PCC/grid measurement candidates in the 0x0480/62 live block.
+# Research inventory only: NOT assigned to a device and NOT a request list.
+# They are inside the existing block read, but every stored sample on both
+# inverters is zero and the relevant mask bits are clear. No separate request.
+# Source: SOFAR G3 V1.22 workbook rows 122-134; 2021 protocol pp. grid output.
+catalogue_id = "sofar_g3_pcc_4b0_research"
+version = "0.1.0-candidate1"
+
+[[register]]
+id = "grid_voltage_l1n_candidate"
+category = "pcc_grid_measurement"
+address = 0x04B0
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "V1.22 row 122 Voltage_Phase_L1N; 2021 PDF 0x04B0"
+applicability = "documented; mask-unsupported and zero in all stored samples on both devices"
+
+[[register]]
+id = "inverter_current_l1n_candidate"
+category = "pcc_grid_measurement"
+address = 0x04B1
+count = 1
+data_type = "U16"
+scale = 0.01
+unit = "A"
+access = "R"
+function_code = 3
+source = "V1.22 row 123 Current_Output_L1N"
+applicability = "documented; mask-unsupported and zero in all stored samples"
+
+[[register]]
+id = "inverter_power_l1n_candidate"
+category = "pcc_grid_measurement"
+address = 0x04B2
+count = 1
+data_type = "I16"
+scale = 0.01
+unit = "kW"
+access = "R"
+function_code = 3
+source = "V1.22 row 124 ActivePower_Output_L1N"
+applicability = "documented; mask-unsupported and zero in all stored samples"
+
+[[register]]
+id = "pcc_current_l1n_candidate"
+category = "pcc_grid_measurement"
+address = 0x04B3
+count = 1
+data_type = "U16"
+scale = 0.01
+unit = "A"
+access = "R"
+function_code = 3
+source = "V1.22 row 125 Current_PCC_L1N (CT current)"
+applicability = "documented; mask-unsupported and zero in all stored samples"
+
+[[register]]
+id = "pcc_power_l1n_candidate"
+category = "pcc_grid_measurement"
+address = 0x04B4
+count = 1
+data_type = "I16"
+scale = 0.01
+unit = "kW"
+access = "R"
+function_code = 3
+source = "V1.22 row 126 ActivePower_PCC_L1N"
+applicability = "documented; mask-unsupported and zero in all stored samples"
+
+[[register]]
+id = "grid_voltage_l2n_candidate"
+category = "pcc_grid_measurement"
+address = 0x04B5
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "V1.22 row 127 Voltage_Phase_L2N"
+applicability = "documented; mask-unsupported and zero in all stored samples"
+
+[[register]]
+id = "inverter_current_l2n_candidate"
+category = "pcc_grid_measurement"
+address = 0x04B6
+count = 1
+data_type = "U16"
+scale = 0.01
+unit = "A"
+access = "R"
+function_code = 3
+source = "V1.22 row 128 Current_Output_L2N"
+applicability = "documented; mask-unsupported and zero in all stored samples"
+
+[[register]]
+id = "inverter_power_l2n_candidate"
+category = "pcc_grid_measurement"
+address = 0x04B7
+count = 1
+data_type = "I16"
+scale = 0.01
+unit = "kW"
+access = "R"
+function_code = 3
+source = "V1.22 row 129 ActivePower_Output_L2N"
+applicability = "documented; mask-unsupported and zero in all stored samples"
+
+[[register]]
+id = "pcc_current_l2n_candidate"
+category = "pcc_grid_measurement"
+address = 0x04B8
+count = 1
+data_type = "U16"
+scale = 0.01
+unit = "A"
+access = "R"
+function_code = 3
+source = "V1.22 row 130 Current_PCC_L2N (CT current)"
+applicability = "documented; mask-unsupported and zero in all stored samples"
+
+[[register]]
+id = "pcc_power_l2n_candidate"
+category = "pcc_grid_measurement"
+address = 0x04B9
+count = 1
+data_type = "I16"
+scale = 0.01
+unit = "kW"
+access = "R"
+function_code = 3
+source = "V1.22 row 131 ActivePower_PCC_L2N"
+applicability = "documented; mask-unsupported and zero in all stored samples"
+
+[[register]]
+id = "grid_line_voltage_l1_candidate"
+category = "pcc_grid_measurement"
+address = 0x04BA
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "V1.22 row 132 Voltage_Line_L1 (R/S)"
+applicability = "documented; mask-unsupported and zero in all stored samples"
+
+[[register]]
+id = "grid_line_voltage_l2_candidate"
+category = "pcc_grid_measurement"
+address = 0x04BB
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "V1.22 row 133 Voltage_Line_L2 (S/T)"
+applicability = "documented; mask-unsupported and zero in all stored samples"
+
+[[register]]
+id = "grid_line_voltage_l3_candidate"
+category = "pcc_grid_measurement"
+address = 0x04BC
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "V1.22 row 134 Voltage_Line_L3 (T/R)"
+applicability = "documented; mask-unsupported and zero in all stored samples"

@@ -45,6 +45,15 @@ def test_read_only_documented_candidate_catalogue():
     assert firmware.definitions[:len(newer.definitions)] == newer.definitions
 
 
+def test_candidate5_adds_only_the_ct_ratio_definition():
+    candidate4 = load_auxiliary(CATALOGUE.with_name("sofar_g3_aux_122_candidate4.toml"))
+    candidate5 = load_auxiliary(CATALOGUE.with_name("sofar_g3_aux_122_candidate5.toml"))
+    assert candidate5.version != candidate4.version
+    assert candidate5.definitions[:len(candidate4.definitions)] == candidate4.definitions
+    assert {d.id for d in candidate5.definitions} - {
+        d.id for d in candidate4.definitions} == {"ct_ratio"}
+
+
 def test_unknown_enum_and_revision_dependent_values_remain_numeric():
     defs = definitions()
     assert decode_auxiliary(defs["unbalanced_support"], [0])["interpretation"] == "disabled"

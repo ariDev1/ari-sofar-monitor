@@ -1,4 +1,4 @@
-# Capability-mask semantics (v0.4.1)
+# Capability-mask semantics (v0.4.2)
 
 The inverter answers every address in a bulk read, usually with zeros for
 registers it does not implement. Each 64-address block therefore opens with a
@@ -65,6 +65,32 @@ wrong.
   establishing correctness. Required evidence: a same-point independent
   comparison during steady unbalanced load, showing per-phase magnitudes and
   phase assignment within the register quantization.
+
+## v0.4.2 additions
+
+* The battery-configuration mask (`0x1040`, `0x0000000407FFFFFF`) declares
+  `0x1060` clear (bit 32). `0x1060` nevertheless answered `1` on ARI and `0` on
+  Labor; this is the third confirmed contradiction. It is stored as a reviewed
+  read-only exception and the mask declaration is preserved.
+* `0x1062` (CT ratio, bit 34) is declared supported and answered `40` on both.
+* The upper mask word is `0x0000` on both devices, so `0x04B0–0x04BF` are all
+  declared unsupported. Every stored word in `0x04B0–0x04BC` is zero; `0x04BD`
+  is a constant `0xFC18`/`0xFC19` despite the clear bit.
+* Mask bits are not rewritten. A clear bit remains a declaration, not proof
+  that no information exists; a nonzero word remains evidence, not a validated
+  measurement.
+
+## v0.4.2 Labor phase-power policy
+
+The Labor per-phase active-power words remain **visible as reported values** in
+the AC matrix and raw evidence, but mask-declared unsupported inputs are still
+excluded from calculated PF*, nonactive power, ΣP/ΔP and energy integration.
+No provisional calculation category was enabled: the arithmetic consistency is
+strong (phase sum within ±20 W of the reported total over thousands of cycles),
+but there is no independent validation of scale, phase assignment or sign. This
+keeps diagnostic visibility separate from calculation eligibility and is
+reversible by a documented policy change with regression tests if such
+validation arrives.
 
 ## Current policy
 

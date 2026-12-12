@@ -46,6 +46,8 @@ does not imply correctness.
 | `0x9040` pack mask, `0x9044` served pack, `0x9072–0x9074` | Read-verified; one pack, ARI Ah consistent | Read-verified; one pack, remaining > full (unresolved) |
 | `0x1048–0x1052` battery configuration | Read-verified; 200 Ah / 450 V profile contradicts installation | Read-verified; same profile, different max currents |
 | `0x0696`/`0x069A` lifetime counters | Read-verified 3.0 / 0.6 kWh | Read-verified 1326.2 / 360.8 kWh |
+| `0x1060` PCC sample mode / `0x1062` CT ratio | Read-verified: mode 1 (power meter), ratio 40; mask bit for `0x1060` clear (reviewed exception) | Read-verified: mode 0 (not used), ratio 40 |
+| `0x04B0–0x04BC` grid/CT words | Mask-unsupported; `0x0000` in every stored sample | Mask-unsupported; `0x0000` in every stored sample |
 | `0x06C0` internal mask, `0x06CC` DC bus | Mask read; DC bus read-verified | Mask read-verified; `0x06ED` is mask-declared unsupported (no request) |
 | `0x0680` energy mask, `0x068C–0x0698` daily counters | Read-verified | Read-verified |
 | `0x06ED` rated power | Unsupported by mask, not requested | Mask not acquired, not requested |
@@ -53,7 +55,7 @@ does not imply correctness.
 | `0x104D/104E` battery DoD/EoD | Read-verified | Read-verified |
 | `0x1060` PCC sample source | Unsupported by mask, not requested | Unsupported by mask, not requested |
 | `0x1100–0x1110` remote control and energy mode | Read-verified | Read-verified |
-| BMS pack block `0x9040+` | Documented candidate; multiplexed, not read | Documented candidate; multiplexed, not read |
+| BMS pack block `0x9040+` | Read-verified: served pack only, no selector write | Read-verified: served pack only; remaining > full (unresolved) |
 
 The two devices share identical general, system-information, energy-statistics,
 internal (device_1 measured), remote-control and battery-configuration masks.

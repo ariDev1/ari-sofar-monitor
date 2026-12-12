@@ -1,4 +1,4 @@
-# Prioritized, bounded acquisition plan (v0.4.1)
+# Prioritized, bounded acquisition plan (v0.4.2)
 
 Everything below is read-only (FC03 only). Priority 1, the reviewed portions of
 priority 2, and priority 3/3b were **executed on 2026-12-12** with
@@ -91,6 +91,17 @@ These identify one served pack, not all packs. Per-pack cell data still
 requires the `0x9020` selector write and remains excluded. The pack block is
 multiplexed: only the currently served pack is visible, and values are not
 combined when the served identifier changes.
+
+## Priority 3c — PCC source configuration — **executed in v0.4.2**
+
+| Step | Address | Count | Document | Result |
+|---|---|---|---|---|
+| 3c-i | `0x1060` | 1 | V1.22 row 560 PCCSampleMode | ARI `1` (power meter), Labor `0` (not used); mask bit clear (reviewed exception) |
+| 3c-ii | `0x1062` | 1 | V1.22 row 562 CT_rate | `40` on both; mask-supported |
+
+No meter manufacturer/model/address/status register exists in the inspected
+protocols, so no further meter-identity request is proposed. The mode is a
+configuration value, not proof that a meter is communicating.
 
 ## Priority 4 — not proposed
 

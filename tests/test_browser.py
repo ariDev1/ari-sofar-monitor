@@ -1134,3 +1134,46 @@ def test_ac_bars_pause_animation_when_tab_hidden(browser_service):
         assert result["visibleScheduled"] >= 1
         assert result["stale"] == "false"
         browser.close()
+
+
+def test_browser_pcc_source_note_and_battery_direction(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page()
+        page.goto(browser_service)
+        page.locator("#history-count").get_by_text("8", exact=True).wait_for()
+        result = page.evaluate("""async () => {
+          const measurements = await import('/static/js/measurements.js');
+          const snapshot = await (await fetch(
+            '/api/v1/devices/synthetic_a/latest')).json();
+          const device = {id: 'synthetic_a', pcc_source: {
+            mode: 1, label: 'power meter', register: 0x1060,
+            observed_at: '2026-12-12T17:00:00+00:00', snapshot_id: 's',
+            ct_ratio: 40, note: 'configuration, not identity'}};
+          measurements.renderMeasurements(snapshot, device, {fresh: true});
+          const note = document.querySelector(
+            '.ac-matrix[data-location=pcc] .matrix-note').textContent;
+          const noteTitle = document.querySelector(
+            '.ac-matrix[data-location=pcc] .matrix-note').title;
+          const power = snapshot.measurements.find(
+            m => m.name === 'battery1_power');
+          const direction = () => document.querySelector(
+            '[data-derived=direction] strong').textContent;
+          power.value = 500;
+          measurements.renderMeasurements(snapshot, device, {fresh: true});
+          const charging = direction();
+          power.value = -500;
+          measurements.renderMeasurements(snapshot, device, {fresh: true});
+          const discharging = direction();
+          power.value = 0;
+          measurements.renderMeasurements(snapshot, device, {fresh: true});
+          const idle = direction();
+          return {note, noteTitle, charging, discharging, idle};
+        }""")
+        assert result["note"] == "PCC source: power meter · PCC voltage not identified"
+        assert "CT ratio 40" in result["noteTitle"]
+        assert result["charging"] == "Charging"
+        assert result["discharging"] == "Discharging"
+        assert result["idle"] == "Idle"
+        browser.close()

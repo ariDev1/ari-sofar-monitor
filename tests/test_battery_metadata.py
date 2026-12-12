@@ -298,3 +298,33 @@ def test_ascii_definition_accepts_trailing_nul_padding_only():
             pass
         else:
             raise AssertionError("non-printable ASCII must stay unresolved")
+
+
+def test_pcc_source_evidence_exposes_sample_mode_and_ct_ratio(tmp_path):
+    store = Store(tmp_path / "pcc.sqlite")
+    try:
+        at = NOW.isoformat()
+        snapshot = "pcc-source"
+        store.begin_auxiliary(snapshot, DEVICE.id, "bounded_research", at,
+                              "sofar_g3_aux_122_research", "0.4.1-candidate5", "test")
+        for name, address, value, unit, interpretation in (
+            ("config_battery_mask", 0x1040, "0x0000000407FFFFFF", "bitmask", None),
+            ("pcc_measurement_source_mode", 0x1060, 1, "mode", "meter"),
+            ("ct_ratio", 0x1062, 40, "ratio", None),
+        ):
+            block = store.add_auxiliary_block(snapshot, name, BlockResult(
+                name, address, 1, NOW, NOW, 1, (1,), "success"))
+            store.add_auxiliary_value(block, value, unit, interpretation,
+                                      "documented_unverified", "test", "test")
+        store.finish_auxiliary(snapshot, at)
+        evidence = EvidenceQueries(store.path).pcc_source_evidence(DEVICE.id)
+        payload = _metadata(DEVICE, discovery(), None, None, evidence)
+        source = payload["pcc_source"]
+        assert source["mode"] == 1 and source["label"] == "power meter"
+        assert source["register"] == 0x1060
+        assert source["ct_ratio"] == 40 and source["ct_ratio_register"] == 0x1062
+        assert source["snapshot_id"] == snapshot
+        assert "not a meter identity" in source["note"]
+        assert _metadata(DEVICE, discovery(), None, None, None)["pcc_source"] is None
+    finally:
+        store.close()
