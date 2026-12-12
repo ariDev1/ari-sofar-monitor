@@ -116,7 +116,9 @@ export function resetHistory(deviceId, definitions = []) {
   renderPlot();
 }
 function updateControls() {
-  element("history-location").disabled = state.group !== "ac";
+  const location = element("history-location");
+  location.hidden = state.group !== "ac";
+  location.disabled = state.group !== "ac";
   const fields = element("history-fields");
   fields.replaceChildren();
   for (const field of FIELDS[state.group]) {
@@ -383,15 +385,17 @@ export async function select(item, pin = true) {
     state.group === "pv" ? {l1: "PV1", l2: "PV2", l3: "—", total: "Total"}[phase] :
       phase.toUpperCase();
   add("Timestamp (UTC)", pinned.response_received_at);
-  add("Measurement", `${domainName} · ${phaseName(pinned.phase)} ${state.field}(t) · ${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`);
-  for (const phase of PHASES) {
-    if (state.group === "battery" && phase !== "total") continue;
-    if (phaseName(phase) === "—") continue;
-    const channel = channelFor(state.group, state.location, state.field, phase);
-    const row = byName.get(channel);
-    const value = channel === pinned.series_id && pinned.calculated ? pinned : row;
-    add(phaseName(phase), value ? `${formatValue(value.value, channel, value.unit)} ${value.unit}` : "—",
-      COLORS[phase]);
+  const phasePrefix = state.group === "battery" ? "" : `${phaseName(pinned.phase)} `;
+  add("Measurement", `${domainName} · ${phasePrefix}${state.field}(t) · ${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`);
+  if (state.group !== "battery") {
+    for (const phase of PHASES) {
+      if (phaseName(phase) === "—") continue;
+      const channel = channelFor(state.group, state.location, state.field, phase);
+      const row = byName.get(channel);
+      const value = channel === pinned.series_id && pinned.calculated ? pinned : row;
+      add(phaseName(phase), value ? `${formatValue(value.value, channel, value.unit)} ${value.unit}` : "—",
+        COLORS[phase]);
+    }
   }
   add("Measurement point", state.group === "battery" ? "Battery (inverter-reported)" :
     state.group === "pv" ? "DC input (inverter-reported)" :

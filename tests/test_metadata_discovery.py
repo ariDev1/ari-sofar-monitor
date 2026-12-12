@@ -102,6 +102,7 @@ def test_bms_discovery_reads_mask_first_then_supported_items(tmp_path):
         summary = EvidenceQueries(database).latest_metadata(DEVICE.id)
         assert summary["values"]["bms_manufacturer"]["value"] == "SOFAR   "
         assert summary["values"]["bms_version"]["value"] == 7
+        assert summary["values"]["bms_version"]["raw_words"] == [7]
         assert summary["values"]["bms_pack_layout"]["value"] == 0x0104
         assert summary["values"]["bms_pack_layout"]["register"] == 0x900D
         assert summary["values"]["bms_alarms"]["value"] == 1

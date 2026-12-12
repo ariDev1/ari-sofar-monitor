@@ -273,6 +273,19 @@ def test_browser_scientific_controls_formatting_and_stable_selection(browser_ser
         browser.close()
 
 
+def test_browser_version_comes_from_the_running_backend(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page()
+        page.goto(browser_service)
+        version = page.evaluate(
+            "async () => (await (await fetch('/api/v1/version')).json()).version")
+        page.locator("#app-version").get_by_text(f"v{version}", exact=True).wait_for()
+        assert "v0.3.8" not in page.content()
+        browser.close()
+
+
 def test_browser_engineering_formatting_preserves_source_number(browser_service):
     playwright = pytest.importorskip("playwright.sync_api")
     with playwright.sync_playwright() as tool:
@@ -623,17 +636,27 @@ def test_browser_phase_groups_and_responsive_rows(browser_service):
         assert page.locator("#pv-measurements [data-derived=pv] .label").inner_text() == "Total DC input power*"
         assert page.locator("#battery-measurements .phase-group").count() == 2
         assert page.locator("#battery-measurements [data-derived=capacity] .label").inner_text() == (
-            "Battery capacity · local reference")
+            "Nominal capacity*")
+        assert page.locator("#battery-measurements .soc-indicator").count() == 1
         assert "positive" not in (page.locator("#battery-measurements [data-derived=capacity] strong")
                                   .get_attribute("class") or "")
+        assert page.locator("#battery-measurements [data-derived=capacity] strong").inner_text() == "—"
         capacity = page.evaluate("""async () => {
           const {renderMeasurements} = await import('/static/js/measurements.js');
           renderMeasurements(null, {battery_capacity_kwh: 10.24,
             battery_capacity_source: 'structured_config'});
+          const reference = document.querySelector('.battery-info').textContent;
+          renderMeasurements(null, {battery_capacity_inferred: {
+            nominal_kwh: 10.24, derivation: '2 groups × 1 pack × 5.12 kWh',
+            limitations: 'nominal, not usable', sources: ['datasheet']}});
           const value = document.querySelector('#battery-measurements [data-derived=capacity] strong');
-          return [value.textContent, value.className];
+          return {reference, value: value.textContent, unit: value.textContent,
+                  classes: value.parentElement.className,
+                  label: document.querySelector('#battery-measurements [data-derived=capacity] .unit').textContent};
         }""")
-        assert capacity == ["10.24", ""]
+        assert "10.24 kWh" in capacity["reference"]
+        assert capacity["value"] == "10.24" and capacity["label"] == "kWh"
+        assert "provisional" in capacity["classes"]
         assert page.locator("[data-phase=total] [data-channel=inverter_reactive_power_total]").count() == 1
         assert page.locator("#phase-sums").get_by_text("ΣQ INV*").count() == 1
         assert page.locator("#phase-sums").get_by_text("ΣQ INV*").locator("strong").inner_text() == "—"

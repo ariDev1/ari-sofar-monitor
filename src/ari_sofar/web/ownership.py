@@ -10,12 +10,49 @@ class ServiceOwnershipError(RuntimeError):
     """Another local acquisition owner holds the physical logger."""
 
 
-def _lock_file(device):
+def _lock_path(device):
     channel = (device.address, device.port, device.logger_serial)
     name = hashlib.sha256(repr(channel).encode()).hexdigest()
     directory = Path(tempfile.gettempdir()) / "ari-sofar-monitor-service"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return os.open(directory / (name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    return directory / (name + ".lock")
+
+
+def _lock_file(device):
+    return os.open(_lock_path(device), os.O_CREAT | os.O_RDWR, 0o600)
+
+
+def owning_process(device):
+    """Best-effort local owner of the channel lock, from /proc file descriptors.
+
+    This names a process on the same host only. It is not cross-workstation
+    ownership and it never terminates or unlocks anything.
+    """
+    target = str(_lock_path(device))
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            descriptors = list((entry / "fd").iterdir())
+        except OSError:
+            continue
+        for descriptor in descriptors:
+            try:
+                if os.readlink(descriptor) != target:
+                    continue
+            except OSError:
+                continue
+            try:
+                command = (entry / "cmdline").read_bytes().replace(
+                    b"\0", b" ").decode("utf-8", "replace").strip()
+            except OSError:
+                command = ""
+            return {"pid": int(entry.name), "command": command[:300]}
+    return None
 
 
 def service_active(device):
@@ -41,8 +78,12 @@ class ServiceOwnership:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as exc:
                     os.close(fd)
-                    raise ServiceOwnershipError(
-                        f"{device.id}: local acquisition service or CLI already owns this channel") from exc
+                    owner = owning_process(device)
+                    detail = (f"{device.id}: local acquisition service or CLI "
+                              "already owns this channel")
+                    if owner:
+                        detail += f" (pid {owner['pid']}: {owner['command']})"
+                    raise ServiceOwnershipError(detail) from exc
                 except BaseException:
                     os.close(fd)
                     raise

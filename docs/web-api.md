@@ -4,6 +4,7 @@ The aiohttp service listens on `127.0.0.1:8788` by default. All response evidenc
 
 | Route | Purpose |
 |---|---|
+| `/api/v1/version` | The running backend version, the only value the frontend displays in the header |
 | `/api/v1/devices` | Sanitized registry, invalid-device reports, worker identities; completed discovery observations carry independent source/timestamps, stale flag and masked serial agreement |
 | `/api/v1/devices/{device_id}/latest` | Latest **completed** cycle, its independently timed blocks, decoded rows and separately calculated values |
 | `/api/v1/devices/{device_id}/history?channel=...&start=...&end=...&limit=...&cursor=...` | Exact persisted observations; 1–1,000 per page, stable measurement-ID cursor |
@@ -28,5 +29,7 @@ Use timezone-qualified ISO-8601 timestamps (UTC recommended). The default interv
 `/api/v1/devices` reports `battery_capacity_kwh`/`battery_capacity_source` only for a locally configured reference. A separate `battery_capacity_inferred` object appears only when the equipment-reported BMS module string and pack layout match a documented module profile; it names the method (`calculated_from_module_profile`), module count, per-module nominal energy, sources and limitations, and never replaces the configured reference. `discovery.values` may include mask-supported BMS/battery observations (manufacturer string, BMS version, cell type, pack layout, alarm words, cycle count, total SOC/SOH) with register, timestamp, catalogue/decoder identity and unverified semantics.
 
 The registry endpoint omits logger and inverter serials. New device-metadata snapshot HTTP responses redact serial original words and decoded value; older research snapshots may still contain locally read serials, as may explicit JSON exports. Treat snapshot exports and screenshots as private. Historical raw-register mapping is shown only when the block's catalogue identity matches the currently assigned catalogue; stored historical decoded rows remain visible independently when identities differ. **HTTP endpoints still expose private measurement data and network addresses**; do not bind publicly. Non-loopback binding requires `ARI_SOFAR_WEB_TOKEN`, used as HTTP Basic password. Basic over HTTP is unencrypted: use only trusted networks or a secure tunnel. Same-origin checks, unexpected Host rejection on explicit binds, and whitelisted packaged static paths limit browser cross-origin and path access. No CORS permission is granted.
+
+Every response carries `Cache-Control: no-store`, including the packaged frontend, so an application update cannot be masked by an older cached bundle. `pyproject.toml` is the single version source; `/api/v1/version` reads the installed package metadata.
 
 Query read connections use SQLite `mode=ro`; the service initializes/migrates the database before workers start. Schema v5 adds `measurements_history(device_id,name,response_received_at,measurement_id)` and `measurements_cycle(cycle_id,measurement_id)`. Historical query limits and energy density limits prevent unbounded browser reads. Exports intentionally stream the requested interval in bounded batches.

@@ -43,8 +43,13 @@
 .battery-info { margin: 5px 0 0 14px; display: grid; gap: 3px; font: .60rem var(--mono); }
 .battery-info div { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 8px; line-height: 1.45; }
 .battery-info span { overflow-wrap: anywhere; }
-.battery-info strong { font-weight: 500; text-align: right; color: var(--text); white-space: nowrap; }
+.battery-info strong { font-weight: 500; text-align: right; color: var(--text); overflow-wrap: anywhere; }
 .battery-info p { margin: 4px 0 0; grid-column: 1 / -1; }
+.soc-indicator { grid-column: 1 / -1; height: 5px; margin-top: 4px; border: 1px solid var(--border); border-radius: 2px; background: #0e141b; overflow: hidden; }
+.soc-fill { height: 100%; width: 0; background: var(--accent); transition: width .3s ease; }
+.battery-diagnostics { margin: 6px 0 0 14px; font: .58rem var(--mono); }
+.battery-diagnostics summary { color: var(--accent); cursor: pointer; }
+.battery-diagnostics div { margin-top: 3px; overflow-wrap: anywhere; }
 .evidence-card { margin-bottom: 7px; border: 1px solid var(--border); background: #0e141b; padding: 7px; }
 .evidence-card h3 { margin-bottom: 6px; color: var(--accent); font: 800 .66rem var(--mono); }
 .evidence-card dl, #sample-details { display: grid; grid-template-columns: minmax(125px, 1fr) minmax(0, 2fr); gap: 1px; margin: 0; background: var(--border); }

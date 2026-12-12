@@ -60,53 +60,129 @@ function setRow(element, m) {
     m.capability_status === "unknown")));
   element.querySelector(".unit").textContent = m?.unit === "1" ? "" : m?.unit || "";
 }
-const batteryInformation = [
-  ["battery_cycle_count", "Charge cycles · inverter"],
-  ["battery_capacity_total", "Total SOC · inverter"],
-  ["battery_soh_total", "Total SOH · inverter"],
-  ["battery_string_count", "Battery strings reported"],
-  ["bms_manufacturer", "BMS manufacturer"],
-  ["bms_version", "BMS version · raw"],
-  ["bms_cell_type", "Cell type · raw"],
-  ["bms_pack_layout", "Pack layout · raw"],
-  ["bms_alarms", "BMS alarm words"],
-];
+function setDerivedRow(row, value, unit, title, provisional = false) {
+  if (!row) return;
+  const strong = row.querySelector("strong");
+  strong.textContent = value == null ? "—" : value;
+  strong.title = title || "";
+  row.querySelector(".unit").textContent = unit || "";
+  row.classList.toggle("provisional", Boolean(provisional));
+}
+const UNIT_SUFFIXES = new Set(["text", "raw", "bitmask", "count", "cycle"]);
+export const displayUnit = unit => !unit || unit === "1" || UNIT_SUFFIXES.has(unit) ? "" : unit;
+export const hexWord = (value, width = 4) => `0x${Number(value).toString(16)
+  .toUpperCase().padStart(width, "0")}`;
+export function setBitList(value, width = 32) {
+  const bits = [];
+  for (let bit = 0; bit < width; bit += 1)
+    if ((Number(value) >> bit) & 1) bits.push(bit);
+  return bits;
+}
+function observationText(observation, {empty = "Not acquired"} = {}) {
+  if (!observation) return empty;
+  return `${observation.value}${displayUnit(observation.unit) ? ` ${displayUnit(observation.unit)}` : ""}${
+    observation.stale ? " · older observation" : ""}`;
+}
+function provenance(observation) {
+  if (!observation) return "";
+  return `${observation.observed_at} · ${hexWord(observation.register)} · ${
+    observation.catalogue_id}@${observation.catalogue_version} · ${observation.decoder_version} · ${
+    observation.validation_status}`;
+}
+export function packLayoutText(value) {
+  const layout = Number(value);
+  if (!Number.isInteger(layout) || layout < 0 || layout > 0xFFFF)
+    return {value: "Unresolved", detail: `original value ${JSON.stringify(value)}`};
+  const groups = (layout >> 8) & 0xFF, packs = layout & 0xFF;
+  if (!groups || !packs)
+    return {value: `Unresolved ${hexWord(layout)}`, detail: "a zero group/pack field cannot describe a tower"};
+  return {value: `${groups} group${groups === 1 ? "" : "s"} × ${packs} pack${packs === 1 ? "" : "s"} (${hexWord(layout)})`,
+          detail: "documented byte layout, provisional decoding"};
+}
 export function renderBatteryInfo(target, device) {
   if (!target) return;
   target.replaceChildren();
   const values = device?.discovery?.values || {};
-  for (const [key, label] of batteryInformation) {
-    const observation = values[key];
+  const inferred = device?.battery_capacity_inferred;
+  const rows = [];
+  const add = (label, text, title) => rows.push([label, text, title]);
+  add("Battery identification",
+    values.bms_manufacturer ? String(values.bms_manufacturer.value).trim() : "Not acquired",
+    values.bms_manufacturer ?
+      `${provenance(values.bms_manufacturer)} · provisionally decoded module string; manufacturer semantics not established` :
+      "No equipment module string acquired");
+  add("BMS version code",
+    values.bms_version ? `Code ${values.bms_version.value}` : "Not acquired",
+    values.bms_version ? `${provenance(values.bms_version)} · version encoding unresolved` :
+      "No BMS version acquired");
+  add("Cell type",
+    values.bms_cell_type ? "Unresolved" : "Not acquired",
+    values.bms_cell_type ?
+      `${provenance(values.bms_cell_type)} · original code ${values.bms_cell_type.value}; code table not established` :
+      "No cell-type code acquired");
+  if (values.bms_pack_layout) {
+    const layout = packLayoutText(values.bms_pack_layout.value);
+    add("Pack layout", layout.value, `${provenance(values.bms_pack_layout)} · ${layout.detail}`);
+  } else add("Pack layout", "Not acquired", "No pack layout acquired");
+  if (values.bms_alarms) {
+    const bits = setBitList(values.bms_alarms.value);
+    add("BMS status words",
+      `${hexWord(values.bms_alarms.value, 8)} · ${bits.length ? `bit${bits.length === 1 ? "" : "s"} ${bits.join(", ")} set` : "no set bits"}`,
+      `${provenance(values.bms_alarms)} · bit meanings unresolved; a set bit is not a confirmed fault and zero is not alarm-free`);
+  } else add("BMS status words", "Not acquired", "No BMS status words acquired");
+  add("Charge cycles", values.battery_cycle_count ?
+    `${values.battery_cycle_count.value}` : "Not acquired",
+    values.battery_cycle_count ? `${provenance(values.battery_cycle_count)} · interpretation provisional` :
+      "No cycle count acquired");
+  add("Total SOC", values.battery_capacity_total ?
+    `${values.battery_capacity_total.value} %` : "Not acquired", provenance(values.battery_capacity_total));
+  add("Total SOH", values.battery_soh_total ?
+    `${values.battery_soh_total.value} %` : "Not acquired", provenance(values.battery_soh_total));
+  if (values.battery_string_count)
+    add("Battery strings reported", `${values.battery_string_count.value}`,
+        provenance(values.battery_string_count));
+  add("Capacity · local reference",
+    device?.battery_capacity_kwh != null ? `${device.battery_capacity_kwh} kWh` : "Not configured",
+    device?.battery_capacity_kwh != null ?
+      "Locally configured reference, not measured and not an acquired register" :
+      "No local reference configured");
+  for (const [label, text, title] of rows) {
     const row = document.createElement("div");
     const name = document.createElement("span");
     name.textContent = label;
     const value = document.createElement("strong");
-    value.textContent = observation ?
-      `${observation.value}${observation.unit ? ` ${observation.unit}` : ""}${observation.stale ? " · older observation" : ""}` :
-      "Not acquired";
-    if (observation) value.title =
-      `${observation.observed_at} · 0x${observation.register.toString(16).toUpperCase()} · ${observation.validation_status} · ${observation.source}`;
-    row.append(name, value);
-    target.append(row);
-  }
-  const inferred = device?.battery_capacity_inferred;
-  if (inferred) {
-    const row = document.createElement("div");
-    const name = document.createElement("span");
-    name.textContent = "Nominal energy · calculated candidate";
-    const value = document.createElement("strong");
-    value.textContent = `${inferred.nominal_kwh} kWh`;
-    value.title = `${inferred.derivation} · ${inferred.limitations} · ${inferred.sources.join("; ")}`;
+    value.textContent = text;
+    if (title) value.title = title;
     row.append(name, value);
     target.append(row);
   }
   const note = document.createElement("p");
   note.className = "muted";
   note.textContent = (inferred ?
-    "Calculated from the equipment-reported module name and pack layout plus the manufacturer's per-module nominal energy; not a device-reported nominal-capacity register, and not usable capacity. " :
-    "Nominal and usable battery capacity in kWh: not established from a validated device register. ") +
-    "BMS values are equipment-reported candidates, not independently validated.";
+    "Calculated nominal energy = equipment-reported module type and pack layout × the manufacturer's per-module nominal energy. It is a documented candidate, not an acquired capacity register and not usable energy. " :
+    "Nominal and usable energy are not established from a validated device register. ") +
+    "Dynamically displayed BMS values are equipment-reported candidates, not independently validated.";
   target.append(note);
+  const diagnostics = document.createElement("details");
+  diagnostics.className = "battery-diagnostics";
+  const summary = document.createElement("summary");
+  summary.textContent = "Register diagnostics";
+  diagnostics.append(summary);
+  const keys = Object.keys(values).filter(key => /^(bms_|battery_)/.test(key));
+  if (!keys.length) {
+    const line = document.createElement("div");
+    line.textContent = "No equipment metadata acquired.";
+    diagnostics.append(line);
+  }
+  for (const key of keys) {
+    const observation = values[key];
+    const line = document.createElement("div");
+    line.textContent = `${key} · ${hexWord(observation.register)} · ${observation.observed_at} · ` +
+      `${observation.catalogue_id}@${observation.catalogue_version} · ${observation.decoder_version} · ` +
+      `words ${JSON.stringify(observation.raw_words)} · ${observation.validation_status}`;
+    diagnostics.append(line);
+  }
+  target.append(diagnostics);
 }
 export function renderMeasurements(snapshot, device = null) {
   const map = byName(snapshot);
@@ -169,10 +245,20 @@ export function renderMeasurements(snapshot, device = null) {
   const battery = document.getElementById("battery-measurements");
   if (!battery.childElementCount) {
     const electrical = createGroup("Electrical", batteryElectrical);
-    const row = createRow("Battery capacity · local reference", "configured_capacity");
-    row.dataset.derived = "capacity";
-    electrical.append(row);
-    battery.append(electrical, createGroup("Battery status", batteryStatus));
+    const capacity = createRow("Nominal capacity*", "calculated_capacity");
+    capacity.dataset.derived = "capacity";
+    capacity.classList.add("derived");
+    capacity.querySelector(".label").title =
+      "Calculated from equipment-reported module identity and pack layout; not a measured register";
+    const identification = createRow("Battery identification", "battery_identification");
+    identification.dataset.derived = "identification";
+    electrical.append(capacity, identification);
+    const soc = document.createElement("div");
+    soc.className = "soc-indicator";
+    soc.dataset.derived = "soc";
+    const fill = document.createElement("div");
+    fill.className = "soc-fill";
+    soc.append(fill);
     const details = document.createElement("details");
     details.className = "battery-details";
     const summary = document.createElement("summary");
@@ -180,14 +266,32 @@ export function renderMeasurements(snapshot, device = null) {
     const info = document.createElement("div");
     info.className = "battery-info muted";
     details.append(summary, info);
-    battery.append(details);
+    battery.append(electrical, createGroup("Battery status", batteryStatus), soc, details);
   }
   for (const row of battery.querySelectorAll("[data-channel]:not([data-derived])"))
     setRow(row, map.get(row.dataset.channel));
-  setRow(battery.querySelector("[data-derived=capacity]"), device?.battery_capacity_kwh != null
-    ? {value: device.battery_capacity_kwh, unit: "kWh",
-       semantic_status: "Locally configured reference, not measured",
-       sign_status: "not_applicable"} : null);
+  const inferred = device?.battery_capacity_inferred;
+  setDerivedRow(battery.querySelector("[data-derived=capacity]"),
+    inferred ? inferred.nominal_kwh : "—", inferred ? "kWh" : "",
+    inferred ?
+      `Calculated documented candidate · ${inferred.derivation} · ${inferred.limitations} · ${inferred.sources.join("; ")}` :
+      "No validated nominal-capacity register; an optional local reference is listed in Battery information",
+    Boolean(inferred));
+  const identification = device?.discovery?.values?.bms_manufacturer;
+  setDerivedRow(battery.querySelector("[data-derived=identification]"),
+    identification ? String(identification.value).trim() : "—", "",
+    identification ? `${provenance(identification)} · provisionally decoded module string; manufacturer semantics not established` :
+      "No equipment module string acquired", Boolean(identification));
+  const socMeasurement = map.get("battery1_soc");
+  const socValue = socMeasurement && Number.isFinite(Number(socMeasurement.value)) ?
+    Math.max(0, Math.min(100, Number(socMeasurement.value))) : null;
+  const socIndicator = battery.querySelector(".soc-indicator");
+  socIndicator.querySelector(".soc-fill").style.width = socValue == null ? "0" : `${socValue}%`;
+  socIndicator.setAttribute("role", "img");
+  socIndicator.setAttribute("aria-label", socValue == null ?
+    "State of charge unavailable" : `State of charge ${socValue} percent`);
+  socIndicator.title = socValue == null ? "SOC unavailable" :
+    `${socValue} % · inverter-reported · ${socMeasurement.response_received_at}`;
   renderBatteryInfo(battery.querySelector(".battery-info"), device);
   const derived = snapshot?.derived || {};
   const sums = document.getElementById("phase-sums");

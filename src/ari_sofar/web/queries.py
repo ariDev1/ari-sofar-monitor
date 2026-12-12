@@ -236,6 +236,7 @@ class EvidenceQueries:
                 WHERE device_id=? AND kind='device_metadata'
                 ORDER BY started_at DESC LIMIT 1""", (device_id,)).fetchone()
             rows = db.execute("""SELECT b.parameter_id,b.start_address,b.response_received_at,
+                b.raw_words_json,
                 v.value_json,v.unit,v.semantic_status,v.definition_source,v.decoder_version,
                 s.catalogue_id,s.catalogue_version FROM auxiliary_blocks b
                 JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id
@@ -263,6 +264,8 @@ class EvidenceQueries:
                     "validation_status": row["semantic_status"],
                     "observed_at": row["response_received_at"],
                     "register": row["start_address"],
+                    "raw_words": (json.loads(row["raw_words_json"])
+                                  if row["raw_words_json"] is not None else None),
                     "definition_source": row["definition_source"],
                     "decoder_version": row["decoder_version"],
                     "catalogue_id": row["catalogue_id"],

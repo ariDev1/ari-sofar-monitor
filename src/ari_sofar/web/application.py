@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 
 from aiohttp import web, WSMsgType
@@ -20,7 +21,7 @@ from ari_sofar.devices import load_settings
 from ari_sofar.auxiliary import load_auxiliary
 from ari_sofar.metadata_discovery import MetadataDiscovery
 from ari_sofar.storage import Store
-from .ownership import ServiceOwnership
+from .ownership import ServiceOwnership, ServiceOwnershipError
 from .keys import RUNTIME, ACCESS_TOKEN, BIND_HOST
 from .queries import EvidenceQueries
 from .routes import register_routes
@@ -140,6 +141,8 @@ def create_app(settings, catalogues, database, *, start_workers=True,
     app[BIND_HOST] = bind_host
 
     async def index(request):
+        # local_security sets Cache-Control: no-store on every response, so an
+        # updated frontend cannot be served from an older cached bundle.
         return web.FileResponse(FRONTEND / "index.html")
 
     async def static(request):
@@ -228,8 +231,24 @@ def main(argv=None):
                 print(f"{device.id}: configuration error: {exc}", flush=True)
     if not catalogues:
         parser.error("no valid enabled and configured devices")
-    print(f"ARI SOFAR Monitor v{__version__}: http://{args.host}:{args.port}/ "
-          f"({len(catalogues)} independent workers)", flush=True)
-    web.run_app(create_app(settings, catalogues, settings.database, access_token=token,
-                           bind_host=args.host, metadata_catalogues=metadata_catalogues),
-                host=args.host, port=args.port, print=None, handle_signals=True)
+
+    def announce(_aiohttp_banner):
+        # Called only after ownership and server binding have succeeded.
+        print(f"ARI SOFAR Monitor v{__version__}: http://{args.host}:{args.port}/ "
+              f"({len(catalogues)} independent workers)", flush=True)
+
+    try:
+        web.run_app(create_app(settings, catalogues, settings.database, access_token=token,
+                               bind_host=args.host,
+                               metadata_catalogues=metadata_catalogues),
+                    host=args.host, port=args.port, print=announce,
+                    handle_signals=True)
+    except ServiceOwnershipError as exc:
+        print("ARI SOFAR Monitor: cannot start.", file=sys.stderr)
+        print(f"  {exc}", file=sys.stderr)
+        print("  Another local acquisition service already owns the logger. "
+              "Stop that process and retry.", file=sys.stderr)
+        print("  No process was terminated and no lock file was removed.",
+              file=sys.stderr)
+        return 2
+    return 0

@@ -1,4 +1,4 @@
-import {registry, latest, diagnostic, catalogue} from "./api.js";
+import {version, registry, latest, diagnostic, catalogue} from "./api.js";
 import {renderMeasurements} from "./measurements.js";
 import {renderQuadrant} from "./quadrant.js";
 import {refreshHistory, resetHistory, setupHistory, state as historyState} from "./history.js";
@@ -126,6 +126,14 @@ function showError(error) {
 async function init() {
   setupDrawers();
   setupHistory();
+  try {
+    const running = await version();
+    text("app-version", `v${running.version}`);
+  } catch (error) {
+    // Never display a guessed release number; the backend is authoritative.
+    text("app-version", "v—");
+    console.error(error);
+  }
   for (const name of ["pq-location", "show-l1", "show-l2", "show-l3", "show-total", "pq-scale"])
     document.getElementById(name).addEventListener("change", () => renderQuadrant(snapshot));
   document.getElementById("device-select").addEventListener("change", event => select(event.target.value).catch(showError));

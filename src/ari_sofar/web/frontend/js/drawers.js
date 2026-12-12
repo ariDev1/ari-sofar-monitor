@@ -1,5 +1,6 @@
 import {diagnostic, raw, catalogue, cycle, auxiliarySnapshots,
   auxiliarySnapshot, auxiliaryComparison, auxiliaryCounterIncrements} from "./api.js";
+import {displayUnit, hexWord, setBitList, packLayoutText} from "./measurements.js";
 let currentDevice = null, currentCycle = null, generation = 0, lastRaw = null;
 let comparisonMode = false, comparisonData = null, lastSettings = null;
 let deviceNames = new Map();
@@ -62,14 +63,14 @@ const identityLabels = {
   internal_measurement_mask: "Internal measurement mask",
 };
 const batteryLabels = {
-  bms_manufacturer: "BMS manufacturer",
-  bms_version: "BMS version · raw",
-  bms_cell_type: "Cell type · raw",
-  bms_pack_layout: "Pack layout · raw (high byte groups, low byte packs)",
-  bms_alarms: "BMS alarm words",
-  battery_cycle_count: "Charge cycles · inverter",
-  battery_capacity_total: "Total SOC · inverter",
-  battery_soh_total: "Total SOH · inverter",
+  bms_manufacturer: "Battery identification",
+  bms_version: "BMS version code",
+  bms_cell_type: "Cell type",
+  bms_pack_layout: "Pack layout",
+  bms_alarms: "BMS status words",
+  battery_cycle_count: "Charge cycles",
+  battery_capacity_total: "Total SOC",
+  battery_soh_total: "Total SOH",
   battery_string_count: "Battery strings reported",
 };
 const auxText = block => !block ? "Not acquired" :
@@ -233,7 +234,7 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     for (const [key, label] of Object.entries(identityLabels)) {
       const observation = values[key];
       acquired[label] = observation ?
-        `${observation.value} ${observation.unit || ""} · ${observation.stale ? "older observation" : "previous observation"} · definition not independently validated · ${observation.observed_at} · 0x${observation.register.toString(16).toUpperCase()}` :
+        `${observation.value}${displayUnit(observation.unit)} · ${observation.stale ? "older observation" : "previous observation"} · provisional · ${observation.observed_at} · ${hexWord(observation.register)}` :
         "Not acquired";
     }
     acquired["Inverter manufacturer"] = "Not acquired";
@@ -250,8 +251,24 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     const battery = {};
     for (const [key, label] of Object.entries(batteryLabels)) {
       const observation = values[key];
+      let shown = observation?.value, note = "";
+      if (observation) {
+        if (key === "bms_alarms") {
+          const bits = setBitList(shown);
+          shown = `${hexWord(shown, 8)} · ${bits.length ?
+            `bit${bits.length === 1 ? "" : "s"} ${bits.join(", ")} set` : "no set bits"}`;
+          note = "bit meanings unresolved";
+        } else if (key === "bms_pack_layout") {
+          const layout = packLayoutText(shown);
+          shown = layout.value; note = layout.detail;
+        } else if (key === "bms_cell_type") {
+          note = `original code ${shown}`; shown = "Unresolved";
+        } else if (key === "bms_version") {
+          shown = `Code ${shown}`; note = "encoding unresolved";
+        }
+      }
       battery[label] = observation ?
-        `${observation.value}${observation.unit ? ` ${observation.unit}` : ""} · ${observation.stale ? "older observation" : "previous observation"} · definition not independently validated · ${observation.observed_at} · 0x${observation.register.toString(16).toUpperCase()}` :
+        `${shown}${displayUnit(observation.unit)} · ${observation.stale ? "older observation" : "provisional"} · ${observation.observed_at} · ${hexWord(observation.register)}${note ? ` · ${note}` : ""}` :
         "Not acquired";
     }
     const capacity = currentDevice?.battery_capacity_inferred;

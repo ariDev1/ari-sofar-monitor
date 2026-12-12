@@ -5,6 +5,7 @@ async function get(path, signal) {
   return response.json();
 }
 const path = id => `/api/v1/devices/${encodeURIComponent(id)}`;
+export const version = () => get("/api/v1/version");
 export const registry = () => get("/api/v1/devices");
 export const latest = (id, signal) => get(`${path(id)}/latest`, signal);
 export const diagnostic = (id, signal) => get(`${path(id)}/diagnostics`, signal);

@@ -22,6 +22,31 @@ def test_unconfigured_device_fails_without_retry(tmp_path, capsys):
     assert "reachable logger address" in capsys.readouterr().err
 
 
+def test_serve_ownership_failure_is_concise_and_never_announces_success(
+        tmp_path, capsys, monkeypatch):
+    from ari_sofar.web.application import main as serve_main
+    from ari_sofar.web.ownership import ServiceOwnershipError
+    config = (ROOT / "config.example.toml").read_text().replace(
+        'database = "ari-sofar.sqlite"', f'database = "{tmp_path / "db.sqlite"}"')
+    config = config.replace('address = "SET_LOCALLY"', 'address = "192.0.2.19"')
+    path = tmp_path / "config.toml"
+    path.write_text(config)
+
+    def fail(*_args, **_kwargs):
+        raise ServiceOwnershipError(
+            "inverter_home: local acquisition service or CLI already owns this "
+            "channel (pid 123: synthetic owner)")
+
+    monkeypatch.setattr("ari_sofar.web.application.web.run_app", fail)
+    assert serve_main(["--config", str(path)]) == 2
+    captured = capsys.readouterr()
+    assert "cannot start" in captured.err
+    assert "inverter_home" in captured.err and "pid 123" in captured.err
+    assert "No process was terminated and no lock file was removed" in captured.err
+    assert "Traceback" not in captured.err
+    assert "ARI SOFAR Monitor v" not in captured.out
+
+
 def test_cli_acquisition_respects_local_service_owner(tmp_path, capsys, monkeypatch):
     from ari_sofar.devices import get_device, load_settings
     from ari_sofar.web.ownership import ServiceOwnership

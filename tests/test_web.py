@@ -19,7 +19,8 @@ from ari_sofar.web.application import create_app
 from ari_sofar.web.routes import _metadata
 from ari_sofar.web.queries import derived
 from ari_sofar.web.queries import EvidenceQueries
-from ari_sofar.web.ownership import ServiceOwnership, ServiceOwnershipError, service_active
+from ari_sofar.web.ownership import (ServiceOwnership, ServiceOwnershipError,
+                                     owning_process, service_active)
 from ari_sofar.web.keys import RUNTIME
 
 ROOT = Path(__file__).parents[1]
@@ -167,6 +168,30 @@ def fixture(tmp_path):
     store.close()
     settings = Settings(str(database), "", (DEVICE, OTHER))
     return settings, database
+
+
+def test_version_endpoint_matches_package_and_frontend_assets_revalidate(tmp_path):
+    import ari_sofar
+    import tomllib
+    settings, database = fixture(tmp_path)
+    project_version = tomllib.loads(
+        (ROOT / "pyproject.toml").read_text())["project"]["version"]
+    assert ari_sofar.__version__ == project_version
+
+    async def check():
+        async with TestClient(TestServer(create_app(settings, {DEVICE.id: CAT, OTHER.id: CAT},
+                                                    database, start_workers=False))) as client:
+            payload = await (await client.get("/api/v1/version")).json()
+            assert payload == {"version": ari_sofar.__version__, "api": "v1"}
+            index = await client.get("/")
+            html = await index.text()
+            assert 'id="app-version"' in html
+            assert "v0.3.8" not in html
+            # Frontend assets must not be served from an older cached bundle.
+            assert "no-store" in index.headers["Cache-Control"]
+            script = await client.get("/static/js/app.js")
+            assert "no-store" in script.headers["Cache-Control"]
+    asyncio.run(check())
 
 
 def test_persisted_api_history_sample_raw_and_isolation(tmp_path):
@@ -473,6 +498,8 @@ def test_local_owner_rejects_duplicate_services(tmp_path):
     owner = ServiceOwnership([OTHER])
     try:
         assert service_active(OTHER)
+        found = owning_process(OTHER)
+        assert found is not None and found["pid"] > 0
         with pytest.raises(ServiceOwnershipError):
             ServiceOwnership([OTHER])
     finally:

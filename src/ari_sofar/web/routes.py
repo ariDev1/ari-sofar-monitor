@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 
 from aiohttp import web
+from ari_sofar import __version__
 from ari_sofar.battery import inferred_nominal_capacity
 from .capability import ac_capability
 from .keys import RUNTIME
@@ -87,6 +88,11 @@ def _metadata(device, discovery=None):
                                          device.experimental_configuration),
             "discovery": discovery,
             "metadata_interval_s": device.metadata_interval_s}
+
+
+async def version(request):
+    """The running backend version; the only value the frontend may display."""
+    return web.json_response({"version": __version__, "api": "v1"})
 
 
 async def devices(request):
@@ -411,6 +417,7 @@ async def export(request):
 
 
 def register_routes(app):
+    app.router.add_get("/api/v1/version", version)
     app.router.add_get("/api/v1/devices", devices)
     app.router.add_get("/api/v1/devices/{device_id}/latest", latest)
     app.router.add_get("/api/v1/devices/{device_id}/history", history)
