@@ -34,27 +34,60 @@ The V1.22 workbook documents `0x1060` `PCCSampleMode` (0 not used, 1 power
 meter, 2 CT, 3 ARPC, 4 collector) and `0x1062` `CT_rate`. Both were read on
 2026-12-12 with operator authorization:
 
-| Device | `0x1060` | Interpretation | `0x1062` CT ratio |
+| Device | `0x1060` | Inverter sample-mode interpretation | `0x1062` CT ratio |
 |---|---|---|---|
-| ARI | `1` | power meter configured | 40 |
-| Labor | `0` | not used (no meter/CT) | 40 |
+| ARI | `1` | power meter selected | 40 |
+| Labor | `0` | not used | 40 |
 
 `0x1060` answered although the acquired battery-configuration mask declares its
 bit clear: a third confirmed mask/behaviour contradiction. `0x1062` is
-mask-supported. Both are configuration values, not meter identity.
+mask-supported. Both are **inverter configuration values**, not meter identity,
+physical presence, wiring or communication status.
+
+The operator has separately confirmed that **both installations use identical
+CHINT DTSU666 three-phase smart meters supplied by SOFAR**. That is installation
+reference information, not locally acquired metadata. It means:
+
+* Labor's `0x1060 = 0` must **not** be read as "no physical meter". It says the
+  inverter is not currently configured to use the meter as its PCC sample
+  source. A zero does not prove physical absence.
+* ARI's `0x1060 = 1` does not prove that the meter is communicating or that the
+  PCC values are meter-derived; it only says the power-meter mode is selected.
+* Meter communication status, firmware, model and address are not exposed in the
+  inverter register map. No identity/status register is documented in the
+  inspected protocols.
 
 **No meter manufacturer, model, address, firmware or communication-status
-register is documented in the inspected protocols.** The only local
-identification is the sample-mode configuration. Automatic meter-model
-identification is therefore **not supported** by this interface; a meter can be
-present, absent or forwarding only part of the data without a local identity
-field.
+register is documented in the inspected protocols.** Automatic meter-model
+identification is therefore **not supported** by this interface.
+
+## CHINT DTSU666 meter interface
+
+SOFAR HYD 5–20KTL-3PH manual V13.2 section 5.10.3 documents a dedicated meter
+RS485 port: inverter COM pin 5 = RS485+ A2, pin 6 = RS485− B2; CHINT terminal
+24 = A, terminal 25 = B. The meter is on its **own RS485 bus**, used by the
+inverter; it is not part of the inverter's Modbus address space.
+
+The CHINT operation manual ZTY0.464.1002 documents IEEE-754 single-precision
+values (high word/ABCD first), FC03 read, with phase voltages, currents,
+active/reactive power, power factor, frequency and four-quadrant reactive
+energy. A separate research catalogue,
+`registers/chint_dtsu666_research.toml`, records the addresses, scales, units
+and sources. It is **not** assigned to a device, not read-authorized and not
+part of the live acquisition path.
+
+No documented forwarding of arbitrary CHINT register requests through the
+inverter or the SOLARMAN V5 logger was found. The inverter exposes only its
+mapped PCC values. Accessing meter registers would require a separately reviewed
+meter-side master/wiring arrangement and must not add a second active master to
+the inverter–meter bus. That work is reserved for v0.4.3.
 
 ## Consequences
 
-* On ARI, the PCC registers are configured to be fed by a power meter. On Labor,
-  no PCC sample source is configured; its PCC registers are not meter-fed and
-  must not be described as external-meter measurements.
+* ARI's PCC registers are configured to be fed by a power meter; Labor's
+  inverter is configured with mode 0, although the CHINT meter is physically
+  installed. Labor's PCC registers are therefore **not established** as
+  meter-derived measurements; their provenance is unresolved, not "no meter".
 * The documented grid/CT voltage and CT-current words are zero on both devices.
   No PCC phase voltage source is established, so PCC phase S/N/PF remain
   **unavailable** and inverter voltage is never substituted.

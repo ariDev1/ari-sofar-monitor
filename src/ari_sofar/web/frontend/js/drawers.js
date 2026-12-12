@@ -324,6 +324,8 @@ async function loadDrawer(name, deviceId, cycleId, version) {
       const source = card("PCC measurement source · stored observation", {
         "Sample mode": `${pcc.mode} · ${pcc.label}`,
         "Register": `0x${pcc.register.toString(16).toUpperCase()}`,
+        "Physical meter": "Not inferred from this register; operator reference separate",
+        "Communication status": "Not exposed by the inverter map",
         "CT ratio": pcc.ct_ratio ?? "Not acquired",
         "Observed": pcc.observed_at,
         "Snapshot": pcc.snapshot_id,

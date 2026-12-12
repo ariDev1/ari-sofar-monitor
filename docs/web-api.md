@@ -28,7 +28,7 @@ Use timezone-qualified ISO-8601 timestamps (UTC recommended). The default interv
 
 `/api/v1/devices` reports `battery_pack` when a served-pack sequence was stored: the raw before/after identifier, one-based group/pack labels, remaining/full-charge Ah and cycles, plus `state` (`identified`, `changed`, `values_unresolved`, `unconfirmed`) and `consistency`. Values from a changed pack or an inconsistent remaining/full pair are never attributed to a confirmed pack.
 
-`pcc_source` reports the latest stored PCC sample-mode observation (any snapshot kind): raw mode, label, register, timestamp, snapshot ID, CT ratio and a note that it is configuration, not meter identity. No repeated physical request is made by the API.
+`pcc_source` reports the latest stored PCC sample-mode observation (any snapshot kind): raw mode, label, register, timestamp, snapshot ID, CT ratio and a note that it is inverter configuration only — not meter identity, physical presence, wiring or communication status. No repeated physical request is made by the API.
 
 `battery_capacity_inferred` is derived only from one completed discovery snapshot. It carries `freshness` (`current`/`last_known`/`stale`, age, refresh state), `compatibility: same_snapshot`, `inputs` with snapshot IDs/timestamps/raw words, and an optional `configuration_candidate` marked `unresolved_not_used` when the configuration Ah/rated-voltage pair contradicts the module profile. A configured reference remains separate and is never labelled acquired.
 

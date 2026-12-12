@@ -418,3 +418,35 @@ def test_backend_counter_increments_keep_exact_endpoints_and_reset_unknown(tmp_p
     reset = queries.auxiliary_counter_increments("device", "synthetic-2", "synthetic-3")
     assert reset["increments"][0]["state"] == "reset_or_rollover_unresolved"
     assert reset["increments"][0]["difference"] == "-0.71"
+
+
+def test_f32_uses_high_word_first_and_marks_unverified():
+    from ari_sofar.auxiliary import AuxiliaryDefinition
+    definition = AuxiliaryDefinition(
+        id="voltage", category="meter", address=0x2006, count=2,
+        data_type="F32", scale=0.1, unit="V", access="R",
+        source="test", applicability="test", enum={}, sentinels={})
+    assert decode_auxiliary(definition, (0x4366, 0x0000))["value"] == 23.0
+    whole = AuxiliaryDefinition(
+        id="voltage2", category="meter", address=0x2006, count=2,
+        data_type="F32", scale=1, unit="V", access="R",
+        source="test", applicability="test", enum={}, sentinels={})
+    assert decode_auxiliary(whole, (0x4366, 0x0000))["value"] == 230.0
+    with pytest.raises(ValueError):
+        decode_auxiliary(whole, (0x7FC0, 0x0000))  # non-finite stays unresolved
+
+
+def test_chint_dtsu666_catalogue_is_research_only():
+    meter = load_auxiliary(Path(__file__).parents[1] /
+                           "registers/chint_dtsu666_research.toml")
+    assert meter.id == "chint_dtsu666_research"
+    assert len(meter.definitions) == 26
+    assert all(d.access == "R" and d.data_type == "F32" and d.count == 2
+               for d in meter.definitions)
+    by_id = {d.id: d for d in meter.definitions}
+    assert by_id["grid_voltage_ua"].address == 0x2006
+    assert by_id["grid_reactive_power_total"].address == 0x201A
+    assert by_id["grid_power_factor_total"].address == 0x202A
+    assert by_id["grid_frequency"].address == 0x2044
+    assert by_id["reactive_energy_q4"].address == 0x1050
+    assert "not read-authorized" in by_id["grid_voltage_ua"].applicability

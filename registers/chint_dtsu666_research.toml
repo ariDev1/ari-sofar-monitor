@@ -1,0 +1,348 @@
+# CHINT DTSU666 / DTSU666-CT three-phase smart meter - research inventory.
+# NOT an inverter address space, NOT assigned to a device and NOT a request list.
+# Meter-side RS485 (SOFAR HYD 5-20KTL-3PH manual V13.2 section 5.10.3:
+# inverter COM pin 5 = RS485+ A2, pin 6 = RS485- B2; CHINT terminal 24 = A,
+# terminal 25 = B). Access requires a separate meter-side Modbus RTU master;
+# the inverter/SOLARMAN forwarding path is undocumented and not implemented.
+# Source: CHINT operation manual ZTY0.464.1002, section 4.3, pages 11-12.
+# IEEE-754 single precision, high word (ABCD) first; FC03 read only.
+catalogue_id = "chint_dtsu666_research"
+version = "0.1.0-candidate1"
+
+[[register]]
+id = "grid_voltage_uab"
+category = "meter_voltage"
+address = 0x2000
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2000 Uab, line voltage L1-L2"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_voltage_ubc"
+category = "meter_voltage"
+address = 0x2002
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2002 Ubc, line voltage L2-L3"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_voltage_uca"
+category = "meter_voltage"
+address = 0x2004
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2004 Uca, line voltage L3-L1"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_voltage_ua"
+category = "meter_voltage"
+address = 0x2006
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2006 Ua, phase voltage A-N"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_voltage_ub"
+category = "meter_voltage"
+address = 0x2008
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2008 Ub, phase voltage B-N"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_voltage_uc"
+category = "meter_voltage"
+address = 0x200A
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x200A Uc, phase voltage C-N"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_current_ia"
+category = "meter_current"
+address = 0x200C
+count = 2
+data_type = "F32"
+scale = 0.001
+unit = "A"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x200C Ia, phase current A"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_current_ib"
+category = "meter_current"
+address = 0x200E
+count = 2
+data_type = "F32"
+scale = 0.001
+unit = "A"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x200E Ib, phase current B"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_current_ic"
+category = "meter_current"
+address = 0x2010
+count = 2
+data_type = "F32"
+scale = 0.001
+unit = "A"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2010 Ic, phase current C"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_active_power_total"
+category = "meter_power"
+address = 0x2012
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "W"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2012 Pt, combined active power"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_active_power_a"
+category = "meter_power"
+address = 0x2014
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "W"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2014 Pa, phase A active power"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_active_power_b"
+category = "meter_power"
+address = 0x2016
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "W"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2016 Pb, phase B active power"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_active_power_c"
+category = "meter_power"
+address = 0x2018
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "W"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2018 Pc, phase C active power"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_reactive_power_total"
+category = "meter_reactive"
+address = 0x201A
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "var"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x201A Qt, combined reactive power"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_reactive_power_a"
+category = "meter_reactive"
+address = 0x201C
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "var"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x201C Qa, phase A reactive power"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_reactive_power_b"
+category = "meter_reactive"
+address = 0x201E
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "var"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x201E Qb, phase B reactive power"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_reactive_power_c"
+category = "meter_reactive"
+address = 0x2020
+count = 2
+data_type = "F32"
+scale = 0.1
+unit = "var"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2020 Qc, phase C reactive power"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_power_factor_total"
+category = "meter_pf"
+address = 0x202A
+count = 2
+data_type = "F32"
+scale = 0.001
+unit = "1"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x202A PFt, combined power factor (inductive positive, capacitive negative)"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_power_factor_a"
+category = "meter_pf"
+address = 0x202C
+count = 2
+data_type = "F32"
+scale = 0.001
+unit = "1"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x202C PFa, phase A power factor"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_power_factor_b"
+category = "meter_pf"
+address = 0x202E
+count = 2
+data_type = "F32"
+scale = 0.001
+unit = "1"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x202E PFb, phase B power factor"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_power_factor_c"
+category = "meter_pf"
+address = 0x2030
+count = 2
+data_type = "F32"
+scale = 0.001
+unit = "1"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2030 PFc, phase C power factor"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "grid_frequency"
+category = "meter_frequency"
+address = 0x2044
+count = 2
+data_type = "F32"
+scale = 0.01
+unit = "Hz"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x2044 Freq, grid frequency"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "reactive_energy_q1"
+category = "meter_energy"
+address = 0x1032
+count = 2
+data_type = "F32"
+scale = 1
+unit = "kvarh"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x1032 Q1Eq, total reactive energy, quadrant 1"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "reactive_energy_q2"
+category = "meter_energy"
+address = 0x103C
+count = 2
+data_type = "F32"
+scale = 1
+unit = "kvarh"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x103C Q2Eq, total reactive energy, quadrant 2"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "reactive_energy_q3"
+category = "meter_energy"
+address = 0x1046
+count = 2
+data_type = "F32"
+scale = 1
+unit = "kvarh"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x1046 Q3Eq, total reactive energy, quadrant 3"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"
+
+[[register]]
+id = "reactive_energy_q4"
+category = "meter_energy"
+address = 0x1050
+count = 2
+data_type = "F32"
+scale = 1
+unit = "kvarh"
+access = "R"
+function_code = 3
+source = "CHINT DTSU666 operation manual ZTY0.464.1002, section 4.3: 0x1050 Q4Eq, total reactive energy, quadrant 4"
+applicability = "CHINT DTSU666/DTSU666-CT; operator-confirmed on both installations; inverter forwarding undocumented; not read-authorized"

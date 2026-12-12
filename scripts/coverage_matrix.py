@@ -15,6 +15,7 @@ SOURCES = (
     ("live", ROOT / "registers/sofar_hyd_g3.toml"),
     ("auxiliary", ROOT / "registers/sofar_g3_aux_122_candidate5.toml"),
     ("pcc_research", ROOT / "registers/sofar_g3_pcc_4b0_research.toml"),
+    ("meter_research", ROOT / "registers/chint_dtsu666_research.toml"),
     ("bms_research", ROOT / "registers/sofar_bts_9000_research.toml"),
 )
 
@@ -65,8 +66,11 @@ def rows():
                                           else "reviewed optional metadata acquisition" if
                                           definition.id in REVIEWED_METADATA else
                                           "documented candidate"),
-                "physical_read_verification": ("consult per-device private evidence; not assumed"
-                                               if kind != "bms_research" else "not read"),
+                "physical_read_verification": (
+                    "not read; meter-side RS485, no documented inverter forwarding"
+                    if kind == "meter_research" else
+                    "consult per-device private evidence; not assumed"
+                    if kind != "bms_research" else "not read"),
                 "semantic_validation": getattr(definition, "semantic_status",
                                                "documented, applicability unvalidated"),
                 "catalogue": f"{catalogue.id}@{catalogue.version}",

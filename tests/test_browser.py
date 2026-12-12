@@ -1171,7 +1171,7 @@ def test_browser_pcc_source_note_and_battery_direction(browser_service):
           const idle = direction();
           return {note, noteTitle, charging, discharging, idle};
         }""")
-        assert result["note"] == "PCC source: power meter · PCC voltage not identified"
+        assert result["note"] == "PCC sample mode: power meter · physical meter not inferred"
         assert "CT ratio 40" in result["noteTitle"]
         assert result["charging"] == "Charging"
         assert result["discharging"] == "Discharging"

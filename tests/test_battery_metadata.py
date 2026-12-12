@@ -324,7 +324,7 @@ def test_pcc_source_evidence_exposes_sample_mode_and_ct_ratio(tmp_path):
         assert source["register"] == 0x1060
         assert source["ct_ratio"] == 40 and source["ct_ratio_register"] == 0x1062
         assert source["snapshot_id"] == snapshot
-        assert "not a meter identity" in source["note"]
+        assert "physical meter presence" in source["note"]
         assert _metadata(DEVICE, discovery(), None, None, None)["pcc_source"] is None
     finally:
         store.close()

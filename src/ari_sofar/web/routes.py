@@ -202,8 +202,8 @@ def _battery_pack(device, evidence):
     }
 
 
-PCC_MODE_LABELS = {0: "not used (no meter/CT)", 1: "power meter",
-                   2: "CT", 3: "ARPC", 4: "collector"}
+PCC_MODE_LABELS = {0: "not used", 1: "power meter", 2: "CT",
+                   3: "ARPC", 4: "collector"}
 
 
 def _pcc_source(evidence):
@@ -226,8 +226,8 @@ def _pcc_source(evidence):
         "raw_words": mode.get("raw_words"),
         "ct_ratio": ratio.get("value") if ratio else None,
         "ct_ratio_register": ratio.get("register") if ratio else None,
-        "note": ("Inverter PCC sample-mode configuration; not a meter identity, "
-                 "firmware or communication-status measurement"),
+        "note": ("Inverter PCC sample-mode configuration only; physical meter "
+                 "presence, wiring and communication status are not inferred"),
     }
 
 

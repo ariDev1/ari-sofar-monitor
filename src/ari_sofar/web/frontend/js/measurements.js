@@ -546,12 +546,13 @@ function renderAcWorkspace(snapshot, map, deviceId, stale = false, pccSource = n
     '.ac-matrix[data-location=pcc] .matrix-note');
   if (pccNote) {
     const label = pccSource?.label || "not identified";
-    pccNote.textContent = `PCC source: ${label} · PCC voltage not identified`;
+    pccNote.textContent = `PCC sample mode: ${label} · physical meter not inferred`;
     pccNote.title = pccSource ?
-      `Sample mode ${pccSource.mode} · 0x${pccSource.register.toString(16).toUpperCase()} · ${
+      `Inverter configuration, not physical presence or communication status · mode ${
+        pccSource.mode} · 0x${pccSource.register.toString(16).toUpperCase()} · ${
         pccSource.observed_at} · CT ratio ${pccSource.ct_ratio ?? "not acquired"} · ${
         pccSource.note}` :
-      "No stored PCC sample-mode observation; PCC voltage remains unidentified";
+      "No stored PCC sample-mode observation; physical meter and PCC voltage remain unidentified";
   }
   if (!snapshot) {
     acPersistence.reset();

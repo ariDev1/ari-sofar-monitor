@@ -5,12 +5,14 @@ Physical reads require a separate, reviewed allowlist and worker integration.
 """
 from dataclasses import dataclass
 from decimal import Decimal
+import math
 from pathlib import Path
+import struct
 import tomllib
 
 from .decoder import decode_words
 
-WIDTHS = {"U16": 1, "I16": 1, "U32": 2, "ASCII": None,
+WIDTHS = {"U16": 1, "I16": 1, "U32": 2, "F32": 2, "ASCII": None,
           "MASK64": 4, "BCD16": 1, "VERSION4": 4}
 
 
@@ -115,6 +117,16 @@ def decode_auxiliary(definition: AuxiliaryDefinition, words: tuple[int, ...] | l
             raise ValueError("Invalid BCD version; raw evidence retained")
         return {"value": f"{nibbles[0]}{nibbles[1]}.{nibbles[2]}{nibbles[3]}",
                 "interpretation": None, "status": "documented_unverified"}
+    if definition.data_type == "F32":
+        # CHINT DTSU666 and compatible meters: IEEE-754 single precision,
+        # high word (ABCD) first. Non-finite results keep their raw words.
+        value = struct.unpack(">f", struct.pack(">HH", words[0], words[1]))[0]
+        if not math.isfinite(value):
+            raise ValueError("Non-finite float; raw words retained")
+        if definition.scale != 1:
+            value = float(Decimal(str(value)) * Decimal(str(definition.scale)))
+        return {"value": value, "interpretation": None,
+                "status": "documented_unverified"}
     if definition.data_type == "MASK64":
         # The low address is the highest word; bit N represents address base+N.
         value = f"0x{sum(word << (16 * (3 - index)) for index, word in enumerate(words)):016X}"
@@ -122,6 +134,16 @@ def decode_auxiliary(definition: AuxiliaryDefinition, words: tuple[int, ...] | l
         raw_number = decode_words(words, definition.data_type, 1)
         value = (raw_number if definition.scale == 1 else
                  float(Decimal(raw_number) * Decimal(str(definition.scale))))
+    if definition.data_type == "F32":
+        # CHINT DTSU666 and compatible meters: IEEE-754 single precision,
+        # high word (ABCD) first. Non-finite results keep their raw words.
+        value = struct.unpack(">f", struct.pack(">HH", words[0], words[1]))[0]
+        if not math.isfinite(value):
+            raise ValueError("Non-finite float; raw words retained")
+        if definition.scale != 1:
+            value = float(Decimal(str(value)) * Decimal(str(definition.scale)))
+        return {"value": value, "interpretation": None,
+                "status": "documented_unverified"}
     if definition.data_type == "MASK64":
         raw_number = value
     if raw_number in definition.sentinels:

@@ -96,11 +96,14 @@ combined when the served identifier changes.
 
 | Step | Address | Count | Document | Result |
 |---|---|---|---|---|
-| 3c-i | `0x1060` | 1 | V1.22 row 560 PCCSampleMode | ARI `1` (power meter), Labor `0` (not used); mask bit clear (reviewed exception) |
+| 3c-i | `0x1060` | 1 | V1.22 row 560 PCCSampleMode | ARI `1` (power meter selected), Labor `0` (not used); mask bit clear (reviewed exception); mode is not physical presence/communication |
 | 3c-ii | `0x1062` | 1 | V1.22 row 562 CT_rate | `40` on both; mask-supported |
 
-No meter manufacturer/model/address/status register exists in the inspected
-protocols, so no further meter-identity request is proposed. The mode is a
+The operator confirms both installations use identical CHINT DTSU666 meters;
+Labor’s mode 0 does not imply absence. No meter identity/status register exists
+in the inspected protocols, and no documented inverter/logger forwarding of
+meter-register requests was found. The separate CHINT catalogue is documentation
+only; meter-side access is reserved for v0.4.3 after separate review. The mode is a
 configuration value, not proof that a meter is communicating.
 
 ## Priority 4 — not proposed

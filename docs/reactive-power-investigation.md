@@ -231,8 +231,11 @@ with a clear mask bit. It is consistent with a default/placeholder or a unity
 displacement PF and remains unresolved; it is not treated as a measured PF and
 not used in any calculation.
 
-The `0x1060` sample mode was read with operator authorization: ARI is configured
-for a power meter, Labor for no external source. `0x1062` CT ratio is 40 on both.
+The `0x1060` sample mode was read with operator authorization: ARI selects the
+power-meter mode; Labor selects mode 0. Both installations have an
+operator-confirmed CHINT DTSU666 meter, so mode 0 is not evidence of meter
+absence and not a communication-status measurement. `0x1062` CT ratio is 40 on
+both.
 No alternative local signed-Q source was found; per-phase and PCC Q remain
 unavailable, and no vector is drawn from unsigned nonactive power.
 
