@@ -1177,3 +1177,36 @@ def test_browser_pcc_source_note_and_battery_direction(browser_service):
         assert result["discharging"] == "Discharging"
         assert result["idle"] == "Idle"
         browser.close()
+
+
+def test_browser_mask_unsupported_phase_power_stays_evidence_not_display(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1920, "height": 1080})
+        page.goto(browser_service)
+        page.locator("td[data-channel=inverter_active_power_l2]").wait_for()
+        result = page.evaluate("""async () => {
+          const {renderMeasurements} = await import('/static/js/measurements.js');
+          const snapshot = await (await fetch('/api/v1/devices/synthetic_a/latest')).json();
+          const measurement = snapshot.measurements.find(
+            m => m.name === 'inverter_active_power_l2');
+          const register = snapshot.ac_capability.registers.find(
+            r => r.measurement_id === 'inverter_active_power_l2');
+          register.supported = false;
+          renderMeasurements(snapshot);
+          const cell = document.querySelector(
+            'td[data-channel=inverter_active_power_l2]');
+          return {
+            stored: measurement.value,
+            text: cell.querySelector('strong').textContent,
+            available: cell.dataset.valueAvailable,
+            title: cell.querySelector('strong').title
+          };
+        }""")
+        # The decoded word is not discarded: only the matrix cell is withheld.
+        assert result["stored"] is not None
+        assert result["text"] == "—"
+        assert result["available"] == "false"
+        assert "capability: unsupported" in result["title"]
+        browser.close()

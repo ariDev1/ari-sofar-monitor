@@ -1,9 +1,10 @@
 # Local information coverage and safe acquisition plan
 
 The **complete register-level matrix** is produced from all 52 live definitions,
-63 versioned auxiliary definitions (candidate5) and 13 documented `0x04B0`
-PCC candidates, with the separate research-only BMS candidates kept out of any
-request list:
+63 versioned auxiliary definitions (candidate5), 13 documented `0x04B0` PCC
+candidates and 32 research-only CHINT DTSU666 meter-side definitions. The
+separate research-only BMS candidates and the meter-side catalogue are kept out
+of any inverter request list:
 
 ```sh
 .venv/bin/python scripts/coverage_matrix.py > /tmp/ari-coverage.csv
@@ -14,6 +15,9 @@ unit, source, model/firmware applicability, required 64-bit address mask,
 implementation status, physical verification and semantic validation.
 Catalogue status is **not** per-device physical read verification; consult
 private SQLite evidence before claiming any particular inverter answered.
+Meter-side rows carry `not applicable; meter address space` in the mask column
+and are explicitly marked research only: they are not inverter registers and
+were never requested.
 CSV rows marked "reviewed optional identity acquisition" are not enabled
 unless a device is explicitly assigned the reviewed candidate3 catalogue.
 
@@ -21,7 +25,7 @@ unless a device is explicitly assigned the reviewed candidate3 catalogue.
 |---|---|---|
 | 0x0040 protocol | Optional general mask and BCD protocol version; unknown firmware applicability | Validate on each device; do not infer transport or logger firmware. |
 | 0x0400 identity | Optional system mask, 14-character serial (stored privately), hardware and distinct communication/master/slave firmware | Manufacturer and exact model not established by these registers; do not infer from serial prefixes without independent validation. |
-| 0x0480 AC | 62-word live block; 52 live catalogue definitions overall across AC/PV/battery; per-value mask-aware derived quantities; documented `0x04B0–0x04BC` grid/CT words are inside the block | Per-phase Q/PF, PCC Q and reported S are mask-declared unsupported and return `0x0000` on both devices; only device_1 total Q is exposed. `0x04B0–0x04BC` are zero and mask-unsupported, so PCC phase voltage is unavailable. `0x1060` reports inverter sample mode 1 on ARI and 0 on Labor; both installations have an operator-confirmed CHINT DTSU666 meter, and the mode is neither presence nor communication status. No meter identity register exists. `0x04BD` is documented total PF but constant and unresolved. See [measurement-source architecture](measurement-source-architecture.md). |
+| 0x0480 AC | 62-word live block; 52 live catalogue definitions overall across AC/PV/battery; per-value mask-aware derived quantities; documented `0x04B0–0x04BC` grid/CT words are inside the block | Per-phase Q/PF, PCC Q and reported S are mask-declared unsupported and return `0x0000` on both devices; only device_1 total Q is exposed. `0x04B0–0x04BC` are zero and mask-unsupported, so PCC phase voltage is unavailable. `0x1060` reports inverter sample mode 1 on ARI and 0 on Labor; both installations have an operator-confirmed CHINT DTSU666 meter, and the mode is neither presence nor communication status. No meter identity register exists. `0x04BD` is documented total PF but constant and unresolved. See [measurement-source architecture](measurement-source-architecture.md) and the [CHINT communication research](chint-communication-research.md). |
 | 0x0500 off-grid | No assigned catalogue or authorized reads | Documented candidate only; needs per-device support and review. |
 | 0x0580 PV | Live bounded 0x0584–0x0589; original responses preserved | Other PV strings and masks not acquired; no unrestricted scan. |
 | 0x0600 battery | Live bounded 0x0604–0x0609; block mask `0x0600`, cycle count `0x060A`, battery totals `0x0667–0x0669`, lifetime charge/discharge `0x0696`/`0x069A` read on both devices; charge-positive direction documented and observed | No device-reported nominal kWh, usable energy, chemistry or BMS dynamic limits; a 10.24 kWh nominal figure is a **calculated documented candidate**. Inverter-held configuration (200 Ah / 450 V) contradicts the installation and is not used. See [battery and BMS coverage](battery-bms-coverage.md). |

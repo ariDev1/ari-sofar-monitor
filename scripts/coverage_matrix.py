@@ -56,16 +56,25 @@ def rows():
                 "unit": definition.unit,
                 "documentation_source": getattr(definition, "documentation_source",
                                                 getattr(definition, "source", "")),
-                "model_applicability": ("G3 catalogue, device-specific applicability unverified"
-                                        if kind != "live" else
-                                        ", ".join(catalogue.compatible_models)),
+                "model_applicability": (
+                    "CHINT DTSU666/DTSU666-CT meter-side manual; not an inverter model"
+                    if kind == "meter_research" else
+                    "G3 catalogue, device-specific applicability unverified"
+                    if kind != "live" else
+                    ", ".join(catalogue.compatible_models)),
                 "firmware_applicability": (definition.applicability if kind != "live" else
                                           ", ".join(catalogue.compatible_firmware)),
-                "capability_mask": (mask_for(address) if address >= 0x40 else "unknown"),
-                "implementation_status": ("already implemented · live acquisition" if kind == "live"
-                                          else "reviewed optional metadata acquisition" if
-                                          definition.id in REVIEWED_METADATA else
-                                          "documented candidate"),
+                "capability_mask": (
+                    "not applicable; meter address space"
+                    if kind == "meter_research" else
+                    mask_for(address) if address >= 0x40 else "unknown"),
+                "implementation_status": (
+                    "already implemented · live acquisition" if kind == "live"
+                    else "research only · not assigned, not read-authorized"
+                    if kind == "meter_research"
+                    else "reviewed optional metadata acquisition" if
+                    definition.id in REVIEWED_METADATA else
+                    "documented candidate"),
                 "physical_read_verification": (
                     "not read; meter-side RS485, no documented inverter forwarding"
                     if kind == "meter_research" else

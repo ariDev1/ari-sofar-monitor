@@ -1,4 +1,4 @@
-# Capability-mask semantics (v0.4.2)
+# Capability-mask semantics (v0.4.3a)
 
 The inverter answers every address in a bulk read, usually with zeros for
 registers it does not implement. Each 64-address block therefore opens with a
@@ -24,7 +24,7 @@ means `block_base + n`.
 |---|---|
 | One static mask per device | 17,247 / 16,353 `0x0480/62` blocks each had exactly one mask value |
 | Mask-supported AC registers return data | frequency, voltages, currents, active power, totals |
-| Mask-unsupported AC Q/PF/S registers return `0x0000` in every sample | per-phase Q, PCC Q, reported S, PF candidates |
+| Mask-unsupported per-phase Q, PCC Q and reported S return `0x0000` in every sample | stored AC evidence |
 | Mask-unsupported `0x0486` on device_2 still returned nonzero words 10 times | stored evidence |
 | Mask-unsupported per-phase active power on device_2 returned changing words whose sum matches the total | ±20 W over >16,000 cycles |
 | Mask-unsupported `0x04BD` returns a constant nonzero word | `−1.000` / `−0.999` |
@@ -32,8 +32,12 @@ means `block_base + n`.
 | Battery totals mask supported `0x0667–0x0669`; `0x066A` unsupported and skipped | v0.4.0 physical run |
 | `0x0668` agrees with the live battery SOC (`0x0608`) | 20 % / 88 % on the two devices |
 
-The BMS/battery masks behaved exactly as declared. The AC mask does not: on
-device_2 three active-power registers and occasionally total Q contradict it.
+The BMS identity and battery-totals masks behaved as declared; the BMS mask
+still has the `0x9022` exception noted below. The AC mask does not behave as
+declared on device_2: three per-phase active-power registers and occasionally
+total Q contradict it. The total PF candidate `0x04BD` is mask-unsupported yet
+returns a constant nonzero word — a separate unresolved exception, not proof of
+a valid measured PF.
 
 ## Hypotheses (none established)
 
@@ -82,22 +86,37 @@ wrong.
 
 ## v0.4.2 Labor phase-power policy
 
-The Labor per-phase active-power words remain **visible as reported values** in
-the AC matrix and raw evidence, but mask-declared unsupported inputs are still
-excluded from calculated PF*, nonactive power, ΣP/ΔP and energy integration.
-No provisional calculation category was enabled: the arithmetic consistency is
-strong (phase sum within ±20 W of the reported total over thousands of cycles),
-but there is no independent validation of scale, phase assignment or sign. This
-keeps diagnostic visibility separate from calculation eligibility and is
-reversible by a documented policy change with regression tests if such
-validation arrives.
+The Labor per-phase active-power words are **stored and exposed** unchanged: the
+original words stay in the raw block, and `/latest` reports the decoded value
+with `capability_status: "unsupported"` and the original `raw_word`. In the AC
+matrix the numeric cell is rendered as `—` with a tooltip stating that the
+response mask declares it unsupported, because every mask-unsupported cell uses
+the same renderer; there is no active-power special case. Suppression is a
+**display decision**, not a claim that the word is zero or absent.
+
+The values remain excluded from calculated PF*, nonactive power, ΣP/ΔP and
+energy integration. No provisional calculation category is enabled: the
+arithmetic consistency is strong (phase sum within ±20 W of the reported total
+over thousands of cycles), but there is no independent validation of scale,
+phase assignment or sign. Offline analysis can inspect them as diagnostic
+observations without changing this policy. The policy is reversible only by a
+documented change with regression tests if independent validation arrives.
 
 ## Current policy
 
 * Do not rewrite mask bits, stored words or decoded values.
-* A mask-unsupported row keeps its value suppressed in the viewer, but its
-  original word is exposed next to the declaration (`ac_capability.raw_word`).
-  A nonzero word against a zero bit is labelled "unresolved".
+* For mask-gated reactive, apparent-power and PF rows, a mask-unsupported row
+  keeps its value suppressed in the viewer, but its original word is exposed
+  next to the declaration (`ac_capability.raw_word`). A nonzero word against a
+  zero bit is labelled "unresolved".
+* Per-phase active-power rows follow the same mask rule as every other cell:
+  a clear bit renders `—` in the AC matrix. The underlying word and decoded
+  value remain in stored evidence and in the API with
+  `capability_status: "unsupported"`, so the contradiction (a nonzero word
+  against a clear bit) stays observable without presenting an unvalidated
+  value as if it were supported. These rows remain ineligible for derived
+  PF/N/ΣP and energy integration; display, evidence retention and calculation
+  eligibility are three separate decisions.
 * Mask-unsupported inputs are excluded from derived sums and calculated
   P/S quantities. This withholds a calculation rather than inventing one; the
   consequence for device_2 is that its reported per-phase active power does not
@@ -105,6 +124,24 @@ validation arrives.
 * Physical independent validation (same-point comparison) is the only route
   that could justify a different provisional policy. Until then, no automatic
   inclusion is implemented.
+
+## Classification vocabulary
+
+| Attribute | Meaning in this project |
+|---|---|
+| Register accessibility | The device physically answered FC03 at the address |
+| Declared capability | The response mask bit for that address |
+| Decoding validity | The stored words decode with the assigned type/scale |
+| Documented semantics | A manufacturer/community document names the quantity |
+| Arithmetic consistency | The value agrees with an independent reported total/quantity |
+| Observational support | The behaviour is repeatable over a sufficiently long window |
+| Independent physical validation | A same-point reference instrument confirms sign, scale and phase |
+| Calculation eligibility | The value may feed derived/energy calculations under the accepted policy |
+
+A value can be accessible, decoded, documented and arithmetically consistent
+yet not independently validated or calculation-eligible. None of these
+attributes automatically implies another; the Labor phase-power case is exactly
+that separation.
 
 ## Independent test vectors
 

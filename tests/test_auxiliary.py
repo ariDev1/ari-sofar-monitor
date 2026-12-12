@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import asyncio
+import math
 import json
 from pathlib import Path
 import sqlite3
@@ -420,28 +421,62 @@ def test_backend_counter_increments_keep_exact_endpoints_and_reset_unknown(tmp_p
     assert reset["increments"][0]["difference"] == "-0.71"
 
 
-def test_f32_uses_high_word_first_and_marks_unverified():
+def _f32_definition(scale=1.0):
     from ari_sofar.auxiliary import AuxiliaryDefinition
-    definition = AuxiliaryDefinition(
-        id="voltage", category="meter", address=0x2006, count=2,
-        data_type="F32", scale=0.1, unit="V", access="R",
+    return AuxiliaryDefinition(
+        id="f32", category="meter", address=0x2006, count=2,
+        data_type="F32", scale=scale, unit="V", access="R",
         source="test", applicability="test", enum={}, sentinels={})
-    assert decode_auxiliary(definition, (0x4366, 0x0000))["value"] == 23.0
-    whole = AuxiliaryDefinition(
-        id="voltage2", category="meter", address=0x2006, count=2,
-        data_type="F32", scale=1, unit="V", access="R",
-        source="test", applicability="test", enum={}, sentinels={})
-    assert decode_auxiliary(whole, (0x4366, 0x0000))["value"] == 230.0
+
+
+def test_f32_uses_high_word_first_and_marks_unverified():
+    whole = _f32_definition()
+    decoded = decode_auxiliary(whole, (0x4366, 0x0000))
+    assert decoded == {"value": 230.0, "interpretation": None,
+                       "status": "documented_unverified"}
+    assert decode_auxiliary(whole, (0xC366, 0x0000))["value"] == -230.0
+    assert decode_auxiliary(whole, (0x3FC0, 0x0000))["value"] == 1.5
+    assert decode_auxiliary(_f32_definition(0.1), (0x4366, 0x0000))["value"] == 23.0
+    assert decode_auxiliary(_f32_definition(0.1), (0xC366, 0x0000))["value"] == -23.0
+
+
+def test_f32_preserves_signed_zero():
+    plus_zero = decode_auxiliary(_f32_definition(), (0x0000, 0x0000))["value"]
+    minus_zero = decode_auxiliary(_f32_definition(), (0x8000, 0x0000))["value"]
+    assert plus_zero == 0.0 and math.copysign(1.0, plus_zero) == 1.0
+    assert minus_zero == 0.0 and math.copysign(1.0, minus_zero) == -1.0
+    scaled = decode_auxiliary(_f32_definition(0.1), (0x8000, 0x0000))["value"]
+    assert scaled == 0.0 and math.copysign(1.0, scaled) == -1.0
+
+
+def test_f32_rejects_non_finite_values_and_invalid_inputs():
+    for words in ((0x7FC0, 0x0000), (0x7F80, 0x0000), (0xFF80, 0x0000)):
+        with pytest.raises(ValueError):
+            decode_auxiliary(_f32_definition(), words)
     with pytest.raises(ValueError):
-        decode_auxiliary(whole, (0x7FC0, 0x0000))  # non-finite stays unresolved
+        decode_auxiliary(_f32_definition(), (0x4366,))  # wrong count
+    with pytest.raises(ValueError):
+        decode_auxiliary(_f32_definition(), (0x4366, 0x0000, 0x0000))
+    with pytest.raises(ValueError):
+        decode_auxiliary(_f32_definition(), (0x10000, 0x0000))  # invalid word
+    with pytest.raises(ValueError):
+        decode_auxiliary(_f32_definition(float("inf")), (0x4366, 0x0000))
+    with pytest.raises(ValueError):
+        decode_auxiliary(_f32_definition(float("nan")), (0x4366, 0x0000))
+    # Finite raw value whose scaled result overflows.
+    with pytest.raises(ValueError):
+        decode_auxiliary(_f32_definition(1e300), (0x7F7F, 0xFFFF))
 
 
 def test_chint_dtsu666_catalogue_is_research_only():
     meter = load_auxiliary(Path(__file__).parents[1] /
                            "registers/chint_dtsu666_research.toml")
     assert meter.id == "chint_dtsu666_research"
-    assert len(meter.definitions) == 26
-    assert all(d.access == "R" and d.data_type == "F32" and d.count == 2
+    assert meter.version == "0.1.0-candidate2"
+    assert len(meter.definitions) == 32
+    assert all(d.access == "R" for d in meter.definitions)
+    assert all((d.data_type == "F32" and d.count == 2) or
+               (d.data_type in ("U16", "I16") and d.count == 1)
                for d in meter.definitions)
     by_id = {d.id: d for d in meter.definitions}
     assert by_id["grid_voltage_ua"].address == 0x2006
@@ -449,4 +484,38 @@ def test_chint_dtsu666_catalogue_is_research_only():
     assert by_id["grid_power_factor_total"].address == 0x202A
     assert by_id["grid_frequency"].address == 0x2044
     assert by_id["reactive_energy_q4"].address == 0x1050
+    assert by_id["active_energy_positive_total"].address == 0x101E
+    assert by_id["active_energy_negative_total"].address == 0x1028
+    assert by_id["meter_ct_ratio"].address == 0x0006
+    assert by_id["meter_pt_ratio"].scale == 0.1
+    assert by_id["meter_wiring_mode"].enum[0] == "three_phase_four_wire"
     assert "not read-authorized" in by_id["grid_voltage_ua"].applicability
+    # The manual's register table is secondary-side data; ratios must be read
+    # before any primary-side claim.
+    assert "secondary-side" in by_id["grid_voltage_ua"].applicability
+    assert "UrAt" in by_id["grid_voltage_ua"].applicability
+    assert "IrAt" in by_id["grid_current_ia"].applicability
+    assert "IrAt x UrAt" in by_id["grid_active_power_total"].applicability
+    assert "dimensionless" in by_id["grid_power_factor_total"].applicability
+
+
+def test_auxiliary_catalogue_rejects_non_finite_scale(tmp_path):
+    path = tmp_path / "bad.toml"
+    path.write_text('''catalogue_id = "bad"
+version = "0.0.1"
+
+[[register]]
+id = "bad"
+category = "test"
+address = 0x1000
+count = 1
+data_type = "U16"
+scale = inf
+unit = "raw"
+access = "R"
+function_code = 3
+source = "test"
+applicability = "test"
+''')
+    with pytest.raises(ValueError):
+        load_auxiliary(path)

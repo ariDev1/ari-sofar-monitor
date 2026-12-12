@@ -72,6 +72,7 @@ def load_auxiliary(path: str | Path) -> AuxiliaryCatalogue:
                 definition.count != (WIDTHS[definition.data_type] or definition.count) or
                 definition.count < 1 or definition.count > 16 or
                 not 0 <= definition.address <= 65536 - definition.count or
+                not math.isfinite(definition.scale) or
                 definition.scale <= 0 or definition.access not in ("R", "RW") or
                 not definition.source or not definition.applicability):
             raise ValueError(f"{definition.id}: unsafe/unsupported auxiliary definition")
@@ -85,6 +86,17 @@ def load_auxiliary(path: str | Path) -> AuxiliaryCatalogue:
         addresses.update(occupied)
         definitions.append(definition)
     return AuxiliaryCatalogue(data["catalogue_id"], data["version"], tuple(definitions))
+
+
+def _scaled_value(raw, scale):
+    """Scale a decoded number, rejecting a non-finite scale or result."""
+    if not math.isfinite(scale):
+        raise ValueError("Non-finite scaling factor")
+    value = (raw if scale == 1 else
+             float(Decimal(str(raw)) * Decimal(str(scale))))
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("Non-finite scaled value")
+    return value
 
 
 def decode_auxiliary(definition: AuxiliaryDefinition, words: tuple[int, ...] | list[int]):
@@ -119,12 +131,11 @@ def decode_auxiliary(definition: AuxiliaryDefinition, words: tuple[int, ...] | l
                 "interpretation": None, "status": "documented_unverified"}
     if definition.data_type == "F32":
         # CHINT DTSU666 and compatible meters: IEEE-754 single precision,
-        # high word (ABCD) first. Non-finite results keep their raw words.
-        value = struct.unpack(">f", struct.pack(">HH", words[0], words[1]))[0]
-        if not math.isfinite(value):
+        # high word (ABCD) first. Non-finite values keep their raw words.
+        raw_number = struct.unpack(">f", struct.pack(">HH", words[0], words[1]))[0]
+        if not math.isfinite(raw_number):
             raise ValueError("Non-finite float; raw words retained")
-        if definition.scale != 1:
-            value = float(Decimal(str(value)) * Decimal(str(definition.scale)))
+        value = _scaled_value(raw_number, definition.scale)
         return {"value": value, "interpretation": None,
                 "status": "documented_unverified"}
     if definition.data_type == "MASK64":
@@ -132,18 +143,7 @@ def decode_auxiliary(definition: AuxiliaryDefinition, words: tuple[int, ...] | l
         value = f"0x{sum(word << (16 * (3 - index)) for index, word in enumerate(words)):016X}"
     else:
         raw_number = decode_words(words, definition.data_type, 1)
-        value = (raw_number if definition.scale == 1 else
-                 float(Decimal(raw_number) * Decimal(str(definition.scale))))
-    if definition.data_type == "F32":
-        # CHINT DTSU666 and compatible meters: IEEE-754 single precision,
-        # high word (ABCD) first. Non-finite results keep their raw words.
-        value = struct.unpack(">f", struct.pack(">HH", words[0], words[1]))[0]
-        if not math.isfinite(value):
-            raise ValueError("Non-finite float; raw words retained")
-        if definition.scale != 1:
-            value = float(Decimal(str(value)) * Decimal(str(definition.scale)))
-        return {"value": value, "interpretation": None,
-                "status": "documented_unverified"}
+        value = _scaled_value(raw_number, definition.scale)
     if definition.data_type == "MASK64":
         raw_number = value
     if raw_number in definition.sentinels:
