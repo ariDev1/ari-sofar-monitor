@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.3b3 — adaptive optional-measurement scheduling
+- Add `ari_sofar.scheduling.StateScheduler` and optional per-device fields (`state_policy`, `state_interval_s`, `state_margin_s`, `state_latency_factor`, `state_max_deferrals`) with validation. Defaults preserve existing behavior: base catalogue no state, v03 every-cycle state.
+- Always acquire AC/PV/battery first; only then decide on the reviewed optional state read. Policies: disabled, every cycle, fixed interval and deadline-aware adaptive (monotonic margin, conservative latency estimate, recent failure penalty, metadata reserve). The deferral count is diagnostic only and never waives the conservative latency or electrical-deadline requirement; after the threshold it stops reserving metadata time. No second worker, transport or arbitrary-register mechanism.
+- Bound latency history to 10 successful samples and 120 s; old outliers expire, startup uses a 0.30 s fallback, failures add a temporary penalty, and a success restores normal acquisition. The worker's next-deadline calculation protects against stale deadline rebasing/backoff.
+- Correct acceptance timing terminology: wall-clock complete cycle duration excludes transport connection establishment/backoff; monotonic request span remains separate.
+- Keep scheduling decisions as runtime diagnostics. Schema v7 has no safe non-request scheduling row; deferrals create no block/measurement, and communication-error outcomes are not reused for intentional deferrals.
+- Integrate the existing metadata scheduler's conservative reserve; state work cannot displace essential electrical requests.
+- Correct acceptance metrics: rename previous-state age at cycle start, add consecutive successful state-response intervals, use persisted cycle completion for state age, distinguish monotonic request span from complete persisted cycle duration, distinguish transport-interface calls from un-instrumented wire-level retries, and separate scheduled-block from temporal coverage.
+- Add deterministic tests for policies, adaptive margin/deferral, slow electrical acquisition, failures, independent devices, metadata reserve, backward compatibility and no fabricated evidence.
+- No physical requests, config changes, database migration, DC bus or CHINT activation. Regression: see the release report.
+
 ## 0.4.3b2 — bounded operating-state acquisition acceptance tooling
 - Extend `tools/state_transition_acceptance.py` with explicit `baseline` (`sofar_hyd_g3/0.2.0`) and `extended` (`sofar_hyd_g3_v03/0.3.0-candidate2`) modes through the same worker, catalogue, transport and storage path. The exact acquisition plan is validated before any physical connection.
 - Default the acceptance database and JSON output to separate temporary paths; refuse the operational database; keep metadata discovery and auxiliary traffic disabled.

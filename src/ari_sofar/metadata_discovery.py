@@ -110,6 +110,13 @@ class MetadataDiscovery:
         p95 = samples[max(0, int(len(samples) * 0.95) - 1)] / 1000
         return min(0.6, max(min_slack, p95 + 0.05))
 
+    def is_due(self):
+        return bool(self.snapshot_id) or time.monotonic() >= self.next_due
+
+    def reserve_seconds(self):
+        """Conservative time reserve only while metadata work is due."""
+        return self._budget_seconds() if self.is_due() else 0.0
+
     def _reads(self):
         if self.include_bms and self.bms_state is not False:
             return IDENTITY_READS + BMS_READS

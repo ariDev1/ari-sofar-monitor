@@ -2,9 +2,11 @@
 
 Python 3.12 package layers are device registry (`devices`), per-device catalogue and pure decoder, read-only transport, one authoritative worker engine, SQLite evidence store, separate calculations and CLI. Transport exposes only holding-register reads and disconnect; RTU can implement the same contract later.
 
-## Accepted v0.4.2 baseline and v0.4.3b2 research
+## Accepted v0.4.2 baseline and v0.4.3b3 research
 
 v0.4.2 documents and preserves the complete measurement-source architecture: inverter-internal AC, the inverter's separate PCC register block, the configured PCC sample mode, BMS/battery evidence, energy counters and the logger transport. `0x1060` is recorded as **inverter configuration**, not meter identity, presence, wiring or communication status; the operator-confirmed CHINT DTSU666 meters on both installations are installation reference, not acquired metadata. Raw words, decoded rows and calculated quantities remain separate layers.
+
+v0.4.3b3 adds deadline-aware, per-device scheduling for only explicitly reviewed optional measurements. Operating state is the first; the internal DC bus is not activated. Policies (`catalogue`, `disabled`, `every_cycle`, `fixed_interval`, `adaptive`) preserve base/v03 behavior when absent, always complete the essential AC/PV/battery sequence first, use monotonic timing, include the existing metadata reserve, and never create evidence for a deferral. No second worker, transport, arbitrary-register mechanism or schema change is introduced.
 
 v0.4.3b2 extends the bounded acceptance utility with explicit baseline/extended modes, a separate temporary acceptance database, allowlist-enforced request plans, monotonic cycle/latency metrics, machine-readable results and repeated-failure termination. Physical execution remains separately authorized.
 

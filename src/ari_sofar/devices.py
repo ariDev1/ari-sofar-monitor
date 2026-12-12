@@ -26,6 +26,11 @@ class Device:
     metadata_catalogue: str | None = None
     metadata_interval_s: float = 3600.0
     bms_discovery: bool = False
+    state_policy: str = "catalogue"
+    state_interval_s: float | None = None
+    state_margin_s: float = 0.05
+    state_latency_factor: float = 2.0
+    state_max_deferrals: int = 5
 
 
 @dataclass(frozen=True)
@@ -60,7 +65,21 @@ def load_settings(path: str | Path) -> Settings:
                    not device.metadata_catalogue.endswith(".toml"))) or
                  not isinstance(device.metadata_interval_s, (int, float)) or
                  device.metadata_interval_s < 60 or
-                 not isinstance(device.bms_discovery, bool)):
+                 not isinstance(device.bms_discovery, bool) or
+                 device.state_policy not in {
+                     "catalogue", "disabled", "every_cycle",
+                     "fixed_interval", "adaptive"} or
+                 (device.state_interval_s is not None and
+                  (not isinstance(device.state_interval_s, (int, float)) or
+                   device.state_interval_s <= 0)) or
+                 (device.state_policy == "fixed_interval" and
+                  device.state_interval_s is None) or
+                 not isinstance(device.state_margin_s, (int, float)) or
+                 not 0 <= device.state_margin_s <= 5 or
+                 not isinstance(device.state_latency_factor, (int, float)) or
+                 not 1 <= device.state_latency_factor <= 10 or
+                 not isinstance(device.state_max_deferrals, int) or
+                 not 1 <= device.state_max_deferrals <= 100):
                 raise ValueError("Invalid device fields or polling interval")
             devices.append(device)
         except (TypeError, ValueError) as exc:

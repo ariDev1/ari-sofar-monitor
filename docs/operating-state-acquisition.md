@@ -156,7 +156,7 @@ The offline analysis now reports:
 
 No new statistical framework was introduced.
 
-## 9. Acceptance utility (offline-tested, not executed)
+## 9. Acceptance utility (offline-tested; physical acceptance completed)
 
 `tools/state_transition_acceptance.py` now supports two explicit modes through
 the same worker, transport, catalogue and storage path:
@@ -192,18 +192,29 @@ discovery job, passes no auxiliary catalogue and wraps the transport in an
 allowlist that rejects any request outside the approved plan.
 
 Recorded metrics per device and mode: attempted/completed cycles, electrical
-and state successes/failures, per-block latency (monotonic), actual cycle
-duration (monotonic request span), median/p95/max duration, cycle-start
-intervals, electrical and state coverage, overruns, request/response offsets,
-state raw words and decoded values with measurement IDs, state age at cycle
-end, catalogue/decoder identities, and separate communication/decoding/storage
-outcomes. Results are written as machine-readable JSON.
+and state successes/failures, per-block latency (monotonic), **request span**
+(monotonic first request start to last response end) and **complete cycle
+duration** (persisted wall-clock `completed_at − started_at`; it excludes
+transport connection establishment and worker backoff but includes the block
+requests, decoding and storage), median/p95/max for both, cycle-start intervals, scheduled-block
+and temporal coverage, overruns, request/response offsets, state raw words and
+decoded values with measurement IDs, state age at cycle start/completion and
+consecutive state-response intervals, catalogue/decoder identities, and separate
+communication/decoding/storage outcomes. Results are written as machine-readable
+JSON. Interface call counts are not claimed as wire-level request counts;
+internal transport retries are not instrumented.
 
 `max_cycle_ms` is now populated from the monotonic cycle duration. A bounded
 run stops after the configured number of consecutive all-block communication
 failures and preserves the evidence already stored.
 
-## 10. Bounded physical acceptance procedure (not executed)
+## 10. Bounded physical acceptance procedure (completed for v0.4.3b2)
+
+The v0.4.3b2 baseline/extended physical acceptance has been completed under
+separate operator authorization and exclusive ownership. Device-specific
+results are preserved in the local private acceptance databases/JSON and are not
+committed. The procedure below remains the template for any future re-run; no
+additional run was performed for v0.4.3b3.
 
 **Authorization and ownership**
 

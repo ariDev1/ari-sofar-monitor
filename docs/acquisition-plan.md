@@ -145,3 +145,12 @@ proposed bounded acceptance procedure. The existing `0x06CC` internal DC-bus
 definition and its stored evidence are reviewed in
 [internal DC bus research](internal-dc-bus-research.md); neither register is
 activated for production acquisition here.
+
+
+## v0.4.3b3 adaptive optional-measurement scheduling
+
+A per-device scheduler now decides whether a reviewed optional measurement
+(operating state first) is due after the essential AC/PV/battery sequence, using
+monotonic deadlines and a conservative latency estimate. See
+[adaptive acquisition scheduling](adaptive-acquisition-scheduling.md). The
+internal DC bus remains inactive, and no arbitrary-register mechanism exists.

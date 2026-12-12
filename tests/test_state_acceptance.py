@@ -58,14 +58,18 @@ def test_baseline_plan_and_metrics_are_separate_from_operational_db(tmp_path):
     assert metrics["cycles_attempted"] == 2
     assert metrics["state"]["success"] == 0
     assert metrics["electrical"]["ac"]["success"] == 2
-    assert metrics["electrical_coverage"]["ac"] == 1
+    assert metrics["scheduled_block_coverage"]["ac"] == 1
+    assert metrics["temporal_acquisition_coverage"] == 1
+    assert metrics["temporal_electrical_coverage"] == 1
     assert metrics["state_coverage"] == 0
     assert metrics["max_cycle_ms"] > 0
-    assert metrics["cycle_duration_summary"]["count"] == 2
+    assert metrics["request_span_summary"]["count"] == 2
+    assert metrics["cycle_duration_complete_summary"]["count"] == 2
     assert metrics["cycle_start_interval_summary"]["count"] == 1
-    assert metrics["physical_request_count"] == 6
-    assert metrics["expected_request_count"] == 6
-    assert metrics["retry_request_count"] == 0
+    assert metrics["transport_interface_call_count"] == 6
+    assert metrics["expected_scheduled_block_count"] == 6
+    assert metrics["interface_retry_count"] == 0
+    assert metrics["wire_request_count_verified"] is False
     assert metrics["latency_summary"]["ac"]["count"] == 2
     assert metrics["unexpected_requests"] == []
     store = Store(database)
@@ -100,7 +104,12 @@ def test_extended_plan_acquires_state_with_provenance(tmp_path):
     assert state["decoder_version"]
     assert metrics["state_request_offset_summary"]["count"] == 2
     assert metrics["state_response_offset_summary"]["count"] == 2
-    assert metrics["state_freshness_summary"]["count"] == 1
+    assert metrics["state_age_at_cycle_start_summary"]["count"] == 1
+    assert metrics["state_age_at_cycle_completion_summary"]["count"] == 2
+    assert metrics["state_response_interval_summary"]["count"] == 1
+    assert metrics["temporal_state_coverage"] == 1
+    assert state["cycle_completed_at"] is not None
+    assert state["state_age_at_cycle_completion_ms"] is not None
 
 
 def test_reused_acceptance_database_does_not_mix_runs(tmp_path):

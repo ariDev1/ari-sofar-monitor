@@ -12,6 +12,7 @@ operator authorization; this tool never writes device settings.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -159,19 +160,23 @@ def empty_metrics(device_id, mode, catalogue, plan):
         "electrical": {name: {"success": 0, "failed": 0} for name in ELECTRICAL},
         "state": {"success": 0, "failed": 0, "measurements": []},
         "latency_ms": {name: [] for name, _, _ in plan},
-        "cycle_duration_ms": [],
+        "request_span_ms": [],
         "cycle_start_intervals_ms": [],
         "request_offsets_ms": [],
         "response_offsets_ms": [],
         "state_request_offsets_ms": [],
         "state_response_offsets_ms": [],
-        "state_age_at_cycle_end_ms": [],
-        "state_freshness_ms": [],
+        "state_age_at_cycle_start_ms": [],
         "block_outcomes": {},
         "max_cycle_ms": 0,
         "timing_basis": {
-            "cycle_duration": ("monotonic first request start to last response "
-                               "end; excludes connection setup and backoff"),
+            "request_span": ("monotonic first request start to last response "
+                              "end; excludes connection setup and backoff"),
+            "cycle_duration_complete": ("wall-clock persisted acquire_cycle "
+                                        "started_at to completed_at; excludes "
+                                        "transport connection establishment and "
+                                        "worker backoff, includes requests, "
+                                        "decoding and storage"),
             "latency": "BlockResult.latency_ms, monotonic around each request",
             "offsets": "original UTC request/response timestamps",
         },
@@ -183,6 +188,7 @@ def run_device(device, catalogue, database, mode, cycles, *,
     """Run one bounded acceptance device and return machine-readable metrics."""
     plan = validate_catalogue(mode, catalogue)
     metrics = empty_metrics(device.id, mode, catalogue, plan)
+    metrics["electrical_complete_cycles"] = 0
     from ari_sofar.decoder import DECODER_VERSION
     metrics["decoder_version"] = DECODER_VERSION
     store = Store(database)
@@ -218,18 +224,19 @@ def run_device(device, catalogue, database, mode, cycles, *,
             started = min(call["monotonic_started"] for call in calls)
             ended = max(call["monotonic_ended"] for call in calls)
             duration = (ended - started) * 1000
-            metrics["cycle_duration_ms"].append(duration)
+            metrics["request_span_ms"].append(duration)
             if metrics.get("_last_start") is not None:
                 metrics["cycle_start_intervals_ms"].append(
                     (started - metrics["_last_start"]) * 1000)
             metrics["_last_start"] = started
-            metrics["max_cycle_ms"] = max(metrics["max_cycle_ms"], duration)
+            metrics["max_request_span_ms"] = max(
+                metrics.get("max_request_span_ms", 0), duration)
         request_times, response_times = [], []
         by_name = {block.name: block for block in blocks}
         starts = [block.request_started_at for block in blocks
                   if block.request_started_at is not None]
         if starts and last_state_success is not None:
-            metrics["state_freshness_ms"].append(
+            metrics["state_age_at_cycle_start_ms"].append(
                 max(0.0, (min(starts) - last_state_success).total_seconds() * 1000))
         for block in blocks:
             name = block.name
@@ -275,11 +282,14 @@ def run_device(device, catalogue, database, mode, cycles, *,
                 (state.response_received_at -
                  ac.response_received_at).total_seconds() * 1000)
         if (state is not None and state.outcome == "success"
-                and state.response_received_at and response_times):
-            metrics["state_age_at_cycle_end_ms"].append(
-                (max(response_times) -
-                 state.response_received_at).total_seconds() * 1000)
+                and state.response_received_at):
             last_state_success = state.response_received_at
+        electrical_blocks = [block for block in blocks
+                             if block.name in ELECTRICAL]
+        if (len(electrical_blocks) == len(ELECTRICAL)
+                and all(block.outcome == "success"
+                        for block in electrical_blocks)):
+            metrics["electrical_complete_cycles"] += 1
         if blocks and all(block.outcome != "success" for block in blocks):
             consecutive_failures += 1
             if consecutive_failures >= max_consecutive_failures:
@@ -288,11 +298,21 @@ def run_device(device, catalogue, database, mode, cycles, *,
         else:
             consecutive_failures = 0
 
+    scheduled_device = replace(
+        device,
+        state_policy=("disabled" if mode == "baseline" else "every_cycle"),
+        state_interval_s=None)
     try:
-        run_worker(device, factory, catalogue, store, cycles=cycles,
+        run_worker(scheduled_device, factory, catalogue, store, cycles=cycles,
                    stop_event=stop, report=report)
+        cycle_map = {}
         if cycle_ids:
             placeholders = ",".join("?" for _ in cycle_ids)
+            for row in store.db.execute(f"""
+                SELECT cycle_id,started_at,completed_at FROM cycles
+                WHERE device_id=? AND cycle_id IN ({placeholders})
+            """, (device.id, *cycle_ids)).fetchall():
+                cycle_map[row[0]] = (row[1], row[2])
             measurements = store.db.execute(f"""
                 SELECT measurement_id,cycle_id,block_id,raw_words_json,value,unit,
                        decoder_version,semantic_status,request_started_at,
@@ -300,29 +320,59 @@ def run_device(device, catalogue, database, mode, cycles, *,
                 FROM measurements
                 WHERE device_id=? AND name='inverter_operating_state'
                   AND cycle_id IN ({placeholders})
-                ORDER BY measurement_id
+                ORDER BY response_received_at,measurement_id
             """, (device.id, *cycle_ids)).fetchall()
         else:
             measurements = []
         metrics["state"]["measurements_stored"] = len(measurements)
-        metrics["state"]["measurements"] = [{
-            "measurement_id": row[0], "cycle_id": row[1], "block_id": row[2],
-            "raw_words": json.loads(row[3]), "value": row[4], "unit": row[5],
-            "decoder_version": row[6], "semantic_status": row[7],
-            "request_started_at": row[8], "response_received_at": row[9],
-        } for row in measurements]
+        state_response_times = []
+        state_age_at_completion = []
+        metrics["state"]["measurements"] = []
+        for row in measurements:
+            completed = cycle_map.get(row[1], (None, None))[1]
+            response_at = row[9]
+            age_at_completion = None
+            if completed and response_at:
+                age_at_completion = (
+                    datetime.fromisoformat(completed) -
+                    datetime.fromisoformat(response_at)).total_seconds() * 1000
+                state_response_times.append(datetime.fromisoformat(response_at))
+                state_age_at_completion.append(age_at_completion)
+            metrics["state"]["measurements"].append({
+                "measurement_id": row[0], "cycle_id": row[1], "block_id": row[2],
+                "raw_words": json.loads(row[3]), "value": row[4], "unit": row[5],
+                "decoder_version": row[6], "semantic_status": row[7],
+                "request_started_at": row[8], "response_received_at": row[9],
+                "cycle_completed_at": completed,
+                "state_age_at_cycle_completion_ms": age_at_completion,
+            })
         metrics["cycles_attempted"] = (
             metrics["cycles_completed"] + metrics["attempts_without_cycle"])
-        metrics["electrical_coverage"] = {
+        metrics["scheduled_block_coverage"] = {
             name: (metrics["electrical"][name]["success"] /
                    metrics["cycles_completed"]
                    if metrics["cycles_completed"] else None)
             for name in ELECTRICAL}
+        metrics["temporal_acquisition_coverage"] = (
+            metrics["cycles_completed"] / cycles if cycles else None)
+        metrics["temporal_electrical_coverage"] = (
+            metrics["electrical_complete_cycles"] / cycles if cycles else None)
         metrics["state_coverage"] = (
             metrics["state"]["success"] / metrics["cycles_completed"]
             if metrics["cycles_completed"] else None)
-        metrics["cycle_duration_summary"] = summarize(
-            metrics["cycle_duration_ms"])
+        metrics["temporal_state_coverage"] = (
+            metrics["state"]["measurements_stored"] / cycles if cycles else None)
+        complete_durations = []
+        for cycle_id in cycle_ids:
+            started_at, completed_at = cycle_map.get(cycle_id, (None, None))
+            if started_at and completed_at:
+                complete_durations.append(
+                    (datetime.fromisoformat(completed_at) -
+                     datetime.fromisoformat(started_at)).total_seconds() * 1000)
+        metrics["cycle_duration_complete_ms"] = complete_durations
+        metrics["max_cycle_ms"] = max(complete_durations) if complete_durations else 0
+        metrics["request_span_summary"] = summarize(metrics["request_span_ms"])
+        metrics["cycle_duration_complete_summary"] = summarize(complete_durations)
         metrics["cycle_start_interval_summary"] = summarize(
             metrics["cycle_start_intervals_ms"])
         metrics["request_offset_summary"] = summarize(
@@ -333,19 +383,28 @@ def run_device(device, catalogue, database, mode, cycles, *,
             metrics["state_request_offsets_ms"])
         metrics["state_response_offset_summary"] = summarize(
             metrics["state_response_offsets_ms"])
-        metrics["state_age_summary"] = summarize(
-            metrics["state_age_at_cycle_end_ms"])
-        metrics["state_freshness_summary"] = summarize(
-            metrics["state_freshness_ms"])
+        metrics["state_age_at_cycle_start_summary"] = summarize(
+            metrics["state_age_at_cycle_start_ms"])
+        metrics["state_age_at_cycle_completion_summary"] = summarize(
+            state_age_at_completion)
+        intervals = [
+            (later - earlier).total_seconds() * 1000
+            for earlier, later in zip(state_response_times,
+                                      state_response_times[1:])]
+        metrics["state_response_interval_summary"] = summarize(intervals)
         metrics["latency_summary"] = {
             name: summarize(values)
             for name, values in metrics["latency_ms"].items()}
-        metrics["physical_request_count"] = len(recorder.calls)
-        metrics["expected_request_count"] = (
+        metrics["transport_interface_call_count"] = len(recorder.calls)
+        metrics["expected_scheduled_block_count"] = (
             metrics["cycles_completed"] * len(plan))
-        metrics["retry_request_count"] = (
-            metrics["physical_request_count"] -
-            metrics["expected_request_count"])
+        metrics["interface_retry_count"] = (
+            metrics["transport_interface_call_count"] -
+            metrics["expected_scheduled_block_count"])
+        metrics["wire_request_count_verified"] = False
+        metrics["wire_request_count_note"] = (
+            "transport-interface calls only; internal transport retries are "
+            "not instrumented and are not claimed as wire-level requests")
         metrics["unexpected_requests"] = [
             {"address": f"0x{address:04X}", "count": count}
             for address, count in unexpected]

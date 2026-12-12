@@ -13,6 +13,7 @@ import uuid
 
 from .decoder import DECODER_VERSION, decode_block
 from .measurements import BlockResult
+from .scheduling import StateScheduler
 
 # One documented FC03 request now starts at the grid-output capability mask
 # (0x0480-0x0483) and continues through total power factor (0x04BD). This keeps
@@ -32,6 +33,12 @@ class ChannelLockError(RuntimeError):
 def acquisition_plan(catalogue):
     """The reviewed request plan for a catalogue identity; no dynamic scan."""
     return BLOCKS + (STATE_BLOCK,) if catalogue.id == "sofar_hyd_g3_v03" else BLOCKS
+
+
+def next_electrical_deadline(deadline, cycle_started, poll_interval):
+    """Never overestimate the next start after a rebase/backoff."""
+    return max(deadline + poll_interval,
+               cycle_started + poll_interval)
 
 
 def _iso(dt: datetime) -> str:
@@ -106,7 +113,8 @@ def _disconnect(device, transport):
         transport.disconnect()
 
 
-def acquire_cycle(device, transport, catalogue, store):
+def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
+                  next_deadline=None, metadata_reserve=0.0):
     compatible, compatibility_status = catalogue.compatibility(device.model, device.firmware)
     if not compatible:
         raise ValueError(f"{device.id}: {compatibility_status}")
@@ -116,10 +124,8 @@ def acquire_cycle(device, transport, catalogue, store):
     store.begin_cycle(cycle_id, device.id, _iso(started), catalogue.id,
                       catalogue.version, DECODER_VERSION, compatibility_status)
     results = []
-    # Optional documented state sample is appended after all accepted
-    # electrical reads, and only for the explicitly assigned new catalogue.
-    blocks = acquisition_plan(catalogue)
-    for name, address, count in blocks:
+
+    def perform(name, address, count):
         try:
             with _serialized_channel(device):
                 request_at = datetime.now(timezone.utc)
@@ -129,54 +135,86 @@ def acquire_cycle(device, transport, catalogue, store):
                 except Exception as exc:
                     communication = BlockResult(
                         name, address, count, request_at, datetime.now(timezone.utc),
-                        (time.monotonic() - monotonic_start) * 1000, None, "communication_error",
-                        f"{type(exc).__name__}: {exc}")
+                        (time.monotonic() - monotonic_start) * 1000, None,
+                        "communication_error", f"{type(exc).__name__}: {exc}")
                 else:
                     response_at = datetime.now(timezone.utc)
                     latency = (time.monotonic() - monotonic_start) * 1000
                     if len(raw) != count:
                         communication = BlockResult(
-                            name, address, count, request_at, response_at, latency, raw,
-                            "communication_error", f"Expected {count} words, received {len(raw)}")
+                            name, address, count, request_at, response_at, latency,
+                            raw, "communication_error",
+                            f"Expected {count} words, received {len(raw)}")
                     else:
-                        communication = BlockResult(name, address, count, request_at, response_at,
-                                                    latency, raw, "success")
+                        communication = BlockResult(
+                            name, address, count, request_at, response_at,
+                            latency, raw, "success")
 
         except ChannelLockError as exc:
             # A local contention is not a request or a response.
             store.finish_cycle(cycle_id, _iso(datetime.now(timezone.utc)), False,
                                "coordination_error")
             raise
-        # Persist the response before invoking any decoder. A local storage failure
-        # raises as a storage error and is never converted into a communication error.
+        # Persist the response before invoking any decoder. A local storage
+        # failure raises as a storage error and is never converted into a
+        # communication error.
         block_id = store.add_block(cycle_id, device.id, communication, catalogue.id,
                                    catalogue.version, DECODER_VERSION)
         if communication.outcome != "success":
             store.set_decode_outcome(block_id, "not_run")
-            results.append(communication)
-            continue
-
-        try:
-            decoded = decode_block(catalogue, address, communication.raw or ())
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            store.set_decode_outcome(block_id, "error", error)
-            results.append(replace(communication, decoding_outcome="error",
-                                   decoding_error=error, storage_outcome="success"))
-            continue
-        store.set_decode_outcome(block_id, "success")
-        try:
-            signs = {d.id: d.sign_status for d in catalogue.definitions}
-            store.add_measurements(cycle_id, device.id, catalogue.id, catalogue.version,
-                                   block_id, communication, decoded, signs)
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            store.set_storage_outcome(block_id, "decoded_insert_error", error)
-            results.append(replace(communication, decoding_outcome="success",
-                                   storage_outcome="error", storage_error=error))
+            result = communication
         else:
-            results.append(replace(communication, decoding_outcome="success",
-                                   storage_outcome="success"))
+            try:
+                decoded = decode_block(catalogue, address, communication.raw or ())
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                store.set_decode_outcome(block_id, "error", error)
+                result = replace(communication, decoding_outcome="error",
+                                 decoding_error=error, storage_outcome="success")
+            else:
+                store.set_decode_outcome(block_id, "success")
+                try:
+                    signs = {d.id: d.sign_status for d in catalogue.definitions}
+                    store.add_measurements(cycle_id, device.id, catalogue.id,
+                                           catalogue.version, block_id,
+                                           communication, decoded, signs)
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+                    store.set_storage_outcome(block_id, "decoded_insert_error", error)
+                    result = replace(communication, decoding_outcome="success",
+                                     storage_outcome="error", storage_error=error)
+                else:
+                    result = replace(communication, decoding_outcome="success",
+                                     storage_outcome="success")
+        results.append(result)
+        return result
+
+    if state_scheduler is None:
+        for name, address, count in acquisition_plan(catalogue):
+            perform(name, address, count)
+    else:
+        # Essential electrical sequence is always attempted first.
+        for name, address, count in BLOCKS:
+            perform(name, address, count)
+        if state_scheduler.enabled:
+            now = state_scheduler.clock()
+            decision = state_scheduler.decide(
+                now, next_deadline, metadata_reserve=metadata_reserve)
+            if decision["request"]:
+                state_scheduler.record_attempt(now)
+                result = perform(state_scheduler.measurement.name,
+                                 state_scheduler.measurement.address,
+                                 state_scheduler.measurement.count)
+                if result.outcome != "success":
+                    status = "communication_failed"
+                elif result.decoding_outcome == "error":
+                    status = "decode_failed"
+                elif result.storage_outcome == "error":
+                    status = "storage_failed"
+                else:
+                    status = "acquired"
+                state_scheduler.record_result(status, result.latency_ms)
+
     completed = datetime.now(timezone.utc)
     elapsed = time.monotonic() - started_mono
     overrun = elapsed > device.poll_interval
@@ -187,10 +225,11 @@ def acquire_cycle(device, transport, catalogue, store):
 
 
 def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_event=None,
-               report=None, metadata_job=None):
+               report=None, metadata_job=None, state_scheduler=None):
     """Run bounded attempts or continuous acquisition with capped reconnect backoff."""
     if cycles is not None and cycles <= 0:
         raise ValueError("cycles must be positive or None")
+    scheduler = state_scheduler or StateScheduler(device, catalogue)
     attempts = 0
     deadline = time.monotonic()
     backoff = 1.0
@@ -223,7 +262,14 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     if metadata_job:
                         metadata_job.reconnect(store)
                 cycle_started = time.monotonic()
-                cycle_id, blocks, overrun = acquire_cycle(device, transport, catalogue, store)
+                metadata_reserve = (metadata_job.reserve_seconds()
+                                    if metadata_job else 0.0)
+                next_deadline = next_electrical_deadline(
+                    deadline, cycle_started, device.poll_interval)
+                cycle_id, blocks, overrun = acquire_cycle(
+                    device, transport, catalogue, store,
+                    state_scheduler=scheduler, next_deadline=next_deadline,
+                    metadata_reserve=metadata_reserve)
                 attempts += 1
                 notify(cycle_id, blocks, overrun)
                 if metadata_job and all(block.outcome == "success" for block in blocks):
