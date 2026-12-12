@@ -126,6 +126,12 @@ function showError(error) {
 async function init() {
   setupDrawers();
   setupHistory();
+  const consistency = document.getElementById("ac-consistency-toggle");
+  consistency.addEventListener("click", () => {
+    const open = consistency.getAttribute("aria-expanded") === "true";
+    consistency.setAttribute("aria-expanded", String(!open));
+    document.getElementById("ac-consistency").hidden = open;
+  });
   try {
     const running = await version();
     text("app-version", `v${running.version}`);

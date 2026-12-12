@@ -98,7 +98,8 @@ def test_bms_discovery_reads_mask_first_then_supported_items(tmp_path):
         run_steps(job, store, fake, count=len(job._reads()) + 1)
         bms_calls = [call for call in fake.calls if call[0] >= 0x9000]
         assert bms_calls == [(0x9000, 4), (0x9007, 4), (0x900B, 1),
-                             (0x900C, 1), (0x900D, 1), (0x9016, 2)]
+                             (0x900C, 1), (0x900D, 1), (0x9016, 2),
+                             (0x9022, 1)]
         summary = EvidenceQueries(database).latest_metadata(DEVICE.id)
         assert summary["values"]["bms_manufacturer"]["value"] == "SOFAR   "
         assert summary["values"]["bms_version"]["value"] == 7
@@ -219,6 +220,24 @@ def test_insufficient_electrical_slack_defers_all_metadata(tmp_path):
         job.step(replace(DEVICE, poll_interval=0.25), fake, store, cycle_elapsed=0.1)
         assert not fake.calls
         assert not EvidenceQueries(store.path).auxiliary_snapshots(DEVICE.id)
+    finally:
+        store.close()
+
+
+def test_metadata_budget_reserves_time_for_slow_auxiliary_responses(tmp_path):
+    store = Store(tmp_path / "evidence.sqlite")
+    try:
+        fake = Fake()
+        job = MetadataDiscovery(CAT, 3600)
+        job.recent_latencies.extend([380.0, 400.0, 420.0])
+        assert 0.4 <= job._budget_seconds() <= 0.6
+        job.step(DEVICE, fake, store, cycle_elapsed=0.6)  # 0.4 s left, ~0.45 reserved
+        assert not fake.calls
+        job.recent_latencies.clear()
+        job.recent_latencies.extend([60.0, 70.0])
+        assert job._budget_seconds() == 0.25
+        job.step(DEVICE, fake, store, cycle_elapsed=0.6)
+        assert fake.calls
     finally:
         store.close()
 

@@ -1,8 +1,9 @@
-# Prioritized, bounded acquisition plan (v0.4.0)
+# Prioritized, bounded acquisition plan (v0.4.1)
 
-Everything below is read-only (FC03 only). Priority 1 and the reviewed portions
-of priority 2 were **executed on 2026-12-12** with operator-authorized, exclusive
-logger ownership; results are in [battery and BMS coverage](battery-bms-coverage.md).
+Everything below is read-only (FC03 only). Priority 1, the reviewed portions of
+priority 2, and priority 3/3b were **executed on 2026-12-12** with
+operator-authorized, exclusive logger ownership; results are in
+[battery and BMS coverage](battery-bms-coverage.md).
 Later priorities remain proposed. No register write, selector write,
 schedule/page selector, reset-on-read register or unrestricted scan is proposed
 or was performed.
@@ -72,21 +73,24 @@ documented derivation.
 stays unavailable from the device, even though the model nameplate is known
 externally.
 
-## Priority 3b — BTS pack block (proposed, not executed)
+## Priority 3b — BTS pack block and battery configuration — **executed in v0.4.1**
 
-Read-only, **no selector write**:
+Read-only, **no selector write**, with operator authorization:
 
-| Step | Address | Count | Document | Note |
+| Step | Address | Count | Document | Result |
 |---|---|---|---|---|
-| 3b-i | `0x9040` | 4 | 2021 PDF p. 29 | Pack/realtime block mask |
-| 3b-ii | `0x9044` | 1 | sofar-modbus battery_pack.py | Which pack the tower currently serves |
-| 3b-iii | `0x9072` / `0x9073` | 1 / 1 | sofar-modbus | Remaining and full-charge Ah of the served pack |
-| 3b-iv | `0x9074` | 1 | sofar-modbus | Cycle count of the served pack |
+| 3b-i | `0x9022` | 1 | sofar-modbus device.py online groups | `0x0003` on both; mask bit declared clear (reviewed exception) |
+| 3b-ii | `0x9040` | 4 | 2021 PDF p. 29 | `0x03FFFFFFFFFFFFFF` on both |
+| 3b-iii | `0x9044` | 1 before/after | sofar-modbus battery_pack.py | `0x0000` before and after on both |
+| 3b-iv | `0x9072` / `0x9073` | 1 / 1 | sofar-modbus | ARI 51.5 / 103.8 Ah; Labor 253.3 / 107.9 Ah (unresolved) |
+| 3b-v | `0x9074` | 1 | sofar-modbus | 0 / 64; matches `0x060A` |
+| 3b-vi | `0x1048–0x1052` | 1 each | V1.22 battery configuration; sofar-modbus settings.py | configuration profile read; 200 Ah/450 V contradicts the installation and is not used for energy |
+| 3b-vii | `0x0696` / `0x069A` | 2 / 2 | V1.22 / HA-Solarman lifetime counters | 3.0 / 0.6 kWh and 1326.2 / 360.8 kWh |
 
-These identify one served pack, not all packs. They cannot produce a nominal
-kWh without a validated nominal voltage. Per-pack cell data still requires the
-`0x9020` selector write and remains excluded. A separate authorization is
-required.
+These identify one served pack, not all packs. Per-pack cell data still
+requires the `0x9020` selector write and remains excluded. The pack block is
+multiplexed: only the currently served pack is visible, and values are not
+combined when the served identifier changes.
 
 ## Priority 4 — not proposed
 

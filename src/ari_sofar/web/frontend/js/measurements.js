@@ -1,13 +1,44 @@
 // SOFAR labels map to stable catalogue IDs, never to inferred flow directions.
 import {formatValue, signClass} from "./formatting.js";
-const inverterRows = [
-  ["U", "ac_voltage"], ["I", "inverter_current"],
-  ["P", "inverter_active_power"], ["Q", "inverter_reactive_power"],
-  ["PF", "inverter_power_factor"],
+const AC_PHASES = ["l1", "l2", "l3", "total"];
+const AC_MATRICES = [
+  {
+    location: "inverter", title: "Inverter AC", note: "Reported · calculated *",
+    rows: [
+      {label: "Voltage", channel: p => p === "total" ? null : `ac_voltage_${p}`},
+      {label: "Current", channel: p => p === "total" ? null : `inverter_current_${p}`, meter: "unsigned"},
+      {label: "Active power", channel: p => `inverter_active_power_${p}`, meter: "signed"},
+      {label: "Reactive power", channel: p => `inverter_reactive_power_${p}`},
+      {label: "Power factor", channel: p => p === "total" ? "power_factor_total_reported" :
+        `inverter_power_factor_${p}_candidate`},
+      {label: "Reported S", channel: p => p === "total" ?
+        "inverter_apparent_power_total_reported" : null},
+      {label: "Apparent S*", channel: p => p === "total" ? null :
+        `inverter_apparent_power_${p}`, calc: true, meter: "unsigned"},
+      {label: "Nonactive N*", channel: p => p === "total" ? null :
+        `inverter_non_active_power_${p}`, calc: true},
+      {label: "Calculated PF*", channel: p => p === "total" ? null :
+        `inverter_calculated_pf_${p}`, calc: true, meter: "signed", meterScale: 1},
+    ],
+  },
+  {
+    location: "pcc", title: "Grid (PCC)", note: "PCC voltage not identified",
+    rows: [
+      {label: "Current", channel: p => p === "total" ? null : `pcc_current_${p}`,
+       meter: "unsigned"},
+      {label: "Active power", channel: p => `pcc_active_power_${p}`, meter: "signed"},
+      {label: "Reactive power", channel: p => `pcc_reactive_power_${p}`},
+      {label: "Power factor", channel: p => p === "total" ? null :
+        `pcc_power_factor_${p}`},
+      {label: "Reported S", channel: p => p === "total" ?
+        "pcc_apparent_power_total_reported" : null},
+    ],
+  },
 ];
-const pccRows = [
-  ["I", "pcc_current"], ["P", "pcc_active_power"],
-  ["Q", "pcc_reactive_power"], ["PF", "pcc_power_factor"],
+const AC_KEYS = [
+  ["inverter_active_power_total", "Inverter AC · active power"],
+  ["pcc_active_power_total", "Grid (PCC) · active power"],
+  ["ac_frequency", "Frequency"],
 ];
 const batteryElectrical = [["Voltage", "battery1_voltage"], ["Current", "battery1_current"],
   ["Power", "battery1_power"]];
@@ -29,12 +60,12 @@ function createRow(label, id) {
   element.append(name, value, unit);
   return element;
 }
-function setRow(element, m) {
+function setValue(element, m, channel) {
   const number = element.querySelector("strong");
-  number.textContent = m ? formatValue(m.value, element.dataset.channel, m.unit) : "—";
+  number.textContent = m ? formatValue(m.value, channel, m.unit) : "—";
   if (m?.capability_status === "unsupported") number.textContent = "—";
   else if (m?.capability_status === "unknown") number.textContent += " ?";
-  const color = signClass(m?.value, element.dataset.channel, m?.unit);
+  const color = signClass(m?.value, channel, m?.unit);
   number.classList.toggle("positive", color === "positive");
   number.classList.toggle("negative", color === "negative");
   const word = m?.capability_word;
@@ -47,18 +78,26 @@ function setRow(element, m) {
     m.p_exceeds_s ? "; P MAGNITUDE EXCEEDS U·I (N withheld, not clamped)" : ""}${
     m.outside_expected_range ? "; OUTSIDE EXPECTED |PF| ≤ 1 (unchanged)" : ""}` :
     "No acquired measurement in latest cycle";
-  element.querySelector(".label").title = m?.outside_expected_range ?
+  const label = element.querySelector(".label");
+  if (label) label.title = m?.outside_expected_range ?
     "Unexpected calculated PF magnitude; original P/S is preserved" :
     m?.capability_status === "unsupported" ?
       "Declared unsupported by this response's capability mask; the original word remains stored" :
-    element.dataset.channel.includes("power_factor_") &&
-    element.dataset.channel.endsWith("_candidate") ?
+    channel.includes("power_factor_") && channel.endsWith("_candidate") ?
       "Candidate inverter power-factor definition; validation pending" : "";
   element.classList.toggle("unexpected", Boolean(m?.outside_expected_range));
   element.classList.toggle("provisional", Boolean(m && (
     m.semantic_status === "candidate" || m.semantic_status === "provisional" ||
     m.capability_status === "unknown")));
-  element.querySelector(".unit").textContent = m?.unit === "1" ? "" : m?.unit || "";
+  const unit = element.querySelector(".unit");
+  if (unit) unit.textContent = m?.unit === "1" ? "" : m?.unit || "";
+  element.classList.toggle("unavailable", !m || number.textContent === "—");
+  element.dataset.valueAvailable = m && number.textContent !== "—" ? "true" : "false";
+  const numeric = m && number.textContent !== "—" ? Number(m.value) : null;
+  element.dataset.numeric = numeric != null && Number.isFinite(numeric) ? String(numeric) : "";
+}
+function setRow(element, m) {
+  setValue(element, m, element.dataset.channel);
 }
 function setDerivedRow(row, value, unit, title, provisional = false) {
   if (!row) return;
@@ -72,6 +111,12 @@ const UNIT_SUFFIXES = new Set(["text", "raw", "bitmask", "count", "cycle"]);
 export const displayUnit = unit => !unit || unit === "1" || UNIT_SUFFIXES.has(unit) ? "" : unit;
 export const hexWord = (value, width = 4) => `0x${Number(value).toString(16)
   .toUpperCase().padStart(width, "0")}`;
+export function onlineGroups(value) {
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 0 || number > 0xFFFF) return null;
+  return Array.from({length: 16}, (_, bit) => bit + 1)
+    .filter(group => (number >> (group - 1)) & 1);
+}
 export function setBitList(value, width = 32) {
   const bits = [];
   for (let bit = 0; bit < width; bit += 1)
@@ -99,6 +144,15 @@ export function packLayoutText(value) {
   return {value: `${groups} group${groups === 1 ? "" : "s"} × ${packs} pack${packs === 1 ? "" : "s"} (${hexWord(layout)})`,
           detail: "documented byte layout, provisional decoding"};
 }
+function capacityFreshness(inferred) {
+  const freshness = inferred?.freshness || {};
+  const state = {current: "Current", last_known: "Last known", stale: "Stale"}[freshness.state] || "Unresolved";
+  const observed = inferred?.snapshot_completed_at || inferred?.observed_at;
+  const refresh = freshness.refresh === "interrupted" ? " · refresh interrupted" :
+    freshness.refresh === "completed_without_capacity_inputs" ?
+      " · latest refresh had no capacity inputs" : "";
+  return `${state}${observed ? ` · observed ${observed}` : ""}${refresh}`;
+}
 export function renderBatteryInfo(target, device) {
   if (!target) return;
   target.replaceChildren();
@@ -106,6 +160,10 @@ export function renderBatteryInfo(target, device) {
   const inferred = device?.battery_capacity_inferred;
   const rows = [];
   const add = (label, text, title) => rows.push([label, text, title]);
+  const attempt = device?.discovery?.attempt;
+  add("Discovery refresh",
+    attempt ? `${device.discovery.refresh_state} · ${attempt.completed_at || attempt.started_at}` : "Not attempted",
+    "Metadata discovery snapshot state; no browser request is made by this view");
   add("Battery identification",
     values.bms_manufacturer ? String(values.bms_manufacturer.value).trim() : "Not acquired",
     values.bms_manufacturer ?
@@ -130,10 +188,67 @@ export function renderBatteryInfo(target, device) {
       `${hexWord(values.bms_alarms.value, 8)} · ${bits.length ? `bit${bits.length === 1 ? "" : "s"} ${bits.join(", ")} set` : "no set bits"}`,
       `${provenance(values.bms_alarms)} · bit meanings unresolved; a set bit is not a confirmed fault and zero is not alarm-free`);
   } else add("BMS status words", "Not acquired", "No BMS status words acquired");
+  if (values.bms_online_groups) {
+    const groups = onlineGroups(values.bms_online_groups.value);
+    add("Groups online", groups ? (groups.length ?
+      `${groups.join(", ")} (${hexWord(values.bms_online_groups.value)})` :
+      `None reported (${hexWord(values.bms_online_groups.value)})`) : "Unresolved",
+      `${provenance(values.bms_online_groups)} · bitmap, one bit per battery group; not a module count`);
+  }
+  if (values.battery_configured_capacity_ah || values.battery_rated_voltage) {
+    const ah = values.battery_configured_capacity_ah;
+    const voltage = values.battery_rated_voltage;
+    add("Configured battery capacity",
+      `${ah ? `${ah.value} Ah` : "Ah not acquired"} · ${voltage ? `${voltage.value} V rated` : "rated voltage not acquired"} · unresolved`,
+      `${provenance(ah)} · inverter-held configuration; energy interpretation unresolved and not used for nominal capacity`);
+  }
+  for (const [key, label, unit] of [
+    ["battery_max_charge_current", "Maximum charge current", "A"],
+    ["battery_max_discharge_current", "Maximum discharge current", "A"],
+    ["battery_charging_voltage", "Charging voltage", "V"],
+    ["battery_minimum_discharge_voltage", "Minimum discharge voltage", "V"],
+    ["battery_eps_buffer", "Off-grid recovery buffer", "%"],
+  ]) {
+    const observation = values[key];
+    if (!observation) continue;
+    add(label, `${observation.value} ${unit}`,
+      `${provenance(observation)} · inverter-held battery configuration, not a BMS dynamic limit`);
+  }
+  for (const [key, label] of [
+    ["battery_charge_total_lifetime", "Lifetime charge"],
+    ["battery_discharge_total_lifetime", "Lifetime discharge"],
+  ]) {
+    const observation = values[key];
+    if (observation) add(label, `${observation.value} kWh`,
+      `${provenance(observation)} · device energy counter, not sample-derived`);
+  }
   add("Charge cycles", values.battery_cycle_count ?
     `${values.battery_cycle_count.value}` : "Not acquired",
     values.battery_cycle_count ? `${provenance(values.battery_cycle_count)} · interpretation provisional` :
       "No cycle count acquired");
+  const pack = device?.battery_pack;
+  if (pack && pack.served_pack) {
+    const served = pack.served_pack;
+    const identity = pack.state === "identified" ?
+      `Group ${served.group_number} · pack ${served.pack_number} (${hexWord(served.raw)})` :
+      pack.state === "changed" ?
+        `Changed during read (${hexWord(served.before)} → ${hexWord(served.after)})` :
+        pack.state === "values_unresolved" ?
+          `Group ${served.group_number} · pack ${served.pack_number}; values unresolved` :
+          `Unconfirmed (${hexWord(served.raw)})`;
+    add("Served battery pack", identity,
+      `${pack.note} · consistency ${pack.consistency} · snapshot ${pack.snapshot_id} · ${pack.snapshot_completed_at}`);
+    const prefix = pack.state === "identified" ? "Pack" : "Unidentified pack";
+    for (const [key, label, unit] of [
+      ["bms_pack_remaining_ah", "remaining charge", "Ah"],
+      ["bms_pack_full_ah", "full-charge capacity", "Ah"],
+      ["bms_pack_cycles", "cycles", "cycles"],
+    ]) {
+      const observation = pack.values?.[key];
+      if (observation) add(`${prefix} ${label}`, `${observation.value} ${unit}`,
+        `${observation.observed_at} · ${hexWord(observation.register)} · ${observation.snapshot_id}`);
+    }
+  }
   add("Total SOC", values.battery_capacity_total ?
     `${values.battery_capacity_total.value} %` : "Not acquired", provenance(values.battery_capacity_total));
   add("Total SOH", values.battery_soh_total ?
@@ -141,6 +256,12 @@ export function renderBatteryInfo(target, device) {
   if (values.battery_string_count)
     add("Battery strings reported", `${values.battery_string_count.value}`,
         provenance(values.battery_string_count));
+  if (inferred) {
+    add("Capacity status", capacityFreshness(inferred),
+      "Derived metadata freshness from the discovery snapshot; stale or last-known values are not presented as current");
+    add("Capacity basis", "Module profile × pack layout",
+      `${inferred.derivation} · ${inferred.limitations} · ${inferred.sources}`);
+  }
   add("Capacity · local reference",
     device?.battery_capacity_kwh != null ? `${device.battery_capacity_kwh} kWh` : "Not configured",
     device?.battery_capacity_kwh != null ?
@@ -184,6 +305,165 @@ export function renderBatteryInfo(target, device) {
   }
   target.append(diagnostics);
 }
+let acBuilt = false;
+const acCells = [];
+const acKeyCells = [];
+function buildAcWorkspace() {
+  const keys = document.getElementById("ac-keys");
+  keys.replaceChildren();
+  acKeyCells.length = 0;
+  for (const [channel, label] of AC_KEYS) {
+    const key = document.createElement("div");
+    key.className = "ac-key";
+    key.dataset.channel = channel;
+    const name = document.createElement("span");
+    name.className = "label";
+    name.textContent = label;
+    name.title = channel === "ac_frequency" ?
+      "Reported system frequency" :
+      "Independently reported total; not a phase sum";
+    const strong = document.createElement("strong");
+    strong.textContent = "—";
+    const unit = document.createElement("span");
+    unit.className = "unit";
+    key.append(name, strong, unit);
+    keys.append(key);
+    acKeyCells.push(key);
+  }
+  const host = document.getElementById("ac-matrices");
+  host.replaceChildren();
+  acCells.length = 0;
+  for (const spec of AC_MATRICES) {
+    const article = document.createElement("article");
+    article.className = "ac-matrix";
+    article.dataset.location = spec.location;
+    const header = document.createElement("header");
+    const title = document.createElement("h2");
+    title.textContent = spec.title;
+    const note = document.createElement("span");
+    note.className = "matrix-note";
+    note.textContent = spec.note;
+    header.append(title, note);
+    const table = document.createElement("table");
+    table.className = "ac-table";
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    const corner = document.createElement("th");
+    corner.scope = "col";
+    corner.textContent = "Measurement";
+    headRow.append(corner);
+    for (const phase of AC_PHASES) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.dataset.phase = phase;
+      th.textContent = phase === "total" ? "Total" : phase.toUpperCase();
+      headRow.append(th);
+    }
+    thead.append(headRow);
+    const tbody = document.createElement("tbody");
+    for (const row of spec.rows) {
+      const tr = document.createElement("tr");
+      if (row.calc) tr.classList.add("calc");
+      const label = document.createElement("th");
+      label.scope = "row";
+      label.textContent = row.label;
+      label.title = row.label;
+      tr.append(label);
+      for (const phase of AC_PHASES) {
+        const cell = document.createElement("td");
+        cell.dataset.phase = phase;
+        const channel = row.channel(phase);
+        const strong = document.createElement("strong");
+        strong.textContent = "—";
+        const unit = document.createElement("span");
+        unit.className = "unit";
+        cell.append(strong, unit);
+        if (channel) {
+          cell.dataset.channel = channel;
+          if (row.meter && phase !== "total") {
+            cell.dataset.meter = row.meter;
+            if (row.meterScale) cell.dataset.meterScale = String(row.meterScale);
+            const meter = document.createElement("span");
+            meter.className = "cell-meter";
+            meter.setAttribute("aria-hidden", "true");
+            meter.append(document.createElement("i"));
+            cell.append(meter);
+          }
+          acCells.push({cell, channel, phase, meter: row.meter && phase !== "total",
+                        row: `${spec.location}:${row.label}`,
+                        meterScale: row.meterScale || 0});
+        } else {
+          cell.dataset.unavailable = "not_applicable";
+          strong.title = "Not available for this measurement point";
+        }
+        tr.append(cell);
+      }
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    article.append(header, table);
+    host.append(article);
+  }
+  acBuilt = true;
+}
+// Graphical indicators supplement the exact numbers. Bars are scaled per row
+// across L1-L3 only, so phases are comparable; the reported total never sets
+// the scale. Signed rows grow from the cell centre, unsigned from the left.
+// A missing/unsupported value draws no bar; a measured zero draws a tick.
+function renderAcBars() {
+  const groups = new Map();
+  for (const item of acCells) {
+    if (!item.meter) continue;
+    if (!groups.has(item.row)) groups.set(item.row, []);
+    groups.get(item.row).push(item);
+  }
+  for (const items of groups.values()) {
+    const values = items.map(item => Number(item.cell.dataset.numeric))
+      .filter(value => Number.isFinite(value));
+    const maxAbs = Math.max(0, ...values.map(Math.abs));
+    const signed = items[0].meter === "signed";
+    const scale = Math.max(items[0].meterScale || 0, maxAbs, 1e-9);
+    for (const item of items) {
+      const cell = item.cell;
+      const meter = cell.querySelector(".cell-meter");
+      const fill = meter?.querySelector("i");
+      if (!fill) continue;
+      const raw = cell.dataset.numeric;
+      if (raw === "") {
+        cell.dataset.meterState = "na";
+        meter.hidden = true;
+        continue;
+      }
+      meter.hidden = false;
+      const value = Number(raw);
+      const percent = Math.min(100, Math.abs(value) / scale * (signed ? 50 : 100));
+      fill.style.width = `${percent}%`;
+      if (signed) {
+        fill.style.left = value >= 0 ? "50%" : `${50 - percent}%`;
+        cell.dataset.meterSign = value < 0 ? "negative" : "positive";
+      } else {
+        fill.style.left = "0";
+      }
+      cell.dataset.meterState = value === 0 ? "zero" : "set";
+    }
+  }
+}
+function renderAcWorkspace(snapshot, map) {
+  if (!acBuilt || !document.getElementById("ac-matrices")?.childElementCount)
+    buildAcWorkspace();
+  for (const item of acCells) {
+    let measurement = map.get(item.channel);
+    if (!measurement && snapshot?.derived?.[item.channel]) {
+      const calculation = snapshot.derived[item.channel];
+      measurement = {...calculation, semantic_status: "calculated",
+        sign_status: calculation.sign || "assumed co-location"};
+    }
+    setValue(item.cell, measurement, item.channel);
+  }
+  for (const key of acKeyCells)
+    setValue(key, map.get(key.dataset.channel), key.dataset.channel);
+  renderAcBars();
+}
 export function renderMeasurements(snapshot, device = null) {
   const map = byName(snapshot);
   const support = snapshot?.ac_capability;
@@ -196,40 +476,7 @@ export function renderMeasurements(snapshot, device = null) {
         (declared.supported ? "supported" : "unsupported") : "unknown",
         capability_word: declared?.raw_word ?? null});
   }
-  for (const panel of document.querySelectorAll(".phase-panel")) {
-    const phase = panel.dataset.phase;
-    const table = panel.querySelector(".measurement-table");
-    if (!table.childElementCount) {
-      if (phase === "total") {
-        for (const [heading, definitions] of [
-          ["Inverter AC", [["f", "ac_frequency"], ["P", "inverter_active_power_total"],
-            ["Q", "inverter_reactive_power_total"], ["S", "inverter_apparent_power_total_reported"],
-            ["PF", "power_factor_total_reported"]]],
-          ["Grid (PCC)", [["P", "pcc_active_power_total"], ["Q", "pcc_reactive_power_total"],
-            ["S", "pcc_apparent_power_total_reported"]]],
-        ]) table.append(createGroup(heading, definitions));
-      } else {
-        const inverter = document.createElement("div");
-        inverter.className = "phase-column";
-        inverter.append(createGroup("Inverter AC", inverterRows.map(([label, prefix]) =>
-          [label, `${prefix}_${prefix === "inverter_power_factor" ? `${phase}_candidate` : phase}`])),
-        createGroup("Calculated", [["S*", `inverter_apparent_power_${phase}`],
-          ["N*", `inverter_non_active_power_${phase}`],
-          ["PF*", `inverter_calculated_pf_${phase}`]], true));
-        const grid = document.createElement("div");
-        grid.className = "phase-column";
-        grid.append(createGroup("Grid (PCC)", pccRows.map(([label, prefix]) =>
-          [label, `${prefix}_${phase}`])));
-        table.append(inverter, grid);
-      }
-    }
-    for (const row of table.querySelectorAll("[data-channel]")) {
-      const calculation = snapshot?.derived?.[row.dataset.channel];
-      setRow(row, map.get(row.dataset.channel) ||
-        (calculation ? {...calculation, semantic_status: "calculated",
-          sign_status: calculation.sign || "assumed co-location"} : null));
-    }
-  }
+  renderAcWorkspace(snapshot, map);
   const pv = document.getElementById("pv-measurements");
   if (!pv.childElementCount) {
     for (const input of ["pv1", "pv2"])
@@ -274,7 +521,7 @@ export function renderMeasurements(snapshot, device = null) {
   setDerivedRow(battery.querySelector("[data-derived=capacity]"),
     inferred ? inferred.nominal_kwh : "—", inferred ? "kWh" : "",
     inferred ?
-      `Calculated documented candidate · ${inferred.derivation} · ${inferred.limitations} · ${inferred.sources.join("; ")}` :
+      `Calculated documented candidate · ${capacityFreshness(inferred)} · ${inferred.derivation} · ${inferred.limitations} · ${inferred.sources.join("; ")}` :
       "No validated nominal-capacity register; an optional local reference is listed in Battery information",
     Boolean(inferred));
   const identification = device?.discovery?.values?.bms_manufacturer;

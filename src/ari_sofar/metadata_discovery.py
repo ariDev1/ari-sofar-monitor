@@ -5,6 +5,7 @@ this reviewed list alone grants FC03 physical-read authorization. No BMS
 selector, setting or undocumented address belongs to this plan. BMS reads are
 additionally opt-in per device and only run after the BMS mask answered.
 """
+from collections import deque
 from datetime import datetime, timezone
 import time
 import uuid
@@ -20,6 +21,8 @@ IDENTITY_READS = (
     "hardware_version", "communication_chip_firmware",
     "dsp_master_firmware", "dsp_slave_firmware",
     "internal_measurement_mask", "inverter_rated_power",
+    # Blocks that gate the battery-configuration and energy-counter items.
+    "config_battery_mask", "energy_statistics_mask",
 )
 REVIEWED_ADDRESSES = {
     "general_capability_mask": (0x0040, 4),
@@ -32,6 +35,8 @@ REVIEWED_ADDRESSES = {
     "dsp_slave_firmware": (0x0457, 4),
     "internal_measurement_mask": (0x06C0, 4),
     "inverter_rated_power": (0x06ED, 1),
+    "config_battery_mask": (0x1040, 4),
+    "energy_statistics_mask": (0x0680, 4),
     "bms_system_mask": (0x9000, 4),
     "bms_manufacturer": (0x9007, 4),
     "bms_version": (0x900B, 1),
@@ -45,6 +50,18 @@ REVIEWED_ADDRESSES = {
     "battery_capacity_total": (0x0668, 1),
     "battery_soh_total": (0x0669, 1),
     "battery_string_count": (0x066A, 1),
+    "battery_charging_voltage": (0x1048, 1),
+    "battery_undervoltage_protection": (0x1049, 1),
+    "battery_minimum_discharge_voltage": (0x104A, 1),
+    "battery_max_charge_current": (0x104B, 1),
+    "battery_max_discharge_current": (0x104C, 1),
+    "battery_configured_capacity_ah": (0x104F, 1),
+    "battery_rated_voltage": (0x1050, 1),
+    "battery_config_cell_type": (0x1051, 1),
+    "battery_eps_buffer": (0x1052, 1),
+    "battery_charge_total_lifetime": (0x0696, 2),
+    "battery_discharge_total_lifetime": (0x069A, 2),
+    "bms_online_groups": (0x9022, 1),
     "bms_pack_mask": (0x9040, 4),
     "bms_served_pack": (0x9044, 1),
     "bms_pack_remaining_ah": (0x9072, 1),
@@ -77,6 +94,21 @@ class MetadataDiscovery:
         self.masks = {}
         # None = not attempted, True = mask answered, False = do not retry this session.
         self.bms_state = None
+        # Recent successful auxiliary latencies, in milliseconds.
+        self.recent_latencies = deque(maxlen=12)
+
+    def _budget_seconds(self, min_slack=0.25):
+        """Reserve enough cycle time for a recent metadata response.
+
+        The fixed 250 ms margin underestimates occasional 400-500 ms responses.
+        A p95 of the last responses plus 50 ms keeps electrical acquisition ahead
+        of a slow metadata read without exceeding a 600 ms reserve.
+        """
+        if not self.recent_latencies:
+            return min_slack
+        samples = sorted(self.recent_latencies)
+        p95 = samples[max(0, int(len(samples) * 0.95) - 1)] / 1000
+        return min(0.6, max(min_slack, p95 + 0.05))
 
     def _reads(self):
         if self.include_bms and self.bms_state is not False:
@@ -111,7 +143,7 @@ class MetadataDiscovery:
         now = time.monotonic()
         if not self.snapshot_id and now < self.next_due:
             return
-        if device.poll_interval - cycle_elapsed <= min_slack:
+        if device.poll_interval - cycle_elapsed <= self._budget_seconds(min_slack):
             return
         reads = self._reads()
         if self.snapshot_id is None:
@@ -140,6 +172,8 @@ class MetadataDiscovery:
                 None, outcome, f"Not requested: {outcome}"))
         else:
             result = auxiliary_read(device, transport, definition, store, self.snapshot_id)
+            if result.latency_ms is not None:
+                self.recent_latencies.append(float(result.latency_ms))
             if name.endswith("_mask"):
                 self.masks[name] = result
         self.index += 1

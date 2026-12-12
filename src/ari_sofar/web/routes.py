@@ -5,7 +5,9 @@ import json
 
 from aiohttp import web
 from ari_sofar import __version__
-from ari_sofar.battery import inferred_nominal_capacity
+from ari_sofar.battery import (configured_capacity_estimate,
+                               decode_served_pack,
+                               inferred_nominal_capacity)
 from .capability import ac_capability
 from .keys import RUNTIME
 
@@ -61,21 +63,159 @@ async def _query(request, method, *args):
     return await asyncio.to_thread(getattr(_runtime(request).queries, method), *args)
 
 
-def _battery_capacity_inference(discovery):
-    values = discovery.get("values", {})
-    manufacturer = values.get("bms_manufacturer", {}).get("value")
-    layout = values.get("bms_pack_layout", {}).get("value")
-    return inferred_nominal_capacity(manufacturer, layout)
+def _input_summary(observation):
+    return {"value": observation["value"], "unit": observation.get("unit"),
+            "register": observation["register"],
+            "observed_at": observation["observed_at"],
+            "snapshot_id": observation.get("snapshot_id"),
+            "raw_words": observation.get("raw_words"),
+            "catalogue_id": observation.get("catalogue_id"),
+            "catalogue_version": observation.get("catalogue_version"),
+            "decoder_version": observation.get("decoder_version"),
+            "validation_status": observation.get("validation_status")}
 
 
-def _metadata(device, discovery=None):
+def _capacity_candidate(method, snapshot):
+    inputs = snapshot["inputs"]
+    required = {"configured": ("battery_configured_capacity_ah",
+                               "battery_rated_voltage"),
+                "module_profile": ("bms_manufacturer", "bms_pack_layout")}[method]
+    if not set(required) <= set(inputs):
+        return None
+    if method == "configured":
+        estimate = configured_capacity_estimate(
+            inputs["battery_configured_capacity_ah"]["value"],
+            inputs["battery_rated_voltage"]["value"])
+    else:
+        estimate = inferred_nominal_capacity(
+            inputs["bms_manufacturer"]["value"],
+            inputs["bms_pack_layout"]["value"])
+    if estimate is None:
+        return None
+    estimate["snapshot_id"] = snapshot["snapshot_id"]
+    estimate["snapshot_completed_at"] = snapshot["completed_at"]
+    estimate["catalogue"] = (f"{snapshot['catalogue_id']}@"
+                             f"{snapshot['catalogue_version']}")
+    estimate["inputs"] = {name: _input_summary(observation)
+                          for name, observation in inputs.items()}
+    estimate["observed_at"] = max(item["observed_at"] for item in inputs.values())
+    return estimate
+
+
+def _capacity_freshness(device, evidence, candidate):
+    now = datetime.now(timezone.utc)
+    attempt = evidence.get("attempt")
+    latest = evidence.get("latest_completed_snapshot_id")
+    completed = candidate.get("snapshot_completed_at")
+    age = ((now - datetime.fromisoformat(completed)).total_seconds()
+           if completed else None)
+    if age is not None and age > device.metadata_interval_s * 2:
+        state = "stale"
+    elif candidate.get("snapshot_id") == latest:
+        state = "current"
+    else:
+        state = "last_known"
+    refresh = "completed"
+    if attempt and attempt.get("discovery_status") != "completed":
+        refresh = "interrupted"
+    elif latest and candidate.get("snapshot_id") != latest:
+        refresh = "completed_without_capacity_inputs"
+    return {"state": state, "age_seconds": None if age is None else round(age),
+            "refresh": refresh, "latest_completed_snapshot_id": latest,
+            "metadata_interval_s": device.metadata_interval_s}
+
+
+def _battery_capacity(device, evidence):
+    """Capacity from validated equipment identity, with explicit freshness.
+
+    The battery-configuration Ah/rated-voltage pair is deliberately NOT used
+    here: on both tested devices it describes a 200 Ah / 450 V profile that
+    contradicts the installed 2 × BTS 5K modules and the 10.24 kWh reference.
+    Its meaning remains unresolved, so it cannot become nominal energy.
+    """
+    if not evidence:
+        return None
+    snapshot = evidence["methods"].get("module_profile")
+    if not snapshot:
+        return None
+    preferred = _capacity_candidate("module_profile", snapshot)
+    if preferred is None:
+        return None
+    preferred["freshness"] = _capacity_freshness(device, evidence, preferred)
+    preferred["compatibility"] = "same_snapshot"
+    configured = evidence["methods"].get("configured")
+    configured_estimate = (_capacity_candidate("configured", configured)
+                           if configured else None)
+    if configured_estimate:
+        preferred["configuration_candidate"] = {
+            "state": "unresolved_not_used",
+            "capacity_ah": configured_estimate["capacity_ah"],
+            "rated_voltage_v": configured_estimate["rated_voltage_v"],
+            "reason": ("configuration registers contradict the installed module "
+                       "profile; interpretation unresolved"),
+        }
+    preferred["candidates"] = [
+        {"method": preferred["method"], "nominal_kwh": preferred["nominal_kwh"],
+         "snapshot_id": preferred["snapshot_id"],
+         "validation_status": preferred["validation_status"]}]
+    return preferred
+
+
+def _battery_pack(device, evidence):
+    """One served-pack view; values from a changed pack are not attributed."""
+    if not evidence:
+        return None
+    served = evidence["served_pack"]
+    decoded = decode_served_pack(served["raw"])
+    remaining = evidence["values"].get("bms_pack_remaining_ah", {}).get("value")
+    full = evidence["values"].get("bms_pack_full_ah", {}).get("value")
+    consistency = "not_available"
+    if isinstance(remaining, (int, float)) and isinstance(full, (int, float)) and full > 0:
+        consistency = ("remaining_exceeds_full"
+                       if remaining > full * 1.01 else "within_full_charge")
+    if not served["identical"]:
+        state = "changed"
+    elif not decoded:
+        state = "unconfirmed"
+    elif consistency == "remaining_exceeds_full":
+        state = "values_unresolved"
+    else:
+        state = "identified"
+    completed = evidence.get("completed_at")
+    age = (None if not completed else round(
+        (datetime.now(timezone.utc) -
+         datetime.fromisoformat(completed)).total_seconds()))
+    return {
+        "state": state,
+        "served_pack": {**(decoded or {}), "raw": served["raw"],
+                        "before": served["before"], "after": served["after"]},
+        "values": {name: _input_summary(observation)
+                   for name, observation in evidence["values"].items()},
+        "consistency": consistency,
+        "snapshot_id": evidence["snapshot_id"],
+        "snapshot_completed_at": completed,
+        "freshness": {"state": ("stale" if age is not None and
+                               age > device.metadata_interval_s * 2 else "current"),
+                      "age_seconds": age},
+        "note": ("One served pack only; not the whole installation. "
+                 "Pack selection was not changed."),
+    }
+
+
+def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None):
     # Do not expose logger or inverter serials in the browser or exported fixtures.
     discovery = discovery or {"values": {}, "last_attempt_at": None,
+                              "attempt": None,
                               "serial_observed": False, "serial_matches_config": None}
     for entry in discovery["values"].values():
         entry["stale"] = (datetime.now(timezone.utc) -
                           datetime.fromisoformat(entry["observed_at"])).total_seconds() > (
                               device.metadata_interval_s * 2)
+    attempt = (discovery.get("attempt") or
+               (capacity_evidence or {}).get("attempt"))
+    discovery["refresh_state"] = (
+        "completed" if attempt and attempt.get("discovery_status") == "completed"
+        else "interrupted" if attempt else "not_attempted")
     return {"id": device.id, "name": device.name, "model": device.model,
             "firmware": device.firmware, "transport": device.transport,
             "address": device.address, "port": device.port, "poll_interval": device.poll_interval,
@@ -83,7 +223,8 @@ def _metadata(device, discovery=None):
             "battery_capacity_kwh": device.battery_capacity_kwh,
             "battery_capacity_source": ("configured_reference" if device.battery_capacity_kwh is not None
                                         else None),
-            "battery_capacity_inferred": _battery_capacity_inference(discovery),
+            "battery_capacity_inferred": _battery_capacity(device, capacity_evidence),
+            "battery_pack": _battery_pack(device, pack_evidence),
             "installation_description": (device.installation_description or
                                          device.experimental_configuration),
             "discovery": discovery,
@@ -98,10 +239,18 @@ async def version(request):
 async def devices(request):
     runtime = _runtime(request)
     devices = [d for d in runtime.settings.devices]
-    discoveries = await asyncio.gather(*(
-        _query(request, "latest_metadata", d.id, d.inverter_serial) for d in devices))
-    return web.json_response({"devices": [_metadata(d, discovery) for d, discovery in
-                                          zip(devices, discoveries)],
+
+    async def collect(device):
+        discovery = await _query(request, "latest_metadata", device.id,
+                                 device.inverter_serial)
+        evidence = await _query(request, "battery_capacity_evidence", device.id)
+        pack = await _query(request, "battery_pack_evidence", device.id)
+        return discovery, evidence, pack
+
+    collected = await asyncio.gather(*(collect(d) for d in devices))
+    return web.json_response({"devices": [_metadata(d, discovery, evidence, pack)
+                                          for d, (discovery, evidence, pack)
+                                          in zip(devices, collected)],
                               "invalid_devices": list(runtime.settings.invalid_devices),
                               "workers": list(runtime.workers)})
 

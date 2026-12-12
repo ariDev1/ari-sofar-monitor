@@ -120,7 +120,7 @@ def test_browser_signed_samples_drawers_device_isolation_and_pause(browser_servi
         assert layout["plotHeight"] >= 260, layout
         assert layout["readoutBelowPlot"] and layout["readoutInsidePanel"], layout
         assert layout["olderInNav"], layout
-        assert page.locator("[data-phase=l1] [data-channel=inverter_active_power_l1] strong").inner_text() == "-20"
+        assert page.locator("td[data-channel=inverter_active_power_l1] strong").inner_text() == "-20"
         page.locator("#history-plot circle[data-measurement-id]").nth(7).wait_for()
         assert page.locator("#history-plot circle[data-measurement-id]").count() == 8
         assert {page.locator("#history-plot circle[data-series]").nth(i).get_attribute("data-series")
@@ -145,7 +145,7 @@ def test_browser_signed_samples_drawers_device_isolation_and_pause(browser_servi
         page.keyboard.press("Escape")
         assert page.locator("#history-pause").inner_text() == "Resume live"
         page.locator("#device-select").select_option("synthetic_b")
-        page.locator("[data-phase=l1] [data-channel=inverter_active_power_l1] strong").get_by_text("+20").wait_for()
+        page.locator("td[data-channel=inverter_active_power_l1] strong").get_by_text("+20").wait_for()
         assert "SYNTHETIC B" in page.locator("#footer-cycle").inner_text()
         assert not errors
         page.close()
@@ -215,9 +215,9 @@ def test_browser_scientific_controls_formatting_and_stable_selection(browser_ser
         note.wait_for()
         assert "Reported P / Q" in note.inner_text()
         assert "raw words: [0]" in note.get_attribute("title")
-        assert page.locator("[data-phase=l1] [data-channel=ac_voltage_l1] strong").inner_text() == "0.0"
+        assert page.locator("td[data-channel=ac_voltage_l1] strong").inner_text() == "0.0"
         assert "positive" not in (page.locator(
-            "[data-phase=l1] [data-channel=ac_voltage_l1] strong").get_attribute("class") or "")
+            "td[data-channel=ac_voltage_l1] strong").get_attribute("class") or "")
         page.locator("#history-phases label[data-series=l2] input").uncheck()
         assert page.locator("#history-plot circle[data-series=inverter_active_power_l2]").count() == 0
         assert page.locator("#history-plot circle[data-series=inverter_active_power_total]").count() == 2
@@ -283,6 +283,55 @@ def test_browser_version_comes_from_the_running_backend(browser_service):
             "async () => (await (await fetch('/api/v1/version')).json()).version")
         page.locator("#app-version").get_by_text(f"v{version}", exact=True).wait_for()
         assert "v0.3.8" not in page.content()
+        browser.close()
+
+
+def test_browser_battery_information_presents_extended_discovery(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page()
+        page.goto(browser_service)
+        page.locator("#history-count").get_by_text("8", exact=True).wait_for()
+        text = page.evaluate("""async () => {
+          const {renderBatteryInfo} = await import('/static/js/measurements.js');
+          const at = '2026-12-12T14:26:00+00:00';
+          const value = (item, unit, register) => ({value: item, unit, observed_at: at,
+            register, raw_words: [1], snapshot_id: 'snap', catalogue_id: 'c',
+            catalogue_version: 'v', decoder_version: 'd',
+            validation_status: 'documented_unverified'});
+          const target = document.querySelector('.battery-info');
+          renderBatteryInfo(target, {
+            discovery: {values: {
+              bms_manufacturer: value('BTS 5K', 'text', 0x9007),
+              bms_version: value(10033, 'raw', 0x900B),
+              bms_cell_type: value(0, 'raw', 0x900C),
+              bms_pack_layout: value(513, 'raw', 0x900D),
+              bms_alarms: value(268435456, 'bitmask', 0x9016),
+              bms_online_groups: value(3, 'bitmask', 0x9022),
+              battery_configured_capacity_ah: value(200, 'Ah', 0x104F),
+              battery_rated_voltage: value(450, 'V', 0x1050),
+              battery_cycle_count: value(0, 'cycle', 0x060A),
+            }},
+            battery_capacity_inferred: {nominal_kwh: 10.24,
+              method: 'calculated_from_module_profile', derivation: '2 × 5.12 kWh',
+              limitations: 'nominal, not usable', sources: ['datasheet'],
+              freshness: {state: 'current'},
+              configuration_candidate: {state: 'unresolved_not_used',
+                capacity_ah: 200, rated_voltage_v: 450}},
+            battery_pack: {state: 'identified', snapshot_id: 'snap',
+              snapshot_completed_at: at, note: 'one served pack',
+              served_pack: {group_number: 1, pack_number: 1, raw: 0},
+              values: {bms_pack_full_ah: value(103.8, 'Ah', 0x9073)}}});
+          return target.textContent;
+        }""")
+        assert "Battery identificationBTS 5K" in text
+        assert "Groups online1, 2 (0x0003)" in text
+        assert "Configured battery capacity200 Ah · 450 V rated · unresolved" in text
+        assert "Served battery pack" in text and "Group 1 · pack 1 (0x0000)" in text
+        assert "Pack full-charge capacity" in text
+        assert "BMS manufacturer" not in text
+        assert "raw" not in text.lower()
         browser.close()
 
 
@@ -551,81 +600,88 @@ def test_browser_fullscreen_and_bidirectional_resize(browser_service):
         browser.close()
 
 
-def test_browser_phase_groups_and_responsive_rows(browser_service):
+def test_browser_ac_matrices_and_responsive_rows(browser_service):
     playwright = pytest.importorskip("playwright.sync_api")
     with playwright.sync_playwright() as tool:
         browser = tool.chromium.launch()
         page = browser.new_page(viewport={"width": 1920, "height": 1080})
         page.goto(browser_service)
-        page.locator("[data-phase=l3] .phase-group").last.locator("[data-channel]").last.wait_for()
-        expected = [
-            ["ac_voltage", "inverter_current", "inverter_active_power",
-             "inverter_reactive_power", "inverter_power_factor"],
-            ["inverter_apparent_power", "inverter_non_active_power",
-             "inverter_calculated_pf"],
-            ["pcc_current", "pcc_active_power", "pcc_reactive_power",
-             "pcc_power_factor"],
-        ]
-        for phase in ("l1", "l2", "l3"):
-            panel = page.locator(f"[data-phase={phase}]")
-            groups = panel.locator(".phase-group")
-            assert groups.count() == 3
-            assert [group.inner_text().splitlines()[0] for group in groups.all()] == [
-                "INVERTER AC", "CALCULATED", "GRID (PCC)"]
-            for group, prefixes in zip(groups.all(), expected):
-                ids = group.locator("[data-channel]").evaluate_all(
-                    "(rows) => rows.map(row => row.dataset.channel)")
-                assert ids == [f"{prefix}_{phase}_candidate" if prefix == "inverter_power_factor"
-                               else f"{prefix}_{phase}" for prefix in prefixes]
-            assert panel.locator(".derived").count() == 3
-            assert panel.locator("[data-channel=inverter_power_factor_"
-                                 f"{phase}_candidate] .label").inner_text() == "PF"
-            assert panel.locator(".phase-column").count() == 2
-            assert panel.locator(".phase-column").first.locator(".derived").count() == 3
-            assert panel.locator(".phase-column").last.locator(".derived").count() == 0
-        assert page.locator("[data-phase=total] .phase-group").count() == 2
-        assert page.locator("[data-phase=l1] [data-channel=inverter_active_power_l1] strong").inner_text() == "-20"
-        for width, columns in ((1920, 2), (1600, 2), (1366, 2),
-                               (1280, 2), (1024, 2), (960, 2),
-                               (768, 2), (390, 1), (320, 1)):
+        page.locator("td[data-channel=inverter_calculated_pf_l3]").wait_for()
+        assert page.locator(".ac-matrix").count() == 2
+        assert page.locator(".ac-matrix h2").all_inner_texts() == [
+            "Inverter AC", "Grid (PCC)"]
+        assert page.locator(
+            ".ac-matrix[data-location=inverter] tbody tr th").all_inner_texts() == [
+                "Voltage", "Current", "Active power", "Reactive power",
+                "Power factor", "Reported S", "Apparent S*",
+                "Nonactive N*", "Calculated PF*"]
+        assert page.locator(
+            ".ac-matrix[data-location=pcc] tbody tr th").all_inner_texts() == [
+                "Current", "Active power", "Reactive power", "Power factor",
+                "Reported S"]
+        assert page.locator(".ac-matrix[data-location=inverter] tr.calc").count() == 3
+        for channel in ("inverter_active_power_l1", "pcc_active_power_total",
+                        "inverter_apparent_power_total_reported",
+                        "pcc_power_factor_l1", "ac_voltage_l1"):
+            assert page.locator(f"td[data-channel={channel}]").count() == 1, channel
+        assert page.locator("td[data-channel=pcc_voltage_l1]").count() == 0
+        expected = {f"ac_voltage_{phase}" for phase in ("l1", "l2", "l3")}
+        expected |= {f"inverter_{kind}_{phase}" for kind, suffix in (
+            ("current", ""), ("active_power", ""), ("reactive_power", ""),
+            ("apparent_power", ""), ("non_active_power", ""),
+            ("calculated_pf", "")) for phase in ("l1", "l2", "l3")}
+        expected |= {f"inverter_power_factor_{phase}_candidate"
+                     for phase in ("l1", "l2", "l3")}
+        expected |= {f"pcc_{kind}_{phase}" for kind in
+                     ("current", "active_power", "reactive_power", "power_factor")
+                     for phase in ("l1", "l2", "l3")}
+        expected |= {"inverter_active_power_total", "inverter_reactive_power_total",
+                     "inverter_apparent_power_total_reported",
+                     "pcc_active_power_total", "pcc_reactive_power_total",
+                     "pcc_apparent_power_total_reported",
+                     "power_factor_total_reported", "ac_frequency"}
+        shown = set(page.evaluate(
+            """() => [...document.querySelectorAll(
+                 '.ac-table td[data-channel], #ac-keys [data-channel]')]
+                 .map(element => element.dataset.channel)"""))
+        assert shown == expected, sorted(expected - shown) + sorted(shown - expected)
+        # Key reported totals keep their independent meaning and unit.
+        assert page.locator(
+            "#ac-keys [data-channel=inverter_active_power_total] strong").inner_text() == "-20"
+        assert page.locator(
+            "#ac-keys [data-channel=inverter_active_power_total] .unit").inner_text() == "W"
+        assert page.locator(
+            "#ac-keys [data-channel=pcc_active_power_total] strong").inner_text() != ""
+        # Phase-sum comparisons stay available but collapsed by default.
+        assert page.locator("#ac-consistency").is_hidden()
+        page.locator("#ac-consistency-toggle").click()
+        assert page.locator("#ac-consistency").is_visible()
+        assert page.locator("#phase-sums").get_by_text("ΣQ INV*").count() == 1
+        assert page.locator("#phase-sums").get_by_text(
+            "ΣQ INV*").locator("strong").text_content() == "0 var"
+        # The disclosure and keyboard focus survive a live re-render.
+        page.locator("#ac-consistency-toggle").focus()
+        page.evaluate("""async () => {
+          const r = await fetch('/api/v1/devices/synthetic_a/latest');
+          const s = await r.json();
+          (await import('/static/js/measurements.js')).renderMeasurements(s);
+        }""")
+        assert page.locator("#ac-consistency").is_visible()
+        assert page.evaluate("document.activeElement.id") == "ac-consistency-toggle"
+        page.locator("#ac-consistency-toggle").click()
+        assert page.locator("#ac-consistency").is_hidden()
+        for width, columns in ((1920, 2), (1600, 2), (1366, 2), (1280, 2),
+                               (1024, 2), (960, 1), (768, 1), (390, 1), (320, 1)):
             page.set_viewport_size({"width": width, "height": 1080})
-            geometry = page.locator("[data-phase=l1]").evaluate("""panel => {
-              const groups = [...panel.querySelectorAll('.phase-group')];
-              return {
-                columns: getComputedStyle(panel.querySelector('.measurement-table'))
-                  .gridTemplateColumns.split(' ').length,
-                contained: groups.every(group => {
-                  const card = panel.getBoundingClientRect();
-                  const bounds = group.getBoundingClientRect();
-                  return bounds.left >= card.left && bounds.right <= card.right;
-                }),
-                rowOverflow: [...panel.querySelectorAll('.measurement-row')].some(row =>
-                  row.scrollWidth > row.clientWidth + 1)
-              };
-            }""")
-            assert geometry == {"columns": columns, "contained": True,
-                                "rowOverflow": False}, (width, geometry)
-            overflow = page.evaluate("""() => ({
-              document: document.documentElement.scrollWidth > innerWidth + 1,
-              rows: [...document.querySelectorAll('.measurement-row')].filter(row =>
-                row.scrollWidth > row.clientWidth + 1).map(row => row.dataset.channel),
-              controls: [...document.querySelectorAll('.history-controls button, .history-controls select')]
-                .filter(item => item.getBoundingClientRect().right > innerWidth + 1)
-                .map(item => item.id || item.textContent),
-              plotLabels: [...document.querySelectorAll('#pq-plot text')]
-                .filter(item => {
-                  const label = item.getBoundingClientRect();
-                  const plot = document.querySelector('#pq-plot').getBoundingClientRect();
-                  return label.left < plot.left - 1 || label.right > plot.right + 1 ||
-                    label.top < plot.top - 1 || label.bottom > plot.bottom + 1;
-                }).map(item => item.textContent),
-              offenders: [...document.querySelectorAll('body *')]
-                .filter(item => item.getBoundingClientRect().right > innerWidth + 1 &&
-                  getComputedStyle(item).position !== 'fixed')
-                .slice(0, 20).map(item => `${item.tagName}.${item.className?.baseVal || item.className}: ${item.getBoundingClientRect().right.toFixed(0)}/${item.getBoundingClientRect().width.toFixed(0)}`)
+            geometry = page.evaluate("""() => ({
+              columns: getComputedStyle(document.querySelector('#ac-matrices'))
+                .gridTemplateColumns.split(' ').length,
+              overflow: document.documentElement.scrollWidth > innerWidth + 1,
+              cells: [...document.querySelectorAll('.ac-table td')]
+                .some(cell => cell.scrollWidth > cell.clientWidth + 1)
             })""")
-            assert not any(overflow[key] for key in ("document", "rows", "controls", "plotLabels")), (
-                width, overflow)
+            assert geometry == {"columns": columns, "overflow": False,
+                                "cells": False}, (width, geometry)
         assert page.locator("#pv-measurements .phase-group").count() == 2
         assert page.locator("#pv-measurements .phase-group").first.locator("[data-channel]").evaluate_all(
             "(rows) => rows.map(row => row.dataset.channel)") == [
@@ -657,9 +713,7 @@ def test_browser_phase_groups_and_responsive_rows(browser_service):
         assert "10.24 kWh" in capacity["reference"]
         assert capacity["value"] == "10.24" and capacity["label"] == "kWh"
         assert "provisional" in capacity["classes"]
-        assert page.locator("[data-phase=total] [data-channel=inverter_reactive_power_total]").count() == 1
-        assert page.locator("#phase-sums").get_by_text("ΣQ INV*").count() == 1
-        assert page.locator("#phase-sums").get_by_text("ΣQ INV*").locator("strong").inner_text() == "—"
+        assert page.locator("td[data-channel=inverter_reactive_power_total]").count() == 1
         assert page.locator("#device-chips").get_by_text("SYNTHETIC A", exact=False).count() == 1
         assert page.locator("#footer-cycle").inner_text().startswith("SYNTHETIC A · Received")
         assert "synthetic-" not in page.locator("#footer-cycle").inner_text()
@@ -703,20 +757,22 @@ def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
             f"inverter_{kind}_{phase}" for kind in
             ("apparent_power", "non_active_power", "calculated_pf")
             for phase in ("l1", "l2", "l3")}
-        for phase in ("l1", "l2", "l3", "total"):
-            panel = page.locator(f"[data-phase={phase}]")
-            ids = panel.locator(".measurement-table [data-channel]").evaluate_all(
-                "(rows) => rows.map(row => row.dataset.channel)")
+        for phase in ("l1", "l2", "l3"):
+            ids = page.locator(
+                f".ac-table td[data-phase={phase}][data-channel]").evaluate_all(
+                    "(cells) => cells.map(cell => cell.dataset.channel)")
             assert ids and len(ids) == len(set(ids)) and set(ids) <= allowed
-            if phase != "total":
-                assert f"inverter_power_factor_{phase}_candidate" in ids
-                assert f"pcc_power_factor_{phase}" in ids
-                reported = panel.locator(f"[data-channel=pcc_power_factor_{phase}]")
-                assert "derived" not in (reported.get_attribute("class") or "")
-                assert reported.locator(".label").inner_text() == "PF"
-            else:
-                assert "pcc_apparent_power_total_reported" in ids
-                assert "pcc_power_factor_total" not in ids
+            assert f"inverter_power_factor_{phase}_candidate" in ids
+            assert f"pcc_power_factor_{phase}" in ids
+            reported = page.locator(f"td[data-channel=pcc_power_factor_{phase}]")
+            assert reported.locator("xpath=ancestor::tr").locator("th").inner_text() == (
+                "Power factor")
+        total_ids = page.locator(
+            ".ac-table td[data-phase=total][data-channel]").evaluate_all(
+                "(cells) => cells.map(cell => cell.dataset.channel)")
+        assert "pcc_apparent_power_total_reported" in total_ids
+        assert "pcc_power_factor_total" not in total_ids
+        assert set(total_ids) <= allowed
         page.locator("#pq-location").select_option("pcc")
         assert all(" · N " not in text for text in
                    page.locator("#pq-legend span:not(.plot-note)").all_inner_texts())
@@ -737,8 +793,8 @@ def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
           return {
             legend: document.querySelector('#pq-legend').innerText,
             vectors: document.querySelectorAll('#pq-plot .vector').length,
-            q: document.querySelector('[data-phase=l1] [data-channel=inverter_reactive_power_l1] strong').textContent,
-            qTitle: document.querySelector('[data-phase=l1] [data-channel=inverter_reactive_power_l1] strong').title
+            q: document.querySelector('td[data-channel=inverter_reactive_power_l1] strong').textContent,
+            qTitle: document.querySelector('td[data-channel=inverter_reactive_power_l1] strong').title
           };
         }""")
         assert quadrant["vectors"] == 0

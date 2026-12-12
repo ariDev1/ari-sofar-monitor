@@ -186,6 +186,29 @@ derived inputs. `cycle()` now annotates the mask before deriving, and a
 regression test asserts that `latest` and `cycles/{id}` withhold the same
 quantities.
 
+## v0.4.1 new-source review
+
+The previously inspected addresses were not re-censused. Instead, genuinely
+different sources were reviewed:
+
+* The 2021 protocol and V1.22 workbook describe the same `0x048x` grid and
+  `0x050x` off-grid blocks. The off-grid block carries Q/S per phase, but it is
+  the **EPS output**, not the grid/PCC measurement, and is only meaningful in
+  off-grid operation.
+* `homeassistant-solax-modbus` (`plugin_sofar.py`) declares the same inverter
+  and PCC Q/PF registers at `0x0486–0x04AB`, with those entities disabled by
+  default. It contains no separate meter phase-measurement block; the only
+  meter-related component is a `meter_energy` counter gated at `0x0688`.
+* `sofar-modbus` reads the same grid block. Its meter support is an energy
+  counter, not voltage/current/P/Q phase measurements. It exposes no PCC
+  voltage register.
+* The documented PCC sample-source mode `0x1060` remains mask-declared
+  unsupported on both devices, so the inverter does not report an external
+  meter configuration through it.
+
+No additional local signed-Q or PCC phase-voltage source was found. The
+unavailable quantities remain unavailable; no substitute is derived.
+
 ## Remaining unresolved definitions
 
 * Whether the 64-bit AC mask describes physical implementation, calibration or

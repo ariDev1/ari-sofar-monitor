@@ -23,10 +23,12 @@ def _lock_file(device):
 
 
 def owning_process(device):
-    """Best-effort local owner of the channel lock, from /proc file descriptors.
+    """Best-effort *possible* local owner from /proc file descriptors.
 
-    This names a process on the same host only. It is not cross-workstation
-    ownership and it never terminates or unlocks anything.
+    An open descriptor is evidence that the process uses the lock file, not
+    proof that it holds the exclusive lock. This names a process on the same
+    host only, is not cross-workstation ownership, and never terminates or
+    unlocks anything.
     """
     target = str(_lock_path(device))
     try:
@@ -82,7 +84,8 @@ class ServiceOwnership:
                     detail = (f"{device.id}: local acquisition service or CLI "
                               "already owns this channel")
                     if owner:
-                        detail += f" (pid {owner['pid']}: {owner['command']})"
+                        detail += (f" (possible local owner: pid {owner['pid']}: "
+                                   f"{owner['command']})")
                     raise ServiceOwnershipError(detail) from exc
                 except BaseException:
                     os.close(fd)

@@ -221,24 +221,39 @@ class EvidenceQueries:
                    ORDER BY started_at DESC,snapshot_id DESC LIMIT ?""",
                  (device_id, limit))]
 
+    METADATA_VALUES = ("general_capability_mask", "modbus_protocol_version",
+                       "system_info_capability_mask", "hardware_version",
+                       "communication_chip_firmware", "dsp_master_firmware",
+                       "dsp_slave_firmware", "internal_measurement_mask",
+                       "inverter_rated_power", "bms_manufacturer", "bms_version",
+                       "bms_cell_type", "bms_pack_layout", "bms_alarms",
+                       "battery_cycle_count", "battery_power_total_raw",
+                       "battery_capacity_total", "battery_soh_total",
+                       "battery_charging_voltage", "battery_undervoltage_protection",
+                       "battery_minimum_discharge_voltage",
+                       "battery_max_charge_current", "battery_max_discharge_current",
+                       "battery_configured_capacity_ah", "battery_rated_voltage",
+                       "battery_config_cell_type", "battery_eps_buffer",
+                       "battery_charge_total_lifetime",
+                       "battery_discharge_total_lifetime", "bms_online_groups")
+
     def latest_metadata(self, device_id, configured_serial=""):
-        """A last-successful summary; never return a serial or raw identifier."""
-        permitted = ("general_capability_mask", "modbus_protocol_version",
-                     "system_info_capability_mask", "hardware_version",
-                     "communication_chip_firmware", "dsp_master_firmware",
-                     "dsp_slave_firmware", "internal_measurement_mask",
-                     "inverter_rated_power", "bms_manufacturer", "bms_version",
-                     "bms_cell_type", "bms_pack_layout", "bms_alarms",
-                     "battery_cycle_count", "battery_power_total_raw",
-                     "battery_capacity_total", "battery_soh_total")
+        """A last-successful summary; never return a serial or raw identifier.
+
+        Each value keeps the snapshot it came from. This is a per-parameter
+        last-known view; derived quantities that need one equipment state must
+        use ``battery_capacity_evidence`` instead.
+        """
+        permitted = self.METADATA_VALUES
         with self.connect() as db:
-            attempts = db.execute("""SELECT completed_at FROM auxiliary_snapshots
-                WHERE device_id=? AND kind='device_metadata'
+            attempt = db.execute("""SELECT snapshot_id,started_at,completed_at,discovery_status
+                FROM auxiliary_snapshots WHERE device_id=? AND kind='device_metadata'
                 ORDER BY started_at DESC LIMIT 1""", (device_id,)).fetchone()
             rows = db.execute("""SELECT b.parameter_id,b.start_address,b.response_received_at,
                 b.raw_words_json,
                 v.value_json,v.unit,v.semantic_status,v.definition_source,v.decoder_version,
-                s.catalogue_id,s.catalogue_version FROM auxiliary_blocks b
+                s.snapshot_id,s.completed_at,s.catalogue_id,s.catalogue_version
+                FROM auxiliary_blocks b
                 JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id
                 JOIN auxiliary_values v ON v.block_id=b.block_id
                 WHERE s.device_id=? AND s.kind='device_metadata'
@@ -258,21 +273,138 @@ class EvidenceQueries:
                     continue
                 if name not in permitted or name in values:
                     continue
-                values[name] = {
-                    "value": json.loads(row["value_json"]), "unit": row["unit"],
-                    "source": "device_reported_provisional",
-                    "validation_status": row["semantic_status"],
-                    "observed_at": row["response_received_at"],
-                    "register": row["start_address"],
-                    "raw_words": (json.loads(row["raw_words_json"])
-                                  if row["raw_words_json"] is not None else None),
-                    "definition_source": row["definition_source"],
-                    "decoder_version": row["decoder_version"],
+                values[name] = self._metadata_value(row)
+            return {"values": values,
+                    "last_attempt_at": (attempt["completed_at"] or attempt["started_at"]
+                                        if attempt else None),
+                    "attempt": dict(attempt) if attempt else None,
+                    "serial_observed": serial_observed,
+                    "serial_matches_config": serial_matches}
+
+    @staticmethod
+    def _metadata_value(row):
+        return {
+            "value": json.loads(row["value_json"]), "unit": row["unit"],
+            "source": "device_reported_provisional",
+            "validation_status": row["semantic_status"],
+            "observed_at": row["response_received_at"],
+            "register": row["start_address"],
+            "raw_words": (json.loads(row["raw_words_json"])
+                          if row["raw_words_json"] is not None else None),
+            "snapshot_id": row["snapshot_id"],
+            "snapshot_completed_at": row["completed_at"],
+            "definition_source": row["definition_source"],
+            "decoder_version": row["decoder_version"],
+            "catalogue_id": row["catalogue_id"],
+            "catalogue_version": row["catalogue_version"],
+        }
+
+    METADATA_METHODS = {
+        # Same-snapshot input groups; never combine equipment states.
+        "module_profile": ("bms_manufacturer", "bms_pack_layout"),
+        "configured": ("battery_configured_capacity_ah", "battery_rated_voltage"),
+    }
+
+    def battery_capacity_evidence(self, device_id):
+        """Capacity inputs grouped by one completed discovery snapshot.
+
+        The newest completed snapshot containing every input of a method wins;
+        inputs are never assembled from different snapshots.
+        """
+        names = tuple(dict.fromkeys(
+            name for group in self.METADATA_METHODS.values() for name in group))
+        placeholders = ",".join("?" for _ in names)
+        with self.connect() as db:
+            attempt = db.execute("""SELECT snapshot_id,started_at,completed_at,discovery_status
+                FROM auxiliary_snapshots WHERE device_id=? AND kind='device_metadata'
+                ORDER BY started_at DESC LIMIT 1""", (device_id,)).fetchone()
+            rows = db.execute(f"""SELECT b.parameter_id,b.start_address,
+                b.response_received_at,b.raw_words_json,
+                v.value_json,v.unit,v.semantic_status,v.definition_source,v.decoder_version,
+                s.snapshot_id,s.started_at,s.completed_at,s.catalogue_id,s.catalogue_version
+                FROM auxiliary_snapshots s
+                JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
+                JOIN auxiliary_values v ON v.block_id=b.block_id
+                WHERE s.device_id=? AND s.kind='device_metadata'
+                AND s.discovery_status='completed' AND b.outcome='success'
+                AND b.decode_outcome='success' AND b.parameter_id IN ({placeholders})
+                ORDER BY s.completed_at DESC,b.response_received_at DESC""",
+                (device_id, *names)).fetchall()
+            grouped = {}
+            for row in rows:
+                snapshot = grouped.setdefault(row["snapshot_id"], {
+                    "snapshot_id": row["snapshot_id"],
+                    "started_at": row["started_at"],
+                    "completed_at": row["completed_at"],
                     "catalogue_id": row["catalogue_id"],
                     "catalogue_version": row["catalogue_version"],
-                }
-            return {"values": values, "last_attempt_at": attempts[0] if attempts else None,
-                    "serial_observed": serial_observed, "serial_matches_config": serial_matches}
+                    "inputs": {}})
+                snapshot["inputs"].setdefault(row["parameter_id"],
+                                              self._metadata_value(row))
+            methods = {}
+            for method, required in self.METADATA_METHODS.items():
+                candidates = [snapshot for snapshot in grouped.values()
+                              if set(required) <= set(snapshot["inputs"])]
+                candidates.sort(key=lambda s: s["completed_at"] or "", reverse=True)
+                methods[method] = candidates[0] if candidates else None
+            latest_completed = db.execute("""SELECT snapshot_id,completed_at
+                FROM auxiliary_snapshots WHERE device_id=? AND kind='device_metadata'
+                AND discovery_status='completed'
+                ORDER BY completed_at DESC LIMIT 1""", (device_id,)).fetchone()
+            return {"attempt": dict(attempt) if attempt else None,
+                    "latest_completed_snapshot_id":
+                        latest_completed["snapshot_id"] if latest_completed else None,
+                    "latest_completed_at":
+                        latest_completed["completed_at"] if latest_completed else None,
+                    "methods": methods}
+
+    PACK_VALUES = ("bms_served_pack", "bms_pack_remaining_ah",
+                   "bms_pack_full_ah", "bms_pack_cycles")
+
+    def battery_pack_evidence(self, device_id):
+        """Served-pack observations from one snapshot; never mixes pack states."""
+        placeholders = ",".join("?" for _ in self.PACK_VALUES)
+        with self.connect() as db:
+            snapshot = db.execute(f"""SELECT s.snapshot_id,s.started_at,s.completed_at,
+                s.discovery_status,s.kind
+                FROM auxiliary_snapshots s
+                JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
+                WHERE s.device_id=? AND b.parameter_id='bms_served_pack'
+                AND b.outcome='success'
+                ORDER BY s.started_at DESC LIMIT 1""", (device_id,)).fetchone()
+            if snapshot is None:
+                return None
+            rows = db.execute(f"""SELECT b.parameter_id,b.start_address,
+                b.response_received_at,b.raw_words_json,
+                v.value_json,v.unit,v.semantic_status,v.definition_source,
+                v.decoder_version,s.snapshot_id,s.completed_at,
+                s.catalogue_id,s.catalogue_version
+                FROM auxiliary_blocks b
+                JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id
+                JOIN auxiliary_values v ON v.block_id=b.block_id
+                WHERE b.snapshot_id=? AND b.parameter_id IN ({placeholders})
+                AND b.outcome='success' AND b.decode_outcome='success'
+                ORDER BY b.block_id""", (snapshot["snapshot_id"],
+                                         *self.PACK_VALUES)).fetchall()
+            served, values = [], {}
+            for row in rows:
+                entry = self._metadata_value(row)
+                if row["parameter_id"] == "bms_served_pack":
+                    served.append(entry)
+                else:
+                    values[row["parameter_id"]] = entry
+            if not served:
+                return None
+            raw = [entry["value"] for entry in served]
+            return {"snapshot_id": snapshot["snapshot_id"],
+                    "kind": snapshot["kind"],
+                    "started_at": snapshot["started_at"],
+                    "completed_at": snapshot["completed_at"],
+                    "discovery_status": snapshot["discovery_status"],
+                    "served_pack": {"raw": raw[0], "before": raw[0],
+                                    "after": raw[-1],
+                                    "identical": len(set(raw)) == 1},
+                    "values": values}
 
     def auxiliary_snapshot(self, device_id, snapshot_id):
         with self.connect() as db:

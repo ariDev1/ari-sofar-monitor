@@ -1,4 +1,4 @@
-# Capability-mask semantics (v0.4.0)
+# Capability-mask semantics (v0.4.1)
 
 The inverter answers every address in a bulk read, usually with zeros for
 registers it does not implement. Each 64-address block therefore opens with a
@@ -47,6 +47,24 @@ device_2 three active-power registers and occasionally total Q contradict it.
 No document inspected distinguishes these. The contradiction is therefore an
 open research observation, not a decoder bug and not proof that the mask is
 wrong.
+
+## v0.4.1 additions
+
+* The BMS mask still declares `0x9022` clear, yet `0x9022` answered on both
+  devices and returned `0x0003` (groups 1 and 2). It was read as a reviewed
+  read-only exception and stored with the contradiction. This is a second
+  confirmed case of a clear bit with a meaningful answer.
+* The battery-configuration mask (`0x1040`) declared the configuration block
+  supported, and all nine requested configuration words answered.
+* The pack mask (`0x9040`) declared the served-pack values supported; they
+  answered.
+* The Labor phase-active-power contradiction is unchanged. No provisional
+  inclusion was implemented: the values are arithmetically consistent with the
+  reported total, but there is no independent physical validation of their
+  scaling, phase assignment or sign. Enabling them would fill UI fields without
+  establishing correctness. Required evidence: a same-point independent
+  comparison during steady unbalanced load, showing per-phase magnitudes and
+  phase assignment within the register quantization.
 
 ## Current policy
 

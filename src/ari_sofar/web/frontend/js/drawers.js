@@ -1,6 +1,6 @@
 import {diagnostic, raw, catalogue, cycle, auxiliarySnapshots,
   auxiliarySnapshot, auxiliaryComparison, auxiliaryCounterIncrements} from "./api.js";
-import {displayUnit, hexWord, setBitList, packLayoutText} from "./measurements.js";
+import {displayUnit, hexWord, onlineGroups, setBitList, packLayoutText} from "./measurements.js";
 let currentDevice = null, currentCycle = null, generation = 0, lastRaw = null;
 let comparisonMode = false, comparisonData = null, lastSettings = null;
 let deviceNames = new Map();
@@ -72,6 +72,17 @@ const batteryLabels = {
   battery_capacity_total: "Total SOC",
   battery_soh_total: "Total SOH",
   battery_string_count: "Battery strings reported",
+  bms_online_groups: "Battery groups online",
+  battery_configured_capacity_ah: "Configured battery capacity",
+  battery_rated_voltage: "Rated battery voltage",
+  battery_max_charge_current: "Maximum charge current",
+  battery_max_discharge_current: "Maximum discharge current",
+  battery_charging_voltage: "Charging voltage",
+  battery_minimum_discharge_voltage: "Minimum discharge voltage",
+  battery_config_cell_type: "Configuration cell type",
+  battery_eps_buffer: "Off-grid recovery buffer",
+  battery_charge_total_lifetime: "Lifetime charge",
+  battery_discharge_total_lifetime: "Lifetime discharge",
 };
 const auxText = block => !block ? "Not acquired" :
   block.outcome !== "success" ? block.outcome.toUpperCase() :
@@ -261,10 +272,15 @@ async function loadDrawer(name, deviceId, cycleId, version) {
         } else if (key === "bms_pack_layout") {
           const layout = packLayoutText(shown);
           shown = layout.value; note = layout.detail;
-        } else if (key === "bms_cell_type") {
+        } else if (key === "bms_cell_type" || key === "battery_config_cell_type") {
           note = `original code ${shown}`; shown = "Unresolved";
         } else if (key === "bms_version") {
           shown = `Code ${shown}`; note = "encoding unresolved";
+        } else if (key === "bms_online_groups") {
+          const groups = onlineGroups(shown);
+          shown = `${hexWord(shown)} · ${groups?.length ?
+            `group${groups.length === 1 ? "" : "s"} ${groups.join(", ")}` : "none reported"}`;
+          note = "bitmap, not a module count";
         }
       }
       battery[label] = observation ?
@@ -272,10 +288,34 @@ async function loadDrawer(name, deviceId, cycleId, version) {
         "Not acquired";
     }
     const capacity = currentDevice?.battery_capacity_inferred;
+    const freshness = capacity?.freshness || {};
+    const capacityState = {current: "current", last_known: "last known",
+      stale: "stale"}[freshness.state] || "unresolved";
     battery["Nominal energy · calculated candidate"] = capacity ?
-      `${capacity.nominal_kwh} kWh · ${capacity.derivation} · ${capacity.validation_status}` :
-      "Not established from a validated register";
+      `${capacity.nominal_kwh} kWh · ${capacityState}${
+        freshness.refresh === "interrupted" ? " · refresh interrupted" : ""} · ${
+        capacity.method}` : "Not established from a validated register";
     battery["Usable energy"] = "Not established";
+    const pack = currentDevice?.battery_pack;
+    if (pack?.served_pack) {
+      const served = pack.served_pack;
+      battery["Served battery pack"] = pack.state === "identified" ?
+        `Group ${served.group_number} · pack ${served.pack_number} (${hexWord(served.raw)})` :
+        pack.state === "changed" ?
+          `Changed during read (${hexWord(served.before)} → ${hexWord(served.after)})` :
+          pack.state === "values_unresolved" ?
+            `Group ${served.group_number} · pack ${served.pack_number}; values unresolved (${pack.consistency})` :
+            `Unconfirmed (${hexWord(served.raw)})`;
+      for (const [key, label, unit] of [
+        ["bms_pack_remaining_ah", "Pack remaining charge", "Ah"],
+        ["bms_pack_full_ah", "Pack full-charge capacity", "Ah"],
+        ["bms_pack_cycles", "Pack cycles", "cycles"],
+      ]) {
+        const observation = pack.values?.[key];
+        if (observation) battery[label] =
+          `${observation.value} ${unit} · ${observation.observed_at} · ${hexWord(observation.register)}`;
+      }
+    }
     const batteryObserved = card("Battery observations · equipment-reported candidates", battery);
     batteryObserved.classList.add("acquired-identity");
     body(name).append(batteryObserved);

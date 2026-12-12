@@ -240,3 +240,163 @@ access = "R"
 function_code = 3
 source = "sofar-modbus battery_pack.py pack_cycles"
 applicability = "unknown; served pack only"
+
+# --- v0.4.1 battery configuration, limits and lifetime counters ---
+# Read-only candidates. The battery configuration registers describe the
+# inverter-held battery configuration, not BMS dynamic limits.
+
+[[register]]
+id = "battery_charging_voltage"
+category = "battery_configuration"
+address = 0x1048
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "V1.22 workbook battery configuration; sofar-modbus settings.py BatteryConfig.bat_config_charging_voltage"
+applicability = "documented for HYD G3; mask gated; not physically read before v0.4.1"
+
+[[register]]
+id = "battery_undervoltage_protection"
+category = "battery_configuration"
+address = 0x1049
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "V1.22 workbook battery configuration; sofar-modbus BatteryConfig.bat_config_undervoltage_protection"
+applicability = "documented for HYD G3; mask gated"
+
+[[register]]
+id = "battery_minimum_discharge_voltage"
+category = "battery_configuration"
+address = 0x104A
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "V1.22 workbook battery configuration; sofar-modbus BatteryConfig.bat_config_minimum_discharge_voltage"
+applicability = "documented for HYD G3; mask gated"
+
+[[register]]
+id = "battery_max_charge_current"
+category = "battery_configuration"
+address = 0x104B
+count = 1
+data_type = "U16"
+scale = 0.01
+unit = "A"
+access = "R"
+function_code = 3
+source = "V1.22 workbook battery configuration; sofar-modbus BatteryConfig.bat_config_maximum_charge_current_limit"
+applicability = "documented for HYD G3; inverter-held limit, not a BMS dynamic limit"
+
+[[register]]
+id = "battery_max_discharge_current"
+category = "battery_configuration"
+address = 0x104C
+count = 1
+data_type = "U16"
+scale = 0.01
+unit = "A"
+access = "R"
+function_code = 3
+source = "V1.22 workbook battery configuration; sofar-modbus BatteryConfig.bat_config_maximum_discharge_current_limit"
+applicability = "documented for HYD G3; inverter-held limit, not a BMS dynamic limit"
+
+[[register]]
+id = "battery_configured_capacity_ah"
+category = "battery_capacity"
+address = 0x104F
+count = 1
+data_type = "U16"
+scale = 1
+unit = "Ah"
+access = "R"
+function_code = 3
+source = "V1.22 workbook battery configuration; sofar-modbus BatteryConfig.bat_config_capacity"
+applicability = "documented for HYD G3; configured capacity, not a BMS-rated value"
+
+[[register]]
+id = "battery_rated_voltage"
+category = "battery_capacity"
+address = 0x1050
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "V"
+access = "R"
+function_code = 3
+source = "V1.22 workbook battery configuration; sofar-modbus BatteryConfig.bat_config_rated_battery_voltage"
+applicability = "documented for HYD G3; rated/configured voltage, not an instantaneous measurement"
+
+[[register]]
+id = "battery_config_cell_type"
+category = "battery_configuration"
+address = 0x1051
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "R"
+function_code = 3
+source = "V1.22 workbook battery configuration; sofar-modbus BatteryConfig.bat_config_cell_type"
+applicability = "documented for HYD G3; enumeration not established for these BMS builds"
+
+[[register]]
+id = "battery_eps_buffer"
+category = "battery_configuration"
+address = 0x1052
+count = 1
+data_type = "U16"
+scale = 1
+unit = "%"
+access = "R"
+function_code = 3
+source = "V1.22 workbook row 550; sofar-modbus BatteryConfig.bat_config_eps_buffer"
+applicability = "documented for HYD G3; an off-grid recovery buffer, not an EPS reserve claim"
+
+[[register]]
+id = "battery_charge_total_lifetime"
+category = "energy_counters"
+address = 0x0696
+count = 2
+data_type = "U32"
+scale = 0.1
+unit = "kWh"
+access = "R"
+function_code = 3
+source = "V1.22 workbook energy statistics; HA-Solarman HYD G3 mapping total battery charge"
+applicability = "documented for HYD G3; energy statistics mask gated; reset/overflow undocumented"
+
+[[register]]
+id = "battery_discharge_total_lifetime"
+category = "energy_counters"
+address = 0x069A
+count = 2
+data_type = "U32"
+scale = 0.1
+unit = "kWh"
+access = "R"
+function_code = 3
+source = "V1.22 workbook energy statistics; HA-Solarman HYD G3 mapping total battery discharge"
+applicability = "documented for HYD G3; energy statistics mask gated; reset/overflow undocumented"
+
+[[register]]
+id = "bms_online_groups"
+category = "bms_capabilities"
+address = 0x9022
+count = 1
+data_type = "U16"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "sofar-modbus device.py _ONLINE_GROUPS_REGISTER: one bit per battery group answering the BMS"
+applicability = "documented by an independent implementation; the acquired BMS mask declares this bit clear, so it is a reviewed read-only exception, not an established support claim"

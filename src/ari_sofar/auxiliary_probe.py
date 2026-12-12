@@ -34,17 +34,34 @@ REVIEWED = ("config_basic_mask", "unbalanced_support", "parallel_control",
             "battery_totals_mask", "battery_power_total_raw",
             "battery_capacity_total", "battery_soh_total",
             "battery_string_count", "bms_pack_mask", "bms_served_pack",
-            "bms_pack_remaining_ah", "bms_pack_full_ah", "bms_pack_cycles")
+            "bms_pack_remaining_ah", "bms_pack_full_ah", "bms_pack_cycles",
+            "battery_charging_voltage", "battery_undervoltage_protection",
+            "battery_minimum_discharge_voltage", "battery_max_charge_current",
+            "battery_max_discharge_current", "battery_configured_capacity_ah",
+            "battery_rated_voltage", "battery_config_cell_type",
+            "battery_eps_buffer", "battery_charge_total_lifetime",
+            "battery_discharge_total_lifetime", "bms_online_groups")
 # BMS and battery-metadata items are requested only after their own mask answered.
 BATTERY_READS = ("battery_block_mask", "battery_cycle_count",
                  "battery_totals_mask", "battery_power_total_raw",
                  "battery_capacity_total", "battery_soh_total",
-                 "battery_string_count")
+                 "battery_string_count", "battery_charging_voltage",
+                 "battery_undervoltage_protection",
+                 "battery_minimum_discharge_voltage",
+                 "battery_max_charge_current", "battery_max_discharge_current",
+                 "battery_configured_capacity_ah", "battery_rated_voltage",
+                 "battery_config_cell_type", "battery_eps_buffer",
+                 "battery_charge_total_lifetime",
+                 "battery_discharge_total_lifetime", "bms_online_groups")
 BMS_READS = ("bms_system_mask", "bms_manufacturer", "bms_version",
              "bms_cell_type", "bms_pack_layout", "bms_alarms") + BATTERY_READS
 # Pack block: read-only, tied to the pack the tower currently serves (no selector write).
 PACK_READS = ("bms_pack_mask", "bms_served_pack", "bms_pack_remaining_ah",
               "bms_pack_full_ah", "bms_pack_cycles")
+# The served-pack identifier is read before and after the pack values, so two
+# blocks with the same parameter id make a pack change visible. 0x9022 is a
+# reviewed read-only exception: the acquired BMS mask declares its bit clear.
+TOPOLOGY_READS = ("bms_online_groups",) + PACK_READS + ("bms_served_pack",)
 MASK_FOR = {
     "bms_manufacturer": "bms_system_mask",
     "bms_version": "bms_system_mask",
@@ -60,6 +77,17 @@ MASK_FOR = {
     "bms_pack_remaining_ah": "bms_pack_mask",
     "bms_pack_full_ah": "bms_pack_mask",
     "bms_pack_cycles": "bms_pack_mask",
+    "battery_charging_voltage": "config_battery_mask",
+    "battery_undervoltage_protection": "config_battery_mask",
+    "battery_minimum_discharge_voltage": "config_battery_mask",
+    "battery_max_charge_current": "config_battery_mask",
+    "battery_max_discharge_current": "config_battery_mask",
+    "battery_configured_capacity_ah": "config_battery_mask",
+    "battery_rated_voltage": "config_battery_mask",
+    "battery_config_cell_type": "config_battery_mask",
+    "battery_eps_buffer": "config_battery_mask",
+    "battery_charge_total_lifetime": "energy_statistics_mask",
+    "battery_discharge_total_lifetime": "energy_statistics_mask",
     "export_limitation_mode": "config_basic_mask",
     "export_power_limit": "config_basic_mask",
     "battery_depth_of_discharge": "config_battery_mask",

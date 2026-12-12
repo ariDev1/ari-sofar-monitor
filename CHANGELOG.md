@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.1 — extended battery topology, metadata integrity and scheduling
+- Fix a confirmed metadata-integrity defect: battery capacity could combine a module identity and a pack layout from different discovery snapshots, and a stale calculation could look current. Capacity inputs now come from one completed snapshot with per-input snapshot IDs, timestamps, catalogue/decoder identities and explicit `current` / `last_known` / `stale` / interrupted-refresh states. A newer refresh without capacity inputs keeps the last-known value labelled as such.
+- Acquire the documented online-group bitmap `0x9022` and the read-only served-pack block on both inverters, without any selector write. `0x9022` answered although the acquired BMS mask declares its bit clear; it is a group bitmap, not a module count.
+- Acquire the battery-configuration block (charging/undervoltage/minimum-discharge voltage, maximum charge/discharge current, configured Ah, rated voltage, cell type, off-grid recovery buffer) and the lifetime battery charge/discharge counters.
+- The configuration profile reports 200 Ah and 450 V on both devices, which contradicts the installed 2 × BTS 5K modules and the 10.24 kWh reference. It is therefore **not used** for nominal energy; the module-profile calculation remains the nominal candidate. The configuration values are shown as unresolved configuration evidence.
+- Served-pack results: one pack was served before and after the sequence on both devices. ARI pack values are internally consistent (remaining ≤ full); Labor reports remaining > full-charge capacity, so its pack values are marked unresolved and not attributed. The pack-level cycle counter matches `0x060A` on both devices.
+- BMS status word `0x10000000` on ARI and `0x00000000` on Labor stayed unchanged across nine completed snapshots (~1.5 h). Bit 28 remains uninterpreted; zero is not reported as alarm-free. BMS version codes 10033/10012 remain unresolved and are shown as codes.
+- Replace the fixed 250 ms metadata margin with a latency-aware reserve based on the p95 of recent auxiliary responses (50 ms safety, capped at 600 ms). Electrical acquisition keeps priority; a slow-response budget defers metadata before any request.
+- Present online groups, configured limits, configured capacity (unresolved), lifetime counters and the served-pack table in the existing Battery information section with provenance and freshness. The primary battery panel continues to show the module-derived nominal capacity and identification.
+- Refine the duplicate-owner startup message to identify a *possible* local owner (pid/command) rather than a confirmed lock holder. No process is terminated and no lock is removed.
+- Reactive-power and PCC investigation: no additional local Q, meter voltage or PCC phase-voltage source was found in the reviewed protocol revisions and implementations; unavailable quantities remain unavailable. The Labor mask contradiction policy is retained pending independent physical validation.
+- Regression: see the release report.
+
 ## 0.4.0 — physical BMS discovery, battery metadata and capacity provenance
 - Add an opt-in, mask-gated BMS/battery metadata path to the existing per-device electrical worker: one reviewed FC03 request per completed cycle, no writes, no selectors, no second connection. A failed or silent BMS mask is not retried every interval.
 - Add an additive candidate4 auxiliary catalogue (BMS `0x9000`, module string, version, cell type, pack layout, alarms; battery block/cycle/totals) and extend the reviewed allowlist without changing stored evidence.

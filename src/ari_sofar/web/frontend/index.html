@@ -41,11 +41,17 @@
     <div id="device-chips" class="device-chips" aria-label="Configured inverter states"></div>
     <span class="strip-state" id="strip-state" role="status" aria-live="polite"></span>
   </section>
-  <section class="phase-grid" aria-label="Three-phase electrical measurements">
-    <article class="phase-panel" data-phase="l1"><h2>L1</h2><div class="measurement-table"></div></article>
-    <article class="phase-panel" data-phase="l2"><h2>L2</h2><div class="measurement-table"></div></article>
-    <article class="phase-panel" data-phase="l3"><h2>L3</h2><div class="measurement-table"></div></article>
-     <article class="phase-panel total-panel" data-phase="total"><h2>Total</h2><div class="measurement-table"></div><div id="phase-sums" class="derived-values" aria-label="Calculated phase-sum comparisons"></div></article>
+  <section class="ac-section" aria-label="Three-phase electrical measurements">
+    <div class="ac-header">
+      <div id="ac-keys" class="ac-keys" aria-label="Key reported totals"></div>
+      <button id="ac-consistency-toggle" class="ac-toggle" type="button"
+              aria-expanded="false" aria-controls="ac-consistency"
+              title="Phase sums and differences; reported totals are independent">Σ / Δ</button>
+    </div>
+    <div id="ac-matrices" class="ac-matrices"></div>
+    <div id="ac-consistency" class="ac-consistency" hidden>
+      <div id="phase-sums" class="derived-values" aria-label="Calculated phase-sum comparisons"></div>
+    </div>
   </section>
   <section class="dc-grid" aria-label="DC interface measurements">
     <article class="dc-panel"><div class="section-title"><h2>DC input</h2></div><div id="pv-measurements" class="dc-table" title="PV1 and PV2 are hardware input designations; energy source is not inferred"></div></article>

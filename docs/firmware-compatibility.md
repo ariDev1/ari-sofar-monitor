@@ -41,7 +41,11 @@ does not imply correctness.
 | `0x0604–0x0609` battery U/I/P/T/SOC/SOH | Read-verified, varying | Read-verified, varying |
 | `0x0600` battery block mask, `0x060A` cycle count | Mask and count read-verified; mask supports `0x0600–0x0611`, count `0` | Mask read-verified; supports `0x0600–0x060A`, count `64` |
 | `0x0640` battery totals mask, `0x0667–0x0669` | Read-verified; totals mask identical to device_2 | Read-verified; `0x0668`/`0x0669` agree with live battery SOC/SOH |
-| `0x9000` BMS mask, `0x9007` module, `0x900B–0x900D`, `0x9016–0x9017` | Read-verified: `BTS 5K`, layout `0x0201`, one alarm bit set | Read-verified: `BTS 5K`, layout `0x0201`, alarms zero |
+| `0x9000` BMS mask, `0x9007` module, `0x900B–0x900D`, `0x9016–0x9017` | Read-verified: `BTS 5K`, layout `0x0201`, bit 28 set persistently | Read-verified: `BTS 5K`, layout `0x0201`, alarms zero |
+| `0x9022` online groups | Read-verified `0x0003`; mask bit clear (reviewed exception) | Read-verified `0x0003`; same mask contradiction |
+| `0x9040` pack mask, `0x9044` served pack, `0x9072–0x9074` | Read-verified; one pack, ARI Ah consistent | Read-verified; one pack, remaining > full (unresolved) |
+| `0x1048–0x1052` battery configuration | Read-verified; 200 Ah / 450 V profile contradicts installation | Read-verified; same profile, different max currents |
+| `0x0696`/`0x069A` lifetime counters | Read-verified 3.0 / 0.6 kWh | Read-verified 1326.2 / 360.8 kWh |
 | `0x06C0` internal mask, `0x06CC` DC bus | Mask read; DC bus read-verified | Mask read-verified; `0x06ED` is mask-declared unsupported (no request) |
 | `0x0680` energy mask, `0x068C–0x0698` daily counters | Read-verified | Read-verified |
 | `0x06ED` rated power | Unsupported by mask, not requested | Mask not acquired, not requested |
