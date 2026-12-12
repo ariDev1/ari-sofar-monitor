@@ -182,6 +182,20 @@ Exact proposed commands (authorization required; do not run before review):
     --confirm-exclusive-ownership
 ```
 
+Adaptive mode (temporary per-device settings; ARI margin 0.05, Labor 0.10):
+
+```sh
+.venv/bin/python tools/state_transition_acceptance.py \
+    --config config.toml --mode adaptive --cycles 60 \
+    --database /tmp/ari-sofar-state-acceptance-adaptive.sqlite \
+    --output /tmp/ari-sofar-state-acceptance-adaptive.json \
+    --socket-timeout 5 --confirm-exclusive-ownership
+```
+
+The approved interface-call ceiling is 480 across both devices; the utility
+refuses a configuration that would exceed it. Actual state reads may be fewer
+because adaptive deferrals intentionally create no request.
+
 Defaults place the acceptance database and JSON under the system temporary
 directory (for example `/tmp/ari-sofar-state-acceptance-<mode>.sqlite/json`),
 never the operational database or the repository. The utility refuses to use
@@ -197,9 +211,10 @@ and state successes/failures, per-block latency (monotonic), **request span**
 duration** (persisted wall-clock `completed_at − started_at`; it excludes
 transport connection establishment and worker backoff but includes the block
 requests, decoding and storage), median/p95/max for both, cycle-start intervals, scheduled-block
-and temporal coverage, overruns, request/response offsets, state raw words and
-decoded values with measurement IDs, state age at cycle start/completion and
-consecutive state-response intervals, catalogue/decoder identities, and separate
+and scheduled-block / temporal / same-cycle state coverage, overruns,
+request/response offsets, state raw words and decoded values with measurement
+IDs, state age at cycle start/completion and consecutive state-response
+intervals in **milliseconds**, catalogue/decoder identities, and separate
 communication/decoding/storage outcomes. Results are written as machine-readable
 JSON. Interface call counts are not claimed as wire-level request counts;
 internal transport retries are not instrumented.

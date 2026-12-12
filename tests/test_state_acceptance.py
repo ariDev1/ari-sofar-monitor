@@ -2,6 +2,7 @@ import importlib.util
 from dataclasses import replace
 from pathlib import Path
 import sys
+import time
 
 import pytest
 
@@ -38,6 +39,17 @@ class FakeTransport:
         pass
 
 
+class SlowTransport(FakeTransport):
+    def __init__(self, delay=1.0):
+        super().__init__()
+        self.delay = delay
+
+    def read_holding_registers(self, address, count):
+        if address == 0x0480:
+            time.sleep(self.delay)
+        return super().read_holding_registers(address, count)
+
+
 def device():
     settings = load_settings(ROOT / "config.example.toml")
     return get_device(settings, "inverter_lab")
@@ -63,9 +75,9 @@ def test_baseline_plan_and_metrics_are_separate_from_operational_db(tmp_path):
     assert metrics["temporal_electrical_coverage"] == 1
     assert metrics["state_coverage"] == 0
     assert metrics["max_cycle_ms"] > 0
-    assert metrics["request_span_summary"]["count"] == 2
-    assert metrics["cycle_duration_complete_summary"]["count"] == 2
-    assert metrics["cycle_start_interval_summary"]["count"] == 1
+    assert metrics["request_span_summary_ms"]["count"] == 2
+    assert metrics["cycle_duration_complete_summary_ms"]["count"] == 2
+    assert metrics["cycle_start_interval_summary_ms"]["count"] == 1
     assert metrics["transport_interface_call_count"] == 6
     assert metrics["expected_scheduled_block_count"] == 6
     assert metrics["interface_retry_count"] == 0
@@ -104,10 +116,10 @@ def test_extended_plan_acquires_state_with_provenance(tmp_path):
     assert state["decoder_version"]
     assert metrics["state_request_offset_summary"]["count"] == 2
     assert metrics["state_response_offset_summary"]["count"] == 2
-    assert metrics["state_age_at_cycle_start_summary"]["count"] == 1
-    assert metrics["state_age_at_cycle_completion_summary"]["count"] == 2
-    assert metrics["state_response_interval_summary"]["count"] == 1
-    assert metrics["temporal_state_coverage"] == 1
+    assert metrics["state_age_at_cycle_start_summary_ms"]["count"] == 1
+    assert metrics["state_age_at_cycle_completion_summary_ms"]["count"] == 2
+    assert metrics["state_response_interval_summary_ms"]["count"] == 1
+    assert metrics["same_cycle_state_coverage"] == 1
     assert state["cycle_completed_at"] is not None
     assert state["state_age_at_cycle_completion_ms"] is not None
 
@@ -165,6 +177,58 @@ def test_bounded_termination_after_repeated_failures(tmp_path):
     assert metrics["cycles_completed"] == 2
     assert metrics["terminated_reason"] == "repeated_communication_failures"
     assert metrics["cycles_attempted"] <= 5
+
+
+def test_adaptive_mode_uses_temporary_proposed_settings(tmp_path):
+    module = load_module()
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v03.toml")
+    assert module.validate_catalogue("adaptive", catalogue) == module.expected_plan(
+        "adaptive")
+    metrics = module.run_device(
+        device(), catalogue, tmp_path / "adaptive.sqlite", "adaptive", 2,
+        transport_factory=lambda _: FakeTransport(), adaptive_margin=0.10)
+    assert metrics["scheduler"]["state_policy"] == "adaptive"
+    assert metrics["scheduler"]["settings"] == {
+        "state_margin_s": 0.10, "state_latency_factor": 2.0,
+        "state_max_deferrals": 5}
+    assert metrics["scheduler"]["eligible_cycles"] >= 1
+    assert metrics["scheduler"]["requested_state_reads"] >= 1
+    assert "estimated_duration_s_summary" in metrics["scheduler"]
+    assert "available_margin_s_summary" in metrics["scheduler"]
+    assert metrics["state"]["success"] >= 1
+
+
+def test_adaptive_margins_are_identity_based_and_budget_is_enforced():
+    module = load_module()
+    assert module.adaptive_margin_for("inverter_home") == 0.05
+    assert module.adaptive_margin_for("inverter_lab") == 0.10
+    with pytest.raises(ValueError, match="known device identity"):
+        module.adaptive_margin_for("third-device")
+    plan = module.expected_plan("adaptive")
+    assert module.validate_interface_budget(60, plan, 2) == 480
+    with pytest.raises(ValueError, match="exceed"):
+        module.validate_interface_budget(61, plan, 2)
+    with pytest.raises(ValueError, match="exceed"):
+        module.validate_interface_budget(60, plan, 3)
+
+
+def test_adaptive_deferral_is_visible_without_fabricated_state_evidence(tmp_path):
+    module = load_module()
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v03.toml")
+    metrics = module.run_device(
+        device(), catalogue, tmp_path / "deferred.sqlite", "adaptive", 1,
+        transport_factory=lambda _: SlowTransport(1.0), adaptive_margin=0.05)
+    assert metrics["electrical"]["ac"]["success"] == 1
+    assert metrics["scheduler"]["deferred_cycles"] >= 1
+    assert metrics["scheduler"]["requested_state_reads"] == 0
+    assert metrics["state"]["success"] == 0
+    assert metrics["state"]["measurements"] == []
+    store = Store(tmp_path / "deferred.sqlite")
+    try:
+        assert store.db.execute(
+            "select count(*) from blocks where name='state'").fetchone()[0] == 0
+    finally:
+        store.close()
 
 
 def test_connection_failures_count_toward_the_approved_cycle_bound(tmp_path):

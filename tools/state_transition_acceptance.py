@@ -26,6 +26,7 @@ from ari_sofar.acquisition import acquisition_plan, run_worker
 from ari_sofar.catalogue import load_catalogue
 from ari_sofar.cli import _transport
 from ari_sofar.devices import load_settings
+from ari_sofar.scheduling import StateScheduler
 from ari_sofar.storage import Store
 from ari_sofar.web.ownership import ServiceOwnership
 
@@ -45,10 +46,19 @@ MODES = {
         "plan": (("ac", 0x0480, 62), ("pv", 0x0584, 6),
                  ("battery", 0x0604, 6), ("state", 0x0404, 1)),
     },
+    "adaptive": {
+        "catalogue": ROOT / "registers/sofar_hyd_g3_v03.toml",
+        "catalogue_id": "sofar_hyd_g3_v03",
+        "catalogue_version": "0.3.0-candidate2",
+        "plan": (("ac", 0x0480, 62), ("pv", 0x0584, 6),
+                 ("battery", 0x0604, 6), ("state", 0x0404, 1)),
+    },
 }
 ELECTRICAL = ("ac", "pv", "battery")
 MAX_CYCLES = 60
-ACCEPTANCE_VERSION = "0.4.3b2"
+MAX_INTERFACE_CALLS = 480
+ADAPTIVE_MARGINS = {"inverter_home": 0.05, "inverter_lab": 0.10}
+ACCEPTANCE_VERSION = "0.4.3b4"
 
 
 def percentile(values, fraction):
@@ -74,6 +84,21 @@ def summarize(values):
 
 def expected_plan(mode):
     return tuple(MODES[mode]["plan"])
+
+
+def adaptive_margin_for(device_id):
+    if device_id not in ADAPTIVE_MARGINS:
+        raise ValueError(
+            f"Adaptive acceptance requires known device identity, got {device_id!r}")
+    return ADAPTIVE_MARGINS[device_id]
+
+
+def validate_interface_budget(cycles, plan, device_count):
+    scheduled = cycles * len(plan) * device_count
+    if scheduled > MAX_INTERFACE_CALLS:
+        raise ValueError(
+            f"Scheduled interface calls {scheduled} exceed {MAX_INTERFACE_CALLS}")
+    return scheduled
 
 
 def validate_catalogue(mode, catalogue):
@@ -169,6 +194,21 @@ def empty_metrics(device_id, mode, catalogue, plan):
         "state_age_at_cycle_start_ms": [],
         "block_outcomes": {},
         "max_cycle_ms": 0,
+        "scheduler": {
+            "state_policy": None,
+            "eligible_cycles": 0,
+            "requested_state_reads": 0,
+            "deferred_cycles": 0,
+            "max_consecutive_deferrals": 0,
+            "deferral_threshold_events": 0,
+            "failure_penalty_expirations": 0,
+            "decisions": {},
+            "estimated_duration_s": [],
+            "available_margin_s": [],
+            "metadata_reserve_applied_s": [],
+            "failure_penalty_s": [],
+            "state_age_s": [],
+        },
         "timing_basis": {
             "request_span": ("monotonic first request start to last response "
                               "end; excludes connection setup and backoff"),
@@ -184,7 +224,8 @@ def empty_metrics(device_id, mode, catalogue, plan):
 
 
 def run_device(device, catalogue, database, mode, cycles, *,
-               transport_factory=_transport, max_consecutive_failures=3):
+               transport_factory=_transport, max_consecutive_failures=3,
+               adaptive_margin=None):
     """Run one bounded acceptance device and return machine-readable metrics."""
     plan = validate_catalogue(mode, catalogue)
     metrics = empty_metrics(device.id, mode, catalogue, plan)
@@ -194,6 +235,23 @@ def run_device(device, catalogue, database, mode, cycles, *,
     store = Store(database)
     recorder = Recorder()
     unexpected = []
+    if mode == "adaptive":
+        scheduled_device = replace(
+            device, state_policy="adaptive",
+            state_margin_s=(0.05 if adaptive_margin is None else adaptive_margin),
+            state_latency_factor=2.0, state_max_deferrals=5)
+    else:
+        scheduled_device = replace(
+            device,
+            state_policy=("disabled" if mode == "baseline" else "every_cycle"),
+            state_interval_s=None)
+    scheduler = StateScheduler(scheduled_device, catalogue)
+    metrics["scheduler"]["state_policy"] = scheduled_device.state_policy
+    metrics["scheduler"]["settings"] = {
+        "state_margin_s": scheduled_device.state_margin_s,
+        "state_latency_factor": scheduled_device.state_latency_factor,
+        "state_max_deferrals": scheduled_device.state_max_deferrals,
+    }
 
     def factory(current_device):
         return AllowlistTransport(transport_factory(current_device), plan,
@@ -201,12 +259,15 @@ def run_device(device, catalogue, database, mode, cycles, *,
 
     consecutive_failures = 0
     last_state_success = None
+    threshold_latched = False
+    penalty_expired_latched = False
     cycle_ids = []
     stop = threading.Event()
     terminated = {"reason": None}
 
     def report(cycle, blocks, overrun, **errors):
         nonlocal consecutive_failures, last_state_success
+        nonlocal threshold_latched, penalty_expired_latched
         calls = recorder.take()
         if cycle is None:
             metrics["attempts_without_cycle"] += 1
@@ -297,14 +358,40 @@ def run_device(device, catalogue, database, mode, cycles, *,
                 stop.set()
         else:
             consecutive_failures = 0
+        decision = scheduler.last_decision
+        status = decision.get("status")
+        metrics["scheduler"]["decisions"][status] = metrics["scheduler"][
+            "decisions"].get(status, 0) + 1
+        if status in ("due", "requested", "deferred_for_electrical_priority"):
+            metrics["scheduler"]["eligible_cycles"] += 1
+        if decision.get("request"):
+            metrics["scheduler"]["requested_state_reads"] += 1
+        if status == "deferred_for_electrical_priority":
+            metrics["scheduler"]["deferred_cycles"] += 1
+            metrics["scheduler"]["max_consecutive_deferrals"] = max(
+                metrics["scheduler"]["max_consecutive_deferrals"],
+                decision.get("deferrals", 0))
+        threshold = bool(decision.get("deferral_threshold_reached"))
+        if threshold and not threshold_latched:
+            metrics["scheduler"]["deferral_threshold_events"] += 1
+        threshold_latched = threshold
+        expired = bool(decision.get("failure_penalty_expired"))
+        if expired and not penalty_expired_latched:
+            metrics["scheduler"]["failure_penalty_expirations"] += 1
+        penalty_expired_latched = expired
+        for key, target in (("estimate_s", "estimated_duration_s"),
+                            ("remaining_s", "available_margin_s"),
+                            ("metadata_reserve_applied_s",
+                             "metadata_reserve_applied_s"),
+                            ("failure_penalty_s", "failure_penalty_s"),
+                            ("state_age_s", "state_age_s")):
+            value = decision.get(key)
+            if value is not None:
+                metrics["scheduler"][target].append(value)
 
-    scheduled_device = replace(
-        device,
-        state_policy=("disabled" if mode == "baseline" else "every_cycle"),
-        state_interval_s=None)
     try:
         run_worker(scheduled_device, factory, catalogue, store, cycles=cycles,
-                   stop_event=stop, report=report)
+                   stop_event=stop, report=report, state_scheduler=scheduler)
         cycle_map = {}
         if cycle_ids:
             placeholders = ",".join("?" for _ in cycle_ids)
@@ -360,8 +447,11 @@ def run_device(device, catalogue, database, mode, cycles, *,
         metrics["state_coverage"] = (
             metrics["state"]["success"] / metrics["cycles_completed"]
             if metrics["cycles_completed"] else None)
-        metrics["temporal_state_coverage"] = (
+        metrics["same_cycle_state_coverage"] = (
             metrics["state"]["measurements_stored"] / cycles if cycles else None)
+        metrics["same_cycle_state_coverage_note"] = (
+            "same-cycle state measurement coverage over the requested cycle "
+            "bound, not continuous temporal coverage")
         complete_durations = []
         for cycle_id in cycle_ids:
             started_at, completed_at = cycle_map.get(cycle_id, (None, None))
@@ -371,9 +461,10 @@ def run_device(device, catalogue, database, mode, cycles, *,
                      datetime.fromisoformat(started_at)).total_seconds() * 1000)
         metrics["cycle_duration_complete_ms"] = complete_durations
         metrics["max_cycle_ms"] = max(complete_durations) if complete_durations else 0
-        metrics["request_span_summary"] = summarize(metrics["request_span_ms"])
-        metrics["cycle_duration_complete_summary"] = summarize(complete_durations)
-        metrics["cycle_start_interval_summary"] = summarize(
+        metrics["request_span_summary_ms"] = summarize(metrics["request_span_ms"])
+        metrics["cycle_duration_complete_summary_ms"] = summarize(
+            complete_durations)
+        metrics["cycle_start_interval_summary_ms"] = summarize(
             metrics["cycle_start_intervals_ms"])
         metrics["request_offset_summary"] = summarize(
             metrics["request_offsets_ms"])
@@ -383,15 +474,18 @@ def run_device(device, catalogue, database, mode, cycles, *,
             metrics["state_request_offsets_ms"])
         metrics["state_response_offset_summary"] = summarize(
             metrics["state_response_offsets_ms"])
-        metrics["state_age_at_cycle_start_summary"] = summarize(
+        metrics["state_age_at_cycle_start_summary_ms"] = summarize(
             metrics["state_age_at_cycle_start_ms"])
-        metrics["state_age_at_cycle_completion_summary"] = summarize(
+        metrics["state_age_at_cycle_completion_summary_ms"] = summarize(
             state_age_at_completion)
+        metrics["timing_units_ms"] = (
+            "request span, complete cycle duration, cycle-start interval, "
+            "request/response offsets, state age and response intervals")
         intervals = [
             (later - earlier).total_seconds() * 1000
             for earlier, later in zip(state_response_times,
                                       state_response_times[1:])]
-        metrics["state_response_interval_summary"] = summarize(intervals)
+        metrics["state_response_interval_summary_ms"] = summarize(intervals)
         metrics["latency_summary"] = {
             name: summarize(values)
             for name, values in metrics["latency_ms"].items()}
@@ -405,6 +499,11 @@ def run_device(device, catalogue, database, mode, cycles, *,
         metrics["wire_request_count_note"] = (
             "transport-interface calls only; internal transport retries are "
             "not instrumented and are not claimed as wire-level requests")
+        for key in ("estimated_duration_s", "available_margin_s",
+                    "metadata_reserve_applied_s", "failure_penalty_s",
+                    "state_age_s"):
+            metrics["scheduler"][key + "_summary"] = summarize(
+                metrics["scheduler"].pop(key))
         metrics["unexpected_requests"] = [
             {"address": f"0x{address:04X}", "count": count}
             for address, count in unexpected]
@@ -477,6 +576,10 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     try:
+        validate_interface_budget(args.cycles, plan, len(devices))
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
         database = resolve_acceptance_database(
             args.database, args.mode, settings.database)
     except ValueError as exc:
@@ -492,11 +595,22 @@ def main():
     started_at = datetime.now(timezone.utc).isoformat()
     results = []
 
+    if args.mode == "adaptive":
+        try:
+            adaptive_margins = {
+                device.id: adaptive_margin_for(device.id)
+                for device in devices}
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        adaptive_margins = {device.id: None for device in devices}
+
     def run(device):
         return run_device(
             device, catalogue, database, args.mode, args.cycles,
             transport_factory=lambda item: _transport(item, args.socket_timeout),
-            max_consecutive_failures=args.max_consecutive_failures)
+            max_consecutive_failures=args.max_consecutive_failures,
+            adaptive_margin=adaptive_margins[device.id])
 
     try:
         with ServiceOwnership(devices):

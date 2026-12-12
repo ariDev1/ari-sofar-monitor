@@ -35,10 +35,14 @@ def acquisition_plan(catalogue):
     return BLOCKS + (STATE_BLOCK,) if catalogue.id == "sofar_hyd_g3_v03" else BLOCKS
 
 
-def next_electrical_deadline(deadline, cycle_started, poll_interval):
-    """Never overestimate the next start after a rebase/backoff."""
-    return max(deadline + poll_interval,
-               cycle_started + poll_interval)
+def next_electrical_deadline(deadline, poll_interval):
+    """Earliest worker target for the next start.
+
+    The worker rebases to completion+poll after an overrun/backoff, which can
+    only move the actual next start later. Optional scheduling therefore uses
+    this earlier target and never overestimates the remaining margin.
+    """
+    return deadline + poll_interval
 
 
 def _iso(dt: datetime) -> str:
@@ -265,7 +269,7 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                 metadata_reserve = (metadata_job.reserve_seconds()
                                     if metadata_job else 0.0)
                 next_deadline = next_electrical_deadline(
-                    deadline, cycle_started, device.poll_interval)
+                    deadline, device.poll_interval)
                 cycle_id, blocks, overrun = acquire_cycle(
                     device, transport, catalogue, store,
                     state_scheduler=scheduler, next_deadline=next_deadline,
@@ -285,7 +289,7 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     release()
                     wait = min(backoff, 60.0)
                     backoff = min(backoff * 2, 60.0)
-                deadline += device.poll_interval
+                deadline = next_deadline
                 delay = deadline - time.monotonic()
                 if not any(block.outcome == "success" for block in blocks):
                     delay = max(delay, wait)

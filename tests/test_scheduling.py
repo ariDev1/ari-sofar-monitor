@@ -138,6 +138,50 @@ def test_adaptive_requests_with_sufficient_margin_and_defers_when_short(tmp_path
     store.close()
 
 
+def test_failure_penalty_separates_link_and_local_failures():
+    base, _ = catalogues()
+    clock = Clock()
+    scheduler = StateScheduler(device(state_policy="adaptive"), base, clock=clock)
+    scheduler.record_result("communication_failed", 100.0)
+    assert scheduler.decide(clock(), clock() + 0.6)["failure_penalty_s"] > 0
+    scheduler.record_result("storage_failed", 100.0)
+    assert scheduler.decide(clock(), clock() + 0.6)["failure_penalty_s"] > 0
+    scheduler.record_result("decode_failed", 100.0)
+    decision = scheduler.decide(clock(), clock() + 0.6)
+    assert decision["failure_penalty_s"] == 0
+    assert decision["last_failure_status"] == "decode_failed"
+
+
+def test_deadline_authority_cases_stay_conservative():
+    base, _ = catalogues()
+    clock = Clock(200.0)
+    scheduler = StateScheduler(device(state_policy="adaptive"), base, clock=clock)
+    scheduler.latencies.append((clock(), 0.1))
+    # Normal: one interval.
+    assert next_electrical_deadline(100.0, 1.0) == 101.0
+    # Late start / slow connection / backoff: the stored target may be past.
+    # A past next_deadline yields no state request, never a forced one.
+    assert next_electrical_deadline(101.0, 1.0) == 102.0
+    assert scheduler.decide(clock(), 102.0)["request"] is False
+    assert scheduler.decide(clock(), 200.5)["request"] is True
+    # Metadata reserve can only reduce state eligibility.
+    assert scheduler.decide(clock(), 200.5, metadata_reserve=0.5)["request"] is False
+
+
+def test_failure_penalty_expires_without_any_successful_state_acquisition():
+    base, _ = catalogues()
+    clock = Clock()
+    scheduler = StateScheduler(device(state_policy="adaptive"), base, clock=clock)
+    scheduler.record_result("communication_failed", 100.0)
+    assert scheduler.decide(clock(), clock() + 0.6)["request"] is False
+    clock.advance(31.0)
+    decision = scheduler.decide(clock(), clock() + 0.6)
+    assert decision["failure_penalty_expired"] is True
+    assert decision["failure_penalty_s"] == 0
+    assert decision["request"] is True
+    assert scheduler.last_success_at is None
+
+
 def test_repeated_deferrals_keep_the_conservative_latency_requirement():
     base, _ = catalogues()
     clock = Clock()
@@ -170,9 +214,14 @@ def test_latency_history_window_startup_failure_and_outlier_recovery():
     # Older than the bounded window: the outlier expires.
     clock.advance(121.0)
     assert scheduler.decide(clock(), clock() + 0.7)["request"] is True
-    # An isolated failure adds a penalty until a successful result.
+    # An isolated failure adds a bounded penalty; it expires even without a
+    # successful state acquisition, so it cannot cause permanent lockout.
     scheduler.record_result("communication_failed", 100.0)
-    assert scheduler.decide(clock(), clock() + 0.7)["request"] is False
+    assert scheduler.decide(clock(), clock() + 0.6)["request"] is False
+    clock.advance(31.0)
+    expired = scheduler.decide(clock(), clock() + 0.6)
+    assert expired["failure_penalty_expired"] is True
+    assert expired["request"] is True
     scheduler.record_result("acquired", 100.0)
     assert scheduler.recent_failure is False
     assert scheduler.last_success_at == clock()
@@ -278,12 +327,13 @@ def test_independent_device_schedulers_and_metadata_reserve():
     assert waived["metadata_reserve_applied_s"] == 0.0
 
 
-def test_next_electrical_deadline_never_uses_a_stale_rebased_deadline():
-    assert next_electrical_deadline(100.0, 100.0, 1.0) == 101.0
-    assert next_electrical_deadline(101.0, 101.0, 1.0) == 102.0
-    # After a long backoff the stored deadline is stale; the actual start is
-    # cycle_started, so the next target must be one interval later.
-    assert next_electrical_deadline(101.0, 106.0, 1.0) == 107.0
+def test_next_electrical_deadline_is_the_shared_earliest_target():
+    assert next_electrical_deadline(100.0, 1.0) == 101.0
+    assert next_electrical_deadline(101.0, 1.0) == 102.0
+    # After a long backoff the stored deadline is stale (past). The worker
+    # rebases to completion+poll, which is later; optional scheduling uses the
+    # earlier target, so it never overestimates its margin.
+    assert next_electrical_deadline(101.0, 1.0) == 102.0
 
 
 def test_metadata_reserve_is_only_present_while_due():

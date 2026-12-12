@@ -14,9 +14,10 @@ STATES = ("disabled", "not_due", "due", "deferred_for_electrical_priority",
           "storage_failed", "acquired")
 POLICIES = ("catalogue", "disabled", "every_cycle", "fixed_interval",
             "adaptive")
-FALLBACK_LATENCY_S = 0.30
+FALLBACK_LATENCY_S = 0.15
 LATENCY_HISTORY = 10
 LATENCY_WINDOW_S = 120.0
+FAILURE_PENALTY_WINDOW_S = 30.0
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,8 @@ class StateScheduler:
             raise ValueError("fixed_interval state policy requires a positive interval")
         self.last_attempt = None
         self.last_success_at = None
+        self.last_failure_at = None
+        self.last_failure_status = None
         self.consecutive_deferrals = 0
         self.latencies = deque(maxlen=LATENCY_HISTORY)
         self.recent_failure = False
@@ -81,13 +84,22 @@ class StateScheduler:
         return [latency for measured_at, latency in self.latencies
                 if now - measured_at <= LATENCY_WINDOW_S]
 
+    def _failure_penalty(self, now):
+        """Bounded link penalty; local decode failures are not latency evidence."""
+        if self.last_failure_at is None:
+            return 0.0
+        if now - self.last_failure_at > FAILURE_PENALTY_WINDOW_S:
+            return 0.0
+        if self.last_failure_status == "decode_failed":
+            return 0.0
+        recent = self._recent_latencies(now)
+        latency = max(recent) if recent else FALLBACK_LATENCY_S
+        return latency * self.factor
+
     def _estimate(self, now):
         recent = self._recent_latencies(now)
         latency = max(recent) if recent else FALLBACK_LATENCY_S
-        estimate = latency * self.factor + self.margin
-        if self.recent_failure:
-            estimate += latency * self.factor
-        return estimate
+        return latency * self.factor + self.margin + self._failure_penalty(now)
 
     def decide(self, now, next_deadline, *, metadata_reserve=0.0):
         decision = {"policy": self.policy, "now": now,
@@ -127,6 +139,11 @@ class StateScheduler:
         decision.update(
             remaining_s=remaining, estimate_s=total_estimate,
             latency_samples=len(recent), recent_failure=self.recent_failure,
+            failure_penalty_s=self._failure_penalty(now),
+            failure_penalty_expired=bool(
+                self.last_failure_at is not None and
+                now - self.last_failure_at > FAILURE_PENALTY_WINDOW_S),
+            last_failure_status=self.last_failure_status,
             state_age_s=(now - self.last_success_at
                          if self.last_success_at is not None else None),
             deferral_threshold_reached=threshold_reached,
@@ -155,12 +172,16 @@ class StateScheduler:
         self.last_result = {"status": status,
                             "latency_ms": latency_ms,
                             "at": self.clock()}
+        now = self.clock()
         if status == "acquired":
-            now = self.clock()
             if latency_ms is not None:
                 self.latencies.append((now, float(latency_ms) / 1000.0))
             self.last_success_at = now
+            self.last_failure_at = None
+            self.last_failure_status = None
             self.recent_failure = False
             self.consecutive_deferrals = 0
         else:
+            self.last_failure_at = now
+            self.last_failure_status = status
             self.recent_failure = True
