@@ -14,12 +14,13 @@ from .storage import Store
 from .transport.solarman_v5 import SolarmanV5Transport
 
 
-def _transport(device):
+def _transport(device, socket_timeout=5):
     if device.transport != "solarman_v5":
         raise ValueError(f"Unsupported transport: {device.transport}")
     if device.address == "SET_LOCALLY":
         raise ValueError(f"Set a reachable logger address for {device.id} in your local config.toml")
-    return SolarmanV5Transport(device.address, device.logger_serial, device.port, device.slave_id)
+    return SolarmanV5Transport(device.address, device.logger_serial, device.port,
+                               device.slave_id, socket_timeout=socket_timeout)
 
 
 def _load_device_catalogue(settings, device, config_path):

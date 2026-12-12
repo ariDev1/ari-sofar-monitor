@@ -18,6 +18,7 @@ from .measurements import BlockResult
 # (0x0480-0x0483) and continues through total power factor (0x04BD). This keeps
 # the request count and 1 s schedule unchanged while preserving the mask words.
 BLOCKS = (("ac", 0x0480, 62), ("pv", 0x0584, 6), ("battery", 0x0604, 6))
+STATE_BLOCK = ("state", 0x0404, 1)
 _channel_locks_guard = threading.Lock()
 _channel_locks: dict[tuple, threading.Lock] = {}
 LOCK_TIMEOUT = 5.0
@@ -26,6 +27,11 @@ LOCK_TIMEOUT = 5.0
 class ChannelLockError(RuntimeError):
     """Local channel-lock failure; never report it as device communication."""
 
+
+
+def acquisition_plan(catalogue):
+    """The reviewed request plan for a catalogue identity; no dynamic scan."""
+    return BLOCKS + (STATE_BLOCK,) if catalogue.id == "sofar_hyd_g3_v03" else BLOCKS
 
 
 def _iso(dt: datetime) -> str:
@@ -112,8 +118,7 @@ def acquire_cycle(device, transport, catalogue, store):
     results = []
     # Optional documented state sample is appended after all accepted
     # electrical reads, and only for the explicitly assigned new catalogue.
-    blocks = (BLOCKS + (("state", 0x0404, 1),)
-              if catalogue.id == "sofar_hyd_g3_v03" else BLOCKS)
+    blocks = acquisition_plan(catalogue)
     for name, address, count in blocks:
         try:
             with _serialized_channel(device):

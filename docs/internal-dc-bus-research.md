@@ -58,7 +58,19 @@ voltage responds to operating-state transitions) or to confirm the value under a
 known independent reference. That run is separate from the operating-state
 acceptance run and is not authorized here.
 
-## 4. Proposed bounded acceptance procedure for `0x06CC` (not executed)
+## 4. Mask status vocabulary
+
+| Situation | Status |
+|---|---|
+| Valid mask, capability bit clear | `mask_declared_unsupported` |
+| Mask unavailable or invalid | `capability_unknown` |
+| Valid mask, capability bit set | documented candidate eligible for a separately authorized read |
+| Mask was not requested or read | `mask_not_acquired` |
+
+`mask_not_acquired` must not be used for a successfully acquired mask whose
+capability bit is clear.
+
+## 5. Proposed bounded acceptance procedure for `0x06CC` (not executed)
 
 **Prerequisites**
 
@@ -78,8 +90,14 @@ acceptance run and is not authorized here.
   reviewed candidate that contains the same definitions).
 * Bound: one mask read and, if supported, one DC-bus read per device per
   bounded session; no automatic repetition.
-* If the mask bit is clear: record `mask_not_acquired`, do not request
-  `0x06CC`, and stop.
+* If the mask is valid and the capability bit is clear: record
+  `mask_declared_unsupported`, do not request `0x06CC`, and stop. This is not
+  `mask_not_acquired`, which is reserved for a mask that was never requested or
+  read.
+* If the mask is unavailable or invalid: record `capability_unknown`; do not
+  request `0x06CC`.
+* Only a valid mask with the capability bit set makes the documented candidate
+  eligible for the separately authorized read.
 * If the DC-bus read fails: record the communication outcome and keep the
   electrical baseline untouched.
 

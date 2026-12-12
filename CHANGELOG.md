@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.3b2 — bounded operating-state acquisition acceptance tooling
+- Extend `tools/state_transition_acceptance.py` with explicit `baseline` (`sofar_hyd_g3/0.2.0`) and `extended` (`sofar_hyd_g3_v03/0.3.0-candidate2`) modes through the same worker, catalogue, transport and storage path. The exact acquisition plan is validated before any physical connection.
+- Default the acceptance database and JSON output to separate temporary paths; refuse the operational database; keep metadata discovery and auxiliary traffic disabled.
+- Enforce the approved request plan with a transport allowlist, require exclusive-ownership confirmation, bound cycles to 60, apply bounded socket timeouts and stop after repeated all-block communication failures while preserving partial evidence.
+- Record monotonic per-block latency, actual cycle span, median/p95/max duration, cycle-start intervals, electrical/state coverage, overruns, request/response offsets, state raw words/decoded values/measurement IDs, freshness, catalogue/decoder identity and separate communication/decoding/storage outcomes; write machine-readable JSON. Fix the previously unused `max_cycle_ms`.
+- Add offline tests for baseline/extended sequences, state-failure isolation, bounded termination, allowlist rejection, timing statistics, database isolation, ownership confirmation and absence of metadata discovery. Initialise the separate acceptance database once before the two device workers to avoid a schema-initialisation race.
+- Bounded physical acceptance was executed under separate operator authorization and exclusive ownership: 60 baseline and 60 extended cycles per device. State coverage rose from 0 to 100 % with no electrical failures; ARI remained near its baseline cadence, while Labor showed increased overruns at 1 s and warrants a separately reviewed configurable scheduler. Device-specific results remain in the local private acceptance databases/JSON and are not committed. No configuration, schema, operational-database, 0x06CC, CHINT, auxiliary or write change was made. Regression: see the release report.
+
 ## 0.4.3b1 — operating-state acquisition and internal DC bus investigation
 - Establish the root cause of low state coverage: both devices are assigned `sofar_hyd_g3/0.2.0`, while `acquisition.acquire_cycle` appends the `0x0404/1` state read only for the explicitly assigned `sofar_hyd_g3_v03` catalogue. The definition exists in both catalogues and historical state reads succeeded 20/20 on each device; this is not a decoder, storage or firmware failure.
 - Document that configuration alone enables 1-second state acquisition: assign `sofar_hyd_g3_v03/0.3.0-candidate2`; the AC/PV/battery sequence, device identities, serialization, raw-first storage and timestamps are unchanged. The private configuration is not modified here.
@@ -7,7 +15,7 @@
 - Extend the offline analysis with explicit state statuses (`acquired`, `failed`, `measurement_unavailable`, `not_requested`), a separate last-known state with fresh/stale counts and a 60 s research freshness heuristic, and documentation that historical deferred versus not-requested reads are indistinguishable and never inferred.
 - Review `0x06CC` `Voltage_Bus`: the existing versioned `sofar_g3_aux_122_research` definition, V1.22 row 232 source, stored mask `[0, 504, 1, 65535]` (bit 12 set) and stored words `[6843]`, `[6698]`, `[6896]` are documented. Values are consistent with an internal DC bus but are not independently validated; no new request is activated.
 - Prepare separate bounded physical acceptance procedures for operating-state acquisition and for `0x06CC`; neither is executed. No physical requests, writes, schema changes, UI or persistence changes.
-- Regression: see the release report. No commit, push or release tag in this milestone.
+- Regression: see the release report.
 
 ## 0.4.3b0 — operating-state-dependent analysis and counter continuity
 - Extend the offline consistency analysis with operating-state-conditioned evidence: `0x0404` is mapped only for the documented code 2 (grid-connected); other codes stay `unknown_code_N` and missing state stays `state_not_observed`, never carried forward or inferred. State and electrical values are grouped by the same cycle only, with response/request alignment offsets and explicit tolerances reported.
@@ -17,7 +25,7 @@
 - Add reproducible operating segments by state category and catalogue/decoder identity, with gap tolerance, missing/failed block counts and alignment tolerances. Unknown states remain unknown.
 - Counter continuity: a UTC acquisition-date change is a **diagnostic** boundary indicator only (`daily_boundary_status: "diagnostic_utc_date_comparison_not_confirmed_inverter_reset"`, `confirmed_inverter_local_reset_boundary: false`), the inverter reset timezone remains unresolved, and every endpoint result reports `continuous_increment_verified: false`. The web API now inspects intermediate observations and reports resets, failed reads and incompatible identities, without rewriting historical catalogue identities.
 - Add analysis version/methodology, device firmware/catalogue/decoder identity, eligibility classification and anomaly references to the machine-readable exports. No physical requests, database migration, eligibility or visualization changes.
-- Regression: see the release report. No commit, push or release tag in this milestone.
+- Regression: see the release report.
 
 ## 0.4.3a1 — electrical consistency analysis integrity correction
 - Correct the offline analysis apparent/non-active layer: report `P/(U·I)` (signed) and `|P|/(U·I)` (absolute) as separate statistics so absolute ratios cannot show negative percentiles, label the unsigned non-active magnitude in **VA** (Q remains var), compare `abs(P) > S`, keep positive and negative inconsistencies separate, preserve their measurement/block/cycle IDs, raw words, timestamps, values and catalogue/decoder identities, and never clamp. A negative nonactive radicand now returns **unavailable** instead of `sqrt(max(0, …))`; zero apparent power, zero current and nonzero power with zero apparent power are explicit categories with no division. Valid and measurement-qualified input counts are reported separately, and Labor's mask-unsupported phase values remain diagnostic-only.
@@ -27,7 +35,7 @@
 - Load every device report from one read-only snapshot and emit machine-readable anomaly exports (`--anomalies`, or `<output>.anomalies.json`) containing the complete, reproducible records.
 - Distinguish fixed engineering-unit scaling from dynamic CT/PT correction in the CHINT research: the catalogue stores only the fixed factors, `UrAt` already encodes its ×0.1, and primary-side formulas are applied once. Installed ratios and firmware ratio behaviour remain unresolved. The communication conclusion is an evidence-supported negative ("no documented and applicable mechanism found"), not a claim of impossibility.
 - Reuse the accepted integration and mask functions; production eligibility, integration window, acquisition schedule, schema v7, device identities and UI behaviour are unchanged. No physical requests.
-- Regression: see the release report. No commit, push or release tag in this milestone.
+- Regression: see the release report.
 
 ## 0.4.3a — CHINT communication research and offline consistency
 - Investigate the SOLARMAN V5/inverter route to the CHINT DTSU666: frame type `0x02` is the inverter tunnel (not an equipment-category selector); changing it or the Modbus slave ID does not cross the inverter's separate meter RS485 bus. No documented inverter/logger proxy, cached meter register or frame category was found. The only evidenced route to raw CHINT registers is a separate meter-side RS485 master, which is not implemented and remains for v0.4.3 after wiring/ownership review. No physical requests were made.

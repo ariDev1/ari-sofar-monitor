@@ -2,7 +2,7 @@
 
 Version 0.4.2 is the accepted local ARI/Labor electrical workstation: read-only, function-code-03 acquisition of SOFAR HYD inverters through their SOLARMAN loggers, append-only SQLite evidence, and a browser that only reads persisted data. Closing a tab does not stop independent inverter workers. No cloud integration, external assets or Node build is required.
 
-This tree additionally contains v0.4.3b1 research that is **not yet accepted**: CHINT DTSU666 communication research, an isolated research catalogue for the operator-confirmed CHINT meters, F32 decoder corrections and an offline electrical consistency utility with operating-state-conditioned current-floor and total-Q transition analysis and counter-continuity safeguards. None of it makes physical requests, changes acquisition schedules, promotes research candidates or alters measurement eligibility.
+This tree additionally contains v0.4.3b2 research that is **not yet accepted**: CHINT DTSU666 communication research, an isolated research catalogue for the operator-confirmed CHINT meters, F32 decoder corrections and an offline electrical consistency utility with operating-state-conditioned current-floor and total-Q transition analysis and counter-continuity safeguards. None of it makes physical requests, changes acquisition schedules, promotes research candidates or alters measurement eligibility.
 
 ## Install
 

@@ -156,7 +156,54 @@ The offline analysis now reports:
 
 No new statistical framework was introduced.
 
-## 9. Bounded physical acceptance procedure (not executed)
+## 9. Acceptance utility (offline-tested, not executed)
+
+`tools/state_transition_acceptance.py` now supports two explicit modes through
+the same worker, transport, catalogue and storage path:
+
+* `--mode baseline` — `sofar_hyd_g3/0.2.0`: AC `0x0480/62`, PV `0x0584/6`,
+  battery `0x0604/6`.
+* `--mode extended` — `sofar_hyd_g3_v03/0.3.0-candidate2`: the same three
+  blocks plus state `0x0404/1`, always after the electrical reads.
+
+Exact proposed commands (authorization required; do not run before review):
+
+```sh
+.venv/bin/python tools/state_transition_acceptance.py \
+    --config config.toml --mode baseline --cycles 60 \
+    --database /tmp/ari-sofar-state-acceptance-baseline.sqlite \
+    --output /tmp/ari-sofar-state-acceptance-baseline.json \
+    --confirm-exclusive-ownership
+
+.venv/bin/python tools/state_transition_acceptance.py \
+    --config config.toml --mode extended --cycles 60 \
+    --database /tmp/ari-sofar-state-acceptance-extended.sqlite \
+    --output /tmp/ari-sofar-state-acceptance-extended.json \
+    --confirm-exclusive-ownership
+```
+
+Defaults place the acceptance database and JSON under the system temporary
+directory (for example `/tmp/ari-sofar-state-acceptance-<mode>.sqlite/json`),
+never the operational database or the repository. The utility refuses to use
+the operational database and validates the exact catalogue ID/version and
+acquisition plan before opening any physical connection. Socket timeouts are
+bounded (`--socket-timeout`, default 5 s, allowed 1–30 s). It creates no metadata
+discovery job, passes no auxiliary catalogue and wraps the transport in an
+allowlist that rejects any request outside the approved plan.
+
+Recorded metrics per device and mode: attempted/completed cycles, electrical
+and state successes/failures, per-block latency (monotonic), actual cycle
+duration (monotonic request span), median/p95/max duration, cycle-start
+intervals, electrical and state coverage, overruns, request/response offsets,
+state raw words and decoded values with measurement IDs, state age at cycle
+end, catalogue/decoder identities, and separate communication/decoding/storage
+outcomes. Results are written as machine-readable JSON.
+
+`max_cycle_ms` is now populated from the monotonic cycle duration. A bounded
+run stops after the configured number of consecutive all-block communication
+failures and preserves the evidence already stored.
+
+## 10. Bounded physical acceptance procedure (not executed)
 
 **Authorization and ownership**
 
@@ -215,7 +262,7 @@ request/response offsets; that extension is not part of this milestone.
   migration, deletion or rewrite.
 * Verify the published `v0.4.2` tag and this development version are unchanged.
 
-## 10. Exact additional requests proposed for authorization
+## 11. Exact additional requests proposed for authorization
 
 Operating-state acceptance (per device, 1-second cadence, ≤60 cycles):
 
