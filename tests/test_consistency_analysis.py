@@ -37,14 +37,16 @@ class Dataset:
     def when(self, offset):
         return self.base + timedelta(seconds=offset)
 
-    def add_cycle(self, cycle_id, offset, *, complete=True):
+    def add_cycle(self, cycle_id, offset, *, complete=True,
+                  catalogue_version="1", decoder_version="decoder-1"):
         when = self.when(offset)
         self.db.execute(
             "INSERT INTO cycles(cycle_id, device_id, started_at, completed_at, "
             "catalogue_id, catalogue_version, decoder_version, overrun) "
-            "VALUES (?, ?, ?, ?, 'cat', '1', 'decoder-1', 0)",
+            "VALUES (?, ?, ?, ?, 'cat', ?, ?, 0)",
             (cycle_id, self.device, when.isoformat(),
-             (when + timedelta(seconds=2)).isoformat() if complete else None))
+             (when + timedelta(seconds=2)).isoformat() if complete else None,
+             catalogue_version, decoder_version))
         return when
 
     def add_block(self, cycle_id, when, *, name="ac", address=0x0480, count=62,
@@ -78,13 +80,22 @@ class Dataset:
              block_id, when.isoformat(),
              (response or when + timedelta(seconds=0.2)).isoformat()))
 
+    def add_state(self, cycle_id, when, code):
+        block = self.add_block(cycle_id, when, name="state",
+                               address=0x0404, count=1, raw=[code])
+        self.add_measurement(cycle_id, block, "inverter_operating_state",
+                            float(code), when)
+        return block
+
     def add_ac_cycle(self, cycle_id, offset, *, phases=(40.0, 30.0, 30.0),
                      voltages=(250.0, 250.0, 250.0),
                      currents=(1.0, 1.0, 1.0), total=None,
                      mask=None, block_outcome="success", response=None,
-                     extra=(), add_pv_battery=False,
+                     extra=(), add_pv_battery=False, reactive_power=0.0,
+                     state=None, catalogue_version="1",
                      pcc_power=(0.0, 0.0, 0.0), pcc_current=(0.0, 0.0, 0.0)):
-        when = self.add_cycle(cycle_id, offset)
+        when = self.add_cycle(cycle_id, offset,
+                              catalogue_version=catalogue_version)
         raw = None
         if mask is not None:
             raw = list(mask) + [0] * 58
@@ -101,7 +112,7 @@ class Dataset:
             values[f"pcc_active_power_{phase}"] = pcc_power[index]
         values["inverter_active_power_total"] = (
             sum(phases) if total is None else total)
-        values["inverter_reactive_power_total"] = 0.0
+        values["inverter_reactive_power_total"] = reactive_power
         values["inverter_apparent_power_total_reported"] = 0.0
         values["pcc_active_power_total"] = sum(pcc_power)
         values["pcc_apparent_power_total_reported"] = 0.0
@@ -110,6 +121,8 @@ class Dataset:
         for name, value in values.items():
             self.add_measurement(cycle_id, block_id, name, value, when,
                                  response=response)
+        if state is not None:
+            self.add_state(cycle_id, when + timedelta(seconds=0.3), state)
         if add_pv_battery:
             pv_request = when + timedelta(seconds=4)
             pv_response = when + timedelta(seconds=0.6)
@@ -328,6 +341,16 @@ def test_counter_reset_and_daily_boundary_never_count_as_increments(tmp_path):
     assert [segment["difference"] for segment in increment_segments] == ["0.01"]
     assert all(segment["start"]["block_id"] and segment["end"]["block_id"]
                for segment in increment_segments)
+    counted = increment_segments[0]
+    assert counted["continuity"]["continuous_increment_verified"] is False
+    assert counted["reset_timezone_status"] == "unresolved"
+    assert counted["confirmed_inverter_local_reset_boundary"] is False
+    daily = [event for event in series["events"]
+             if event["kind"] == "daily_reset_boundary"][0]
+    assert daily["daily_boundary_basis"] == "utc_acquisition_date"
+    assert daily["daily_boundary_status"].startswith("diagnostic_utc_date")
+    assert daily["confirmed_inverter_local_reset_boundary"] is False
+    assert daily["reset_timezone_status"] == "unresolved"
 
 
 def test_mixed_counter_catalogue_versions_are_not_comparable(tmp_path):
@@ -381,6 +404,158 @@ def test_measurement_context_mismatch_is_excluded(tmp_path):
     result, anomalies = analyze(path)
     assert anomalies.export()["measurement_context_mismatch"]["count"] >= 1
     assert result["phase_power"]["reported"]["sum"]["count"] == 2
+
+
+def test_operating_state_mapping_is_documented_and_unknown_codes_stay_unknown(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    data.add_ac_cycle("first", 0, state=2)
+    data.add_ac_cycle("second", 1, state=2)
+    data.add_ac_cycle("third", 2, state=7)
+    data.add_ac_cycle("fourth", 3)
+    data.close()
+    result, anomalies = analyze(path)
+    state = result["operating_state"]
+    assert state["mapping"] == {"2": "grid_connected"}
+    assert state["coverage"]["by_category"] == {
+        "grid_connected": 2, "unknown_code_7": 1, "state_not_observed": 1}
+    assert state["coverage"]["state_observations"] == 3
+    # One observed code change; the missing state is not carried forward.
+    assert len(state["transitions"]) == 1
+    assert state["transitions"][0]["from"]["code"] == 2
+    assert state["transitions"][0]["to"]["code"] == 7
+    categories = [segment["state_category"] for segment in state["segments"]]
+    assert categories == ["grid_connected", "unknown_code_7",
+                          "state_not_observed"]
+    assert state["segments"][0]["state_codes"] == [2]
+    assert state["segments"][1]["state_codes"] == [7]
+    assert state["segments"][2]["state_codes"] == []
+    assert anomalies.export()["operating_state_transition"]["count"] == 1
+
+
+def test_operating_segments_break_on_catalogue_version(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    data.add_ac_cycle("first", 0, state=2, catalogue_version="1")
+    data.add_ac_cycle("second", 1, state=2, catalogue_version="2")
+    data.close()
+    result, _ = analyze(path)
+    segments = result["operating_state"]["segments"]
+    assert [segment["identity"]["catalogue_version"] for segment in segments] == [
+        "1", "2"]
+
+
+def test_current_floor_bins_keep_direction_and_absolute_statistics(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    for index in range(10):
+        data.add_ac_cycle(f"zero-{index}", index, phases=(0.0, 0.0, 0.0),
+                          voltages=(230.0, 230.0, 230.0),
+                          currents=(1.2, 1.2, 1.2))
+    for index in range(10):
+        data.add_ac_cycle(f"low-{index}", 10 + index, phases=(5.0, 5.0, 5.0),
+                          voltages=(230.0, 230.0, 230.0),
+                          currents=(1.2, 1.2, 1.2))
+    for index in range(10):
+        data.add_ac_cycle(f"high-{index}", 20 + index,
+                          phases=(600.0, 600.0, 600.0),
+                          voltages=(230.0, 230.0, 230.0),
+                          currents=(3.0, 3.0, 3.0))
+    data.close()
+    result, _ = analyze(path)
+    floor = result["current_floor"]
+    zero = [item for item in floor["bins"]
+            if item["phase"] == "l1" and item["absolute_power_bin_w"] == "zero"]
+    assert len(zero) == 1 and zero[0]["direction"] == "zero"
+    assert zero[0]["observations"] == 10
+    assert zero[0]["nonactive_power_va"]["unit"] == "VA"
+    assert zero[0]["pf_signed"]["unit"] == "1"
+    assert zero[0]["capability_status"] == "mask_words_in_block"
+    assert zero[0]["eligibility"] == "mask_and_measurement_qualified"
+    assert zero[0]["pf_absolute"]["min"] >= 0
+    assessment = [item for item in floor["assessment"]
+                  if item["phase"] == "l1"][0]
+    assert assessment["current_floor_supported"] is True
+    assert assessment["zero_current_median"] == 1.2
+    assert assessment["high_current_median"] == 3.0
+    summary = floor["summary"]
+    # L1 has one physical phase even if it was assessed in two layouts; here
+    # only the current layout exists.
+    assert summary["supported_phases"] == ["l1", "l2", "l3"]
+    assert summary["supported_phase_count"] == 3
+    assert summary["temporal_persistence_verified"] is False
+    assert summary["scope"] == "observed_interval_only"
+    assert summary["heuristic_parameters"]["status"].startswith(
+        "research heuristic")
+    assert summary["conclusion"] == "evidence_supports_an_observed_low_power_current_floor"
+
+
+def test_current_floor_summary_counts_physical_phases_not_layouts():
+    from collections import Counter, defaultdict
+
+    module = load_module()
+    bin_data = defaultdict(lambda: {
+        "count": 0, "voltage": [], "current": [], "apparent": [],
+        "nonactive": [], "nonactive_unavailable": 0,
+        "pf_signed": [], "pf_absolute": []})
+    totals = Counter()
+    for layout in ("layout-a", "layout-b"):
+        for direction, label, current in (
+                ("zero", "zero", 1.2), ("positive", "0-10", 1.2),
+                ("positive", ">500", 3.0)):
+            key = (layout, "state_not_observed", "l1", direction, label)
+            bin_data[key]["count"] = 10
+            bin_data[key]["voltage"] = [230.0] * 10
+            bin_data[key]["current"] = [current] * 10
+            bin_data[key]["apparent"] = [current * 230.0] * 10
+            bin_data[key]["nonactive"] = [0.0] * 10
+            bin_data[key]["pf_signed"] = [1.0] * 10
+            bin_data[key]["pf_absolute"] = [1.0] * 10
+        totals[(layout, "state_not_observed", "l1")] = 30
+    report = module.current_floor_report(bin_data, totals)
+    assert report["summary"]["supported_phase_assessments"] == 2
+    assert report["summary"]["supported_phases"] == ["l1"]
+    assert report["summary"]["supported_phase_count"] == 1
+    assert report["summary"]["conclusion"] == (
+        "evidence_supports_an_observed_low_power_current_floor")
+
+
+def test_reactive_transitions_preserve_exact_provenance(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    data.add_ac_cycle("zero", 0, reactive_power=0.0)
+    data.add_ac_cycle("nonzero", 1, reactive_power=10.0)
+    data.add_ac_cycle("back", 2, reactive_power=0.0)
+    data.close()
+    result, anomalies = analyze(path)
+    report = result["reactive_power"]
+    assert report["total_q_values"]["samples"] == 3
+    assert report["total_q_values"]["mask_status"] == {"supported": 3}
+    assert report["transitions"]["count"] == 2
+    summary = report["transitions"]["summary"]
+    assert summary["zero_to_nonzero"] == 1
+    assert summary["nonzero_to_zero"] == 1
+    assert summary["increase"] == 1 and summary["decrease"] == 1
+    first = report["transitions"]["records"][0]
+    assert first["from"]["measurement_id"] and first["to"]["measurement_id"]
+    assert first["from"]["observed_at"] and first["to"]["observed_at"]
+    assert first["delta_var"] == 10.0
+    assert anomalies.export()["total_q_transition"]["count"] == 2
+
+
+def test_export_includes_analysis_version_methodology_and_units(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    data.add_ac_cycle("cycle", 0, state=2)
+    data.close()
+    result, _ = analyze(path)
+    assert result["analysis_version"] == "0.4.3b0"
+    assert result["identity"]["state_register"] == "0x0404"
+    assert result["identity"]["catalogue_identities"] == [
+        {"catalogue_id": "cat", "catalogue_version": "1"}]
+    assert result["current_floor"]["bins"][0]["nonactive_power_va"]["unit"] == "VA"
+    assert result["operating_state"]["mapping"]["2"] == "grid_connected"
+    assert result["operating_state"]["conditions"]["grid_connected"]["cycles"] == 1
 
 
 def test_anomaly_examples_are_bounded_but_full_export_is_complete():

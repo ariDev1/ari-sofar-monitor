@@ -23,12 +23,31 @@ import statistics
 
 from ari_sofar.auxiliary import mask_self_bits_set, mask_supports
 from ari_sofar.calculations import integrate_signed_energy
-from ari_sofar.counters import (DAILY_STATE, RESET_STATE,
+from ari_sofar.counters import (CONTINUITY_NOTE, DAILY_STATE, RESET_STATE,
+                                RESET_TIMEZONE_NOTE, RESET_TIMEZONE_STATUS,
                                 compare_counter_endpoints, counter_identity)
 from ari_sofar.devices import load_settings
 
+ANALYSIS_VERSION = "0.4.3b0"
 MASK_ADDRESS = 0x0480
 AC_LAYOUT = (0x0480, 62)
+CURRENT_LAYOUT_LABEL = f"0x{AC_LAYOUT[0]:04X}/{AC_LAYOUT[1]}"
+STATE_ADDRESS = 0x0404
+STATE_LABELS = {
+    2: {"category": "grid_connected",
+        "source": ("SOFAR 2021 protocol: SysState 0x0404, 2 = grid-connected; "
+                   "semantic status provisional"),
+        "semantic_status": "provisional"},
+}
+POWER_BINS = (
+    ("zero", 0.0, 0.0),
+    ("0-10", 0.0, 10.0),
+    ("10-50", 10.0, 50.0),
+    ("50-100", 50.0, 100.0),
+    ("100-250", 100.0, 250.0),
+    ("250-500", 250.0, 500.0),
+    (">500", 500.0, math.inf),
+)
 PHASE_POWER_NAMES = ("inverter_active_power_l1", "inverter_active_power_l2",
                      "inverter_active_power_l3")
 PHASE_ADDRESSES = dict(zip(PHASE_POWER_NAMES, (0x048F, 0x049A, 0x04A5)))
@@ -42,11 +61,18 @@ MEASUREMENT_NAMES = (
     "inverter_reactive_power_total",
     "inverter_apparent_power_total_reported",
     "pcc_apparent_power_total_reported",
-    "pv1_power", "pv2_power", "battery1_power",
+    "pv1_power", "pv2_power", "pv1_voltage", "pv1_current",
+    "pv2_voltage", "pv2_current",
+    "battery1_voltage", "battery1_current", "battery1_soc",
+    "battery1_power", "inverter_operating_state",
 )
-PV_BATTERY_BLOCKS = {"pv1_power": "pv", "pv2_power": "pv",
-                     "battery1_power": "battery"}
-AC_ONLY_NAMES = set(MEASUREMENT_NAMES) - set(PV_BATTERY_BLOCKS)
+EXPECTED_BLOCKS = {"pv1_power": "pv", "pv2_power": "pv",
+                   "pv1_voltage": "pv", "pv1_current": "pv",
+                   "pv2_voltage": "pv", "pv2_current": "pv",
+                   "battery1_voltage": "battery", "battery1_current": "battery",
+                   "battery1_power": "battery", "battery1_soc": "battery",
+                   "inverter_operating_state": "state"}
+AC_ONLY_NAMES = set(MEASUREMENT_NAMES) - set(EXPECTED_BLOCKS)
 COUNTER_NAMES = (
     "battery_charge_daily", "battery_discharge_daily",
     "battery_charge_total_lifetime", "battery_discharge_total_lifetime",
@@ -244,7 +270,7 @@ def index_measurements(measurements, blocks_by_id, device, anomalies):
                 problems.append("block_cycle_mismatch")
             if block["device_id"] != device or row["device_id"] != device:
                 problems.append("device_mismatch")
-            expected = PV_BATTERY_BLOCKS.get(row["name"], "ac")
+            expected = EXPECTED_BLOCKS.get(row["name"], "ac")
             if block["name"] != expected:
                 problems.append("block_name_mismatch")
             if not (block["start_address"] <= row["raw_address"] <
@@ -327,7 +353,558 @@ def record_inconsistency(anomalies, kind, *, phase, power, apparent,
     })
 
 
-def analyze(database, device, start, end, poll_interval):
+def state_classification(values):
+    """Map only documented codes; everything else stays explicitly unknown."""
+    row = values.get("inverter_operating_state")
+    if row is None:
+        return {"category": "state_not_observed", "code": None,
+                "measurement_id": None, "response_received_at": None,
+                "semantic_status": None}
+    try:
+        code = int(row["value"])
+    except (TypeError, ValueError):
+        code = None
+    if code in STATE_LABELS:
+        definition = STATE_LABELS[code]
+        return {"category": definition["category"], "code": code,
+                "measurement_id": row["measurement_id"],
+                "response_received_at": row["response_received_at"],
+                "semantic_status": row["semantic_status"],
+                "source": definition["source"]}
+    return {"category": (f"unknown_code_{code}" if code is not None
+                         else "unknown_code_unreadable"),
+            "code": code, "measurement_id": row["measurement_id"],
+            "response_received_at": row["response_received_at"],
+            "semantic_status": row["semantic_status"],
+            "source": "no documented interpretation for this code"}
+
+
+def power_bin(power):
+    """Return (absolute-power bin label, direction) without smoothing."""
+    magnitude = abs(power)
+    if magnitude == 0:
+        return "zero", "zero"
+    direction = "positive" if power > 0 else "negative"
+    for label, low, high in POWER_BINS[1:]:
+        if low < magnitude <= high:
+            return label, direction
+    return ">500", direction
+
+
+def bin_distribution(values, unit):
+    return {"unit": unit, **summary(values)}
+
+
+def accumulate_bin(bin_data, state_phase_totals, layout, state_category,
+                   phase, voltage, current, power):
+    """Record one phase observation in its absolute-power/direction bin."""
+    apparent = voltage * current
+    label, direction = power_bin(power)
+    entry = bin_data[(layout, state_category, phase, direction, label)]
+    state_phase_totals[(layout, state_category, phase)] += 1
+    entry["count"] += 1
+    entry["voltage"].append(voltage)
+    entry["current"].append(current)
+    entry["apparent"].append(apparent)
+    if apparent > 0:
+        entry["pf_signed"].append(power / apparent)
+        entry["pf_absolute"].append(abs(power) / apparent)
+        radicand = apparent ** 2 - power ** 2
+        if radicand >= 0:
+            entry["nonactive"].append(math.sqrt(radicand))
+        else:
+            entry["nonactive_unavailable"] += 1
+    elif power == 0:
+        entry["nonactive"].append(0.0)
+    else:
+        entry["nonactive_unavailable"] += 1
+    return apparent
+
+
+def current_floor_report(bin_data, state_phase_totals):
+    """Per-phase power bins; no clamping and no physical-cause inference."""
+    bins, assessment = [], []
+    for key in sorted(bin_data):
+        layout, state_category, phase, direction, label = key
+        entry = bin_data[key]
+        denominator = state_phase_totals[(layout, state_category, phase)]
+        bins.append({
+            "block_layout": layout,
+            "capability_status": ("mask_words_in_block"
+                                  if layout == CURRENT_LAYOUT_LABEL
+                                  else "unavailable_mask_not_in_block"),
+            "eligibility": ("mask_and_measurement_qualified"
+                            if layout == CURRENT_LAYOUT_LABEL
+                            else "diagnostic_only"),
+            "state_category": state_category,
+            "phase": phase,
+            "direction": direction,
+            "absolute_power_bin_w": label,
+            "observations": entry["count"],
+            "coverage_fraction": (entry["count"] / denominator
+                                  if denominator else None),
+            "voltage_v": bin_distribution(entry["voltage"], "V"),
+            "current_a": bin_distribution(entry["current"], "A"),
+            "apparent_power_va": bin_distribution(entry["apparent"], "VA"),
+            "nonactive_power_va": {
+                **bin_distribution(entry["nonactive"], "VA"),
+                "unavailable_count": entry["nonactive_unavailable"]},
+            "pf_signed": bin_distribution(entry["pf_signed"], "1"),
+            "pf_absolute": bin_distribution(entry["pf_absolute"], "1"),
+        })
+    for layout, state_category, phase in sorted(state_phase_totals):
+        def entry(direction, label):
+            return bin_data.get((layout, state_category, phase, direction, label))
+        zero = entry("zero", "zero")
+        low = entry("positive", "0-10")
+        high = entry("positive", ">500")
+        row = {
+            "block_layout": layout,
+            "state_category": state_category, "phase": phase,
+            "zero_observations": zero["count"] if zero else 0,
+            "low_observations": low["count"] if low else 0,
+            "high_observations": high["count"] if high else 0,
+            "zero_current_median": (statistics.median(zero["current"])
+                                    if zero and zero["current"] else None),
+            "low_current_median": (statistics.median(low["current"])
+                                   if low and low["current"] else None),
+            "high_current_median": (statistics.median(high["current"])
+                                    if high and high["current"] else None),
+        }
+        zero_median = row["zero_current_median"]
+        low_median = row["low_current_median"]
+        high_median = row["high_current_median"]
+        relative = (abs(zero_median - low_median) / low_median
+                    if zero_median is not None and low_median else None)
+        row["zero_vs_low_relative_difference"] = relative
+        row["criteria"] = ("research heuristic, not a manufacturer "
+                           "specification or physical threshold: zero and "
+                           "0-10 W bins each >= 10 observations; zero median "
+                           "> 0; zero median within 15% of the 0-10 W positive "
+                           "median. A >500 W median, when available, is "
+                           "reported for contrast and must be higher.")
+        if (row["zero_observations"] >= 10 and row["low_observations"] >= 10
+                and zero_median is not None and low_median):
+            supported = (zero_median > 0 and relative is not None
+                         and relative <= 0.15)
+            if high_median is not None:
+                supported = supported and zero_median < high_median
+            row["current_floor_supported"] = bool(supported)
+        else:
+            row["current_floor_supported"] = None
+            row["reason"] = "insufficient_zero_or_low_power_observations"
+        assessment.append(row)
+    supported = [row for row in assessment
+                 if row["current_floor_supported"] is True]
+    insufficient = [row for row in assessment
+                    if row["current_floor_supported"] is None]
+    return {
+        "bins": bins,
+        "assessment": assessment,
+        "provenance": {
+            "phase_active_power": "inverter_active_power_<phase>",
+            "phase_voltage": "ac_voltage_<phase>",
+            "phase_current": "inverter_current_<phase>",
+            "operating_state": "inverter_operating_state (0x0404)",
+            "layout_labels": sorted({key[0] for key in bin_data}),
+            "note": ("bins are aggregates; individual measurement IDs are in "
+                     "the persisted evidence and the anomaly export"),
+        },
+        "summary": {
+            "supported_phase_assessments": len(supported),
+            "supported_phases": sorted({row["phase"] for row in supported}),
+            "supported_phase_count": len({row["phase"] for row in supported}),
+            "insufficient_phase_assessments": len(insufficient),
+            "conclusion": ("evidence_supports_an_observed_low_power_current_"
+                           "floor" if supported else
+                           "insufficient_observations_for_conclusion"),
+            "scope": "observed_interval_only",
+            "temporal_persistence_verified": False,
+            "heuristic_parameters": {
+                "median_tolerance_fraction": 0.15,
+                "minimum_observations_per_bin": 10,
+                "status": ("research heuristic, not a manufacturer "
+                           "specification or physical threshold"),
+            },
+            "note": ("support means the zero-power median current is positive "
+                     "and within 15% of the 0-10 W positive median. This is a "
+                     "descriptive assessment of the analysed interval; it is "
+                     "not a statistical equivalence test and does not verify "
+                     "temporal persistence beyond this interval. No physical "
+                     "cause is inferred."),
+        },
+        "note": ("absolute power bins retain direction; apparent and "
+                 "non-active magnitudes are VA; non-active power is not "
+                 "signed reactive power")}
+
+
+def operating_state_report(cycles, by_cycle, cycle_block_names,
+                           window, anomalies):
+    categories, codes, observations = Counter(), Counter(), []
+    for cycle in cycles:
+        classification = state_classification(
+            by_cycle.get(cycle["cycle_id"], {}))
+        categories[classification["category"]] += 1
+        if classification["code"] is not None:
+            codes[str(classification["code"])] += 1
+        if classification["measurement_id"] is not None:
+            observations.append({
+                "cycle_id": cycle["cycle_id"],
+                "measurement_id": classification["measurement_id"],
+                "code": classification["code"],
+                "category": classification["category"],
+                "observed_at": classification["response_received_at"]})
+    state_offsets, state_request_spreads = [], []
+    for cycle in cycles:
+        names = cycle_block_names.get(cycle["cycle_id"], {})
+        state_block = names.get("state")
+        if state_block is None:
+            continue
+        state_at = state_block["response_received_at"]
+        if state_at:
+            for name in ("ac", "pv", "battery"):
+                other = names.get(name)
+                if other is not None and other["response_received_at"]:
+                    state_offsets.append(
+                        (parse_time(state_at) -
+                         parse_time(other["response_received_at"])).total_seconds())
+        requests = [parse_time(names[name]["request_started_at"])
+                    for name in ("ac", "pv", "battery", "state")
+                    if name in names]
+        if len(requests) >= 2:
+            state_request_spreads.append(
+                (max(requests) - min(requests)).total_seconds())
+    transitions = []
+    for earlier, later in zip(observations, observations[1:]):
+        if earlier["code"] != later["code"]:
+            record = {"from": earlier, "to": later,
+                      "delta_seconds": (
+                          parse_time(later["observed_at"]) -
+                          parse_time(earlier["observed_at"])).total_seconds()}
+            transitions.append(record)
+            anomalies.add("operating_state_transition", record)
+    segments, current = [], None
+    previous_at, previous_key = None, None
+    for cycle in cycles:
+        cycle_id = cycle["cycle_id"]
+        classification = state_classification(by_cycle.get(cycle_id, {}))
+        identity = (cycle["catalogue_id"], cycle["catalogue_version"],
+                    cycle["decoder_version"])
+        key = (classification["category"], identity)
+        at = parse_time(cycle["started_at"])
+        gap = ((at - previous_at).total_seconds()
+               if previous_at is not None else None)
+        broken = (current is None or key != previous_key
+                  or (gap is not None and gap > window))
+        if broken and current is not None:
+            current["end_cycle_id"] = current["last_cycle_id"]
+            current["end"] = current["last_at"].isoformat()
+            current["duration_seconds"] = (
+                current["last_at"] - current["first_at"]).total_seconds()
+            del current["last_at"], current["first_at"], current["last_cycle_id"]
+            segments.append(current)
+            current = None
+        if current is None:
+            current = {
+                "state_category": classification["category"],
+                "state_categories": set(),
+                "state_codes": set(),
+                "identity": {"catalogue_id": identity[0],
+                             "catalogue_version": identity[1],
+                             "decoder_version": identity[2]},
+                "start_cycle_id": cycle_id,
+                "start": at.isoformat(),
+                "first_at": at, "last_at": at,
+                "cycles": 0, "state_observations": 0,
+                "ac_success_cycles": 0, "ac_current_layout_cycles": 0,
+                "ac_missing_or_failed_cycles": 0,
+                "failed_blocks": 0, "last_cycle_id": cycle_id,
+            }
+        current["cycles"] += 1
+        current["last_at"] = at
+        current["last_cycle_id"] = cycle_id
+        current["state_categories"].add(classification["category"])
+        if classification["code"] is not None:
+            current["state_codes"].add(classification["code"])
+        if classification["measurement_id"] is not None:
+            current["state_observations"] += 1
+        names = cycle_block_names.get(cycle_id, {})
+        ac_block = names.get("ac")
+        if ac_block is not None and ac_block["outcome"] == "success":
+            current["ac_success_cycles"] += 1
+            if (ac_block["start_address"], ac_block["register_count"]) == AC_LAYOUT:
+                current["ac_current_layout_cycles"] += 1
+        else:
+            current["ac_missing_or_failed_cycles"] += 1
+        current["failed_blocks"] += sum(
+            1 for block in cycle_block_names.get(cycle_id, {}).values()
+            if block["outcome"] != "success")
+        previous_at, previous_key = at, key
+    if current is not None:
+        current["end_cycle_id"] = cycles[-1]["cycle_id"] if cycles else None
+        current["end_cycle_id"] = current["last_cycle_id"]
+        current["end"] = current["last_at"].isoformat()
+        current["duration_seconds"] = (
+            current["last_at"] - current["first_at"]).total_seconds()
+        del current["last_at"], current["first_at"], current["last_cycle_id"]
+        segments.append(current)
+    for segment in segments:
+        segment["state_categories"] = sorted(segment["state_categories"])
+        segment["state_codes"] = sorted(segment["state_codes"])
+
+    condition_values = defaultdict(lambda: defaultdict(list))
+    condition_cycles = Counter()
+    condition_layouts = defaultdict(Counter)
+    for cycle in cycles:
+        classification = state_classification(
+            by_cycle.get(cycle["cycle_id"], {}))
+        category = classification["category"]
+        values = by_cycle.get(cycle["cycle_id"], {})
+        condition_cycles[category] += 1
+        for name, key in (
+                ("battery1_voltage", "battery_voltage_v"),
+                ("battery1_current", "battery_current_a"),
+                ("battery1_power", "battery_power_w"),
+                ("battery1_soc", "battery_soc_percent"),
+                ("pv1_voltage", "pv_input_voltage_v"),
+                ("pv1_current", "pv_input_current_a"),
+                ("pv1_power", "pv_input_power_w"),
+                ("inverter_active_power_total", "total_active_power_w"),
+                ("inverter_reactive_power_total", "total_reactive_power_var"),
+                ("inverter_apparent_power_total_reported",
+                 "inverter_reported_apparent_power_va"),
+                ("pcc_apparent_power_total_reported",
+                 "pcc_reported_apparent_power_va"),
+                ("pcc_active_power_total", "pcc_total_active_power_w"),
+                ("pcc_current_l1", "pcc_current_l1_a"),
+                ("pcc_current_l2", "pcc_current_l2_a"),
+                ("pcc_current_l3", "pcc_current_l3_a")):
+            row = values.get(name)
+            if row is not None and isinstance(row["value"], (int, float)):
+                condition_values[category][key].append(row["value"])
+        names = cycle_block_names.get(cycle["cycle_id"], {})
+        block = names.get("ac")
+        if block is not None:
+            condition_layouts[category][
+                f"0x{block['start_address']:04X}/{block['register_count']}"] += 1
+    conditions = {
+        category: {
+            "cycles": condition_cycles[category],
+            "ac_block_layouts": dict(condition_layouts[category]),
+            "battery": {
+                "voltage_v": summary(values.get("battery_voltage_v", [])),
+                "current_a": summary(values.get("battery_current_a", [])),
+                "power_w": summary(values.get("battery_power_w", [])),
+                "soc_percent": summary(values.get("battery_soc_percent", [])),
+            },
+            "dc_input": {
+                "voltage_v": summary(values.get("pv_input_voltage_v", [])),
+                "current_a": summary(values.get("pv_input_current_a", [])),
+                "power_w": summary(values.get("pv_input_power_w", [])),
+            },
+            "ac": {
+                "total_active_power_w": summary(
+                    values.get("total_active_power_w", [])),
+                "total_reactive_power_var": summary(
+                    values.get("total_reactive_power_var", [])),
+                "inverter_reported_apparent_power_va": summary(
+                    values.get("inverter_reported_apparent_power_va", [])),
+            },
+            "pcc": {
+                "total_active_power_w": summary(
+                    values.get("pcc_total_active_power_w", [])),
+                "reported_apparent_power_va": summary(
+                    values.get("pcc_reported_apparent_power_va", [])),
+                "current_l1_a": summary(values.get("pcc_current_l1_a", [])),
+                "current_l2_a": summary(values.get("pcc_current_l2_a", [])),
+                "current_l3_a": summary(values.get("pcc_current_l3_a", [])),
+            },
+        }
+        for category, values in condition_values.items()
+    } if condition_values else {}
+    return {
+        "mapping": {str(code): definition["category"]
+                    for code, definition in STATE_LABELS.items()},
+        "mapping_sources": {str(code): definition["source"]
+                            for code, definition in STATE_LABELS.items()},
+        "coverage": {
+            "cycles": len(cycles),
+            "state_observations": len(observations),
+            "observation_fraction": (len(observations) / len(cycles)
+                                     if cycles else None),
+            "by_category": dict(categories),
+            "by_code": dict(codes),
+        },
+        "transitions": transitions,
+        "segments": segments,
+        "conditions": conditions,
+        "provenance": {
+            "state_measurement": "inverter_operating_state (0x0404)",
+            "state_mapping_source": (
+                "SOFAR 2021 protocol: 2 = grid-connected, provisional"),
+            "note": ("segments aggregate persisted cycles; measurement IDs are "
+                     "preserved in the transition records and anomaly export"),
+        },
+        "alignment": {
+            "grouping": ("state and electrical values are grouped by the same "
+                         "cycle only; no carry-forward and no interpolation"),
+            "state_vs_ac_response_offset_seconds": summary(state_offsets),
+            "all_block_request_spread_with_state_seconds":
+                summary(state_request_spreads),
+            "segmentation_tolerance_seconds": window,
+            "note": ("blocks are acquired sequentially, not simultaneously; "
+                     "the tolerance is the maximum allowed cycle-start gap "
+                     "inside one segment"),
+        },
+    }
+
+
+def reactive_power_report(q_records, anomalies):
+    """Total-Q transitions per block layout; phase Q is never inferred."""
+    def mask_status(flag):
+        return "supported" if flag is True else (
+            "unsupported" if flag is False else "unknown")
+
+    def context(record):
+        return {
+            "total_power_w": record["total_power"],
+            "pv_power_w": record["pv_power"],
+            "battery_power_w": record["battery_power"],
+            "apparent_power_va": record["apparent_power"],
+            "state_category": record["state"],
+        }
+
+    by_layout = defaultdict(list)
+    for record in q_records:
+        by_layout[record["layout"]].append(record)
+    transitions, counters = [], Counter()
+    deltas_q, deltas_p = [], []
+    layout_report = {}
+    for layout, records in sorted(by_layout.items()):
+        records.sort(key=lambda item: (
+            item["measurement"]["response_received_at"],
+            item["measurement"]["measurement_id"]))
+        local = Counter()
+        for earlier, later in zip(records, records[1:]):
+            if later["value"] == earlier["value"]:
+                continue
+            delta = later["value"] - earlier["value"]
+            item = {
+                "block_layout": layout,
+                "from": {
+                    "measurement_id": earlier["measurement"]["measurement_id"],
+                    "cycle_id": earlier["cycle_id"],
+                    "block_id": earlier["block_id"],
+                    "value_var": earlier["value"],
+                    "observed_at":
+                        earlier["measurement"]["response_received_at"],
+                    "mask_status": mask_status(earlier["mask_flag"]),
+                },
+                "to": {
+                    "measurement_id": later["measurement"]["measurement_id"],
+                    "cycle_id": later["cycle_id"],
+                    "block_id": later["block_id"],
+                    "value_var": later["value"],
+                    "observed_at":
+                        later["measurement"]["response_received_at"],
+                    "mask_status": mask_status(later["mask_flag"]),
+                },
+                "delta_var": delta,
+                "direction": "increase" if delta > 0 else "decrease",
+                "context_before": context(earlier),
+                "context_after": context(later),
+                "active_power_changed": (
+                    earlier["total_power"] is not None
+                    and later["total_power"] is not None
+                    and earlier["total_power"] != later["total_power"]),
+            }
+            transitions.append(item)
+            anomalies.add("total_q_transition", item)
+            local["increase" if delta > 0 else "decrease"] += 1
+            local[f"mask_{mask_status(later['mask_flag'])}"] += 1
+            if earlier["value"] == 0 and later["value"] != 0:
+                local["zero_to_nonzero"] += 1
+            elif earlier["value"] != 0 and later["value"] == 0:
+                local["nonzero_to_zero"] += 1
+            elif earlier["value"] != 0 and later["value"] != 0:
+                local["nonzero_to_nonzero"] += 1
+            if item["active_power_changed"]:
+                local["with_active_power_change"] += 1
+                deltas_p.append(abs(later["total_power"] - earlier["total_power"]))
+            apparent_before = earlier["apparent_power"]
+            apparent_after = later["apparent_power"]
+            if (apparent_before is not None and apparent_after is not None
+                    and apparent_before != apparent_after):
+                local["with_apparent_power_change"] += 1
+            for label, record in (("before", earlier), ("after", later)):
+                pv = record["pv_power"]
+                if pv is None:
+                    local[f"pv_unavailable_{label}"] += 1
+                elif pv > 0:
+                    local[f"pv_active_{label}"] += 1
+                else:
+                    local[f"pv_zero_{label}"] += 1
+            battery = later["battery_power"]
+            if battery is None:
+                local["battery_unavailable"] += 1
+            elif battery > 0:
+                local["battery_charge"] += 1
+            elif battery < 0:
+                local["battery_discharge"] += 1
+            else:
+                local["battery_idle"] += 1
+            if later["state"] != "state_not_observed":
+                local["state_observed"] += 1
+            if (earlier["state"] != "state_not_observed"
+                    and later["state"] != "state_not_observed"
+                    and earlier["state"] != later["state"]):
+                local["state_transition"] += 1
+            deltas_q.append(abs(delta))
+        counters.update(local)
+        layout_report[layout] = {
+            "samples": len(records),
+            "distinct_values": sorted({record["value"] for record in records}),
+            "nonzero": sum(1 for record in records if record["value"] != 0),
+            "mask_status": dict(Counter(mask_status(record["mask_flag"])
+                                        for record in records)),
+            "transition_count": sum(local.get(key, 0) for key in (
+                "increase", "decrease")),
+            "summary": dict(local),
+        }
+    return {
+        "total_q_values": {
+            "samples": len(q_records),
+            "distinct_values": sorted({record["value"] for record in q_records}),
+            "nonzero": sum(1 for record in q_records if record["value"] != 0),
+            "mask_status": dict(Counter(mask_status(record["mask_flag"])
+                                        for record in q_records)),
+        },
+        "by_layout": layout_report,
+        "provenance": {
+            "total_reactive_power": "inverter_reactive_power_total (0x0486)",
+            "layouts": sorted(by_layout),
+            "note": ("transitions are per layout; exact measurement/block/"
+                     "cycle IDs and timestamps are recorded in every transition "
+                     "and in the anomaly export"),
+        },
+        "transitions": {
+            "count": len(transitions),
+            "summary": dict(counters),
+            "absolute_delta_q_var": summary(deltas_q),
+            "absolute_delta_total_power_w": summary(deltas_p),
+            "records": transitions,
+            "note": ("transitions are compared only within the same block "
+                     "layout; associations only, phase Q is never inferred "
+                     "from total Q, a zero total Q is not evidence that no "
+                     "reactive or non-active phenomenon exists, and the "
+                     "register resolution is 10 var"),
+        },
+        "note": ("mask-unsupported total-Q observations are preserved as "
+                 "mask-contradictory evidence and are not promoted"),
+    }
+
+
+def analyze(database, device, start, end, poll_interval, firmware=""):
     cycles, blocks, measurements, counters, null_timestamps = load_evidence(
         database, device, start, end)
     interval_start, interval_end = parse_time(start), parse_time(end)
@@ -402,6 +979,12 @@ def analyze(database, device, start, end, poll_interval):
     mask_counts = Counter()
     ac_block_outcomes = Counter()
     ac_blocks_used = 0
+    state_phase_totals = Counter()
+    bin_data = defaultdict(lambda: {
+        "count": 0, "voltage": [], "current": [], "apparent": [],
+        "nonactive": [], "nonactive_unavailable": 0,
+        "pf_signed": [], "pf_absolute": []})
+    q_records = []
 
     for cycle_id, block in sorted(ac_by_cycle.items(),
                                   key=lambda item: item[1]["block_id"]):
@@ -412,6 +995,7 @@ def analyze(database, device, start, end, poll_interval):
         if block["outcome"] != "success":
             continue
         ac_blocks_used += 1
+        state = state_classification(values)
         mask = mask_interpretation(block, anomalies)
         mask_counts[mask["state"]] += 1
         flags = {name: capability_of(ac_row(values, name, block), mask)
@@ -471,6 +1055,10 @@ def analyze(database, device, start, end, poll_interval):
                                capability_of(voltage_row, mask),
                                capability_of(current_row, mask)]
             qualified = all(flag is True for flag in flags_for_input)
+            accumulate_bin(
+                bin_data, state_phase_totals, CURRENT_LAYOUT_LABEL,
+                state["category"], phase, voltage, current, power)
+            nonactive = None
             if apparent > 0:
                 valid_inputs += 1
                 if qualified:
@@ -510,9 +1098,10 @@ def analyze(database, device, start, end, poll_interval):
                         "resolution": ("non-active magnitude unavailable; "
                                        "not clamped")})
                 else:
-                    nonactive_values.append(math.sqrt(radicand))
+                    nonactive = math.sqrt(radicand)
+                    nonactive_values.append(nonactive)
                     if qualified:
-                        nonactive_qualified.append(math.sqrt(radicand))
+                        nonactive_qualified.append(nonactive)
             elif power == 0:
                 zero_apparent_zero_power += 1
             else:
@@ -546,11 +1135,42 @@ def analyze(database, device, start, end, poll_interval):
                     pcc_ratio.append(pcc_power / pcc_apparent)
 
         q_row = ac_row(values, "inverter_reactive_power_total", block)
+        q_flag = None
         if q_row is not None and math.isfinite(q_row["value"]):
             q_values.append(q_row["value"])
-            flag = capability_of(q_row, mask)
-            q_support["supported" if flag else
-                      "unsupported" if flag is False else "unknown"] += 1
+            q_flag = capability_of(q_row, mask)
+            q_support["supported" if q_flag else
+                      "unsupported" if q_flag is False else "unknown"] += 1
+        pv1 = values.get("pv1_power")
+        pv2 = values.get("pv2_power")
+        pv_power = (pv1["value"] + pv2["value"]
+                    if pv1 is not None and pv2 is not None and
+                    math.isfinite(pv1["value"]) and math.isfinite(pv2["value"])
+                    else None)
+        battery_power = (values["battery1_power"]["value"]
+                         if values.get("battery1_power") is not None
+                         and math.isfinite(values["battery1_power"]["value"])
+                         else None)
+        total_power = (total_row["value"] if total_row is not None
+                       and math.isfinite(total_row["value"]) else None)
+        if q_row is not None and math.isfinite(q_row["value"]):
+            phase_apparent = []
+            for phase in ("l1", "l2", "l3"):
+                voltage_row = ac_row(values, f"ac_voltage_{phase}", block)
+                current_row = ac_row(values, f"inverter_current_{phase}", block)
+                if voltage_row is not None and current_row is not None:
+                    phase_apparent.append(
+                        voltage_row["value"] * current_row["value"])
+            q_records.append({
+                "layout": CURRENT_LAYOUT_LABEL,
+                "cycle_id": cycle_id, "block_id": block["block_id"],
+                "started_at": block["request_started_at"],
+                "measurement": q_row, "value": q_row["value"],
+                "mask_flag": q_flag, "state": state["category"],
+                "total_power": total_power, "pv_power": pv_power,
+                "battery_power": battery_power,
+                "apparent_power": (sum(phase_apparent)
+                                   if phase_apparent else None)})
         for name, target in (
                 ("inverter_apparent_power_total_reported", s_reported),
                 ("pcc_apparent_power_total_reported", pcc_s_reported)):
@@ -572,6 +1192,66 @@ def analyze(database, device, start, end, poll_interval):
         if len(response_times) >= 2:
             offsets_response.append(
                 (max(response_times) - min(response_times)).total_seconds())
+
+    # Legacy AC layout (0x0484/42): no mask words in the block, so capability is
+    # unavailable. These observations are used only for state-conditioned
+    # diagnostic bins, never for mask-qualified metrics or energy integration.
+    legacy_ac_blocks = 0
+    legacy_observations = 0
+    for block in blocks:
+        if (block["name"] != "ac"
+                or (block["start_address"], block["register_count"]) == AC_LAYOUT
+                or block["outcome"] != "success"):
+            continue
+        legacy_ac_blocks += 1
+        values = by_cycle.get(block["cycle_id"], {})
+        legacy_state = state_classification(values)
+        layout_label = f"0x{block['start_address']:04X}/{block['register_count']}"
+        for phase in ("l1", "l2", "l3"):
+            voltage_row = ac_row(values, f"ac_voltage_{phase}", block)
+            current_row = ac_row(values, f"inverter_current_{phase}", block)
+            power_row = ac_row(values, f"inverter_active_power_{phase}", block)
+            if None in (voltage_row, current_row, power_row):
+                continue
+            values_triplet = (voltage_row["value"], current_row["value"],
+                              power_row["value"])
+            if not all(math.isfinite(value) for value in values_triplet):
+                continue
+            accumulate_bin(bin_data, state_phase_totals, layout_label,
+                           legacy_state["category"], phase, *values_triplet)
+            legacy_observations += 1
+        q_row = ac_row(values, "inverter_reactive_power_total", block)
+        if q_row is not None and math.isfinite(q_row["value"]):
+            phase_apparent = []
+            for phase in ("l1", "l2", "l3"):
+                voltage_row = ac_row(values, f"ac_voltage_{phase}", block)
+                current_row = ac_row(values, f"inverter_current_{phase}", block)
+                if voltage_row is not None and current_row is not None:
+                    phase_apparent.append(
+                        voltage_row["value"] * current_row["value"])
+            pv1 = values.get("pv1_power")
+            pv2 = values.get("pv2_power")
+            pv_power = (pv1["value"] + pv2["value"]
+                        if pv1 is not None and pv2 is not None and
+                        math.isfinite(pv1["value"]) and math.isfinite(pv2["value"])
+                        else None)
+            battery_row = values.get("battery1_power")
+            q_records.append({
+                "layout": layout_label,
+                "cycle_id": block["cycle_id"], "block_id": block["block_id"],
+                "started_at": block["request_started_at"],
+                "measurement": q_row, "value": q_row["value"],
+                "mask_flag": None, "state": legacy_state["category"],
+                "total_power": (values["inverter_active_power_total"]["value"]
+                                if values.get("inverter_active_power_total")
+                                and math.isfinite(values["inverter_active_power_total"]["value"])
+                                else None),
+                "pv_power": pv_power,
+                "battery_power": (battery_row["value"]
+                                  if battery_row is not None
+                                  and math.isfinite(battery_row["value"]) else None),
+                "apparent_power": (sum(phase_apparent)
+                                   if phase_apparent else None)})
 
     # ---- Energy integration -------------------------------------------------
     # Samples use the original decoded measurement timestamp, not the request
@@ -725,8 +1405,32 @@ def analyze(database, device, start, end, poll_interval):
         difference_signs["positive" if value > 0 else
                          "negative" if value < 0 else "zero"] += 1
 
+    current_floor = current_floor_report(bin_data, state_phase_totals)
+    segment_window = max(10.0, 10 * median_cadence) if median_cadence else 10.0
+    operating_state = operating_state_report(
+        cycles, by_cycle, cycle_block_names, segment_window, anomalies)
+    reactive_power = reactive_power_report(q_records, anomalies)
+    catalogue_identities = sorted({
+        (cycle["catalogue_id"], cycle["catalogue_version"])
+        for cycle in cycles})
+    decoder_versions = sorted({cycle["decoder_version"] for cycle in cycles})
+
     return {
         "interval": {"start": start, "end": end},
+        "analysis_version": ANALYSIS_VERSION,
+        "identity": {
+            "firmware": firmware or "not_configured",
+            "catalogue_identities": [
+                {"catalogue_id": item[0], "catalogue_version": item[1]}
+                for item in catalogue_identities],
+            "decoder_versions": decoder_versions,
+            "state_register": f"0x{STATE_ADDRESS:04X}",
+        },
+        "operating_state": operating_state,
+        "current_floor": current_floor,
+        "reactive_power": reactive_power,
+        "anomaly_summary": {
+            kind: entry["count"] for kind, entry in anomalies.entries.items()},
         "classification": {
             "production_consistent": ["energy_integration.nominal_policy"],
             "diagnostic_only": [
@@ -736,6 +1440,8 @@ def analyze(database, device, start, end, poll_interval):
                 "pcc_mixed_source_ratio",
                 "ac_dc_residual_w",
                 "counter_increments",
+                "current_floor",
+                "reactive_power.transitions",
             ],
             "measurement_qualified_diagnostic": [
                 "phase_power.mask_supported",
@@ -770,6 +1476,8 @@ def analyze(database, device, start, end, poll_interval):
             "ac_blocks_analysed": ac_blocks_used,
             "ac_block_outcomes": dict(ac_block_outcomes),
             "ac_blocks_other_layout": other_ac,
+            "legacy_ac_blocks_in_state_bins": legacy_ac_blocks,
+            "legacy_phase_observations_in_state_bins": legacy_observations,
             "ac_blocks_other_layout_note": (
                 "historical AC blocks with a different start address/count are "
                 "outside the current 0x0480/62-word layout and were not pooled"),
@@ -963,6 +1671,7 @@ def analyze_counters(counters, anomalies):
                 if comparison["state"] == "observed_increment_semantics_unverified":
                     run["difference"] += Decimal(comparison["difference"])
                     run["end"] = later
+                    run["count"] += 1
                     continue
                 segments.append(_segment(run, comparison["state"]))
                 if comparison["state"] in (RESET_STATE, DAILY_STATE):
@@ -973,7 +1682,15 @@ def analyze_counters(counters, anomalies):
                                    "to_value": comparison["end_value"],
                                    "difference": comparison["difference"],
                                    "from_observed_at": comparison["start_observed_at"],
-                                   "to_observed_at": comparison["end_observed_at"]})
+                                   "to_observed_at": comparison["end_observed_at"],
+                                   "daily_boundary_basis":
+                                       comparison["daily_boundary_basis"],
+                                   "daily_boundary_status":
+                                       comparison["daily_boundary_status"],
+                                   "confirmed_inverter_local_reset_boundary":
+                                       False,
+                                   "reset_timezone_status": RESET_TIMEZONE_STATUS,
+                                   "reset_timezone_note": RESET_TIMEZONE_NOTE})
                 run = _new_run(later)
             if run is not None:
                 if run["end"] is run["start"]:
@@ -1006,7 +1723,7 @@ def _counter_endpoint(row):
 
 
 def _new_run(row):
-    return {"start": row, "end": row, "difference": Decimal("0")}
+    return {"start": row, "end": row, "difference": Decimal("0"), "count": 1}
 
 
 def _counter_value(row):
@@ -1032,6 +1749,16 @@ def _segment(run, state):
                 "observed_at": end["response_received_at"] or end["completed_at"]},
         "state": state or "observed_increment_semantics_unverified",
         "difference": str(run["difference"]),
+        "reset_timezone_status": RESET_TIMEZONE_STATUS,
+        "reset_timezone_note": RESET_TIMEZONE_NOTE,
+        "confirmed_inverter_local_reset_boundary": False,
+        "continuity": {
+            "status": ("observed_samples_no_reset" if run["count"] > 1
+                       else "single_observation"),
+            "observation_count": run["count"],
+            "continuous_increment_verified": False,
+            "note": CONTINUITY_NOTE,
+        },
         "note": ("observed increment only; endpoint semantics unverified"
                  if state is None else
                  "no increment counted across this segment"),
@@ -1075,6 +1802,7 @@ def main():
             "snapshot": "one deferred read transaction per device",
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "device_labels": "positional; no serials or network identifiers",
+            "analysis_version": ANALYSIS_VERSION,
             "interval": {"start": start, "end": end},
             "classification": ("diagnostic; no value is promoted to production "
                                "qualification or energy integration"),
@@ -1084,6 +1812,41 @@ def main():
                               "unchanged; mask-unsupported words are reported as "
                               "observations, never as qualified inputs"),
         },
+        "methodology": {
+            "analysis_version": ANALYSIS_VERSION,
+            "state_mapping": {
+                str(code): definition["category"]
+                for code, definition in STATE_LABELS.items()},
+            "state_mapping_sources": {
+                str(code): definition["source"]
+                for code, definition in STATE_LABELS.items()},
+            "power_bins_w": [
+                {"label": label, "low_exclusive": low,
+                 "high_inclusive": (None if math.isinf(high) else high)}
+                for label, low, high in POWER_BINS],
+            "units": {"active_power": "W", "reactive_power": "var",
+                      "apparent_power": "VA", "nonactive_magnitude": "VA",
+                      "voltage": "V", "current": "A", "pf": "1"},
+            "state_grouping": ("same persisted cycle only; a missing state "
+                               "observation is state_not_observed and is never "
+                               "carried forward, interpolated or inferred"),
+            "unknown_states": ("only documented codes are mapped; other codes "
+                               "remain unknown_code_N and are not interpreted"),
+            "eligibility": ("mask-supported and measurement-qualified values "
+                            "are separated from diagnostic-only observations; "
+                            "no production policy is changed"),
+            "counter_policy": (
+                "endpoint differences are not verified continuous increments; "
+                "the inverter daily-reset timezone is unresolved and UTC "
+                "acquisition dates are only a comparison basis"),
+            "limitations": [
+                "blocks are sequential, not simultaneous",
+                "a zero total Q or low power factor is not automatically a "
+                "measurement failure",
+                "unsigned non-active magnitude is not signed reactive power",
+                "operating-state transitions between polls are not observed",
+            ],
+        },
         "devices": {},
         "anomalies": {},
     }
@@ -1091,7 +1854,9 @@ def main():
     for index, device in enumerate(settings.devices, 1):
         label = f"device_{index}"
         result, anomalies = analyze(
-            args.database, device.id, start, end, device.poll_interval)
+            args.database, device.id, start, end, device.poll_interval,
+            getattr(device, "firmware", "") or "")
+        result["identity"]["device_label"] = label
         report["devices"][label] = result
         export = anomalies.export()
         report["anomalies"][label] = export

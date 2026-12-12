@@ -2,11 +2,11 @@
 
 Python 3.12 package layers are device registry (`devices`), per-device catalogue and pure decoder, read-only transport, one authoritative worker engine, SQLite evidence store, separate calculations and CLI. Transport exposes only holding-register reads and disconnect; RTU can implement the same contract later.
 
-## Accepted v0.4.2 baseline and v0.4.3a1 research
+## Accepted v0.4.2 baseline and v0.4.3b0 research
 
 v0.4.2 documents and preserves the complete measurement-source architecture: inverter-internal AC, the inverter's separate PCC register block, the configured PCC sample mode, BMS/battery evidence, energy counters and the logger transport. `0x1060` is recorded as **inverter configuration**, not meter identity, presence, wiring or communication status; the operator-confirmed CHINT DTSU666 meters on both installations are installation reference, not acquired metadata. Raw words, decoded rows and calculated quantities remain separate layers.
 
-v0.4.3a1 adds research only: `docs/chint-communication-research.md` (transport/address-space findings, with an evidence-supported negative result for inverter/logger forwarding), `registers/chint_dtsu666_research.toml` (isolated meter-side catalogue, not assigned, not read-authorized, outside the inverter namespace), the `F32` decoder plus non-finite rejection, and `scripts/analyze_electrical_consistency.py` (read-only offline analysis of persisted SQLite evidence with context validation, mask self-bit validation, response-timestamp integration and full anomaly exports). No acquisition schedule, catalogue assignment, device identity, database schema, persistence path or measurement-eligibility policy changes. The research catalogue is not a request list and no new communication path is activated.
+v0.4.3b0 adds research only: CHINT DTSU666 communication/register documentation (isolated meter-side catalogue, not assigned and outside the inverter namespace), F32 decoder corrections, and an expanded read-only offline analysis (`scripts/analyze_electrical_consistency.py`). The analysis now includes operating-state-conditioned evidence (same-cycle state only; unknown codes and missing state preserved), absolute-power current-floor bins with positive/negative direction, total-Q transition provenance, reproducible state/identity segments, and a counter continuity policy that separates endpoint differences from verified increments while preserving the unresolved inverter daily-reset timezone. No acquisition schedule, catalogue assignment, device identity, database schema, persistence path or measurement-eligibility policy changes.
 
 ## v0.3.0 research foundation (not full milestone acceptance)
 

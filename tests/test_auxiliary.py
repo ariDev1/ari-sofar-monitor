@@ -462,9 +462,17 @@ def test_backend_counter_policy_preserves_compatibility_rules(tmp_path):
         "duration_seconds", "state"}
     boundary = queries.auxiliary_counter_increments("device", "late", "early")
     observation = boundary["increments"][0]
-    assert set(observation) == expected_keys
+    # Existing keys are preserved; continuity/timezone fields are additive.
+    assert expected_keys <= set(observation)
     assert observation["state"] == "daily_reset_boundary"
     assert observation["difference"] is None
+    assert observation["daily_boundary_basis"] == "utc_acquisition_date"
+    assert observation["daily_boundary_status"] == (
+        "diagnostic_utc_date_comparison_not_confirmed_inverter_reset")
+    assert observation["confirmed_inverter_local_reset_boundary"] is False
+    assert observation["reset_timezone_status"] == "unresolved"
+    assert "timezone is not documented" in observation["reset_timezone_note"]
+    assert observation["continuity"]["continuous_increment_verified"] is False
     versioned = queries.auxiliary_counter_increments("device", "early", "next-version")
     assert versioned["increments"][0]["state"] == "not_comparable"
     units = queries.auxiliary_counter_increments("device", "next-version",
@@ -472,6 +480,86 @@ def test_backend_counter_policy_preserves_compatibility_rules(tmp_path):
     assert units["increments"][0]["state"] == "not_comparable"
     same = queries.auxiliary_counter_increments("device", "late", "early")
     assert same["calculation"] == "decimal_difference_of_stored_endpoints"
+
+
+def test_counter_daily_boundary_uses_an_explicit_utc_basis():
+    from ari_sofar.counters import compare_counter_endpoints
+
+    def endpoint(value, timestamp):
+        return {"parameter_id": "battery_charge_daily", "block_id": value,
+                "outcome": "success", "raw_words": [0, value], "value": value,
+                "unit": "kWh", "definition_source": "synthetic definition",
+                "decoder_version": "counter-decoder",
+                "response_received_at": timestamp}
+
+    snapshot = {"catalogue_id": "counter-catalogue", "catalogue_version": "1"}
+    same_utc_day = compare_counter_endpoints(
+        earlier_snapshot=snapshot, later_snapshot=snapshot,
+        first=endpoint(10, "2026-12-12T00:30:00+02:00"),
+        last=endpoint(11, "2026-12-12T01:30:00+02:00"))
+    # Both are 2026-12-11 in UTC; the local +02:00 date is the same.
+    assert same_utc_day["state"] == "observed_increment_semantics_unverified"
+    utc_boundary = compare_counter_endpoints(
+        earlier_snapshot=snapshot, later_snapshot=snapshot,
+        first=endpoint(10, "2026-12-12T01:30:00+02:00"),
+        last=endpoint(11, "2026-12-12T02:30:00+02:00"))
+    # The UTC date changes even though the +02:00 local date does not.
+    assert utc_boundary["state"] == "daily_reset_boundary"
+    assert utc_boundary["daily_boundary_basis"] == "utc_acquisition_date"
+    assert utc_boundary["daily_boundary_status"] == (
+        "diagnostic_utc_date_comparison_not_confirmed_inverter_reset")
+    assert utc_boundary["confirmed_inverter_local_reset_boundary"] is False
+    assert utc_boundary["reset_timezone_status"] == "unresolved"
+
+
+def test_backend_counter_intermediate_resets_and_failures_are_reported(tmp_path):
+    database = tmp_path / "counter-intermediate.sqlite"
+    store = Store(database)
+    base = datetime(2026, 12, 12, 10, tzinfo=timezone.utc)
+
+    def add(snapshot, minute, value, *, parameter="battery_charge_daily",
+            outcome="success", definition="synthetic definition"):
+        when = base + timedelta(minutes=minute)
+        store.begin_auxiliary(snapshot, "device", "counters", when.isoformat(),
+                              "counter-catalogue", "1", "counter-decoder")
+        block = store.add_auxiliary_block(
+            snapshot, parameter,
+            BlockResult(parameter, 0x0694, 2, when, when, 1,
+                        (0, int(value * 100)), outcome))
+        if outcome == "success":
+            store.add_auxiliary_value(block, float(value), "kWh", None,
+                                      "documented_unverified", definition,
+                                      "counter-decoder")
+        store.finish_auxiliary(snapshot, when.isoformat())
+
+    add("charge-start", 0, 10.0)
+    add("charge-reset", 1, 1.0)
+    add("charge-end", 2, 12.0)
+    add("discharge-start", 0, 5.0, parameter="battery_discharge_daily")
+    add("discharge-failure", 1, 0.0, parameter="battery_discharge_daily",
+        outcome="communication_error")
+    add("discharge-incompatible", 2, 6.5, parameter="battery_discharge_daily",
+        definition="different definition")
+    add("discharge-end", 3, 7.0, parameter="battery_discharge_daily")
+    store.close()
+    queries = EvidenceQueries(database)
+    reset = queries.auxiliary_counter_increments(
+        "device", "charge-start", "charge-end")["increments"][0]
+    # The endpoint difference (+2) is preserved but is not continuous energy.
+    assert reset["state"] == "observed_increment_semantics_unverified"
+    assert reset["difference"] == "2.0"
+    assert reset["continuity"]["status"] == "intermediate_reset_observed"
+    assert reset["continuity"]["intermediate_reset_count"] == 1
+    assert reset["continuity"]["continuous_increment_verified"] is False
+    failed = queries.auxiliary_counter_increments(
+        "device", "discharge-start", "discharge-incompatible")["increments"][0]
+    assert failed["continuity"]["status"] == "intermediate_failure_observed"
+    assert failed["continuity"]["intermediate_failed_blocks"] == 1
+    incompatible = queries.auxiliary_counter_increments(
+        "device", "discharge-failure", "discharge-end")["increments"][0]
+    assert incompatible["continuity"]["status"] == (
+        "intermediate_incompatible_identity")
+    assert incompatible["continuity"]["intermediate_incompatible_identities"] == 1
 
 
 def _f32_definition(scale=1.0):

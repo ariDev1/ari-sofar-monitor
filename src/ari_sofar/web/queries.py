@@ -522,10 +522,73 @@ class EvidenceQueries:
             comparison = compare_counter_endpoints(
                 earlier_snapshot=start["snapshot"], later_snapshot=end["snapshot"],
                 first=first, last=last)
-            results.append(comparison)
+            results.append(self._counter_continuity(
+                device_id, first, last, comparison))
         return {"device_id": device_id, "start_snapshot_id": start_id,
                 "end_snapshot_id": end_id, "calculation": "decimal_difference_of_stored_endpoints",
                 "increments": results}
+
+    def _counter_continuity(self, device_id, first, last, comparison):
+        """Inspect intermediate observations; endpoint differences stay unverified."""
+        with self.connect() as db:
+            rows = db.execute("""
+                SELECT b.block_id,b.response_received_at,b.outcome,
+                       v.value_json,s.catalogue_id,s.catalogue_version,
+                       v.definition_source,v.decoder_version,v.unit,
+                       COALESCE(b.response_received_at,s.completed_at) AS observed_at
+                FROM auxiliary_snapshots s
+                JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
+                LEFT JOIN auxiliary_values v ON v.block_id=b.block_id
+                WHERE s.device_id=? AND b.parameter_id=?
+                  AND COALESCE(b.response_received_at,s.completed_at)>?
+                  AND COALESCE(b.response_received_at,s.completed_at)<?
+                ORDER BY observed_at,b.block_id
+            """, (device_id, first["parameter_id"],
+                  first["response_received_at"],
+                  last["response_received_at"])).fetchall()
+        # Compare intermediate rows against the endpoint identity actually
+        # used for the pair; a different definition is not merged.
+        endpoint_identity = (first.get("definition_source"),
+                             first.get("decoder_version"),
+                             first.get("unit"))
+        values, resets, failures, incompatible = [], 0, 0, 0
+        previous = first.get("value")
+        for row in rows:
+            if row["outcome"] != "success" or row["value_json"] is None:
+                failures += 1
+                continue
+            if (row["definition_source"], row["decoder_version"],
+                    row["unit"]) != endpoint_identity:
+                incompatible += 1
+            value = json.loads(row["value_json"])
+            if previous is not None and value < previous:
+                resets += 1
+            values.append(value)
+            previous = value
+        if incompatible:
+            status = "intermediate_incompatible_identity"
+        elif resets:
+            status = "intermediate_reset_observed"
+        elif failures:
+            status = "intermediate_failure_observed"
+        elif rows:
+            status = "intermediate_samples_observed"
+        else:
+            status = "endpoints_only"
+        comparison["continuity"] = {
+            "status": status,
+            "intermediate_observations_examined": True,
+            "intermediate_observation_count": len(values),
+            "intermediate_reset_count": resets,
+            "intermediate_failed_blocks": failures,
+            "intermediate_incompatible_identities": incompatible,
+            "continuous_increment_verified": False,
+            "endpoint_difference_is_continuous_increment": False,
+            "note": ("endpoint difference only; intermediate observations were "
+                     "inspected and are not merged into a verified continuous "
+                     "energy increment"),
+        }
+        return comparison
 
     def latest(self, device_id):
         with self.connect() as db:

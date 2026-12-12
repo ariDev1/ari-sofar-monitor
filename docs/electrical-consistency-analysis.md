@@ -1,4 +1,4 @@
-# Offline electrical consistency analysis (v0.4.3a1)
+# Offline electrical consistency analysis (v0.4.3b0)
 
 `scripts/analyze_electrical_consistency.py` reads persisted SQLite evidence in a
 single read-only snapshot per device and writes a reproducible JSON report plus
@@ -102,6 +102,59 @@ production qualification.
 * Candidate `P_ac − (P_pv − P_battery)` residual from sequential blocks:
   diagnostic only, never labelled a conversion loss.
 
+## Operating state and current-floor analysis
+
+* State source: `0x0404` (`SysState`, U16). Only documented codes are mapped;
+  the 2021 protocol documents `2 = grid-connected`. Every other code remains
+  `unknown_code_N`; a cycle without a stored state measurement is
+  `state_not_observed`. State is never carried forward, interpolated or
+  inferred from electrical values.
+* State and electrical values are grouped by the **same persisted cycle only**.
+  The report prints the state-vs-AC/PV/battery response offsets and the
+  all-block request spread, and states that blocks are sequential, not
+  simultaneous.
+* Operating segments are contiguous cycle runs with the same state category and
+  the same catalogue/decoder identity. A cycle-start gap larger than the
+  reported tolerance (10 s or 10× the observed median cadence, whichever is
+  larger) breaks a segment. Failed blocks, missing AC blocks and missing state
+  observations are counted, never filled.
+* Known-state cycles that predate the current `0x0480/62` AC layout are
+  included in the state-conditioned **power bins only**, under their own block
+  layout label (`0x0484/42`) and with capability marked unavailable. They are
+  diagnostic-only and are never pooled with mask-qualified current-layout
+  metrics or energy integration.
+* Current-floor bins use absolute active power: exactly 0 W, >0–10, >10–50,
+  >50–100, >100–250, >250–500 and >500 W. Positive and negative directions are
+  kept separate. Each bin reports observation count, coverage, voltage,
+  current, apparent power, non-active magnitude (VA), signed PF and absolute
+  PF, with min/max/median/RMS/percentiles.
+* The current-floor assessment uses **research heuristic parameters**, not
+  manufacturer specifications or physical thresholds: at least 10 zero-power
+  and 10 low-power (0–10 W positive) observations, and a zero-power median
+  current that is positive and within 15 % of the low-power median. A
+  high-power median, when available, is reported for contrast. This is a
+  descriptive assessment of the analysed interval: it is not a statistical
+  equivalence test and it does not verify temporal persistence beyond the
+  interval. The summary counts physical phases once even when a phase is
+  assessed in more than one register layout. A cause is not inferred.
+* Total-Q transitions list every adjacent value change **within the same AC
+  block layout** with exact measurement and block/cycle IDs, timestamps, mask
+  status and neighbouring active power, apparent power, battery power, PV power
+  and state category. Current-layout and legacy-layout series are never mixed.
+  These are associations only: phase Q is never inferred from total Q, and a
+  zero total Q is not proof that no reactive or non-active phenomenon exists.
+
+## Counter continuity
+
+`counters.compare_counter_endpoints` distinguishes an **endpoint difference**
+from a continuous increment. Every result declares
+`continuous_increment_verified: false`. The daily boundary is compared on an
+explicit UTC acquisition-date basis; the inverter's documented reset timezone is
+**unresolved**, and the result says so (`reset_timezone_status:
+"unresolved"`). The web API additionally inspects intermediate stored
+observations and reports resets, failed reads and incompatible identities. No
+historical catalogue identity is rewritten to enable a comparison.
+
 ## Anomaly export
 
 The main report contains bounded examples (25 per kind) with counts and a
@@ -118,5 +171,8 @@ boundary, `P = 0, S = 0`, nonzero power with zero apparent power, invalid mask
 self-bits, a failed AC block between valid samples, variable request latency,
 counter resets and daily boundaries, mixed catalogue versions, cycles without
 blocks, duplicate measurement identities, context mismatches, read-only access
-and reproducibility. `tests/test_auxiliary.py` covers the self-bit rule and the
-F32 decoder.
+and reproducibility, the documented state mapping and unknown codes, segment
+breaks on catalogue versions, power bins and the current-floor assessment, and
+total-Q transition provenance. `tests/test_auxiliary.py` covers the self-bit
+rule, the F32 decoder, the counter timezone/continuity policy and intermediate
+counter observations.
