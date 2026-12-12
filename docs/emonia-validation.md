@@ -1,5 +1,13 @@
 # Independent electrical validation with ARI Emonio Viewer / Emonio P3
 
+**Scope: optional development reference only.** Emonio hardware and the ARI
+Emonio Viewer are laboratory instruments of this development environment. The
+application does not require them, does not depend on them at startup or during
+acquisition, and never substitutes their values for SOFAR measurements. This
+procedure is separate from the runtime and acquisition architecture; nothing in
+the core application reads Emonio data. Installations without Emonio hardware
+operate normally and keep unsupported quantities unavailable.
+
 Purpose: establish, from an independent instrument at the **same electrical
 point**, whether the locally decoded SOFAR quantities have the right magnitude,
 sign, phase assignment and measurement point. This is a procedure, not a
@@ -7,7 +15,9 @@ result. No automatic inversion or correction is permitted at any step.
 
 Reference-system values (Emonio Viewer, Emonio P3, app displays, nameplates) are
 **reference context**, not locally acquired Modbus evidence. The two sources
-keep separate labels, timestamps and provenance.
+keep separate labels, timestamps and provenance. A comparison result never
+changes a stored SOFAR value, sign or capability declaration, and is never
+presented as a SOFAR measurement.
 
 ## 0. Preconditions
 

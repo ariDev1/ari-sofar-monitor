@@ -1,83 +1,103 @@
-# Battery and BMS coverage (v0.3.9)
+# Battery and BMS coverage (v0.4.0)
 
-This page records what the local read-only evidence actually establishes about
-the battery on each inverter, what is only documented, and what is not
-accessible without a write. It is not an installation datasheet.
+Two independent HYD inverters were read with a bounded, reviewed, FC03-only
+sequence: the BMS area `0x9000`, the BMS pack layout, the battery block masks,
+the battery cycle count and the battery totals. One request followed each
+completed electrical cycle. No selector or write was issued, and the pack-detail
+block tied to the `0x9020` selector remains out of scope.
 
-## Confirmed locally: a battery is present on both devices
+## Physically read on both devices
 
-The live battery block (`0x0604`, count 6, FC03) succeeded in every completed
-cycle and returned varying, physically plausible words:
+| Item | Register | device_1 (V120005, 1.36) | device_2 (V112351, 1.08) | Status |
+|---|---|---|---|---|
+| BMS capability mask | `0x9000` ×4 | `0x000000010FFFFFFF` | `0x000000010FFFFFFF` | read-verified; identical |
+| Module/manufacturer string | `0x9007` ×4 (ASCII) | `BTS 5K` | `BTS 5K` | read-verified; trailing NUL padding stripped, encoding unverified |
+| BMS version | `0x900B` | raw `10033` | raw `10012` | read-verified; encoding unresolved |
+| Cell type | `0x900C` | raw `0` | raw `0` | read-verified; code table unresolved |
+| Pack layout | `0x900D` | `0x0201` (2 groups × 1 pack) | `0x0201` | read-verified; byte meaning documented |
+| BMS alarm words | `0x9016` ×2 | `0x10000000` (bit 28) | `0x00000000` | read-verified; bit meanings unverified |
+| Battery block mask | `0x0600` ×4 | `0x000000000003FFFF` | `0x00000000000007FF` | read-verified; differs between devices |
+| Charge cycle count | `0x060A` | raw `0` | raw `64` | read-verified; interpretation provisional |
+| Battery totals mask | `0x0640` ×4 | `0x0000038000000FFF` | `0x0000038000000FFF` | read-verified; identical |
+| Total SOC / SOH | `0x0668` / `0x0669` | `20 %` / `100 %` | `88 %` / `100 %` | read-verified; agrees with the live `0x0608`/`0x0609` values |
+| Battery total power | `0x0667` | raw `0` | raw `0` | read-verified; scale/unit unresolved |
+| Battery string count | `0x066A` | not requested | not requested | mask-declared unsupported on both |
 
-| Register | Definition | device_1 | device_2 |
-|---|---|---|---|
-| `0x0604` | battery voltage, U16 ×0.1 V | varies over roughly 382–432 V, hundreds of distinct values | varies over roughly 395–418 V |
-| `0x0605` | battery current, I16 ×0.01 A | both signs observed, small magnitudes | both signs observed |
-| `0x0606` | battery power, I16 ×10 W | charging only in the stored window | charging and discharging |
-| `0x0607` | battery temperature, I16 1 °C | narrow band around ambient | narrow band around ambient |
-| `0x0608` | SOC, U16 1 % | varied within a low band | held near a high band |
-| `0x0609` | SOH, U16 1 % | constant 100 | constant 100 |
+The BMS mask declares `0x9000–0x901B` and `0x9020` supported on both devices.
+It does **not** establish the battery model: the module string does. A zero
+claim is never made for an unread or unsupported register.
 
-These are *inverter-reported* values with their own timestamps, not BMS cell
-measurements. A present battery is inferred from varying voltage, current and
-SOC — not from a documented presence bit, and not from an installed-capacity
-claim. A constant SOH of 100 % over a short observation window is not evidence
-about battery age or true health.
+### Alarms and status
 
-Both devices also returned daily battery charge/discharge energy counters
-(`0x0694`/`0x0698`, U32 ×0.01 kWh) through the reviewed auxiliary allowlist,
-and the battery-configuration mask at `0x1040` declares the documented
-`0x104D`/`0x104E` depth-of-discharge and end-of-discharge settings readable;
-those settings were read. They are discharge thresholds, **not** capacity.
+device_1 returned one nonzero alarm word (`0x10000000`, bit 28) while device_2
+returned zero. The vendor bit meanings are not published in the inspected
+sources, so bit 28 is **not** interpreted as a fault and zero is **not**
+interpreted as alarm-free. The SOC difference (20 % vs 88 %) is a plausible but
+unproven context, not an explanation.
+
+### Pack layout and module count
+
+`0x900D = 0x0201` is read as two parallel groups with one pack each under the
+documented high-byte/low-byte convention. That is a documented interpretation
+of the register, not an independent confirmation that two physical modules are
+installed. It is supported by the ARI installation reference: two BTS 5K
+modules × 5.12 kWh = 10.24 kWh, the known installed capacity.
+
+## Nominal battery capacity
+
+Both devices report the module type `BTS 5K` and a two-module layout. The
+manufacturer datasheet gives **5.12 kWh nominal energy per BTS 5K module**
+(LiFePO4). The application therefore offers a **calculated candidate**:
+
+`2 modules × 5.12 kWh = 10.24 kWh nominal energy`
+
+* Label: `calculated_from_module_profile`, `documented_candidate`.
+* Sources: equipment-reported `0x9007` string and `0x900D` layout; SOFAR BTS 5K
+  module datasheet (5.12 kWh per module).
+* It is **not** a device-reported nominal-capacity register.
+* It is **not** usable energy, remaining energy or a SOC-derived value.
+* It is **not** substituted for the optional configured reference; both are
+  shown separately, and the configured value is labelled as a local reference.
+* No instantaneous voltage or SOC value is used anywhere in the derivation.
+
+The agreement with the ARI installation reference (10.24 kWh) is supporting
+evidence, not proof. For device_2 this is the first capacity figure; it remains
+a documented-candidate calculation until the module profile or a direct
+capacity register is independently validated.
+
+No direct nominal-kWh register was found in the 2021 protocol, the V1.22
+workbook or the inspected open-source implementations. The only capacity-like
+registers in the BTS pack block are remaining and full-charge **Ah** for the
+currently served pack; they were not read in this run because that block is
+multiplexed and requires separate review.
 
 ## Coverage matrix
 
 | Requested information | Classification | Authority and constraint |
 |---|---|---|
-| Battery presence | Locally observed (measurement inference) | Varying `0x0604–0x0608` on both devices. No BMS presence register read. |
-| Manufacturer and model | Unavailable | No validated local definition. Marketing/app labels are external reference only. |
-| Number of installed modules | Documented candidate only | `0x900D` pack layout (high byte parallel, low byte series) in the 2021 BMS area; not read; encoding unverified. |
-| Nominal battery capacity (kWh or Ah) | Unavailable | Neither inspected document defines a rated-capacity register in a safe region. `0x900E` is a percent realtime capacity: it must not be multiplied into kWh. |
-| Usable capacity | Unavailable | Same as above. Depth-of-discharge settings do not yield usable kWh without a validated nominal capacity. |
-| Nominal battery voltage | Unavailable as a rated value | `0x0604` measures instantaneous DC voltage; it is not the pack nominal voltage. |
-| BMS firmware | Documented candidate only | `0x900B` BMS version, format undocumented; not read. |
-| Charge/discharge current limits | Unresolved | No validated register identified. Inverter-side setpoints and reported power are not BMS current limits. |
-| Charge/discharge permission | Unresolved | No validated register identified. Energy-storage mode and timed-charge flags are inverter modes, not BMS permission. |
-| Battery alarms and operating status | Documented candidate only | `0x9016`/`0x9017` BMS alarm words in the 2021 document; not read; bit meanings unverified for these firmware builds. |
-| Cell voltage and cell temperature | Unavailable | Per-cell data is behind the BMS pack selector `0x9020`, which requires a **write**. Excluded by the read-only policy. |
-| Cycle count | Unavailable | No local definition. A cycle count would be BMS/pack data, not derivable from SOC history. |
+| Battery presence | Locally observed | Varying `0x0604–0x0608` on both devices |
+| Manufacturer / module model | Read-verified | `0x9007` = `BTS 5K` on both; ASCII semantics provisional |
+| Number of installed modules | Documented interpretation | `0x900D` = 2 groups × 1 pack; cross-checked by capacity reference |
+| Nominal battery capacity | Calculated documented candidate | 2 × 5.12 kWh; see above |
+| Usable capacity | Unavailable | No validated register; nominal energy is not usable energy |
+| Nominal voltage | Unavailable as a rated value | Measured `0x0604` is instantaneous, not nominal |
+| BMS firmware / hardware version | Read-verified raw; unresolved encoding | `0x900B` values differ; no version format established |
+| Chemistry | Documented candidate | Datasheet says LiFePO4 for BTS 5K; device cell-type code `0` unresolved |
+| Charge/discharge current limits | Unavailable | No validated register identified |
+| Charge/discharge permission | Unavailable | No validated register identified |
+| Battery alarms / operating status | Read-verified raw; unresolved bits | `0x9016` words; never mapped to alarm-free |
+| Cell voltage / temperature | Unavailable | Requires the `0x9020` pack selector write, excluded by policy |
+| Cycle count | Read-verified; provisional semantics | `0x060A` = 0 / 64; whether 0 means new or unsupported is unresolved |
+| Remaining / full-charge Ah | Documented candidate, not read | `0x9072`/`0x9073` in the multiplexed pack block |
+| Battery serial numbers | Unavailable | Pack block behind the selector write |
 
-## BMS area 0x9000: documented, not authorized
+## Safety and follow-up
 
-`registers/sofar_bts_9000_research.toml` keeps seven research candidates with
-their source rows and an explicit "not an allowlist" note: `0x9000` U64 mask,
-`0x9007–0x900A` manufacturer words (ASCII, encoding unverified), `0x900B`
-version, `0x900C` cell type, `0x900D` pack layout, `0x9016/0x9017` alarm words.
-
-Constraints that remain in force:
-
-* No physical `0x9000` read has been performed on either device.
-* A supported mask bit would prove accessibility, not installed hardware.
-* `0x9040` is a per-pack mask; selecting a pack needs a write to `0x9020`.
-  This project does not write selectors, so per-pack cell data is out of scope.
-* No cloud service, no firmware change, no reset-on-read or undocumented
-  register access is introduced.
-
-## Capacity must not be invented
-
-The viewer keeps any locally configured battery capacity as an explicitly
-labelled **local reference, not measured** value, and does not derive capacity
-from voltage × assumed Ah, from SOC, from DoD settings, or from marketing data.
-Nothing in this release changes that rule. If an equipment-reported capacity
-register is later identified and locally validated, it must be stored as a
-separate decoded quantity with its own raw evidence; the configured reference
-must not be silently replaced.
-
-## Next evidence steps (see the acquisition plan)
-
-1. With explicit authorization, one bounded FC03 read of `0x9000` count 4 per
-   device to establish whether the BMS mask is exposed at all.
-2. Only for mask-supported words, staged reads of manufacturer, version, cell
-   type, pack layout and alarm words, each preserved raw before decoding.
-3. Compare any reported layout against the physically installed tower
-   documentation supplied by the operator; keep the result private.
+* No BMS selector (`0x9020`), pack write, setting or firmware action was used.
+* The BMS mask, module string and layout are stored with their original words,
+  request/response timestamps, latency, catalogue/decoder identity and
+  `documented_unverified` status.
+* Next reviewed steps: mask `0x9040`, then read-only `0x9044` (served pack id),
+  `0x9072/0x9073` (Ah of that pack) and `0x9074` (cycle count of that pack).
+  These identify one served pack, not all packs, unless the operator authorizes
+  selector writes (currently excluded).

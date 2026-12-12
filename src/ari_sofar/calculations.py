@@ -25,10 +25,25 @@ def apparent_power_va(voltage_v: float, current_a: float, *,
 
 
 def signed_power_factor(active_power_w: float, apparent_power_va_value: float) -> float | None:
-    """Return P/S for positive S; preserve unexpected magnitudes without clamping."""
+    """Return P/S for positive S; preserve unexpected magnitudes without clamping.
+
+    The ratio is undefined only at S = 0. At P = 0 with S > 0 it is exactly 0;
+    that is a calculated result, not a missing measurement. Reported PF values
+    from equipment may follow a different sign convention.
+    """
     if apparent_power_va_value <= 0:
         return None
     return active_power_w / apparent_power_va_value
+
+
+def pq_vector_magnitude(active_power_w: float, reactive_power_var: float) -> float:
+    """Return sqrt(P^2 + Q^2).
+
+    This is a **P/Q vector magnitude**. It equals total RMS apparent power only
+    under the applicable sinusoidal waveform, aggregation and measurement-point
+    assumptions; it must not be labelled apparent power by itself.
+    """
+    return math.hypot(active_power_w, reactive_power_var)
 
 
 @dataclass(frozen=True)

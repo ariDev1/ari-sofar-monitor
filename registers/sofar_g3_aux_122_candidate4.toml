@@ -1,0 +1,242 @@
+# Additive BMS research definitions over candidate3. A catalogue is not a request list:
+# auxiliary_probe.REVIEWED and the per-device mask still gate every physical read.
+# Sources: SOFAR Modbus Protocol - General (2021), pp. 28-29, BMS area 0x9000;
+# verified against the independent Apache-2.0 sofar-modbus/HA-Solarman mappings.
+# Applicability to the installed firmware builds is unverified; encodings are unresolved.
+catalogue_id = "sofar_g3_aux_122_research"
+version = "0.4.0-candidate4"
+extends = "sofar_g3_aux_122_candidate3.toml"
+
+[[register]]
+id = "bms_system_mask"
+category = "bms_capabilities"
+address = 0x9000
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), p. 28, BMS system mask"
+applicability = "unknown; no physical read before v0.4.0"
+
+[[register]]
+id = "bms_manufacturer"
+category = "bms_identity"
+address = 0x9007
+count = 4
+data_type = "ASCII"
+scale = 1
+unit = "text"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), p. 28, BMS_Manufacture_Name0-3"
+applicability = "unknown; ASCII encoding and padding unverified"
+
+[[register]]
+id = "bms_version"
+category = "bms_identity"
+address = 0x900B
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), p. 28, BMS_Version"
+applicability = "unknown; BMS version encoding undocumented"
+
+[[register]]
+id = "bms_cell_type"
+category = "bms_identity"
+address = 0x900C
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), p. 28, Cell_Type"
+applicability = "unknown; cell-type code table not established"
+
+[[register]]
+id = "bms_pack_layout"
+category = "bms_identity"
+address = 0x900D
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), p. 28, pack layout (high byte parallel, low byte series)"
+applicability = "unknown; documented layout is not proof of installed module count"
+
+[[register]]
+id = "bms_alarms"
+category = "bms_alarm"
+address = 0x9016
+count = 2
+data_type = "U32"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), p. 28, BMS_Sys_Alarm0/1"
+applicability = "unknown; bit meanings unverified, unknown bits are never alarm-free"
+
+[[register]]
+id = "battery_block_mask"
+category = "battery_capabilities"
+address = 0x0600
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 three-phase workbook, battery block address mask"
+applicability = "unknown; block mask for 0x0600-0x063F"
+
+[[register]]
+id = "battery_cycle_count"
+category = "battery_operating"
+address = 0x060A
+count = 1
+data_type = "U16"
+scale = 1
+unit = "cycle"
+access = "R"
+function_code = 3
+source = "HA-Solarman HYD G3 mapping (V1.22 reference) and sofar-modbus battery.py, battery charge cycle 1"
+applicability = "documented for HYD G3; not physically read before v0.4.0"
+
+[[register]]
+id = "battery_totals_mask"
+category = "battery_capabilities"
+address = 0x0640
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 three-phase workbook, battery totals block address mask"
+applicability = "unknown; block mask for 0x0640-0x067F"
+
+[[register]]
+id = "battery_power_total_raw"
+category = "battery_operating"
+address = 0x0667
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "R"
+function_code = 3
+source = "sofar-modbus battery.py BatteryTotals.battery_power_total (0x0667, scale owner-specific)"
+applicability = "unknown; scale/unit unresolved, original word only"
+
+[[register]]
+id = "battery_capacity_total"
+category = "battery_operating"
+address = 0x0668
+count = 1
+data_type = "U16"
+scale = 1
+unit = "%"
+access = "R"
+function_code = 3
+source = "sofar-modbus battery.py BatteryTotals.battery_capacity_total"
+applicability = "unknown; percentage state of charge, not kWh capacity"
+
+[[register]]
+id = "battery_soh_total"
+category = "battery_operating"
+address = 0x0669
+count = 1
+data_type = "U16"
+scale = 1
+unit = "%"
+access = "R"
+function_code = 3
+source = "sofar-modbus battery.py BatteryTotals.battery_state_of_health_total"
+applicability = "unknown"
+
+[[register]]
+id = "battery_string_count"
+category = "battery_identity"
+address = 0x066A
+count = 1
+data_type = "U16"
+scale = 1
+unit = "count"
+access = "R"
+function_code = 3
+source = "sofar-modbus battery.py BatteryTotals.current_battery_num"
+applicability = "unknown; battery strings, not BTS tower modules"
+
+[[register]]
+id = "bms_pack_mask"
+category = "bms_capabilities"
+address = 0x9040
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), p. 29, BMS realtime/pack block mask"
+applicability = "unknown; only a BTS tower is expected to answer"
+
+[[register]]
+id = "bms_served_pack"
+category = "bms_identity"
+address = 0x9044
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "R"
+function_code = 3
+source = "sofar-modbus battery_pack.py pack_id; high byte group, low byte pack"
+applicability = "unknown; read-only, names the pack currently served without selecting"
+
+[[register]]
+id = "bms_pack_remaining_ah"
+category = "battery_capacity"
+address = 0x9072
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "Ah"
+access = "R"
+function_code = 3
+source = "sofar-modbus battery_pack.py pack_remaining_capacity"
+applicability = "unknown; served pack only, scale not independently validated"
+
+[[register]]
+id = "bms_pack_full_ah"
+category = "battery_capacity"
+address = 0x9073
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "Ah"
+access = "R"
+function_code = 3
+source = "sofar-modbus battery_pack.py pack_full_charge_capacity"
+applicability = "unknown; full-charge Ah of the served pack, not nominal kWh"
+
+[[register]]
+id = "bms_pack_cycles"
+category = "battery_operating"
+address = 0x9074
+count = 1
+data_type = "U16"
+scale = 1
+unit = "cycle"
+access = "R"
+function_code = 3
+source = "sofar-modbus battery_pack.py pack_cycles"
+applicability = "unknown; served pack only"

@@ -25,6 +25,7 @@ class Device:
     battery_capacity_kwh: float | None = None
     metadata_catalogue: str | None = None
     metadata_interval_s: float = 3600.0
+    bms_discovery: bool = False
 
 
 @dataclass(frozen=True)
@@ -58,7 +59,8 @@ def load_settings(path: str | Path) -> Settings:
                   (not isinstance(device.metadata_catalogue, str) or
                    not device.metadata_catalogue.endswith(".toml"))) or
                  not isinstance(device.metadata_interval_s, (int, float)) or
-                 device.metadata_interval_s < 60):
+                 device.metadata_interval_s < 60 or
+                 not isinstance(device.bms_discovery, bool)):
                 raise ValueError("Invalid device fields or polling interval")
             devices.append(device)
         except (TypeError, ValueError) as exc:

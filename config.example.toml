@@ -14,9 +14,16 @@ poll_interval = 1.0
 enabled = false
 catalogue = "sofar_hyd_g3"
 # Enable only after reviewing applicability on this specific device.
-# metadata_catalogue = "registers/sofar_g3_aux_122_candidate3.toml"
+# metadata_catalogue = "registers/sofar_g3_aux_122_candidate4.toml"
 # metadata_interval_s = 3600
+# Optional read-only BMS/battery metadata discovery; requires the assigned
+# metadata catalogue to contain the reviewed BMS definitions. A failed or
+# silent BMS mask is not retried every interval.
+# bms_discovery = false
+# Preferred free-text installation reference (not acquired).
 # installation_description = "Optional local reference (not acquired)"
+# Deprecated alias, still read for backward compatibility:
+# experimental_configuration = "..."
 # battery_capacity_kwh = 10.24  # Optional configured reference, not device-reported
 
 [[devices]]

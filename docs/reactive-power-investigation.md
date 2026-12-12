@@ -132,12 +132,15 @@ catalogue semantics are `provisional` (Q, PCC PF, reported S) or `candidate`
    (reported apparent power) are in the same category, so the viewer does not
    invent S from an unsupported zero; per-phase S is calculated separately from
    co-located inverter voltage and current.
-5. **`power_factor_total_reported` (`0x04BD`) is not a usable measured PF.**
+5. **`power_factor_total_reported` (`0x04BD`) has unresolved semantics.**
    It is exactly `−1.000` (device_1) or `−0.999` (device_2) in every sample,
-   including cycles with P > 0, P < 0 and P = 0. A measured PF cannot be
-   constant across import, export and zero power, and would be undefined at
-   P = 0. The value is retained as evidence but its semantics stay unresolved;
-   it is never used as a PF input or shown as a measurement.
+   including cycles with P > 0, P < 0 and P = 0. The calculated ratio P/S is
+   undefined only when S = 0; at P = 0 with S > 0 it is exactly 0. A device
+   reported PF may also use a different sign convention. Therefore a constant
+   negative near-unity value is **suspicious but not automatically invalid**;
+   it may be a measured PF under an unknown convention, a setpoint or a fixed
+   nominal value. The value is retained as evidence, never used as a PF input,
+   and never displayed as a measurement until its meaning is established.
 6. **The capability mask is not a per-register "implemented" oracle.** On
    device_2 the mask declares the three per-phase inverter active-power
    registers (`0x048F`, `0x049A`, `0x04A5`) unsupported, yet they return varying
@@ -187,7 +190,9 @@ quantities.
 
 * Whether the 64-bit AC mask describes physical implementation, calibration or
   a display/feature subset. The device_2 phase-active-power contradiction is
-  unresolved and must not be "fixed" by rewriting mask bits.
+  unresolved and must not be "fixed" by rewriting mask bits. The BMS and battery
+  masks acquired in v0.4.0 behaved as declared; see
+  [capability-mask semantics](capability-mask-semantics.md).
 * Signed Q origin and sign convention for `0x0486` (provisional). The viewer
   reports the signed word unchanged; no inversion is applied.
 * The meaning of `0x04BD` (constant negative near-unity value).

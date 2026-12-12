@@ -255,6 +255,13 @@ def test_browser_scientific_controls_formatting_and_stable_selection(browser_ser
         assert page.locator("#history-plot circle[data-series=pv2_power]").count() == 2
         page.locator("#history-group").select_option("battery")
         page.locator("#history-plot circle[data-series=battery1_power]").first.wait_for()
+        # Battery is a single DC domain: no phase selectors or AC location control.
+        assert page.locator("#history-location").is_disabled()
+        assert page.locator("#history-phases label").count() == 1
+        assert page.locator("#history-phases label").inner_text().strip() == "Battery"
+        page.locator("#history-plot circle[data-series=battery1_power]").last.click(force=True)
+        page.locator("#sample-summary").get_by_text("Battery", exact=False).first.wait_for()
+        assert "TOTAL" not in page.locator("#sample-summary").inner_text()
         page.locator("#history-live").click()
         page.locator("#history-mode").get_by_text("Live").wait_for()
         page.locator("#history-pause").click()

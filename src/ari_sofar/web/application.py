@@ -98,8 +98,11 @@ class MonitorRuntime:
         try:
             run_worker(device, self.transport_factory, self.catalogues[device.id],
                        store, cycles=self.cycles, stop_event=self.stop, report=report,
-                       metadata_job=MetadataDiscovery(self.metadata_catalogues[device.id],
-                           device.metadata_interval_s) if device.id in self.metadata_catalogues else None)
+                       metadata_job=MetadataDiscovery(
+                           self.metadata_catalogues[device.id],
+                           device.metadata_interval_s,
+                           include_bms=device.bms_discovery)
+                       if device.id in self.metadata_catalogues else None)
         finally:
             store.close()
 
@@ -218,7 +221,8 @@ def main(argv=None):
                 if device.metadata_catalogue:
                     path = Path(args.config).parent / device.metadata_catalogue
                     candidate = load_auxiliary(path)
-                    MetadataDiscovery(candidate, device.metadata_interval_s)
+                    MetadataDiscovery(candidate, device.metadata_interval_s,
+                                      include_bms=device.bms_discovery)
                     metadata_catalogues[device.id] = candidate
             except (OSError, ValueError, KeyError) as exc:
                 print(f"{device.id}: configuration error: {exc}", flush=True)

@@ -13,15 +13,28 @@ from ari_sofar.catalogue import load_catalogue
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = (
     ("live", ROOT / "registers/sofar_hyd_g3.toml"),
-    ("auxiliary", ROOT / "registers/sofar_g3_aux_122_candidate3.toml"),
+    ("auxiliary", ROOT / "registers/sofar_g3_aux_122_candidate4.toml"),
     ("bms_research", ROOT / "registers/sofar_bts_9000_research.toml"),
 )
 
 
 def mask_for(address):
     base = address & ~0x3f
-    return f"0x{base:04X} mask, per-device bit(s); " + (
-        "acquired in live block" if base == 0x0480 else "not acquired in live block")
+    return f"0x{base:04X} mask, per-device bit(s)"
+
+
+REVIEWED_METADATA = {
+    "general_capability_mask", "modbus_protocol_version",
+    "system_info_capability_mask", "inverter_serial_14", "hardware_version",
+    "communication_chip_firmware", "dsp_master_firmware", "dsp_slave_firmware",
+    "internal_measurement_mask", "inverter_rated_power",
+    "bms_system_mask", "bms_manufacturer", "bms_version", "bms_cell_type",
+    "bms_pack_layout", "bms_alarms", "battery_block_mask",
+    "battery_cycle_count", "battery_totals_mask", "battery_power_total_raw",
+    "battery_capacity_total", "battery_soh_total", "battery_string_count",
+    "bms_pack_mask", "bms_served_pack", "bms_pack_remaining_ah",
+    "bms_pack_full_ah", "bms_pack_cycles",
+}
 
 
 def rows():
@@ -47,8 +60,9 @@ def rows():
                                           ", ".join(catalogue.compatible_firmware)),
                 "capability_mask": (mask_for(address) if address >= 0x40 else "unknown"),
                 "implementation_status": ("already implemented · live acquisition" if kind == "live"
-                                          else "reviewed optional identity acquisition" if
-                                          definition.id in IDENTITY else "documented candidate"),
+                                          else "reviewed optional metadata acquisition" if
+                                          definition.id in REVIEWED_METADATA else
+                                          "documented candidate"),
                 "physical_read_verification": ("consult per-device private evidence; not assumed"
                                                if kind != "bms_research" else "not read"),
                 "semantic_validation": getattr(definition, "semantic_status",
@@ -56,13 +70,6 @@ def rows():
                 "catalogue": f"{catalogue.id}@{catalogue.version}",
             }
 
-
-IDENTITY = {
-    "general_capability_mask", "modbus_protocol_version", "system_info_capability_mask",
-    "inverter_serial_14", "hardware_version", "communication_chip_firmware",
-    "dsp_master_firmware", "dsp_slave_firmware", "internal_measurement_mask",
-    "inverter_rated_power",
-}
 
 if __name__ == "__main__":
     writer = csv.DictWriter(sys.stdout, fieldnames=list(next(rows())))

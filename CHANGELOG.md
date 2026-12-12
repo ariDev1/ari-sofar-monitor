@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 — physical BMS discovery, battery metadata and capacity provenance
+- Add an opt-in, mask-gated BMS/battery metadata path to the existing per-device electrical worker: one reviewed FC03 request per completed cycle, no writes, no selectors, no second connection. A failed or silent BMS mask is not retried every interval.
+- Add an additive candidate4 auxiliary catalogue (BMS `0x9000`, module string, version, cell type, pack layout, alarms; battery block/cycle/totals) and extend the reviewed allowlist without changing stored evidence.
+- **Physically read on both inverters:** BMS mask, module string `BTS 5K`, BMS version, cell type, pack layout `0x0201`, alarm words, battery block mask, cycle count, battery totals mask and total SOC/SOH. All reviewed mask-supported items answered; `0x066A` was mask-declared unsupported and not requested.
+- Derive a **calculated documented-candidate** nominal capacity of 10.24 kWh (2 × BTS 5K × 5.12 kWh datasheet value), separate from the optional configured reference and from usable energy. No instantaneous voltage or SOC is used.
+- Preserve original words for every BMS/battery read with catalogue/decoder identity, timestamps, latency and unresolved encodings. Bit 28 of the device_1 alarm word is not interpreted; zero is not reported as alarm-free.
+- Correct the mathematical documentation: PF = P/S is undefined only at S = 0 (at P = 0 it is 0); N is unsigned non-active magnitude; √(P²+Q²) is a P/Q vector magnitude, not automatically RMS apparent power. Keep public API identifiers and label the calculated quantity explicitly.
+- Add independent capability-mask vectors and document the observed mask/register contradictions; keep mask-unsupported rows suppressed but expose their original word. No mask bit or stored word is rewritten.
+- Populate the existing Device details and Battery information disclosures with equipment-reported BMS/battery values and the capacity derivation; keep the accepted layout. Battery history now hides irrelevant phase selectors and names battery samples as Battery rather than Total.
+- Accept trailing NUL padding in ASCII definitions only; embedded non-printable bytes still stay unresolved. Config gains optional `bms_discovery`; `installation_description` remains preferred over the deprecated `experimental_configuration` alias.
+- Emonio comparison remains an optional, separate development procedure. The runtime has no Emonio dependency and never substitutes external values for SOFAR measurements.
+- Regression: see the release report. Physical acquisition is limited to the operator-authorized sequence; no per-pack cell data, selector write or independent electrical validation is claimed.
+
 ## 0.3.9 — reactive power investigation and stored-evidence coverage
 - Investigate every requested Q, PF and reported-S register on both inverters from the **already stored** read-only evidence: acquisition inclusion, samples, original words, signed range, distinct values, zero frequency, time variation, mask status, decoder/storage status and viewer visibility. No new acquisition session, request, selector or write is started.
 - Confirm that per-phase Q, PCC Q, reported apparent power and per-phase PF return the original word `0x0000` in every sample and are declared unsupported by each device's static AC capability mask; this is a device/firmware exposure limit, not a decoding, storage or API defect. Only device_1 total inverter Q (`0x0486`) is exposed (7 distinct signed values, 10 var resolution).

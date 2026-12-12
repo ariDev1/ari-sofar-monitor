@@ -134,6 +134,7 @@ function updateControls() {
   controls.replaceChildren();
   const available = seriesFor(state.group, state.location, state.field, state.available);
   for (const phase of PHASES) {
+    if (state.group === "battery" && phase !== "total") continue;
     const check = document.createElement("input");
     check.type = "checkbox"; check.checked = state.visible.has(phase);
     check.disabled = !available.some(s => s.phase === phase);
@@ -376,16 +377,25 @@ export async function select(item, pin = true) {
     if (color) { span.style.color = color; span.classList.add("sample-marker"); }
     summary.append(span);
   };
+  const domainName = state.group === "battery" ? "Battery" :
+    state.group === "pv" ? "DC input" : "AC";
+  const phaseName = phase => state.group === "battery" ? "Battery" :
+    state.group === "pv" ? {l1: "PV1", l2: "PV2", l3: "—", total: "Total"}[phase] :
+      phase.toUpperCase();
   add("Timestamp (UTC)", pinned.response_received_at);
-  add("Measurement", `${pinned.phase.toUpperCase()} ${state.field}(t) · ${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`);
+  add("Measurement", `${domainName} · ${phaseName(pinned.phase)} ${state.field}(t) · ${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`);
   for (const phase of PHASES) {
+    if (state.group === "battery" && phase !== "total") continue;
+    if (phaseName(phase) === "—") continue;
     const channel = channelFor(state.group, state.location, state.field, phase);
     const row = byName.get(channel);
     const value = channel === pinned.series_id && pinned.calculated ? pinned : row;
-    add(phase.toUpperCase(), value ? `${formatValue(value.value, channel, value.unit)} ${value.unit}` : "—",
+    add(phaseName(phase), value ? `${formatValue(value.value, channel, value.unit)} ${value.unit}` : "—",
       COLORS[phase]);
   }
-  add("Measurement point", pinned.location || "Historical definition unavailable");
+  add("Measurement point", state.group === "battery" ? "Battery (inverter-reported)" :
+    state.group === "pv" ? "DC input (inverter-reported)" :
+    pinned.location || "Historical definition unavailable");
   add("Data acquisition", exact.communication_outcome);
   const details = element("sample-details"); details.replaceChildren();
   const values = {

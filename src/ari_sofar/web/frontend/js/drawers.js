@@ -61,6 +61,17 @@ const identityLabels = {
   system_info_capability_mask: "Identity capability mask",
   internal_measurement_mask: "Internal measurement mask",
 };
+const batteryLabels = {
+  bms_manufacturer: "BMS manufacturer",
+  bms_version: "BMS version · raw",
+  bms_cell_type: "Cell type · raw",
+  bms_pack_layout: "Pack layout · raw (high byte groups, low byte packs)",
+  bms_alarms: "BMS alarm words",
+  battery_cycle_count: "Charge cycles · inverter",
+  battery_capacity_total: "Total SOC · inverter",
+  battery_soh_total: "Total SOH · inverter",
+  battery_string_count: "Battery strings reported",
+};
 const auxText = block => !block ? "Not acquired" :
   block.outcome !== "success" ? block.outcome.toUpperCase() :
   block.decode_outcome !== "success" ? `Decode ${block.decode_outcome}` :
@@ -236,6 +247,21 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     const observed = card("Inverter observations · awaiting independent validation", acquired);
     observed.classList.add("acquired-identity");
     body(name).append(observed);
+    const battery = {};
+    for (const [key, label] of Object.entries(batteryLabels)) {
+      const observation = values[key];
+      battery[label] = observation ?
+        `${observation.value}${observation.unit ? ` ${observation.unit}` : ""} · ${observation.stale ? "older observation" : "previous observation"} · definition not independently validated · ${observation.observed_at} · 0x${observation.register.toString(16).toUpperCase()}` :
+        "Not acquired";
+    }
+    const capacity = currentDevice?.battery_capacity_inferred;
+    battery["Nominal energy · calculated candidate"] = capacity ?
+      `${capacity.nominal_kwh} kWh · ${capacity.derivation} · ${capacity.validation_status}` :
+      "Not established from a validated register";
+    battery["Usable energy"] = "Not established";
+    const batteryObserved = card("Battery observations · equipment-reported candidates", battery);
+    batteryObserved.classList.add("acquired-identity");
+    body(name).append(batteryObserved);
     const listing = await auxiliarySnapshots(deviceId);
     if (version !== generation) return;
     if (!listing.snapshots.length) {
@@ -245,7 +271,7 @@ async function loadDrawer(name, deviceId, cycleId, version) {
       listing.snapshots[0];
     const latest = await auxiliarySnapshot(deviceId, identitySnapshot.snapshot_id);
     if (version !== generation) return;
-    for (const block of latest.blocks.filter(b => /firmware|protocol_version|rated_power|hardware_version/.test(
+    for (const block of latest.blocks.filter(b => /firmware|protocol_version|rated_power|hardware_version|^bms_|^battery_(cycle_count|capacity_total|soh_total|string_count)$/.test(
       b.parameter_id))) {
       const section = auxEvidence(block, latest.snapshot);
       section.classList.add("acquired-identity");

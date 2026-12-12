@@ -92,11 +92,13 @@ def decode_auxiliary(definition: AuxiliaryDefinition, words: tuple[int, ...] | l
         raise ValueError("Missing or invalid original words")
     if definition.data_type == "ASCII":
         raw = bytes(byte for word in words for byte in (word >> 8, word & 255))
-        # Strict decoding avoids fabricating a plausible firmware version.
-        value = raw.decode("ascii")
-        if any(byte < 32 or byte > 126 for byte in raw):
+        # Only trailing NUL padding is stripped; embedded or short non-printable
+        # content still fails so no plausible string is fabricated.
+        trimmed = raw.rstrip(b"\x00")
+        if not trimmed or any(byte < 32 or byte > 126 for byte in trimmed):
             raise ValueError("Non-printable ASCII: raw words retained, version unresolved")
-        return {"value": value, "interpretation": None, "status": "documented_unverified"}
+        return {"value": trimmed.decode("ascii"), "interpretation": None,
+                "status": "documented_unverified"}
     if definition.data_type == "VERSION4":
         # Stage character is the low byte of first word; its high byte is a
         # documented prefix and remains in the raw block, not silently merged.

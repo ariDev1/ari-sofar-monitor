@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 
 from aiohttp import web
+from ari_sofar.battery import inferred_nominal_capacity
 from .capability import ac_capability
 from .keys import RUNTIME
 
@@ -59,6 +60,13 @@ async def _query(request, method, *args):
     return await asyncio.to_thread(getattr(_runtime(request).queries, method), *args)
 
 
+def _battery_capacity_inference(discovery):
+    values = discovery.get("values", {})
+    manufacturer = values.get("bms_manufacturer", {}).get("value")
+    layout = values.get("bms_pack_layout", {}).get("value")
+    return inferred_nominal_capacity(manufacturer, layout)
+
+
 def _metadata(device, discovery=None):
     # Do not expose logger or inverter serials in the browser or exported fixtures.
     discovery = discovery or {"values": {}, "last_attempt_at": None,
@@ -74,6 +82,7 @@ def _metadata(device, discovery=None):
             "battery_capacity_kwh": device.battery_capacity_kwh,
             "battery_capacity_source": ("configured_reference" if device.battery_capacity_kwh is not None
                                         else None),
+            "battery_capacity_inferred": _battery_capacity_inference(discovery),
             "installation_description": (device.installation_description or
                                          device.experimental_configuration),
             "discovery": discovery,

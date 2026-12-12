@@ -12,7 +12,7 @@ from .acquisition import _serialized_channel, acquire_cycle
 from .auxiliary import decode_auxiliary, mask_supports
 from .measurements import BlockResult
 
-AUX_DECODER = "ari-sofar-aux/0.3.0-candidate3"
+AUX_DECODER = "ari-sofar-aux/0.4.0"
 # Explicit reviewed allowlist; never infer a physical read list from a TOML file.
 REVIEWED = ("config_basic_mask", "unbalanced_support", "parallel_control",
             "config_battery_mask", "pcc_measurement_source_mode",
@@ -27,8 +27,39 @@ REVIEWED = ("config_basic_mask", "unbalanced_support", "parallel_control",
             "export_limitation_mode", "export_power_limit",
             "power_control_flags", "active_export_limit", "active_import_limit",
             "reactive_power_setpoint", "power_factor_setpoint",
-            "battery_depth_of_discharge", "battery_end_of_discharge")
+            "battery_depth_of_discharge", "battery_end_of_discharge",
+            "bms_system_mask", "bms_manufacturer", "bms_version",
+            "bms_cell_type", "bms_pack_layout", "bms_alarms",
+            "battery_block_mask", "battery_cycle_count",
+            "battery_totals_mask", "battery_power_total_raw",
+            "battery_capacity_total", "battery_soh_total",
+            "battery_string_count", "bms_pack_mask", "bms_served_pack",
+            "bms_pack_remaining_ah", "bms_pack_full_ah", "bms_pack_cycles")
+# BMS and battery-metadata items are requested only after their own mask answered.
+BATTERY_READS = ("battery_block_mask", "battery_cycle_count",
+                 "battery_totals_mask", "battery_power_total_raw",
+                 "battery_capacity_total", "battery_soh_total",
+                 "battery_string_count")
+BMS_READS = ("bms_system_mask", "bms_manufacturer", "bms_version",
+             "bms_cell_type", "bms_pack_layout", "bms_alarms") + BATTERY_READS
+# Pack block: read-only, tied to the pack the tower currently serves (no selector write).
+PACK_READS = ("bms_pack_mask", "bms_served_pack", "bms_pack_remaining_ah",
+              "bms_pack_full_ah", "bms_pack_cycles")
 MASK_FOR = {
+    "bms_manufacturer": "bms_system_mask",
+    "bms_version": "bms_system_mask",
+    "bms_cell_type": "bms_system_mask",
+    "bms_pack_layout": "bms_system_mask",
+    "bms_alarms": "bms_system_mask",
+    "battery_cycle_count": "battery_block_mask",
+    "battery_power_total_raw": "battery_totals_mask",
+    "battery_capacity_total": "battery_totals_mask",
+    "battery_soh_total": "battery_totals_mask",
+    "battery_string_count": "battery_totals_mask",
+    "bms_served_pack": "bms_pack_mask",
+    "bms_pack_remaining_ah": "bms_pack_mask",
+    "bms_pack_full_ah": "bms_pack_mask",
+    "bms_pack_cycles": "bms_pack_mask",
     "export_limitation_mode": "config_basic_mask",
     "export_power_limit": "config_basic_mask",
     "battery_depth_of_discharge": "config_battery_mask",

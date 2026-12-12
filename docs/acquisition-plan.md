@@ -1,9 +1,11 @@
-# Prioritized, bounded acquisition plan (v0.3.9)
+# Prioritized, bounded acquisition plan (v0.4.0)
 
-Everything below is **proposed**, read-only (FC03 only) and requires explicit
-site authorization. Nothing on this page has been executed as part of v0.3.9.
-No register write, selector write, schedule/page selector, reset-on-read
-register or unrestricted scan is proposed.
+Everything below is read-only (FC03 only). Priority 1 and the reviewed portions
+of priority 2 were **executed on 2026-12-12** with operator-authorized, exclusive
+logger ownership; results are in [battery and BMS coverage](battery-bms-coverage.md).
+Later priorities remain proposed. No register write, selector write,
+schedule/page selector, reset-on-read register or unrestricted scan is proposed
+or was performed.
 
 ## Rules that apply to every step
 
@@ -32,7 +34,7 @@ register or unrestricted scan is proposed.
 * Keep the private per-register analysis
   (`scripts/analyze_ac_evidence.py`) available for re-running on demand.
 
-## Priority 1 — BMS mask (the only new BMS request worth doing first)
+## Priority 1 — BMS mask — **executed**
 
 | Item | Value |
 |---|---|
@@ -40,44 +42,51 @@ register or unrestricted scan is proposed.
 | Count | 4 (U64 mask) |
 | Protocol | Modbus function code 03 |
 | Document | SOFAR Modbus Protocol – General (2021), page 28, "BMS system mask" |
-| Applicability evidence | None yet for either firmware build. The region is documented, the devices have never been asked. |
-| Per device | One request each, staged separately. |
-| Acceptance | A valid 4-word response with outcome `success`; the mask is stored raw. A Modbus exception is stored as an exception, not as "no battery". |
-| What it does **not** prove | That a BMS, a tower or particular packs are installed; that any downstream address is semantically valid. |
+| Result | Success on both devices; identical mask `0x000000010FFFFFFF` |
+| What it does **not** prove | Installed modules, capacity or semantic validity of downstream words |
 
-Only if `0x9000` responds successfully on a device, evaluate its mask bits for
-the next step. If it does not respond, stop the BMS branch for that device and
-report "documented, not exposed".
+## Priority 2 — BMS and battery metadata — **executed**
 
-## Priority 2 — BMS identity, gated per word
+One request per completed electrical cycle, mask-gated. All reviewed items
+succeeded on both devices; `0x066A` was mask-declared unsupported and not
+requested.
 
-For each device independently, and only for addresses the `0x9000` mask
-declares supported:
-
-| Parameter | Address | Count | Document | Constraint |
+| Parameter | Address | Count | Document | Result |
 |---|---|---|---|---|
-| Manufacturer words | `0x9007` | 4 | 2021 PDF p. 28 | ASCII encoding unverified; may be non-printable |
-| BMS version | `0x900B` | 1 | 2021 PDF p. 28 | Format undocumented; keep raw |
-| Cell type | `0x900C` | 1 | 2021 PDF p. 28 | Interpretation unverified |
-| Pack layout | `0x900D` | 1 | 2021 PDF p. 28 | High byte parallel, low byte series; not module count until validated |
-| BMS alarms | `0x9016` | 2 (`0x9016`/`0x9017`) | 2021 PDF p. 28 | Bit meanings unverified; never map unknown bits to "no alarm" |
+| Manufacturer words | `0x9007` | 4 | 2021 PDF p. 28 | `BTS 5K` on both (trailing NUL padding) |
+| BMS version | `0x900B` | 1 | 2021 PDF p. 28 | raw 10033 / 10012; encoding unresolved |
+| Cell type | `0x900C` | 1 | 2021 PDF p. 28 | raw 0 / 0; code table unresolved |
+| Pack layout | `0x900D` | 1 | 2021 PDF p. 28 | `0x0201` on both |
+| BMS alarms | `0x9016` | 2 | 2021 PDF p. 28 | device_1 bit 28 set, device_2 zero; meanings unresolved |
+| Battery block mask / cycle count | `0x0600` ×4 / `0x060A` | 4 / 1 | V1.22/HA-Solarman | mask success; cycles 0 / 64 |
+| Battery totals mask / totals | `0x0640` ×4, `0x0667–0x0669` | 4 / 3 | sofar-modbus battery.py | success; SOC/SOH agree with live block |
 
-Request at most one of these per completed electrical cycle, in the order
-listed, until each is read once. Then stop; no periodic polling of the BMS area
-until applicability is established.
+Alias note: `0x900D` high byte is the parallel-group count and the low byte the
+packs per group. It is not relabelled as a total module count without the
+documented derivation.
 
-## Priority 3 — device_2 internal mask, then rated power
+## Priority 3 — internal mask and rated power — **executed**
 
-device_2's `0x06C0` mask read was deferred for electrical priority, so its
-rated-power status is unknown.
+`0x06C0` was read on both devices. Both masks declare `0x06ED` unsupported, so
+**no rated-power request was made** on either device. Rated AC power therefore
+stays unavailable from the device, even though the model nameplate is known
+externally.
+
+## Priority 3b — BTS pack block (proposed, not executed)
+
+Read-only, **no selector write**:
 
 | Step | Address | Count | Document | Note |
 |---|---|---|---|---|
-| 3a | `0x06C0` | 4 | V1.22 sheet 3 row 224 | Mask only; no value request |
-| 3b | `0x06ED` | 1 | V1.22 sheet 3 row 242 | U16 ×0.1 kW; request only if the mask supports it |
+| 3b-i | `0x9040` | 4 | 2021 PDF p. 29 | Pack/realtime block mask |
+| 3b-ii | `0x9044` | 1 | sofar-modbus battery_pack.py | Which pack the tower currently serves |
+| 3b-iii | `0x9072` / `0x9073` | 1 / 1 | sofar-modbus | Remaining and full-charge Ah of the served pack |
+| 3b-iv | `0x9074` | 1 | sofar-modbus | Cycle count of the served pack |
 
-No rated-power request on device_1: its mask already declares `0x06ED`
-unsupported, so no request is made (mask skip).
+These identify one served pack, not all packs. They cannot produce a nominal
+kWh without a validated nominal voltage. Per-pack cell data still requires the
+`0x9020` selector write and remains excluded. A separate authorization is
+required.
 
 ## Priority 4 — not proposed
 

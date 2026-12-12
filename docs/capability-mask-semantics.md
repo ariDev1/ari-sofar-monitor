@@ -1,0 +1,77 @@
+# Capability-mask semantics (v0.4.0)
+
+The inverter answers every address in a bulk read, usually with zeros for
+registers it does not implement. Each 64-address block therefore opens with a
+four-register mask. The documented convention, implemented in
+`auxiliary.mask_supports` and `web.capability`, is: four 16-bit words, most
+significant word at the lowest address, bit *n* of the assembled 64-bit value
+means `block_base + n`.
+
+## What the mask is documented to mean
+
+* The 2021 protocol and the V1.22 workbook call these address masks and show
+  them as the declaration of what a block serves.
+* The independent Apache-2.0 `sofar-modbus` library states that an inverter
+  "answers a register it does not serve rather than refusing it, usually with
+  zeros but not always, so the mask is the only dependable statement of what a
+  model supports" (`masks.py`).
+* A mask is accepted as usable only when its own four self-bits (base+0..base+3)
+  are set; otherwise it is treated as unavailable, not as "nothing supported".
+
+## Observed behaviour
+
+| Observation | Evidence |
+|---|---|
+| One static mask per device | 17,247 / 16,353 `0x0480/62` blocks each had exactly one mask value |
+| Mask-supported AC registers return data | frequency, voltages, currents, active power, totals |
+| Mask-unsupported AC Q/PF/S registers return `0x0000` in every sample | per-phase Q, PCC Q, reported S, PF candidates |
+| Mask-unsupported `0x0486` on device_2 still returned nonzero words 10 times | stored evidence |
+| Mask-unsupported per-phase active power on device_2 returned changing words whose sum matches the total | ±20 W over >16,000 cycles |
+| Mask-unsupported `0x04BD` returns a constant nonzero word | `−1.000` / `−0.999` |
+| BMS mask supported `0x9007–0x9017` and all reads answered | v0.4.0 physical run |
+| Battery totals mask supported `0x0667–0x0669`; `0x066A` unsupported and skipped | v0.4.0 physical run |
+| `0x0668` agrees with the live battery SOC (`0x0608`) | 20 % / 88 % on the two devices |
+
+The BMS/battery masks behaved exactly as declared. The AC mask does not: on
+device_2 three active-power registers and occasionally total Q contradict it.
+
+## Hypotheses (none established)
+
+1. The mask describes physical measurement availability (channels fitted).
+2. It describes implemented register accessibility (firmware map).
+3. It describes a firmware feature set (e.g. per-phase reporting enabled).
+4. It describes application/display permissions rather than measurement.
+5. It depends on configuration (meter/PCC mode, phase regulation).
+6. It marks calibrated or validated channels rather than all available words.
+
+No document inspected distinguishes these. The contradiction is therefore an
+open research observation, not a decoder bug and not proof that the mask is
+wrong.
+
+## Current policy
+
+* Do not rewrite mask bits, stored words or decoded values.
+* A mask-unsupported row keeps its value suppressed in the viewer, but its
+  original word is exposed next to the declaration (`ac_capability.raw_word`).
+  A nonzero word against a zero bit is labelled "unresolved".
+* Mask-unsupported inputs are excluded from derived sums and calculated
+  P/S quantities. This withholds a calculation rather than inventing one; the
+  consequence for device_2 is that its reported per-phase active power does not
+  produce calculated PF/N/ΣP.
+* Physical independent validation (same-point comparison) is the only route
+  that could justify a different provisional policy. Until then, no automatic
+  inclusion is implemented.
+
+## Independent test vectors
+
+`tests/test_capability_mask.py` contains arithmetic vectors that do not depend
+on another implementation's test data:
+
+* low word `0x000F` supports exactly base+0…base+3;
+* `0x…0001` in the last word supports base+0, not base+48;
+* `0x8000…` supports base+63, not base+15;
+* a word in the second position supports the 32…47 group;
+* device-like masks mark known-good addresses supported and known-zero Q
+  addresses unsupported;
+* a declared-unsupported address with a nonzero original word is reported as
+  `supported: false` with `raw_word` preserved.

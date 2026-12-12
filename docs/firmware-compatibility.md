@@ -7,7 +7,7 @@ The SOFAR application observations supplied by the user show two distinct invert
 | `inverter_home` | HYD 10KTL-3PH | V120005 | 1.36 | Unknown for V1.22 definitions |
 | `inverter_lab` | HYD 8KTL-3PH | V112351 | 1.08 | Unknown for V1.22 definitions |
 
-The manufacturer-looking 2021 G3 protocol and V1.22 workbook are **documented candidates**, not firmware release notes. The [manufacturer download center](https://downloads.sofarsolar.eu/) has product/firmware materials, but no verified mapping from these protocol documents to both physical firmware builds or the Austrian safety profile has been established. Auxiliary candidate1/2/3 snapshots retain *unknown firmware applicability* despite successful local reads. Bounded FC03 reads of 0x0044 and the master/slave and communication-chip version blocks matched the user's previously reported protocol/DSP strings on both devices; the communication-chip value also matched those strings but is **not proof** of an ARM firmware identity. The historical live electrical catalogue `sofar_hyd_g3/0.1.0` is unchanged. Reject cross-revision physical-semantic comparison when interpretation or units diverge. Documented mask accessibility alone does not establish physical correctness.
+The manufacturer-looking 2021 G3 protocol and V1.22 workbook are **documented candidates**, not firmware release notes. The [manufacturer download center](https://downloads.sofarsolar.eu/) has product/firmware materials, but no verified mapping from these protocol documents to both physical firmware builds or the Austrian safety profile has been established. Auxiliary candidate1/2/3/4 snapshots retain *unknown firmware applicability* despite successful local reads; the BMS reads in candidate4 are read-verified for both builds but their encodings stay unresolved. Bounded FC03 reads of 0x0044 and the master/slave and communication-chip version blocks matched the user's previously reported protocol/DSP strings on both devices; the communication-chip value also matched those strings but is **not proof** of an ARM firmware identity. The historical live electrical catalogue `sofar_hyd_g3/0.1.0` is unchanged. Reject cross-revision physical-semantic comparison when interpretation or units diverge. Documented mask accessibility alone does not establish physical correctness.
 
 An application error when attempting to enable Unbalanced Support at home does **not** prove the current stored state, reveal the rejecting component, or prove firmware causation. Disabled Parallel Control is already satisfied as a reported prerequisite. No repeated operation, writes, firmware change, or physical setting change is proposed.
 
@@ -39,14 +39,17 @@ does not imply correctness.
 | `0x04BD` reported PF | Declared unsupported, constant `−1.000` | Declared unsupported, constant `−0.999` |
 | `0x0584–0x0589` PV | Read-verified | Read-verified |
 | `0x0604–0x0609` battery U/I/P/T/SOC/SOH | Read-verified, varying | Read-verified, varying |
-| `0x06C0` internal mask, `0x06CC` DC bus | Mask read; DC bus read-verified | Mask read was deferred for electrical priority; DC bus unresolved |
+| `0x0600` battery block mask, `0x060A` cycle count | Mask and count read-verified; mask supports `0x0600–0x0611`, count `0` | Mask read-verified; supports `0x0600–0x060A`, count `64` |
+| `0x0640` battery totals mask, `0x0667–0x0669` | Read-verified; totals mask identical to device_2 | Read-verified; `0x0668`/`0x0669` agree with live battery SOC/SOH |
+| `0x9000` BMS mask, `0x9007` module, `0x900B–0x900D`, `0x9016–0x9017` | Read-verified: `BTS 5K`, layout `0x0201`, one alarm bit set | Read-verified: `BTS 5K`, layout `0x0201`, alarms zero |
+| `0x06C0` internal mask, `0x06CC` DC bus | Mask read; DC bus read-verified | Mask read-verified; `0x06ED` is mask-declared unsupported (no request) |
 | `0x0680` energy mask, `0x068C–0x0698` daily counters | Read-verified | Read-verified |
 | `0x06ED` rated power | Unsupported by mask, not requested | Mask not acquired, not requested |
 | `0x1040` battery-config mask | Read-verified | Read-verified; same value as device_1 |
 | `0x104D/104E` battery DoD/EoD | Read-verified | Read-verified |
 | `0x1060` PCC sample source | Unsupported by mask, not requested | Unsupported by mask, not requested |
 | `0x1100–0x1110` remote control and energy mode | Read-verified | Read-verified |
-| BMS `0x9000` mask and candidates | Documented only, not authorized | Documented only, not authorized |
+| BMS pack block `0x9040+` | Documented candidate; multiplexed, not read | Documented candidate; multiplexed, not read |
 
 The two devices share identical general, system-information, energy-statistics,
 internal (device_1 measured), remote-control and battery-configuration masks.

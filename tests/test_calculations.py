@@ -3,8 +3,9 @@ import math
 import pytest
 from ari_sofar.calculations import (
     apparent_power_va, assess_signed_power_factor, integrate_signed_energy,
-    non_active_power_var, phase_power_sum, pv_interface_total_power,
-    signed_energy_kwh, signed_power_factor, total_power_difference,
+    non_active_power_var, phase_power_sum, pq_vector_magnitude,
+    pv_interface_total_power, signed_energy_kwh, signed_power_factor,
+    total_power_difference,
 )
 
 
@@ -90,12 +91,21 @@ def test_calculated_power_quantities_are_separate_and_signed():
                                  current_location="inverter L1")
     assert apparent == 460
     assert signed_power_factor(-100, apparent) == pytest.approx(-100 / 460)
+    # PF is undefined only at S = 0; at P = 0 with S > 0 it is exactly zero.
     assert signed_power_factor(1, 0) is None
+    assert signed_power_factor(0, apparent) == 0
+    assert assess_signed_power_factor(0, apparent).value == 0
     unusual = assess_signed_power_factor(12, 10)
     assert unusual.value == 1.2
     assert unusual.outside_unit_interval
     assert "co-located" in unusual.assumption
     assert pv_interface_total_power([10, 20]) == 30
+
+
+def test_pq_vector_magnitude_is_not_labelled_apparent_power():
+    assert pq_vector_magnitude(30, 40) == 50
+    assert pq_vector_magnitude(-30, -40) == 50
+    assert "vector magnitude" in pq_vector_magnitude.__doc__
 
 
 def test_apparent_power_rejects_mismatched_locations():

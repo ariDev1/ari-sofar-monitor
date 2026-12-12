@@ -60,6 +60,54 @@ function setRow(element, m) {
     m.capability_status === "unknown")));
   element.querySelector(".unit").textContent = m?.unit === "1" ? "" : m?.unit || "";
 }
+const batteryInformation = [
+  ["battery_cycle_count", "Charge cycles · inverter"],
+  ["battery_capacity_total", "Total SOC · inverter"],
+  ["battery_soh_total", "Total SOH · inverter"],
+  ["battery_string_count", "Battery strings reported"],
+  ["bms_manufacturer", "BMS manufacturer"],
+  ["bms_version", "BMS version · raw"],
+  ["bms_cell_type", "Cell type · raw"],
+  ["bms_pack_layout", "Pack layout · raw"],
+  ["bms_alarms", "BMS alarm words"],
+];
+export function renderBatteryInfo(target, device) {
+  if (!target) return;
+  target.replaceChildren();
+  const values = device?.discovery?.values || {};
+  for (const [key, label] of batteryInformation) {
+    const observation = values[key];
+    const row = document.createElement("div");
+    const name = document.createElement("span");
+    name.textContent = label;
+    const value = document.createElement("strong");
+    value.textContent = observation ?
+      `${observation.value}${observation.unit ? ` ${observation.unit}` : ""}${observation.stale ? " · older observation" : ""}` :
+      "Not acquired";
+    if (observation) value.title =
+      `${observation.observed_at} · 0x${observation.register.toString(16).toUpperCase()} · ${observation.validation_status} · ${observation.source}`;
+    row.append(name, value);
+    target.append(row);
+  }
+  const inferred = device?.battery_capacity_inferred;
+  if (inferred) {
+    const row = document.createElement("div");
+    const name = document.createElement("span");
+    name.textContent = "Nominal energy · calculated candidate";
+    const value = document.createElement("strong");
+    value.textContent = `${inferred.nominal_kwh} kWh`;
+    value.title = `${inferred.derivation} · ${inferred.limitations} · ${inferred.sources.join("; ")}`;
+    row.append(name, value);
+    target.append(row);
+  }
+  const note = document.createElement("p");
+  note.className = "muted";
+  note.textContent = (inferred ?
+    "Calculated from the equipment-reported module name and pack layout plus the manufacturer's per-module nominal energy; not a device-reported nominal-capacity register, and not usable capacity. " :
+    "Nominal and usable battery capacity in kWh: not established from a validated device register. ") +
+    "BMS values are equipment-reported candidates, not independently validated.";
+  target.append(note);
+}
 export function renderMeasurements(snapshot, device = null) {
   const map = byName(snapshot);
   const support = snapshot?.ac_capability;
@@ -129,9 +177,8 @@ export function renderMeasurements(snapshot, device = null) {
     details.className = "battery-details";
     const summary = document.createElement("summary");
     summary.textContent = "Battery information";
-    const info = document.createElement("p");
-    info.className = "muted";
-    info.textContent = "BMS identity, nominal and usable capacity: not acquired.";
+    const info = document.createElement("div");
+    info.className = "battery-info muted";
     details.append(summary, info);
     battery.append(details);
   }
@@ -141,6 +188,7 @@ export function renderMeasurements(snapshot, device = null) {
     ? {value: device.battery_capacity_kwh, unit: "kWh",
        semantic_status: "Locally configured reference, not measured",
        sign_status: "not_applicable"} : null);
+  renderBatteryInfo(battery.querySelector(".battery-info"), device);
   const derived = snapshot?.derived || {};
   const sums = document.getElementById("phase-sums");
   sums.replaceChildren();

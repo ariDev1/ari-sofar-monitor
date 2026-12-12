@@ -8,7 +8,8 @@ from pathlib import Path
 import sqlite3
 
 from ari_sofar.calculations import (apparent_power_va, non_active_power_var,
-                                    phase_power_sum, pv_interface_total_power,
+                                    phase_power_sum, pq_vector_magnitude,
+                                    pv_interface_total_power,
                                     signed_power_factor, integrate_signed_energy,
                                     total_power_difference)
 
@@ -167,12 +168,14 @@ def derived(measurements):
             evidence["inverter_active_power_total"]["block_id"] is not None and
             evidence["inverter_active_power_total"]["block_id"] ==
             evidence["inverter_reactive_power_total"]["block_id"]):
-        s_from_pq = math.hypot(p_total, q_total)
+        s_from_pq = pq_vector_magnitude(p_total, q_total)
         out["inverter_apparent_power_total_from_pq"] = {
             "value": s_from_pq, "unit": "VA",
+            "quantity": "pq_vector_magnitude",
             "sources": sources("inverter_active_power_total",
                                "inverter_reactive_power_total"),
-            "assumption": "hypot(P, Q) from same-block reported totals"}
+            "assumption": "sqrt(P^2+Q^2) from same-block reported totals; a P/Q "
+                          "vector magnitude, not automatically total RMS apparent power"}
         if (s_total is not None and
                 evidence["inverter_apparent_power_total_reported"]["block_id"] ==
                 evidence["inverter_active_power_total"]["block_id"]):
@@ -186,8 +189,8 @@ def derived(measurements):
                 "sources": sources("inverter_active_power_total",
                                    "inverter_reactive_power_total",
                                    "inverter_apparent_power_total_reported"),
-                "assumption": "Reported apparent power minus hypot(reported P, reported Q); "
-                              "no reconciliation"}
+                "assumption": "Reported apparent power minus the P/Q vector magnitude "
+                              "sqrt(P^2+Q^2); no reconciliation"}
     if ("pv1_power" in by_name and "pv2_power" in by_name and
             evidence["pv1_power"]["block_id"] is not None and
             evidence["pv1_power"]["block_id"] == evidence["pv2_power"]["block_id"]):
@@ -224,7 +227,10 @@ class EvidenceQueries:
                      "system_info_capability_mask", "hardware_version",
                      "communication_chip_firmware", "dsp_master_firmware",
                      "dsp_slave_firmware", "internal_measurement_mask",
-                     "inverter_rated_power")
+                     "inverter_rated_power", "bms_manufacturer", "bms_version",
+                     "bms_cell_type", "bms_pack_layout", "bms_alarms",
+                     "battery_cycle_count", "battery_power_total_raw",
+                     "battery_capacity_total", "battery_soh_total")
         with self.connect() as db:
             attempts = db.execute("""SELECT completed_at FROM auxiliary_snapshots
                 WHERE device_id=? AND kind='device_metadata'
