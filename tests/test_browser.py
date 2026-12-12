@@ -283,6 +283,58 @@ def test_browser_engineering_formatting_preserves_source_number(browser_service)
         browser.close()
 
 
+def test_browser_phase_groups_and_responsive_rows(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1920, "height": 1080})
+        page.goto(browser_service)
+        page.locator("[data-phase=l3] .phase-group").last.locator("[data-channel]").last.wait_for()
+        expected = [
+            ["ac_voltage", "inverter_current", "inverter_active_power",
+             "inverter_reactive_power", "inverter_power_factor"],
+            ["pcc_current", "pcc_active_power", "pcc_reactive_power",
+             "pcc_power_factor", "inverter_apparent_power",
+             "inverter_non_active_power", "inverter_calculated_pf"],
+        ]
+        for phase in ("l1", "l2", "l3"):
+            panel = page.locator(f"[data-phase={phase}]")
+            groups = panel.locator(".phase-group")
+            assert groups.count() == 2
+            assert [group.inner_text().splitlines()[0] for group in groups.all()] == [
+                "INVERTER", "PCC / CALCULATED"]
+            for group, prefixes in zip(groups.all(), expected):
+                ids = group.locator("[data-channel]").evaluate_all(
+                    "(rows) => rows.map(row => row.dataset.channel)")
+                assert ids == [f"{prefix}_{phase}_candidate" if prefix == "inverter_power_factor"
+                               else f"{prefix}_{phase}" for prefix in prefixes]
+            assert panel.locator(".derived").count() == 3
+            assert panel.locator("[data-channel=inverter_power_factor_"
+                                 f"{phase}_candidate] .label").inner_text() == "PF? INV"
+        assert page.locator("[data-phase=total] .phase-group").count() == 0
+        assert page.locator("[data-phase=l1] [data-channel=inverter_active_power_l1] strong").inner_text() == "-20"
+        for width, columns in ((1920, 2), (1366, 2), (390, 1), (320, 1)):
+            page.set_viewport_size({"width": width, "height": 1080})
+            geometry = page.locator("[data-phase=l1]").evaluate("""panel => {
+              const groups = [...panel.querySelectorAll('.phase-group')];
+              return {
+                columns: getComputedStyle(panel.querySelector('.measurement-table'))
+                  .gridTemplateColumns.split(' ').length,
+                contained: groups.every(group => {
+                  const card = panel.getBoundingClientRect();
+                  const bounds = group.getBoundingClientRect();
+                  return bounds.left >= card.left && bounds.right <= card.right;
+                }),
+                rowOverflow: [...panel.querySelectorAll('.measurement-row')].some(row =>
+                  row.scrollWidth > row.clientWidth + 1)
+              };
+            }""")
+            assert geometry == {"columns": columns, "contained": True,
+                                "rowOverflow": False}, (width, geometry)
+        page.close()
+        browser.close()
+
+
 def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
     """Chromium must load every module and render only valid measurement IDs."""
     playwright = pytest.importorskip("playwright.sync_api")

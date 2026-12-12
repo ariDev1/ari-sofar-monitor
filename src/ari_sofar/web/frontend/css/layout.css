@@ -57,6 +57,9 @@
   .utility-button { flex: 1; }
   .status-items { grid-template-columns: repeat(5, minmax(70px, 1fr)); }
 }
+@media (max-width: 1700px) {
+  .phase-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media (max-width: 1050px), (max-height: 760px) {
   .workstation { grid-template-rows: repeat(4, auto) minmax(400px, auto) auto; }
   .science-grid { grid-template-columns: 1fr; }
@@ -70,4 +73,7 @@
   .device-strip { flex-wrap: wrap; }
   .device-strip select { width: 100%; max-width: none; }
   .footer { flex-wrap: wrap; }
+}
+@media (max-width: 850px) {
+  .phase-grid { grid-template-columns: 1fr; }
 }

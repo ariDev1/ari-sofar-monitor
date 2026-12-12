@@ -1,9 +1,12 @@
 // SOFAR labels map to stable catalogue IDs, never to inferred flow directions.
 import {formatValue, signClass} from "./formatting.js";
-const rows = [
+const inverterRows = [
   ["U", "ac_voltage", "V"], ["I INV", "inverter_current", "A"],
   ["P INV", "inverter_active_power", "W"], ["Q INV", "inverter_reactive_power", "var"],
-  ["PF? INV", "inverter_power_factor", "1"], ["I PCC", "pcc_current", "A"],
+  ["PF? INV", "inverter_power_factor", "1"],
+];
+const pccRows = [
+  ["I PCC", "pcc_current", "A"],
   ["P PCC", "pcc_active_power", "W"], ["Q PCC", "pcc_reactive_power", "var"],
   ["PF PCC", "pcc_power_factor", "1"],
 ];
@@ -73,16 +76,28 @@ export function renderMeasurements(snapshot, device = null) {
           ["S PCC", "pcc_apparent_power_total_reported"]])
           table.append(createRow(label, channel));
       } else {
-        for (const [label, prefix] of rows) {
-          const suffix = prefix === "inverter_power_factor" ? `${phase}_candidate` : phase;
-          table.append(createRow(label, `${prefix}_${suffix}`));
-        }
-        for (const [label, key] of [["S INV*", `inverter_apparent_power_${phase}`],
-          ["N INV*", `inverter_non_active_power_${phase}`],
-          ["PF CALC*", `inverter_calculated_pf_${phase}`]]) {
-          const row = createRow(label, key);
-          row.classList.add("derived");
-          table.append(row);
+        for (const [heading, definitions] of [["Inverter", inverterRows],
+          ["PCC / Calculated", pccRows]]) {
+          const group = document.createElement("section");
+          group.className = "phase-group";
+          group.setAttribute("aria-label", heading);
+          const title = document.createElement("h3");
+          title.textContent = heading;
+          group.append(title);
+          for (const [label, prefix] of definitions) {
+            const suffix = prefix === "inverter_power_factor" ? `${phase}_candidate` : phase;
+            group.append(createRow(label, `${prefix}_${suffix}`));
+          }
+          if (heading === "PCC / Calculated") {
+            for (const [label, key] of [["S INV*", `inverter_apparent_power_${phase}`],
+              ["N INV*", `inverter_non_active_power_${phase}`],
+              ["PF CALC*", `inverter_calculated_pf_${phase}`]]) {
+              const row = createRow(label, key);
+              row.classList.add("derived");
+              group.append(row);
+            }
+          }
+          table.append(group);
         }
       }
     }
