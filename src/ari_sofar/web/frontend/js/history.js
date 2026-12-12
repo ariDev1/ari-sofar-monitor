@@ -18,6 +18,62 @@ const identity = item => `${item.device_id}/${item.cycle_id}/${item.block_id}/${
 const ordered = (a, b) => a.response_received_at.localeCompare(b.response_received_at) ||
   a.measurement_id - b.measurement_id || String(a.series_id || a.name).localeCompare(String(b.series_id || b.name));
 const element = id => document.getElementById(id);
+const utcLabel = value => value ? new Date(value).toLocaleString("en-GB", {
+  timeZone: "UTC", day: "2-digit", month: "2-digit", year: "numeric",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false}) + " UTC" : "—";
+export function energyDisplayUnit(results) {
+  const maximum = Math.max(0, ...results.flatMap(({energy}) =>
+    energy?.status === "calculated" ?
+      [energy.positive_kwh, energy.negative_kwh, energy.net_kwh].map(Math.abs) : []));
+  if (maximum > 0 && maximum < .000001) return {unit: "mWh", factor: 1e6};
+  if (maximum < 1) return {unit: "Wh", factor: 1000};
+  if (maximum < 1000) return {unit: "kWh", factor: 1};
+  return {unit: "MWh", factor: .001};
+}
+function renderEnergy(results) {
+  const target = element("energy-summary");
+  target.replaceChildren();
+  if (!results.length) { target.textContent = "No visible power series"; return; }
+  const {unit, factor} = energyDisplayUnit(results);
+  const table = document.createElement("table");
+  table.className = "energy-table";
+  const header = document.createElement("tr");
+  for (const [label, tooltip] of [
+    ["Series", "Each row uses its own stored measurement channel; Total is independently reported, not a phase sum"],
+    [`E+ (${unit})`, "Positive signed-energy contribution; no import/export direction is inferred"],
+    [`E− (${unit})`, "Negative signed-energy contribution; no import/export direction is inferred"],
+    [`Net (${unit})`, "Algebraic sum of positive and negative signed-energy contributions"],
+    ["Coverage", "Fraction of selected range covered by successful adjacent samples; leading/trailing gaps and failed intervals excluded, never extrapolated"],
+  ]) {
+    const th = document.createElement("th");
+    th.scope = "col"; th.textContent = label; th.title = tooltip;
+    header.append(th);
+  }
+  table.append(header);
+  for (const {phase, energy, error} of results) {
+    const tr = document.createElement("tr");
+    const name = document.createElement("td");
+    name.className = "energy-phase";
+    name.style.color = COLORS[phase];
+    name.textContent = state.group === "pv" ? {l1: "PV1", l2: "PV2", total: "Total"}[phase] :
+      state.group === "battery" ? "Battery" : phase === "total" ? "Total" : phase.toUpperCase();
+    name.title = `${energy?.channel || "Unavailable"} · values integrated from that channel's own stored samples`;
+    tr.append(name);
+    for (const key of ["positive_kwh", "negative_kwh", "net_kwh"]) {
+      const td = document.createElement("td");
+      td.textContent = energy?.status === "calculated" && energy[key] != null ?
+        Number((energy[key] * factor).toPrecision(4)).toString() : "—";
+      tr.append(td);
+    }
+    const coverage = document.createElement("td");
+    coverage.textContent = energy?.coverage_fraction != null ?
+      `${(energy.coverage_fraction * 100).toFixed(1)}%` : "—";
+    coverage.title = error || energy?.reason || energy?.status || "Unavailable";
+    tr.append(coverage);
+    table.append(tr);
+  }
+  target.append(table);
+}
 export const state = {
   deviceId: null, group: "ac", location: "inverter", field: "P",
   available: new Set(), series: [], samples: [], pages: new Map(), failures: new Map(),
@@ -26,13 +82,13 @@ export const state = {
   energyAt: 0, pollInterval: 1, partial: false, lastRefreshAt: 0,
 };
 function mode() {
-  const value = state.pinned ? `PINNED SAMPLE${state.paused ? " · PAUSED VIEW" : ""}` :
-    state.paused ? "PAUSED VIEW" : state.follow ? "LIVE FOLLOW" : "HISTORICAL VIEWPORT";
+  const value = state.pinned ? `Selected sample${state.paused ? " · Paused" : ""}` :
+    state.paused ? "Paused" : state.follow ? "Live" : "Historical";
   element("history-mode").textContent = value;
   element("inspector-state").textContent = state.pinned &&
     !state.samples.some(s => identity(s) === identity(state.selected)) ?
-    "PINNED · OUTSIDE VIEWPORT" : value;
-  element("history-pause").textContent = state.paused ? "RESUME VIEW" : "PAUSE VIEW";
+    "Selected · outside time range" : value;
+  element("history-pause").textContent = state.paused ? "Resume live" : "Pause";
 }
 function invalidate() {
   state.generation++;
@@ -55,7 +111,7 @@ export function resetHistory(deviceId, definitions = []) {
   element("history-location").value = state.location;
   element("sample-summary").textContent = "Select a stored point";
   element("sample-details").replaceChildren();
-  element("energy-meta").textContent = "ENERGY · SELECT P(t)";
+  element("energy-summary").textContent = "Select P(t)";
   updateControls();
   renderPlot();
 }
@@ -90,8 +146,9 @@ function updateControls() {
     const l = document.createElement("label");
     l.dataset.series = phase;
     l.append(check, document.createTextNode(
-      state.group === "pv" ? {l1: "PV1", l2: "PV2", l3: "—", total: "ΣIF"}[phase] :
-      state.group === "battery" ? (phase === "total" ? "BAT1" : "—") : phase.toUpperCase()));
+       state.group === "pv" ? {l1: "PV1", l2: "PV2", l3: "—", total: "Total*"}[phase] :
+       state.group === "battery" ? (phase === "total" ? "Battery" : "—") :
+         phase === "total" ? "Total" : phase.toUpperCase()));
     controls.append(l);
   }
   state.series = available;
@@ -111,6 +168,7 @@ function changeContext(change) {
   state.lastRefreshAt = 0;
   element("sample-summary").textContent = "Select a stored point";
   element("sample-details").replaceChildren();
+  element("energy-summary").textContent = state.field === "P" ? "Loading stored samples…" : "Select P(t)";
   updateControls();
   refreshHistory(true).catch(console.error);
 }
@@ -160,10 +218,11 @@ export async function refreshHistory(force = false) {
     state.partial = result.some(r => r.partial || r.failures?.truncated);
     state.end = endISO;
     const visible = state.samples.filter(s => state.visible.has(s.phase));
-    element("history-count").textContent =
-      `${visible.length} / ${state.partial ? "MORE AVAILABLE" : visible.length}`;
-    element("history-last").textContent = state.samples.at(-1)?.response_received_at || "—";
-    element("window-label").textContent = element("history-window").selectedOptions[0].textContent;
+    element("history-count").textContent = `${visible.length}${state.partial ? "+" : ""}`;
+    element("history-count").title = `${visible.length} individual stored points across visible series${state.partial ?
+      "; additional stored points outside this page" : ""}; not acquisition cycles`;
+    element("history-last").textContent = utcLabel(state.samples.at(-1)?.response_received_at);
+    element("history-last").title = state.samples.at(-1)?.response_received_at || "—";
     if (!state.pinned && state.follow && !state.paused && visible.length &&
         (!state.selected || identity(visible.at(-1)) !== identity(state.selected) ||
          !state.selectedEvidence))
@@ -179,7 +238,7 @@ export async function refreshHistory(force = false) {
 }
 async function refreshEnergy(force = false) {
   if (state.field !== "P" || !state.deviceId || !state.end) {
-    element("energy-meta").textContent = "ENERGY · SELECT P(t)";
+    element("energy-summary").textContent = "Select P(t)";
     return;
   }
   const generation = state.generation;
@@ -193,10 +252,7 @@ async function refreshEnergy(force = false) {
   }));
   if (generation !== state.generation) return;
   state.energyAt = Date.now();
-  element("energy-meta").textContent = results.map(({phase, energy, error}) =>
-    `${phase.toUpperCase()} ${error ? `ERROR ${error}` : energy?.status === "calculated" ?
-      `E+ ${energy.positive_kwh.toPrecision(4)} E− ${energy.negative_kwh.toPrecision(4)} NET ${energy.net_kwh.toPrecision(4)} kWh · ${(energy.coverage_fraction * 100).toFixed(1)}%` :
-      `NO COVERAGE · ${energy?.status || "UNAVAILABLE"}`}`).join(" | ") || "NO VISIBLE POWER SERIES";
+  renderEnergy(results);
 }
 export function renderPlot() {
   const svg = element("history-plot");
@@ -219,7 +275,7 @@ export function renderPlot() {
   if (manualMin !== "") minimum = Number(manualMin);
   if (manualMax !== "") maximum = Number(manualMax);
   if (!Number.isFinite(minimum) || !Number.isFinite(maximum) || minimum >= maximum) {
-    label(svg, 90, 130, "INVALID Y RANGE · MIN MUST BE LESS THAN MAX");
+    label(svg, 90, 130, "Invalid Y-axis range · minimum must be less than maximum");
     return;
   }
   const end = state.end ? Date.parse(state.end) : Date.now();
@@ -236,21 +292,23 @@ export function renderPlot() {
       class: v === 0 ? "chart-zero" : "chart-grid"}));
     label(svg, 55, y(v) - 3, formatValue(v, state.series[0]?.channel, unit), "end");
   }
-  if (minimum > 0 || maximum < 0) label(svg, 66, 39, "ZERO OUTSIDE VISIBLE RANGE");
+  if (minimum > 0 || maximum < 0) label(svg, 66, 39, "Zero outside visible range");
   label(svg, 62, 250, new Date(start).toISOString().slice(11, 19) + " UTC");
   label(svg, 742, 250, new Date(end).toISOString().slice(11, 19) + " UTC", "end");
-  element("chart-title").textContent = `${state.field}(t) · ${state.group.toUpperCase()} · ${
-    state.group === "ac" ? state.location.toUpperCase() : "INTERFACE"}`;
-  element("chart-scale").textContent = `${unit} · ${signed ? "SIGNED" : "OBSERVED"} · DISCRETE ONLY` +
-    (state.partial ? " · INCOMPLETE PAGE" : "") +
+  element("chart-title").textContent = `${state.field}(t) · ${
+    state.group === "ac" ? state.location === "pcc" ? "Grid (PCC)" : "Inverter AC" :
+      state.group === "pv" ? "DC input" : "Battery"}`;
+  element("chart-scale").textContent = `${unit} · ${signed ? "Signed" : "Observed"} · Discrete samples` +
+    (state.partial ? " · More samples available" : "") +
     (state.field === "PF" && values.some(v => Math.abs(v) > 1) ?
-      " · |PF| > 1 UNEXPECTED, PRESERVED" : "");
+      " · |PF| > 1 unexpected, unchanged" : "");
   const legend = element("history-legend"); legend.replaceChildren();
   let outside = 0;
   for (const s of state.series.filter(s => state.visible.has(s.phase))) {
     const segment = document.createElement("span");
     segment.style.color = COLORS[s.phase];
-    segment.textContent = `${s.phase.toUpperCase()}${s.channel.includes("calculated") ||
+    segment.textContent = `${state.group === "pv" ? {l1: "PV1", l2: "PV2", total: "Total"}[s.phase] :
+      state.group === "battery" ? "Battery" : s.phase.toUpperCase()}${s.channel.includes("calculated") ||
       s.channel.includes("combined") || s.channel === `inverter_apparent_power_${s.phase}` ||
       s.channel.includes("non_active_power") ? " *" : ""}`;
     segment.title = `${s.channel} · ${s.channel.includes("candidate") ? "provisional definition" : "exact stored channel"}`;
@@ -294,8 +352,8 @@ export function renderPlot() {
       previous = point;
     }
   }
-  if (outside) label(svg, 738, 36, `${outside} OUTSIDE Y RANGE · CLICK EDGE MARKERS`, "end", "history-outside");
-  if (!visible.length) label(svg, 90, 130, "NO STORED SAMPLES IN SELECTED WINDOW");
+  if (outside) label(svg, 738, 36, `${outside} outside Y-axis range · select edge points`, "end", "history-outside");
+  if (!visible.length) label(svg, 90, 130, "No stored samples in selected time range");
 }
 export async function select(item, pin = true) {
   if (!item) return;
@@ -318,8 +376,8 @@ export async function select(item, pin = true) {
     if (color) { span.style.color = color; span.classList.add("sample-marker"); }
     summary.append(span);
   };
-  add("RESPONSE UTC", pinned.response_received_at);
-  add("MEASUREMENT", `${pinned.phase.toUpperCase()} ${state.field}(t) · ${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`);
+  add("Timestamp (UTC)", pinned.response_received_at);
+  add("Measurement", `${pinned.phase.toUpperCase()} ${state.field}(t) · ${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`);
   for (const phase of PHASES) {
     const channel = channelFor(state.group, state.location, state.field, phase);
     const row = byName.get(channel);
@@ -327,29 +385,29 @@ export async function select(item, pin = true) {
     add(phase.toUpperCase(), value ? `${formatValue(value.value, channel, value.unit)} ${value.unit}` : "—",
       COLORS[phase]);
   }
-  add("LOCATION", pinned.location || "Historical definition unavailable");
-  add("ACQUISITION", exact.communication_outcome);
+  add("Measurement point", pinned.location || "Historical definition unavailable");
+  add("Data acquisition", exact.communication_outcome);
   const details = element("sample-details"); details.replaceChildren();
   const values = {
-    "MEASUREMENT ID": exact.measurement_id, DEVICE: exact.device_id, CYCLE: exact.cycle_id,
-    CAPABILITY: exact.capability_status || "unknown",
-    "SAME-CYCLE DERIVED": JSON.stringify(related.derived || {}),
-    "RAW BLOCK": exact.block_id, CHANNEL: pinned.series_id, "SERIES ID": identity(pinned),
-    "REGISTER": `0x${exact.raw_address.toString(16).toUpperCase()}`,
-    "ORIGINAL WORDS": JSON.stringify(exact.raw_words),
-    "ORIGINAL STORED VALUE": `${exact.value} ${exact.unit}`,
-    "SELECTED VALUE": `${pinned.value} ${pinned.unit}`,
-    DERIVATION: pinned.calculated ? JSON.stringify(pinned.derivation) : "Reported decoded measurement",
-    "SOURCE MEASUREMENTS": JSON.stringify(pinned.sources || [exact.measurement_id]),
-    "REQUEST UTC": exact.request_started_at, "RESPONSE UTC": exact.response_received_at,
-    "LATENCY MS": exact.communication_latency_ms,
-    CATALOGUE: `${exact.catalogue_id}@${exact.catalogue_version}`,
-    "HISTORICAL DEFINITION": pinned.definition_status,
-    "CATALOGUE COMPATIBILITY": exact.catalogue_compatibility_status,
-    DECODER: exact.decoder_version, COMMUNICATION: exact.communication_outcome,
-    DECODING: exact.decode_outcome, STORAGE: exact.storage_outcome,
-    SEMANTICS: exact.semantic_status, VALIDATION: exact.validation_status,
-    "SIGN STATUS": exact.sign_status,
+    "Measurement ID": exact.measurement_id, Device: exact.device_id, Cycle: exact.cycle_id,
+    Capability: exact.capability_status || "unknown",
+    "Same-cycle calculations": JSON.stringify(related.derived || {}),
+    "Raw block": exact.block_id, Channel: pinned.series_id, "Series ID": identity(pinned),
+    Register: `0x${exact.raw_address.toString(16).toUpperCase()}`,
+    "Original words": JSON.stringify(exact.raw_words),
+    "Original stored value": `${exact.value} ${exact.unit}`,
+    "Selected value": `${pinned.value} ${pinned.unit}`,
+    Derivation: pinned.calculated ? JSON.stringify(pinned.derivation) : "Reported decoded measurement",
+    "Source measurements": JSON.stringify(pinned.sources || [exact.measurement_id]),
+    "Request (UTC)": exact.request_started_at, "Timestamp (UTC)": exact.response_received_at,
+    "Acquisition time (ms)": exact.communication_latency_ms,
+    Catalogue: `${exact.catalogue_id}@${exact.catalogue_version}`,
+    "Historical definition": pinned.definition_status,
+    "Catalogue compatibility": exact.catalogue_compatibility_status,
+    Decoder: exact.decoder_version, Communication: exact.communication_outcome,
+    Decoding: exact.decode_outcome, Storage: exact.storage_outcome,
+    Semantics: exact.semantic_status, Validation: exact.validation_status,
+    "Sign status": exact.sign_status,
   };
   for (const [title, value] of Object.entries(values)) {
     const dt = document.createElement("dt"), dd = document.createElement("dd");

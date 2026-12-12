@@ -97,9 +97,10 @@ def test_browser_signed_samples_drawers_device_isolation_and_pause(browser_servi
         browser = tool.chromium.launch()
         page = browser.new_page(viewport={"width": 1366, "height": 768})
         errors = []
+        page.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(browser_service)
-        page.locator("#history-count").get_by_text("8 / 8").wait_for()
+        page.locator("#history-count").get_by_text("8", exact=True).wait_for()
         layout = page.evaluate("""() => {
           const panel = document.querySelector('.quadrant-panel');
           const plot = document.querySelector('#pq-plot').getBoundingClientRect();
@@ -119,6 +120,7 @@ def test_browser_signed_samples_drawers_device_isolation_and_pause(browser_servi
         assert layout["readoutBelowPlot"] and layout["readoutInsidePanel"], layout
         assert layout["olderInNav"], layout
         assert page.locator("[data-phase=l1] [data-channel=inverter_active_power_l1] strong").inner_text() == "-20"
+        page.locator("#history-plot circle[data-measurement-id]").nth(7).wait_for()
         assert page.locator("#history-plot circle[data-measurement-id]").count() == 8
         assert {page.locator("#history-plot circle[data-series]").nth(i).get_attribute("data-series")
                 for i in range(8)} == {
@@ -138,12 +140,12 @@ def test_browser_signed_samples_drawers_device_isolation_and_pause(browser_servi
         assert "provisional" in selected_before
         page.locator("[data-open=raw]").click()
         page.locator("[data-drawer=raw] .raw-table").first.wait_for()
-        assert page.locator("[data-drawer=raw] .raw-table").first.get_by_text("UNMAPPED").count() > 0
+        assert page.locator("[data-drawer=raw] .raw-table").first.get_by_text("Unmapped").count() > 0
         page.keyboard.press("Escape")
-        assert page.locator("#history-pause").inner_text() == "RESUME VIEW"
+        assert page.locator("#history-pause").inner_text() == "Resume live"
         page.locator("#device-select").select_option("synthetic_b")
         page.locator("[data-phase=l1] [data-channel=inverter_active_power_l1] strong").get_by_text("+20").wait_for()
-        assert "synthetic_b" in page.locator("#footer-cycle").inner_text()
+        assert "SYNTHETIC B" in page.locator("#footer-cycle").inner_text()
         assert not errors
         page.close()
         browser.close()
@@ -156,8 +158,8 @@ def test_browser_multiple_tabs_do_not_start_workers(browser_service):
         pages = [browser.new_page() for _ in range(2)]
         for page in pages:
             page.goto(browser_service)
-            page.locator("#stream-state").get_by_text("CONNECTED").wait_for()
-            assert page.locator("#acquisition-state").inner_text() == "NOT RUNNING"
+            page.locator("#stream-state").get_by_text("Connected").wait_for()
+            assert page.locator("#acquisition-state").inner_text() == "Not running"
         for page in pages:
             page.close()
         browser.close()
@@ -172,26 +174,26 @@ def test_browser_auxiliary_drawers_remain_read_only_without_snapshots(browser_se
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(browser_service)
         page.locator("[data-open=settings]").click()
-        page.locator("#settings-body").get_by_text("NOT A PHYSICAL REFRESH").wait_for()
+        page.locator("#settings-body").get_by_text("Stored snapshot status · no device request").wait_for()
         page.locator("#settings-compare").click()
         page.locator("[data-drawer=settings] .comparison-table").wait_for()
         page.locator("#settings-filter").select_option("different")
         page.locator("#settings-refresh").click()
         assert "SYNTHETICONLY1" not in page.locator("#settings-body").inner_text()
-        assert page.locator("#acquisition-state").inner_text() == "NOT RUNNING"
+        assert page.locator("#acquisition-state").inner_text() == "Not running"
         page.locator("[data-drawer=settings] [data-close]").click()
         page.locator("[data-open=energy-counters]").click()
-        page.locator("#energy-counters-body").get_by_text("NOT A PHYSICAL REFRESH").wait_for()
+        page.locator("#energy-counters-body").get_by_text("Stored snapshot status · no device request").wait_for()
         page.locator("#energy-refresh").click()
         increment = page.locator("#energy-counters-body .aux-increment").first
-        increment.get_by_text("COUNTER INTERVAL").wait_for()
+        increment.get_by_text("Counter interval").wait_for()
         text = increment.inner_text()
         assert "0.01" in text
         assert "observed_increment_semantics_unverified" in text
-        assert page.locator("#acquisition-state").inner_text() == "NOT RUNNING"
+        assert page.locator("#acquisition-state").inner_text() == "Not running"
         page.locator("[data-drawer=energy-counters] [data-close]").click()
         page.locator("[data-open=device]").click()
-        page.locator("#device-body").get_by_text("SERIAL EVIDENCE WITHHELD").wait_for()
+        page.locator("#device-body").get_by_text("Serial number withheld").wait_for()
         assert "SYNTHETICONLY1" not in page.locator("#device-body").inner_text()
         assert not errors
         page.close()
@@ -205,11 +207,12 @@ def test_browser_scientific_controls_formatting_and_stable_selection(browser_ser
         page = browser.new_page(viewport={"width": 1920, "height": 1080})
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
         page.goto(browser_service)
-        page.locator("#history-count").get_by_text("8 / 8").wait_for()
+        page.locator("#history-count").get_by_text("8", exact=True).wait_for()
         note = page.locator("#pq-legend .plot-note")
         note.wait_for()
-        assert "REPORTED P / Q" in note.inner_text()
+        assert "Reported P / Q" in note.inner_text()
         assert "raw words: [0]" in note.get_attribute("title")
         assert page.locator("[data-phase=l1] [data-channel=ac_voltage_l1] strong").inner_text() == "0.0"
         assert "positive" not in (page.locator(
@@ -219,13 +222,19 @@ def test_browser_scientific_controls_formatting_and_stable_selection(browser_ser
         assert page.locator("#history-plot circle[data-series=inverter_active_power_total]").count() == 2
         page.locator("#history-phases label[data-series=l2] input").check()
         page.locator("#history-plot circle[data-series=inverter_active_power_total]").last.click()
-        page.locator("#inspector-state").get_by_text("PINNED SAMPLE").wait_for()
+        page.locator("#inspector-state").get_by_text("Selected sample").wait_for()
         identity = page.locator("#sample-details").inner_text()
         page.evaluate("() => import('/static/js/history.js').then(m => m.refreshHistory())")
-        page.locator("#inspector-state").get_by_text("PINNED SAMPLE").wait_for()
+        page.locator("#inspector-state").get_by_text("Selected sample").wait_for()
         assert page.locator("#sample-details").inner_text() == identity
         page.locator("#history-older").click()
-        page.locator("#inspector-state").get_by_text("PINNED · OUTSIDE VIEWPORT").wait_for()
+        page.locator("#history-count").get_by_text("0", exact=True).wait_for(timeout=5000)
+        assert page.locator("#inspector-state").inner_text() == "Selected · outside time range", (
+            page.evaluate("""async () => {
+              const {state} = await import('/static/js/history.js');
+              return {pinned: state.pinned, selected: state.selected?.response_received_at,
+                count: state.samples.length, inspector: document.querySelector('#inspector-state').textContent};
+            }"""), errors)
         assert page.locator("#sample-details").inner_text() == identity
         page.locator("#history-live").click()
         page.locator("#history-plot circle[data-series=inverter_active_power_total]").first.wait_for()
@@ -246,11 +255,11 @@ def test_browser_scientific_controls_formatting_and_stable_selection(browser_ser
         page.locator("#history-group").select_option("battery")
         page.locator("#history-plot circle[data-series=battery1_power]").first.wait_for()
         page.locator("#history-live").click()
-        page.locator("#history-mode").get_by_text("LIVE FOLLOW").wait_for()
+        page.locator("#history-mode").get_by_text("Live").wait_for()
         page.locator("#history-pause").click()
-        page.locator("#history-mode").get_by_text("PAUSED VIEW").wait_for()
+        page.locator("#history-mode").get_by_text("Paused").wait_for()
         page.locator("#history-pause").click()
-        page.locator("#history-mode").get_by_text("LIVE FOLLOW").wait_for()
+        page.locator("#history-mode").get_by_text("Live").wait_for()
         assert not errors
         page.close()
         browser.close()
@@ -283,6 +292,68 @@ def test_browser_engineering_formatting_preserves_source_number(browser_service)
         browser.close()
 
 
+def test_browser_energy_units_and_independent_series(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 900})
+        page.goto(browser_service)
+        page.locator("#energy-summary .energy-table").wait_for()
+        rows = page.locator("#energy-summary .energy-table tr")
+        assert rows.count() == 5
+        assert rows.last.locator(".energy-phase").inner_text() == "Total"
+        assert rows.last.locator(".energy-phase").get_attribute("title").startswith(
+            "inverter_active_power_total")
+        assert page.locator("#energy-summary .energy-table th").nth(1).inner_text().endswith("(mWh)")
+        assert "individual stored points" in (page.locator("#history-count").get_attribute("title") or "")
+        units = page.evaluate("""async () => {
+          const {energyDisplayUnit} = await import('/static/js/history.js');
+          return [0, 0.0000002, 0.0005528, 2, 2000].map(value =>
+            energyDisplayUnit([{energy: {status: 'calculated',
+              positive_kwh: value, negative_kwh: -value, net_kwh: 0}}]).unit);
+        }""")
+        assert units == ["Wh", "mWh", "Wh", "kWh", "MWh"]
+        page.close()
+        browser.close()
+
+
+def test_browser_quadrant_equal_axes_and_stable_auto_range(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1920, "height": 1080})
+        page.goto(browser_service)
+        page.locator("#pq-plot .plot-tick").first.wait_for()
+        result = page.evaluate("""async () => {
+          const {renderQuadrant} = await import('/static/js/quadrant.js');
+          const original = await (await fetch('/api/v1/devices/synthetic_a/latest')).json();
+          const p = original.measurements.find(m => m.name === 'inverter_active_power_total');
+          const q = original.measurements.find(m => m.name === 'inverter_reactive_power_total');
+          const svg = document.querySelector('#pq-plot');
+          const ranges = [];
+          for (const value of [100, 105, 110]) {
+            p.value = value; q.value = 100;
+            renderQuadrant(original);
+            ranges.push([...svg.querySelectorAll('.plot-tick')].at(-2).textContent);
+          }
+          document.querySelector('#pq-scale').value = '200';
+          p.value = 100; q.value = 100;
+          renderQuadrant(original);
+          const end = svg.querySelector('.vector-endpoint');
+          const transform = svg.getScreenCTM();
+          const origin = new DOMPoint(215, 195).matrixTransform(transform);
+          const point = new DOMPoint(+end.getAttribute('cx'), +end.getAttribute('cy'))
+            .matrixTransform(transform);
+          return {ranges, dx: point.x - origin.x, dy: origin.y - point.y,
+            p: svg.querySelectorAll('.plot-tick').length};
+        }""")
+        assert len(set(result["ranges"])) == 1
+        assert abs(result["dx"] - result["dy"]) < 0.1
+        assert result["p"] >= 9
+        page.close()
+        browser.close()
+
+
 def test_browser_phase_groups_and_responsive_rows(browser_service):
     playwright = pytest.importorskip("playwright.sync_api")
     with playwright.sync_playwright() as tool:
@@ -293,16 +364,17 @@ def test_browser_phase_groups_and_responsive_rows(browser_service):
         expected = [
             ["ac_voltage", "inverter_current", "inverter_active_power",
              "inverter_reactive_power", "inverter_power_factor"],
+            ["inverter_apparent_power", "inverter_non_active_power",
+             "inverter_calculated_pf"],
             ["pcc_current", "pcc_active_power", "pcc_reactive_power",
-             "pcc_power_factor", "inverter_apparent_power",
-             "inverter_non_active_power", "inverter_calculated_pf"],
+             "pcc_power_factor"],
         ]
         for phase in ("l1", "l2", "l3"):
             panel = page.locator(f"[data-phase={phase}]")
             groups = panel.locator(".phase-group")
-            assert groups.count() == 2
+            assert groups.count() == 3
             assert [group.inner_text().splitlines()[0] for group in groups.all()] == [
-                "INVERTER", "PCC / CALCULATED"]
+                "INVERTER AC", "CALCULATED", "GRID (PCC)"]
             for group, prefixes in zip(groups.all(), expected):
                 ids = group.locator("[data-channel]").evaluate_all(
                     "(rows) => rows.map(row => row.dataset.channel)")
@@ -310,10 +382,15 @@ def test_browser_phase_groups_and_responsive_rows(browser_service):
                                else f"{prefix}_{phase}" for prefix in prefixes]
             assert panel.locator(".derived").count() == 3
             assert panel.locator("[data-channel=inverter_power_factor_"
-                                 f"{phase}_candidate] .label").inner_text() == "PF? INV"
-        assert page.locator("[data-phase=total] .phase-group").count() == 0
+                                 f"{phase}_candidate] .label").inner_text() == "PF"
+            assert panel.locator(".phase-column").count() == 2
+            assert panel.locator(".phase-column").first.locator(".derived").count() == 3
+            assert panel.locator(".phase-column").last.locator(".derived").count() == 0
+        assert page.locator("[data-phase=total] .phase-group").count() == 2
         assert page.locator("[data-phase=l1] [data-channel=inverter_active_power_l1] strong").inner_text() == "-20"
-        for width, columns in ((1920, 2), (1366, 2), (390, 1), (320, 1)):
+        for width, columns in ((1920, 2), (1600, 2), (1366, 2),
+                               (1280, 2), (1024, 2), (960, 2),
+                               (768, 2), (390, 1), (320, 1)):
             page.set_viewport_size({"width": width, "height": 1080})
             geometry = page.locator("[data-phase=l1]").evaluate("""panel => {
               const groups = [...panel.querySelectorAll('.phase-group')];
@@ -331,6 +408,67 @@ def test_browser_phase_groups_and_responsive_rows(browser_service):
             }""")
             assert geometry == {"columns": columns, "contained": True,
                                 "rowOverflow": False}, (width, geometry)
+            overflow = page.evaluate("""() => ({
+              document: document.documentElement.scrollWidth > innerWidth + 1,
+              rows: [...document.querySelectorAll('.measurement-row')].filter(row =>
+                row.scrollWidth > row.clientWidth + 1).map(row => row.dataset.channel),
+              controls: [...document.querySelectorAll('.history-controls button, .history-controls select')]
+                .filter(item => item.getBoundingClientRect().right > innerWidth + 1)
+                .map(item => item.id || item.textContent),
+              plotLabels: [...document.querySelectorAll('#pq-plot text')]
+                .filter(item => {
+                  const label = item.getBoundingClientRect();
+                  const plot = document.querySelector('#pq-plot').getBoundingClientRect();
+                  return label.left < plot.left - 1 || label.right > plot.right + 1 ||
+                    label.top < plot.top - 1 || label.bottom > plot.bottom + 1;
+                }).map(item => item.textContent),
+              offenders: [...document.querySelectorAll('body *')]
+                .filter(item => item.getBoundingClientRect().right > innerWidth + 1 &&
+                  getComputedStyle(item).position !== 'fixed')
+                .slice(0, 20).map(item => `${item.tagName}.${item.className?.baseVal || item.className}: ${item.getBoundingClientRect().right.toFixed(0)}/${item.getBoundingClientRect().width.toFixed(0)}`)
+            })""")
+            assert not any(overflow[key] for key in ("document", "rows", "controls", "plotLabels")), (
+                width, overflow)
+        assert page.locator("#pv-measurements .phase-group").count() == 2
+        assert page.locator("#pv-measurements .phase-group").first.locator("[data-channel]").evaluate_all(
+            "(rows) => rows.map(row => row.dataset.channel)") == [
+                "pv1_voltage", "pv1_current", "pv1_power"]
+        assert page.locator("#pv-measurements .phase-group").last.locator("[data-channel]").evaluate_all(
+            "(rows) => rows.map(row => row.dataset.channel)") == [
+                "pv2_voltage", "pv2_current", "pv2_power"]
+        assert page.locator("#pv-measurements [data-derived=pv] .label").inner_text() == "Total DC input power*"
+        assert page.locator("#battery-measurements .phase-group").count() == 2
+        assert page.locator("#battery-measurements [data-derived=capacity] .label").inner_text() == (
+            "Battery capacity · local reference")
+        assert "positive" not in (page.locator("#battery-measurements [data-derived=capacity] strong")
+                                  .get_attribute("class") or "")
+        capacity = page.evaluate("""async () => {
+          const {renderMeasurements} = await import('/static/js/measurements.js');
+          renderMeasurements(null, {battery_capacity_kwh: 10.24,
+            battery_capacity_source: 'structured_config'});
+          const value = document.querySelector('#battery-measurements [data-derived=capacity] strong');
+          return [value.textContent, value.className];
+        }""")
+        assert capacity == ["10.24", ""]
+        assert page.locator("[data-phase=total] [data-channel=inverter_reactive_power_total]").count() == 1
+        assert page.locator("#phase-sums").get_by_text("ΣQ INV*").count() == 1
+        assert page.locator("#phase-sums").get_by_text("ΣQ INV*").locator("strong").inner_text() == "—"
+        assert page.locator("#device-chips").get_by_text("SYNTHETIC A", exact=False).count() == 1
+        assert page.locator("#footer-cycle").inner_text().startswith("SYNTHETIC A · Received")
+        assert "synthetic-" not in page.locator("#footer-cycle").inner_text()
+        page.locator("[data-open=device]").click()
+        page.locator("#device-body .current-cycle dd").first.wait_for()
+        cycle_id = page.locator("#device-body .current-cycle dd").first.inner_text()
+        assert cycle_id and cycle_id not in page.locator("#footer-cycle").inner_text()
+        page.keyboard.press("Escape")
+        axis = page.evaluate("""() => {
+          const svg = document.querySelector('#pq-plot');
+          const grid = svg.querySelectorAll('.plot-grid');
+          const labels = [...svg.querySelectorAll('.plot-tick')].map(t => t.textContent);
+          return {grid: grid.length, labels, units: svg.textContent};
+        }""")
+        assert axis["grid"] == 8
+        assert "0" in axis["labels"] and "P (W)" in axis["units"] and "Q (var)" in axis["units"]
         page.close()
         browser.close()
 
@@ -349,7 +487,7 @@ def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
             (response.status, response.url)) if "/static/js/" in response.url
             and response.status >= 400 else None)
         page.goto(browser_service)
-        page.locator("#history-count").get_by_text("8 / 8").wait_for()
+        page.locator("#history-count").get_by_text("8", exact=True).wait_for()
         definitions = page.evaluate("""async () => {
           const r = await fetch('/api/v1/devices/synthetic_a/catalogue');
           return (await r.json()).definitions.map(d => d.id);
@@ -368,7 +506,7 @@ def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
                 assert f"pcc_power_factor_{phase}" in ids
                 reported = panel.locator(f"[data-channel=pcc_power_factor_{phase}]")
                 assert "derived" not in (reported.get_attribute("class") or "")
-                assert "PF PCC" in reported.inner_text()
+                assert reported.locator(".label").inner_text() == "PF"
             else:
                 assert "pcc_apparent_power_total_reported" in ids
                 assert "pcc_power_factor_total" not in ids
@@ -413,7 +551,7 @@ def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
         assert page.locator("#history-fields button[data-field=N]").is_disabled()
         assert page.locator("#history-phases label[data-series=l1] input").is_enabled()
         page.locator("[data-open=settings]").click()
-        page.locator("#settings-body").get_by_text("NOT A PHYSICAL REFRESH").wait_for()
+        page.locator("#settings-body").get_by_text("Stored snapshot status · no device request").wait_for()
         page.keyboard.press("Escape")
         for drawer, selector in (("device", "#device-body"),
                                  ("raw", "[data-drawer=raw] .raw-table"),
@@ -422,7 +560,7 @@ def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
             page.locator(selector).first.wait_for()
             page.keyboard.press("Escape")
         page.locator("#device-select").select_option("synthetic_b")
-        page.locator("#footer-cycle").get_by_text("synthetic_b", exact=False).wait_for()
+        page.locator("#footer-cycle").get_by_text("SYNTHETIC B", exact=False).wait_for()
         assert not errors, errors
         assert not console_errors, console_errors
         assert not module_failures, module_failures
@@ -439,7 +577,7 @@ def test_quadrant_visual_states(browser_service, viewport):
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(browser_service)
-        page.locator("#history-count").get_by_text("8 / 8").wait_for()
+        page.locator("#history-count").get_by_text("8", exact=True).wait_for()
         from pathlib import Path
         layout = page.evaluate("""() => {
           const panel = document.querySelector('.quadrant-panel');
@@ -454,7 +592,7 @@ def test_quadrant_visual_states(browser_service, viewport):
         page.screenshot(path=str(Path("/tmp/opencode") /
                                  f"sofar-synthetic-{viewport[0]}-full.png"),
                         full_page=True)
-        for scenario in ("positive", "negative_p", "negative_q", "zero",
+        for scenario in ("positive", "negative_p", "negative_q", "zero", "on_axis",
                          "unsupported", "missing", "pcc"):
             result = page.evaluate("""async scenario => {
               const {renderQuadrant} = await import('/static/js/quadrant.js');
@@ -465,7 +603,8 @@ def test_quadrant_visual_states(browser_service, viewport):
               const p = snapshot.measurements.find(m => m.name === `${location}_active_power_total`);
               const q = snapshot.measurements.find(m => m.name === `${location}_reactive_power_total`);
               if (p) p.value = scenario === 'negative_p' ? -120 : scenario === 'zero' ? 0 : 120;
-              if (q) q.value = scenario === 'negative_q' ? -75 : scenario === 'zero' ? 0 : 75;
+              if (q) q.value = scenario === 'negative_q' ? -75 :
+                scenario === 'zero' || scenario === 'on_axis' ? 0 : 75;
               if (scenario === 'missing')
                 snapshot.measurements = snapshot.measurements.filter(m => m !== p && m !== q);
               if (scenario === 'unsupported')
@@ -476,11 +615,11 @@ def test_quadrant_visual_states(browser_service, viewport):
                 vector: document.querySelectorAll('#pq-plot .vector').length,
                 active: document.querySelectorAll('#pq-plot .active-only').length,
                 quadrant: [...document.querySelectorAll('#pq-calculations span')]
-                  .find(row => row.querySelector('b')?.textContent === 'QUADRANT')
+                  .find(row => row.querySelector('b')?.textContent === 'Operating quadrant')
                   ?.querySelector('strong')?.textContent
               };
             }""", scenario)
-            if scenario in ("positive", "negative_p", "negative_q", "zero", "pcc"):
+            if scenario in ("positive", "negative_p", "negative_q", "zero", "on_axis", "pcc"):
                 assert result["vector"] == 1
             elif scenario == "unsupported":
                 assert result["vector"] == 0 and result["active"] == 1
@@ -488,7 +627,9 @@ def test_quadrant_visual_states(browser_service, viewport):
             else:
                 assert result["vector"] == result["active"] == 0
             if scenario == "zero":
-                assert result["quadrant"] == "—"
+                assert result["quadrant"] == "Origin"
+            if scenario == "on_axis":
+                assert result["quadrant"] == "P axis"
             if scenario == "positive":
                 page.locator("#pq-scale").fill("50")
                 scaled = page.evaluate("""async () => {
@@ -499,7 +640,7 @@ def test_quadrant_visual_states(browser_service, viewport):
                   renderQuadrant(snapshot);
                   return document.querySelector('#pq-plot').textContent;
                 }""")
-                assert "OUTSIDE DISPLAY SCALE" in scaled
+                assert "Outside axis range" in scaled
                 assert "+120 W" in page.locator("#pq-calculations").inner_text()
                 page.locator("#pq-scale").fill("")
             from pathlib import Path
@@ -515,7 +656,7 @@ def test_history_l3_negative_visible_without_changing_evidence(browser_service):
         browser = tool.chromium.launch()
         page = browser.new_page(viewport={"width": 1366, "height": 768})
         page.goto(browser_service)
-        page.locator("#history-count").get_by_text("8 / 8").wait_for()
+        page.locator("#history-count").get_by_text("8", exact=True).wait_for()
         values = page.evaluate("""async () => {
           const history = await import('/static/js/history.js');
           // Synthetic render-only case, never persisted or sent to the backend.

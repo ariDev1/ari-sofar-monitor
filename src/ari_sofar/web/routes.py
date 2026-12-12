@@ -59,26 +59,34 @@ async def _query(request, method, *args):
     return await asyncio.to_thread(getattr(_runtime(request).queries, method), *args)
 
 
-def _metadata(device):
+def _metadata(device, discovery=None):
     # Do not expose logger or inverter serials in the browser or exported fixtures.
-    import re
-    declared = re.search(r"\b(\d+(?:\.\d+)?)\s*kWh\s+battery\b",
-                         device.experimental_configuration, re.IGNORECASE)
-    capacity = (device.battery_capacity_kwh if device.battery_capacity_kwh is not None
-                else float(declared.group(1)) if declared else None)
+    discovery = discovery or {"values": {}, "last_attempt_at": None,
+                              "serial_observed": False, "serial_matches_config": None}
+    for entry in discovery["values"].values():
+        entry["stale"] = (datetime.now(timezone.utc) -
+                          datetime.fromisoformat(entry["observed_at"])).total_seconds() > (
+                              device.metadata_interval_s * 2)
     return {"id": device.id, "name": device.name, "model": device.model,
             "firmware": device.firmware, "transport": device.transport,
             "address": device.address, "port": device.port, "poll_interval": device.poll_interval,
             "enabled": device.enabled, "catalogue": device.catalogue,
-            "battery_capacity_kwh": capacity,
-            "battery_capacity_source": ("structured_config" if device.battery_capacity_kwh is not None
-                                        else "declared_experimental_configuration" if declared else None),
-            "experimental_configuration": device.experimental_configuration}
+            "battery_capacity_kwh": device.battery_capacity_kwh,
+            "battery_capacity_source": ("configured_reference" if device.battery_capacity_kwh is not None
+                                        else None),
+            "installation_description": (device.installation_description or
+                                         device.experimental_configuration),
+            "discovery": discovery,
+            "metadata_interval_s": device.metadata_interval_s}
 
 
 async def devices(request):
     runtime = _runtime(request)
-    return web.json_response({"devices": [_metadata(d) for d in runtime.settings.devices],
+    devices = [d for d in runtime.settings.devices]
+    discoveries = await asyncio.gather(*(
+        _query(request, "latest_metadata", d.id, d.inverter_serial) for d in devices))
+    return web.json_response({"devices": [_metadata(d, discovery) for d, discovery in
+                                          zip(devices, discoveries)],
                               "invalid_devices": list(runtime.settings.invalid_devices),
                               "workers": list(runtime.workers)})
 
@@ -281,6 +289,12 @@ async def auxiliary_snapshot(request):
                           request.match_info["snapshot_id"])
     if result is None:
         raise web.HTTPNotFound()
+    if result["snapshot"]["kind"] == "device_metadata":
+        for block in result["blocks"]:
+            if block["parameter_id"] == "inverter_serial_14":
+                block["raw_words"] = None
+                block["value"] = None
+                block["interpretation"] = None
     return web.json_response(result)
 
 

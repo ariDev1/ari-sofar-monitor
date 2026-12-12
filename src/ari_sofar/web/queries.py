@@ -38,19 +38,22 @@ def _block(row):
     return item
 
 
-def _annotate_ac_support(db, items):
+def _annotate_ac_support(db, items, all_ac=False):
     """Use only the original response block's mask, never the current mask."""
     from .capability import AC_MASK_ADDRESS, AC_MASK_WORDS
     from ari_sofar.auxiliary import mask_supports
 
-    q_items = [m for m in items if "_reactive_power_" in m["name"] and m["block_id"] is not None]
-    ids = list({m["block_id"] for m in q_items})
+    ac_items = [m for m in items if m["block_id"] is not None and
+                ("_reactive_power_" in m["name"] or all_ac and (
+                    m["name"].startswith(("ac_", "inverter_", "pcc_")) or
+                    m["name"] == "power_factor_total_reported"))]
+    ids = list({m["block_id"] for m in ac_items})
     if not ids:
         return
     blocks = {r["block_id"]: r for r in db.execute(
         f"SELECT block_id,start_address,raw_words_json FROM blocks "
         f"WHERE block_id IN ({','.join('?' for _ in ids)})", ids)}
-    for item in q_items:
+    for item in ac_items:
         block = blocks.get(item["block_id"])
         item["capability_status"] = "unknown"
         if not block or block["raw_words_json"] is None:
@@ -70,7 +73,10 @@ def _annotate_ac_support(db, items):
 
 def derived(measurements):
     """Only calculate explicitly co-located quantities; never reconcile measured totals."""
-    by_name = {m["name"]: m["value"] for m in measurements}
+    # Preserve unsupported decoded rows as evidence, but do not use them as
+    # physical inputs to derived quantities (including phase sums).
+    by_name = {m["name"]: m["value"] for m in measurements
+               if m.get("capability_status") != "unsupported"}
     evidence = {m["name"]: m for m in measurements}
     def sources(*names):
         return [{"measurement_id": evidence[name]["measurement_id"],
@@ -203,7 +209,54 @@ class EvidenceQueries:
             return [dict(row) for row in db.execute(
                 """SELECT * FROM auxiliary_snapshots WHERE device_id=?
                    ORDER BY started_at DESC,snapshot_id DESC LIMIT ?""",
-                (device_id, limit))]
+                 (device_id, limit))]
+
+    def latest_metadata(self, device_id, configured_serial=""):
+        """A last-successful summary; never return a serial or raw identifier."""
+        permitted = ("general_capability_mask", "modbus_protocol_version",
+                     "system_info_capability_mask", "hardware_version",
+                     "communication_chip_firmware", "dsp_master_firmware",
+                     "dsp_slave_firmware", "internal_measurement_mask",
+                     "inverter_rated_power")
+        with self.connect() as db:
+            attempts = db.execute("""SELECT completed_at FROM auxiliary_snapshots
+                WHERE device_id=? AND kind='device_metadata'
+                ORDER BY started_at DESC LIMIT 1""", (device_id,)).fetchone()
+            rows = db.execute("""SELECT b.parameter_id,b.start_address,b.response_received_at,
+                v.value_json,v.unit,v.semantic_status,v.definition_source,v.decoder_version,
+                s.catalogue_id,s.catalogue_version FROM auxiliary_blocks b
+                JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id
+                JOIN auxiliary_values v ON v.block_id=b.block_id
+                WHERE s.device_id=? AND s.kind='device_metadata'
+                AND s.discovery_status='completed' AND b.outcome='success'
+                AND b.decode_outcome='success'
+                ORDER BY b.response_received_at DESC,b.block_id DESC""", (device_id,)).fetchall()
+            values = {}
+            serial_observed = False
+            serial_matches = None
+            for row in rows:
+                name = row["parameter_id"]
+                if name == "inverter_serial_14":
+                    if not serial_observed:
+                        serial_observed = True
+                        if configured_serial and configured_serial not in ("Not configured", "Not verified"):
+                            serial_matches = json.loads(row["value_json"]) == configured_serial
+                    continue
+                if name not in permitted or name in values:
+                    continue
+                values[name] = {
+                    "value": json.loads(row["value_json"]), "unit": row["unit"],
+                    "source": "device_reported_provisional",
+                    "validation_status": row["semantic_status"],
+                    "observed_at": row["response_received_at"],
+                    "register": row["start_address"],
+                    "definition_source": row["definition_source"],
+                    "decoder_version": row["decoder_version"],
+                    "catalogue_id": row["catalogue_id"],
+                    "catalogue_version": row["catalogue_version"],
+                }
+            return {"values": values, "last_attempt_at": attempts[0] if attempts else None,
+                    "serial_observed": serial_observed, "serial_matches_config": serial_matches}
 
     def auxiliary_snapshot(self, device_id, snapshot_id):
         with self.connect() as db:
@@ -336,8 +389,10 @@ class EvidenceQueries:
             blocks = [_block(r) for r in db.execute(
                 "SELECT * FROM blocks WHERE device_id=? AND cycle_id=? ORDER BY block_id",
                 (device_id, cycle["cycle_id"]))]
+            calculation_inputs = [dict(m) for m in measurements]
+            _annotate_ac_support(db, calculation_inputs, all_ac=True)
             return {"device_id": device_id, "cycle": dict(cycle), "measurements": measurements,
-                    "blocks": blocks, "derived": derived(measurements)}
+                    "blocks": blocks, "derived": derived(calculation_inputs)}
 
     def history(self, device_id, name, start, end, limit, cursor=0):
         with self.connect() as db:
@@ -441,6 +496,9 @@ class EvidenceQueries:
                         catalogue_id, catalogue_version):
                     continue
                 groups.setdefault(item["block_id"], []).append(item)
+            if block_name == "ac":
+                _annotate_ac_support(db, [item for group in groups.values() for item in group],
+                                     all_ac=True)
             samples = []
             for block_id, at in selected:
                 measurements = groups.get(block_id, [])

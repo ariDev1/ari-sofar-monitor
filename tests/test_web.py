@@ -59,8 +59,9 @@ def test_historical_q_capability_uses_its_own_block_only(tmp_path):
 
 def test_configured_battery_capacity_is_device_specific():
     home = get_device(load_settings(ROOT / "config.example.toml"), "inverter_home")
-    assert _metadata(home)["battery_capacity_kwh"] == 10.24
+    assert _metadata(home)["battery_capacity_kwh"] is None
     assert _metadata(DEVICE)["battery_capacity_kwh"] is None
+    assert _metadata(home)["battery_capacity_source"] is None
 
 
 def test_backend_calculated_pf_preserves_unexpected_value_and_sources():
@@ -78,6 +79,45 @@ def test_backend_calculated_pf_preserves_unexpected_value_and_sources():
         for row in rows])
 
 
+def test_unsupported_phase_q_is_not_summed_or_used_for_consistency():
+    rows = [{"name": f"inverter_reactive_power_{phase}", "value": 0,
+             "measurement_id": index, "block_id": 7,
+             "response_received_at": "2026-01-01T00:00:00+00:00",
+             "capability_status": "unsupported" if phase == "l2" else "supported"}
+            for index, phase in enumerate(("l1", "l2", "l3"), start=1)]
+    rows.append({**rows[0], "name": "inverter_reactive_power_total",
+                 "measurement_id": 4, "value": 0, "capability_status": "supported"})
+    assert "inverter_reactive_phase_sum" not in derived(rows)
+    assert "inverter_reactive_difference" not in derived(rows)
+    assert "inverter_apparent_power_total_from_pq" not in derived(
+        [{**row, "capability_status": "unsupported"} if row["name"].endswith("_total")
+         else row for row in rows] + [{
+            "name": "inverter_active_power_total", "value": 10,
+            "measurement_id": 5, "block_id": 7,
+            "response_received_at": "2026-01-01T00:00:00+00:00"}])
+    supported = [{**row, "capability_status": "supported"} for row in rows]
+    assert derived(supported)["inverter_reactive_phase_sum"]["value"] == 0
+
+
+def test_latest_mask_excludes_other_unsupported_aggregate_inputs(tmp_path):
+    _, database = fixture(tmp_path)
+    queries = EvidenceQueries(database)
+    before = queries.latest(DEVICE.id)
+    assert "inverter_active_phase_sum" in before["derived"]
+    block_id = next(b["block_id"] for b in before["blocks"] if b["name"] == "ac")
+    with sqlite3.connect(database) as db:
+        words = json.loads(db.execute(
+            "SELECT raw_words_json FROM blocks WHERE block_id=?", (block_id,)).fetchone()[0])
+        words[:4] = [0, 0, 0, 0]
+        db.execute("UPDATE blocks SET raw_words_json=? WHERE block_id=?",
+                   (json.dumps(words), block_id))
+    after = queries.latest(DEVICE.id)
+    assert "inverter_active_phase_sum" not in after["derived"]
+    assert "inverter_apparent_power_l1" not in after["derived"]
+    original = next(m for m in after["measurements"] if m["name"] == "inverter_active_power_total")
+    assert original["value"] == -20 and original["raw_words"] == [65534]
+
+
 class EvidenceTransport:
     def __init__(self):
         self.calls = []
@@ -85,6 +125,11 @@ class EvidenceTransport:
         self.calls.append((address, count))
         words = [0] * count
         if address == 0x0480:
+            mask = (1 << 64) - 1
+            for definition in CAT.definitions:
+                if "_reactive_power_" in definition.id and 0 <= definition.address - address < 64:
+                    mask &= ~(1 << (definition.address - address))
+            words[:4] = [(mask >> shift) & 0xffff for shift in (48, 32, 16, 0)]
             words[5] = 0xfffe  # 0x0485 I16 total: -20 W; do not normalize.
             words[6] = 0       # 0x0486 measured Q=0, provisional semantics.
             words[15] = 0xfffd # 0x048F I16 inverter L1 P: -30 W.
@@ -118,9 +163,12 @@ def test_persisted_api_history_sample_raw_and_isolation(tmp_path):
             assert next(m for m in latest["measurements"] if m["name"] == "inverter_reactive_power_total")["value"] == 0
             assert latest["derived"]["inverter_active_phase_sum"]["value"] != signed["value"]
             assert latest["ac_capability"]["available"] is True
-            assert latest["ac_capability"]["raw_words"] == [0, 0, 0, 0]
+            assert latest["ac_capability"]["raw_words"] != [0, 0, 0, 0]
             assert next(r for r in latest["ac_capability"]["registers"]
                         if r["measurement_id"] == "inverter_reactive_power_l1")["supported"] is False
+            assert "inverter_reactive_phase_sum" not in latest["derived"]
+            assert "inverter_reactive_difference" not in latest["derived"]
+            assert "inverter_apparent_power_total_from_pq" not in latest["derived"]
             energy = await (await client.get(f"/api/v1/devices/{DEVICE.id}/energy",
                 params={"channel": "inverter_active_power_total",
                         "start": "2020-01-01T00:00:00Z",
@@ -514,7 +562,7 @@ def test_v4_copy_migration_adds_only_indexes(tmp_path):
     evidence = original.execute("SELECT cycle_id,device_id,name,raw_words_json,value FROM measurements").fetchall()
     original.close()
     migrated = Store(source)
-    assert migrated.db.execute("SELECT version FROM schema_info").fetchone()[0] == 6
+    assert migrated.db.execute("SELECT version FROM schema_info").fetchone()[0] == 7
     assert migrated.db.execute("SELECT cycle_id,device_id,name,raw_words_json,value FROM measurements").fetchall() == evidence
     assert migrated.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     migrated.close()

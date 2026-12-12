@@ -17,6 +17,8 @@ from ari_sofar import __version__
 from ari_sofar.acquisition import run_worker
 from ari_sofar.cli import _load_device_catalogue, _transport
 from ari_sofar.devices import load_settings
+from ari_sofar.auxiliary import load_auxiliary
+from ari_sofar.metadata_discovery import MetadataDiscovery
 from ari_sofar.storage import Store
 from .ownership import ServiceOwnership
 from .keys import RUNTIME, ACCESS_TOKEN, BIND_HOST
@@ -63,9 +65,10 @@ async def local_security(request, handler):
 
 class MonitorRuntime:
     def __init__(self, settings, catalogues, database, *, transport_factory=_transport,
-                 cycles=None):
+                  cycles=None, metadata_catalogues=None):
         self.settings = settings
         self.catalogues = catalogues
+        self.metadata_catalogues = metadata_catalogues or {}
         self.queries = EvidenceQueries(database)
         self.transport_factory = transport_factory
         self.cycles = cycles
@@ -94,7 +97,9 @@ class MonitorRuntime:
             self.loop.call_soon_threadsafe(self.publish, device.id, cycle, **errors)
         try:
             run_worker(device, self.transport_factory, self.catalogues[device.id],
-                       store, cycles=self.cycles, stop_event=self.stop, report=report)
+                       store, cycles=self.cycles, stop_event=self.stop, report=report,
+                       metadata_job=MetadataDiscovery(self.metadata_catalogues[device.id],
+                           device.metadata_interval_s) if device.id in self.metadata_catalogues else None)
         finally:
             store.close()
 
@@ -121,9 +126,11 @@ class MonitorRuntime:
 
 
 def create_app(settings, catalogues, database, *, start_workers=True,
-               access_token=None, transport_factory=_transport, cycles=None, bind_host="127.0.0.1"):
+               access_token=None, transport_factory=_transport, cycles=None, bind_host="127.0.0.1",
+               metadata_catalogues=None):
     runtime = MonitorRuntime(settings, catalogues, database,
-                             transport_factory=transport_factory, cycles=cycles)
+                              transport_factory=transport_factory, cycles=cycles,
+                              metadata_catalogues=metadata_catalogues)
     app = web.Application(middlewares=[local_security], client_max_size=16_384)
     app[RUNTIME] = runtime
     app[ACCESS_TOKEN] = access_token
@@ -203,10 +210,16 @@ def main(argv=None):
     store = Store(settings.database)
     store.close()
     catalogues = {}
+    metadata_catalogues = {}
     for device in settings.devices:
         if device.enabled and device.address and device.address != "SET_LOCALLY":
             try:
                 catalogues[device.id] = _load_device_catalogue(settings, device, args.config)
+                if device.metadata_catalogue:
+                    path = Path(args.config).parent / device.metadata_catalogue
+                    candidate = load_auxiliary(path)
+                    MetadataDiscovery(candidate, device.metadata_interval_s)
+                    metadata_catalogues[device.id] = candidate
             except (OSError, ValueError, KeyError) as exc:
                 print(f"{device.id}: configuration error: {exc}", flush=True)
     if not catalogues:
@@ -214,5 +227,5 @@ def main(argv=None):
     print(f"ARI SOFAR Monitor v{__version__}: http://{args.host}:{args.port}/ "
           f"({len(catalogues)} independent workers)", flush=True)
     web.run_app(create_app(settings, catalogues, settings.database, access_token=token,
-                           bind_host=args.host),
+                           bind_host=args.host, metadata_catalogues=metadata_catalogues),
                 host=args.host, port=args.port, print=None, handle_signals=True)

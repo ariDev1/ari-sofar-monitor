@@ -5,11 +5,7 @@ catalogue = "registers/sofar_hyd_g3.toml"
 [[devices]]
 id = "inverter_home"
 name = "Home installation"
-model = "HYD 10KTL-3PH"
-firmware = "V120005"
-inverter_serial = "Not configured"
 logger_serial = 0
-logger_firmware = "LSW3_15_MQTT_270A_1.22"
 transport = "solarman_v5"
 address = "SET_LOCALLY"
 port = 8899
@@ -17,17 +13,16 @@ slave_id = 1
 poll_interval = 1.0
 enabled = false
 catalogue = "sofar_hyd_g3"
-experimental_configuration = "10 kW rated; 10.24 kWh battery, 2 x BTS 5K; no PV panels; PV1 experimental diode-plug; 3 x 10 uF delta AC capacitor network; 230/400 V 50 Hz"
-battery_capacity_kwh = 10.24
+# Enable only after reviewing applicability on this specific device.
+# metadata_catalogue = "registers/sofar_g3_aux_122_candidate3.toml"
+# metadata_interval_s = 3600
+# installation_description = "Optional local reference (not acquired)"
+# battery_capacity_kwh = 10.24  # Optional configured reference, not device-reported
 
 [[devices]]
 id = "inverter_lab"
 name = "Laboratory installation"
-model = "Not verified"
-firmware = "Not verified"
-inverter_serial = "Not verified"
 logger_serial = 0
-logger_firmware = "LSW3_15_MQTT_270A_1.10"
 transport = "solarman_v5"
 address = "SET_LOCALLY"
 port = 8899
@@ -35,4 +30,3 @@ slave_id = 1
 poll_interval = 1.0
 enabled = true
 catalogue = "sofar_hyd_g3"
-experimental_configuration = "Not verified"

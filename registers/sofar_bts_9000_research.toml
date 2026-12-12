@@ -1,0 +1,97 @@
+# Research candidates ONLY; not assigned to a device and NOT a physical-read allowlist.
+# 2021 SOFAR Modbus Protocol - General, pages 28-29, BMS Area 0x9000.
+# Applicability to the installed BTS tower/firmware and SOLARMAN V5 is unverified.
+# Never read 0x9020 to select packs; never write a BMS pack selector.
+catalogue_id = "sofar_bts_9000_research"
+version = "0.1.0-candidate1"
+
+[[register]]
+id = "bms_system_mask"
+category = "bms_capabilities"
+address = 0x9000
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), page 28, BMS system mask"
+applicability = "unknown; no physical read authorization"
+
+[[register]]
+id = "bms_manufacturer_candidate"
+category = "bms_identity"
+address = 0x9007
+count = 4
+data_type = "ASCII"
+scale = 1
+unit = "text"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), page 28, BMS_Manufacture_Name0-3; encoding unverified"
+applicability = "unknown; requires successful 0x9000 mask and controlled validation"
+
+[[register]]
+id = "bms_version_raw"
+category = "bms_identity"
+address = 0x900B
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), page 28, BMS_Version; format undocumented"
+applicability = "unknown; requires successful 0x9000 mask and controlled validation"
+
+[[register]]
+id = "bms_cell_type_raw"
+category = "bms_identity"
+address = 0x900C
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), page 28, Cell_Type; interpretation unverified"
+applicability = "unknown; requires successful 0x9000 mask and controlled validation"
+
+[[register]]
+id = "bms_pack_layout_raw"
+category = "bms_identity"
+address = 0x900D
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), page 28; high byte parallel count, low byte series count"
+applicability = "unknown; requires successful 0x9000 mask and controlled validation"
+
+[[register]]
+id = "bms_alarm_0_raw"
+category = "bms_alarm"
+address = 0x9016
+count = 1
+data_type = "U16"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), page 28, BMS_Sys_Alarm0"
+applicability = "unknown; requires successful 0x9000 mask and controlled validation"
+
+[[register]]
+id = "bms_alarm_1_raw"
+category = "bms_alarm"
+address = 0x9017
+count = 1
+data_type = "U16"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR Modbus Protocol - General (2021), page 28, BMS_Sys_Alarm1"
+applicability = "unknown; requires successful 0x9000 mask and controlled validation"

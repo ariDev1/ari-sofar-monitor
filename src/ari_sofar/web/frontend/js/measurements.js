@@ -1,23 +1,18 @@
 // SOFAR labels map to stable catalogue IDs, never to inferred flow directions.
 import {formatValue, signClass} from "./formatting.js";
 const inverterRows = [
-  ["U", "ac_voltage", "V"], ["I INV", "inverter_current", "A"],
-  ["P INV", "inverter_active_power", "W"], ["Q INV", "inverter_reactive_power", "var"],
-  ["PF? INV", "inverter_power_factor", "1"],
+  ["U", "ac_voltage"], ["I", "inverter_current"],
+  ["P", "inverter_active_power"], ["Q", "inverter_reactive_power"],
+  ["PF", "inverter_power_factor"],
 ];
 const pccRows = [
-  ["I PCC", "pcc_current", "A"],
-  ["P PCC", "pcc_active_power", "W"], ["Q PCC", "pcc_reactive_power", "var"],
-  ["PF PCC", "pcc_power_factor", "1"],
+  ["I", "pcc_current"], ["P", "pcc_active_power"],
+  ["Q", "pcc_reactive_power"], ["PF", "pcc_power_factor"],
 ];
-const dcRows = {
-  "pv-measurements": [["PV1 U", "pv1_voltage"], ["PV1 I", "pv1_current"],
-    ["PV1 P", "pv1_power"], ["PV2 U", "pv2_voltage"], ["PV2 I", "pv2_current"],
-    ["PV2 P", "pv2_power"]],
-  "battery-measurements": [["BAT U", "battery1_voltage"], ["BAT I", "battery1_current"],
-    ["BAT P", "battery1_power"], ["SOC", "battery1_soc"], ["SOH", "battery1_soh"],
-    ["TEMP", "battery1_temperature"]],
-};
+const batteryElectrical = [["Voltage", "battery1_voltage"], ["Current", "battery1_current"],
+  ["Power", "battery1_power"]];
+const batteryStatus = [["State of charge (SOC)", "battery1_soc"],
+  ["State of health (SOH)", "battery1_soh"], ["Temperature", "battery1_temperature"]];
 export function signed(value) { return formatValue(value, "active_power", "W"); }
 export function byName(snapshot) { return new Map((snapshot?.measurements || []).map(m => [m.name, m])); }
 function createRow(label, id) {
@@ -48,8 +43,14 @@ function setRow(element, m) {
     m.outside_expected_range ? "; OUTSIDE EXPECTED |PF| ≤ 1 (unchanged)" : ""}` :
     "No acquired measurement in latest cycle";
   element.querySelector(".label").title = m?.outside_expected_range ?
-    "Unexpected calculated PF magnitude; original P/S is preserved" : "";
+    "Unexpected calculated PF magnitude; original P/S is preserved" :
+    element.dataset.channel.includes("power_factor_") &&
+    element.dataset.channel.endsWith("_candidate") ?
+      "Candidate inverter power-factor definition; validation pending" : "";
   element.classList.toggle("unexpected", Boolean(m?.outside_expected_range));
+  element.classList.toggle("provisional", Boolean(m && (
+    m.semantic_status === "candidate" || m.semantic_status === "provisional" ||
+    m.capability_status === "unknown")));
   element.querySelector(".unit").textContent = m?.unit === "1" ? "" : m?.unit || "";
 }
 export function renderMeasurements(snapshot, device = null) {
@@ -68,37 +69,26 @@ export function renderMeasurements(snapshot, device = null) {
     const table = panel.querySelector(".measurement-table");
     if (!table.childElementCount) {
       if (phase === "total") {
-        for (const [label, channel] of [["f", "ac_frequency"],
-          ["P INV", "inverter_active_power_total"], ["Q INV", "inverter_reactive_power_total"],
-          ["S INV", "inverter_apparent_power_total_reported"],
-          ["PF TOTAL", "power_factor_total_reported"],
-          ["P PCC", "pcc_active_power_total"], ["Q PCC", "pcc_reactive_power_total"],
-          ["S PCC", "pcc_apparent_power_total_reported"]])
-          table.append(createRow(label, channel));
+        for (const [heading, definitions] of [
+          ["Inverter AC", [["f", "ac_frequency"], ["P", "inverter_active_power_total"],
+            ["Q", "inverter_reactive_power_total"], ["S", "inverter_apparent_power_total_reported"],
+            ["PF", "power_factor_total_reported"]]],
+          ["Grid (PCC)", [["P", "pcc_active_power_total"], ["Q", "pcc_reactive_power_total"],
+            ["S", "pcc_apparent_power_total_reported"]]],
+        ]) table.append(createGroup(heading, definitions));
       } else {
-        for (const [heading, definitions] of [["Inverter", inverterRows],
-          ["PCC / Calculated", pccRows]]) {
-          const group = document.createElement("section");
-          group.className = "phase-group";
-          group.setAttribute("aria-label", heading);
-          const title = document.createElement("h3");
-          title.textContent = heading;
-          group.append(title);
-          for (const [label, prefix] of definitions) {
-            const suffix = prefix === "inverter_power_factor" ? `${phase}_candidate` : phase;
-            group.append(createRow(label, `${prefix}_${suffix}`));
-          }
-          if (heading === "PCC / Calculated") {
-            for (const [label, key] of [["S INV*", `inverter_apparent_power_${phase}`],
-              ["N INV*", `inverter_non_active_power_${phase}`],
-              ["PF CALC*", `inverter_calculated_pf_${phase}`]]) {
-              const row = createRow(label, key);
-              row.classList.add("derived");
-              group.append(row);
-            }
-          }
-          table.append(group);
-        }
+        const inverter = document.createElement("div");
+        inverter.className = "phase-column";
+        inverter.append(createGroup("Inverter AC", inverterRows.map(([label, prefix]) =>
+          [label, `${prefix}_${prefix === "inverter_power_factor" ? `${phase}_candidate` : phase}`])),
+        createGroup("Calculated", [["S*", `inverter_apparent_power_${phase}`],
+          ["N*", `inverter_non_active_power_${phase}`],
+          ["PF*", `inverter_calculated_pf_${phase}`]], true));
+        const grid = document.createElement("div");
+        grid.className = "phase-column";
+        grid.append(createGroup("Grid (PCC)", pccRows.map(([label, prefix]) =>
+          [label, `${prefix}_${phase}`])));
+        table.append(inverter, grid);
       }
     }
     for (const row of table.querySelectorAll("[data-channel]")) {
@@ -108,39 +98,74 @@ export function renderMeasurements(snapshot, device = null) {
           sign_status: calculation.sign || "assumed co-location"} : null));
     }
   }
-  for (const [target, definitions] of Object.entries(dcRows)) {
-    const table = document.getElementById(target);
-    if (!table.childElementCount)
-      for (const [label, channel] of definitions) table.append(createRow(label, channel));
-    for (const row of table.querySelectorAll("[data-channel]")) setRow(row, map.get(row.dataset.channel));
+  const pv = document.getElementById("pv-measurements");
+  if (!pv.childElementCount) {
+    for (const input of ["pv1", "pv2"])
+      pv.append(createGroup(input.toUpperCase(), [["Voltage", `${input}_voltage`],
+        ["Current", `${input}_current`], ["Power", `${input}_power`]]));
+    const combined = createRow("Total DC input power*", "calculated");
+    combined.dataset.derived = "pv";
+    combined.classList.add("derived");
+    pv.append(combined);
   }
+  for (const row of pv.querySelectorAll("[data-channel]:not([data-derived])"))
+    setRow(row, map.get(row.dataset.channel));
   const battery = document.getElementById("battery-measurements");
-  if (!battery.querySelector("[data-derived=capacity]")) {
-    const row = createRow("CONFIG CAP", "configured_capacity");
+  if (!battery.childElementCount) {
+    const electrical = createGroup("Electrical", batteryElectrical);
+    const row = createRow("Battery capacity · local reference", "configured_capacity");
     row.dataset.derived = "capacity";
-    battery.append(row);
+    electrical.append(row);
+    battery.append(electrical, createGroup("Battery status", batteryStatus));
+    const details = document.createElement("details");
+    details.className = "battery-details";
+    const summary = document.createElement("summary");
+    summary.textContent = "Battery information";
+    const info = document.createElement("p");
+    info.className = "muted";
+    info.textContent = "BMS identity, nominal and usable capacity: not acquired.";
+    details.append(summary, info);
+    battery.append(details);
   }
+  for (const row of battery.querySelectorAll("[data-channel]:not([data-derived])"))
+    setRow(row, map.get(row.dataset.channel));
   setRow(battery.querySelector("[data-derived=capacity]"), device?.battery_capacity_kwh != null
     ? {value: device.battery_capacity_kwh, unit: "kWh",
-       semantic_status: `Declared configuration: ${device.battery_capacity_source}`,
+       semantic_status: "Locally configured reference, not measured",
        sign_status: "not_applicable"} : null);
   const derived = snapshot?.derived || {};
   const sums = document.getElementById("phase-sums");
   sums.replaceChildren();
-  for (const [name, label] of [["inverter_active_phase_sum", "ΣP INV"],
-    ["inverter_active_difference", "ΔP INV"], ["inverter_reactive_phase_sum", "ΣQ INV"],
-    ["inverter_reactive_difference", "ΔQ INV"], ["pcc_active_phase_sum", "ΣP PCC"],
-    ["pcc_active_difference", "ΔP PCC"]]) {
+  for (const [name, label] of [["inverter_active_phase_sum", "ΣP INV*"],
+    ["inverter_active_difference", "ΔP INV*"], ["inverter_reactive_phase_sum", "ΣQ INV*"],
+    ["inverter_reactive_difference", "ΔQ INV*"], ["pcc_active_phase_sum", "ΣP PCC*"],
+    ["pcc_active_difference", "ΔP PCC*"]]) {
     const span = document.createElement("span");
     const strong = document.createElement("strong");
     strong.textContent = derived[name] ? `${formatValue(derived[name].value, name, derived[name].unit)} ${derived[name].unit}` : "—";
     strong.className = signClass(derived[name]?.value, name, derived[name]?.unit);
+    span.title = name.includes("difference") ?
+      "Δ = sum of three reported phases − independently reported total; only when all inputs share a block" :
+      "Σ = sum of all three reported phase values from the same block; unavailable if any input is unavailable";
     span.append(label, strong);
     sums.append(span);
   }
-  const pv = document.getElementById("pv-measurements");
-  const combined = pv.querySelector("[data-derived='pv']");
-  if (!combined) { const row = createRow("ΣPV IF", "calculated"); row.dataset.derived = "pv"; pv.append(row); }
   setRow(pv.querySelector("[data-derived='pv']"),
-         derived.pv_interface_combined_power ? {...derived.pv_interface_combined_power, semantic_status: "calculated", sign_status: "unvalidated"} : null);
+          derived.pv_interface_combined_power ? {...derived.pv_interface_combined_power, semantic_status: "calculated", sign_status: "unvalidated"} : null);
+}
+function createGroup(heading, definitions, calculated = false) {
+  const group = document.createElement("section");
+  group.className = "phase-group";
+  group.setAttribute("aria-label", heading);
+  const title = document.createElement("h3");
+  title.textContent = heading;
+  if (heading === "Grid (PCC)")
+    title.title = "PCC voltage applicability is unverified; phase S, N and calculated PF are unavailable";
+  group.append(title);
+  for (const [label, channel] of definitions) {
+    const row = createRow(label, channel);
+    if (calculated) row.classList.add("derived");
+    group.append(row);
+  }
+  return group;
 }

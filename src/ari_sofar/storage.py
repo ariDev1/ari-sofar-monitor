@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from .measurements import BlockResult, DecodedMeasurement, iso
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 class Store:
@@ -66,6 +66,9 @@ class Store:
         if current[0] == 5:
             self._migrate_v5_to_v6()
             current = (6,)
+        if current[0] == 6:
+            self._migrate_v6_to_v7()
+            current = (7,)
         if current[0] != SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported database schema version {current[0]}")
 
@@ -267,9 +270,22 @@ class Store:
             self.db.rollback()
             raise
 
-    def finish_auxiliary(self, snapshot_id, completed_at):
-        self.db.execute("UPDATE auxiliary_snapshots SET completed_at=? WHERE snapshot_id=?",
-                        (completed_at, snapshot_id))
+    def _migrate_v6_to_v7(self):
+        """Only add lifecycle state; leave every existing auxiliary word untouched."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute("""ALTER TABLE auxiliary_snapshots ADD COLUMN
+                discovery_status TEXT NOT NULL DEFAULT 'legacy_unknown'""")
+            self.db.execute("UPDATE schema_info SET version=7")
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def finish_auxiliary(self, snapshot_id, completed_at, status="legacy_unknown"):
+        self.db.execute("""UPDATE auxiliary_snapshots
+            SET completed_at=?,discovery_status=? WHERE snapshot_id=?""",
+                        (completed_at, status, snapshot_id))
         self.db.commit()
 
     def begin_cycle(self, cycle_id: str, device_id: str, started_at: str,

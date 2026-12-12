@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.7 — opt-in, read-only equipment information discovery
+- Permit omission of manually configured device metadata and stop interpreting battery capacity from free-form installation descriptions. Explicit local capacity remains a labeled reference; no BMS capacity is claimed.
+- Add an optional device-assigned candidate3 identity plan: one reviewed, mask-gated FC03 request per completed electrical cycle when there is schedule slack, at startup/reconnect and at a low-frequency interval. Original words and decoder/catalogue provenance remain in the auxiliary evidence tables; partial sequences remain interrupted.
+- Add schema v7 additive discovery lifecycle status, sanitized latest successful metadata summary with timestamps, stale and serial-reference disagreement indicators, and expandable battery availability details. The device panel separates previously acquired provisional values from local references.
+- Add a complete catalogue-derived coverage matrix generator and 0x9000 BTS **research-only** definitions; no new BMS physical requests, pack selectors, writes, cloud access or logger connection are introduced.
+- Physical applicability and safe request duration must be checked on each installation; no live hardware validation is claimed by this release.
+
+## 0.3.6 — measurement consistency and instrument presentation
+- Keep three reported inverter/PCC phase groups in independent columns; move inverter S/N/PF calculations beneath their co-located inputs. PCC phase voltage has not been identified, so no PCC phase S/N/PF is derived.
+- Exclude mask-declared unsupported AC rows from latest-cycle and historical calculated-series inputs, including reactive sums, differences and total P/Q comparisons, without changing stored decoded zeros or register evidence. Reported totals remain independent.
+- Present configured battery capacity without directional formatting, group battery status, clarify candidate PF and asterisk notation, and omit internal cycle UUID from the main footer.
+- Add numerical equal-scale P/Q axes, stable display-only automatic range, correct on-axis classifications, and a compact responsive plot/readout. Signed power evidence and geometric clipping remain separate.
+- Present independently integrated sample-derived energy per series with a common display unit, explicit coverage and missingness; clarify plotted-point count. Stored energy, exports and integration algorithm remain unchanged.
+- Synthetic Chromium layout/interaction checks at 1920, 1600, 1280, 1024, 960 and 768 px (plus 1366/390/320); no physical PCC voltage applicability or live hardware sign validation is claimed.
+
 ## 0.3.5 — graphical refinement
 - Keep the quadrant diagram and its selected-phase P/Q/S/N/PF/angle readout visible without an internal scrollbar; improve axis contrast and label size while preserving equal P/Q scaling and expandable evidence.
 - Identify the calculated angle as `atan2(reported Q, reported P)`, never a measured voltage-current phase angle.

@@ -2,6 +2,10 @@ import {diagnostic, raw, catalogue, cycle, auxiliarySnapshots,
   auxiliarySnapshot, auxiliaryComparison, auxiliaryCounterIncrements} from "./api.js";
 let currentDevice = null, currentCycle = null, generation = 0, lastRaw = null;
 let comparisonMode = false, comparisonData = null, lastSettings = null;
+let deviceNames = new Map();
+export function setDeviceNames(devices) {
+  deviceNames = new Map(devices.map(device => [device.id, device.name]));
+}
 const body = name => document.getElementById(`${name}-body`);
 const card = (title, values) => {
   const section = document.createElement("section");
@@ -22,7 +26,7 @@ function rawTable(registers) {
   const table = document.createElement("table");
   table.className = "raw-table";
   const head = document.createElement("tr");
-  for (const label of ["REGISTER", "RAW U16", "HEX", "I16?", "MAPPING / DECODED / LOCATION"]) {
+  for (const label of ["Register", "Raw U16", "Hex", "I16?", "Mapping / decoded / point"]) {
     const cell = document.createElement("th");
     cell.textContent = label;
     head.append(cell);
@@ -33,11 +37,11 @@ function rawTable(registers) {
     for (const value of [`0x${reg.address.toString(16).toUpperCase()}`, reg.word,
       reg.hex, reg.signed_i16_candidate,
       reg.definition ? `${reg.definition} · ${reg.data_type} ×${reg.scale} · ${reg.location} · ` +
-        `${reg.decoded_value == null ? "NO DECODE" : `${reg.decoded_value} ${reg.decoded_unit}`} · ` +
-        `${reg.semantic_status} · WORDS ${JSON.stringify(reg.decoded_original_words)}` :
-        reg.decoded_measurement_id ? `HISTORICAL DECODE ${reg.decoded_measurement_id} · ` +
-          `${reg.decoded_value} ${reg.decoded_unit} · WORDS ${JSON.stringify(reg.decoded_original_words)} · ` +
-          "CURRENT CATALOGUE MAPPING UNAVAILABLE" : "UNMAPPED"]) {
+        `${reg.decoded_value == null ? "No decode" : `${reg.decoded_value} ${reg.decoded_unit}`} · ` +
+        `${reg.semantic_status} · words ${JSON.stringify(reg.decoded_original_words)}` :
+        reg.decoded_measurement_id ? `Historical decode ${reg.decoded_measurement_id} · ` +
+          `${reg.decoded_value} ${reg.decoded_unit} · words ${JSON.stringify(reg.decoded_original_words)} · ` +
+          "Current catalogue mapping unavailable" : "Unmapped"]) {
       const td = document.createElement("td");
       td.textContent = String(value);
       tr.append(td);
@@ -46,12 +50,23 @@ function rawTable(registers) {
   }
   return table;
 }
-const auxText = block => !block ? "NOT ACQUIRED" :
+const identityLabels = {
+  modbus_protocol_version: "Modbus protocol version",
+  hardware_version: "Hardware version",
+  communication_chip_firmware: "Communication firmware",
+  dsp_master_firmware: "Controller firmware · master DSP",
+  dsp_slave_firmware: "Controller firmware · slave DSP",
+  inverter_rated_power: "Rated AC power",
+  general_capability_mask: "Protocol capability mask",
+  system_info_capability_mask: "Identity capability mask",
+  internal_measurement_mask: "Internal measurement mask",
+};
+const auxText = block => !block ? "Not acquired" :
   block.outcome !== "success" ? block.outcome.toUpperCase() :
-  block.decode_outcome !== "success" ? `DECODE ${block.decode_outcome}` :
+  block.decode_outcome !== "success" ? `Decode ${block.decode_outcome}` :
   `${String(block.value)} ${block.unit || ""}${block.interpretation ? ` · ${block.interpretation}` : ""}`;
 function auxEvidence(block, snapshot) {
-  return card(`RAW · ${block.parameter_id} · 0x${block.start_address.toString(16).toUpperCase()}`, {
+  return card(`Raw · ${block.parameter_id} · 0x${block.start_address.toString(16).toUpperCase()}`, {
     snapshot_id: snapshot?.snapshot_id, acquired_at: block.response_received_at,
     requested_address: block.start_address, requested_count: block.register_count,
     original_words: JSON.stringify(block.raw_words), communication: block.outcome,
@@ -67,17 +82,17 @@ function auxEvidence(block, snapshot) {
 async function loadAuxiliary(name, deviceId, version) {
   const listing = await auxiliarySnapshots(deviceId);
   if (version !== generation) return;
-  const snapshots = listing.snapshots;
+  const snapshots = listing.snapshots.filter(snapshot => snapshot.kind !== "device_metadata");
   const latest = snapshots[0] ? await auxiliarySnapshot(deviceId, snapshots[0].snapshot_id) : null;
   if (version !== generation) return;
   lastSettings = latest;
   const target = body(name);
-  target.replaceChildren(card("OBSERVATION STATUS · NOT A PHYSICAL REFRESH", {
+  target.replaceChildren(card("Stored snapshot status · no device request", {
     device_id: deviceId, last_snapshot: latest?.snapshot.completed_at,
-    physical_reads_from_browser: "NONE", available_snapshots: snapshots.length,
+    physical_reads_from_browser: "None", available_snapshots: snapshots.length,
     successful_parameters: latest?.blocks.filter(b => b.outcome === "success").length ?? 0,
     unacquired_or_failed: latest?.blocks.filter(b => b.outcome !== "success").length ?? 0,
-    firmware_applicability: latest?.snapshot.compatibility_status || "UNKNOWN",
+    firmware_applicability: latest?.snapshot.compatibility_status || "Unknown",
   }));
   if (name === "settings" && comparisonMode) {
     comparisonData = await auxiliaryComparison();
@@ -87,7 +102,8 @@ async function loadAuxiliary(name, deviceId, version) {
     const table = document.createElement("table");
     table.className = "raw-table comparison-table";
     const head = document.createElement("tr");
-    for (const label of ["PARAMETER", "HOME", "LABORATORY", "COMPARISON"]) {
+    for (const label of ["Parameter", ...comparisonData.devices.map(id => deviceNames.get(id) || id),
+      "Comparison"]) {
       const th = document.createElement("th"); th.textContent = label; head.append(th);
     }
     table.append(head);
@@ -104,22 +120,22 @@ async function loadAuxiliary(name, deviceId, version) {
       const tr = document.createElement("tr");
       for (const value of [p.parameter_id, auxText(p[comparisonData.devices[0]]),
         auxText(p[comparisonData.devices[1]]),
-        `${p.comparison.replaceAll("_", " ").toUpperCase()} · ` +
-          `${p.observed_raw_relation?.replaceAll("_", " ") || "NO RAW COMPARISON"}`]) {
+          `${p.comparison.replaceAll("_", " ")} · ` +
+          `${p.observed_raw_relation?.replaceAll("_", " ") || "No raw comparison"}`]) {
         const cell = document.createElement("td"); cell.textContent = value; tr.append(cell);
       }
       table.append(tr);
       for (const id of comparisonData.devices) if (p[id]) {
         const details = document.createElement("details");
         const summary = document.createElement("summary");
-        summary.textContent = `${p.parameter_id} · ${id} · ORIGINAL EVIDENCE`;
+        summary.textContent = `${p.parameter_id} · ${deviceNames.get(id) || id} · Original data`;
         details.append(summary, auxEvidence(p[id], p[id]));
         const td = document.createElement("td"); td.colSpan = 4; td.append(details);
         const evidenceRow = document.createElement("tr");
         evidenceRow.append(td); table.append(evidenceRow);
       }
     }
-    target.append(card("COMPARISON · UNKNOWN FIRMWARE APPLICABILITY", {
+    target.append(card("Comparison · firmware applicability unknown", {
       confirmed_differences: comparisonData.parameters.filter(p => p.comparison === "different").length,
       note: "Raw differences are not confirmed configuration differences. No live request.",
     }), table);
@@ -160,7 +176,7 @@ async function loadAuxiliary(name, deviceId, version) {
       details.append(title, auxEvidence(block, snapshot.snapshot));
       groups.get(category).append(details);
     }
-    if (!groups.size) target.append(card("NO STORED COUNTER EVIDENCE", {
+    if (!groups.size) target.append(card("No stored counter readings", {
       note: "No counters are synthesized from power integration."}));
     if (name !== "energy-counters") return;
     const index = snapshots.findIndex(s => s.snapshot_id === snapshot.snapshot.snapshot_id);
@@ -173,7 +189,7 @@ async function loadAuxiliary(name, deviceId, version) {
     if (version !== generation || ![...choose.options].some(o => o.selected) ||
         choose.value !== snapshot.snapshot.snapshot_id) return;
     for (const observation of increments.increments) {
-      const increment = card(`COUNTER INTERVAL · ${observation.parameter_id}`, {
+      const increment = card(`Counter interval · ${observation.parameter_id}`, {
         start_counter: `${observation.start_value} ${observation.unit}`,
         end_counter: `${observation.end_value} ${observation.unit}`,
         backend_calculated_difference: observation.difference,
@@ -195,17 +211,39 @@ async function loadAuxiliary(name, deviceId, version) {
 }
 async function loadDrawer(name, deviceId, cycleId, version) {
   if (name === "device") {
+    body(name).querySelectorAll(".current-cycle").forEach(element => element.remove());
+    body(name).querySelectorAll(".acquired-identity").forEach(element => element.remove());
+    const cycleCard = card("Latest completed cycle", {cycle_id: cycleId});
+    cycleCard.classList.add("current-cycle");
+    body(name).append(cycleCard);
+    const discovery = currentDevice?.discovery;
+    const values = discovery?.values || {};
+    const acquired = {};
+    for (const [key, label] of Object.entries(identityLabels)) {
+      const observation = values[key];
+      acquired[label] = observation ?
+        `${observation.value} ${observation.unit || ""} · ${observation.stale ? "older observation" : "previous observation"} · definition not independently validated · ${observation.observed_at} · 0x${observation.register.toString(16).toUpperCase()}` :
+        "Not acquired";
+    }
+    acquired["Inverter manufacturer"] = "Not acquired";
+    acquired["Inverter model"] = "Not acquired";
+    acquired["Logger firmware"] = "Not acquired";
+    acquired["Inverter serial"] = discovery?.serial_observed ?
+      "Observed · withheld from browser" : "Not acquired";
+    acquired["Serial reference agreement"] = discovery?.serial_matches_config === null ?
+      "Not compared" : discovery.serial_matches_config ? "Agrees" : "Disagrees";
+    acquired["Last discovery attempt"] = discovery?.last_attempt_at || "Not attempted";
+    const observed = card("Inverter observations · awaiting independent validation", acquired);
+    observed.classList.add("acquired-identity");
+    body(name).append(observed);
     const listing = await auxiliarySnapshots(deviceId);
     if (version !== generation) return;
-    body(name).querySelectorAll(".acquired-identity").forEach(element => element.remove());
     if (!listing.snapshots.length) {
-      const empty = card("ACQUIRED INVERTER IDENTITY", {
-        status: "NOT ACQUIRED · locally configured metadata above is not hardware evidence",
-      });
-      empty.classList.add("acquired-identity"); body(name).append(empty);
       return;
     }
-    const latest = await auxiliarySnapshot(deviceId, listing.snapshots[0].snapshot_id);
+    const identitySnapshot = listing.snapshots.find(s => s.kind === "device_metadata") ||
+      listing.snapshots[0];
+    const latest = await auxiliarySnapshot(deviceId, identitySnapshot.snapshot_id);
     if (version !== generation) return;
     for (const block of latest.blocks.filter(b => /firmware|protocol_version|rated_power|hardware_version/.test(
       b.parameter_id))) {
@@ -214,7 +252,7 @@ async function loadDrawer(name, deviceId, cycleId, version) {
       body(name).append(section);
     }
     if (latest.blocks.some(b => b.parameter_id.includes("serial"))) {
-      const withheld = card("SERIAL EVIDENCE WITHHELD", {
+      const withheld = card("Serial number withheld", {
         status: "A serial was read and remains in local SQLite only; this view does not render it.",
         snapshot_id: latest.snapshot.snapshot_id,
       });
@@ -230,8 +268,9 @@ async function loadDrawer(name, deviceId, cycleId, version) {
   if (name === "diagnostics") {
     const payload = await diagnostic(deviceId);
     if (version !== generation) return;
-    body(name).replaceChildren(card("CURRENT ACQUISITION", {
+    body(name).replaceChildren(card("Current acquisition", {
       device_id: deviceId, worker_running: payload.worker_running,
+      display_selection: "Display selection does not start or stop acquisition; local channels acquire independently",
       has_history: payload.has_history, last_success_at: payload.last_success_at,
       age_seconds: payload.age_seconds, poll_interval_s: payload.poll_interval,
       last_failure_at: payload.last_communication_failure?.request_started_at,
@@ -248,14 +287,14 @@ async function loadDrawer(name, deviceId, cycleId, version) {
       last_worker_error: JSON.stringify(payload.last_worker_error),
       overrun: payload.latest_cycle?.overrun, catalogue: payload.catalogue,
     }));
-    for (const block of payload.blocks) body(name).append(card(`BLOCK ${block.name.toUpperCase()}`, block));
+    for (const block of payload.blocks) body(name).append(card(`Block ${block.name.toUpperCase()}`, block));
   } else if (name === "raw") {
     const payload = await raw(deviceId, cycleId, document.getElementById("raw-block").value);
     if (version !== generation) return;
     lastRaw = payload;
     body(name).replaceChildren();
     for (const block of payload.blocks) {
-      const section = card(`${block.name.toUpperCase()} · BLOCK ${block.block_id}`, {
+      const section = card(`${block.name.toUpperCase()} · block ${block.block_id}`, {
         cycle_id: block.cycle_id, register_start: `0x${block.start_address.toString(16).toUpperCase()}`,
         requested_count: block.register_count, received_count: block.raw_words?.length,
         request_at: block.request_started_at, response_at: block.response_received_at,
@@ -265,11 +304,11 @@ async function loadDrawer(name, deviceId, cycleId, version) {
       if (block.registers?.length) section.append(rawTable(block.registers));
       body(name).append(section);
     }
-    if (!payload.blocks.length) body(name).append(card("NO RAW BLOCKS", {device_id: deviceId}));
+    if (!payload.blocks.length) body(name).append(card("No raw blocks", {device_id: deviceId}));
   } else if (name === "catalogue") {
     const payload = await catalogue(deviceId);
     if (version !== generation) return;
-    body(name).replaceChildren(card(`CATALOGUE ${payload.id}@${payload.version}`, {
+    body(name).replaceChildren(card(`Catalogue ${payload.id}@${payload.version}`, {
       compatibility: payload.compatibility, device_id: deviceId, definitions: payload.definitions.length,
     }));
     for (const d of payload.definitions) body(name).append(card(`${d.id} · 0x${d.address.toString(16).toUpperCase()}`, {
@@ -286,12 +325,12 @@ export function updateContext(device, cycleId) {
   currentCycle = cycleId;
   generation++;
   if (changedDevice || !body("device").childElementCount)
-    body("device").replaceChildren(card("DEVICE · LOCALLY CONFIGURED REFERENCE · NOT ACQUIRED", {
+    body("device").replaceChildren(card("Configured device · not acquired", {
       id: device?.id, name: device?.name, model: device?.model, firmware: device?.firmware,
       transport: device?.transport, address: device?.address, poll_interval: device?.poll_interval,
       configured_battery_capacity_kwh: device?.battery_capacity_kwh,
       battery_capacity_source: device?.battery_capacity_source,
-      experimental_configuration: device?.experimental_configuration,
+      installation_description: device?.installation_description,
     }));
   const open = document.querySelector(".drawer:not([hidden])");
   if (open && currentDevice && open.dataset.drawer !== "export")
@@ -300,7 +339,7 @@ export function updateContext(device, cycleId) {
 }
 function showError(error) {
   const open = document.querySelector(".drawer:not([hidden])");
-  if (open) open.querySelector(".drawer-body").replaceChildren(card("QUERY ERROR", {detail: error.message}));
+  if (open) open.querySelector(".drawer-body").replaceChildren(card("Data request failed", {detail: error.message}));
 }
 export function setupDrawers() {
   let returnFocus = null;

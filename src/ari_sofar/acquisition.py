@@ -182,7 +182,7 @@ def acquire_cycle(device, transport, catalogue, store):
 
 
 def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_event=None,
-               report=None):
+               report=None, metadata_job=None):
     """Run bounded attempts or continuous acquisition with capped reconnect backoff."""
     if cycles is not None and cycles <= 0:
         raise ValueError("cycles must be positive or None")
@@ -215,9 +215,19 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                 if transport is None:
                     with _serialized_channel(device):
                         transport = transport_factory(device)
+                    if metadata_job:
+                        metadata_job.reconnect(store)
+                cycle_started = time.monotonic()
                 cycle_id, blocks, overrun = acquire_cycle(device, transport, catalogue, store)
                 attempts += 1
                 notify(cycle_id, blocks, overrun)
+                if metadata_job and all(block.outcome == "success" for block in blocks):
+                    try:
+                        metadata_job.step(device, transport, store,
+                                          cycle_elapsed=time.monotonic() - cycle_started)
+                    except Exception as exc:
+                        # Metadata/storage failures are not electrical communication failures.
+                        notify(None, (), False, metadata_error=type(exc).__name__)
                 if any(block.outcome == "success" for block in blocks):
                     backoff = 1.0
                 else:
@@ -271,6 +281,8 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                 else:
                     time.sleep(wait)
     finally:
+        if metadata_job:
+            metadata_job.close(store)
         if transport is not None:
             release()
     return attempts

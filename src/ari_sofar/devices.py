@@ -8,11 +8,7 @@ import tomllib
 class Device:
     id: str
     name: str
-    model: str
-    firmware: str
-    inverter_serial: str
     logger_serial: int
-    logger_firmware: str
     transport: str
     address: str
     port: int
@@ -20,8 +16,15 @@ class Device:
     poll_interval: float
     enabled: bool
     catalogue: str
-    experimental_configuration: str
+    model: str = ""
+    firmware: str = ""
+    inverter_serial: str = ""
+    logger_firmware: str = ""
+    experimental_configuration: str = ""
+    installation_description: str = ""
     battery_capacity_kwh: float | None = None
+    metadata_catalogue: str | None = None
+    metadata_interval_s: float = 3600.0
 
 
 @dataclass(frozen=True)
@@ -48,9 +51,14 @@ def load_settings(path: str | Path) -> Settings:
                 not isinstance(device.port, int) or not 1 <= device.port <= 65535 or
                 not isinstance(device.slave_id, int) or not 1 <= device.slave_id <= 247 or
                 not isinstance(device.poll_interval, (int, float)) or device.poll_interval <= 0 or
-                (device.battery_capacity_kwh is not None and
-                 (not isinstance(device.battery_capacity_kwh, (int, float)) or
-                  not 0 < device.battery_capacity_kwh < 1000))):
+                 (device.battery_capacity_kwh is not None and
+                  (not isinstance(device.battery_capacity_kwh, (int, float)) or
+                   not 0 < device.battery_capacity_kwh < 1000)) or
+                 (device.metadata_catalogue is not None and
+                  (not isinstance(device.metadata_catalogue, str) or
+                   not device.metadata_catalogue.endswith(".toml"))) or
+                 not isinstance(device.metadata_interval_s, (int, float)) or
+                 device.metadata_interval_s < 60):
                 raise ValueError("Invalid device fields or polling interval")
             devices.append(device)
         except (TypeError, ValueError) as exc:

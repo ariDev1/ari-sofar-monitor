@@ -12,6 +12,20 @@ const shape = (tag, attrs, text) => {
 };
 const supportLabel = value => value === true ? "supported" :
   value === false ? "unsupported" : "unknown";
+let automaticKey = "", previousLimit = null;
+function niceLimit(peak) {
+  const magnitude = 10 ** Math.floor(Math.log10(Math.max(peak, 0.01)));
+  const scaled = peak * 1.15 / magnitude;
+  return (scaled <= 1 ? 1 : scaled <= 2 ? 2 : scaled <= 5 ? 5 : 10) * magnitude;
+}
+function axisLimit(peak, key) {
+  if (key !== automaticKey) { automaticKey = key; previousLimit = null; }
+  if (previousLimit === null || peak > previousLimit * .88 ||
+      peak < previousLimit * .32)
+    previousLimit = niceLimit(peak);
+  return previousLimit;
+}
+const tick = value => Number(value.toPrecision(4)).toString();
 
 export function renderQuadrant(snapshot) {
   const svg = document.getElementById("pq-plot");
@@ -39,31 +53,37 @@ export function renderQuadrant(snapshot) {
 
   const validPf = pf && (!pf.name || capability(pf.name) !== false) ? pf : null;
   const requested = Number(document.getElementById("pq-scale").value);
-  const peak = Math.max(1, Math.abs(p?.value || 0), validQ ? Math.abs(q.value) : 0);
-  const decade = 10 ** Math.floor(Math.log10(peak));
-  const automatic = Math.ceil(peak * 1.12 / decade) * decade;
-  const limit = requested > 0 && Number.isFinite(requested) ? requested : automatic;
-  const cx = 215, cy = 197, radius = 158;
+  const peak = Math.max(0.01, Math.abs(p?.value || 0), validQ ? Math.abs(q.value) : 0);
+  const limit = requested > 0 && Number.isFinite(requested) ?
+    requested : axisLimit(peak, `${snapshot?.device_id || ""}/${location}/${phase}`);
+  const cx = 215, cy = 195, radius = 145;
   const line = (x1, y1, x2, y2, klass) =>
     svg.append(shape("line", {x1, y1, x2, y2, class: klass}));
-  const text = (x, y, value, klass = "plot-label") =>
-    svg.append(shape("text", {x, y, class: klass}, value));
+  const text = (x, y, value, klass = "plot-label", anchor = "start") =>
+    svg.append(shape("text", {x, y, class: klass, "text-anchor": anchor}, value));
+  for (const fraction of [-1, -.5, .5, 1]) {
+    const position = fraction * radius;
+    line(cx + position, cy - radius, cx + position, cy + radius, "plot-grid");
+    line(cx - radius, cy - position, cx + radius, cy - position, "plot-grid");
+    text(cx + position, cy + radius + 19, tick(fraction * limit), "plot-tick", "middle");
+    text(cx - radius - 7, cy - position + 4, tick(fraction * limit), "plot-tick", "end");
+  }
   line(cx - radius, cy, cx + radius, cy, "plot-axis");
   line(cx, cy - radius, cx, cy + radius, "plot-axis");
-  text(383, cy + 5, "+P"); text(24, cy + 5, "−P");
-  text(cx + 7, 28, "+Q"); text(cx + 7, 374, "−Q");
-  for (const [x, y, label] of [[311, 100, "Q1"], [97, 100, "Q2"],
-    [97, 304, "Q3"], [311, 304, "Q4"]]) text(x, y, label, "plot-quadrant");
-  text(248, 23, `SCALE ±${limit} W / var`);
+  text(cx, cy + radius + 19, "0", "plot-tick", "middle");
+  text(410, cy - 9, "P (W)", "plot-label", "end");
+  text(cx + 9, 29, "Q (var)");
+  for (const [x, y, label] of [[290, 118, "Q1"], [125, 118, "Q2"],
+    [125, 283, "Q3"], [290, 283, "Q4"]]) text(x, y, label, "plot-quadrant");
 
   const legend = document.getElementById("pq-legend");
   legend.replaceChildren();
   const notice = document.createElement("span");
   notice.className = "plot-note";
-  if (!p) notice.textContent = "Active-power measurement unavailable — see measurement evidence.";
+  if (!p) notice.textContent = "Active power unavailable — see register diagnostics.";
   else if (!validQ) notice.textContent =
-    "Signed reactive power unavailable — see measurement evidence. P axis only; no physical quadrant.";
-  else notice.textContent = `${location.toUpperCase()} ${phase.toUpperCase()} · REPORTED P / Q`;
+    "Signed reactive power unavailable — see register diagnostics. P axis only; no physical quadrant.";
+  else notice.textContent = `${location === "pcc" ? "Grid (PCC)" : "Inverter AC"} ${phase.toUpperCase()} · Reported P / Q`;
   notice.title = q ? `raw words: ${JSON.stringify(q.raw_words)}; Q capability: ${supportLabel(qStatus)}` :
     "No reported Q in this completed cycle";
   legend.append(notice);
@@ -74,10 +94,11 @@ export function renderQuadrant(snapshot) {
     const y = validQ ? cy - Math.max(-1, Math.min(1, q.value / limit)) * radius : cy;
     line(cx, cy, x, y, validQ ? "vector" : "active-only");
     svg.lastChild.setAttribute("stroke", COLORS[phase]);
-    svg.append(shape("circle", {cx: x, cy: y, r: 5, fill: COLORS[phase]}));
-    if (!validQ) text(Math.max(55, Math.min(338, x + 8)), cy - 9, "P ONLY", "plot-label");
+    svg.append(shape("circle", {cx: x, cy: y, r: 6, fill: COLORS[phase],
+      class: validQ ? "vector-endpoint" : "active-endpoint"}));
+    if (!validQ) text(Math.max(55, Math.min(338, x + 8)), cy - 9, "P only", "plot-label");
     if (Math.abs(p.value) > limit || validQ && Math.abs(q.value) > limit)
-      text(40, 35, "OUTSIDE DISPLAY SCALE · VALUES UNCHANGED", "plot-label");
+      text(12, 38, "Outside axis range · values unchanged", "plot-label");
   }
 
   const info = document.getElementById("pq-calculations");
@@ -92,21 +113,26 @@ export function renderQuadrant(snapshot) {
     row.append(title, number);
     info.append(row);
   };
-  readout("LOCATION", location === "pcc" ? "PCC" : "INVERTER AC");
-  readout("PHASE", phase.toUpperCase());
-  readout("P · REPORTED", p ? `${signed(p.value)} W` : "—");
-  readout("Q · REPORTED", validQ ? `${signed(q.value)} var` : "—",
+  readout("Measurement point", location === "pcc" ? "PCC" : "Inverter AC");
+  readout("Phase", phase.toUpperCase());
+  readout("Active power (P)", p ? `${signed(p.value)} W` : "—", "Reported register");
+  readout("Reactive power (Q)", validQ ? `${signed(q.value)} var` : "—",
     q ? `capability ${supportLabel(qStatus)}; original words ${JSON.stringify(q.raw_words)}` : "not acquired");
-  readout(s?.sources ? "S · CALCULATED" : "S · REPORTED", s ? `${s.value.toFixed(1)} VA` : "—");
-  readout("N · CALCULATED", n?.value != null ? `${n.value.toFixed(1)} VA` : "—",
+  readout(s?.sources ? "Apparent power (S)*" : "Apparent power (S)",
+    s ? `${s.value.toFixed(1)} VA` : "—",
+    s?.sources ? "Calculated from inverter U and I" : "Reported register when available");
+  readout("Nonactive power (N)*", n?.value != null ? `${n.value.toFixed(1)} VA` : "—",
     n?.assumption || "No co-located inverter calculation");
-  readout(pf?.sources ? "PF · CALCULATED" : "PF · REPORTED",
-    validPf ? validPf.value.toFixed(3) : "—");
-  readout("P/Q ANGLE · CALC", p && validQ ?
+  readout(pf?.sources ? "Power factor (PF)*" : "Power factor (PF)",
+    validPf ? validPf.value.toFixed(3) : "—",
+    pf?.sources ? "Calculated P/S; not directly reported" : "Reported register when available");
+  readout("Power vector angle*", p && validQ ?
     `${(Math.atan2(q.value, p.value) * 180 / Math.PI).toFixed(1)}°` : "—",
     "Calculated atan2(reported Q, reported P); not a measured voltage-current phase angle");
-  readout("QUADRANT", p && validQ && p.value !== 0 && q.value !== 0 ?
-    `Q${p.value > 0 ? q.value > 0 ? 1 : 4 : q.value > 0 ? 2 : 3}` : "—");
+  readout("Operating quadrant", !p || !validQ ? "—" :
+    p.value === 0 && q.value === 0 ? "Origin" :
+    p.value === 0 ? "Q axis" : q.value === 0 ? "P axis" :
+    `Q${p.value > 0 ? q.value > 0 ? 1 : 4 : q.value > 0 ? 2 : 3}`);
 
   const diagnostics = document.getElementById("pq-diagnostics");
   diagnostics.replaceChildren();
