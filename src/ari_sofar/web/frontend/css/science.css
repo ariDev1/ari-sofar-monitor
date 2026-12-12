@@ -1,12 +1,12 @@
-.quadrant-panel { display: flex; flex-direction: column; overflow: hidden; }
-.quadrant-display { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(260px, .85fr); gap: 8px; align-items: center; flex: 1 1 auto; min-height: 0; }
+.quadrant-panel { display: grid; grid-template-rows: auto auto auto auto; gap: 8px; container-type: inline-size; }
+.quadrant-display { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(260px, .85fr); gap: 8px; align-items: center; min-width: 0; }
 .quadrant-graphic { display: flex; flex-direction: column; align-items: center; min-width: 0; min-height: 0; }
 .inline-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 6px; color: var(--muted); font: .62rem var(--mono); }
 .inline-controls select { padding: 3px; font-size: .59rem; }
 .inline-controls label:has(input[type=radio]) { padding: 4px 6px; border: 1px solid var(--border); cursor: pointer; }
 .inline-controls label:has(input[type=radio]:checked) { border-color: var(--accent); color: var(--text); background: #142635; }
 .inline-controls input[type=radio] { position: absolute; opacity: 0; width: 1px; }
-#pq-plot { display: block; width: min(100%, 620px); height: auto; max-height: min(46vh, 500px); margin: 0 auto; }
+#pq-plot { display: block; width: min(100%, 620px); height: auto; margin: 0 auto; }
 .plot-grid { stroke: #314252; stroke-width: .8; vector-effect: non-scaling-stroke; }
 .plot-axis { stroke: #a0b5c7; stroke-width: 1.3; vector-effect: non-scaling-stroke; }
 .vector { stroke-width: 3.5; vector-effect: non-scaling-stroke; }
@@ -32,7 +32,7 @@
 .pq-calc-row { border-bottom: 1px dotted #25313d; }
 .pq-calc-row.pq-total { border-top: 1px solid var(--border); color: var(--text); }
 .pq-warning { color: var(--warning); }
-.history-panel { display: grid; grid-template-rows: auto auto auto auto minmax(0, 1fr); gap: 5px; }
+.history-panel { display: grid; grid-template-rows: repeat(4, auto) minmax(340px, auto); gap: 5px; container-type: inline-size; }
 .energy-meta { padding: 4px 6px; border-left: 2px solid var(--accent); color: var(--muted); font: .60rem var(--mono); overflow-x: auto; }
 .energy-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px 8px; margin-bottom: 3px; }
 .energy-heading strong { color: var(--text); font-family: var(--sans); font-size: .68rem; }
@@ -68,11 +68,11 @@
 .history-phase-controls label[data-series=l2] { color: #76e2a0; }
 .history-phase-controls label[data-series=l3] { color: #ffd166; }
 .history-phase-controls label[data-series=total] { color: #ff8bd1; }
-.history-workspace { display: grid; grid-template-columns: minmax(0, 3fr) minmax(255px, 1fr); gap: 6px; min-height: 0; overflow: hidden; }
-.chart-wrap { border: 1px solid var(--border); min-width: 0; background: #0e141b; }
+.history-workspace { display: grid; grid-template-columns: minmax(0, 3fr) minmax(255px, 1fr); gap: 6px; min-height: 340px; min-width: 0; }
+.chart-wrap { display: flex; flex-direction: column; align-self: start; border: 1px solid var(--border); min-width: 0; background: #0e141b; }
 .chart-heading { display: flex; justify-content: space-between; padding: 5px 7px; font: .6rem var(--mono); }
 .chart-heading span { color: var(--muted); font-size: .58rem; }
-#history-plot { display: block; width: 100%; height: calc(100% - 44px); min-height: 190px; cursor: crosshair; }
+#history-plot { display: block; width: 100%; height: 290px; min-height: 260px; flex: 0 0 290px; cursor: crosshair; }
 .chart-grid { stroke: #2a3744; vector-effect: non-scaling-stroke; }
 .chart-zero { stroke: #8297aa; vector-effect: non-scaling-stroke; }
 .chart-label { fill: #a4bbcb; font: 11px var(--mono); }
@@ -81,7 +81,7 @@
 .history-legend span:not(:last-child)::after { content: " ·"; color: var(--muted); }
 .history-outside { fill: var(--danger); font: 10px var(--mono); }
 .history-gap { stroke: var(--danger); stroke-width: 1; opacity: .5; stroke-dasharray: 2 3; }
-.sample-inspector { background: var(--surface-2); border-left: 1px solid var(--border); min-height: 0; overflow: auto; }
+.sample-inspector { background: var(--surface-2); border-left: 1px solid var(--border); min-width: 0; }
 .inspector-heading { display: flex; justify-content: space-between; align-items: center; padding: 5px 7px; border-bottom: 1px solid var(--border); }
 .inspector-heading h3 { font: bold .70rem var(--mono); margin-top: 2px; }
 .inspector-heading button { padding: 3px 6px; font: .53rem var(--mono); }
@@ -92,7 +92,11 @@
 #sample-summary .sample-marker { font-weight: 800; }
 #sample-evidence { border-top: 1px solid var(--border); padding: 5px; }
 #sample-evidence summary { cursor: pointer; color: var(--accent); font: .54rem var(--mono); }
-@media (max-width: 1250px) { .history-workspace { grid-template-columns: 1fr; } .sample-inspector { max-height: 270px; } }
+#sample-details details summary { cursor: pointer; color: var(--accent); }
+#sample-details details code { display: block; margin-top: 5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+@container (max-width: 800px) { .history-workspace { grid-template-columns: minmax(0, 1fr); } }
+.history-workspace:has(#sample-evidence[open]) { grid-template-columns: minmax(0, 1fr); }
+.history-workspace:has(#sample-evidence[open]) .sample-inspector { border-left: 0; border-top: 1px solid var(--border); }
 @media (max-width: 700px) {
   .pq-calculations { grid-template-columns: 1fr; }
   .history-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -100,9 +104,11 @@
   .history-time, .history-range, .history-navigation { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-start; }
   .history-context select { max-width: none; }
 }
-@media (max-width: 1450px) {
-  .quadrant-display { display: flex; flex-direction: column; }
-  .quadrant-graphic { width: 100%; }
+@container (max-width: 690px) {
+  .quadrant-display { grid-template-columns: minmax(0, 1fr); }
   .pq-calculations { width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  #pq-plot { width: min(100%, 480px); height: min(380px, 85vw); max-height: none; }
+  #pq-plot { width: min(100%, 480px); }
+}
+@container (max-width: 460px) {
+  .pq-calculations { grid-template-columns: minmax(0, 1fr); }
 }

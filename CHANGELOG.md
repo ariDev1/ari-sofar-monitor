@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.8 — responsive measurement workspace
+- Allow the main document and science workspace to grow and scroll instead of clipping the plot, history chart or sample inspector inside a fixed-height desktop grid.
+- Size plot/readout and chart/inspector arrangements from their own panel widths; reserve a readable history-chart height and keep the footer after document content.
+- Give P/Q axis labels SVG breathing room, retain equal axes and establish a ±50 W/var automatic minimum from the documented 10 W/var register increment. Expand immediately, contract after three quiet updates, and keep manual limits unchanged.
+- At P=Q=0 report an undefined angle and Origin; identify each signed axis separately. Measurement values, masks, acquisition and historical evidence are unchanged.
+- Align Battery disclosure typography with the instrument and keep full header firmware value and provenance available in its tooltip.
+- Validate geometry with synthetic Chromium viewports at 1920×1080, 1680×900, 1600×900, 1366×768, 1280×720, 1024×900, 960×960 and 768×1024, plus expanded disclosures and simulated page zoom. No live-device or actual browser-chrome fullscreen validation is claimed.
+
 ## 0.3.7 — opt-in, read-only equipment information discovery
 - Permit omission of manually configured device metadata and stop interpreting battery capacity from free-form installation descriptions. Explicit local capacity remains a labeled reference; no BMS capacity is claimed.
 - Add an optional device-assigned candidate3 identity plan: one reviewed, mask-gated FC03 request per completed electrical cycle when there is schedule slack, at startup/reconnect and at a low-frequency interval. Original words and decoder/catalogue provenance remain in the auxiliary evidence tables; partial sequences remain interrupted.

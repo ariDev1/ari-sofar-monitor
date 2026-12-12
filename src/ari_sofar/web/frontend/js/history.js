@@ -411,7 +411,17 @@ export async function select(item, pin = true) {
   };
   for (const [title, value] of Object.entries(values)) {
     const dt = document.createElement("dt"), dd = document.createElement("dd");
-    dt.textContent = title; dd.textContent = value ?? "—";
+    dt.textContent = title;
+    const printed = String(value ?? "—");
+    if (printed.length > 160) {
+      const disclosure = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "Show full stored context";
+      const full = document.createElement("code");
+      full.textContent = printed;
+      disclosure.append(summary, full);
+      dd.append(disclosure);
+    } else dd.textContent = printed;
     details.append(dt, dd);
   }
   state.selectedEvidence = {selected: pinned, exact, same_block: sameBlock,

@@ -12,17 +12,28 @@ const shape = (tag, attrs, text) => {
 };
 const supportLabel = value => value === true ? "supported" :
   value === false ? "unsupported" : "unknown";
-let automaticKey = "", previousLimit = null;
+// P and Q register scales are 10 W/var per word; five increments remain legible.
+const MIN_AUTO_LIMIT = 50;
+let automaticKey = "", previousLimit = null, quietCycles = 0;
 function niceLimit(peak) {
-  const magnitude = 10 ** Math.floor(Math.log10(Math.max(peak, 0.01)));
-  const scaled = peak * 1.15 / magnitude;
+  const wanted = Math.max(MIN_AUTO_LIMIT, peak * 1.15);
+  const magnitude = 10 ** Math.floor(Math.log10(wanted));
+  const scaled = wanted / magnitude;
   return (scaled <= 1 ? 1 : scaled <= 2 ? 2 : scaled <= 5 ? 5 : 10) * magnitude;
 }
-function axisLimit(peak, key) {
-  if (key !== automaticKey) { automaticKey = key; previousLimit = null; }
-  if (previousLimit === null || peak > previousLimit * .88 ||
-      peak < previousLimit * .32)
+function axisLimit(peak, key, complete) {
+  if (key !== automaticKey) {
+    automaticKey = key; previousLimit = null; quietCycles = 0;
+  }
+  if (previousLimit === null || peak > previousLimit * .88) {
     previousLimit = niceLimit(peak);
+    quietCycles = 0;
+  } else if (complete && peak < previousLimit * .28) {
+    if (++quietCycles >= 3) {
+      previousLimit = niceLimit(peak);
+      quietCycles = 0;
+    }
+  } else quietCycles = 0;
   return previousLimit;
 }
 const tick = value => Number(value.toPrecision(4)).toString();
@@ -53,9 +64,10 @@ export function renderQuadrant(snapshot) {
 
   const validPf = pf && (!pf.name || capability(pf.name) !== false) ? pf : null;
   const requested = Number(document.getElementById("pq-scale").value);
-  const peak = Math.max(0.01, Math.abs(p?.value || 0), validQ ? Math.abs(q.value) : 0);
+  const peak = Math.max(Math.abs(p?.value ?? 0), p && validQ ? Math.abs(q.value) : 0);
   const limit = requested > 0 && Number.isFinite(requested) ?
-    requested : axisLimit(peak, `${snapshot?.device_id || ""}/${location}/${phase}`);
+    requested : axisLimit(peak, `${snapshot?.device_id || ""}/${location}/${phase}`,
+      Boolean(p && validQ));
   const cx = 215, cy = 195, radius = 145;
   const line = (x1, y1, x2, y2, klass) =>
     svg.append(shape("line", {x1, y1, x2, y2, class: klass}));
@@ -126,12 +138,13 @@ export function renderQuadrant(snapshot) {
   readout(pf?.sources ? "Power factor (PF)*" : "Power factor (PF)",
     validPf ? validPf.value.toFixed(3) : "—",
     pf?.sources ? "Calculated P/S; not directly reported" : "Reported register when available");
-  readout("Power vector angle*", p && validQ ?
+  readout("Power vector angle*", p && validQ && (p.value !== 0 || q.value !== 0) ?
     `${(Math.atan2(q.value, p.value) * 180 / Math.PI).toFixed(1)}°` : "—",
     "Calculated atan2(reported Q, reported P); not a measured voltage-current phase angle");
   readout("Operating quadrant", !p || !validQ ? "—" :
     p.value === 0 && q.value === 0 ? "Origin" :
-    p.value === 0 ? "Q axis" : q.value === 0 ? "P axis" :
+    p.value === 0 ? q.value > 0 ? "+Q axis" : "−Q axis" :
+    q.value === 0 ? p.value > 0 ? "+P axis" : "−P axis" :
     `Q${p.value > 0 ? q.value > 0 ? 1 : 4 : q.value > 0 ? 2 : 3}`);
 
   const diagnostics = document.getElementById("pq-diagnostics");

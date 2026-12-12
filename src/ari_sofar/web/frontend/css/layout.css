@@ -1,7 +1,8 @@
 .workstation {
-  width: min(1900px, 100%); height: 100vh; min-height: 0; margin: auto;
-  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto auto minmax(0, 1fr) auto;
-  gap: 6px; padding: 6px 8px; overflow: hidden;
+  width: min(1900px, 100%); min-height: 100vh; margin: auto;
+  display: grid; grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: repeat(4, auto) auto auto;
+  align-content: start; gap: 6px; padding: 6px 8px;
 }
 .status-bar, .device-strip, .phase-panel, .dc-panel, .science-panel {
   border: 1px solid var(--border); border-radius: 3px; background: var(--surface); min-width: 0;
@@ -30,8 +31,8 @@
 .strip-state:empty { display: none; }
 .phase-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
 .dc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; align-items: start; }
-.science-grid { display: grid; grid-template-columns: minmax(490px, 38%) minmax(0, 1fr); gap: 6px; min-height: 0; overflow: hidden; }
-.science-panel { min-height: 0; padding: 6px 8px; overflow: hidden; }
+.science-grid { display: grid; grid-template-columns: minmax(490px, 38%) minmax(0, 1fr); gap: 6px; align-items: start; min-width: 0; }
+.science-panel { min-width: 0; padding: 6px 8px; }
 .section-title { margin-bottom: 5px; }
 .section-title h2 { margin-top: 2px; }
 .footer { display: flex; align-items: center; gap: 15px; padding: 5px 8px; border-top: 1px solid var(--border-strong); background: var(--surface); color: var(--muted); font-family: var(--mono); font-size: .56rem; }
@@ -51,9 +52,6 @@
 .export-form input, .export-form select, .export-form button { min-height: 30px; padding: 5px 8px; }
 .export-form p { color: var(--muted); font-size: .68rem; }
 @media (max-width: 1450px) {
-  .workstation { height: auto; min-height: 100vh; overflow: visible; grid-template-rows: auto auto auto auto minmax(390px, auto) auto; }
-  .science-grid { overflow: visible; }
-  .science-panel { overflow: visible; }
   .status-bar { grid-template-columns: 155px minmax(0, 1fr); }
   .utility-controls { grid-column: 1 / -1; }
   .utility-button { flex: 1; }
@@ -63,7 +61,6 @@
   .phase-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 1050px), (max-height: 760px) {
-  .workstation { grid-template-rows: repeat(4, auto) minmax(400px, auto) auto; }
   .science-grid { grid-template-columns: 1fr; }
   .phase-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .strip-state { display: none; }

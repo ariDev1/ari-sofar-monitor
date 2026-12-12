@@ -23,7 +23,8 @@ ROOT = Path(__file__).parents[1]
 def browser_service(tmp_path):
     cat = load_catalogue(ROOT / "registers/sofar_hyd_g3.toml")
     base = get_device(load_settings(ROOT / "config.example.toml"), "inverter_lab")
-    first = replace(base, id="synthetic_a", name="SYNTHETIC A", address="SET_LOCALLY")
+    first = replace(base, id="synthetic_a", name="SYNTHETIC A", address="SET_LOCALLY",
+                    firmware="SYNTHETIC_LONG_FIRMWARE_VERSION")
     second = replace(base, id="synthetic_b", name="SYNTHETIC B", address="SET_LOCALLY")
     database = tmp_path / "synthetic-browser.sqlite"
     class Transport:
@@ -128,7 +129,7 @@ def test_browser_signed_samples_drawers_device_isolation_and_pause(browser_servi
             "inverter_active_power_l3", "inverter_active_power_total"}
         page.locator("#history-pause").click()
         page.locator("#history-plot circle[data-measurement-id]").last.click()
-        page.locator("#sample-evidence summary").click()
+        page.locator("#sample-evidence > summary").click()
         page.locator("#sample-details").get_by_text("[65534]").wait_for()
         selected_before = page.locator("#sample-details").inner_text()
         page.locator("#history-plot").focus()
@@ -351,6 +352,182 @@ def test_browser_quadrant_equal_axes_and_stable_auto_range(browser_service):
         assert abs(result["dx"] - result["dy"]) < 0.1
         assert result["p"] >= 9
         page.close()
+        browser.close()
+
+
+def test_browser_axis_floor_hysteresis_and_missing_inputs(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1366, "height": 768})
+        page.goto(browser_service)
+        page.locator("#pq-plot .plot-tick").first.wait_for()
+        result = page.evaluate("""async () => {
+          const {renderQuadrant} = await import('/static/js/quadrant.js');
+          const snapshot = await (await fetch('/api/v1/devices/synthetic_a/latest')).json();
+          const p = snapshot.measurements.find(m => m.name === 'inverter_active_power_total');
+          const q = snapshot.measurements.find(m => m.name === 'inverter_reactive_power_total');
+          const axis = () => +[...document.querySelectorAll('#pq-plot .plot-tick')].at(-2).textContent;
+          const value = label => [...document.querySelectorAll('#pq-calculations span')]
+            .find(row => row.querySelector('b')?.textContent === label)?.querySelector('strong')?.textContent;
+          const results = [];
+          for (const [active, reactive] of [[0,0],[10,0],[-10,0],[0,10],[0,-10],
+            [400,400],[-400,400],[-400,-400],[400,-400],[0,0],[0,0],[0,0]]) {
+            p.value = active; q.value = reactive;
+            renderQuadrant(snapshot);
+            results.push({range: axis(), quadrant: value('Operating quadrant'),
+              angle: value('Power vector angle*')});
+          }
+          document.querySelector('#pq-scale').value = '200';
+          p.value = 300; q.value = 0; renderQuadrant(snapshot);
+          const manual = {range: axis(), value: value('Active power (P)')};
+          document.querySelector('#pq-scale').value = '';
+          snapshot.measurements = snapshot.measurements.filter(m => m !== p);
+          renderQuadrant(snapshot);
+          const missingP = {vector: document.querySelectorAll('#pq-plot .vector').length,
+            quadrant: value('Operating quadrant')};
+          snapshot.measurements.push(p);
+          snapshot.measurements = snapshot.measurements.filter(m => m !== q);
+          renderQuadrant(snapshot);
+          return {results, manual, missingP,
+            missingQ: {vector: document.querySelectorAll('#pq-plot .vector').length,
+              quadrant: value('Operating quadrant'), angle: value('Power vector angle*')}};
+        }""")
+        samples = result["results"]
+        assert [row["quadrant"] for row in samples[:5]] == [
+            "Origin", "+P axis", "−P axis", "+Q axis", "−Q axis"]
+        assert samples[0]["angle"] == "—"
+        assert [row["quadrant"] for row in samples[5:9]] == ["Q1", "Q2", "Q3", "Q4"]
+        assert all(row["range"] == 50 for row in samples[:5])
+        assert samples[5]["range"] >= 400
+        assert samples[9]["range"] == samples[8]["range"]
+        assert samples[10]["range"] == samples[8]["range"]
+        assert samples[11]["range"] == 50
+        assert result["manual"] == {"range": 200, "value": "+300 W"}
+        assert result["missingP"] == {"vector": 0, "quadrant": "—"}
+        assert result["missingQ"] == {"vector": 0, "quadrant": "—", "angle": "—"}
+        browser.close()
+
+
+def test_browser_firmware_tooltip_retains_full_reference(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1920, "height": 1080})
+        page.goto(browser_service)
+        firmware = page.locator("#firmware")
+        firmware.get_by_text("SYNTHETIC_LONG_FIRMWARE_VERSION", exact=False).wait_for()
+        assert "SYNTHETIC_LONG_FIRMWARE_VERSION" in firmware.get_attribute("title")
+        assert "locally configured reference" in firmware.get_attribute("title")
+        assert firmware.evaluate("element => element.scrollWidth > element.clientWidth")
+        browser.close()
+
+
+@pytest.mark.parametrize("viewport", [
+    (1920, 1080), (1680, 900), (1600, 900), (1366, 768),
+    (1280, 720), (1024, 900), (960, 960), (768, 1024),
+])
+def test_browser_full_workspace_geometry(browser_service, viewport):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": viewport[0], "height": viewport[1]})
+        page.goto(browser_service)
+        page.locator("#history-count").get_by_text("8", exact=True).wait_for()
+        page.locator("#history-pause").click()
+        page.locator("#history-plot circle[data-measurement-id]").last.click()
+        for zoom in (1, 1.25, 1.5):
+            # Browser zoom reduces the effective CSS viewport; headless Chromium
+            # has no browser chrome, so exercise its equivalent layout size.
+            page.set_viewport_size({"width": round(viewport[0] / zoom),
+                                    "height": round(viewport[1] / zoom)})
+            for expanded in (False, True):
+                for selector in (".battery-details", ".pq-evidence", "#sample-evidence"):
+                    page.locator(selector).evaluate("(element, open) => element.open = open", expanded)
+                measurements = page.evaluate("""() => {
+                  const rect = selector => document.querySelector(selector).getBoundingClientRect();
+                  const plot = rect('#pq-plot'), controls = rect('.inline-controls');
+                  const diagnostics = rect('.pq-evidence'), chart = rect('#history-plot');
+                  const chartBox = rect('.chart-wrap'), inspector = rect('.sample-inspector');
+                  const workspace = rect('.history-workspace'), footer = rect('.footer');
+                  const quadrant = rect('.quadrant-panel'), history = rect('.history-panel');
+                  const quadrantElement = document.querySelector('.quadrant-panel');
+                  const historyElement = document.querySelector('.history-panel');
+                  const labels = [...document.querySelectorAll('#pq-plot text')];
+                  const axisInside = labels.every(label => {
+                    const r = label.getBoundingClientRect();
+                    return r.left >= plot.left - 1 && r.right <= plot.right + 1 &&
+                      r.top >= plot.top - 1 && r.bottom <= plot.bottom + 1;
+                  });
+                  return {axisInside, controlsClear: controls.bottom <= plot.top + 1,
+                    diagnosticsClear: diagnostics.top >= plot.bottom - 1,
+                    quadrantInside: quadrantElement.scrollHeight <= quadrantElement.clientHeight + 1,
+                    historyInside: historyElement.scrollHeight <= historyElement.clientHeight + 1,
+                    chartHeight: chart.height, chartFits: chart.bottom <= chartBox.bottom + 1,
+                    inspectorFits: inspector.bottom <= workspace.bottom + 1,
+                    footerClear: footer.top >= Math.max(quadrant.bottom, history.bottom) + 1,
+                    horizontalOverflow: document.documentElement.scrollWidth >
+                      document.documentElement.clientWidth + 1};
+                }""")
+                assert measurements["axisInside"] and measurements["controlsClear"], (
+                    viewport, zoom, expanded, measurements)
+                assert measurements["diagnosticsClear"] and measurements["quadrantInside"], (
+                    viewport, zoom, expanded, measurements)
+                assert measurements["chartHeight"] >= 260 - 2, (
+                    viewport, zoom, expanded, measurements)
+                assert all(measurements[key] for key in
+                           ("historyInside", "chartFits", "inspectorFits", "footerClear")), (
+                               viewport, zoom, expanded, measurements)
+                assert not measurements["horizontalOverflow"], (
+                    viewport, zoom, expanded, measurements)
+        page.set_viewport_size({"width": viewport[0], "height": viewport[1]})
+        if viewport == (1680, 900):
+            page.screenshot(path="/tmp/opencode/sofar-corrected-1680x900-expanded.png",
+                            full_page=True)
+        for selector in (".battery-details", ".pq-evidence", "#sample-evidence"):
+            page.locator(selector).evaluate("element => element.open = false")
+        page.screenshot(path=str(Path("/tmp/opencode") /
+                                 f"sofar-corrected-{viewport[0]}x{viewport[1]}.png"),
+                        full_page=True)
+        browser.close()
+
+
+def test_browser_fullscreen_and_bidirectional_resize(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1280, "height": 720})
+        page.goto(browser_service)
+        page.locator("#history-count").get_by_text("8", exact=True).wait_for()
+        try:
+            page.evaluate("() => document.documentElement.requestFullscreen()")
+            page.wait_for_function("document.fullscreenElement !== null")
+        except Exception:
+            pytest.skip("Headless Chromium does not grant document fullscreen")
+        fullscreen = page.evaluate("""() => ({
+          plotHeight: document.querySelector('#history-plot').getBoundingClientRect().height,
+          horizontalOverflow: document.documentElement.scrollWidth >
+            document.documentElement.clientWidth + 1,
+          footerClear: document.querySelector('.footer').getBoundingClientRect().top >=
+            Math.max(...[...document.querySelectorAll('.science-panel')]
+              .map(panel => panel.getBoundingClientRect().bottom))
+        })""")
+        assert fullscreen["plotHeight"] >= 260 and not fullscreen["horizontalOverflow"]
+        assert fullscreen["footerClear"]
+        page.evaluate("() => document.exitFullscreen()")
+        page.wait_for_function("document.fullscreenElement === null")
+        for width, height in ((1280, 720), (1920, 1080), (960, 960), (1680, 900)):
+            page.set_viewport_size({"width": width, "height": height})
+            state = page.evaluate("""() => ({
+              plotHeight: document.querySelector('#history-plot').getBoundingClientRect().height,
+              horizontalOverflow: document.documentElement.scrollWidth >
+                document.documentElement.clientWidth + 1,
+              footerClear: document.querySelector('.footer').getBoundingClientRect().top >=
+                Math.max(...[...document.querySelectorAll('.science-panel')]
+                  .map(panel => panel.getBoundingClientRect().bottom))
+            })""")
+            assert state["plotHeight"] >= 260 and not state["horizontalOverflow"]
+            assert state["footerClear"]
         browser.close()
 
 
@@ -611,10 +788,13 @@ def test_quadrant_visual_states(browser_service, viewport):
                 snapshot.ac_capability.registers.find(r =>
                   r.measurement_id === 'inverter_reactive_power_total').supported = false;
               renderQuadrant(snapshot);
-              return {
-                vector: document.querySelectorAll('#pq-plot .vector').length,
-                active: document.querySelectorAll('#pq-plot .active-only').length,
-                quadrant: [...document.querySelectorAll('#pq-calculations span')]
+                  return {
+                    vector: document.querySelectorAll('#pq-plot .vector').length,
+                    active: document.querySelectorAll('#pq-plot .active-only').length,
+                    angle: [...document.querySelectorAll('#pq-calculations span')]
+                      .find(row => row.querySelector('b')?.textContent === 'Power vector angle*')
+                      ?.querySelector('strong')?.textContent,
+                    quadrant: [...document.querySelectorAll('#pq-calculations span')]
                   .find(row => row.querySelector('b')?.textContent === 'Operating quadrant')
                   ?.querySelector('strong')?.textContent
               };
@@ -628,8 +808,9 @@ def test_quadrant_visual_states(browser_service, viewport):
                 assert result["vector"] == result["active"] == 0
             if scenario == "zero":
                 assert result["quadrant"] == "Origin"
+                assert result["angle"] == "—"
             if scenario == "on_axis":
-                assert result["quadrant"] == "P axis"
+                assert result["quadrant"] == "+P axis"
             if scenario == "positive":
                 page.locator("#pq-scale").fill("50")
                 scaled = page.evaluate("""async () => {

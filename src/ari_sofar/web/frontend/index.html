@@ -14,7 +14,7 @@
 <body>
 <main class="workstation">
   <header class="status-bar">
-    <div class="identity"><span class="eyebrow">ARI SOFAR Monitor · v0.3.7</span><strong id="device-name">No device</strong></div>
+    <div class="identity"><span class="eyebrow">ARI SOFAR Monitor · v0.3.8</span><strong id="device-name">No device</strong></div>
     <div class="status-items">
       <span>Device IP<strong id="target-address">—</strong></span>
       <span>Protocol<strong id="transport">—</strong></span>
@@ -57,7 +57,7 @@
       <div class="inline-controls"><label for="pq-location">Measurement point</label><select id="pq-location"><option value="inverter">Inverter AC</option><option value="pcc">Grid (PCC)</option></select><span>Phase</span><label><input id="show-l1" name="pq-phase" type="radio"> L1</label><label><input id="show-l2" name="pq-phase" type="radio"> L2</label><label><input id="show-l3" name="pq-phase" type="radio"> L3</label><label><input id="show-total" name="pq-phase" type="radio" checked> Total</label><span class="axis-control"><label for="pq-scale">Axis range ±</label><input id="pq-scale" type="number" min="0" step="any" placeholder="Auto" aria-label="Manual P/Q axis limit; blank for automatic"></span></div>
       <div class="quadrant-display">
         <div class="quadrant-graphic">
-          <svg id="pq-plot" viewBox="0 0 430 390" role="img" aria-label="Measured signed P/Q vectors with common axis scale"></svg>
+          <svg id="pq-plot" viewBox="0 0 470 430" role="img" aria-label="Measured signed P/Q vectors with common axis scale"></svg>
           <div id="pq-legend" class="legend"></div>
         </div>
         <div id="pq-calculations" class="pq-calculations" aria-label="Selected phase engineering readout"></div>

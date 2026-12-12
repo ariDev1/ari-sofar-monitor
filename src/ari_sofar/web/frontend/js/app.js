@@ -64,8 +64,8 @@ async function refresh(id = selected, token = generation) {
   text("firmware", controller ? `${controller.value}${controller.stale ? " · stale" : ""}` :
     device?.firmware ? `${device.firmware} · local reference` : "—");
   document.getElementById("firmware").title = controller ?
-    `Inverter master DSP · ${controller.validation_status} · ${controller.observed_at}` :
-    device?.firmware ? "Locally configured reference, not acquired" : "Not acquired";
+    `${controller.value} · inverter master DSP · ${controller.validation_status} · ${controller.observed_at}` :
+    device?.firmware ? `${device.firmware} · locally configured reference, not acquired` : "Not acquired";
   text("latency", data.blocks.map(b => b.latency_ms).filter(v => v != null)
     .reduce((a, v) => a + v, 0).toFixed(1) + " ms");
   document.getElementById("latency").title =
