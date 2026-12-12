@@ -1,4 +1,5 @@
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import time
 
@@ -13,6 +14,7 @@ from ari_sofar.devices import get_device, load_settings
 from ari_sofar.metadata_discovery import MetadataDiscovery
 from ari_sofar.scheduling import StateScheduler
 from ari_sofar.storage import Store
+from ari_sofar.web.queries import EvidenceQueries
 
 ROOT = Path(__file__).parents[1]
 
@@ -346,6 +348,81 @@ def test_metadata_reserve_is_only_present_while_due():
     discovery.next_due = time.monotonic() + 100
     assert not discovery.is_due()
     assert discovery.reserve_seconds() == 0
+
+
+def test_adaptive_state_acquisition_works_with_base_catalogue(tmp_path):
+    base, _ = catalogues()
+    configured = device(state_policy="adaptive")
+    store = Store(tmp_path / "base-adaptive.sqlite")
+    transport = FakeTransport()
+    run_worker(configured, lambda _: transport, base, store, cycles=2)
+    assert transport.calls.count((0x0404, 1)) >= 1
+    assert store.db.execute(
+        "select count(*) from blocks where name='ac' and register_count=62"
+    ).fetchone()[0] == 2
+    row = store.db.execute("""
+        select value,catalogue_id,catalogue_version,decoder_version,raw_words_json
+        from measurements where name='inverter_operating_state' limit 1
+    """).fetchone()
+    assert row is not None
+    assert row[0] == 2
+    assert row[1] == "sofar_hyd_g3" and row[2] == "0.2.0"
+    assert row[3]
+    assert row[4] == "[2]"
+    assert len(base.definitions) == 52
+    store.close()
+
+
+def test_base_catalogue_state_is_visible_to_existing_transition_consumer(tmp_path):
+    base, _ = catalogues()
+    class StateTransport(FakeTransport):
+        state = 0
+        def read_holding_registers(self, address, count):
+            if address == 0x0404:
+                self.calls.append((address, count))
+                return [self.state]
+            return super().read_holding_registers(address, count)
+
+    transport = StateTransport()
+    configured = device(state_policy="every_cycle")
+    store = Store(tmp_path / "base-transition.sqlite")
+    run_worker(configured, lambda _: transport, base, store, cycles=1)
+    transport.state = 2
+    run_worker(configured, lambda _: transport, base, store, cycles=1)
+    store.close()
+    now = datetime.now(timezone.utc)
+    result = EvidenceQueries(tmp_path / "base-transition.sqlite").operating_transitions(
+        configured.id, (now - timedelta(minutes=1)).isoformat(),
+        (now + timedelta(minutes=1)).isoformat())
+    assert len(result["transitions"]) == 1
+    state = result["transitions"][0]["first_observed_state"]
+    assert state["catalogue_id"] == "sofar_hyd_g3"
+    assert state["catalogue_version"] == "0.2.0"
+
+
+def test_base_adaptive_preserves_existing_electrical_series(tmp_path):
+    base, _ = catalogues()
+    def ac_rows(path):
+        store = Store(path)
+        try:
+            return store.db.execute("""
+                SELECT m.name,m.value,m.raw_words_json,m.catalogue_id,
+                       m.catalogue_version,m.decoder_version
+                FROM measurements m JOIN blocks b ON b.block_id=m.block_id
+                WHERE b.name='ac' ORDER BY m.cycle_id,m.name
+            """).fetchall()
+        finally:
+            store.close()
+
+    first_store = Store(tmp_path / "base-disabled-2.sqlite")
+    second_store = Store(tmp_path / "base-adaptive-2.sqlite")
+    run_worker(device(state_policy="disabled"), lambda _: FakeTransport(),
+               base, first_store, cycles=2)
+    run_worker(device(state_policy="adaptive"), lambda _: FakeTransport(),
+               base, second_store, cycles=2)
+    first_store.close(); second_store.close()
+    assert ac_rows(tmp_path / "base-disabled-2.sqlite") == ac_rows(
+        tmp_path / "base-adaptive-2.sqlite")
 
 
 def test_run_worker_preserves_base_schedule_and_v03_every_cycle(tmp_path):

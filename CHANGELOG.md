@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.3b5 — operational state acquisition and DC bus integration preparation
+- Verify offline that explicit adaptive state scheduling works with the existing base `sofar_hyd_g3/0.2.0` catalogue: 62-word AC layout, all 52 definitions, base catalogue provenance, state raw words, and unchanged AC measurement series. No catalogue identity change is required.
+- Document exact private per-device adaptive settings for ARI/Labor, preserving all other parameters, plus an external backup and rollback procedure. Private configuration is not modified.
+- Extend offline state diagnostics with observation intervals and maximum observed state gap; missing/deferred state remains non-observed and is never fabricated. Historical deferrals remain indistinguishable from not-requested cycles without runtime evidence.
+- Document a capability-gated internal DC-bus integration design reusing the existing versioned `dc_bus_voltage` definition and mask bit 12, with no activation, no arbitrary address configuration and no production eligibility change.
+- Document compact visualization preparation for state and future DC bus without UI changes; a previous DC bus value is never presented as live.
+- Add tests for base-catalogue adaptive acquisition, existing transition-consumer compatibility and unchanged electrical series. No physical requests, config change, database migration, DC bus or CHINT acquisition. Regression: see the release report.
+
 ## 0.4.3b4 — adaptive recovery, deadline authority and adaptive acceptance preparation
 - Replace the unbounded failure penalty with a 30 s bounded communication/storage penalty; decode failures add no link-latency penalty. A 0.15 s startup fallback and time-expiring history prevent an expired penalty from causing permanent scheduling lockout, while still requiring the conservative margin and never forcing a state request past the electrical deadline.
 - Establish one authoritative next-start target (`deadline + poll_interval`) shared by the worker and scheduler. Rebase after overrun/backoff can only move the actual start later, so optional scheduling is conservative. No catch-up bursts or extra connections.

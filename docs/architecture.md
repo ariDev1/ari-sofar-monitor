@@ -2,9 +2,11 @@
 
 Python 3.12 package layers are device registry (`devices`), per-device catalogue and pure decoder, read-only transport, one authoritative worker engine, SQLite evidence store, separate calculations and CLI. Transport exposes only holding-register reads and disconnect; RTU can implement the same contract later.
 
-## Accepted v0.4.2 baseline and v0.4.3b4 research
+## Accepted v0.4.2 baseline and v0.4.3b5 research
 
 v0.4.2 documents and preserves the complete measurement-source architecture: inverter-internal AC, the inverter's separate PCC register block, the configured PCC sample mode, BMS/battery evidence, energy counters and the logger transport. `0x1060` is recorded as **inverter configuration**, not meter identity, presence, wiring or communication status; the operator-confirmed CHINT DTSU666 meters on both installations are installation reference, not acquired metadata. Raw words, decoded rows and calculated quantities remain separate layers.
+
+v0.4.3b5 prepares productive adaptive operating-state acquisition on the existing `sofar_hyd_g3/0.2.0` catalogue without changing its identity, definitions or essential electrical layout. It documents reversible private activation/rollback, adds state observation-interval/max-gap diagnostics, and prepares a capability-gated internal DC-bus integration and compact visualization path without activating `0x06CC`.
 
 v0.4.3b4 corrects adaptive recovery and deadline authority: the failure penalty and latency history are time-bounded (no permanent lockout), a startup fallback of 0.15 s is used, and the scheduler shares the worker's earliest next-start target rather than overestimating margin. An adaptive acceptance mode with temporary ARI/Labor margins is added; no policy is activated.
 

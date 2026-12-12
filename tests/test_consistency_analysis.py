@@ -420,6 +420,9 @@ def test_operating_state_mapping_is_documented_and_unknown_codes_stay_unknown(tm
     assert state["coverage"]["by_category"] == {
         "grid_connected": 2, "unknown_code_7": 1, "state_not_observed": 1}
     assert state["coverage"]["state_observations"] == 3
+    assert state["coverage"]["same_cycle_observation_coverage"] == 0.75
+    assert state["observation_intervals_seconds"]["count"] == 2
+    assert state["max_observation_gap_seconds"] >= 1.0
     # One observed code change; the missing state is not carried forward.
     assert len(state["transitions"]) == 1
     assert state["transitions"][0]["from"]["code"] == 2

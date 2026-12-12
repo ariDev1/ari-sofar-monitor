@@ -596,6 +596,10 @@ def operating_state_report(cycles, by_cycle, cycle_block_names,
         if len(requests) >= 2:
             state_request_spreads.append(
                 (max(requests) - min(requests)).total_seconds())
+    observation_intervals = [
+        (parse_time(later["observed_at"]) -
+         parse_time(earlier["observed_at"])).total_seconds()
+        for earlier, later in zip(observations, observations[1:])]
     transitions = []
     for earlier, later in zip(observations, observations[1:]):
         if earlier["code"] != later["code"]:
@@ -798,10 +802,15 @@ def operating_state_report(cycles, by_cycle, cycle_block_names,
             "state_observations": len(observations),
             "observation_fraction": (len(observations) / len(cycles)
                                      if cycles else None),
+            "same_cycle_observation_coverage": (
+                len(observations) / len(cycles) if cycles else None),
             "by_category": dict(categories),
             "by_code": dict(codes),
             "by_status": dict(statuses),
         },
+        "observation_intervals_seconds": summary(observation_intervals),
+        "max_observation_gap_seconds": (
+            max(observation_intervals) if observation_intervals else None),
         "transitions": transitions,
         "segments": segments,
         "conditions": conditions,
