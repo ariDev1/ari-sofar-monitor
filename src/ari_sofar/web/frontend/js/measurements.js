@@ -1,32 +1,44 @@
 // SOFAR labels map to stable catalogue IDs, never to inferred flow directions.
 import {formatValue, signClass} from "./formatting.js";
+import {AcPersistence} from "./ac-persistence.js";
+
+const acPersistence = new AcPersistence();
+let acAnimationFrame = null;
+const AC_METER_GROUPS = {
+  inverter_current: {unit: "A", min: 0.25, signed: false},
+  pcc_current: {unit: "A", min: 0.25, signed: false},
+  inverter_active_power: {unit: "W", min: 50, signed: true},
+  pcc_active_power: {unit: "W", min: 50, signed: true},
+  inverter_apparent_power: {unit: "VA", min: 50, signed: false},
+  inverter_calculated_pf: {unit: "", min: 1, signed: true, pf: true},
+};
 const AC_PHASES = ["l1", "l2", "l3", "total"];
 const AC_MATRICES = [
   {
     location: "inverter", title: "Inverter AC", note: "Reported · calculated *",
     rows: [
       {label: "Voltage", channel: p => p === "total" ? null : `ac_voltage_${p}`},
-      {label: "Current", channel: p => p === "total" ? null : `inverter_current_${p}`, meter: "unsigned"},
-      {label: "Active power", channel: p => `inverter_active_power_${p}`, meter: "signed"},
+      {label: "Current", channel: p => p === "total" ? null : `inverter_current_${p}`, meter: "unsigned", group: "inverter_current"},
+      {label: "Active power", channel: p => `inverter_active_power_${p}`, meter: "signed", group: "inverter_active_power"},
       {label: "Reactive power", channel: p => `inverter_reactive_power_${p}`},
       {label: "Power factor", channel: p => p === "total" ? "power_factor_total_reported" :
         `inverter_power_factor_${p}_candidate`},
       {label: "Reported S", channel: p => p === "total" ?
         "inverter_apparent_power_total_reported" : null},
       {label: "Apparent S*", channel: p => p === "total" ? null :
-        `inverter_apparent_power_${p}`, calc: true, meter: "unsigned"},
+        `inverter_apparent_power_${p}`, calc: true, meter: "unsigned", group: "inverter_apparent_power"},
       {label: "Nonactive N*", channel: p => p === "total" ? null :
         `inverter_non_active_power_${p}`, calc: true},
       {label: "Calculated PF*", channel: p => p === "total" ? null :
-        `inverter_calculated_pf_${p}`, calc: true, meter: "signed", meterScale: 1},
+        `inverter_calculated_pf_${p}`, calc: true, meter: "signed", group: "inverter_calculated_pf"},
     ],
   },
   {
     location: "pcc", title: "Grid (PCC)", note: "PCC voltage not identified",
     rows: [
       {label: "Current", channel: p => p === "total" ? null : `pcc_current_${p}`,
-       meter: "unsigned"},
-      {label: "Active power", channel: p => `pcc_active_power_${p}`, meter: "signed"},
+       meter: "unsigned", group: "pcc_current"},
+      {label: "Active power", channel: p => `pcc_active_power_${p}`, meter: "signed", group: "pcc_active_power"},
       {label: "Reactive power", channel: p => `pcc_reactive_power_${p}`},
       {label: "Power factor", channel: p => p === "total" ? null :
         `pcc_power_factor_${p}`},
@@ -382,16 +394,23 @@ function buildAcWorkspace() {
           cell.dataset.channel = channel;
           if (row.meter && phase !== "total") {
             cell.dataset.meter = row.meter;
-            if (row.meterScale) cell.dataset.meterScale = String(row.meterScale);
             const meter = document.createElement("span");
             meter.className = "cell-meter";
             meter.setAttribute("aria-hidden", "true");
-            meter.append(document.createElement("i"));
+            for (const part of ["meter-track", "meter-trail pos", "meter-trail neg",
+                                "meter-level pos", "meter-level neg",
+                                "meter-peak pos", "meter-peak neg", "meter-instant"]) {
+              const span = document.createElement("span");
+              span.className = part;
+              meter.append(span);
+            }
             cell.append(meter);
           }
-          acCells.push({cell, channel, phase, meter: row.meter && phase !== "total",
-                        row: `${spec.location}:${row.label}`,
-                        meterScale: row.meterScale || 0});
+          acCells.push({cell, channel, phase,
+                        meter: Boolean(row.meter && phase !== "total"),
+                        group: row.group,
+                        config: row.meter && phase !== "total" ? AC_METER_GROUPS[row.group] : null,
+                        row: `${spec.location}:${row.label}`});
         } else {
           cell.dataset.unavailable = "not_applicable";
           strong.title = "Not available for this measurement point";
@@ -410,47 +429,130 @@ function buildAcWorkspace() {
 // across L1-L3 only, so phases are comparable; the reported total never sets
 // the scale. Signed rows grow from the cell centre, unsigned from the left.
 // A missing/unsupported value draws no bar; a measured zero draws a tick.
-function renderAcBars() {
-  const groups = new Map();
-  for (const item of acCells) {
-    if (!item.meter) continue;
-    if (!groups.has(item.row)) groups.set(item.row, []);
-    groups.get(item.row).push(item);
+function applyMeter(item, view) {
+  const cell = item.cell;
+  const meter = cell.querySelector(".cell-meter");
+  if (!meter) return;
+  if (!view || !view.valid) {
+    meter.hidden = true;
+    cell.dataset.meterState = "na";
+    delete cell.dataset.overRange;
+    return;
   }
-  for (const items of groups.values()) {
-    const values = items.map(item => Number(item.cell.dataset.numeric))
-      .filter(value => Number.isFinite(value));
-    const maxAbs = Math.max(0, ...values.map(Math.abs));
-    const signed = items[0].meter === "signed";
-    const scale = Math.max(items[0].meterScale || 0, maxAbs, 1e-9);
-    for (const item of items) {
-      const cell = item.cell;
-      const meter = cell.querySelector(".cell-meter");
-      const fill = meter?.querySelector("i");
-      if (!fill) continue;
-      const raw = cell.dataset.numeric;
-      if (raw === "") {
-        cell.dataset.meterState = "na";
-        meter.hidden = true;
-        continue;
-      }
-      meter.hidden = false;
-      const value = Number(raw);
-      const percent = Math.min(100, Math.abs(value) / scale * (signed ? 50 : 100));
-      fill.style.width = `${percent}%`;
-      if (signed) {
-        fill.style.left = value >= 0 ? "50%" : `${50 - percent}%`;
-        cell.dataset.meterSign = value < 0 ? "negative" : "positive";
-      } else {
-        fill.style.left = "0";
-      }
-      cell.dataset.meterState = value === 0 ? "zero" : "set";
+  meter.hidden = false;
+  cell.dataset.meterState = view.value === 0 ? "zero" : "set";
+  const setWidth = (selector, percent) => {
+    const part = meter.querySelector(selector);
+    if (part) part.style.width = `${percent.toFixed(2)}%`;
+  };
+  setWidth(".meter-level.pos", view.pctPos);
+  setWidth(".meter-level.neg", view.pctNeg);
+  setWidth(".meter-trail.pos", view.trailPctPos);
+  setWidth(".meter-trail.neg", view.trailPctNeg);
+  const setMarker = (selector, percent) => {
+    const part = meter.querySelector(selector);
+    if (part) part.style.left = `${percent.toFixed(2)}%`;
+  };
+  if (item.config.signed) {
+    setMarker(".meter-peak.pos", 50 + view.peakPctPos);
+    setMarker(".meter-peak.neg", 50 - view.peakPctNeg);
+  } else {
+    setMarker(".meter-peak.pos", view.peakPctPos);
+  }
+  const instant = meter.querySelector(".meter-instant");
+  if (instant) {
+    if (item.config.signed) {
+      instant.style.left = view.value < 0 ?
+        `calc(50% - ${view.instPct.toFixed(2)}%)` :
+        `calc(50% + ${view.instPct.toFixed(2)}%)`;
+    } else {
+      instant.style.left = `${view.instPct.toFixed(2)}%`;
     }
   }
+  cell.dataset.overRange = view.overRange ? "true" : "false";
+  const strong = cell.querySelector("strong");
+  const unit = item.config.unit;
+  if (view.scale != null && strong) {
+    const scaleText = item.config.pf ? view.scale.toFixed(2) :
+      formatValue(view.scale, item.channel, unit).replace(/^[+-]/, "");
+    const marker = "; graphical bar scale ";
+    const base = strong.title.split(marker)[0];
+    strong.title = `${base}${marker}${
+      item.config.signed ? "±" : "0–"}${scaleText}${unit ? ` ${unit}` : ""}`;
+  }
 }
-function renderAcWorkspace(snapshot, map) {
+function applyAcViews(views) {
+  const deviceId = acPersistence.deviceId;
+  if (deviceId == null) return;
+  for (const item of acCells) {
+    if (!item.meter) continue;
+    applyMeter(item, views.get(acPersistence.key(deviceId, item.group, item.phase)));
+  }
+}
+function scheduleAcAnimation() {
+  if (acAnimationFrame !== null || document.visibilityState === "hidden" ||
+      !acVisible) return;
+  acAnimationFrame = requestAnimationFrame(stepAcAnimation);
+}
+function stepAcAnimation(timestamp) {
+  acAnimationFrame = null;
+  const views = acPersistence.step(timestamp);
+  applyAcViews(views);
+  if (!acPersistence.settled(timestamp)) scheduleAcAnimation();
+}
+let acVisibilityBound = false;
+let acVisible = true;
+let acObserver = null;
+function bindAcVisibility() {
+  if (acVisibilityBound) return;
+  acVisibilityBound = true;
+  if ("IntersectionObserver" in window && !acObserver) {
+    acObserver = new IntersectionObserver(entries => {
+      acVisible = entries.some(entry => entry.isIntersecting);
+      if (!acVisible) {
+        if (acAnimationFrame !== null) {
+          cancelAnimationFrame(acAnimationFrame);
+          acAnimationFrame = null;
+        }
+      } else {
+        scheduleAcAnimation();
+      }
+    }, {threshold: 0});
+    acObserver.observe(document.querySelector(".ac-section"));
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      if (acAnimationFrame !== null) {
+        cancelAnimationFrame(acAnimationFrame);
+        acAnimationFrame = null;
+      }
+      return;
+    }
+    const now = performance.now();
+    acPersistence.settle(now);
+    applyAcViews(acPersistence.views());
+    scheduleAcAnimation();
+  });
+}
+function renderAcWorkspace(snapshot, map, deviceId, stale = false) {
   if (!acBuilt || !document.getElementById("ac-matrices")?.childElementCount)
     buildAcWorkspace();
+  bindAcVisibility();
+  const section = document.querySelector(".ac-section");
+  const badge = document.getElementById("ac-stale");
+  if (!snapshot) {
+    acPersistence.reset();
+    for (const item of acCells) {
+      setValue(item.cell, null, item.channel);
+      if (item.meter) applyMeter(item, null);
+    }
+    for (const key of acKeyCells)
+      setValue(key, null, key.dataset.channel);
+    section.dataset.stale = "false";
+    if (badge) badge.hidden = true;
+    return;
+  }
+  const entries = [];
   for (const item of acCells) {
     let measurement = map.get(item.channel);
     if (!measurement && snapshot?.derived?.[item.channel]) {
@@ -459,12 +561,39 @@ function renderAcWorkspace(snapshot, map) {
         sign_status: calculation.sign || "assumed co-location"};
     }
     setValue(item.cell, measurement, item.channel);
+    if (item.meter) {
+      const raw = item.cell.dataset.numeric;
+      const value = raw === "" ? null : Number(raw);
+      entries.push({
+        group: item.group, phase: item.phase, value,
+        unit: measurement?.unit || item.config.unit,
+        signed: item.config.signed, minScale: item.config.min,
+        pf: Boolean(item.config.pf),
+      });
+    }
   }
   for (const key of acKeyCells)
     setValue(key, map.get(key.dataset.channel), key.dataset.channel);
-  renderAcBars();
+  const now = performance.now();
+  if (stale) {
+    acPersistence.markStale(now);
+    if (acAnimationFrame !== null) {
+      cancelAnimationFrame(acAnimationFrame);
+      acAnimationFrame = null;
+    }
+    section.dataset.stale = "true";
+    if (badge) badge.hidden = false;
+    applyAcViews(acPersistence.views());
+    return;
+  }
+  section.dataset.stale = "false";
+  if (badge) badge.hidden = true;
+  acPersistence.markValid(now);
+  const views = acPersistence.update(deviceId, entries, now);
+  applyAcViews(views);
+  scheduleAcAnimation();
 }
-export function renderMeasurements(snapshot, device = null) {
+export function renderMeasurements(snapshot, device = null, status = null) {
   const map = byName(snapshot);
   const support = snapshot?.ac_capability;
   for (const [name, measurement] of map) {
@@ -476,7 +605,11 @@ export function renderMeasurements(snapshot, device = null) {
         (declared.supported ? "supported" : "unsupported") : "unknown",
         capability_word: declared?.raw_word ?? null});
   }
-  renderAcWorkspace(snapshot, map);
+  const deviceId = device?.id || snapshot?.device_id || null;
+  const stale = Boolean(status && status.fresh === false) ||
+    Boolean(snapshot?.cycle?.communication_outcome &&
+            snapshot.cycle.communication_outcome !== "success");
+  renderAcWorkspace(snapshot, map, deviceId, stale);
   const pv = document.getElementById("pv-measurements");
   if (!pv.childElementCount) {
     for (const input of ["pv1", "pv2"])

@@ -30,14 +30,39 @@
 .ac-table tr.calc { border-top: 1px solid var(--border); }
 .ac-table tr.calc th { color: var(--accent); }
 .ac-table td[data-unavailable=not_applicable] strong { color: var(--muted); }
-.cell-meter { position: absolute; left: 5px; right: 5px; bottom: 1px; height: 2px; pointer-events: none; }
-.cell-meter i { position: absolute; top: 0; bottom: 0; opacity: .8; }
-.ac-table td[data-phase=l1] .cell-meter i { background: #70d7ff; }
-.ac-table td[data-phase=l2] .cell-meter i { background: #76e2a0; }
-.ac-table td[data-phase=l3] .cell-meter i { background: #ffd166; }
+.cell-meter { position: absolute; left: 5px; right: 5px; bottom: 0; height: 4px; pointer-events: none; }
+.cell-meter > span { position: absolute; bottom: 0; display: block; }
+.meter-track { left: 0; right: 0; height: 1px; background: #44566a66; }
+.ac-table td[data-meter=signed] .cell-meter::before { content: ""; position: absolute; left: 50%; bottom: 0; width: 1px; height: 4px; background: #8fa6b8; opacity: .45; }
+.meter-level { height: 2px; }
+.meter-trail { height: 2px; opacity: .28; }
+.meter-peak { width: 1px; height: 3px; opacity: .6; transform: translateX(-50%); }
+.meter-instant { width: 1px; height: 4px; transform: translateX(-50%); }
+.meter-level.pos, .meter-trail.pos { left: 50%; }
+.meter-level.neg, .meter-trail.neg { right: 50%; }
+.ac-table td[data-meter=unsigned] .meter-level.pos,
+.ac-table td[data-meter=unsigned] .meter-trail.pos { left: 0; }
+.ac-table td[data-meter=unsigned] .meter-level.neg,
+.ac-table td[data-meter=unsigned] .meter-trail.neg,
+.ac-table td[data-meter=unsigned] .meter-peak.neg { display: none; }
+.ac-table td[data-phase=l1] .meter-level,
+.ac-table td[data-phase=l1] .meter-trail,
+.ac-table td[data-phase=l1] .meter-peak,
+.ac-table td[data-phase=l1] .meter-instant { background: #70d7ff; }
+.ac-table td[data-phase=l2] .meter-level,
+.ac-table td[data-phase=l2] .meter-trail,
+.ac-table td[data-phase=l2] .meter-peak,
+.ac-table td[data-phase=l2] .meter-instant { background: #76e2a0; }
+.ac-table td[data-phase=l3] .meter-level,
+.ac-table td[data-phase=l3] .meter-trail,
+.ac-table td[data-phase=l3] .meter-peak,
+.ac-table td[data-phase=l3] .meter-instant { background: #ffd166; }
 .ac-table td[data-meter-state=na] .cell-meter { display: none; }
-.ac-table td[data-meter=unsigned][data-meter-state=zero] .cell-meter i { left: 0 !important; width: 2px !important; }
-.ac-table td[data-meter=signed][data-meter-state=zero] .cell-meter i { left: calc(50% - 1px) !important; width: 2px !important; }
+.ac-table td[data-meter=unsigned][data-meter-state=zero] .meter-instant { left: 0 !important; }
+.ac-table td[data-meter=signed][data-meter-state=zero] .meter-instant { left: 50% !important; }
+.ac-section[data-stale=true] .cell-meter { opacity: .35; filter: saturate(.55); }
+.ac-stale { align-self: center; padding: 0 6px; border: 1px solid var(--warning); color: var(--warning); font: .56rem var(--mono); text-transform: uppercase; letter-spacing: .06em; }
+.ac-stale[hidden] { display: none; }
 .ac-consistency { padding: 2px 6px 4px; border-top: 1px solid var(--border); }
 .ac-consistency[hidden] { display: none; }
 .ac-consistency #phase-sums { border-top: 0; padding: 2px 0; }

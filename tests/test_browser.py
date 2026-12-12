@@ -947,3 +947,190 @@ def test_history_l3_negative_visible_without_changing_evidence(browser_service):
         markers = page.locator("#history-plot circle[data-series=inverter_active_power_l3]")
         assert all(markers.nth(i).get_attribute("fill") == "#ffd166" for i in range(2))
         browser.close()
+
+
+def test_ac_persistence_timing_scaling_and_signed_state(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page()
+        page.goto(browser_service)
+        page.locator("#history-count").get_by_text("8", exact=True).wait_for()
+        result = page.evaluate("""async () => {
+          const {AcPersistence, niceStep} =
+            await import('/static/js/ac-persistence.js');
+          const entries = value => [{group: 'g', phase: 'l1', value,
+            signed: false, minScale: 50, unit: 'W'}];
+          const p = new AcPersistence();
+          p.update('dev', entries(0), 0);
+          p.update('dev', entries(1000), 10);
+          p.step(10); p.step(70);
+          const attack = p.views().get('dev|g|l1').displayPos;
+          p.step(2000);
+          const atTarget = p.views().get('dev|g|l1').displayPos;
+          p.update('dev', entries(0), 2000);
+          p.step(2010); p.step(2060);
+          const slowDecay = p.views().get('dev|g|l1').displayPos;
+          const trail = p.views().get('dev|g|l1').trailPos;
+          p.step(12000);
+          const decayed = p.views().get('dev|g|l1').displayPos;
+          const peak = new AcPersistence();
+          peak.update('d', entries(1000), 0);
+          peak.update('d', entries(0), 1000);
+          peak.step(2000);
+          const held = peak.views().get('d|g|l1').peakPos;
+          peak.step(4500);
+          const expiring = peak.views().get('d|g|l1').peakPos;
+          peak.step(9000);
+          const expired = peak.views().get('d|g|l1').peakPos;
+          const sign = new AcPersistence();
+          const signed = value => [{group: 'p', phase: 'l1', value,
+            signed: true, minScale: 50, unit: 'W'}];
+          sign.update('d', signed(100), 0);
+          sign.update('d', signed(-100), 1000);
+          sign.step(1000); sign.step(1060);
+          const s = sign.views().get('d|p|l1');
+          const sc = new AcPersistence();
+          const amps = value => [{group: 'i', phase: 'l1', value,
+            signed: false, minScale: 0.25, unit: 'A'}];
+          sc.update('d', amps(1), 0); const scale1 = sc.scaleFor('i');
+          sc.update('d', amps(10), 1000); const scale2 = sc.scaleFor('i');
+          sc.update('d', amps(0.1), 2000); const scale3 = sc.scaleFor('i');
+          sc.update('d', amps(0.1), 12001); const scale4 = sc.scaleFor('i');
+          const u = new AcPersistence();
+          u.update('a', entries(100), 0);
+          const unavailable = u.update('a', entries(null), 1000).get('a|g|l1');
+          const switched = u.update('b', entries(10), 2000).get('b|g|l1').displayPos;
+          const pf = new AcPersistence();
+          pf.update('d', [{group: 'pf', phase: 'l1', value: 1.4,
+            signed: true, minScale: 1, unit: '', pf: true}], 0);
+          const pfScale = pf.scaleFor('pf');
+          const interrupted = new AcPersistence();
+          interrupted.update('d', entries(100), 0);
+          interrupted.markStale(1000);
+          const frozen = interrupted.update('d', entries(200), 2000)
+            .get('d|g|l1').displayPos;
+          interrupted.markValid(9000);
+          const resumed = interrupted.update('d', entries(300), 9000)
+            .get('d|g|l1').displayPos;
+          return {attack, atTarget, slowDecay, trail, decayed, held, expiring,
+                  expired, sPos: s.displayPos, sNeg: s.displayNeg,
+                  sVal: s.value, scale1, scale2, scale3, scale4,
+                  unavailableValid: unavailable.valid,
+                  unavailableLevel: unavailable.displayPos,
+                  unavailablePeak: unavailable.peakPos,
+                  switched, frozen, resumed, pfScale,
+                  nice: niceStep(3.2, 0.25)};
+        }""")
+        assert 300 < result["attack"] < 480
+        assert result["atTarget"] > 990
+        assert result["slowDecay"] > 900
+        assert result["trail"] > result["slowDecay"]
+        assert result["decayed"] < 5
+        assert result["held"] == 1000
+        assert 0 < result["expiring"] < 1000
+        assert result["expired"] < 10
+        assert result["sPos"] > 90 and result["sNeg"] > 30
+        assert result["sVal"] == -100
+        assert result["scale1"] == 1 and result["scale2"] == 10
+        assert result["scale3"] == 10 and result["scale4"] == 0.5
+        assert result["unavailableValid"] is False
+        assert result["unavailableLevel"] == 0 and result["unavailablePeak"] == 0
+        assert result["frozen"] == 100 and result["resumed"] == 300
+        assert result["switched"] == 10
+        assert result["pfScale"] == 1.5
+        assert result["nice"] == 5
+        browser.close()
+
+
+def test_ac_bars_keep_exact_numbers_and_mark_stale(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page()
+        page.goto(browser_service)
+        page.locator("#history-count").get_by_text("8", exact=True).wait_for()
+        result = page.evaluate("""async () => {
+          const measurements = await import('/static/js/measurements.js');
+          const snapshot = await (await fetch(
+            '/api/v1/devices/synthetic_a/latest')).json();
+          measurements.renderMeasurements(snapshot, {id: 'synthetic_a'},
+                                          {fresh: true});
+          const cell = document.querySelector(
+            'td[data-channel=inverter_active_power_l1]');
+          const reported = snapshot.measurements.find(
+            m => m.name === 'inverter_active_power_l1');
+          const first = {
+            text: cell.querySelector('strong').textContent,
+            value: reported.value,
+            title: cell.querySelector('strong').title,
+            count: cell.querySelectorAll('.cell-meter > span').length,
+            html: cell.querySelector('.cell-meter').innerHTML,
+            parts: [...cell.querySelectorAll('.cell-meter > span')]
+              .map(part => part.getAttribute('class')).join('|'),
+            hidden: cell.querySelector('.cell-meter').hidden,
+            stale: document.querySelector('.ac-section').dataset.stale,
+            badge: document.querySelector('#ac-stale').hidden
+          };
+          measurements.renderMeasurements(snapshot, {id: 'synthetic_a'},
+                                          {fresh: false});
+          const stale = {
+            text: cell.querySelector('strong').textContent,
+            stale: document.querySelector('.ac-section').dataset.stale,
+            badge: document.querySelector('#ac-stale').hidden
+          };
+          measurements.renderMeasurements(snapshot, {id: 'synthetic_a'},
+                                          {fresh: true});
+          return {first, stale,
+                  cleared: document.querySelector('.ac-section').dataset.stale};
+        }""")
+        first = result["first"]
+        assert first["text"] == "-20" and first["value"] == -20
+        assert "graphical bar scale" in first["title"]
+        assert "meter-level pos" in first["parts"]
+        assert "meter-instant" in first["parts"]
+        assert first["hidden"] is False
+        assert first["stale"] == "false" and first["badge"] is True
+        assert result["stale"]["text"] == "-20"
+        assert result["stale"]["stale"] == "true"
+        assert result["stale"]["badge"] is False
+        assert result["cleared"] == "false"
+        browser.close()
+
+
+def test_ac_bars_pause_animation_when_tab_hidden(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page()
+        page.goto(browser_service)
+        page.locator("#history-count").get_by_text("8", exact=True).wait_for()
+        result = page.evaluate("""async () => {
+          const measurements = await import('/static/js/measurements.js');
+          const snapshot = await (await fetch(
+            '/api/v1/devices/synthetic_a/latest')).json();
+          snapshot.measurements.find(
+            m => m.name === 'inverter_active_power_l1').value = 80;
+          measurements.renderMeasurements(snapshot, {id: 'synthetic_a'},
+                                          {fresh: true});
+          let cancelled = 0, scheduled = 0;
+          const originalCancel = window.cancelAnimationFrame;
+          const originalRequest = window.requestAnimationFrame;
+          window.cancelAnimationFrame = id => { cancelled += 1; return originalCancel(id); };
+          window.requestAnimationFrame = callback => {
+            scheduled += 1; return originalRequest(callback);
+          };
+          let visibility = 'hidden';
+          Object.defineProperty(document, 'visibilityState', {
+            configurable: true, get: () => visibility});
+          document.dispatchEvent(new Event('visibilitychange'));
+          const hiddenCancelled = cancelled;
+          visibility = 'visible';
+          document.dispatchEvent(new Event('visibilitychange'));
+          return {hiddenCancelled, visibleScheduled: scheduled,
+                  stale: document.querySelector('.ac-section').dataset.stale};
+        }""")
+        assert result["hiddenCancelled"] >= 1
+        assert result["visibleScheduled"] >= 1
+        assert result["stale"] == "false"
+        browser.close()

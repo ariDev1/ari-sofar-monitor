@@ -38,7 +38,7 @@ async function refresh(id = selected, token = generation) {
   if (snapshot?.cycle?.started_at && data.cycle?.started_at &&
       data.cycle.started_at < snapshot.cycle.started_at) return;
   snapshot = data;
-  renderMeasurements(data, devices.get(id));
+  renderMeasurements(data, devices.get(id), status);
   renderQuadrant(data);
   const device = devices.get(id), cycle = data.cycle;
   setChip(id, status);
