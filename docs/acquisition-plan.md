@@ -133,3 +133,15 @@ instrument and records disagreements as observations.
 
 No step in this plan can produce per-phase Q or PF from the inverters: those
 registers return `0x0000` and are mask-declared unsupported on both devices.
+
+
+## v0.4.3b1 operating-state and internal DC bus follow-up
+
+The bounded state-transition run reused the existing v03 catalogue, which alone
+adds one `0x0404/1` request after the three electrical blocks. See
+[operating-state acquisition](operating-state-acquisition.md) for the root
+cause of the low historical state coverage, the cadence evaluation and the
+proposed bounded acceptance procedure. The existing `0x06CC` internal DC-bus
+definition and its stored evidence are reviewed in
+[internal DC bus research](internal-dc-bus-research.md); neither register is
+activated for production acquisition here.

@@ -646,6 +646,24 @@ def test_chint_dtsu666_catalogue_is_research_only():
     assert "applied once each" in by_id["grid_active_power_total"].applicability
 
 
+def test_dc_bus_research_definition_and_mask_support():
+    path = Path(__file__).parents[1] / "registers/sofar_g3_aux_122_candidate2.toml"
+    catalogue = load_auxiliary(path)
+    definition = {item.id: item for item in catalogue.definitions}[
+        "dc_bus_voltage"]
+    assert definition.address == 0x06CC
+    assert definition.count == 1 and definition.data_type == "U16"
+    assert definition.scale == 0.1 and definition.unit == "V"
+    assert definition.access == "R"
+    # Stored internal mask words [0, 504, 1, 65535] support 0x06CC but not
+    # 0x06ED; the tested DC-bus words decode to 684.3 V and 669.8 V.
+    mask = (0, 504, 1, 65535)
+    assert mask_supports(mask, 0x06C0, 0x06CC)
+    assert not mask_supports(mask, 0x06C0, 0x06ED)
+    assert decode_auxiliary(definition, [6843])["value"] == 684.3
+    assert decode_auxiliary(definition, [6698])["value"] == 669.8
+
+
 def test_auxiliary_catalogue_rejects_non_finite_scale(tmp_path):
     path = tmp_path / "bad.toml"
     path.write_text('''catalogue_id = "bad"

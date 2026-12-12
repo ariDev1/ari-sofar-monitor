@@ -109,6 +109,15 @@ production qualification.
   `unknown_code_N`; a cycle without a stored state measurement is
   `state_not_observed`. State is never carried forward, interpolated or
   inferred from electrical values.
+* State status is explicit per cycle: `acquired`, `failed`,
+  `measurement_unavailable` or `not_requested`. A state block that exists but
+  failed is not reported as "no state". The persisted evidence cannot
+  distinguish a historical *deferred* read from *not requested*, because a
+  deferred read creates no block; this remains a documented limitation.
+* A separate `last_known_state` context reports the previous acquired state,
+  its age, fresh/stale counts and a 60 s research freshness heuristic. It is
+  never promoted to a same-cycle observation and is not used in
+  state-conditioned bins.
 * State and electrical values are grouped by the **same persisted cycle only**.
   The report prints the state-vs-AC/PV/battery response offsets and the
   all-block request spread, and states that blocks are sequential, not

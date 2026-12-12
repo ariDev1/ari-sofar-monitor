@@ -45,6 +45,46 @@ def test_serialized_blocks_and_partial_cycle(tmp_path):
     store.close()
 
 
+def test_v03_catalogue_appends_one_state_request_after_electrical_blocks(tmp_path):
+    settings = load_settings(ROOT / "config.example.toml")
+    device = get_device(settings, "inverter_lab")
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v03.toml")
+    transport = FakeTransport()
+    store = Store(tmp_path / "state.sqlite")
+    _, blocks, _ = acquire_cycle(device, transport, catalogue, store)
+    assert transport.calls == [(0x0480, 62), (0x0584, 6), (0x0604, 6),
+                               (0x0404, 1)]
+    assert [block.name for block in blocks] == ["ac", "pv", "battery", "state"]
+    assert all(block.outcome == "success" for block in blocks)
+    state = store.db.execute(
+        "select value,catalogue_version,decoder_version from measurements "
+        "where name='inverter_operating_state'").fetchone()
+    assert state == (0.0, "0.3.0-candidate2", "ari-sofar-decoder/0.1.1")
+    store.close()
+
+
+def test_state_request_failure_does_not_block_electrical_acquisition(tmp_path):
+    settings = load_settings(ROOT / "config.example.toml")
+    device = get_device(settings, "inverter_lab")
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v03.toml")
+    transport = FakeTransport(fail_at=0x0404)
+    store = Store(tmp_path / "state-failure.sqlite")
+    _, blocks, _ = acquire_cycle(device, transport, catalogue, store)
+    assert [block.outcome for block in blocks] == [
+        "success", "success", "success", "communication_error"]
+    assert store.db.execute(
+        "select outcome,raw_words_json from blocks where name='state'").fetchone() == (
+        "communication_error", None)
+    assert store.db.execute(
+        "select count(*) from measurements where name='inverter_operating_state'"
+    ).fetchone()[0] == 0
+    # The electrical rows survive the state failure.
+    assert store.db.execute(
+        "select count(*) from measurements where name like 'inverter_active_power%'"
+    ).fetchone()[0] > 0
+    store.close()
+
+
 def test_repeated_values_and_decoder_traceability(tmp_path):
     settings = load_settings(ROOT / "config.example.toml")
     device = get_device(settings, "inverter_lab")

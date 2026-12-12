@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.3b1 — operating-state acquisition and internal DC bus investigation
+- Establish the root cause of low state coverage: both devices are assigned `sofar_hyd_g3/0.2.0`, while `acquisition.acquire_cycle` appends the `0x0404/1` state read only for the explicitly assigned `sofar_hyd_g3_v03` catalogue. The definition exists in both catalogues and historical state reads succeeded 20/20 on each device; this is not a decoder, storage or firmware failure.
+- Document that configuration alone enables 1-second state acquisition: assign `sofar_hyd_g3_v03/0.3.0-candidate2`; the AC/PV/battery sequence, device identities, serialization, raw-first storage and timestamps are unchanged. The private configuration is not modified here.
+- Evaluate 1 s, 2 s and 5 s state cadences against stored latency and cycle-duration evidence. No production default is selected; 2 s/5 s would require a reviewed scheduler, because deferred reads create no persisted block and no schema change is permitted.
+- Extend the offline analysis with explicit state statuses (`acquired`, `failed`, `measurement_unavailable`, `not_requested`), a separate last-known state with fresh/stale counts and a 60 s research freshness heuristic, and documentation that historical deferred versus not-requested reads are indistinguishable and never inferred.
+- Review `0x06CC` `Voltage_Bus`: the existing versioned `sofar_g3_aux_122_research` definition, V1.22 row 232 source, stored mask `[0, 504, 1, 65535]` (bit 12 set) and stored words `[6843]`, `[6698]`, `[6896]` are documented. Values are consistent with an internal DC bus but are not independently validated; no new request is activated.
+- Prepare separate bounded physical acceptance procedures for operating-state acquisition and for `0x06CC`; neither is executed. No physical requests, writes, schema changes, UI or persistence changes.
+- Regression: see the release report. No commit, push or release tag in this milestone.
+
 ## 0.4.3b0 — operating-state-dependent analysis and counter continuity
 - Extend the offline consistency analysis with operating-state-conditioned evidence: `0x0404` is mapped only for the documented code 2 (grid-connected); other codes stay `unknown_code_N` and missing state stays `state_not_observed`, never carried forward or inferred. State and electrical values are grouped by the same cycle only, with response/request alignment offsets and explicit tolerances reported.
 - Add absolute-active-power bins (exact 0 W, >0–10, >10–50, >50–100, >100–250, >250–500, >500 W) with positive and negative directions separate. Per state category, phase and direction report count, coverage, voltage, current, apparent power, non-active magnitude (VA), signed PF and absolute PF with min/max/median/RMS/percentiles. Known-state cycles from the earlier `0x0484/42` layout are included only as layout-labelled diagnostic bins, never pooled with mask-qualified metrics or energy integration.

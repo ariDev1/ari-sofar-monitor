@@ -353,13 +353,21 @@ def record_inconsistency(anomalies, kind, *, phase, power, apparent,
     })
 
 
-def state_classification(values):
-    """Map only documented codes; everything else stays explicitly unknown."""
+def state_classification(values, state_block=None):
+    """Map only documented codes; missing/failed/deferred stay explicit."""
     row = values.get("inverter_operating_state")
     if row is None:
+        status = "not_requested"
+        if state_block is not None:
+            status = ("failed" if state_block["outcome"] != "success"
+                      else "measurement_unavailable")
         return {"category": "state_not_observed", "code": None,
                 "measurement_id": None, "response_received_at": None,
-                "semantic_status": None}
+                "semantic_status": None, "status": status,
+                "state_block_id": state_block["block_id"]
+                if state_block is not None else None,
+                "state_block_outcome": state_block["outcome"]
+                if state_block is not None else None}
     try:
         code = int(row["value"])
     except (TypeError, ValueError):
@@ -370,13 +378,22 @@ def state_classification(values):
                 "measurement_id": row["measurement_id"],
                 "response_received_at": row["response_received_at"],
                 "semantic_status": row["semantic_status"],
-                "source": definition["source"]}
+                "source": definition["source"], "status": "acquired",
+                "state_block_id": state_block["block_id"]
+                if state_block is not None else None,
+                "state_block_outcome": state_block["outcome"]
+                if state_block is not None else None}
     return {"category": (f"unknown_code_{code}" if code is not None
                          else "unknown_code_unreadable"),
             "code": code, "measurement_id": row["measurement_id"],
             "response_received_at": row["response_received_at"],
             "semantic_status": row["semantic_status"],
-            "source": "no documented interpretation for this code"}
+            "source": "no documented interpretation for this code",
+            "status": "acquired",
+            "state_block_id": state_block["block_id"]
+            if state_block is not None else None,
+            "state_block_outcome": state_block["outcome"]
+            if state_block is not None else None}
 
 
 def power_bin(power):
@@ -541,10 +558,13 @@ def current_floor_report(bin_data, state_phase_totals):
 def operating_state_report(cycles, by_cycle, cycle_block_names,
                            window, anomalies):
     categories, codes, observations = Counter(), Counter(), []
+    statuses = Counter()
     for cycle in cycles:
         classification = state_classification(
-            by_cycle.get(cycle["cycle_id"], {}))
+            by_cycle.get(cycle["cycle_id"], {}),
+            cycle_block_names.get(cycle["cycle_id"], {}).get("state"))
         categories[classification["category"]] += 1
+        statuses[classification["status"]] += 1
         if classification["code"] is not None:
             codes[str(classification["code"])] += 1
         if classification["measurement_id"] is not None:
@@ -553,6 +573,8 @@ def operating_state_report(cycles, by_cycle, cycle_block_names,
                 "measurement_id": classification["measurement_id"],
                 "code": classification["code"],
                 "category": classification["category"],
+                "status": classification["status"],
+                "state_block_id": classification["state_block_id"],
                 "observed_at": classification["response_received_at"]})
     state_offsets, state_request_spreads = [], []
     for cycle in cycles:
@@ -587,7 +609,9 @@ def operating_state_report(cycles, by_cycle, cycle_block_names,
     previous_at, previous_key = None, None
     for cycle in cycles:
         cycle_id = cycle["cycle_id"]
-        classification = state_classification(by_cycle.get(cycle_id, {}))
+        classification = state_classification(
+            by_cycle.get(cycle_id, {}),
+            cycle_block_names.get(cycle_id, {}).get("state"))
         identity = (cycle["catalogue_id"], cycle["catalogue_version"],
                     cycle["decoder_version"])
         key = (classification["category"], identity)
@@ -609,6 +633,7 @@ def operating_state_report(cycles, by_cycle, cycle_block_names,
                 "state_category": classification["category"],
                 "state_categories": set(),
                 "state_codes": set(),
+                "state_statuses": set(),
                 "identity": {"catalogue_id": identity[0],
                              "catalogue_version": identity[1],
                              "decoder_version": identity[2]},
@@ -624,6 +649,7 @@ def operating_state_report(cycles, by_cycle, cycle_block_names,
         current["last_at"] = at
         current["last_cycle_id"] = cycle_id
         current["state_categories"].add(classification["category"])
+        current["state_statuses"].add(classification["status"])
         if classification["code"] is not None:
             current["state_codes"].add(classification["code"])
         if classification["measurement_id"] is not None:
@@ -651,13 +677,15 @@ def operating_state_report(cycles, by_cycle, cycle_block_names,
     for segment in segments:
         segment["state_categories"] = sorted(segment["state_categories"])
         segment["state_codes"] = sorted(segment["state_codes"])
+        segment["state_statuses"] = sorted(segment["state_statuses"])
 
     condition_values = defaultdict(lambda: defaultdict(list))
     condition_cycles = Counter()
     condition_layouts = defaultdict(Counter)
     for cycle in cycles:
         classification = state_classification(
-            by_cycle.get(cycle["cycle_id"], {}))
+            by_cycle.get(cycle["cycle_id"], {}),
+            cycle_block_names.get(cycle["cycle_id"], {}).get("state"))
         category = classification["category"]
         values = by_cycle.get(cycle["cycle_id"], {})
         condition_cycles[category] += 1
@@ -722,6 +750,44 @@ def operating_state_report(cycles, by_cycle, cycle_block_names,
         }
         for category, values in condition_values.items()
     } if condition_values else {}
+
+    freshness_tolerance = 60.0
+    last_known = {"freshness_tolerance_seconds": freshness_tolerance,
+                  "cycles_with_last_known": 0,
+                  "fresh_last_known_cycles": 0,
+                  "stale_last_known_cycles": 0,
+                  "cycles_without_last_known": 0,
+                  "ages_seconds": [],
+                  "note": ("last-known values are diagnostic context only and are "
+                           "never promoted to same-cycle observations or used in "
+                           "state-conditioned bins")}
+    previous_state = None
+    for cycle in cycles:
+        cycle_id = cycle["cycle_id"]
+        classification = state_classification(
+            by_cycle.get(cycle_id, {}),
+            cycle_block_names.get(cycle_id, {}).get("state"))
+        if classification["status"] == "acquired":
+            previous_state = (parse_time(classification["response_received_at"]),
+                              classification["code"],
+                              classification["category"], cycle_id)
+            continue
+        if previous_state is None:
+            last_known["cycles_without_last_known"] += 1
+            continue
+        age = (parse_time(cycle["started_at"]) - previous_state[0]).total_seconds()
+        last_known["cycles_with_last_known"] += 1
+        last_known["ages_seconds"].append(max(0.0, age))
+        if age <= freshness_tolerance:
+            last_known["fresh_last_known_cycles"] += 1
+        else:
+            last_known["stale_last_known_cycles"] += 1
+    last_known["ages_seconds"] = summary(last_known["ages_seconds"])
+    last_known["last_known_state"] = (
+        {"code": previous_state[1], "category": previous_state[2],
+         "cycle_id": previous_state[3],
+         "observed_at": previous_state[0].isoformat()}
+        if previous_state is not None else None)
     return {
         "mapping": {str(code): definition["category"]
                     for code, definition in STATE_LABELS.items()},
@@ -734,10 +800,12 @@ def operating_state_report(cycles, by_cycle, cycle_block_names,
                                      if cycles else None),
             "by_category": dict(categories),
             "by_code": dict(codes),
+            "by_status": dict(statuses),
         },
         "transitions": transitions,
         "segments": segments,
         "conditions": conditions,
+        "last_known_state": last_known,
         "provenance": {
             "state_measurement": "inverter_operating_state (0x0404)",
             "state_mapping_source": (
@@ -995,7 +1063,8 @@ def analyze(database, device, start, end, poll_interval, firmware=""):
         if block["outcome"] != "success":
             continue
         ac_blocks_used += 1
-        state = state_classification(values)
+        state = state_classification(
+            values, cycle_block_names.get(cycle_id, {}).get("state"))
         mask = mask_interpretation(block, anomalies)
         mask_counts[mask["state"]] += 1
         flags = {name: capability_of(ac_row(values, name, block), mask)
@@ -1205,7 +1274,8 @@ def analyze(database, device, start, end, poll_interval, firmware=""):
             continue
         legacy_ac_blocks += 1
         values = by_cycle.get(block["cycle_id"], {})
-        legacy_state = state_classification(values)
+        legacy_state = state_classification(
+            values, cycle_block_names.get(block["cycle_id"], {}).get("state"))
         layout_label = f"0x{block['start_address']:04X}/{block['register_count']}"
         for phase in ("l1", "l2", "l3"):
             voltage_row = ac_row(values, f"ac_voltage_{phase}", block)

@@ -433,6 +433,33 @@ def test_operating_state_mapping_is_documented_and_unknown_codes_stay_unknown(tm
     assert anomalies.export()["operating_state_transition"]["count"] == 1
 
 
+def test_state_statuses_and_last_known_state_are_not_same_cycle(tmp_path):
+    path = tmp_path / "history.sqlite"
+    data = Dataset(path)
+    when, _ = data.add_ac_cycle("acquired", 0, state=2)
+    data.add_ac_cycle("fresh", 30)
+    data.add_ac_cycle("stale", 120)
+    failed_at = data.when(180)
+    data.add_cycle("failed", 180)
+    data.add_block("failed", failed_at, name="state", address=0x0404,
+                   count=1, outcome="communication_error", raw=None)
+    data.close()
+    result, _ = analyze(path)
+    state = result["operating_state"]
+    assert state["coverage"]["by_status"] == {
+        "acquired": 1, "not_requested": 2, "failed": 1}
+    assert state["coverage"]["by_category"]["state_not_observed"] == 3
+    last = state["last_known_state"]
+    assert last["cycles_with_last_known"] == 3
+    assert last["fresh_last_known_cycles"] == 1
+    assert last["stale_last_known_cycles"] == 2
+    assert last["last_known_state"]["code"] == 2
+    # Last-known state is never used as a state-conditioned same-cycle bin.
+    categories = {item["state_category"] for item in
+                  result["current_floor"]["bins"]}
+    assert categories == {"grid_connected", "state_not_observed"}
+
+
 def test_operating_segments_break_on_catalogue_version(tmp_path):
     path = tmp_path / "history.sqlite"
     data = Dataset(path)
