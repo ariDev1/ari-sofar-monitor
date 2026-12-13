@@ -1,14 +1,26 @@
 # ARI SOFAR Monitor
 
-Version 0.7.4 is the stable release that aligns the viewer with the visual
-language of ARI Emonio Viewer v0.4.31: the same instrumentation palette, type
-scale, readout tables, panel geometry and chart styling, with SOFAR's phase
-identity and measurement organization preserved. It is the same local
+Version 0.7.5 is the stable release that establishes one consistent electrical
+measurement colour language: voltage looks like voltage everywhere, current
+looks like current everywhere, active power follows the ARI Emonio red/green
+arithmetic-sign convention, phase identity stays in headings and history series,
+and Total is silver-white. The Emonio Instrument backgrounds, typography and
+panel geometry from v0.7.4 are unchanged. It is the same local
 ARI/Labor electrical workstation: read-only,
 function-code-03 acquisition of SOFAR HYD inverters through their SOLARMAN
 loggers, append-only SQLite evidence, and a browser that only reads persisted
 data. Closing a tab does not stop independent inverter workers. No cloud
 integration, external assets or Node build is required.
+
+The **v0.7.5 release** applies the approved quantity palette
+(`--quantity-voltage`, `--quantity-current`, `--quantity-reactive`,
+`--quantity-apparent`, `--quantity-nonactive`, `--quantity-pf`,
+`--quantity-frequency`, `--quantity-soc`, `--quantity-zero`), the active-power
+sign colours (`--power-positive` red, `--power-negative` green) and the
+phase/channel colours (`--phase-l1/l2/l3/total`, Total silver-white). Pink is
+removed. Bars keep their accepted geometry, animation and signed behaviour; only
+the semantic colour assignment changed. See
+[measurement colour language](docs/v0.7.5-measurement-color-language.md).
 
 The **v0.7.4 release** adopts the Emonio Instrument palette, typography and
 table geometry: 13.12 px bold tabular measurement values, 9.28 px letter-spaced
@@ -72,16 +84,12 @@ Firmware & identity, Raw evidence) is independent of the diagnostics policy; a
 disabled policy only changes the new diagnostic sections. See
 [diagnostics acquisition](docs/diagnostics-acquisition.md), the
 [v0.6.5 integrity and semantic findings](docs/v0.6.5-diagnostic-integrity.md),
-the [v0.7.0 history and trend design](docs/v0.7.0-history-trends.md), the [v0.7.1 visualization and integrity findings](docs/v0.7.1-history-integrity.md),
-the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the
-[v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the
-[v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the
-[v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the
+the [v0.7.0 history and trend design](docs/v0.7.0-history-trends.md), the
 [v0.7.1 visualization and integrity findings](docs/v0.7.1-history-integrity.md),
-the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the
-[v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the
+the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the
 [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the
-[v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md),
+[v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the
+[v0.7.5 measurement colour language](docs/v0.7.5-measurement-color-language.md),
 the [physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and
 the [re-usable acceptance procedure](docs/v0.6.4-physical-acceptance.md).
 
@@ -196,12 +204,12 @@ The tracked laboratory fixture is a sanitized public test copy: its logger seria
 ## Integrity and uncertainty
 
 See [AGENTS.md](AGENTS.md), [measurement integrity](docs/measurement-integrity.md), [architecture](docs/architecture.md), [register validation](docs/register-validation.md), [hardware evidence](docs/hardware-evidence.md), the [measurement-source architecture](docs/measurement-source-architecture.md), the [reactive power investigation](docs/reactive-power-investigation.md), [battery and BMS coverage](docs/battery-bms-coverage.md), [capability-mask semantics](docs/capability-mask-semantics.md), the [bounded acquisition plan](docs/acquisition-plan.md), the [CHINT communication research](docs/chint-communication-research.md), the [CHINT integration](docs/chint-integration.md), the [CHINT physical integration procedure](docs/chint-physical-integration.md), the [v0.6.0 offline acceptance record](docs/v0.6.0-offline-acceptance.md), the [v0.6.1 measurement-visibility acceptance record](docs/v0.6.1-ui-acceptance.md), the [v0.6.2 diagnostic phase-power policy](docs/v0.6.2-diagnostic-phase-power.md), the [v0.6.3 visual upgrade](docs/v0.6.3-visual-upgrade.md), the [v0.6.4 diagnostics acquisition design](docs/diagnostics-acquisition.md), the [v0.6.5 diagnostic integrity findings](docs/v0.6.5-diagnostic-integrity.md), the [v0.7.0 history and trend design](docs/v0.7.0-history-trends.md), the [v0.7.1 visualization and integrity findings](docs/v0.7.1-history-integrity.md),
-the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the
+the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the [v0.7.5 measurement colour language](docs/v0.7.5-measurement-color-language.md), the
 [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the
 [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the
 [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the
 [v0.7.1 visualization and integrity findings](docs/v0.7.1-history-integrity.md),
-the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the
+the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the [v0.7.5 measurement colour language](docs/v0.7.5-measurement-color-language.md), the
 [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the
 [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the
 [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the [v0.6.4 physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and [procedure](docs/v0.6.4-physical-acceptance.md), the [operating-state acquisition investigation](docs/operating-state-acquisition.md), the [operational activation procedure](docs/operational-state-activation.md), the [adaptive scheduling design](docs/adaptive-acquisition-scheduling.md), the [internal DC bus research](docs/internal-dc-bus-research.md), the [DC bus integration design](docs/dc-bus-integration-design.md), the [measurement availability inventory](docs/measurement-availability-inventory.md), the [v0.5.0 acceptance procedure](docs/v0.5.0-acceptance.md), the [v0.5.0 browser acceptance](docs/v0.5.0-browser-acceptance.md), the [offline electrical consistency analysis](docs/electrical-consistency-analysis.md) and the optional, development-only [Emonio validation procedure](docs/emonia-validation.md). Register definitions marked candidate or provisional are not validated merely because reads succeeded.

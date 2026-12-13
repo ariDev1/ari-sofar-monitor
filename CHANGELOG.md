@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.7.5 — Consistent measurement colour language
+- Establish four independent colour authorities: electrical quantity identity,
+  phase/channel identity, active-power arithmetic sign, and operational status.
+- Add the approved quantity tokens in `css/base.css`: voltage `#55c7f3`,
+  current `#42d6b0`, reactive `#9d94e8`, apparent `#8ba5c5`, nonactive
+  `#829b9a`, PF `#b2c7b9`, frequency `#c8d9e5`, SOC `#42b8a0` and measured
+  zero `#6b8a7a`.
+- Apply active-power sign colours everywhere the value is presented: positive
+  `#ff5348` red, negative `#2bff88` green, zero muted. Bars, peaks, instant
+  markers, AC keys, collapsed summaries, sample inspections and the quadrant P
+  readout follow the same convention. Red is presentation only and never raises
+  a warning; green never implies health.
+- Make every existing voltage bar use one voltage colour and every current bar
+  use one current colour across inverter, PCC, PV, battery, BMS and internal
+  locations. Current keeps its numeric signs and directional geometry without
+  borrowing the power sign colours.
+- Preserve phase identity on headings, phase selectors and history series with
+  L1 `#35e0ff`, L2 `#6dd69c`, L3 `#ebc65b` and Total `#e2e8f0`; remove pink
+  everywhere, including the Total history trace, sample markers and quadrant
+  vector.
+- Use stable series colours in history: phase-resolved channels keep channel
+  identity, single-channel quantity history uses its quantity colour, and
+  non-phase active power uses a stable silver-white series that never changes on
+  a sign crossing.
+- Centralise quantity and sign semantics in `js/color-semantics.js`; bars carry
+  `data-quantity`/`data-sign` and CSS resolves them to tokens. Preserve all bar
+  geometry, animation, scaling, zero/missing/unsupported handling, peak markers,
+  calculations, signs and evidence.
+- Add browser acceptance for quantity consistency, live sign changes, zero vs
+  missing vs unsupported, stable history and quadrant colours, collapsed
+  summaries, pink removal, preserved bars and responsive layouts; verify both
+  synthetic ARI and Labor device contexts at 1665×895, 1366×900, 1024×900,
+  976×1050 and 768×1024.
+- No acquisition, Modbus, scheduler, polling, calculation, precision, sign,
+  energy, schema, catalogue or configuration change.
+
 ## 0.7.4 — Emonio visual-language alignment
 - Align the viewer with ARI Emonio Viewer v0.4.31 (Instrument theme): deeper
   charcoal/green palette, Inter/JetBrains Mono type stacks, 13.12 px bold
