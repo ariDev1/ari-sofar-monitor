@@ -47,7 +47,7 @@ documents the 0x9000 U64 mask, 0x9007–0x900A four U16 manufacturer
 words, 0x900B U16 BMS version, 0x900C U16 cell type, 0x900D U16 pack
 counts (high byte parallel, low byte packs per group) and 0x9016–0x9017 U16
 alarm words. A reviewed mask-gated FC03 run read all of them on both devices.
-0x900E reports a percent *realtime capacity*, **not** nominal/usable kWh;
+0x900E is documented as *realtime capacity* but its engineering unit is **not established** (Labor values 910-911 contradict a plain percentage); it is displayed as an unresolved raw value, never as a percentage;
 0x900F–0x9013 describe instantaneous voltage/current/temperature/SOC/SOH,
 not rated capacity. 0x9040 is a separate per-pack mask, but selecting a
 pack requires a write to 0x9020; this architecture will not do so.

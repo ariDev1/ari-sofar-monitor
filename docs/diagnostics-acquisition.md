@@ -70,7 +70,9 @@ and negative bus voltages, LLC bus voltage and buck-boost current. The existing
 
 ## BMS-origin measurements
 
-The `bms` plan reads `0x900E–0x9015` and `0x9018–0x901B`: BMS remaining
+The `bms` plan reads `0x900E–0x9015` and `0x9018–0x901B`. The engineering
+unit of `0x900E` is not established (observed values contradict the assumed
+percentage), so it is presented as an unresolved raw value. BMS remaining
 capacity, total voltage/current, average cell temperature, SOC/SOH, two
 protection words and the BMS version components. Inverter-origin battery
 measurements remain separate; neither source replaces the other. The BMS
@@ -114,6 +116,21 @@ The job processes one block per completed electrical cycle. It reads a mask
 first, caches it for the worker session, skips unsupported blocks and defers
 when the remaining time to the next essential start is below the conservative
 latency estimate. It never opens a second connection or overlaps requests.
+
+## Snapshot integrity and freshness
+
+A started or in-progress snapshot never replaces the last completed
+observation. The API reports the newest terminal snapshot as the evidence
+basis, the newest attempt separately (including in-progress and recorded block
+count), the newest successful observation of every block with its own
+timestamp, the last failure, and per-block reviewed/supported/acquired/
+unsupported/unread word coverage. Keyboard-visible technical evidence keeps the
+original words, addresses, catalogue and decoder identities.
+
+Freshness distinguishes the target interval from the actual observation age:
+an observation older than its target is `overdue` but still usable, and only
+older than twice the target is `stale`. A fault state is never stated without
+evaluated fault words.
 
 ## Viewer independence
 

@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.6.5 — diagnostic integrity and semantic investigation
+- Repair the diagnostic snapshot integrity defect that could show an empty
+  fault observation: the newest snapshot per plan was selected even while it was
+  still in progress, replacing the last completed observation. The API now
+  reports the newest terminal snapshot as the evidence basis, the newest attempt
+  separately (in progress, blocks recorded), the newest successful observation
+  of every block with its own timestamp, the last failure, per-block reviewed/
+  supported/acquired/unsupported/unread word coverage, and `overdue` separately
+  from `stale`. Started snapshots are stored with the additive status
+  `in_progress`; the schema is unchanged.
+- Never state a fault conclusion without evaluated words. Fault coverage now
+  distinguishes active, inactive, unknown, unsupported, unread and missing
+  words; zero active bits is reported only for the words actually read.
+- Present unresolved quantities honestly: `0x900E` is shown as an unresolved
+  raw value with both open hypotheses instead of an implausible percentage, and
+  the BMS current sign/scale/scope stays unresolved. No correction is applied.
+- Add a versioned `inverter-time-of-day/1` candidate for `0x0426`, confirmed
+  from per-block timestamps to equal the inverter clock's minutes since local
+  midnight; the documented "generation time today" definition is retained and
+  no measurement uses the candidate.
+- Add the offline, read-only `tools/diagnostic_comparison.py` for
+  timestamp-aligned comparisons (nearest stored observation within an explicit
+  tolerance, no interpolation) and counter-versus-integrated-energy intervals
+  with reset/rollover and coverage-gap separation.
+- Record the semantic investigation for both installations: BMS SOC tracks
+  inverter SOC with a constant offset; BMS voltage/current describe a different
+  measurement scope; `0x0667` signed candidate is consistent in magnitude but
+  its sign is unvalidated; energy counters are quantized at 0.01/0.1 kWh and PV
+  increments agree within one quantum, while load/grid/battery scopes remain
+  unestablished; no counter reset or midnight boundary was observed.
+- Device details now separates a measurement summary (engineering names, values,
+  source, age, status) from collapsed technical register evidence (addresses,
+  raw words, scale, unit, catalogue/decoder, timestamps, capability evidence),
+  with responsive tables and no horizontal page scrolling. Raw evidence and
+  measurement history are unchanged.
+- Add regression and browser coverage for in-progress, partial, failed and
+  unsupported observations, 0/0 coverage, freshness, unresolved capacity units,
+  signed current candidates, counter increments, timestamp alignment, the
+  legacy API payload, all Device details tabs and responsive layout.
+- No acquisition plan, transport, interval, request allowlist, catalogue,
+  private configuration or database schema change. The operational service was
+  not restarted during development.
+
 ## 0.6.4 — extended diagnostics physically accepted and activated
 - Publish v0.6.4 after bounded physical acceptance of the mask gating and of
   every reviewed diagnostic plan on both installations, and after operational
