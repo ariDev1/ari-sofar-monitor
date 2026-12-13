@@ -244,7 +244,8 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
 
 
 def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_event=None,
-               report=None, metadata_job=None, state_scheduler=None):
+               report=None, metadata_job=None, state_scheduler=None,
+               diagnostics_job=None):
     """Run bounded attempts or continuous acquisition with capped reconnect backoff."""
     if cycles is not None and cycles <= 0:
         raise ValueError("cycles must be positive or None")
@@ -285,6 +286,8 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                         optional.invalidate_capability()
                     if metadata_job:
                         metadata_job.reconnect(store)
+                    if diagnostics_job:
+                        diagnostics_job.reconnect(store)
                 cycle_started = time.monotonic()
                 metadata_reserve = (metadata_job.reserve_seconds()
                                     if metadata_job else 0.0)
@@ -297,13 +300,27 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     metadata_reserve=metadata_reserve)
                 attempts += 1
                 notify(cycle_id, blocks, overrun)
-                if metadata_job and all(block.outcome == "success" for block in blocks):
+                electrical_ok = all(block.outcome == "success" for block in blocks)
+                ancillary_ok = electrical_ok
+                if metadata_job and electrical_ok:
                     try:
                         metadata_job.step(device, transport, store,
                                           cycle_elapsed=time.monotonic() - cycle_started)
                     except Exception as exc:
                         # Metadata/storage failures are not electrical communication failures.
+                        ancillary_ok = False
                         notify(None, (), False, metadata_error=type(exc).__name__)
+                if diagnostics_job and ancillary_ok:
+                    try:
+                        diagnostics_job.step(
+                            device, transport, store,
+                            cycle_elapsed=time.monotonic() - cycle_started,
+                            next_deadline=next_deadline,
+                            metadata_reserve=metadata_reserve)
+                    except Exception as exc:
+                        # Diagnostics are optional; never turn their failure into an
+                        # electrical or metadata communication outcome.
+                        notify(None, (), False, diagnostics_error=type(exc).__name__)
                 if any(block.outcome == "success" for block in blocks):
                     backoff = 1.0
                 else:
@@ -359,6 +376,8 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
     finally:
         if metadata_job:
             metadata_job.close(store)
+        if diagnostics_job:
+            diagnostics_job.close(store)
         if transport is not None:
             release()
     return attempts

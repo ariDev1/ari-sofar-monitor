@@ -36,6 +36,12 @@ class Device:
     dc_bus_margin_s: float = 0.15
     dc_bus_latency_factor: float = 2.0
     dc_bus_max_deferrals: int = 5
+    diagnostics_policy: str = "disabled"
+    diagnostics_catalogue: str | None = None
+    diagnostics_margin_s: float = 0.15
+    diagnostics_latency_factor: float = 2.0
+    diagnostics_max_deferrals: int = 5
+    diagnostics_pcc_mode_exception: bool = False
 
 
 @dataclass(frozen=True)
@@ -95,7 +101,20 @@ def load_settings(path: str | Path) -> Settings:
                  not isinstance(device.dc_bus_latency_factor, (int, float)) or
                  not 1 <= device.dc_bus_latency_factor <= 10 or
                  not isinstance(device.dc_bus_max_deferrals, int) or
-                 not 1 <= device.dc_bus_max_deferrals <= 100):
+                 not 1 <= device.dc_bus_max_deferrals <= 100 or
+                 device.diagnostics_policy not in {"disabled", "adaptive"} or
+                 (device.diagnostics_catalogue is not None and
+                  (not isinstance(device.diagnostics_catalogue, str) or
+                   not device.diagnostics_catalogue.endswith(".toml"))) or
+                 (device.diagnostics_policy != "disabled" and
+                  not device.diagnostics_catalogue) or
+                 not isinstance(device.diagnostics_margin_s, (int, float)) or
+                 not 0 <= device.diagnostics_margin_s <= 5 or
+                 not isinstance(device.diagnostics_latency_factor, (int, float)) or
+                 not 1 <= device.diagnostics_latency_factor <= 10 or
+                 not isinstance(device.diagnostics_max_deferrals, int) or
+                 not 1 <= device.diagnostics_max_deferrals <= 100 or
+                 not isinstance(device.diagnostics_pcc_mode_exception, bool)):
                 raise ValueError("Invalid device fields or polling interval")
             devices.append(device)
         except (TypeError, ValueError) as exc:

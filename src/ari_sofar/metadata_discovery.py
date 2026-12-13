@@ -68,7 +68,8 @@ REVIEWED_ADDRESSES = {
     "bms_pack_full_ah": (0x9073, 1),
     "bms_pack_cycles": (0x9074, 1),
 }
-SUPPORTED_CATALOGUES = ("0.3.0-candidate3", "0.4.0-candidate4")
+SUPPORTED_CATALOGUES = ("0.3.0-candidate3", "0.4.0-candidate4",
+                        "0.5.0-candidate6")
 
 
 class MetadataDiscovery:

@@ -22,6 +22,7 @@ from ari_sofar.chint.registry import load_meter_registry
 from ari_sofar.cli import _load_device_catalogue, _transport
 from ari_sofar.devices import load_settings
 from ari_sofar.auxiliary import load_auxiliary
+from ari_sofar.diagnostics import DiagnosticsJob, load_diagnostic_catalogue
 from ari_sofar.metadata_discovery import MetadataDiscovery
 from ari_sofar.storage import Store
 from .ownership import ServiceOwnership, ServiceOwnershipError
@@ -69,11 +70,12 @@ async def local_security(request, handler):
 
 class MonitorRuntime:
     def __init__(self, settings, catalogues, database, *, transport_factory=_transport,
-                  cycles=None, metadata_catalogues=None, meters=(),
-                  meter_catalogues=None, meter_queries=None):
+                  cycles=None, metadata_catalogues=None, diagnostics_catalogues=None,
+                  meters=(), meter_catalogues=None, meter_queries=None):
         self.settings = settings
         self.catalogues = catalogues
         self.metadata_catalogues = metadata_catalogues or {}
+        self.diagnostics_catalogues = diagnostics_catalogues or {}
         self.meters = tuple(meters)
         self.meter_catalogues = meter_catalogues or {}
         self.meter_queries = meter_queries
@@ -110,7 +112,14 @@ class MonitorRuntime:
                            self.metadata_catalogues[device.id],
                            device.metadata_interval_s,
                            include_bms=device.bms_discovery)
-                       if device.id in self.metadata_catalogues else None)
+                       if device.id in self.metadata_catalogues else None,
+                       diagnostics_job=DiagnosticsJob(
+                           self.diagnostics_catalogues[device.id],
+                           allow_pcc_mode_exception=device.diagnostics_pcc_mode_exception,
+                           margin=device.diagnostics_margin_s,
+                           latency_factor=device.diagnostics_latency_factor,
+                           max_deferrals=device.diagnostics_max_deferrals)
+                       if device.id in self.diagnostics_catalogues else None)
         finally:
             store.close()
 
@@ -138,11 +147,12 @@ class MonitorRuntime:
 
 def create_app(settings, catalogues, database, *, start_workers=True,
                access_token=None, transport_factory=_transport, cycles=None, bind_host="127.0.0.1",
-               metadata_catalogues=None, meters=(), meter_catalogues=None,
-               meter_queries=None):
+               metadata_catalogues=None, diagnostics_catalogues=None, meters=(),
+               meter_catalogues=None, meter_queries=None):
     runtime = MonitorRuntime(settings, catalogues, database,
                               transport_factory=transport_factory, cycles=cycles,
                               metadata_catalogues=metadata_catalogues,
+                              diagnostics_catalogues=diagnostics_catalogues,
                               meters=meters, meter_catalogues=meter_catalogues,
                               meter_queries=meter_queries)
     app = web.Application(middlewares=[local_security], client_max_size=16_384)
@@ -227,6 +237,7 @@ def main(argv=None):
     store.close()
     catalogues = {}
     metadata_catalogues = {}
+    diagnostics_catalogues = {}
     for device in settings.devices:
         if device.enabled and device.address and device.address != "SET_LOCALLY":
             try:
@@ -237,6 +248,13 @@ def main(argv=None):
                     MetadataDiscovery(candidate, device.metadata_interval_s,
                                       include_bms=device.bms_discovery)
                     metadata_catalogues[device.id] = candidate
+                if device.diagnostics_policy != "disabled":
+                    path = Path(args.config).parent / device.diagnostics_catalogue
+                    candidate = load_diagnostic_catalogue(path)
+                    DiagnosticsJob(
+                        candidate,
+                        allow_pcc_mode_exception=device.diagnostics_pcc_mode_exception)
+                    diagnostics_catalogues[device.id] = candidate
             except (OSError, ValueError, KeyError) as exc:
                 print(f"{device.id}: configuration error: {exc}", flush=True)
     if not catalogues:
@@ -284,6 +302,7 @@ def main(argv=None):
         web.run_app(create_app(settings, catalogues, settings.database, access_token=token,
                                bind_host=args.host,
                                metadata_catalogues=metadata_catalogues,
+                               diagnostics_catalogues=diagnostics_catalogues,
                                meters=meter_registry.meters,
                                meter_catalogues=meter_catalogues,
                                meter_queries=meter_queries),

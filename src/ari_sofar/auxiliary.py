@@ -49,7 +49,7 @@ def load_auxiliary(path: str | Path) -> AuxiliaryCatalogue:
             return document["register"]
         if (not isinstance(base, str) or not base.endswith(".toml") or
                 not base.removesuffix(".toml").replace("_", "").isalnum() or
-                base in seen or len(seen) > 3):
+                base in seen or len(seen) > 8):
             raise ValueError("Invalid auxiliary catalogue base")
         with (path.parent / base).open("rb") as stream:
             inherited = tomllib.load(stream)

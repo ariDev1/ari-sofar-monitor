@@ -270,6 +270,18 @@ class Store:
             self.db.rollback()
             raise
 
+    def set_auxiliary_decode_outcome(self, block_id, outcome, error=None):
+        """Record a local decoder failure without changing communication outcome."""
+        self.db.execute("""UPDATE auxiliary_blocks SET decode_outcome=?,decode_error=?
+                           WHERE block_id=?""", (outcome, error, block_id))
+        self.db.commit()
+
+    def set_auxiliary_storage_outcome(self, block_id, outcome, error=None):
+        """Record a local decoded-value storage failure separately."""
+        self.db.execute("""UPDATE auxiliary_blocks SET storage_outcome=?,storage_error=?
+                           WHERE block_id=?""", (outcome, error, block_id))
+        self.db.commit()
+
     def _migrate_v6_to_v7(self):
         """Only add lifecycle state; leave every existing auxiliary word untouched."""
         self.db.execute("BEGIN IMMEDIATE")

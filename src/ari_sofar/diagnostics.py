@@ -1,0 +1,612 @@
+"""Reviewed, mask-gated extended diagnostics on the owning electrical worker.
+
+This module is a research/evidence layer.  It never changes the essential
+AC/PV/battery request plan, never writes a register, never selects a firmware
+page and never scans an address.  The catalogue below is documentation; the
+fixed ``PLANS`` tuple is the reviewed request allowlist.  A block is requested
+only after its capability mask has answered and every address in the block is
+declared supported.
+
+Raw words are persisted before decoding.  Multi-field blocks are stored as one
+``auxiliary_values`` row whose JSON payload keeps each field's original word
+offset, scale, unit, source and semantic status.  Existing inverter-origin
+measurements are never replaced by these diagnostic values.
+"""
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import math
+import time
+import uuid
+
+from .acquisition import _serialized_channel
+from .auxiliary import (decode_auxiliary, load_auxiliary, mask_self_bits_set,
+                        mask_supports)
+from .auxiliary_probe import AUX_DECODER, auxiliary_read
+from .decoder import decode_words
+from .faults import (FAULT_MAP_FIRMWARE_APPLICABILITY, FAULT_MAP_SOURCE,
+                     FAULT_MAP_VERSION, decode_fault_words)
+from .measurements import BlockResult
+
+DIAGNOSTIC_DECODER_VERSION = "ari-sofar-diagnostics/0.1.0"
+DIAGNOSTIC_CATALOGUE_ID = "sofar_g3_aux_122_research"
+DIAGNOSTIC_CATALOGUE_VERSION = "0.5.0-candidate6"
+DIAGNOSTIC_CATALOGUE = "registers/sofar_g3_aux_122_candidate6.toml"
+
+FALLBACK_LATENCY_S = 0.15
+LATENCY_WINDOW_S = 120.0
+LATENCY_HISTORY = 10
+
+
+@dataclass(frozen=True)
+class DiagnosticBlock:
+    """One physical FC03 request and the reviewed definitions it contains."""
+
+    name: str
+    address: int
+    count: int
+    definition_ids: tuple[str, ...]
+    mask_address: int
+    kind: str
+    single: bool = False
+    mask_exception: bool = False
+
+
+@dataclass(frozen=True)
+class DiagnosticPlan:
+    name: str
+    interval_s: float
+    blocks: tuple[DiagnosticBlock, ...]
+    description: str
+
+
+def _fault_blocks():
+    first = tuple(f"fault_word_{index}" for index in range(1, 19))
+    second = tuple(f"fault_word_{index}" for index in range(19, 31))
+    return (
+        DiagnosticBlock("fault_words_1_18", 0x0405, 18, first, 0x0400, "fault"),
+        DiagnosticBlock("fault_words_19_30", 0x0432, 12, second, 0x0400, "fault"),
+    )
+
+
+PLANS = (
+    DiagnosticPlan(
+        "fault_status", 60.0, _fault_blocks(),
+        "30 documented inverter fault words; V1.22 bit map, firmware applicability unverified"),
+    DiagnosticPlan(
+        "internal", 60.0,
+        (DiagnosticBlock("internal_a", 0x06C4, 8,
+                         ("leakage_current", "bus_balance_current",
+                          "dc_current_r", "dc_current_s", "dc_current_t",
+                          "dc_voltage_r", "dc_voltage_s", "dc_voltage_t"),
+                         0x06C0, "internal"),
+         DiagnosticBlock("internal_b", 0x06CD, 4,
+                         ("bus_voltage_positive", "bus_voltage_negative",
+                          "bus_voltage_llc", "buck_boost_current"),
+                         0x06C0, "internal")),
+        "Internal electrical diagnostics; 0x06CC remains the existing live DC bus"),
+    DiagnosticPlan(
+        "energy", 300.0,
+        (DiagnosticBlock("energy_statistics", 0x0684, 24,
+                         ("pv_energy_today", "pv_energy_total",
+                          "load_energy_today", "load_energy_total",
+                          "grid_purchase_daily", "grid_purchase_total",
+                          "grid_feed_in_daily", "grid_feed_in_total",
+                          "battery_charge_daily", "battery_charge_total_lifetime",
+                          "battery_discharge_daily", "battery_discharge_total_lifetime"),
+                         0x0680, "energy"),),
+        "Twelve device-reported energy counters; not sample-integrated energy"),
+    DiagnosticPlan(
+        "bms", 300.0,
+        (DiagnosticBlock("bms_realtime", 0x900E, 8,
+                         ("bms_realtime_capacity", "bms_total_voltage",
+                          "bms_total_current", "bms_cell_average_temperature",
+                          "bms_soc", "bms_soh", "bms_protection_0",
+                          "bms_protection_1"), 0x9000, "bms"),
+         DiagnosticBlock("bms_version", 0x9018, 4,
+                         ("bms_version_stage", "bms_version_major",
+                          "bms_version_custom", "bms_version_minor"),
+                         0x9000, "bms")),
+        "Independent BMS real-time, protection and version evidence"),
+    DiagnosticPlan(
+        "system", 300.0,
+        (DiagnosticBlock("grid_connection_countdown", 0x0417, 1,
+                         ("grid_connection_countdown",), 0x0400, "system"),
+         DiagnosticBlock("temperature", 0x0418, 11,
+                         ("ambient_temperature_1", "ambient_temperature_2",
+                          "heatsink_temperature_1", "heatsink_temperature_2",
+                          "heatsink_temperature_3", "heatsink_temperature_4",
+                          "heatsink_temperature_5", "heatsink_temperature_6",
+                          "module_temperature_1", "module_temperature_2",
+                          "module_temperature_3"), 0x0400, "system"),
+         DiagnosticBlock("runtime", 0x0426, 6,
+                         ("generation_time_today", "generation_time_total",
+                          "service_time_total", "insulation_resistance"),
+                         0x0400, "system"),
+         DiagnosticBlock("inverter_clock", 0x042C, 6,
+                         ("inverter_clock_year", "inverter_clock_month",
+                          "inverter_clock_date", "inverter_clock_hour",
+                          "inverter_clock_minute", "inverter_clock_second"),
+                         0x0400, "system")),
+        "Temperatures, insulation resistance, runtime and inverter clock"),
+    DiagnosticPlan(
+        "battery_limits", 3600.0,
+        (DiagnosticBlock("battery_current_limits", 0x0644, 2,
+                         ("battery_charge_current_limit",
+                          "battery_discharge_current_limit"),
+                         0x0640, "battery_limits"),),
+        "Documented battery/pack charge and discharge current limits"),
+    DiagnosticPlan(
+        "battery_protocol", 3600.0,
+        (DiagnosticBlock("bms_communication_protocol", 0x1046, 1,
+                         ("bms_communication_protocol",), 0x1040,
+                         "battery_configuration", single=True),),
+        "Inverter-held BMS communication protocol selection"),
+    DiagnosticPlan(
+        "pcc_source", 3600.0,
+        (DiagnosticBlock("ct_ratio", 0x1062, 1, ("ct_ratio",),
+                         0x1040, "measurement_system", single=True),
+         DiagnosticBlock("pcc_measurement_source_mode", 0x1060, 1,
+                         ("pcc_measurement_source_mode",), 0x1040,
+                         "measurement_system", single=True,
+                         mask_exception=True)),
+        "PCC sample mode and CT ratio; 0x1060 requires an explicit mask exception"),
+)
+PLAN_BY_NAME = {plan.name: plan for plan in PLANS}
+MASK_DEFINITIONS = {
+    0x0400: "realtime_sysinfo_mask",
+    0x06C0: "internal_measurement_mask",
+    0x0680: "energy_statistics_mask",
+    0x9000: "bms_system_mask",
+    0x0640: "battery_totals_mask",
+    0x1040: "config_battery_mask",
+}
+
+
+def interpret_battery_total_power(raw_words):
+    """Versioned signed interpretation of the existing 0x0667 raw word.
+
+    The stored catalogue definition remains U16 raw; this layer adds the
+    documented V1.22 I16 x 0.1 kW candidate without rewriting prior evidence.
+    """
+    if not raw_words or len(raw_words) != 1:
+        return None
+    raw = raw_words[0]
+    if not isinstance(raw, int) or not 0 <= raw <= 0xFFFF:
+        return None
+    signed = raw - 0x10000 if raw >= 0x8000 else raw
+    return {
+        "raw_word": raw,
+        "signed_i16_candidate": signed,
+        "scaled_value_candidate": round(signed * 0.1, 10),
+        "unit": "kW",
+        "scale": 0.1,
+        "data_type": "I16",
+        "decoder_version": "battery-total-power/1",
+        "status": "candidate_signed_interpretation",
+        "sign_status": "documented_charge_positive_discharge_negative_unvalidated",
+        "source": ("SOFAR G3 V1.22 sheet 3 row 199, Power_Bat_Total "
+                   "(I16 x0.1 kW); existing stored definition remains U16 raw"),
+    }
+
+
+def load_diagnostic_catalogue(path):
+    catalogue = load_auxiliary(path)
+    if (catalogue.id != DIAGNOSTIC_CATALOGUE_ID or
+            catalogue.version != DIAGNOSTIC_CATALOGUE_VERSION):
+        raise ValueError(
+            f"Diagnostics require {DIAGNOSTIC_CATALOGUE_ID}@"
+            f"{DIAGNOSTIC_CATALOGUE_VERSION}")
+    return catalogue
+
+
+def _definitions(catalogue):
+    return {definition.id: definition for definition in catalogue.definitions}
+
+
+def validate_plans(catalogue):
+    definitions = _definitions(catalogue)
+    expected = set()
+    for plan in PLANS:
+        for block in plan.blocks:
+            if block.count <= 0 or block.address < 0 or block.address + block.count > 0x10000:
+                raise ValueError(f"{block.name}: invalid range")
+            if block.mask_address not in MASK_DEFINITIONS:
+                raise ValueError(f"{block.name}: unreviewed mask address")
+            if MASK_DEFINITIONS[block.mask_address] not in definitions:
+                raise ValueError(f"{block.name}: missing mask definition")
+            if block.single and len(block.definition_ids) != 1:
+                raise ValueError(f"{block.name}: single block must name one definition")
+            for definition_id in block.definition_ids:
+                definition = definitions.get(definition_id)
+                if definition is None:
+                    raise ValueError(f"{block.name}: missing definition {definition_id}")
+                if not (block.address <= definition.address and
+                        definition.address + definition.count <= block.address + block.count):
+                    raise ValueError(f"{block.name}: {definition_id} outside block")
+                expected.add(definition_id)
+    return definitions, expected
+
+
+def supported_block_runs(block, mask_words):
+    """Split a reviewed block into contiguous mask-supported runs.
+
+    A run never contains a word whose mask bit is clear.  Multiword fields are
+    decoded only when all their words are present in the returned run.
+    """
+    runs = []
+    current = None
+    for offset in range(block.count):
+        address = block.address + offset
+        try:
+            supported = mask_supports(mask_words, block.mask_address, address)
+        except ValueError:
+            supported = False
+        if supported:
+            if current is None:
+                current = [address, 0]
+            current[1] += 1
+        elif current is not None:
+            runs.append(tuple(current))
+            current = None
+    if current is not None:
+        runs.append(tuple(current))
+    return tuple(runs)
+
+
+def _field_payload(definition, block_address, words):
+    offset = definition.address - block_address
+    raw = tuple(words[offset:offset + definition.count])
+    value = decode_words(raw, definition.data_type, definition.scale)
+    return {
+        "parameter_id": definition.id,
+        "address": definition.address,
+        "word_offset": offset,
+        "word_count": definition.count,
+        "raw_words": list(raw),
+        "value": value,
+        "unit": definition.unit,
+        "scale": definition.scale,
+        "data_type": definition.data_type,
+        "definition_source": definition.source,
+        "firmware_applicability": definition.applicability,
+        "semantic_status": "documented_unverified",
+        "sign_status": ("unresolved" if definition.data_type == "I16" else
+                        "not_applicable"),
+        "decoder_version": DIAGNOSTIC_DECODER_VERSION,
+    }
+
+
+def decode_diagnostic_block(block, definitions, words):
+    """Decode one reviewed block without changing raw words or other sources."""
+    if len(words) != block.count:
+        raise ValueError("Decoded word count does not match requested block")
+    fields = {}
+    fault_payload = None
+    for definition_id in block.definition_ids:
+        definition = definitions[definition_id]
+        offset = definition.address - block.address
+        if offset < 0 or offset + definition.count > len(words):
+            continue
+        fields[definition_id] = _field_payload(definition, block.address, words)
+    if block.kind == "fault":
+        raw_by_address = {}
+        for definition_id in block.definition_ids:
+            definition = definitions[definition_id]
+            offset = definition.address - block.address
+            raw_by_address[definition.address] = words[offset]
+        fault_payload = decode_fault_words(raw_by_address)
+        fault_payload.update({
+            "fault_map_source": FAULT_MAP_SOURCE,
+            "firmware_applicability": FAULT_MAP_FIRMWARE_APPLICABILITY,
+        })
+    return {
+        "block": block.name,
+        "address": block.address,
+        "count": block.count,
+        "kind": block.kind,
+        "fields": fields,
+        "faults": fault_payload,
+        "decoder_version": DIAGNOSTIC_DECODER_VERSION,
+        "fault_map_version": FAULT_MAP_VERSION if fault_payload else None,
+    }
+
+
+def diagnostic_read(device, transport, definition, store, snapshot_id):
+    """Read one single-definition item through the existing auxiliary path."""
+    return auxiliary_read(device, transport, definition, store, snapshot_id)
+
+
+def diagnostic_block_read(device, transport, store, snapshot_id, block,
+                          definitions):
+    """Read and persist one reviewed multiword block, raw words first."""
+    requested = datetime.now(timezone.utc)
+    with _serialized_channel(device):
+        requested = datetime.now(timezone.utc)
+        start = time.monotonic()
+        try:
+            words = tuple(transport.read_holding_registers(block.address, block.count))
+        except Exception as exc:
+            result = BlockResult(
+                block.name, block.address, block.count, requested,
+                datetime.now(timezone.utc),
+                (time.monotonic() - start) * 1000, None,
+                "communication_error", f"{type(exc).__name__}: {exc}")
+        else:
+            at = datetime.now(timezone.utc)
+            result = BlockResult(
+                block.name, block.address, block.count, requested, at,
+                (time.monotonic() - start) * 1000, words,
+                "success" if len(words) == block.count else "malformed_response",
+                None if len(words) == block.count else
+                f"Expected {block.count} words, received {len(words)}")
+    block_id = store.add_auxiliary_block(snapshot_id, block.name, result)
+    if result.outcome != "success":
+        return result
+    try:
+        payload = decode_diagnostic_block(block, definitions, result.raw)
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        store.set_auxiliary_decode_outcome(block_id, "error", message)
+        return BlockResult(
+            block.name, block.address, block.count, result.request_started_at,
+            result.response_received_at, result.latency_ms, result.raw,
+            result.outcome, result.error, "error", "success", message, None)
+    try:
+        store.add_auxiliary_value(
+            block_id, payload, "mixed",
+            f"extended_diagnostics/{block.kind}",
+            "documented_unverified", FAULT_MAP_SOURCE if block.kind == "fault"
+            else "SOFAR G3 V1.22 extended diagnostics", DIAGNOSTIC_DECODER_VERSION)
+    except Exception as exc:
+        # A local value-storage failure is not a physical communication failure.
+        message = f"{type(exc).__name__}: {exc}"
+        store.set_auxiliary_storage_outcome(block_id, "error", message)
+        return BlockResult(
+            block.name, block.address, block.count, result.request_started_at,
+            result.response_received_at, result.latency_ms, result.raw,
+            result.outcome, result.error, "success", "error", None, message)
+    return result
+
+
+class DiagnosticsJob:
+    """One reviewed diagnostic request after a completed electrical cycle."""
+
+    def __init__(self, catalogue, *, allow_pcc_mode_exception=False,
+                 plan_names=None, mask_only=False, margin=0.15,
+                 latency_factor=2.0, max_deferrals=5, clock=time.monotonic):
+        if not 0 <= margin <= 5:
+            raise ValueError("Diagnostic margin must be 0..5 s")
+        if not 1 <= latency_factor <= 10:
+            raise ValueError("Diagnostic latency factor must be 1..10")
+        if not 1 <= max_deferrals <= 100:
+            raise ValueError("Diagnostic max deferrals must be 1..100")
+        self.catalogue = catalogue
+        self.definitions, self.reviewed_ids = validate_plans(catalogue)
+        selected = tuple(plan_names or (plan.name for plan in PLANS))
+        if any(name not in PLAN_BY_NAME for name in selected):
+            raise ValueError("Unknown diagnostic plan")
+        self.plans = tuple(PLAN_BY_NAME[name] for name in selected)
+        self.allow_pcc_mode_exception = bool(allow_pcc_mode_exception)
+        self.mask_only = bool(mask_only)
+        self.margin = float(margin)
+        self.latency_factor = float(latency_factor)
+        self.max_deferrals = int(max_deferrals)
+        self.clock = clock
+        self.snapshot_id = None
+        self.plan = None
+        self.queue = []
+        self.index = 0
+        self.next_due = {plan.name: 0.0 for plan in self.plans}
+        self.masks = {}
+        self.mask_retry = {}
+        self.latencies = deque(maxlen=LATENCY_HISTORY)
+        self.last_decision = {"status": "idle", "request": False}
+        self.last_result = None
+        self.deferrals = 0
+        self.plan_failed = False
+
+    def _next_plan(self, now):
+        due = [plan for plan in self.plans if now >= self.next_due[plan.name]]
+        return due[0] if due else None
+
+    def is_due(self):
+        now = self.clock()
+        return self._next_plan(now) is not None
+
+    def _estimate(self, now):
+        recent = [latency for observed, latency in self.latencies
+                  if now - observed <= LATENCY_WINDOW_S]
+        return (max(recent) * self.latency_factor + self.margin if recent else
+                self.latency_factor * FALLBACK_LATENCY_S + self.margin)
+
+    def reserve_seconds(self):
+        return self._estimate(self.clock()) if self.is_due() else 0.0
+
+    def _finish(self, store, status):
+        if self.snapshot_id:
+            store.finish_auxiliary(
+                self.snapshot_id, datetime.now(timezone.utc).isoformat(), status=status)
+        self.snapshot_id = None
+        self.plan = None
+        self.queue = []
+        self.index = 0
+
+    def reconnect(self, store):
+        self._finish(store, "interrupted")
+        self.masks = {}
+        self.mask_retry = {}
+        for plan in self.plans:
+            self.next_due[plan.name] = 0.0
+
+    def close(self, store):
+        self._finish(store, "interrupted")
+
+    def _mask_for(self, store, device, transport, block):
+        mask_address = block.mask_address
+        cached = self.masks.get(mask_address)
+        if cached is not None:
+            return cached
+        if self.clock() < self.mask_retry.get(mask_address, 0.0):
+            return None
+        definition = self.definitions[MASK_DEFINITIONS[mask_address]]
+        result = diagnostic_read(device, transport, definition, store,
+                                 self.snapshot_id)
+        if result.outcome != "success" or result.raw is None:
+            self.mask_retry[mask_address] = self.clock() + 300.0
+            return None
+        words = tuple(result.raw)
+        if not mask_self_bits_set(words, mask_address):
+            self.mask_retry[mask_address] = self.clock() + 300.0
+            return None
+        self.masks[mask_address] = words
+        return words
+
+    def _record_skip(self, store, block, outcome, detail):
+        self.plan_failed = True
+        at = datetime.now(timezone.utc)
+        store.add_auxiliary_block(self.snapshot_id, block.name, BlockResult(
+            block.name, block.address, block.count, at, None, None, None,
+            outcome, detail))
+
+    def _start_plan(self, store, plan, device_id):
+        self.plan = plan
+        self.snapshot_id = str(uuid.uuid4())
+        store.begin_auxiliary(
+            self.snapshot_id, device_id, f"diagnostics_{plan.name}",
+            datetime.now(timezone.utc).isoformat(),
+            self.catalogue.id, self.catalogue.version,
+            DIAGNOSTIC_DECODER_VERSION,
+            compatibility_status="documented_unverified")
+        self.queue = []
+        for block in plan.blocks:
+            self.queue.append(block)
+        self.index = 0
+        self.plan_failed = False
+
+    def _advance(self, store, plan, now, status):
+        self.index += 1
+        if self.index >= len(self.queue):
+            self._finish(store, "partial" if self.plan_failed else status)
+            self.next_due[plan.name] = now + plan.interval_s
+            return True
+        return False
+
+    def _supported_sub_blocks(self, block, runs):
+        sub_blocks = []
+        for address, count in runs:
+            definitions = tuple(
+                definition_id for definition_id in block.definition_ids
+                if (self.definitions[definition_id].address >= address and
+                    self.definitions[definition_id].address +
+                    self.definitions[definition_id].count <= address + count))
+            if not definitions:
+                continue
+            sub_blocks.append(DiagnosticBlock(
+                f"{block.name}_{address:04X}", address, count, definitions,
+                block.mask_address, block.kind))
+        return sub_blocks
+
+    def step(self, device, transport, store, *, cycle_elapsed=0.0,
+             next_deadline=None, metadata_reserve=0.0):
+        """Attempt at most one reviewed request; defer rather than delay essentials."""
+        now = self.clock()
+        if self.snapshot_id is None:
+            plan = self._next_plan(now)
+            if plan is None:
+                self.last_decision = {"status": "not_due", "request": False}
+                return None
+            self._start_plan(store, plan, device.id)
+        plan = self.plan
+        if self.index >= len(self.queue):
+            self._finish(store, "completed")
+            self.next_due[plan.name] = now + plan.interval_s
+            return None
+        block = self.queue[self.index]
+        remaining = (next_deadline - now) if next_deadline is not None else None
+        estimate = self._estimate(now) + max(0.0, metadata_reserve)
+        if remaining is not None and remaining <= estimate:
+            self.deferrals += 1
+            self.last_decision = {
+                "status": "deferred_for_electrical_priority", "request": False,
+                "plan": plan.name, "block": block.name,
+                "remaining_s": remaining, "estimate_s": estimate,
+                "deferrals": self.deferrals,
+                "deferral_threshold_reached": self.deferrals >= self.max_deferrals}
+            return None
+        mask_already_cached = block.mask_address in self.masks
+        mask_words = self._mask_for(store, device, transport, block)
+        if mask_words is None:
+            self._record_skip(store, block, "capability_unknown",
+                              "Not requested: capability mask unavailable")
+            self.last_decision = {
+                "status": "capability_unknown", "request": True,
+                "plan": plan.name, "block": block.name}
+            self._advance(store, plan, now, "partial")
+            return None
+        if not mask_already_cached:
+            self.last_decision = {
+                "status": "capability_acquired", "request": True,
+                "plan": plan.name, "block": block.name}
+            if self.mask_only:
+                self._finish(store, "completed")
+                self.next_due[plan.name] = now + plan.interval_s
+            return None
+        if self.mask_only:
+            self.last_decision = {
+                "status": "capability_acquired", "request": True,
+                "plan": plan.name, "block": block.name}
+            self._finish(store, "completed")
+            self.next_due[plan.name] = now + plan.interval_s
+            return None
+        if block.single:
+            if block.mask_exception and not self.allow_pcc_mode_exception:
+                self._record_skip(store, block, "mask_exception_not_authorized",
+                                  "Not requested: reviewed mask exception is not enabled")
+                self._advance(store, plan, now, "partial")
+                return None
+            try:
+                supported = mask_supports(
+                    mask_words, block.mask_address, block.address)
+            except ValueError:
+                supported = False
+            if not supported and not block.mask_exception:
+                self._record_skip(store, block, "unsupported_by_mask",
+                                  "Not requested: capability mask declares the address unsupported")
+                self.last_decision = {
+                    "status": "mask_declared_unsupported", "request": False,
+                    "plan": plan.name, "block": block.name}
+                self._advance(store, plan, now, "partial")
+                return None
+            definition = self.definitions[block.definition_ids[0]]
+            result = diagnostic_read(device, transport, definition, store,
+                                     self.snapshot_id)
+        else:
+            runs = supported_block_runs(block, mask_words)
+            full = runs == ((block.address, block.count),)
+            if not full:
+                sub_blocks = self._supported_sub_blocks(block, runs)
+                if not sub_blocks:
+                    self._record_skip(store, block, "unsupported_by_mask",
+                                      "Not requested: capability mask declares the block unsupported")
+                    self.last_decision = {
+                        "status": "mask_declared_unsupported", "request": False,
+                        "plan": plan.name, "block": block.name}
+                    self._advance(store, plan, now, "partial")
+                    return None
+                self.queue[self.index:self.index + 1] = sub_blocks
+                block = self.queue[self.index]
+            result = diagnostic_block_read(
+                device, transport, store, self.snapshot_id, block,
+                self.definitions)
+        self.deferrals = 0
+        self.last_result = result
+        self.last_decision = {
+            "status": "requested", "request": True, "plan": plan.name,
+            "block": block.name, "outcome": result.outcome}
+        if result.latency_ms is not None:
+            self.latencies.append((now, float(result.latency_ms) / 1000.0))
+        if result.outcome != "success" or result.decoding_outcome == "error":
+            self.plan_failed = True
+        self._advance(store, plan, now, "completed")
+        return result

@@ -29,6 +29,16 @@ catalogue = "sofar_hyd_g3"
 # Deprecated alias, still read for backward compatibility:
 # experimental_configuration = "..."
 # battery_capacity_kwh = 10.24  # Optional configured reference, not device-reported
+# Extended diagnostics are opt-in per device and disabled by default. They use a
+# separate reviewed block allowlist and never start before essential acquisition.
+# diagnostics_policy = "adaptive"
+# diagnostics_catalogue = "registers/sofar_g3_aux_122_candidate6.toml"
+# diagnostics_margin_s = 0.15
+# diagnostics_latency_factor = 2.0
+# diagnostics_max_deferrals = 5
+# The 0x1060 sample-mode read is mask-declared unsupported on both known
+# installations. Enable only after explicit operator authorization.
+# diagnostics_pcc_mode_exception = false
 
 [[devices]]
 id = "inverter_lab"

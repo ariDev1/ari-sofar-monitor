@@ -1,0 +1,1152 @@
+# Additive diagnostics/research definitions over candidate5.
+# A catalogue is not a request list: diagnostics.py has a fixed reviewed block allowlist.
+# Sources: SOFAR G3 Modbus Protocol English V1.22 only 3PH (sheet rows cited per definition).
+# No entry here authorizes a read; mask gating and the reviewed block plan still apply.
+catalogue_id = "sofar_g3_aux_122_research"
+version = "0.5.0-candidate6"
+extends = "sofar_g3_aux_122_candidate5.toml"
+
+[[register]]
+id = 'realtime_sysinfo_mask'
+category = 'protocol_capabilities'
+address = 1024
+count = 4
+data_type = 'MASK64'
+scale = 1
+unit = 'bitmask'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 20, AddressMask_Realtime_SysInfo1 (0x0400-0x043F)'
+applicability = 'mask area; read-only capability evidence; no measurement request is implied'
+
+[[register]]
+id = 'fault_word_1'
+category = 'fault'
+address = 1029
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault1; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_2'
+category = 'fault'
+address = 1030
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault2; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_3'
+category = 'fault'
+address = 1031
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault3; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_4'
+category = 'fault'
+address = 1032
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault4; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_5'
+category = 'fault'
+address = 1033
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault5; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_6'
+category = 'fault'
+address = 1034
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault6; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_7'
+category = 'fault'
+address = 1035
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault7; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_8'
+category = 'fault'
+address = 1036
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault8; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_9'
+category = 'fault'
+address = 1037
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault9; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_10'
+category = 'fault'
+address = 1038
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault10; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_11'
+category = 'fault'
+address = 1039
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault11; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_12'
+category = 'fault'
+address = 1040
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault12; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_13'
+category = 'fault'
+address = 1041
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault13; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_14'
+category = 'fault'
+address = 1042
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault14; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_15'
+category = 'fault'
+address = 1043
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault15; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_16'
+category = 'fault'
+address = 1044
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault16; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_17'
+category = 'fault'
+address = 1045
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault17; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_18'
+category = 'fault'
+address = 1046
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 22, Fault18; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_19'
+category = 'fault'
+address = 1074
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 38, Fault19; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_20'
+category = 'fault'
+address = 1075
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 38, Fault20; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_21'
+category = 'fault'
+address = 1076
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 38, Fault21; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_22'
+category = 'fault'
+address = 1077
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 38, Fault22; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_23'
+category = 'fault'
+address = 1078
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 38, Fault23; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_24'
+category = 'fault'
+address = 1079
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 38, Fault24; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_25'
+category = 'fault'
+address = 1080
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 38, Fault25; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_26'
+category = 'fault'
+address = 1081
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 38, Fault26; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_27'
+category = 'fault'
+address = 1082
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 38, Fault27; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_28'
+category = 'fault'
+address = 1083
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 38, Fault28; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_29'
+category = 'fault'
+address = 1084
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 38, Fault29; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'fault_word_30'
+category = 'fault'
+address = 1085
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitfield'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 38, Fault30; bit definitions in sheet Fault Bit Field Description'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'grid_connection_countdown'
+category = 'system_status'
+address = 1047
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 's'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 23, Countdown (grid connection waiting time)'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'ambient_temperature_1'
+category = 'system_status'
+address = 1048
+count = 1
+data_type = 'I16'
+scale = 1
+unit = '°C'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 24, Temperature_Env1'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'ambient_temperature_2'
+category = 'system_status'
+address = 1049
+count = 1
+data_type = 'I16'
+scale = 1
+unit = '°C'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 24, Temperature_Env2'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'heatsink_temperature_1'
+category = 'system_status'
+address = 1050
+count = 1
+data_type = 'I16'
+scale = 1
+unit = '°C'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 25, Temperature_HeatSink1'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'heatsink_temperature_2'
+category = 'system_status'
+address = 1051
+count = 1
+data_type = 'I16'
+scale = 1
+unit = '°C'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 25, Temperature_HeatSink2'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'heatsink_temperature_3'
+category = 'system_status'
+address = 1052
+count = 1
+data_type = 'I16'
+scale = 1
+unit = '°C'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 25, Temperature_HeatSink3'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'heatsink_temperature_4'
+category = 'system_status'
+address = 1053
+count = 1
+data_type = 'I16'
+scale = 1
+unit = '°C'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 25, Temperature_HeatSink4'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'heatsink_temperature_5'
+category = 'system_status'
+address = 1054
+count = 1
+data_type = 'I16'
+scale = 1
+unit = '°C'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 25, Temperature_HeatSink5'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'heatsink_temperature_6'
+category = 'system_status'
+address = 1055
+count = 1
+data_type = 'I16'
+scale = 1
+unit = '°C'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 25, Temperature_HeatSink6'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'module_temperature_1'
+category = 'system_status'
+address = 1056
+count = 1
+data_type = 'I16'
+scale = 1
+unit = '°C'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 26, Temperature_Inv1'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'module_temperature_2'
+category = 'system_status'
+address = 1057
+count = 1
+data_type = 'I16'
+scale = 1
+unit = '°C'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 26, Temperature_Inv2'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'module_temperature_3'
+category = 'system_status'
+address = 1058
+count = 1
+data_type = 'I16'
+scale = 1
+unit = '°C'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 26, Temperature_Inv3'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'generation_time_today'
+category = 'system_status'
+address = 1062
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'min'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 28, GenerationTime_Today'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'generation_time_total'
+category = 'system_status'
+address = 1063
+count = 2
+data_type = 'U32'
+scale = 1
+unit = 'min'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 29, GenerationTime_Total (U32, high word first)'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'service_time_total'
+category = 'system_status'
+address = 1065
+count = 2
+data_type = 'U32'
+scale = 1
+unit = 'min'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 30, ServiceTime_Total (U32, high word first)'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'insulation_resistance'
+category = 'system_status'
+address = 1067
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'kΩ'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 31, InsulationResistance'
+applicability = 'documented in SOFAR G3 V1.22; firmware applicability to the installed 1.08/1.36 builds unverified; catalogue presence is not physical-read authorization'
+
+[[register]]
+id = 'inverter_clock_year'
+category = 'system_status'
+address = 1068
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'component'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 32-37, SysTime_Year'
+applicability = 'documented inverter clock component; timezone and daily-counter reset semantics unverified'
+
+[[register]]
+id = 'inverter_clock_month'
+category = 'system_status'
+address = 1069
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'component'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 32-37, SysTime_Month'
+applicability = 'documented inverter clock component; timezone and daily-counter reset semantics unverified'
+
+[[register]]
+id = 'inverter_clock_date'
+category = 'system_status'
+address = 1070
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'component'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 32-37, SysTime_Day'
+applicability = 'documented inverter clock component; timezone and daily-counter reset semantics unverified'
+
+[[register]]
+id = 'inverter_clock_hour'
+category = 'system_status'
+address = 1071
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'component'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 32-37, SysTime_Hour'
+applicability = 'documented inverter clock component; timezone and daily-counter reset semantics unverified'
+
+[[register]]
+id = 'inverter_clock_minute'
+category = 'system_status'
+address = 1072
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'component'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 32-37, SysTime_Minute'
+applicability = 'documented inverter clock component; timezone and daily-counter reset semantics unverified'
+
+[[register]]
+id = 'inverter_clock_second'
+category = 'system_status'
+address = 1073
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'component'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 32-37, SysTime_Second'
+applicability = 'documented inverter clock component; timezone and daily-counter reset semantics unverified'
+
+[[register]]
+id = 'pv_energy_today'
+category = 'energy_counters'
+address = 1668
+count = 2
+data_type = 'U32'
+scale = 0.01
+unit = 'kWh'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 208, PV_Generation_Today'
+applicability = 'documented U32 energy counter; low address is the high word; daily reset timezone, rollover and continuity semantics unverified; device-reported, not sample-integrated'
+
+[[register]]
+id = 'pv_energy_total'
+category = 'energy_counters'
+address = 1670
+count = 2
+data_type = 'U32'
+scale = 0.1
+unit = 'kWh'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 209, PV_Generation_Total'
+applicability = 'documented U32 energy counter; low address is the high word; daily reset timezone, rollover and continuity semantics unverified; device-reported, not sample-integrated'
+
+[[register]]
+id = 'load_energy_today'
+category = 'energy_counters'
+address = 1672
+count = 2
+data_type = 'U32'
+scale = 0.01
+unit = 'kWh'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 210, Load_Consumption_Today'
+applicability = 'documented U32 energy counter; low address is the high word; daily reset timezone, rollover and continuity semantics unverified; device-reported, not sample-integrated'
+
+[[register]]
+id = 'load_energy_total'
+category = 'energy_counters'
+address = 1674
+count = 2
+data_type = 'U32'
+scale = 0.1
+unit = 'kWh'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 211, Load_Consumption_Total'
+applicability = 'documented U32 energy counter; low address is the high word; daily reset timezone, rollover and continuity semantics unverified; device-reported, not sample-integrated'
+
+[[register]]
+id = 'grid_purchase_total'
+category = 'energy_counters'
+address = 1678
+count = 2
+data_type = 'U32'
+scale = 0.1
+unit = 'kWh'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 213, Energy_Purchase_Total'
+applicability = 'documented U32 energy counter; low address is the high word; daily reset timezone, rollover and continuity semantics unverified; device-reported, not sample-integrated'
+
+[[register]]
+id = 'grid_feed_in_total'
+category = 'energy_counters'
+address = 1682
+count = 2
+data_type = 'U32'
+scale = 0.1
+unit = 'kWh'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 215, Energy_Selling_Total'
+applicability = 'documented U32 energy counter; low address is the high word; daily reset timezone, rollover and continuity semantics unverified; device-reported, not sample-integrated'
+
+[[register]]
+id = 'leakage_current'
+category = 'internal_diagnostics'
+address = 1732
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'mA'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 225, GFCI leakage current'
+applicability = 'documented internal diagnostic; physical measurement point unverified'
+
+[[register]]
+id = 'bus_balance_current'
+category = 'internal_diagnostics'
+address = 1733
+count = 1
+data_type = 'I16'
+scale = 0.01
+unit = 'A'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 226, Current_Bus_Balance'
+applicability = 'documented internal diagnostic; physical measurement point unverified'
+
+[[register]]
+id = 'dc_current_r'
+category = 'internal_diagnostics'
+address = 1734
+count = 1
+data_type = 'I16'
+scale = 1
+unit = 'mA'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 227-229, DCI_R'
+applicability = 'documented internal diagnostic; sign and measurement point unverified'
+
+[[register]]
+id = 'dc_current_s'
+category = 'internal_diagnostics'
+address = 1735
+count = 1
+data_type = 'I16'
+scale = 1
+unit = 'mA'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 227-229, DCI_S'
+applicability = 'documented internal diagnostic; sign and measurement point unverified'
+
+[[register]]
+id = 'dc_current_t'
+category = 'internal_diagnostics'
+address = 1736
+count = 1
+data_type = 'I16'
+scale = 1
+unit = 'mA'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 227-229, DCI_T'
+applicability = 'documented internal diagnostic; sign and measurement point unverified'
+
+[[register]]
+id = 'dc_voltage_r'
+category = 'internal_diagnostics'
+address = 1737
+count = 1
+data_type = 'I16'
+scale = 1
+unit = 'mV'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 230-232, DCV_R'
+applicability = 'documented internal diagnostic; sign and measurement point unverified'
+
+[[register]]
+id = 'dc_voltage_s'
+category = 'internal_diagnostics'
+address = 1738
+count = 1
+data_type = 'I16'
+scale = 1
+unit = 'mV'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 230-232, DCV_S'
+applicability = 'documented internal diagnostic; sign and measurement point unverified'
+
+[[register]]
+id = 'dc_voltage_t'
+category = 'internal_diagnostics'
+address = 1739
+count = 1
+data_type = 'I16'
+scale = 1
+unit = 'mV'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 230-232, DCV_T'
+applicability = 'documented internal diagnostic; sign and measurement point unverified'
+
+[[register]]
+id = 'bus_voltage_positive'
+category = 'internal_diagnostics'
+address = 1741
+count = 1
+data_type = 'U16'
+scale = 0.1
+unit = 'V'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 234, Voltage_Bus_P'
+applicability = 'documented internal diagnostic; bus half semantics provisional'
+
+[[register]]
+id = 'bus_voltage_negative'
+category = 'internal_diagnostics'
+address = 1742
+count = 1
+data_type = 'U16'
+scale = 0.1
+unit = 'V'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 235, Voltage_Bus_N'
+applicability = 'documented internal diagnostic; bus half semantics provisional'
+
+[[register]]
+id = 'bus_voltage_llc'
+category = 'internal_diagnostics'
+address = 1743
+count = 1
+data_type = 'U16'
+scale = 0.1
+unit = 'V'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 236, Voltage_Bus_LLC'
+applicability = 'documented internal diagnostic; LLC topology unverified'
+
+[[register]]
+id = 'buck_boost_current'
+category = 'internal_diagnostics'
+address = 1744
+count = 1
+data_type = 'I16'
+scale = 0.01
+unit = 'A'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 237, Current_BuckBoost'
+applicability = 'documented internal diagnostic; sign and measurement point unverified'
+
+[[register]]
+id = 'bms_realtime_capacity'
+category = 'bms_realtime'
+address = 36878
+count = 1
+data_type = 'U16'
+scale = 1
+unit = '%'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 826, Realtime_Capacity'
+applicability = 'documented BMS area; encoding/sign conventions unresolved; independent of inverter-origin battery measurements'
+
+[[register]]
+id = 'bms_total_voltage'
+category = 'bms_realtime'
+address = 36879
+count = 1
+data_type = 'U16'
+scale = 0.1
+unit = 'V'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 827, Total_Voltage'
+applicability = 'documented BMS area; encoding/sign conventions unresolved; independent of inverter-origin battery measurements'
+
+[[register]]
+id = 'bms_total_current'
+category = 'bms_realtime'
+address = 36880
+count = 1
+data_type = 'I16'
+scale = 0.1
+unit = 'A'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 828, Total_Current'
+applicability = 'documented BMS current; charge/discharge sign convention unresolved; independent source'
+
+[[register]]
+id = 'bms_cell_average_temperature'
+category = 'bms_realtime'
+address = 36881
+count = 1
+data_type = 'U16'
+scale = 0.1
+unit = '°C'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 829, Cell_Average_Temperature'
+applicability = 'documented BMS area; encoding/sign conventions unresolved; independent of inverter-origin battery measurements'
+
+[[register]]
+id = 'bms_soc'
+category = 'bms_realtime'
+address = 36882
+count = 1
+data_type = 'U16'
+scale = 1
+unit = '%'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 830, SOC'
+applicability = 'documented BMS area; encoding/sign conventions unresolved; independent of inverter-origin battery measurements'
+
+[[register]]
+id = 'bms_soh'
+category = 'bms_realtime'
+address = 36883
+count = 1
+data_type = 'U16'
+scale = 1
+unit = '%'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 831, SOH'
+applicability = 'documented BMS area; encoding/sign conventions unresolved; independent of inverter-origin battery measurements'
+
+[[register]]
+id = 'bms_protection_0'
+category = 'bms_protection'
+address = 36884
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitmask'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 832, BMS_Sys_Protect0'
+applicability = 'documented BMS protection word; bit meanings unresolved'
+
+[[register]]
+id = 'bms_protection_1'
+category = 'bms_protection'
+address = 36885
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'bitmask'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 832, BMS_Sys_Protect1'
+applicability = 'documented BMS protection word; bit meanings unresolved'
+
+[[register]]
+id = 'bms_version_stage'
+category = 'bms_identity'
+address = 36888
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'raw'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 834-837, Sofar_BMS_Version stage'
+applicability = 'documented BMS version component; formatting and firmware applicability unresolved'
+
+[[register]]
+id = 'bms_version_major'
+category = 'bms_identity'
+address = 36889
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'raw'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 834-837, Sofar_BMS_Version major'
+applicability = 'documented BMS version component; formatting and firmware applicability unresolved'
+
+[[register]]
+id = 'bms_version_custom'
+category = 'bms_identity'
+address = 36890
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'raw'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 834-837, Sofar_BMS_Version custom'
+applicability = 'documented BMS version component; formatting and firmware applicability unresolved'
+
+[[register]]
+id = 'bms_version_minor'
+category = 'bms_identity'
+address = 36891
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'raw'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 rows 834-837, Sofar_BMS_Version minor'
+applicability = 'documented BMS version component; formatting and firmware applicability unresolved'
+
+[[register]]
+id = 'battery_charge_current_limit'
+category = 'battery_limits'
+address = 1604
+count = 1
+data_type = 'U16'
+scale = 0.01
+unit = 'A'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 194, Charge_Current_Limitation1'
+applicability = 'documented pack/charge current limit; dynamic BMS authority unverified'
+
+[[register]]
+id = 'battery_discharge_current_limit'
+category = 'battery_limits'
+address = 1605
+count = 1
+data_type = 'U16'
+scale = 0.01
+unit = 'A'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 195, Discharge_Current_limitation1'
+applicability = 'documented pack/discharge current limit; dynamic BMS authority unverified'
+
+[[register]]
+id = 'bms_communication_protocol'
+category = 'battery_configuration'
+address = 4166
+count = 1
+data_type = 'U16'
+scale = 1
+unit = 'code'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 538, BatConfig_Potocol'
+applicability = 'inverter-held battery protocol selection; 11 = BTS 5K documented; other codes may vary'
+[register.enum]
+0 = 'first_flight_builtin_or_default'
+1 = 'pie_energy_or_pylon'
+2 = 'first_flight_general'
+3 = 'amass'
+4 = 'lg'
+5 = 'alpha_ess'
+6 = 'catl'
+7 = 'weco'
+8 = 'fronus'
+9 = 'ems'
+10 = 'nilar'
+11 = 'bts_5k'
+
+[[register]]
+id = 'pcc_power_deviation'
+category = 'measurement_system'
+address = 4201
+count = 1
+data_type = 'I16'
+scale = 1
+unit = 'W'
+access = 'R'
+function_code = 3
+source = 'SOFAR G3 V1.22 sheet 3 row 569, PCCPowerDeviation (PCC acquisition power deviation calibration)'
+applicability = 'documented configuration value; current devices declare the address unsupported; do not request'
+
