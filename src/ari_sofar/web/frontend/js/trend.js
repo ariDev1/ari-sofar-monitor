@@ -110,6 +110,71 @@ export function linePath(points, {
   return {d: commands.join(" "), segments, points: ordered.length};
 }
 
+// Monotone cubic (Fritsch-Carlson) curve through derived trend points.
+//
+// The curve is display geometry for already calculated trend values: it passes
+// exactly through every trend point, never overshoots between two adjacent
+// values and never invents extrema. Gaps break it into independent segments, so
+// no curve is drawn across missing acquisition. It is never used as evidence.
+export function monotonePath(points, {
+  x, y, gapSeconds = DEFAULT_GAP_SECONDS, clamp = value => value,
+} = {}) {
+  const ordered = normalize(points);
+  const gapMs = Math.max(0, Number(gapSeconds)) * 1000;
+  const runs = [];
+  let current = [];
+  let previous = null;
+  for (const point of ordered) {
+    if (previous && point.time - previous.time > gapMs) {
+      if (current.length) runs.push(current);
+      current = [];
+    }
+    current.push(point);
+    previous = point;
+  }
+  if (current.length) runs.push(current);
+  const commands = [];
+  for (const run of runs) {
+    if (run.length === 1) {
+      commands.push(`M ${round(x(run[0].time))} ${round(clamp(y(run[0].value)))}`);
+      continue;
+    }
+    if (run.length === 2) {
+      commands.push(`M ${round(x(run[0].time))} ${round(clamp(y(run[0].value)))}`);
+      commands.push(`L ${round(x(run[1].time))} ${round(clamp(y(run[1].value)))}`);
+      continue;
+    }
+    const slopes = run.map((point, index) => {
+      if (index === 0) return (run[1].value - point.value) / seconds(run[1], point);
+      if (index === run.length - 1)
+        return (point.value - run[index - 1].value) / seconds(point, run[index - 1]);
+      const before = (point.value - run[index - 1].value) / seconds(point, run[index - 1]);
+      const after = (run[index + 1].value - point.value) / seconds(run[index + 1], point);
+      if (before * after <= 0) return 0;
+      const slope = (before + after) / 2;
+      const alpha = slope / before, beta = slope / after;
+      const magnitude = Math.hypot(alpha, beta);
+      const limit = magnitude > 3 ? 3 / magnitude : 1;
+      return slope * limit;
+    });
+    commands.push(`M ${round(x(run[0].time))} ${round(clamp(y(run[0].value)))}`);
+    for (let index = 1; index < run.length; index++) {
+      const first = run[index - 1], second = run[index];
+      const delta = seconds(second, first);
+      const c1 = [first.time + delta / 3, first.value + slopes[index - 1] * delta / 3];
+      const c2 = [second.time - delta / 3, second.value - slopes[index] * delta / 3];
+      commands.push(`C ${round(x(c1[0]))} ${round(clamp(y(c1[1])))} ` +
+        `${round(x(c2[0]))} ${round(clamp(y(c2[1])))} ` +
+        `${round(x(second.time))} ${round(clamp(y(second.value)))}`);
+    }
+  }
+  return {d: commands.join(" "), segments: runs.length, points: ordered.length};
+}
+
+function seconds(later, earlier) {
+  return Math.max(1e-9, (later.time - earlier.time) / 1000);
+}
+
 // Derived increments between consecutive counter observations. Negative
 // changes are reported as reset/rollover and excluded from the plotted
 // increments; gaps break the series instead of being bridged.

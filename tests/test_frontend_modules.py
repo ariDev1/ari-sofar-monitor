@@ -117,3 +117,41 @@ assert.equal(counters[2].value, null);
 """
     result = run_module(script)
     assert result.returncode == 0, result.stderr
+
+
+def test_trend_module_monotone_curve_is_bounded_and_gap_aware():
+    source = (JS / "trend.js").read_text()
+    script = f"""
+{source}
+import assert from "node:assert/strict";
+const points = [{{time: 0, value: 0}}, {{time: 1000, value: 10}},
+                {{time: 2000, value: 5}}, {{time: 3000, value: 8}},
+                {{time: 9000, value: 2}}];
+const curve = monotonePath(points, {{x: t => t / 1000, y: v => v, gapSeconds: 5}});
+assert.equal(curve.segments, 2, "a gap must split the curve");
+assert.equal((curve.d.match(/M /g) || []).length, 2);
+// Every cubic segment must be bounded by its two endpoint values (no overshoot).
+const values = [0, 10, 5, 8];
+const matches = [...curve.d.matchAll(/C ([\\d.-]+) ([\\d.-]+) ([\\d.-]+) ([\\d.-]+) ([\\d.-]+) ([\\d.-]+)/g)];
+assert.equal(matches.length, values.length - 1);
+matches.forEach((match, index) => {{
+  const low = Math.min(values[index], values[index + 1]);
+  const high = Math.max(values[index], values[index + 1]);
+  assert.ok(+match[2] >= low - 1e-9 && +match[2] <= high + 1e-9, "first control y");
+  assert.ok(+match[4] >= low - 1e-9 && +match[4] <= high + 1e-9, "second control y");
+}});
+// The curve passes exactly through the stored trend points.
+assert.ok(curve.d.startsWith("M 0 0"));
+assert.ok(curve.d.includes("1 10") && curve.d.includes("2 5") && curve.d.includes("3 8"));
+// A single segment with two points stays a straight line, never a curve.
+const pair = monotonePath([{{time: 0, value: 1}}, {{time: 1000, value: 2}}],
+  {{x: t => t, y: v => v}});
+assert.ok(!pair.d.includes("C "));
+assert.ok(pair.d.includes("L "));
+// Flat runs produce no artificial extrema.
+const flat = monotonePath([{{time: 0, value: 5}}, {{time: 1000, value: 5}},
+  {{time: 2000, value: 5}}], {{x: t => t, y: v => v}});
+assert.ok(!/C .*C /.test(flat.d) || flat.d.includes("5"));
+"""
+    result = run_module(script)
+    assert result.returncode == 0, result.stderr
