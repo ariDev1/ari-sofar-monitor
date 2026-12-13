@@ -3,9 +3,17 @@ import {diagnostic, raw, catalogue, cycle, latest as latestSnapshot, auxiliarySn
   extendedDiagnostics} from "./api.js";
 import {displayUnit, hexWord, onlineGroups, setBitList, packLayoutText} from "./measurements.js";
 import {loadMeterDrawer} from "./meter.js";
-let currentDevice = null, currentCycle = null, generation = 0, lastRaw = null;
+let currentDevice = null, currentCycle = null, lastRaw = null;
+// A drawer render is superseded only by another drawer render or by a device
+// change. Background measurement refreshes advance their own context counter
+// every cycle; they must never abandon an in-flight drawer render, because the
+// abandoned render would leave later sections permanently empty.
+let drawerRender = 0;
 let comparisonMode = false, comparisonData = null, lastSettings = null;
 let deviceNames = new Map();
+function superseded(token, deviceId) {
+  return token !== drawerRender || currentDevice?.id !== deviceId;
+}
 export function setDeviceNames(devices) {
   deviceNames = new Map(devices.map(device => [device.id, device.name]));
 }
@@ -145,14 +153,16 @@ function diagnosticTable(fields) {
   }
   return table;
 }
-function diagnosticPlanCard(title, plan, note) {
+function diagnosticPlanCard(title, plan, note, state) {
   const section = document.createElement("section");
   section.className = "evidence-card";
   const heading = document.createElement("h3"); heading.textContent = title;
   section.append(heading);
   if (!plan) {
     section.append(card("Stored diagnostic evidence", {
-      status: "Not acquired", note: note || "No completed diagnostic snapshot is stored."}));
+      status: "Not acquired",
+      acquisition_state: state || "No completed diagnostic snapshot is stored.",
+      note: note || "No completed diagnostic snapshot is stored."}));
     return section;
   }
   const snapshot = plan.snapshot || {};
@@ -190,7 +200,7 @@ function diagnosticPlanCard(title, plan, note) {
   }
   return section;
 }
-function faultPlanCard(plan) {
+function faultPlanCard(plan, state) {
   const section = document.createElement("section");
   section.className = "evidence-card";
   const heading = document.createElement("h3"); heading.textContent = "Inverter fault and status words";
@@ -198,6 +208,7 @@ function faultPlanCard(plan) {
   if (!plan) {
     section.append(card("Fault evidence", {
       status: "Not acquired",
+      acquisition_state: state || "No completed diagnostic snapshot is stored.",
       note: "A missing fault snapshot is not evidence that the inverter is fault-free."}));
     return section;
   }
@@ -250,13 +261,86 @@ function faultPlanCard(plan) {
   }
   return section;
 }
-async function loadAuxiliary(name, deviceId, version) {
+function diagnosticPolicyNote(policy) {
+  if (policy === "disabled")
+    return "Extended diagnostics are disabled for this device (diagnostics_policy: disabled); " +
+      "no diagnostic plan is requested and no diagnostic snapshot is stored. Stored essential " +
+      "measurements, identity and BMS evidence are unaffected.";
+  if (policy)
+    return `Extended diagnostics acquisition is configured (diagnostics_policy: ${policy}); ` +
+      "no completed diagnostic snapshot is stored yet.";
+  return "No completed diagnostic snapshot is stored.";
+}
+function renderDiagnosticSections(panels, result) {
+  const payload = result?.payload;
+  const plans = payload?.plans || {};
+  const state = result?.error
+    ? `Extended diagnostics are unavailable (${result.error}); stored essential evidence is unaffected.`
+    : diagnosticPolicyNote(payload?.diagnostics_policy);
+  const sections = {
+    diagnostics: [
+      faultPlanCard(plans.fault_status, state),
+      diagnosticPlanCard("System status, temperatures, runtime and inverter clock",
+        plans.system,
+        "Inverter clock components do not establish a timezone or an energy-counter reset boundary.",
+        state),
+    ],
+    internal: [diagnosticPlanCard("Extended internal electrical diagnostics", plans.internal,
+      "Leakage current, DC components and bus-half values are documented candidates; 0x06CC remains the existing live DC bus.",
+      state)],
+    battery: [
+      diagnosticPlanCard("BMS-origin real-time and protection measurements", plans.bms,
+        "BMS current sign, protection-bit meanings and version formatting remain unresolved; this source never replaces inverter battery measurements.",
+        state),
+      diagnosticPlanCard("Battery/pack current limits", plans.battery_limits,
+        "Documented pack limits; dynamic BMS authority is not established.", state),
+      diagnosticPlanCard("BMS communication protocol", plans.battery_protocol,
+        "Inverter-held protocol selection; code 11 is documented as BTS 5K.", state),
+    ],
+    pcc: [diagnosticPlanCard("Digital PCC context · sample mode and CT ratio", plans.pcc_source,
+      "0x1060 is inverter configuration, not physical meter presence or communication. 0x1062 is a configured CT ratio, not proof of the installed CT.",
+      state)],
+  };
+  for (const [key, nodes] of Object.entries(sections))
+    for (const node of nodes) panels[key].append(node);
+  panels.diagnostics.append(card("PCC power deviation calibration", {
+    Register: "0x1069",
+    Status: "Documented in SOFAR G3 V1.22, but declared unsupported by both current device masks",
+    Action: "Not requested; no PCC correction is applied",
+  }));
+  const totalBattery = payload?.battery_total_power_candidate;
+  panels.battery.append(card("Total battery power · signed candidate", totalBattery ? {
+    "Raw word": totalBattery.raw_word,
+    "Signed I16 candidate": totalBattery.signed_i16_candidate,
+    "Scaled candidate": `${totalBattery.scaled_value_candidate} ${totalBattery.unit}`,
+    Status: totalBattery.status,
+    "Sign convention": totalBattery.sign_status,
+    "Decoder": totalBattery.decoder_version,
+    Source: totalBattery.source,
+    Observed: totalBattery.observed_at,
+    Note: "The stored raw definition remains unchanged; this is a separate versioned interpretation.",
+  } : {
+    status: result?.error ? "Extended diagnostics response unavailable"
+      : "No stored raw 0x0667 observation",
+    acquisition_state: result?.error ? state : "No diagnostic acquisition is required for this candidate.",
+  }));
+  const activeFaults = (plans.fault_status?.blocks || [])
+    .flatMap(block => block.value?.faults?.active || []);
+  panels.overview.append(card("Fault summary · stored diagnostic evidence", {
+    "Active documented bits": plans.fault_status ? activeFaults.length : "Not acquired",
+    "Fault snapshot": plans.fault_status?.snapshot?.completed_at || "Not acquired",
+    "Freshness": plans.fault_status ? (plans.fault_status.stale ? "stale" : "current") : "—",
+    "Acquisition state": state,
+    Limitation: "Absence of an acquired fault bit is not a fault-free or meter-healthy claim.",
+  }));
+}
+async function loadAuxiliary(name, deviceId, token) {
   const listing = await auxiliarySnapshots(deviceId);
-  if (version !== generation) return;
+  if (superseded(token, deviceId)) return;
   const snapshots = listing.snapshots.filter(snapshot =>
     snapshot.kind !== "device_metadata" && !snapshot.kind.startsWith("diagnostics_"));
   const latest = snapshots[0] ? await auxiliarySnapshot(deviceId, snapshots[0].snapshot_id) : null;
-  if (version !== generation) return;
+  if (superseded(token, deviceId)) return;
   lastSettings = latest;
   const target = body(name);
   target.replaceChildren(card("Stored snapshot status · no device request", {
@@ -269,7 +353,7 @@ async function loadAuxiliary(name, deviceId, version) {
   if (name === "energy-counters") {
     try {
       const extended = await extendedDiagnostics(deviceId);
-      if (version !== generation) return;
+      if (superseded(token, deviceId)) return;
       target.append(diagnosticPlanCard(
         "Device-reported energy statistics · independent of sample integration",
         extended.plans?.energy,
@@ -280,7 +364,7 @@ async function loadAuxiliary(name, deviceId, version) {
   }
   if (name === "settings" && comparisonMode) {
     comparisonData = await auxiliaryComparison();
-    if (version !== generation) return;
+    if (superseded(token, deviceId)) return;
     lastSettings = comparisonData;
     const filter = document.getElementById("settings-filter").value;
     const table = document.createElement("table");
@@ -370,7 +454,7 @@ async function loadAuxiliary(name, deviceId, version) {
     if (!previous) return;
     const increments = await auxiliaryCounterIncrements(
       deviceId, previous.snapshot_id, snapshot.snapshot.snapshot_id);
-    if (version !== generation || ![...choose.options].some(o => o.selected) ||
+    if (superseded(token, deviceId) || ![...choose.options].some(o => o.selected) ||
         choose.value !== snapshot.snapshot.snapshot_id) return;
     for (const observation of increments.increments) {
       const increment = card(`Counter interval · ${observation.parameter_id}`, {
@@ -393,9 +477,11 @@ async function loadAuxiliary(name, deviceId, version) {
     if (currentDevice?.id === deviceId && choose.isConnected) await render(selected);
   });
 }
-async function loadDrawer(name, deviceId, cycleId, version) {
+async function loadDrawer(name, deviceId, cycleId) {
+  // Only a newer drawer render or a device change supersedes this render.
+  const token = ++drawerRender;
   if (name === "meter") {
-    await loadMeterDrawer(deviceId, version);
+    await loadMeterDrawer(deviceId);
     return;
   }
   if (name === "device") {
@@ -431,6 +517,9 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     }
     host.prepend(tabBar);
     function activateTab(key) {
+      // An unknown identifier must never hide every panel; fall back to the
+      // first tab so stored content stays reachable.
+      if (!panels[key]) key = tabDefinitions[0][0];
       for (const button of tabButtons) {
         const active = button.dataset.deviceTab === key;
         button.setAttribute("aria-selected", String(active));
@@ -463,7 +552,7 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     let snapshot = null;
     try {
       snapshot = await latestSnapshot(deviceId);
-      if (version !== generation) return;
+      if (superseded(token, deviceId)) return;
       const internal = snapshot.internal || {};
       const state = internal.state || {};
       const bus = internal.dc_bus || {};
@@ -621,58 +710,12 @@ async function loadDrawer(name, deviceId, cycleId, version) {
         status: "No stored PCC source observation",
       }));
     }
-    try {
-      const extended = await extendedDiagnostics(deviceId);
-      if (version !== generation) return;
-      const plans = extended.plans || {};
-      panels.diagnostics.append(faultPlanCard(plans.fault_status));
-      panels.diagnostics.append(diagnosticPlanCard(
-        "System status, temperatures, runtime and inverter clock",
-        plans.system,
-        "Inverter clock components do not establish a timezone or an energy-counter reset boundary."));
-      panels.diagnostics.append(card("PCC power deviation calibration", {
-        Register: "0x1069",
-        Status: "Documented in SOFAR G3 V1.22, but declared unsupported by both current device masks",
-        Action: "Not requested; no PCC correction is applied",
-      }));
-      const activeFaults = (plans.fault_status?.blocks || [])
-        .flatMap(block => block.value?.faults?.active || []);
-      panels.overview.append(card("Fault summary · stored diagnostic evidence", {
-        "Active documented bits": plans.fault_status ? activeFaults.length : "Not acquired",
-        "Fault snapshot": plans.fault_status?.snapshot?.completed_at || "Not acquired",
-        "Freshness": plans.fault_status ? (plans.fault_status.stale ? "stale" : "current") : "—",
-        Limitation: "Absence of an acquired fault bit is not a fault-free or meter-healthy claim.",
-      }));
-      panels.internal.append(diagnosticPlanCard(
-        "Extended internal electrical diagnostics", plans.internal,
-        "Leakage current, DC components and bus-half values are documented candidates; 0x06CC remains the existing live DC bus."));
-      panels.battery.append(diagnosticPlanCard(
-        "BMS-origin real-time and protection measurements", plans.bms,
-        "BMS current sign, protection-bit meanings and version formatting remain unresolved; this source never replaces inverter battery measurements."));
-      panels.battery.append(diagnosticPlanCard(
-        "Battery/pack current limits", plans.battery_limits,
-        "Documented pack limits; dynamic BMS authority is not established."));
-      panels.battery.append(diagnosticPlanCard(
-        "BMS communication protocol", plans.battery_protocol,
-        "Inverter-held protocol selection; code 11 is documented as BTS 5K."));
-      const totalBattery = extended.battery_total_power_candidate;
-      panels.battery.append(card("Total battery power · signed candidate", totalBattery ? {
-        "Raw word": totalBattery.raw_word,
-        "Signed I16 candidate": totalBattery.signed_i16_candidate,
-        "Scaled candidate": `${totalBattery.scaled_value_candidate} ${totalBattery.unit}`,
-        Status: totalBattery.status,
-        "Sign convention": totalBattery.sign_status,
-        "Decoder": totalBattery.decoder_version,
-        Source: totalBattery.source,
-        Observed: totalBattery.observed_at,
-        Note: "The stored raw definition remains unchanged; this is a separate versioned interpretation.",
-      } : {status: "No stored raw 0x0667 observation"}));
-      panels.pcc.append(diagnosticPlanCard(
-        "Digital PCC context · sample mode and CT ratio", plans.pcc_source,
-        "0x1060 is inverter configuration, not physical meter presence or communication. 0x1062 is a configured CT ratio, not proof of the installed CT."));
-    } catch (error) {
-      panels.diagnostics.append(card("Extended diagnostics unavailable", {status: error.message}));
-    }
+    // Extended diagnostics are optional. Start the request with the drawer but
+    // apply it only after every stored essential section is rendered, so a
+    // disabled, empty, failed or slow diagnostic response can never suppress
+    // existing stored evidence.
+    const diagnosticsRequest = extendedDiagnostics(deviceId).then(
+      payload => ({payload}), error => ({error: error.message}));
     const meterButton = document.createElement("button");
     meterButton.type = "button";
     meterButton.textContent = "Open CHINT meter evidence";
@@ -686,7 +729,7 @@ async function loadDrawer(name, deviceId, cycleId, version) {
 
     try {
       const listing = await auxiliarySnapshots(deviceId);
-      if (version !== generation) return;
+      if (superseded(token, deviceId)) return;
       if (!listing.snapshots.length) {
         panels.identity.append(card("Stored identity evidence", {
           status: "No stored auxiliary snapshots",
@@ -696,7 +739,7 @@ async function loadDrawer(name, deviceId, cycleId, version) {
           listing.snapshots.find(s => !s.kind.startsWith("diagnostics_")) ||
           listing.snapshots[0];
         const latest = await auxiliarySnapshot(deviceId, identitySnapshot.snapshot_id);
-        if (version !== generation) return;
+        if (superseded(token, deviceId)) return;
         for (const block of latest.blocks.filter(b => /firmware|protocol_version|rated_power|hardware_version|^bms_|^battery_(cycle_count|capacity_total|soh_total|string_count)$/.test(
           b.parameter_id))) {
           panels.identity.append(auxEvidence(block, latest.snapshot));
@@ -761,7 +804,7 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     rawFilter.addEventListener("input", applyRawFilter);
     try {
       const payload = await raw(deviceId, cycleId, "all");
-      if (version !== generation) return;
+      if (superseded(token, deviceId)) return;
       if (!payload.blocks.length) {
         rawTarget.append(card("No stored raw blocks", {device_id: deviceId}));
       }
@@ -791,15 +834,18 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     } catch (error) {
       rawTarget.append(card("Raw evidence unavailable", {status: error.message}));
     }
+    const diagnostics = await diagnosticsRequest;
+    if (superseded(token, deviceId)) return;
+    renderDiagnosticSections(panels, diagnostics);
     return;
   }
   if (name === "settings" || name === "energy-counters") {
-    await loadAuxiliary(name, deviceId, version);
+    await loadAuxiliary(name, deviceId, token);
     return;
   }
   if (name === "diagnostics") {
     const payload = await diagnostic(deviceId);
-    if (version !== generation) return;
+    if (superseded(token, deviceId)) return;
     body(name).replaceChildren(card("Current acquisition", {
       device_id: deviceId, worker_running: payload.worker_running,
       display_selection: "Display selection does not start or stop acquisition; local channels acquire independently",
@@ -822,7 +868,7 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     for (const block of payload.blocks) body(name).append(card(`Block ${block.name.toUpperCase()}`, block));
   } else if (name === "raw") {
     const payload = await raw(deviceId, cycleId, document.getElementById("raw-block").value);
-    if (version !== generation) return;
+    if (superseded(token, deviceId)) return;
     lastRaw = payload;
     body(name).replaceChildren();
     for (const block of payload.blocks) {
@@ -839,7 +885,7 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     if (!payload.blocks.length) body(name).append(card("No raw blocks", {device_id: deviceId}));
   } else if (name === "catalogue") {
     const payload = await catalogue(deviceId);
-    if (version !== generation) return;
+    if (superseded(token, deviceId)) return;
     body(name).replaceChildren(card(`Catalogue ${payload.id}@${payload.version}`, {
       compatibility: payload.compatibility, device_id: deviceId, definitions: payload.definitions.length,
     }));
@@ -855,7 +901,9 @@ export function updateContext(device, cycleId) {
   const changedDevice = currentDevice?.id !== device?.id;
   currentDevice = device;
   currentCycle = cycleId;
-  generation++;
+  // This is a background context update, not a drawer render. It must not
+  // invalidate a drawer that is currently being rendered: an interrupted
+  // render would silently leave later tabs empty without any console error.
   if (changedDevice || !body("device").childElementCount)
     body("device").replaceChildren(card("Configured device · not acquired", {
       id: device?.id, name: device?.name, model: device?.model, firmware: device?.firmware,
@@ -867,7 +915,7 @@ export function updateContext(device, cycleId) {
   const open = document.querySelector(".drawer:not([hidden])");
   if (open && currentDevice && open.dataset.drawer !== "export")
     if (changedDevice || !["settings", "energy-counters", "device"].includes(open.dataset.drawer))
-      loadDrawer(open.dataset.drawer, currentDevice.id, currentCycle, generation).catch(showError);
+      loadDrawer(open.dataset.drawer, currentDevice.id, currentCycle).catch(showError);
 }
 function showError(error) {
   console.error("drawer error", error);
@@ -895,19 +943,19 @@ export function setupDrawers() {
       button.setAttribute("aria-expanded", "true");
       drawer.querySelector("header button").focus();
       if (currentDevice && name !== "export")
-        loadDrawer(name, currentDevice.id, currentCycle, ++generation).catch(showError);
+        loadDrawer(name, currentDevice.id, currentCycle).catch(showError);
     });
   }
   for (const button of document.querySelectorAll("[data-close]")) button.addEventListener("click", close);
   document.getElementById("settings-refresh").addEventListener("click", () => {
-    if (currentDevice) loadDrawer("settings", currentDevice.id, currentCycle, ++generation).catch(showError);
+    if (currentDevice) loadDrawer("settings", currentDevice.id, currentCycle).catch(showError);
   });
   document.getElementById("settings-compare").addEventListener("click", () => {
     comparisonMode = !comparisonMode;
-    if (currentDevice) loadDrawer("settings", currentDevice.id, currentCycle, ++generation).catch(showError);
+    if (currentDevice) loadDrawer("settings", currentDevice.id, currentCycle).catch(showError);
   });
   document.getElementById("settings-filter").addEventListener("change", () => {
-    if (currentDevice) loadDrawer("settings", currentDevice.id, currentCycle, ++generation).catch(showError);
+    if (currentDevice) loadDrawer("settings", currentDevice.id, currentCycle).catch(showError);
   });
   document.getElementById("settings-copy").addEventListener("click", async () => {
     if (lastSettings) await navigator.clipboard.writeText(JSON.stringify(lastSettings, null, 2));
@@ -923,11 +971,11 @@ export function setupDrawers() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
   document.getElementById("energy-refresh").addEventListener("click", () => {
-    if (currentDevice) loadDrawer("energy-counters", currentDevice.id, currentCycle, ++generation).catch(showError);
+    if (currentDevice) loadDrawer("energy-counters", currentDevice.id, currentCycle).catch(showError);
   });
   document.addEventListener("keydown", event => { if (event.key === "Escape") close(); });
   document.getElementById("raw-block").addEventListener("change", () => {
-    if (currentDevice) loadDrawer("raw", currentDevice.id, currentCycle, ++generation).catch(showError);
+    if (currentDevice) loadDrawer("raw", currentDevice.id, currentCycle).catch(showError);
   });
   document.getElementById("copy-raw").addEventListener("click", async () => {
     if (lastRaw) await navigator.clipboard.writeText(JSON.stringify(lastRaw, null, 2));

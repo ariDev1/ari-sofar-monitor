@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.6.4rc2 — Device-details tab rendering repair (unpublished release candidate)
+
+- Repair the v0.6.4rc1 regression in which only the Overview tab of Device
+  details displayed content while every other tab stayed empty without any
+  browser-console error. The shared context counter is advanced by every
+  background measurement refresh (one per completed cycle); the drawer render
+  used that same counter to decide whether to continue, so a cycle notification
+  arriving during a render returned early and left the remaining tabs unfilled.
+  Drawer renders now carry their own token and are superseded only by another
+  drawer render or a device change; background measurement updates never
+  abandon an in-flight render.
+- Start the extended-diagnostics request together with the drawer and apply it
+  only after all stored essential sections have been rendered. A disabled,
+  empty (`plans: {}`), failed or slow diagnostic response can no longer remove
+  or delay Overview, Internal measurements, Battery/BMS, PCC & meter, Firmware &
+  identity or Raw evidence content. The previous early return inside the
+  diagnostic block that skipped the meter control, identity and raw evidence is
+  removed.
+- State diagnostic availability explicitly: the diagnostic sections report
+  `diagnostics_policy: disabled`, a configured policy with no completed snapshot
+  yet, not-yet-observed plans, or an unavailable diagnostics response, and state
+  that stored essential evidence is unaffected. A missing or zero fault bit
+  remains distinguishable from an unread block.
+- Fall back to the Overview panel if an unknown tab identifier is activated
+  instead of hiding every panel.
+- Add browser regression coverage over a realistic operational database fixture
+  (historical cycles, completed device metadata, BMS evidence, extended
+  diagnostics disabled, empty `plans` object) for ARI-like and Labor-like
+  configurations. Every tab is selected programmatically and its visible content
+  is asserted, including a case where a background context update follows every
+  API response and a case where the extended-diagnostics endpoint fails.
+- No acquisition, register, configuration, catalogue or database change. The
+  operational database and private configuration are untouched; extended
+  diagnostic acquisition stays disabled and the stable v0.6.4 release remains
+  unpublished pending physical acceptance.
+
 ## 0.6.4rc1 — extended digital acquisition (unpublished release candidate)
 
 - Add an opt-in, disabled-by-default diagnostic layer on the existing

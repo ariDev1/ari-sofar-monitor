@@ -1,6 +1,6 @@
 # ARI SOFAR Monitor
 
-Version 0.6.4rc1 is the **unpublished release candidate** for extended digital
+Version 0.6.4rc2 is the **unpublished release candidate** for extended digital
 acquisition; v0.6.3 remains the published stable release. It is the same local
 ARI/Labor electrical workstation: read-only,
 function-code-03 acquisition of SOFAR HYD inverters through their SOLARMAN
@@ -8,12 +8,15 @@ loggers, append-only SQLite evidence, and a browser that only reads persisted
 data. Closing a tab does not stop independent inverter workers. No cloud
 integration, external assets or Node build is required.
 
-The **v0.6.4rc1 release candidate** prepares opt-in extended diagnostics: inverter
+The **v0.6.4rc2 release candidate** prepares opt-in extended diagnostics: inverter
 fault words and the V1.22 fault map, twelve device-reported energy counters,
 internal electrical diagnostics, independent BMS measurements, system
 temperature/runtime/clock values, battery limits/protocol and PCC context. The
 new acquisition is disabled by default, remains separate from the essential
-1-second plan, and has not been physically accepted or released. See
+1-second plan, and has not been physically accepted or released. Stored Device
+details evidence (Overview, Internal measurements, Battery/BMS, PCC & meter,
+Firmware & identity, Raw evidence) is independent of the diagnostics policy; a
+disabled policy only changes the new diagnostic sections. See
 [diagnostics acquisition](docs/diagnostics-acquisition.md) and
 [physical acceptance](docs/v0.6.4-physical-acceptance.md).
 

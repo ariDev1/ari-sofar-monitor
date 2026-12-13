@@ -115,6 +115,18 @@ first, caches it for the worker session, skips unsupported blocks and defers
 when the remaining time to the next essential start is below the conservative
 latency estimate. It never opens a second connection or overlaps requests.
 
+## Viewer independence
+
+Device details renders the stored essential evidence (Overview, Internal
+measurements, Battery/BMS, PCC & meter, Firmware & identity, Raw evidence)
+independently of the diagnostics policy. Extended diagnostics are requested in
+parallel with the drawer and applied only after those sections exist, so a
+disabled policy, an empty `plans` object, or a failed request cannot suppress
+existing content. The diagnostic sections themselves always state their
+availability: disabled by policy, configured but not yet observed, not acquired,
+or unavailable. Background measurement refreshes (one per completed cycle) never
+abandon an in-flight drawer render.
+
 ## Limitations
 
 - The fault map and all new measurements remain `documented_unverified`.
