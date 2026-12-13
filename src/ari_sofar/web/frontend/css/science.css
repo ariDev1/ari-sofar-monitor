@@ -74,6 +74,7 @@
 .history-reset { stroke: #ff8bd1; stroke-width: 1.2; opacity: .8; stroke-dasharray: 4 2; }
 .history-layer-legend { color: var(--muted); }
 .history-trend-note { fill: var(--muted); font: 10px var(--mono); }
+.history-unavailable { fill: var(--danger); font: 10px var(--mono); }
 .history-controls select, .history-controls button { min-height: 27px; padding: 4px 6px; background: #0e141b; font: .63rem var(--mono); }
 .history-context select { min-width: 0; max-width: 55%; }
 .history-controls input[type=number] { width: 61px; min-height: 27px; padding: 3px; background: #0e141b; color: var(--text); border: 1px solid var(--border); font: .56rem var(--mono); }

@@ -389,3 +389,34 @@ def test_history_browser_controls_are_responsive(history_service):
             assert page.locator("#history-trace").is_visible()
         page.close()
         browser.close()
+
+
+def test_history_browser_degrades_when_diagnostic_history_is_unavailable(history_service):
+    """An older running backend without the new route must not break history."""
+    import json
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda message: errors.append(message.text)
+                if message.type == "error" and "404" not in message.text
+                and "Failed to load resource" not in message.text else None)
+        page.route("**/diagnostic-history**", lambda route: route.fulfill(
+            status=404, content_type="application/json",
+            body=json.dumps({"error": "not found"})))
+        open_history(page, history_service)
+        select_group(page, "bms")
+        select_field(page, "SOC")
+        page.wait_for_timeout(800)
+        assert "Stored diagnostic history unavailable" in page.locator(
+            "#history-plot").text_content()
+        assert page.locator("#history-plot circle").count() == 0
+        assert not errors, errors
+        # Electrical history keeps working against the same backend.
+        select_group(page, "ac")
+        page.wait_for_timeout(800)
+        assert page.locator("#history-plot circle").count() > 0
+        page.close()
+        browser.close()

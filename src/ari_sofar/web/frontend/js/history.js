@@ -95,7 +95,7 @@ export const state = {
   energyAt: 0, pollInterval: 1, partial: false, lastRefreshAt: 0,
   layerSamples: true, layerTrace: true, layerTrend: false,
   trendWindow: 15, trendMethod: "mean", counterMode: "cumulative",
-  diagnosticFields: null, diagnosticIntervals: new Map(),
+  diagnosticFields: null, diagnosticIntervals: new Map(), diagnosticError: null,
 };
 function layersText() {
   const counter = isCounterGroup(state.group);
@@ -154,6 +154,7 @@ export function resetHistory(deviceId, definitions = []) {
   state.lastRefreshAt = 0;
   state.diagnosticFields = null;
   state.diagnosticIntervals = new Map();
+  state.diagnosticError = null;
   element("history-group").value = state.group;
   element("history-location").value = state.location;
   element("sample-summary").textContent = "Select a stored point";
@@ -304,13 +305,22 @@ function diagnosticSample(series, point) {
 }
 async function loadChannel(series, start, end, incremental, signal) {
   if (isDiagnosticGroup(state.group)) {
-    const payload = await queryDiagnosticHistory(state.deviceId, series.kind,
-      series.spec.field, start, end, signal);
-    state.diagnosticIntervals.set(payload.kind, payload.interval_s);
-    return {
-      samples: payload.points.map(point => diagnosticSample(series, point)),
-      partial: payload.has_more, failures: null,
-    };
+    try {
+      const payload = await queryDiagnosticHistory(state.deviceId, series.kind,
+        series.spec.field, start, end, signal);
+      state.diagnosticIntervals.set(payload.kind, payload.interval_s);
+      state.diagnosticError = null;
+      return {
+        samples: payload.points.map(point => diagnosticSample(series, point)),
+        partial: payload.has_more, failures: null,
+      };
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+      // An older running backend may not expose the diagnostic-history route.
+      // Degrade to an explicit message instead of breaking the history view.
+      state.diagnosticError = error.message;
+      return {samples: [], partial: false, failures: null};
+    }
   }
   const previous = state.pages.get(series.channel) || [];
   if (incremental && previous.length) {
@@ -658,7 +668,11 @@ export function renderPlot() {
       }
     }
   }
-  if (!visible.length && !counter) label(svg, 90, 130, "No stored samples in selected time range");
+  if (diagnostic && state.diagnosticError && !visible.length)
+    label(svg, 90, 130, `Stored diagnostic history unavailable · ${state.diagnosticError}`,
+      "start", "history-unavailable");
+  else if (!visible.length && !counter)
+    label(svg, 90, 130, "No stored samples in selected time range");
   if (counter && !counterData.length) label(svg, 90, 130, "No stored counter observations in selected time range");
 }
 export async function select(item, pin = true) {
@@ -836,7 +850,7 @@ export function setupHistory() {
     state.follow = false;
     state.end = new Date(Date.parse(state.end) -
       Number(element("history-window").value) * 1000).toISOString();
-    state.pages = new Map(); state.energyAt = 0;
+    state.pages = new Map(); state.energyAt = 0; state.diagnosticError = null;
     refreshHistory(true).catch(console.error);
     mode();
   });
