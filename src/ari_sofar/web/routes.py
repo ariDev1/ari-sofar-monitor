@@ -8,6 +8,7 @@ from ari_sofar import __version__
 from ari_sofar.battery import (configured_capacity_estimate,
                                decode_served_pack,
                                inferred_nominal_capacity)
+from ari_sofar.diagnostics import HISTORY_FIELDS
 from .capability import ac_capability, internal_status
 from .keys import RUNTIME
 # Repository-root research catalogue. Installed deployments may not ship it;
@@ -512,6 +513,19 @@ async def extended_diagnostics(request):
     })
 
 
+async def diagnostic_history(request):
+    device = _device(request)
+    kind = request.query.get("kind")
+    field = request.query.get("field")
+    if kind not in HISTORY_FIELDS or field not in HISTORY_FIELDS[kind]:
+        raise web.HTTPBadRequest(text="Unknown diagnostic history field")
+    start, end = _range(request)
+    if datetime.fromisoformat(end) - datetime.fromisoformat(start) > timedelta(hours=1):
+        raise web.HTTPBadRequest(text="History window must be no longer than 60 minutes")
+    return web.json_response(await _query(request, "diagnostic_history",
+                                           device.id, kind, field, start, end))
+
+
 async def derived(request):
     device = _device(request)
     latest = await _query(request, "latest", device.id)
@@ -838,6 +852,8 @@ def register_routes(app):
     app.router.add_get("/api/v1/devices/{device_id}/diagnostics", diagnostics)
     app.router.add_get("/api/v1/devices/{device_id}/extended-diagnostics",
                        extended_diagnostics)
+    app.router.add_get("/api/v1/devices/{device_id}/diagnostic-history",
+                       diagnostic_history)
     app.router.add_get("/api/v1/devices/{device_id}/derived", derived)
     app.router.add_get("/api/v1/devices/{device_id}/energy", energy)
     app.router.add_get("/api/v1/devices/{device_id}/auxiliary/snapshots", auxiliary_snapshots)

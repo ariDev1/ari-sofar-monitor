@@ -153,6 +153,13 @@ PLANS = (
         "PCC sample mode and CT ratio; 0x1060 requires an explicit mask exception"),
 )
 PLAN_BY_NAME = {plan.name: plan for plan in PLANS}
+# Fields that may be requested from stored diagnostic evidence for history. The
+# set is derived from the reviewed plans, never from arbitrary JSON paths.
+HISTORY_FIELDS = {
+    f"diagnostics_{plan.name}": tuple(sorted({
+        field for block in plan.blocks for field in block.definition_ids}))
+    for plan in PLANS
+}
 MASK_DEFINITIONS = {
     0x0400: "realtime_sysinfo_mask",
     0x06C0: "internal_measurement_mask",

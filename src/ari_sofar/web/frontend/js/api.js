@@ -20,6 +20,8 @@ export const energy = (id, channel, start, end) => get(
   `${path(id)}/energy?${new URLSearchParams({channel, start, end})}`);
 export const series = (id, channel, start, end, limit = 1200, cursor = {}, signal) => get(
   `${path(id)}/history/series?${new URLSearchParams({channel, start, end, limit, ...cursor})}`, signal);
+export const diagnosticHistory = (id, kind, field, start, end, signal) => get(
+  `${path(id)}/diagnostic-history?${new URLSearchParams({kind, field, start, end})}`, signal);
 export const auxiliarySnapshots = id => get(`${path(id)}/auxiliary/snapshots`);
 export const auxiliarySnapshot = (id, snapshotId) => get(
   `${path(id)}/auxiliary/snapshots/${encodeURIComponent(snapshotId)}`);

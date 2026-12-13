@@ -737,6 +737,71 @@ class EvidenceQueries:
                     }
             return {"plans": plans, "battery_total_power_candidate": battery_total_power}
 
+    def diagnostic_history(self, device_id, kind, field, start, end, limit=2000):
+        """Stored diagnostic observations of one decoded field.
+
+        Only successful, decoded blocks are returned. Points keep their exact
+        block timestamp, raw words, field address/scale/unit, snapshot identity,
+        snapshot status, catalogue and decoder; nothing is synthesized for a
+        missing interval.
+        """
+        with self.connect() as db:
+            rows = db.execute("""SELECT b.block_id,b.parameter_id,b.start_address,
+                b.register_count,b.latency_ms,b.raw_words_json,
+                b.request_started_at,b.response_received_at,
+                v.value_json,v.semantic_status AS block_semantic_status,
+                s.snapshot_id,s.started_at,s.completed_at,s.discovery_status,
+                s.catalogue_id,s.catalogue_version,s.decoder_version
+                FROM auxiliary_blocks b
+                JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id
+                JOIN auxiliary_values v ON v.block_id=b.block_id
+                WHERE s.device_id=? AND s.kind=?
+                  AND b.response_received_at>=? AND b.response_received_at<=?
+                  AND b.outcome='success' AND b.decode_outcome='success'
+                ORDER BY b.response_received_at,b.block_id LIMIT ?""",
+                (device_id, kind, start, end, limit + 1)).fetchall()
+            points = []
+            for row in rows[:limit]:
+                try:
+                    document = json.loads(row["value_json"]) if row["value_json"] else {}
+                except (TypeError, ValueError):
+                    document = {}
+                if not isinstance(document, dict):
+                    document = {}
+                entry = (document.get("fields") or {}).get(field)
+                if not isinstance(entry, dict) or entry.get("value") is None:
+                    continue
+                points.append({
+                    "observed_at": row["response_received_at"],
+                    "value": entry.get("value"),
+                    "unit": entry.get("unit"),
+                    "raw_words": entry.get("raw_words"),
+                    "address": entry.get("address"),
+                    "scale": entry.get("scale"),
+                    "data_type": entry.get("data_type"),
+                    "semantic_status": entry.get("semantic_status") or
+                        row["block_semantic_status"],
+                    "block": row["parameter_id"],
+                    "block_address": row["start_address"],
+                    "block_count": row["register_count"],
+                    "latency_ms": row["latency_ms"],
+                    "snapshot_id": row["snapshot_id"],
+                    "snapshot_started_at": row["started_at"],
+                    "snapshot_completed_at": row["completed_at"],
+                    "snapshot_status": row["discovery_status"],
+                    "catalogue": f"{row['catalogue_id']}@{row['catalogue_version']}",
+                    "decoder_version": row["decoder_version"],
+                })
+            plan = PLAN_BY_NAME.get(kind.removeprefix("diagnostics_"))
+            return {"device_id": device_id, "kind": kind, "field": field,
+                    "interval_s": plan.interval_s if plan else None,
+                    "description": plan.description if plan else None,
+                    "points": points, "count": len(points),
+                    "has_more": len(rows) > limit,
+                    "unit": points[0]["unit"] if points else None,
+                    "semantic_status": (points[0]["semantic_status"]
+                                        if points else None)}
+
     def auxiliary_snapshot(self, device_id, snapshot_id):
         with self.connect() as db:
             snapshot = db.execute(
