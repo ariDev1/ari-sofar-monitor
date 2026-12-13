@@ -263,7 +263,8 @@ function updateControls() {
   // discrete internal state have no energy section.
   // Counters are diagnostic-sourced but still use the summary area.
   element("energy-meta").hidden = measurementKind() === "diagnostic" ||
-    state.group === "internal";
+    state.group === "internal" ||
+    (measurementKind() === "instantaneous" && state.field !== "P");
   state.series = seriesFor(state.group, state.location, state.field,
     diagnostic ? new Set() : state.available);
   mode();
@@ -769,6 +770,7 @@ export async function select(item, pin = true) {
   const phasePrefix = state.group === "battery" || state.group === "internal" ?
     "" : `${phaseName(pinned.phase)} `;
   add("Measurement", `${domainName} · ${phasePrefix}${state.field}(t) · ${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`);
+  add("Channel", pinned.series_id);
   if (state.group !== "battery" && state.group !== "internal") {
     for (const phase of PHASES) {
       if (phaseName(phase) === "—") continue;
@@ -779,13 +781,13 @@ export async function select(item, pin = true) {
         COLORS[phase]);
     }
   }
-  add("Measurement point", state.group === "battery" ? "Battery (inverter-reported)" :
+  const measurementPoint = state.group === "battery" ? "Battery (inverter-reported)" :
     state.group === "pv" ? "DC input (inverter-reported)" :
     state.group === "internal" ? "Internal (documented candidate)" :
-    pinned.location || "Historical definition unavailable");
-  add("Data acquisition", exact.communication_outcome);
+    pinned.location || "Historical definition unavailable";
   const details = element("sample-details"); details.replaceChildren();
   const values = {
+    "Measurement point": measurementPoint,
     "Measurement ID": exact.measurement_id, Device: exact.device_id, Cycle: exact.cycle_id,
     Capability: exact.capability_status || "unknown",
     "Same-cycle calculations": JSON.stringify(related.derived || {}),
@@ -839,10 +841,8 @@ function renderDiagnosticSelection(pinned) {
   add("Timestamp (UTC)", pinned.observed_at);
   add("Measurement", `${spec.label || state.field} · ` +
     `${unresolved ? `raw ${pinned.value}` : `${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`}`);
-  add("Source", `${spec.kind} · stored diagnostic evidence`);
-  add("Observation status", pinned.snapshot_status || "unknown");
-  add("Semantics", pinned.semantic_status || "documented_unverified");
-  if (spec.note) add("Limitation", spec.note);
+  add("Channel", `${spec.kind}`);
+  if (unresolved) add("Unit", "unresolved · raw value");
   const details = element("sample-details"); details.replaceChildren();
   renderDetails(details, {
     "Source kind": spec.kind, Field: spec.field, Device: state.deviceId,

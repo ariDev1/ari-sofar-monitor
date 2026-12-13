@@ -31,3 +31,7 @@ h2 { font-size: .78rem; letter-spacing: .06em; }
 .error { color: var(--danger) !important; }
 .muted { color: var(--muted) !important; }
 .derived { border-left: 2px solid var(--accent); padding-left: 4px; }
+
+/* Accessible contextual text, revealed by focus or assistive technology. */
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }

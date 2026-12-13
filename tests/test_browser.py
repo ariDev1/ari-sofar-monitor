@@ -604,6 +604,7 @@ def test_browser_firmware_tooltip_retains_full_reference(browser_service):
         browser = tool.chromium.launch()
         page = browser.new_page(viewport={"width": 1920, "height": 1080})
         page.goto(browser_service)
+        page.locator("#status-technical > summary").click()
         firmware = page.locator("#firmware")
         firmware.get_by_text("SYNTHETIC_LONG_FIRMWARE_VERSION", exact=False).wait_for()
         assert "SYNTHETIC_LONG_FIRMWARE_VERSION" in firmware.get_attribute("title")
@@ -1272,10 +1273,10 @@ def test_browser_pcc_source_note_and_battery_direction(browser_service):
             observed_at: '2026-12-12T17:00:00+00:00', snapshot_id: 's',
             ct_ratio: 40, note: 'configuration, not identity'}};
           measurements.renderMeasurements(snapshot, device, {fresh: true});
-          const note = document.querySelector(
-            '.ac-matrix[data-location=pcc] .matrix-note').textContent;
-          const noteTitle = document.querySelector(
-            '.ac-matrix[data-location=pcc] .matrix-note').title;
+          const noteNode = document.querySelector(
+            '.ac-matrix[data-location=pcc] .matrix-note');
+          const note = noteNode ? noteNode.textContent : null;
+          const help = document.querySelector('#ac-help');
           const power = snapshot.measurements.find(
             m => m.name === 'battery1_power');
           const direction = () => document.querySelector(
@@ -1289,10 +1290,15 @@ def test_browser_pcc_source_note_and_battery_direction(browser_service):
           power.value = 0;
           measurements.renderMeasurements(snapshot, device, {fresh: true});
           const idle = direction();
-          return {note, noteTitle, charging, discharging, idle};
+          return {note, helpTitle: help.title, helpText:
+            document.getElementById('ac-help-text').textContent,
+            charging, discharging, idle};
         }""")
-        assert result["note"] == "PCC sample mode: power meter · physical meter not inferred"
-        assert "CT ratio 40" in result["noteTitle"]
+        # PCC sample-mode text no longer occupies the matrix header; the
+        # accessible calculated-value explanation remains available.
+        assert result["note"] is None
+        assert "calculated" in result["helpTitle"].lower()
+        assert "not shown as zero" in result["helpText"]
         assert result["charging"] == "Charging"
         assert result["discharging"] == "Discharging"
         assert result["idle"] == "Idle"

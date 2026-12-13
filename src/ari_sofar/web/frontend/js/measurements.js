@@ -408,10 +408,7 @@ function buildAcWorkspace() {
     const header = document.createElement("header");
     const title = document.createElement("h2");
     title.textContent = spec.title;
-    const note = document.createElement("span");
-    note.className = "matrix-note";
-    note.textContent = spec.note;
-    header.append(title, note);
+    header.append(title);
     const table = document.createElement("table");
     table.className = "ac-table";
     const thead = document.createElement("thead");

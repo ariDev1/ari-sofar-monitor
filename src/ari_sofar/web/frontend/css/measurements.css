@@ -12,7 +12,7 @@
 @container (max-width: 980px) { .ac-matrices { grid-template-columns: 1fr; } }
 .ac-matrix { min-width: 0; border: 1px solid var(--border); background: #0e141b; }
 .ac-matrix > header { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; padding: 0 6px; border-bottom: 1px solid var(--border); background: var(--surface-2); }
-.ac-matrix h2 { font-size: .64rem; }
+.ac-matrix h2 { font-size: .66rem; }
 .matrix-note { color: var(--muted); font: .52rem var(--mono); }
 .ac-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: var(--mono); font-size: .61rem; }
 .ac-table th, .ac-table td { padding: 0 5px; border-bottom: 1px solid #44566a38; font-weight: 400; line-height: 1.15; }

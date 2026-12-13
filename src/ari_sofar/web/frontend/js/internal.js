@@ -24,17 +24,35 @@ function statusClass(status) {
   return "missing";
 }
 
+const STATUS_TEXT = {
+  acquired_latest_cycle: "Latest observation",
+  fresh_previous_observation: "Previous observation",
+  last_successful_observation: "Previous observation",
+  stale_observation: "Stale observation",
+  communication_failure: "Communication failure",
+  unsupported: "Unsupported by mask",
+  capability_unknown: "Capability unknown",
+  never_acquired: "Not observed",
+};
+const WARNING_STATUSES = ["stale_observation", "communication_failure",
+  "unsupported", "capability_unknown", "never_acquired"];
+const human = value => {
+  if (!value) return null;
+  const clean = String(value).split(" (")[0].trim();
+  return clean ? clean.charAt(0).toUpperCase() + clean.slice(1) : null;
+};
 function renderItem(prefix, item, unitFallback) {
   const measurement = item?.measurement;
   text(`${prefix}-value`, measurement ? num(measurement.value) : "Not observed");
   text(`${prefix}-unit`, measurement ? (measurement.unit === "1" ? "" :
     measurement.unit || unitFallback || "") : "");
-  text(`${prefix}-status`, item?.status_label || "No stored observation");
+  text(`${prefix}-status`, STATUS_TEXT[item?.status] ||
+    (measurement ? "Observation" : "Not observed"));
   const status = document.getElementById(`${prefix}-status`);
   if (status) status.className = `internal-meta internal-${statusClass(item?.status)}`;
   if (measurement) {
     text(`${prefix}-age`, `Observed ${utc(item.observed_at)} · age ${age(item.age_seconds)}` +
-      `${item.in_latest_cycle ? " · in latest cycle" : " · previous observation"}`);
+      `${item.in_latest_cycle ? " · in this cycle" : " · previous observation"}`);
   } else {
     text(`${prefix}-age`, item?.note || "No stored observation");
   }
@@ -45,6 +63,11 @@ function renderItem(prefix, item, unitFallback) {
     capability.textContent = label.replaceAll("_", " ");
     capability.title = item?.note || "";
   }
+  text(`${prefix}-technical`, measurement ?
+    `${item.status || "unknown"} · observed ${item.observed_at} · catalogue ` +
+    `${measurement.catalogue_id || "—"} / ${measurement.decoder_version || "—"} · ` +
+    `capability ${item.capability || "unknown"}` +
+    `${item.note ? ` · ${item.note}` : ""}` : "No stored observation");
 }
 
 export function renderInternal(snapshot) {
@@ -52,7 +75,8 @@ export function renderInternal(snapshot) {
   if (!internal) {
     for (const prefix of ["internal-bus", "internal-state"])
       renderItem(prefix, null);
-    text("internal-freshness", "No internal evidence");
+    const warning = document.getElementById("internal-warning");
+    if (warning) { warning.textContent = "Not acquired"; warning.hidden = false; }
     text("internal-capability", "No stored capability evidence");
     text("internal-policy", "—");
     text("internal-block", "—");
@@ -61,30 +85,27 @@ export function renderInternal(snapshot) {
   renderItem("internal-bus", internal.dc_bus, "V");
   renderItem("internal-state", internal.state, "code");
   const bus = internal.dc_bus || {}, state = internal.state || {};
-  const shortStatus = value => ({
-    acquired_latest_cycle: "latest cycle",
-    fresh_previous_observation: "fresh previous",
-    last_successful_observation: "last successful",
-    stale_observation: "stale",
-    never_acquired: "never acquired",
-    unsupported: "unsupported",
-    capability_unknown: "capability unknown",
-    communication_failure: "communication failure",
-  }[value] || value || "unknown");
-  text("internal-freshness",
-    state.status === bus.status ?
-      `State and bus: ${shortStatus(state.status)}` :
-      `State: ${shortStatus(state.status)} · bus: ${shortStatus(bus.status)}`);
-  const freshness = document.getElementById("internal-freshness");
-  if (freshness) {
-    const warning = [state.status, bus.status].some(value =>
-      ["communication_failure", "stale_observation", "unsupported",
-       "capability_unknown", "never_acquired"].includes(value));
-    freshness.className = `internal-freshness ${warning ? "warning" : "ok"}`;
-    freshness.title = `${state.note || ""} ${bus.note || ""}`.trim();
+  // Only genuine warnings remain permanently visible; normal acquisition
+  // states are available in the technical details.
+  const warning = document.getElementById("internal-warning");
+  if (warning) {
+    const busWarning = WARNING_STATUSES.includes(bus.status);
+    const stateWarning = WARNING_STATUSES.includes(state.status);
+    const parts = [];
+    if (busWarning) parts.push(`DC bus ${(STATUS_TEXT[bus.status] || "unavailable").toLowerCase()}`);
+    if (stateWarning) parts.push(`state ${(STATUS_TEXT[state.status] || "unavailable").toLowerCase()}`);
+    warning.textContent = parts.join(" · ");
+    warning.hidden = !parts.length;
+    warning.title = `${bus.note || ""} ${state.note || ""}`.trim();
   }
+  const interpretation = human(state.interpretation);
   text("internal-state-interpretation",
-    state.interpretation || "No documented interpretation available");
+    interpretation || (state.measurement ?
+      `Code ${num(state.measurement.value)} · no documented interpretation` :
+      "No documented interpretation available"));
+  const interpretationNode = document.getElementById("internal-state-interpretation");
+  if (interpretationNode && state.interpretation)
+    interpretationNode.title = state.interpretation;
   text("internal-capability",
     `DC bus capability: ${(bus.capability || "not acquired").replaceAll("_", " ")}` +
     `${bus.capability_supported === true ? " · bit 12 set" : ""} · mask ` +

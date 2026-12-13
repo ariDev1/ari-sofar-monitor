@@ -63,11 +63,13 @@ async function refresh(id = selected, token = generation) {
   document.getElementById("device-state").title = workerLabel(device, status) +
     ` · ${status.last_communication_failure?.error || "no recorded failure"}`;
   text("acquisition-state", status.worker_running ? "Running" : "Not running");
-  text("quality-state", cycle ? `${cycle.communication_outcome === "success" ? "Received" : cycle.communication_outcome} · ${
-     !data.measurements.length ? "No measurements" :
+  const qualityLabel = !cycle ? "No sample" : !data.measurements.length ? "No measurements" :
     data.measurements.some(m => m.semantic_status !== "validated" ||
-      !["validated", "not_applicable"].includes(m.sign_status)) ? "Provisional" : "Validated"}` : "No sample");
-  document.getElementById("quality-state").title = document.getElementById("quality-state").textContent;
+      !["validated", "not_applicable"].includes(m.sign_status)) ? "Provisional" : "Validated";
+  text("quality-state", qualityLabel);
+  document.getElementById("quality-state").title = cycle ?
+    `${cycle.communication_outcome === "success" ? "Received" : cycle.communication_outcome}` +
+    ` · ${qualityLabel.toLowerCase()} measurement semantics` : "No acquisition sample";
   text("sample-age", status.age_seconds == null ? "—" : `${status.age_seconds.toFixed(2)} s`);
   text("poll-interval", `${device?.poll_interval ?? "—"} s`);
   const controller = device?.discovery?.values?.dsp_master_firmware;

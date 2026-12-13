@@ -175,8 +175,11 @@ def test_browser_independent_previous_bus_observation(internal_previous_service)
         assert latest["internal"]["dc_bus"]["latest_cycle_measurement"] is None
         assert latest["internal"]["dc_bus"]["measurement"]["raw_words"] == [6840]
         assert latest["internal"]["dc_bus"]["observed_at"] !=             latest["internal"]["state"]["observed_at"]
-        assert "Fresh previous observation" in page.locator(
+        assert "Previous observation" in page.locator(
             "#internal-bus-status").inner_text()
+        page.locator(".internal-technical > summary").click()
+        assert "fresh_previous_observation" in page.locator(
+            "#internal-bus-technical").inner_text()
         assert "previous observation" in page.locator(
             "#internal-bus-age").inner_text()
         page.screenshot(path="/tmp/opencode/v061-internal-previous-bus.png",
@@ -202,6 +205,8 @@ def test_browser_stale_and_never_acquired_bus(internal_previous_service):
         page.wait_for_timeout(600)
         assert "Stale observation" in page.locator("#internal-bus-status").inner_text()
         assert "684" in page.locator("#internal-bus-value").inner_text()
+        assert page.locator("#internal-warning").is_visible()
+        assert "stale" in page.locator("#internal-warning").inner_text().lower()
         page.screenshot(path="/tmp/opencode/v061-internal-stale-bus.png",
                         full_page=True)
 
@@ -213,8 +218,10 @@ def test_browser_stale_and_never_acquired_bus(internal_previous_service):
         page.locator("#footer-cycle").get_by_text("SYNTHETIC INTERNAL").wait_for(
             timeout=8000)
         page.wait_for_timeout(600)
-        assert "Never acquired" in page.locator("#internal-bus-status").inner_text()
+        assert "Not observed" in page.locator("#internal-bus-status").inner_text()
         assert "Not observed" in page.locator("#internal-bus-value").inner_text()
+        assert page.locator("#internal-warning").is_visible()
+        assert "not observed" in page.locator("#internal-warning").inner_text().lower()
         page.screenshot(path="/tmp/opencode/v061-internal-missing-bus.png",
                         full_page=True)
         browser.close()
@@ -231,11 +238,14 @@ def test_browser_internal_measurements_and_history(internal_service):
         page.locator("#footer-cycle").get_by_text("SYNTHETIC INTERNAL").wait_for(
             timeout=8000)
         assert "684.3" in page.locator("#internal-bus-value").inner_text()
-        assert "latest cycle" in page.locator("#internal-bus-age").inner_text().lower()
-        assert "Acquired in latest electrical cycle" in page.locator(
+        assert "in this cycle" in page.locator("#internal-bus-age").inner_text().lower()
+        assert "Latest observation" in page.locator(
             "#internal-bus-status").inner_text()
         assert "grid-connected" in page.locator(
-            "#internal-state-interpretation").inner_text()
+            "#internal-state-interpretation").inner_text().lower()
+        page.locator(".internal-technical > summary").click()
+        assert "acquired_latest_cycle" in page.locator(
+            "#internal-bus-technical").inner_text()
         page.screenshot(path="/tmp/opencode/v061-internal-workspace.png",
                         full_page=True)
         latest = page.evaluate("""async id => (await (await fetch(
@@ -290,4 +300,47 @@ def test_browser_internal_measurements_and_history(internal_service):
             "document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1")
         assert page.locator(".internal-strip [data-internal-history=BUS]").is_visible()
         page.screenshot(path="/tmp/opencode/v061-internal-narrow.png", full_page=True)
+        browser.close()
+
+
+def test_browser_internal_panel_compact_header_and_human_state(internal_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    url, device_id, _database = internal_service
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1665, "height": 895})
+        page.goto(url)
+        page.locator("#device-select").select_option(device_id)
+        page.locator("#footer-cycle").get_by_text("SYNTHETIC INTERNAL").wait_for(
+            timeout=8000)
+        page.wait_for_timeout(500)
+        assert page.locator(".internal-top h2").inner_text() == "Internal measurements"
+        assert page.locator(".internal-top").evaluate(
+            "e => e.getBoundingClientRect().height") <= 32
+        assert page.locator("#internal-freshness").count() == 0
+        assert "Grid-connected" in page.locator(
+            "#internal-state-interpretation").inner_text()
+        # Normal acquisition state is not a permanent warning.
+        assert page.locator("#internal-warning").is_hidden()
+        # Collapse: one compact line, no measurement controls left visible.
+        page.locator('[data-workspace-toggle="internal"]').click()
+        page.wait_for_timeout(250)
+        assert page.locator(".internal-top").evaluate(
+            "e => e.getBoundingClientRect().height") <= 32
+        for selector in (".internal-grid", '[data-internal-history="BUS"]',
+                         '[data-internal-history="STATE"]', '[data-open-device]',
+                         ".internal-technical"):
+            assert page.locator(selector).is_hidden(), selector
+        summary = page.locator('[data-panel-summary="internal"]')
+        assert summary.is_visible()
+        assert "DC bus" in summary.inner_text()
+        assert "Grid-connected" in summary.inner_text()
+        # The chevron is the far-right control in the single-line header.
+        geometry = page.locator(".internal-top").evaluate("""e => {
+          const button = e.querySelector('[data-workspace-toggle]').getBoundingClientRect();
+          const header = e.getBoundingClientRect();
+          return {gap: header.right - button.right,
+                  last: [...e.children].at(-1) === e.querySelector('[data-workspace-toggle]')};
+        }""")
+        assert geometry["last"] and geometry["gap"] <= 10, geometry
         browser.close()

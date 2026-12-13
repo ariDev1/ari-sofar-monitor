@@ -315,7 +315,7 @@ def test_history_browser_bms_and_internal_diagnostic_history(history_service):
         page.locator("#history-plot circle[data-evidence-id]").first.click()
         summary = page.locator("#sample-summary").inner_text()
         assert "BMS state of charge" in summary
-        assert "stored diagnostic evidence" in summary
+        assert "Channel: diagnostics_bms" in summary
         page.locator("#sample-evidence > summary").click()
         details = page.locator("#sample-details").inner_text()
         assert "diagnostics_bms" in details and "bms_soc" in details

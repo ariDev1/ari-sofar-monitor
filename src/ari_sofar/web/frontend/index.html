@@ -16,16 +16,21 @@
   <header class="status-bar">
     <div class="identity"><span class="eyebrow">ARI SOFAR Monitor · <span id="app-version">v—</span></span><strong id="device-name">No device</strong></div>
     <div class="status-items">
-      <span>Device IP<strong id="target-address">—</strong></span>
-      <span>Protocol<strong id="transport">—</strong></span>
-      <span>Device status<strong id="device-state">—</strong></span>
-      <span>Data acquisition<strong id="acquisition-state">—</strong></span>
-      <span>Live connection<strong id="stream-state">Connecting</strong></span>
-      <span>Data quality<strong id="quality-state">No sample</strong></span>
+      <span>Device<strong id="device-state">—</strong></span>
+      <span>Connection<strong id="stream-state">Connecting</strong></span>
+      <span>Acquisition<strong id="acquisition-state">—</strong></span>
+      <span>Quality<strong id="quality-state">No sample</strong></span>
       <span>Sample age<strong id="sample-age">—</strong></span>
-      <span>Polling interval<strong id="poll-interval">—</strong></span>
-      <span>Firmware<strong id="firmware">—</strong></span>
-      <span>Acquisition time<strong id="latency">—</strong></span>
+      <details class="status-technical" id="status-technical">
+        <summary>Technical</summary>
+        <div class="status-technical-grid">
+          <span>Protocol<strong id="transport">—</strong></span>
+          <span>Device IP<strong id="target-address">—</strong></span>
+          <span>Polling interval<strong id="poll-interval">—</strong></span>
+          <span>Firmware<strong id="firmware">—</strong></span>
+          <span>Request time<strong id="latency">—</strong></span>
+        </div>
+      </details>
     </div>
     <nav class="utility-controls" aria-label="Evidence utilities">
       <button type="button" class="utility-button" data-open="diagnostics" title="Communication and acquisition diagnostics"><small>Diagnostics</small><strong id="diag-summary">No data</strong></button>
@@ -46,6 +51,11 @@
     <div class="ac-header">
       <div id="ac-keys" class="ac-keys" aria-label="Key reported totals"></div>
       <span id="ac-stale" class="ac-stale" hidden>Stale</span>
+      <button id="ac-help" class="context-help" type="button"
+              aria-label="About calculated and reported values"
+              aria-describedby="ac-help-text"
+              title="Asterisked values are calculated from stored measurements; reported totals are independent.">ⓘ</button>
+      <span id="ac-help-text" class="sr-only">Asterisked values are calculated from available stored measurements. Reported totals are independently reported and are not phase sums. Unavailable or unsupported values are not shown as zero.</span>
       <button id="ac-consistency-toggle" class="ac-toggle" type="button"
               aria-expanded="false" aria-controls="ac-consistency"
               title="Phase sums and differences; reported totals are independent">Σ / Δ</button>
@@ -57,39 +67,44 @@
   </section>
   <section class="dc-grid" aria-label="DC interface measurements">
     <article class="dc-panel" data-workspace-panel="dc-input"><div class="section-title panel-header"><h2>DC input</h2><span class="panel-summary" data-panel-summary="dc-input" aria-live="off">—</span><button type="button" class="panel-collapse" data-workspace-toggle="dc-input" aria-expanded="true" aria-controls="workspace-panel-dc-input" aria-label="Collapse DC input" title="Collapse DC input"><span class="chevron" aria-hidden="true">▾</span></button></div><div id="pv-measurements" class="dc-table" title="PV1 and PV2 are hardware input designations; energy source is not inferred"></div></article>
-    <article class="dc-panel" data-workspace-panel="battery"><div class="section-title panel-header"><h2>Battery</h2><span class="panel-summary" data-panel-summary="battery" aria-live="off">—</span><span class="validation-note" title="SOFAR protocol 0x0605/0x0606: charge positive, discharge negative; consistent with stored SOC and lifetime counters; not independently meter-validated">Charge positive · documented</span><button type="button" class="panel-collapse" data-workspace-toggle="battery" aria-expanded="true" aria-controls="workspace-panel-battery" aria-label="Collapse Battery" title="Collapse Battery"><span class="chevron" aria-hidden="true">▾</span></button></div><div id="battery-measurements" class="dc-table"></div></article>
+    <article class="dc-panel" data-workspace-panel="battery"><div class="section-title panel-header"><h2>Battery</h2><span class="panel-summary" data-panel-summary="battery" aria-live="off">—</span><button type="button" class="context-help" aria-label="Battery sign convention" aria-describedby="battery-help-text" title="Positive current and power mean charging; negative means discharging. Documented convention, not independently meter-validated.">ⓘ</button>
+<span id="battery-help-text" class="sr-only">Positive battery current and power mean charging; negative values mean discharging. The direction label uses the same stored sign. The convention is documented and has not been independently meter-validated.</span><button type="button" class="panel-collapse" data-workspace-toggle="battery" aria-expanded="true" aria-controls="workspace-panel-battery" aria-label="Collapse Battery" title="Collapse Battery"><span class="chevron" aria-hidden="true">▾</span></button></div><div id="battery-measurements" class="dc-table"></div></article>
   </section>
   <section class="internal-strip" data-workspace-panel="internal" aria-label="Internal inverter measurements">
     <div class="internal-top panel-header">
-      <div><span class="eyebrow">Internal</span><h2>DC bus and operating state</h2></div>
+      <h2>Internal measurements</h2>
       <span class="panel-summary" data-panel-summary="internal" aria-live="off">—</span>
-      <div class="internal-actions">
-        <span id="internal-freshness" class="internal-freshness">—</span>
-        <button type="button" data-internal-history="BUS" title="Open exact stored DC bus history">DC bus history</button>
-        <button type="button" data-internal-history="STATE" title="Open exact stored operating-state history">State history</button>
-        <button type="button" data-open-device title="Open detailed internal evidence and raw words">Evidence</button>
-        <button type="button" class="panel-collapse" data-workspace-toggle="internal" aria-expanded="true" aria-controls="workspace-panel-internal" aria-label="Collapse Internal measurements" title="Collapse Internal measurements"><span class="chevron" aria-hidden="true">▾</span></button>
-      </div>
+      <span id="internal-warning" class="panel-warning" hidden></span>
+      <button type="button" class="panel-collapse" data-workspace-toggle="internal" aria-expanded="true" aria-controls="workspace-panel-internal" aria-label="Collapse Internal measurements" title="Collapse Internal measurements"><span class="chevron" aria-hidden="true">▾</span></button>
     </div>
     <div class="internal-grid">
       <article class="internal-card">
         <div class="internal-label">DC bus voltage <span id="internal-bus-capability" class="internal-badge">—</span></div>
         <div class="internal-value"><strong id="internal-bus-value">—</strong><span id="internal-bus-unit"></span></div>
-        <div id="internal-bus-status" class="internal-meta">No stored observation</div>
+        <div id="internal-bus-status" class="internal-meta">No observation</div>
         <div id="internal-bus-age" class="internal-meta">—</div>
       </article>
       <article class="internal-card">
         <div class="internal-label">Operating state <span id="internal-state-capability" class="internal-badge">code</span></div>
         <div class="internal-value"><strong id="internal-state-value">—</strong><span id="internal-state-unit"></span></div>
-        <div id="internal-state-status" class="internal-meta">No stored observation</div>
-        <div id="internal-state-age" class="internal-meta">—</div>
         <div id="internal-state-interpretation" class="internal-meta">—</div>
+        <div id="internal-state-status" class="internal-meta">No observation</div>
+        <div id="internal-state-age" class="internal-meta">—</div>
       </article>
-      <article class="internal-card">
-        <div class="internal-label">Capability and observation policy</div>
-        <div id="internal-capability" class="internal-meta">—</div>
-        <div id="internal-policy" class="internal-meta">—</div>
-        <div id="internal-block" class="internal-meta">—</div>
+      <article class="internal-card internal-controls-card">
+        <div class="internal-actions">
+          <button type="button" data-internal-history="BUS" title="Open exact stored DC bus history">DC bus history</button>
+          <button type="button" data-internal-history="STATE" title="Open exact stored operating-state history">State history</button>
+          <button type="button" data-open-device title="Open detailed internal evidence and raw words">Evidence</button>
+        </div>
+        <details class="internal-technical">
+          <summary>Technical details</summary>
+          <div id="internal-bus-technical" class="internal-meta">—</div>
+          <div id="internal-state-technical" class="internal-meta">—</div>
+          <div id="internal-capability" class="internal-meta">—</div>
+          <div id="internal-policy" class="internal-meta">—</div>
+          <div id="internal-block" class="internal-meta">—</div>
+        </details>
       </article>
     </div>
   </section>
@@ -144,14 +159,15 @@
       <div class="history-workspace">
           <div class="chart-wrap"><div class="chart-heading"><strong id="chart-title">P(t)</strong><span id="chart-scale" title="Samples are exact stored measurements; step trace is a display connection; trend is derived by a rolling average and is never a measurement">Samples · step trace · UTC</span></div><div id="history-legend" class="history-legend"></div><svg id="history-plot" viewBox="0 0 760 270" tabindex="0" role="img" aria-label="Exact stored measurement points; arrow keys inspect"></svg></div>
         <section class="sample-inspector" aria-label="Exact stored sample">
-            <div class="inspector-heading"><h3>Selected sample</h3><span id="inspector-state">Live</span><button id="copy-sample" type="button">Copy</button></div>
+            <div class="inspector-heading"><h3>Sample inspection</h3><span id="inspector-state">Live</span><button id="copy-sample" type="button">Copy</button></div>
             <div id="sample-summary">Select a stored point</div>
             <details id="sample-evidence"><summary>Raw sample data</summary><dl id="sample-details"><dt>Status</dt><dd>Select a stored point</dd></dl></details>
         </section>
       </div>
     </article>
   </section>
-  <footer class="footer"><strong>ARI SOFAR Monitor</strong><span id="footer-cycle">No acquisition history</span><span title="Calculated from available measurement quantities">* Calculated from available measurement quantities</span><span class="workspace-controls" role="group" aria-label="Workspace panels"><button type="button" id="workspace-expand" title="Expand every workspace panel">Expand all</button><button type="button" id="workspace-collapse" title="Collapse every workspace panel">Collapse all</button><button type="button" id="workspace-reset" title="Restore the default expanded workspace">Reset layout</button></span><span title="Modbus function code 03; no configuration or control requests">Read-only</span><button type="button" data-open="catalogue">Register catalogue</button><button type="button" data-open="device">Device details</button></footer>
+  <footer class="footer"><strong>ARI SOFAR Monitor</strong><span id="footer-cycle">No acquisition history</span><button type="button" id="calculated-help" class="context-help" aria-label="About asterisked measurements" aria-describedby="calculated-help-text" title="Asterisked values are calculated from available stored measurements.">ⓘ</button>
+<span id="calculated-help-text" class="sr-only">Asterisked measurements are calculated from available stored measurements. Reported measurements remain independent; missing values are never shown as zero.</span><span class="workspace-controls" role="group" aria-label="Workspace panels"><button type="button" id="workspace-expand" title="Expand every workspace panel">Expand all</button><button type="button" id="workspace-collapse" title="Collapse every workspace panel">Collapse all</button><button type="button" id="workspace-reset" title="Restore the default expanded workspace">Reset layout</button></span><span title="Modbus function code 03; no configuration or control requests">Read-only</span><button type="button" data-open="catalogue">Register catalogue</button><button type="button" data-open="device">Device details</button></footer>
 </main>
 <aside class="drawer" data-drawer="diagnostics" hidden aria-label="Communication diagnostics"><header><span>Diagnostics</span><button data-close type="button">Close</button></header><div id="diagnostics-body" class="drawer-body"></div></aside>
 <aside class="drawer" data-drawer="raw" hidden aria-label="Raw registers"><header><span>Raw registers</span><button data-close type="button">Close</button></header><div class="drawer-controls"><label for="raw-block">Register block</label><select id="raw-block"><option value="all">All</option><option value="ac">AC</option><option value="pv">DC input</option><option value="battery">Battery</option><option value="internal">Internal</option></select><button id="copy-raw" type="button">Copy</button></div><div id="raw-body" class="drawer-body"></div></aside>

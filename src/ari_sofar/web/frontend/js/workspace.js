@@ -133,8 +133,31 @@ export function attachPanel(panel, id, {header} = {}) {
   applyPanel(id);
   updateLayout();
 }
+function setupContextHelp() {
+  for (const button of document.querySelectorAll(".context-help[aria-describedby]")) {
+    const source = document.getElementById(button.getAttribute("aria-describedby"));
+    if (!source || button.dataset.contextReady === "true") continue;
+    button.dataset.contextReady = "true";
+    button.setAttribute("aria-expanded", "false");
+    const popover = document.createElement("span");
+    popover.className = "context-popover";
+    popover.id = `${button.id || source.id}-popover`;
+    popover.textContent = source.textContent;
+    popover.hidden = true;
+    button.insertAdjacentElement("afterend", popover);
+    const show = () => { popover.hidden = false; button.setAttribute("aria-expanded", "true"); };
+    const hide = () => { popover.hidden = true; button.setAttribute("aria-expanded", "false"); };
+    button.addEventListener("click", () => popover.hidden ? show() : hide());
+    button.addEventListener("focus", show);
+    button.addEventListener("blur", hide);
+    button.addEventListener("keydown", event => {
+      if (event.key === "Escape") { hide(); button.blur(); }
+    });
+  }
+}
 export function setupWorkspace() {
   readPreferences();
+  setupContextHelp();
   for (const id of PANEL_IDS) attachPanel(panelElement(id), id);
   document.addEventListener("click", event => {
     const button = event.target.closest?.("[data-workspace-toggle]");
@@ -176,6 +199,11 @@ const valueText = (measurement, name) => measurement ?
   "not available";
 const find = (snapshot, name) =>
   (snapshot?.measurements || []).find(item => item.name === name) || null;
+const humanState = value => {
+  if (!value) return null;
+  const clean = String(value).split(" (")[0].trim();
+  return clean ? clean.charAt(0).toUpperCase() + clean.slice(1) : null;
+};
 const internalText = item => {
   if (!item?.measurement) return "not observed";
   const units = item.measurement.unit;
@@ -213,10 +241,11 @@ export function updateSummaries({snapshot, status, quadrant} = {}) {
     statusText(power || soc, status));
   const bus = snapshot?.internal?.dc_bus;
   const state = snapshot?.internal?.state;
-  setPanelSummary("internal",
-    `DC bus ${internalText(bus)} · state ${state?.measurement ?
-      `${formatValue(state.measurement.value, "inverter_operating_state",
-        state.measurement.unit)} ${state.measurement.unit}` : "not observed"}`);
+  const stateText = state?.measurement ?
+    (humanState(state.interpretation) ||
+      `code ${formatValue(state.measurement.value, "inverter_operating_state",
+        state.measurement.unit)}`) : "state not observed";
+  setPanelSummary("internal", `DC bus ${internalText(bus)} · ${stateText}`);
   if (quadrant) {
     const location = quadrant.location === "pcc" ? "Grid (PCC)" : "Inverter AC";
     const phase = quadrant.phase === "total" ? "Total" : quadrant.phase.toUpperCase();
