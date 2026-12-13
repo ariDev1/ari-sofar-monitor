@@ -65,6 +65,64 @@ def browser_service(tmp_path):
                 "documented_unverified", "synthetic serial definition",
                 "synthetic-decoder")
         store.finish_auxiliary(snapshot_id, when.isoformat())
+    # Synthetic extended-diagnostics snapshots; no physical device access.
+    diagnostic_time = base_time + timedelta(minutes=3)
+    fault_snapshot = "synthetic-diagnostics-fault"
+    store.begin_auxiliary(fault_snapshot, first.id, "diagnostics_fault_status",
+                          diagnostic_time.isoformat(), "candidate6", "0.5.0-candidate6",
+                          "synthetic-diagnostics")
+    fault_words = [1] + [0] * 17
+    fault_words[2] = 1 << 12  # Fault45 CTDisconnect
+    fault_words[6] = 1 << 8  # Fault105 MeterCommFault
+    fault_block = store.add_auxiliary_block(
+        fault_snapshot, "fault_words_1_18",
+        BlockResult("fault_words_1_18", 0x0405, 18, diagnostic_time,
+                    diagnostic_time, 1, tuple(fault_words), "success"))
+    store.add_auxiliary_value(
+        fault_block, {
+            "block": "fault_words_1_18", "address": 0x0405, "count": 18,
+            "kind": "fault", "fields": {}, "fault_map_version": "synthetic",
+            "faults": {
+                "active": [
+                    {"fault_number": 1, "name": "GridOVP",
+                     "description": "Grid over-voltage", "address": 0x0405,
+                     "bit": 0, "interpreted": True},
+                    {"fault_number": 45, "name": "CTDisconnect",
+                     "description": "CT error", "address": 0x0407,
+                     "bit": 12, "interpreted": True},
+                    {"fault_number": 105, "name": "MeterCommFault",
+                     "description": "Meter communication error", "address": 0x040B,
+                     "bit": 8, "interpreted": True}],
+                "unknown_active": [],
+            },
+        }, "diagnostic_block", "extended_diagnostics/fault",
+        "documented_unverified", "synthetic fault map", "synthetic-diagnostics")
+    store.finish_auxiliary(fault_snapshot, diagnostic_time.isoformat())
+    energy_snapshot = "synthetic-diagnostics-energy"
+    store.begin_auxiliary(energy_snapshot, first.id, "diagnostics_energy",
+                          diagnostic_time.isoformat(), "candidate6", "0.5.0-candidate6",
+                          "synthetic-diagnostics")
+    energy_block = store.add_auxiliary_block(
+        energy_snapshot, "energy_statistics",
+        BlockResult("energy_statistics", 0x0684, 24, diagnostic_time,
+                    diagnostic_time, 1, tuple([0] * 24), "success"))
+    store.add_auxiliary_value(
+        energy_block, {
+            "block": "energy_statistics", "address": 0x0684, "count": 24,
+            "kind": "energy", "faults": None,
+            "fields": {
+                "pv_energy_today": {
+                    "parameter_id": "pv_energy_today", "address": 0x0684,
+                    "value": 1.23, "unit": "kWh", "raw_words": [0, 123],
+                    "word_offset": 0, "semantic_status": "documented_unverified"},
+                "pv_energy_total": {
+                    "parameter_id": "pv_energy_total", "address": 0x0686,
+                    "value": 4.5, "unit": "kWh", "raw_words": [0, 45],
+                    "word_offset": 2, "semantic_status": "documented_unverified"},
+            },
+        }, "diagnostic_block", "extended_diagnostics/energy",
+        "documented_unverified", "synthetic energy map", "synthetic-diagnostics")
+    store.finish_auxiliary(energy_snapshot, diagnostic_time.isoformat())
     store.close()
     app = create_app(Settings(str(database), "", (first, second)),
                      {first.id: cat, second.id: cat}, database, start_workers=False)
@@ -116,6 +174,26 @@ def test_browser_dc_meter_bars_and_trend_toggle(browser_service):
         page.locator("#history-trend").uncheck()
         assert page.locator(".history-trend-line").count() == 0
         assert page.locator("#history-display-mode").inner_text() == "Discrete samples"
+        browser.close()
+
+
+def test_browser_extended_diagnostics_and_device_energy(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1366, "height": 768})
+        page.goto(browser_service)
+        page.locator("#history-plot circle").first.wait_for(timeout=8000)
+        page.locator('button[data-open="device"]').click()
+        page.locator("button[data-device-tab=diagnostics]").click()
+        page.get_by_text("CTDisconnect", exact=False).first.wait_for(timeout=5000)
+        page.get_by_text("MeterCommFault", exact=False).first.wait_for(timeout=5000)
+        page.locator("[data-drawer=device] [data-close]").click()
+        page.locator("[data-open=energy-counters]").click()
+        page.get_by_text("Device-reported energy statistics", exact=False).first.wait_for(
+            timeout=5000)
+        page.get_by_text("pv_energy_today", exact=False).first.wait_for(timeout=5000)
+        page.get_by_text("1.23", exact=False).first.wait_for(timeout=5000)
         browser.close()
 
 
