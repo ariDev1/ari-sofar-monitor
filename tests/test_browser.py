@@ -192,8 +192,13 @@ def test_browser_extended_diagnostics_and_device_energy(browser_service):
         page.locator("[data-open=energy-counters]").click()
         page.get_by_text("Device-reported energy statistics", exact=False).first.wait_for(
             timeout=5000)
-        page.get_by_text("pv_energy_today", exact=False).first.wait_for(timeout=5000)
+        # Level A summary: engineering label and value are visible by default.
+        page.get_by_text("PV energy today", exact=False).first.wait_for(timeout=5000)
         page.get_by_text("1.23", exact=False).first.wait_for(timeout=5000)
+        # Level B technical evidence stays available and is expanded on demand.
+        technical = page.locator("#energy-counters-body details.diagnostic-technical").first
+        technical.locator("summary").first.click()
+        page.get_by_text("pv_energy_today", exact=False).first.wait_for(timeout=5000)
         browser.close()
 
 

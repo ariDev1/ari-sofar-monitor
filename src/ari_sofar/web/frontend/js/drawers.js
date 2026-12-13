@@ -117,9 +117,79 @@ function auxEvidence(block, snapshot) {
     storage_outcome: block.storage_outcome,
   });
 }
+const diagnosticFieldLabels = {
+  leakage_current: "Leakage current",
+  bus_balance_current: "DC bus balance current",
+  dc_current_r: "DC current R", dc_current_s: "DC current S",
+  dc_current_t: "DC current T",
+  dc_voltage_r: "DC voltage R", dc_voltage_s: "DC voltage S",
+  dc_voltage_t: "DC voltage T",
+  bus_voltage_positive: "DC bus positive half",
+  bus_voltage_negative: "DC bus negative half",
+  bus_voltage_llc: "DC bus LLC stage",
+  buck_boost_current: "Buck/boost current",
+  pv_energy_today: "PV energy today", pv_energy_total: "PV energy lifetime",
+  load_energy_today: "Load energy today", load_energy_total: "Load energy lifetime",
+  grid_purchase_daily: "Grid purchase today",
+  grid_purchase_total: "Grid purchase lifetime",
+  grid_feed_in_daily: "Grid feed-in today",
+  grid_feed_in_total: "Grid feed-in lifetime",
+  battery_charge_daily: "Battery charge today",
+  battery_charge_total_lifetime: "Battery charge lifetime",
+  battery_discharge_daily: "Battery discharge today",
+  battery_discharge_total_lifetime: "Battery discharge lifetime",
+  bms_realtime_capacity: "BMS reported capacity",
+  bms_total_voltage: "BMS total voltage",
+  bms_total_current: "BMS total current",
+  bms_cell_average_temperature: "BMS cell average temperature",
+  bms_soc: "BMS state of charge", bms_soh: "BMS state of health",
+  bms_protection_0: "BMS protection word 0",
+  bms_protection_1: "BMS protection word 1",
+  bms_version_stage: "BMS version stage", bms_version_major: "BMS version major",
+  bms_version_custom: "BMS version custom", bms_version_minor: "BMS version minor",
+  grid_connection_countdown: "Grid connection countdown",
+  ambient_temperature_1: "Ambient temperature 1",
+  ambient_temperature_2: "Ambient temperature 2",
+  heatsink_temperature_1: "Heatsink temperature 1",
+  heatsink_temperature_2: "Heatsink temperature 2",
+  heatsink_temperature_3: "Heatsink temperature 3",
+  heatsink_temperature_4: "Heatsink temperature 4",
+  heatsink_temperature_5: "Heatsink temperature 5",
+  heatsink_temperature_6: "Heatsink temperature 6",
+  module_temperature_1: "Module temperature 1",
+  module_temperature_2: "Module temperature 2",
+  module_temperature_3: "Module temperature 3",
+  generation_time_today: "0x0426 counter · documented as generation time today",
+  generation_time_total: "Generation time total (documented)",
+  service_time_total: "Service time total (documented)",
+  insulation_resistance: "Insulation resistance",
+  inverter_clock_year: "Inverter clock year (2-digit)",
+  inverter_clock_month: "Inverter clock month", inverter_clock_date: "Inverter clock day",
+  inverter_clock_hour: "Inverter clock hour", inverter_clock_minute: "Inverter clock minute",
+  inverter_clock_second: "Inverter clock second",
+  battery_charge_current_limit: "Battery charge current limit",
+  battery_discharge_current_limit: "Battery discharge current limit",
+  bms_communication_protocol: "BMS communication protocol code",
+};
+// Fields whose documented engineering unit is not established by the evidence.
+// They are shown as raw values with the candidate interpretations and the
+// original catalogue definition retained in the technical evidence below.
+const unresolvedUnitFields = {
+  bms_realtime_capacity: {
+    reason: "Documented unit is not established",
+    detail: "The stored catalogue assumes a percentage, but the observed raw values " +
+      "conflict with that assumption. Two hypotheses remain open: remaining capacity " +
+      "in 0.1 Ah, or a firmware-dependent 0.1 % scaling. Neither is applied.",
+  },
+};
+const maskParameterNames = new Set([
+  "realtime_sysinfo_mask", "internal_measurement_mask", "energy_statistics_mask",
+  "bms_system_mask", "battery_totals_mask", "config_battery_mask",
+]);
 function diagnosticFields(plan) {
   const fields = {};
   for (const block of plan?.blocks || []) {
+    if (maskParameterNames.has(block.parameter_id)) continue;
     if (block.value && typeof block.value === "object" && block.value.fields)
       Object.assign(fields, block.value.fields);
     else if (block.value !== null && block.value !== undefined)
@@ -131,31 +201,199 @@ function diagnosticFields(plan) {
   }
   return fields;
 }
-function diagnosticTable(fields) {
+function diagnosticValue(value) {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "number" && !Number.isInteger(value))
+    return String(Number(value.toPrecision(6)));
+  return String(value);
+}
+function freshnessOf(plan) {
+  const age = plan?.age_seconds, interval = plan?.interval_s;
+  if (age == null) return {state: "unknown", label: "age unavailable",
+    detail: "No completed observation timestamp is stored."};
+  if (interval == null) return {state: "unknown", label: `${age.toFixed(0)} s old`,
+    detail: "No target acquisition interval is stored for this plan."};
+  if (plan.stale) return {state: "stale", label: `${age.toFixed(0)} s old · stale`,
+    detail: `Age ${age.toFixed(0)} s exceeds twice the ${interval} s target interval.`};
+  if (plan.overdue) return {state: "overdue", label: `${age.toFixed(0)} s old · overdue`,
+    detail: `Age ${age.toFixed(0)} s exceeds the ${interval} s target interval; the stored observation remains usable evidence.`};
+  return {state: "current", label: `${age.toFixed(0)} s old · current`,
+    detail: `Age ${age.toFixed(0)} s is within the ${interval} s target interval.`};
+}
+function acquisitionStateText(plan) {
+  if (!plan) return "No diagnostic snapshot of this plan is stored.";
+  const attempt = plan.latest_attempt;
+  if (plan.in_progress && attempt) {
+    return `Acquisition in progress since ${attempt.started_at} · ` +
+      `${attempt.blocks_recorded} block(s) recorded so far. The values below are the ` +
+      "most recent completed observation, not the running attempt.";
+  }
+  if (attempt && plan.snapshot && attempt.snapshot_id !== plan.snapshot.snapshot_id)
+    return `The latest attempt finished as ${attempt.status} at ` +
+      `${attempt.completed_at || "an unrecorded time"}. Values below are the most recent ` +
+      "completed observation, not the latest attempt.";
+  return plan.snapshot ? `Latest completed observation · ${plan.evidence_status}` :
+    "No completed observation is stored.";
+}
+function diagnosticEvidenceCard(plan, title) {
+  const snapshot = plan?.snapshot || {};
+  const freshness = freshnessOf(plan);
+  const values = {
+    Plan: plan?.description || title,
+    Observation: snapshot.snapshot_id || "Not acquired",
+    Observed: snapshot.completed_at || snapshot.started_at || "Not acquired",
+    "Observation status": plan?.evidence_status || "Not acquired",
+    Age: freshness.label,
+    "Target interval": plan?.interval_s == null ? "—" : `${plan.interval_s} s`,
+    Freshness: freshness.detail,
+    "Acquisition state": acquisitionStateText(plan),
+    "Last successful block": plan?.last_success_at || "Not acquired",
+    "Last failed attempt": plan?.last_failure
+      ? `${plan.last_failure.parameter_id} · ${plan.last_failure.outcome} · ` +
+        `${plan.last_failure.error || "no error"} · ${plan.last_failure.response_received_at || ""}`
+      : "None recorded",
+    "Catalogue/decoder": snapshot.catalogue_id
+      ? `${snapshot.catalogue_id}@${snapshot.catalogue_version} · ${snapshot.decoder_version}`
+      : "Not acquired",
+    "Firmware applicability": snapshot.compatibility_status || "Unknown",
+  };
+  return card(title, values);
+}
+function coverageValue(coverage) {
+  if (!coverage) return "Unavailable";
+  const parts = [`${coverage.acquired_words}/${coverage.supported_words} supported words read`];
+  if (coverage.unsupported_words)
+    parts.push(`${coverage.unsupported_words} unsupported by capability mask`);
+  if (coverage.unread_words) parts.push(`${coverage.unread_words} supported but unread`);
+  if (!coverage.capability_known) parts.push("capability mask unavailable");
+  return parts.join(" · ");
+}
+function diagnosticCoverageTable(plan) {
+  const coverage = plan?.coverage;
+  if (!coverage || !coverage.blocks?.length) return null;
+  const table = document.createElement("table");
+  table.className = "raw-table diagnostic-coverage-table";
+  const head = document.createElement("tr");
+  for (const label of ["Reviewed range", "Reviewed", "Supported", "Read",
+    "Unsupported", "State"]) {
+    const th = document.createElement("th"); th.textContent = label; head.append(th);
+  }
+  table.append(head);
+  for (const block of coverage.blocks) {
+    const tr = document.createElement("tr");
+    for (const value of [
+      `0x${Number(block.address).toString(16).toUpperCase().padStart(4, "0")}/${block.count}`,
+      block.count, block.supported_count, block.acquired_count,
+      block.unsupported_count,
+      block.state.replaceAll("_", " ")]) {
+      const td = document.createElement("td"); td.textContent = String(value); tr.append(td);
+    }
+    table.append(tr);
+  }
+  return table;
+}
+function technicalTable(plan) {
   const table = document.createElement("table");
   table.className = "raw-table";
   const head = document.createElement("tr");
   for (const label of ["Parameter", "Decoded value", "Unit", "Raw words",
-    "Address", "Semantic status", "Sign status"]) {
+    "Address", "Semantic status"]) {
     const th = document.createElement("th"); th.textContent = label; head.append(th);
   }
   table.append(head);
-  for (const field of Object.values(fields)) {
+  for (const field of Object.values(diagnosticFields(plan))) {
     const tr = document.createElement("tr");
-    for (const value of [field.parameter_id, field.value, field.unit,
-      JSON.stringify(field.raw_words), field.address == null ? "—" :
+    for (const value of [field.parameter_id, diagnosticValue(field.value),
+      field.unit || "—", JSON.stringify(field.raw_words),
+      field.address == null ? "—" :
         `0x${Number(field.address).toString(16).toUpperCase().padStart(4, "0")}`,
-      field.semantic_status || "documented_unverified",
-      field.sign_status || "not_applicable"]) {
+      field.semantic_status || "documented_unverified"]) {
       const td = document.createElement("td"); td.textContent = String(value ?? "—"); tr.append(td);
     }
     table.append(tr);
   }
   return table;
 }
+function blockEvidence(plan) {
+  const container = document.createElement("div");
+  for (const block of plan?.blocks || []) {
+    const details = document.createElement("details");
+    details.className = "diagnostic-block";
+    const summary = document.createElement("summary");
+    summary.textContent = `${block.parameter_id} · 0x${Number(block.start_address)
+      .toString(16).toUpperCase()} · ${block.register_count} word(s) · ${block.outcome}`;
+    details.append(summary);
+    details.append(card("Block evidence", {
+      snapshot_id: plan.snapshot?.snapshot_id,
+      communication: block.outcome, error: block.error,
+      request_at: block.request_started_at, response_at: block.response_received_at,
+      latency_ms: block.latency_ms, raw_words: JSON.stringify(block.raw_words),
+      decode_outcome: block.decode_outcome, decode_error: block.decode_error,
+      storage_outcome: block.storage_outcome,
+      semantic_status: block.semantic_status, decoder_version: block.value_decoder_version,
+    }));
+    container.append(details);
+  }
+  return container;
+}
+function diagnosticSummaryTable(plan) {
+  const fields = diagnosticFields(plan);
+  const table = document.createElement("table");
+  table.className = "raw-table diagnostic-summary-table";
+  const head = document.createElement("tr");
+  for (const label of ["Measurement", "Value", "Unit", "Status"]) {
+    const th = document.createElement("th"); th.textContent = label; head.append(th);
+  }
+  table.append(head);
+  for (const [name, field] of Object.entries(fields)) {
+    const unresolved = unresolvedUnitFields[name];
+    const tr = document.createElement("tr");
+    const label = diagnosticFieldLabels[name] ||
+      name.replaceAll("_", " ").replace(/^./, character => character.toUpperCase());
+    const cells = [
+      label,
+      unresolved ? `raw ${diagnosticValue(field.value)}` : diagnosticValue(field.value),
+      unresolved ? "unresolved" : (field.unit || "—"),
+      unresolved ? "unit unresolved" : (field.semantic_status || "documented_unverified"),
+    ];
+    for (const value of cells) {
+      const td = document.createElement("td"); td.textContent = String(value);
+      tr.append(td);
+    }
+    if (unresolved) tr.title = unresolved.detail;
+    table.append(tr);
+  }
+  return table;
+}
+function earlierBlockObservations(plan) {
+  const evidence = new Map((plan?.blocks || []).map(block => [block.parameter_id, block.outcome]));
+  const entries = [];
+  for (const [name, observation] of Object.entries(plan?.latest_field_observations || {})) {
+    if (maskParameterNames.has(name)) continue;
+    if (evidence.get(name) === "success") continue;
+    entries.push([name, observation]);
+  }
+  return entries;
+}
+function earlierObservationCard(plan) {
+  const entries = earlierBlockObservations(plan);
+  if (!entries.length) return null;
+  return card("Earlier successful block observations · not part of the displayed snapshot", Object.fromEntries(
+    entries.map(([name, observation]) => [name,
+      `${observation.response_received_at} · ${observation.snapshot_status}` +
+      `${observation.outcome ? ` · ${observation.outcome}` : ""} · ` +
+      `raw ${JSON.stringify(observation.raw_words)}`])));
+}
+function diagnosticInterpretations(plan) {
+  const entries = [];
+  for (const block of plan?.blocks || [])
+    for (const [field, candidate] of Object.entries(block.interpretations || {}))
+      entries.push({field, candidate, block});
+  return entries;
+}
 function diagnosticPlanCard(title, plan, note, state) {
   const section = document.createElement("section");
-  section.className = "evidence-card";
+  section.className = "evidence-card diagnostic-plan";
   const heading = document.createElement("h3"); heading.textContent = title;
   section.append(heading);
   if (!plan) {
@@ -165,44 +403,83 @@ function diagnosticPlanCard(title, plan, note, state) {
       note: note || "No completed diagnostic snapshot is stored."}));
     return section;
   }
-  const snapshot = plan.snapshot || {};
-  section.append(card("Diagnostic snapshot · persisted evidence only", {
-    Plan: plan.description || title,
-    Snapshot: snapshot.snapshot_id,
-    Acquired: snapshot.completed_at || snapshot.started_at,
-    "Observed age": plan.age_seconds == null ? "—" : `${plan.age_seconds.toFixed(1)} s`,
-    Freshness: plan.stale ? "stale" : "current",
-    "Target interval": plan.interval_s == null ? "—" : `${plan.interval_s} s`,
-    "Catalogue/decoder": `${snapshot.catalogue_id}@${snapshot.catalogue_version} · ${snapshot.decoder_version}`,
-    "Firmware applicability": snapshot.compatibility_status,
-    Note: note || "Values are documented candidates, not independently validated measurements.",
+  section.append(diagnosticEvidenceCard(plan, "Observation state"));
+  section.append(card("Coverage · reviewed, supported and read words", {
+    State: (plan.coverage?.state || "unknown").replaceAll("_", " "),
+    Words: coverageValue(plan.coverage),
+    "Capability mask observed": plan.coverage?.mask_observed_at || "Not observed",
   }));
-  const failures = (plan.blocks || []).filter(block => block.outcome !== "success");
-  if (failures.length) section.append(card("Incomplete diagnostic coverage", Object.fromEntries(
-    failures.map(block => [block.parameter_id, `${block.outcome} · ${block.error || ""}`]))));
-  const fields = diagnosticFields(plan);
-  if (Object.keys(fields).length) section.append(diagnosticTable(fields));
-  for (const block of plan.blocks || []) {
+  const coverageTable = diagnosticCoverageTable(plan);
+  if (coverageTable) {
     const details = document.createElement("details");
-    const summary = document.createElement("summary");
-    summary.textContent = `${block.parameter_id} · 0x${Number(block.start_address)
-      .toString(16).toUpperCase()} · ${block.register_count} word(s) · ${block.outcome}`;
-    details.append(summary);
-    details.append(card("Block evidence", {
-      communication: block.outcome, error: block.error,
-      request_at: block.request_started_at, response_at: block.response_received_at,
-      latency_ms: block.latency_ms, raw_words: JSON.stringify(block.raw_words),
-      decode_outcome: block.decode_outcome, decode_error: block.decode_error,
-      storage_outcome: block.storage_outcome,
-      semantic_status: block.semantic_status, decoder_version: block.value_decoder_version,
-    }));
+    details.append(Object.assign(document.createElement("summary"),
+      {textContent: "Capability coverage by reviewed range"}));
+    details.append(coverageTable);
     section.append(details);
   }
+  const fields = diagnosticFields(plan);
+  if (Object.keys(fields).length) {
+    section.append(card("Measurement summary", {
+      Source: "Inverter diagnostic snapshot · documented candidates",
+      Note: note || "Values are documented candidates, not independently validated measurements.",
+    }));
+    const summary = diagnosticSummaryTable(plan);
+    summary.classList.add("diagnostic-level-a");
+    section.append(summary);
+    for (const [name, definition] of Object.entries(unresolvedUnitFields))
+      if (fields[name]) section.append(card(`Unit unresolved · ${diagnosticFieldLabels[name] || name}`, {
+        Observed: `raw ${diagnosticValue(fields[name].value)}`,
+        Reason: definition.reason, Detail: definition.detail,
+      }));
+    for (const {field, candidate} of diagnosticInterpretations(plan))
+      section.append(card(`Observed interpretation · ${field}`, {
+        Candidate: `${candidate.value} · ${candidate.unit}`,
+        Status: candidate.status.replaceAll("_", " "),
+        Evidence: candidate.evidence,
+        "Documented definition retained": candidate.documented_definition,
+        Decoder: candidate.decoder_version,
+        Timezone: candidate.timezone,
+        Note: "Candidate only: the original catalogue definition and raw words remain unchanged.",
+      }));
+  } else {
+    section.append(card("Measurement summary", {
+      status: "No decoded measurement in the completed observation.",
+    }));
+  }
+  const earlier = earlierObservationCard(plan);
+  if (earlier) section.append(earlier);
+  const technical = document.createElement("details");
+  technical.className = "diagnostic-technical";
+  const summary = document.createElement("summary");
+  summary.textContent = "Technical register evidence · addresses, words, catalogue and decoder";
+  technical.append(summary);
+  if (Object.keys(fields).length) technical.append(technicalTable(plan));
+  technical.append(blockEvidence(plan));
+  section.append(technical);
   return section;
+}
+function faultPlanParts(plan) {
+  const parts = {active: [], unknown: [], acquiredWords: 0, inactive: 0,
+    blocks: [], maskWords: [], unsupported: []};
+  for (const block of plan?.blocks || []) {
+    if (block.outcome === "success" && typeof block.value === "object" && block.value?.faults) {
+      const value = block.value;
+      parts.active.push(...(value.faults.active || []));
+      parts.unknown.push(...(value.faults.unknown_active || []));
+      parts.inactive += value.faults.inactive_documented || 0;
+      parts.acquiredWords += block.register_count;
+      parts.blocks.push(block);
+    }
+  }
+  for (const entry of plan?.coverage?.blocks || []) {
+    if (entry.unsupported_count)
+      parts.unsupported.push(entry);
+  }
+  return parts;
 }
 function faultPlanCard(plan, state) {
   const section = document.createElement("section");
-  section.className = "evidence-card";
+  section.className = "evidence-card diagnostic-plan";
   const heading = document.createElement("h3"); heading.textContent = "Inverter fault and status words";
   section.append(heading);
   if (!plan) {
@@ -212,53 +489,72 @@ function faultPlanCard(plan, state) {
       note: "A missing fault snapshot is not evidence that the inverter is fault-free."}));
     return section;
   }
-  const values = plan.blocks.map(block => block.value).filter(Boolean);
-  const active = values.flatMap(value => value.faults?.active || []);
-  const unknown = values.flatMap(value => value.faults?.unknown_active || []);
-  const mapVersion = values.find(value => value.fault_map_version)?.fault_map_version || "—";
-  const snapshot = plan.snapshot || {};
-  section.append(card("Fault snapshot · raw words preserved", {
-    Snapshot: snapshot.snapshot_id,
-    Acquired: snapshot.completed_at || snapshot.started_at,
-    "Observed age": plan.age_seconds == null ? "—" : `${plan.age_seconds.toFixed(1)} s`,
-    Freshness: plan.stale ? "stale" : "current",
-    "Fault map": mapVersion,
-    "Firmware applicability": snapshot.compatibility_status,
-    "Active documented bits": active.length,
-    "Inactive documented bits": values.reduce((total, value) =>
-      total + (value.faults?.inactive_documented || 0), 0),
-    "Unknown active bits": unknown.length,
-    "Coverage blocks": `${plan.blocks.filter(b => b.outcome === "success").length}/${plan.blocks.length}`,
-    Limitation: "A zero bit and an unread block are different. No fault-free or meter-healthy claim is made.",
+  const parts = faultPlanParts(plan);
+  const coverage = plan.coverage || {};
+  section.append(diagnosticEvidenceCard(plan, "Fault observation state"));
+  section.append(card("Fault coverage · evaluated words only", {
+    "Words read": parts.acquiredWords,
+    Coverage: coverageValue(coverage),
+    "Fault map": parts.blocks.find(block => block.value?.fault_map_version)
+      ?.value.fault_map_version || "Not available in this observation",
+    "Block coverage state": (coverage.state || "unknown").replaceAll("_", " "),
   }));
-  if (active.length) {
-    section.append(card("Active documented fault bits", Object.fromEntries(active.map(fault =>
-      [`Fault ${fault.fault_number} · ${fault.name}`,
-        `${fault.description || ""} · 0x${Number(fault.address).toString(16).toUpperCase()} bit ${fault.bit}`]))));
-  } else {
-    section.append(card("Active documented fault bits", {
-      status: "None active in the stored response",
-      note: "This is not a fault-free claim; coverage, staleness and firmware mapping must be checked."}));
-  }
-  if (unknown.length) {
-    section.append(card("Unknown active bits", Object.fromEntries(unknown.map(fault =>
-      [`0x${Number(fault.address).toString(16).toUpperCase()} bit ${fault.bit}`,
-        `uninterpreted fault number ${fault.fault_number}`]))));
-  }
-  for (const block of plan.blocks) {
-    const details = document.createElement("details");
-    const summary = document.createElement("summary");
-    summary.textContent = `${block.parameter_id} · ${block.outcome} · raw words ${JSON.stringify(block.raw_words)}`;
-    details.append(summary);
-    details.append(card("Fault block provenance", {
-      address: `0x${Number(block.start_address).toString(16).toUpperCase()}`,
-      count: block.register_count, response_at: block.response_received_at,
-      latency_ms: block.latency_ms, error: block.error,
-      decode_outcome: block.decode_outcome, decode_error: block.decode_error,
-      fault_map_source: block.value?.fault_map_source,
+  if (!parts.acquiredWords) {
+    section.append(card("Fault state", {
+      status: "Not evaluated",
+      note: "No fault word has been read in the displayed observation, so no active, " +
+        "inactive or fault-free statement is made.",
+      "Acquisition state": acquisitionStateText(plan),
     }));
-    section.append(details);
+  } else {
+    section.append(card("Fault word evaluation", {
+      "Active documented bits": parts.active.length,
+      "Inactive documented bits": parts.inactive,
+      "Unknown active bits": parts.unknown.length,
+      "Unsupported fault words": coverage.unsupported_words || 0,
+      "Unread supported words": coverage.unread_words || 0,
+      Status: parts.active.length ? "Active documented bits present" :
+        "No active documented bit in the words that were read",
+      Limitation: "Zero active bits is not a fault-free or meter-healthy claim. " +
+        "Unsupported and unread words remain unobserved.",
+    }));
+    if (parts.active.length) {
+      section.append(card("Active documented fault bits", Object.fromEntries(
+        parts.active.map(fault => [`Fault ${fault.fault_number} · ${fault.name}`,
+          `${fault.description || ""} · 0x${Number(fault.address).toString(16)
+            .toUpperCase()} bit ${fault.bit}`]))));
+    }
+    if (parts.unknown.length) {
+      section.append(card("Unknown active bits", Object.fromEntries(
+        parts.unknown.map(fault => [`0x${Number(fault.address).toString(16).toUpperCase()} bit ${fault.bit}`,
+          `uninterpreted fault number ${fault.fault_number}`]))));
+    }
   }
+  if (parts.unsupported.length) {
+    section.append(card("Unsupported fault words · capability mask", Object.fromEntries(
+      parts.unsupported.map(entry => [
+        `0x${Number(entry.address).toString(16).toUpperCase()}/${entry.count}`,
+        `${entry.unsupported_count} word(s) declared unsupported; not requested and not a measured zero`]))));
+  }
+  if (coverage.unread_words) {
+    section.append(card("Unread supported fault words", {
+      words: coverage.unread_words,
+      note: "Supported by the capability mask but not present in this observation. " +
+        "They are not displayed as zero.",
+    }));
+  }
+  const earlier = earlierObservationCard(plan);
+  if (earlier) section.append(earlier);
+  const coverageTable = diagnosticCoverageTable(plan);
+  const technical = document.createElement("details");
+  technical.className = "diagnostic-technical";
+  technical.append(Object.assign(document.createElement("summary"),
+    {textContent: "Technical fault evidence · raw words, map and provenance"}));
+  if (coverageTable) technical.append(coverageTable);
+  const partsTable = technicalTable(plan);
+  if (partsTable.querySelectorAll("tr").length > 1) technical.append(partsTable);
+  technical.append(blockEvidence(plan));
+  section.append(technical);
   return section;
 }
 function diagnosticPolicyNote(policy) {
@@ -324,13 +620,14 @@ function renderDiagnosticSections(panels, result) {
       : "No stored raw 0x0667 observation",
     acquisition_state: result?.error ? state : "No diagnostic acquisition is required for this candidate.",
   }));
-  const activeFaults = (plans.fault_status?.blocks || [])
-    .flatMap(block => block.value?.faults?.active || []);
+  const fault = plans.fault_status;
+  const parts = fault ? faultPlanParts(fault) : null;
   panels.overview.append(card("Fault summary · stored diagnostic evidence", {
-    "Active documented bits": plans.fault_status ? activeFaults.length : "Not acquired",
-    "Fault snapshot": plans.fault_status?.snapshot?.completed_at || "Not acquired",
-    "Freshness": plans.fault_status ? (plans.fault_status.stale ? "stale" : "current") : "—",
-    "Acquisition state": state,
+    "Active documented bits": parts && parts.acquiredWords ? parts.active.length : "Not evaluated",
+    "Words read": parts ? parts.acquiredWords : "None",
+    "Fault observation": fault?.snapshot?.completed_at || "Not acquired",
+    "Observation age": fault ? freshnessOf(fault).label : "—",
+    "Acquisition state": fault ? acquisitionStateText(fault) : state,
     Limitation: "Absence of an acquired fault bit is not a fault-free or meter-healthy claim.",
   }));
 }

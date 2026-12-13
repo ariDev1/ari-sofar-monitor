@@ -105,3 +105,24 @@
 .raw-evidence-block { margin-bottom: 6px; border: 1px solid var(--border); }
 .raw-evidence-block > summary { padding: 4px 6px; cursor: pointer; background: var(--surface-2); font: .58rem var(--mono); }
 #device-raw-filter { flex: 1; min-width: 0; padding: 4px 6px; font: .58rem var(--mono); }
+
+/* Device details · diagnostic evidence (Level A summary / Level B technical) */
+.diagnostic-plan h3 { margin-bottom: 4px; }
+.diagnostic-summary-table { margin: 4px 0 8px; }
+.diagnostic-summary-table td:nth-child(1) { color: var(--text); }
+.diagnostic-summary-table td:nth-child(2) { color: var(--accent); font-weight: 700; }
+.diagnostic-summary-table td:nth-child(3),
+.diagnostic-summary-table td:nth-child(4) { color: var(--muted); }
+.diagnostic-coverage-table td { vertical-align: top; }
+.diagnostic-technical { margin: 6px 0; border: 1px solid var(--border); }
+.diagnostic-technical > summary { padding: 5px 6px; cursor: pointer; background: var(--surface-2); font: .6rem var(--mono); }
+.diagnostic-technical > table, .diagnostic-technical > div { margin: 5px 0; }
+.diagnostic-block { margin: 4px 0 6px; }
+.diagnostic-block > summary { padding: 4px 6px; cursor: pointer; background: var(--surface-2); font: .58rem var(--mono); }
+.device-panel { min-width: 0; }
+.device-panel .evidence-card table { display: block; max-width: 100%; overflow-x: auto; }
+.device-panel .evidence-card td, .device-panel .evidence-card th { overflow-wrap: anywhere; }
+@media (max-width: 700px) {
+  .diagnostic-summary-table td, .diagnostic-summary-table th { font-size: .56rem; }
+  .diagnostic-technical > summary { font-size: .55rem; }
+}
