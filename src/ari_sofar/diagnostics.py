@@ -163,6 +163,43 @@ MASK_DEFINITIONS = {
 }
 
 
+def interpret_system_time_of_day(raw_words):
+    """Versioned candidate for 0x0426, documented as generation time today.
+
+    In every stored paired observation the raw value equalled the inverter
+    clock's minutes since local midnight (offset below two minutes) and it
+    advanced with elapsed wall time, including at night with no generation.  The
+    documented "generation time today" definition is retained; this is a
+    separate, clearly labelled candidate that is never used as a measurement.
+    """
+    # ``raw_words`` may be the single stored word or the whole reviewed 0x0426
+    # block; 0x0426 is the first word of that block.
+    if not raw_words:
+        return None
+    minutes = raw_words[0]
+    if not isinstance(minutes, int) or not 0 <= minutes < 24 * 60:
+        return None
+    return {
+        "minutes_since_midnight": minutes,
+        "value": f"{minutes // 60:02d}:{minutes % 60:02d}",
+        "unit": "local time of day",
+        "status": "observed_candidate_not_validated",
+        "decoder_version": "inverter-time-of-day/1",
+        "evidence": ("paired stored runtime/clock block observations; offset below "
+                     "two minutes; increments follow elapsed time"),
+        "documented_definition": ("generation_time_today (manufacturer sheet); "
+                                  "retained unchanged in the catalogue"),
+        "timezone": "not established by the device",
+    }
+
+
+# Reviewed, versioned field interpretations applied to a stored block.  The raw
+# words and the catalogue field remain authoritative evidence.
+BLOCK_INTERPRETATIONS = {
+    "runtime": (("generation_time_today", interpret_system_time_of_day),),
+}
+
+
 def interpret_battery_total_power(raw_words):
     """Versioned signed interpretation of the existing 0x0667 raw word.
 
@@ -477,7 +514,7 @@ class DiagnosticsJob:
             datetime.now(timezone.utc).isoformat(),
             self.catalogue.id, self.catalogue.version,
             DIAGNOSTIC_DECODER_VERSION,
-            compatibility_status="documented_unverified")
+            compatibility_status="documented_unverified", status="in_progress")
         self.queue = []
         for block in plan.blocks:
             self.queue.append(block)

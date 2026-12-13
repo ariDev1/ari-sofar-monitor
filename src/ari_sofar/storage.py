@@ -234,12 +234,22 @@ class Store:
 
     def begin_auxiliary(self, snapshot_id, device_id, kind, started_at,
                         catalogue_id, catalogue_version, decoder_version,
-                        compatibility_status="unknown_firmware_applicability"):
+                        compatibility_status="unknown_firmware_applicability",
+                        status="legacy_unknown"):
+        """Record the start of an auxiliary snapshot.
+
+        ``status`` is an additive label; existing callers keep the historical
+        default.  Diagnostic plans pass ``in_progress`` so a started snapshot is
+        distinguishable from an older snapshot whose status was never recorded.
+        A snapshot is also treated as in progress whenever ``completed_at`` is
+        NULL, so historical rows remain interpretable.
+        """
         self.db.execute("""INSERT INTO auxiliary_snapshots(
           snapshot_id,device_id,kind,started_at,catalogue_id,catalogue_version,
-          decoder_version,compatibility_status) VALUES(?,?,?,?,?,?,?,?)""",
+          decoder_version,compatibility_status,discovery_status)
+          VALUES(?,?,?,?,?,?,?,?,?)""",
           (snapshot_id, device_id, kind, started_at, catalogue_id, catalogue_version,
-           decoder_version, compatibility_status))
+           decoder_version, compatibility_status, status))
         self.db.commit()
 
     def add_auxiliary_block(self, snapshot_id, parameter_id, block: BlockResult):

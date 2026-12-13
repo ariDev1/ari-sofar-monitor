@@ -6,7 +6,9 @@ import math
 from pathlib import Path
 import sqlite3
 
-from ari_sofar.diagnostics import (PLAN_BY_NAME, interpret_battery_total_power)
+from ari_sofar.diagnostics import (BLOCK_INTERPRETATIONS, MASK_DEFINITIONS,
+                                   PLAN_BY_NAME, interpret_battery_total_power,
+                                   supported_block_runs)
 from ari_sofar.calculations import (apparent_power_va, non_active_power_var,
                                     phase_power_sum, pq_vector_magnitude,
                                     pv_interface_total_power,
@@ -493,51 +495,232 @@ class EvidenceQueries:
                     "discovery_status": snapshot["discovery_status"],
                     "values": values}
 
+    DIAGNOSTIC_FAILURE_OUTCOMES = ("communication_error", "connection_error",
+                                   "decode_error", "storage_error")
+
+    @staticmethod
+    def _diagnostic_block_entry(block):
+        entry = dict(block)
+        entry["raw_words"] = (json.loads(entry.pop("raw_words_json"))
+                              if entry["raw_words_json"] is not None else None)
+        entry["value"] = (json.loads(entry.pop("value_json"))
+                          if entry["value_json"] is not None else None)
+        if isinstance(entry["value"], int) and abs(entry["value"]) > 2**53 - 1:
+            entry["value"] = str(entry["value"])
+        interpretations = {}
+        for field, interpreter in BLOCK_INTERPRETATIONS.get(entry["parameter_id"], ()):
+            candidate = interpreter(entry.get("raw_words"))
+            if candidate is not None:
+                interpretations[field] = candidate
+        if interpretations:
+            entry["interpretations"] = interpretations
+        return entry
+
+    @staticmethod
+    def _plan_coverage(plan, evidence_blocks, masks):
+        """Reviewed/supported/acquired word coverage for one plan.
+
+        Coverage never treats a word that the capability mask declares
+        unsupported as acquired, and never treats an unread word as a measured
+        zero.  ``masks`` maps mask address to the latest successful mask words.
+        """
+        reviewed, supported = set(), set()
+        blocks = []
+        capability_known = True
+        for block in plan.blocks:
+            mask_words = masks.get(block.mask_address)
+            runs = supported_block_runs(block, mask_words) if mask_words else ()
+            if mask_words is None:
+                capability_known = False
+            block_supported = {address + offset for address, count in runs
+                               for offset in range(count)}
+            block_reviewed = set(range(block.address, block.address + block.count))
+            reviewed |= block_reviewed
+            supported |= block_supported
+            blocks.append({"name": block.name, "address": block.address,
+                           "count": block.count,
+                           "supported_count": len(block_supported),
+                           "unsupported_count": block.count - len(block_supported),
+                           "supported_ranges": [[address, count] for address, count in runs],
+                           "capacity_known": mask_words is not None})
+        mask_names = {definition for definition in MASK_DEFINITIONS.values()}
+        acquired = set()
+        for block in evidence_blocks:
+            if block["outcome"] != "success" or block["parameter_id"] in mask_names:
+                continue
+            acquired |= set(range(block["start_address"],
+                                  block["start_address"] + block["register_count"]))
+        acquired &= reviewed
+        acquired_supported = acquired & supported
+        for entry in blocks:
+            entry["acquired_count"] = len(
+                acquired_supported & set(range(entry["address"],
+                                               entry["address"] + entry["count"])))
+            if not entry["capacity_known"]:
+                entry["state"] = "capability_unknown"
+            elif entry["supported_count"] == 0:
+                entry["state"] = "unsupported_by_mask"
+            elif entry["acquired_count"] >= entry["supported_count"]:
+                entry["state"] = "acquired"
+            elif entry["acquired_count"]:
+                entry["state"] = "partial"
+            else:
+                entry["state"] = "unread"
+        if not capability_known:
+            state = "capability_unknown"
+        elif not evidence_blocks:
+            state = "not_observed"
+        elif len(acquired_supported) == len(supported) and supported:
+            state = "complete"
+        elif acquired_supported:
+            state = "partial"
+        elif supported:
+            state = "unread"
+        else:
+            state = "unsupported_by_mask"
+        return {
+            "state": state,
+            "capability_known": capability_known,
+            "reviewed_words": len(reviewed),
+            "supported_words": len(supported),
+            "acquired_words": len(acquired_supported),
+            "unsupported_words": len(reviewed - supported),
+            "unread_words": len(supported - acquired_supported),
+            "missing_words": len(reviewed - acquired_supported),
+            "blocks": blocks,
+        }
+
     def extended_diagnostics(self, device_id):
-        """Latest persisted snapshot for each reviewed diagnostic plan."""
+        """Per-plan integrity: attempts, evidence, coverage and fresh success.
+
+        A newly created snapshot or a failed attempt never erases the last
+        completed observation.  ``snapshot``/``blocks`` remain the evidence
+        basis used by the viewer and are always the newest *terminal* snapshot;
+        the newest attempt (which may still be in progress) is reported
+        separately in ``latest_attempt``.
+        """
+        now = datetime.now(timezone.utc)
         with self.connect() as db:
             rows = db.execute("""SELECT * FROM auxiliary_snapshots
                 WHERE device_id=? AND kind LIKE 'diagnostics_%'
                 ORDER BY started_at DESC,snapshot_id DESC""", (device_id,)).fetchall()
-            latest = {}
+            latest, evidence = {}, {}
             for row in rows:
                 plan = row["kind"].removeprefix("diagnostics_")
                 latest.setdefault(plan, dict(row))
+                if row["completed_at"] is not None:
+                    evidence.setdefault(plan, dict(row))
+            plan_names = list(latest)
             plans = {}
-            for plan_name, snapshot in latest.items():
-                blocks = []
-                for block in db.execute("""SELECT b.*,v.value_json,v.unit AS value_unit,
-                    v.interpretation,v.semantic_status,v.definition_source,
-                    v.decoder_version AS value_decoder_version
-                    FROM auxiliary_blocks b
-                    LEFT JOIN auxiliary_values v ON v.block_id=b.block_id
-                    WHERE b.snapshot_id=? ORDER BY b.block_id""",
-                    (snapshot["snapshot_id"],)):
-                    entry = dict(block)
-                    entry["raw_words"] = (json.loads(entry.pop("raw_words_json"))
-                                          if entry["raw_words_json"] is not None else None)
-                    entry["value"] = (json.loads(entry.pop("value_json"))
-                                      if entry["value_json"] is not None else None)
-                    if isinstance(entry["value"], int) and abs(entry["value"]) > 2**53 - 1:
-                        entry["value"] = str(entry["value"])
-                    blocks.append(entry)
+            for plan_name in plan_names:
+                attempt = latest[plan_name]
+                basis = evidence.get(plan_name)
                 plan = PLAN_BY_NAME.get(plan_name)
+                blocks = []
+                if basis is not None:
+                    for block in db.execute("""SELECT b.*,v.value_json,v.unit AS value_unit,
+                        v.interpretation,v.semantic_status,v.definition_source,
+                        v.decoder_version AS value_decoder_version
+                        FROM auxiliary_blocks b
+                        LEFT JOIN auxiliary_values v ON v.block_id=b.block_id
+                        WHERE b.snapshot_id=? ORDER BY b.block_id""",
+                        (basis["snapshot_id"],)):
+                        blocks.append(self._diagnostic_block_entry(block))
+                kind = f"diagnostics_{plan_name}"
+                success = db.execute("""SELECT MAX(b.response_received_at)
+                    FROM auxiliary_blocks b JOIN auxiliary_snapshots s
+                    ON s.snapshot_id=b.snapshot_id
+                    WHERE s.device_id=? AND s.kind=? AND b.outcome='success'""",
+                    (device_id, kind)).fetchone()
+                failure = db.execute("""SELECT b.parameter_id,b.outcome,b.error,
+                    b.request_started_at,b.response_received_at,s.snapshot_id
+                    FROM auxiliary_blocks b JOIN auxiliary_snapshots s
+                    ON s.snapshot_id=b.snapshot_id
+                    WHERE s.device_id=? AND s.kind=? AND (
+                      b.outcome IN (%s) OR b.decode_outcome='error')
+                    ORDER BY b.response_received_at DESC,b.block_id DESC LIMIT 1"""
+                    % ",".join("?" for _ in self.DIAGNOSTIC_FAILURE_OUTCOMES),
+                    (device_id, kind, *self.DIAGNOSTIC_FAILURE_OUTCOMES)).fetchone()
+                last_successes = {}
+                # One row per parameter: the newest successful observation. The
+                # window function keeps this bounded as diagnostic history grows.
+                for block in db.execute("""SELECT * FROM (
+                    SELECT b.*,v.value_json,v.unit AS value_unit,
+                      v.semantic_status,v.decoder_version AS value_decoder_version,
+                      s.snapshot_id AS origin_snapshot,s.started_at AS snapshot_started_at,
+                      s.completed_at AS snapshot_completed_at,
+                      s.discovery_status AS snapshot_status,
+                      ROW_NUMBER() OVER (PARTITION BY b.parameter_id
+                        ORDER BY b.response_received_at DESC,b.block_id DESC) AS rank
+                    FROM auxiliary_blocks b JOIN auxiliary_snapshots s
+                    ON s.snapshot_id=b.snapshot_id
+                    LEFT JOIN auxiliary_values v ON v.block_id=b.block_id
+                    WHERE s.device_id=? AND s.kind=? AND b.outcome='success')
+                    WHERE rank=1 ORDER BY parameter_id""",
+                    (device_id, kind)):
+                    last_successes.setdefault(block["parameter_id"],
+                                              self._diagnostic_block_entry(block))
+                masks, mask_observed = {}, None
+                for address, name in MASK_DEFINITIONS.items():
+                    row = db.execute("""SELECT b.raw_words_json,b.response_received_at
+                        FROM auxiliary_blocks b JOIN auxiliary_snapshots s
+                        ON s.snapshot_id=b.snapshot_id
+                        WHERE s.device_id=? AND b.parameter_id=? AND b.outcome='success'
+                        ORDER BY b.response_received_at DESC,b.block_id DESC LIMIT 1""",
+                        (device_id, name)).fetchone()
+                    if row is not None and row["raw_words_json"] is not None:
+                        try:
+                            words = tuple(json.loads(row["raw_words_json"]))
+                        except (TypeError, ValueError):
+                            words = ()
+                        if len(words) == 4:
+                            masks[address] = words
+                            if (mask_observed is None or
+                                    row["response_received_at"] > mask_observed):
+                                mask_observed = row["response_received_at"]
                 interval = plan.interval_s if plan else None
-                reference = snapshot["completed_at"] or snapshot["started_at"]
+                reference = None
+                if basis is not None:
+                    reference = basis["completed_at"] or basis["started_at"]
                 age = None
                 if reference:
                     try:
-                        age = max(0.0, (datetime.now(timezone.utc) -
-                                        datetime.fromisoformat(reference)).total_seconds())
+                        age = max(0.0, (now - datetime.fromisoformat(reference)).total_seconds())
                     except ValueError:
                         age = None
+                attempt_in_progress = attempt["completed_at"] is None
+                coverage = (self._plan_coverage(plan, blocks, masks)
+                            if plan is not None else {
+                                "state": "unknown_plan", "capability_known": False,
+                                "reviewed_words": 0, "supported_words": 0,
+                                "acquired_words": 0, "unsupported_words": 0,
+                                "unread_words": 0, "missing_words": 0, "blocks": []})
+                coverage["mask_observed_at"] = mask_observed
                 plans[plan_name] = {
-                    "snapshot": snapshot,
+                    # Backward-compatible evidence basis (newest terminal snapshot).
+                    "snapshot": basis,
                     "blocks": blocks,
+                    "description": plan.description if plan else None,
                     "interval_s": interval,
                     "age_seconds": age,
                     "stale": (age is not None and interval is not None and age > 2 * interval),
-                    "description": plan.description if plan else None,
+                    "overdue": (age is not None and interval is not None and age > interval),
+                    "evidence_status": basis["discovery_status"] if basis else None,
+                    "latest_attempt": {
+                        "snapshot_id": attempt["snapshot_id"],
+                        "started_at": attempt["started_at"],
+                        "completed_at": attempt["completed_at"],
+                        "status": attempt["discovery_status"],
+                        "in_progress": attempt_in_progress,
+                        "blocks_recorded": db.execute(
+                            "SELECT COUNT(*) FROM auxiliary_blocks WHERE snapshot_id=?",
+                            (attempt["snapshot_id"],)).fetchone()[0],
+                    },
+                    "in_progress": attempt_in_progress,
+                    "last_success_at": success[0] if success else None,
+                    "last_failure": dict(failure) if failure is not None else None,
+                    "latest_field_observations": last_successes,
+                    "coverage": coverage,
                 }
             metadata = self.latest_metadata(device_id)
             raw = metadata.get("values", {}).get("battery_power_total_raw")
