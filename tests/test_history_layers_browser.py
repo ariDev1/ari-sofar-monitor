@@ -538,7 +538,7 @@ def test_history_browser_trend_hierarchy_and_selected_sample(history_service):
         open_history(page, history_service)
         page.locator("#history-plot circle").last.click()
         page.wait_for_timeout(200)
-        selected = page.locator("#history-plot circle[stroke='#edf3f8']")
+        selected = page.locator("#history-plot circle[stroke='var(--text)']")
         assert selected.count() == 1
         base = page.locator("#history-plot circle").first
         base_radius = float(base.get_attribute("r"))

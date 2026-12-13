@@ -1,6 +1,17 @@
 // Independent SOFAR channel mapping; unavailable quantities are never synthesized.
-export const COLORS = Object.freeze({l1: "#70d7ff", l2: "#76e2a0",
-  l3: "#ffd166", total: "#ff8bd1"});
+// Phase identity is read from the shared design tokens so the palette stays
+// centrally defined; the established SOFAR phase meaning is unchanged.
+const token = (() => {
+  if (typeof document === "undefined") return () => "";
+  const style = getComputedStyle(document.documentElement);
+  return name => style.getPropertyValue(name).trim();
+})();
+export const COLORS = Object.freeze({
+  l1: token("--phase-a") || "#70d7ff",
+  l2: token("--phase-b") || "#76e2a0",
+  l3: token("--phase-c") || "#ffd166",
+  total: token("--phase-t") || "#ff8bd1",
+});
 export const PHASES = ["l1", "l2", "l3", "total"];
 export const GROUPS = Object.freeze({
   ac: "Inverter AC / Grid (PCC)",

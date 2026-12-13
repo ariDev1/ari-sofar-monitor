@@ -712,7 +712,7 @@ export function renderPlot() {
           fill: COLORS[s.phase],
           opacity: selected ? 1 : trendActive ? .5 :
             sample?.capability_status === "unsupported" ? .35 : 1,
-          stroke: selected ? "#edf3f8" : "none", "stroke-width": 1.4,
+          stroke: selected ? "var(--text)" : "none", "stroke-width": 1.4,
           "data-measurement-id": sample?.measurement_id || null,
           "data-evidence-id": sample?.evidence_id || null,
           "data-series": s.channel,

@@ -16,8 +16,9 @@ def test_interface_header_hierarchy_and_technical_access(workspace_service):
         bar = page.locator(".status-bar")
         text = bar.inner_text()
         # Primary monitoring information stays visible.
-        for label in ("Device", "Connection", "Acquisition", "Quality", "Sample age"):
-            assert label in text
+        upper = text.lower()
+        for label in ("device", "connection", "acquisition", "quality", "sample age"):
+            assert label in upper
         # Technical status is available on demand, not permanently displayed.
         assert "Protocol" not in text and "Polling interval" not in text
         assert not page.locator("#status-technical").evaluate("e => e.open")
