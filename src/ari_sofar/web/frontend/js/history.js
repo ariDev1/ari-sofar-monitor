@@ -4,7 +4,8 @@ import {series as querySeries, sample as querySample, cycle as queryCycle,
 import {formatValue} from "./formatting.js";
 import {COLORS, FIELDS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
   isCounterGroup, diagnosticField} from "./history-config.js";
-import {rollingTrend, stepPath, linePath, counterIncrements} from "./trend.js";
+import {rollingTrend, stepPath, linePath, monotonePath,
+  counterIncrements} from "./trend.js";
 
 const SVG = "http://www.w3.org/2000/svg";
 const node = (tag, properties = {}) => {
@@ -32,6 +33,14 @@ const utcLabel = value => value ? new Date(value).toLocaleString("en-GB", {
   hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false}) + " UTC" : "—";
 const specFor = () => isDiagnosticGroup(state.group) ?
   diagnosticField(state.group, state.field) : null;
+// Canonical measurement kind. Every context-sensitive decision derives from
+// this, never from a visible label or a leftover control state.
+function measurementKind() {
+  if (isCounterGroup(state.group)) return "counter";
+  if (isDiagnosticGroup(state.group)) return "diagnostic";
+  if (state.group === "internal" && state.field === "STATE") return "state";
+  return "instantaneous";
+}
 export function energyDisplayUnit(results) {
   const maximum = Math.max(0, ...results.flatMap(({energy}) =>
     energy?.status === "calculated" ?
@@ -199,10 +208,6 @@ function diagnosticAvailable(field) {
 }
 function updateControls() {
   const diagnostic = isDiagnosticGroup(state.group);
-  const counter = isCounterGroup(state.group);
-  const location = element("history-location");
-  location.hidden = state.group !== "ac";
-  location.disabled = state.group !== "ac";
   const fields = element("history-fields");
   fields.replaceChildren();
   for (const field of FIELDS[state.group]) {
@@ -222,8 +227,7 @@ function updateControls() {
   }
   const controls = element("history-phases");
   controls.replaceChildren();
-  controls.hidden = diagnostic;
-  if (!controls.hidden) {
+  if (!diagnostic) {
     const available = seriesFor(state.group, state.location, state.field, state.available);
     for (const phase of PHASES) {
       if (state.group === "battery" && phase !== "total") continue;
@@ -245,24 +249,43 @@ function updateControls() {
       controls.append(l);
     }
   }
-  element("history-counter").hidden = !counter;
-  syncLayerControls();
-  element("energy-meta").hidden = diagnostic || state.group === "internal";
+  syncContextControls();
+  // Counters use the same summary area for their own report; diagnostics and
+  // discrete internal state have no energy section.
+  // Counters are diagnostic-sourced but still use the summary area.
+  element("energy-meta").hidden = measurementKind() === "diagnostic" ||
+    state.group === "internal";
   state.series = seriesFor(state.group, state.location, state.field,
     diagnostic ? new Set() : state.available);
   mode();
 }
 function syncLayerControls() {
-  const counter = isCounterGroup(state.group);
+  const kind = measurementKind();
+  const counter = kind === "counter";
+  const discrete = kind === "state";
   const trendToggle = element("history-layer-trend");
-  trendToggle.disabled = counter;
+  trendToggle.disabled = counter || discrete;
   trendToggle.title = counter
     ? "Trend smoothing is not applied to cumulative counters; use the derived increment view"
-    : "Derived rolling average over several stored samples; never a measurement";
-  if (counter && state.layerTrend) state.layerTrend = false;
+    : discrete
+      ? "Trend smoothing is not applied to discrete operating-state codes"
+      : "Derived rolling average over several stored samples; never a measurement";
+  if ((counter || discrete) && state.layerTrend) state.layerTrend = false;
   trendToggle.checked = state.layerTrend;
   for (const id of ["history-trend-window", "history-trend-method"])
-    element(id).disabled = counter || !state.layerTrend;
+    element(id).disabled = counter || discrete || !state.layerTrend;
+}
+function syncContextControls() {
+  const kind = measurementKind();
+  const controls = element("history-controls");
+  if (controls) controls.dataset.measurementKind = kind;
+  element("history-counter").hidden = kind !== "counter";
+  element("history-trend-controls").hidden = kind === "counter" || kind === "state";
+  const location = element("history-location");
+  location.hidden = state.group !== "ac";
+  location.disabled = state.group !== "ac";
+  element("history-phases").hidden = kind === "diagnostic" || kind === "counter";
+  syncLayerControls();
 }
 function changeContext(change) {
   invalidate();
@@ -279,8 +302,8 @@ function changeContext(change) {
   state.lastRefreshAt = 0;
   element("sample-summary").textContent = "Select a stored point";
   element("sample-details").replaceChildren();
-  element("energy-summary").textContent = state.field === "P" &&
-    !isCounterGroup(state.group) ? "Loading stored samples…" : "—";
+  element("energy-summary").textContent = measurementKind() === "instantaneous" &&
+    state.field === "P" ? "Loading stored samples…" : "—";
   updateControls();
   renderPlot();
   refreshHistory(true).catch(console.error);
@@ -380,8 +403,9 @@ export async function refreshHistory(force = false) {
          !state.selectedEvidence))
       select(visible.at(-1), false).catch(console.error);
     renderPlot();
-    if (isCounterGroup(state.group)) renderCounterSummary();
-    else if (state.field === "P" && (!state.energyAt || Date.now() - state.energyAt > 20000))
+    if (measurementKind() === "counter") renderCounterSummary();
+    else if (measurementKind() === "instantaneous" && state.field === "P" &&
+             (!state.energyAt || Date.now() - state.energyAt > 20000))
       refreshEnergy().catch(console.error);
   } catch (error) {
     if (error.name !== "AbortError") throw error;
@@ -395,7 +419,21 @@ function counterPoints() {
     .map(point => ({time: Date.parse(timestamp(point)), value: point.value,
       sample: point})).sort((a, b) => a.time - b.time);
 }
+function setEnergyHeading(mode) {
+  const heading = element("energy-meta").querySelector(".energy-heading strong");
+  const note = element("energy-meta").querySelector(".energy-heading span");
+  if (!heading || !note) return;
+  if (mode === "counter") {
+    heading.textContent = "Device-reported counters over selected time range";
+    note.textContent = "Not sample-integrated energy";
+  } else {
+    heading.textContent = "Energy over selected time range";
+    note.textContent = "Sample-derived · not device counters";
+  }
+}
 function renderCounterSummary() {
+  if (measurementKind() !== "counter") return;
+  setEnergyHeading("counter");
   const target = element("energy-summary");
   target.replaceChildren();
   const points = counterPoints();
@@ -430,6 +468,7 @@ async function refreshEnergy(force = false) {
   }
   if (state.field !== "P" || !state.deviceId || !state.end) {
     element("energy-summary").textContent = "Select P(t)";
+    setEnergyHeading("instantaneous");
     return;
   }
   const generation = state.generation;
@@ -452,6 +491,7 @@ async function refreshEnergy(force = false) {
   }));
   if (generation !== state.generation) return;
   state.energyAt = Date.now();
+  setEnergyHeading("instantaneous");
   renderEnergy(results);
 }
 function seriesGapSeconds(series) {
@@ -477,6 +517,8 @@ export function renderPlot() {
   mode();
   const diagnostic = isDiagnosticGroup(state.group);
   const counter = isCounterGroup(state.group);
+  const kind = measurementKind();
+  const trendActive = state.layerTrend && !counter && kind !== "state";
   const incrementMode = counter && state.counterMode === "increment";
   const visible = diagnostic ? state.samples :
     state.samples.filter(s => state.visible.has(s.phase));
@@ -590,7 +632,8 @@ export function renderPlot() {
     if (state.layerTrace && displayPoints.length) {
       const geometry = stepPath(displayPoints, {x, y, gapSeconds, clamp});
       const path = node("path", {d: geometry.d,
-        class: counter && incrementMode ? "history-increment" : "history-signal-trace",
+        class: (counter && incrementMode ? "history-increment" : "history-signal-trace") +
+          (trendActive ? " is-secondary" : ""),
         stroke: COLORS[s.phase], fill: "none", "data-series": s.channel,
         "data-diagnostic": diagnosticLine ? "true" : "false",
         "data-segments": geometry.segments});
@@ -622,14 +665,16 @@ export function renderPlot() {
       }
     }
     // Derived trend: rolling mean/median over contiguous stored samples only.
-    if (state.layerTrend && !counter && storedPoints.length) {
+    if (trendActive && storedPoints.length) {
       const trend = rollingTrend(storedPoints, {windowSeconds: state.trendWindow,
         method: state.trendMethod, gapSeconds, minSamples: 3});
       if (trend.length > 1) {
-        const geometry = linePath(trend, {x, y, gapSeconds, clamp});
+        // Monotone cubic display curve through the derived values only.
+        const geometry = monotonePath(trend, {x, y, gapSeconds, clamp});
         const path = node("path", {d: geometry.d, class: "history-trend",
           stroke: COLORS[s.phase], fill: "none", "data-series": s.channel,
           "data-diagnostic": diagnosticLine ? "true" : "false",
+          "data-interpolation": "monotone",
           "data-window": state.trendWindow, "data-method": state.trendMethod});
         if (diagnosticLine) path.setAttribute("stroke-dasharray", "3 3");
         path.setAttribute("aria-label", `${s.phase} derived ${state.trendMethod} trend ` +
@@ -648,10 +693,12 @@ export function renderPlot() {
         const actualY = y(point.value), py = clamp(actualY);
         const selected = sample && state.selected &&
           identity({...sample, series_id: s.channel}) === identity(state.selected);
+        const baseRadius = {l1: 2.7, l2: 3, l3: 3.5, total: 2.5}[s.phase];
         const circle = node("circle", {cx: px, cy: py,
-          r: selected ? 5 : {l1: 2.7, l2: 3, l3: 3.5, total: 2.5}[s.phase],
+          r: selected ? (trendActive ? 5.5 : 5) : trendActive ? baseRadius * .62 : baseRadius,
           fill: COLORS[s.phase],
-          opacity: sample?.capability_status === "unsupported" ? .35 : 1,
+          opacity: selected ? 1 : trendActive ? .5 :
+            sample?.capability_status === "unsupported" ? .35 : 1,
           stroke: selected ? "#edf3f8" : "none", "stroke-width": 1.4,
           "data-measurement-id": sample?.measurement_id || null,
           "data-evidence-id": sample?.evidence_id || null,
@@ -814,7 +861,7 @@ function renderDiagnosticSelection(pinned) {
 function setLayer(name, value) {
   state[name] = value;
   renderPlot();
-  if (isCounterGroup(state.group)) renderCounterSummary();
+  if (measurementKind() === "counter") renderCounterSummary();
 }
 export function setupHistory() {
   element("history-group").addEventListener("change", event =>
@@ -863,8 +910,17 @@ export function setupHistory() {
   element("history-trace").addEventListener("change", event =>
     setLayer("layerTrace", Boolean(event.target.checked)));
   element("history-layer-trend").addEventListener("change", event => {
-    setLayer("layerTrend", Boolean(event.target.checked));
+    const enabling = event.target.checked && !state.layerTrend;
+    state.layerTrend = Boolean(event.target.checked);
+    if (enabling && state.layerTrace) {
+      // One-time declutter when the trend is switched on; the operator can
+      // re-enable the step trace afterwards and that choice is respected.
+      state.layerTrace = false;
+      element("history-trace").checked = false;
+    }
     syncLayerControls();
+    renderPlot();
+    if (measurementKind() === "counter") renderCounterSummary();
   });
   element("history-trend-window").addEventListener("change", event => {
     state.trendWindow = Number(event.target.value);
@@ -876,7 +932,7 @@ export function setupHistory() {
   });
   for (const radio of document.querySelectorAll("[name=history-counter-mode]"))
     radio.addEventListener("change", event => {
-      if (!event.target.checked) return;
+      if (!event.target.checked || measurementKind() !== "counter") return;
       state.counterMode = event.target.value;
       renderPlot();
       renderCounterSummary();

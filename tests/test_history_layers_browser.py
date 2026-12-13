@@ -34,6 +34,8 @@ class HistoryTransport:
             words[:4] = [0xFFFF] * 4
             words[4] = 5000
             words[5] = self.value
+            words[8] = self.value               # PCC total active power (0x0488)
+            words[9] = 20 + self.value // 100   # PCC total reactive power (0x0489)
             words[13] = 2300
             words[14] = 100
             words[15] = self.value
@@ -278,6 +280,12 @@ def test_history_browser_gap_breaks_trace_and_trend(history_service):
         open_history(page, history_service)
         page.locator("#history-layer-trend").check()
         page.wait_for_timeout(300)
+        # Enabling the trend declutters by disabling the trace once; the
+        # operator may re-enable it, and that choice must be respected.
+        assert not page.locator("#history-trace").is_checked()
+        page.locator("#history-trace").check()
+        page.wait_for_timeout(200)
+        assert page.locator("#history-trace").is_checked()
         trace = page.locator(".history-signal-trace").first
         assert int(trace.get_attribute("data-segments")) >= 2
         assert page.locator(".history-gap").count() >= 1
@@ -418,5 +426,178 @@ def test_history_browser_degrades_when_diagnostic_history_is_unavailable(history
         select_group(page, "ac")
         page.wait_for_timeout(800)
         assert page.locator("#history-plot circle").count() > 0
+        page.close()
+        browser.close()
+
+
+def test_history_browser_operator_configuration_keeps_energy_integration(history_service):
+    """The operator's AC/PCC/P/Total/10-minute view must show integrated energy."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1665, "height": 895})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        open_history(page, history_service)
+        page.locator("#history-location").select_option("pcc")
+        page.locator("#history-window").select_option("600")
+        page.locator("#history-plot circle").first.wait_for(timeout=15000)
+        page.wait_for_timeout(800)
+        assert page.locator("#history-controls").get_attribute(
+            "data-measurement-kind") == "instantaneous"
+        assert not page.locator("#history-counter").is_visible()
+        energy = page.locator("#energy-summary").inner_text()
+        for header in ("Series", "E+ (Wh)", "E− (Wh)", "Net (Wh)", "Coverage"):
+            assert header in energy, (header, energy)
+        assert "Resets" not in energy and "Device-reported" not in energy
+        assert "First / last stored" not in energy
+        assert "Energy over selected time range" in page.locator(
+            "#energy-meta .energy-heading strong").inner_text()
+        before = energy
+        # Enabling the derived trend must not change the energy integration.
+        page.locator("#history-layer-trend").check()
+        page.wait_for_timeout(800)
+        after = page.locator("#energy-summary").inner_text()
+        assert "Series" in after and "Resets" not in after and "Device-reported" not in after
+        assert after == before, (before, after)
+        # The hidden counter mode must never reinterpret instantaneous samples.
+        page.evaluate("""() => document.querySelector(
+            '[name=history-counter-mode][value=increment]').click()""")
+        page.wait_for_timeout(300)
+        guarded = page.locator("#energy-summary").inner_text()
+        assert "Resets" not in guarded and "Device-reported" not in guarded
+        assert "Series" in guarded
+        assert not errors, errors
+        page.close()
+        browser.close()
+
+
+def test_history_browser_context_controls_follow_measurement_kind(history_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1665, "height": 895})
+        open_history(page, history_service)
+        page.locator("#history-window").select_option("1800")
+        page.wait_for_timeout(400)
+        expectations = [
+            ("ac", "P", "instantaneous"),
+            ("pv", "P", "instantaneous"),
+            ("battery", "P", "instantaneous"),
+            ("bms", "SOC", "diagnostic"),
+            ("diag_internal", "LEAK", "diagnostic"),
+            ("diag_system", "INSUL", "diagnostic"),
+            ("counters", "PV_TODAY", "counter"),
+            ("internal", None, "state"),
+        ]
+        for group, field, kind in expectations:
+            page.locator("#history-group").select_option(group)
+            page.wait_for_timeout(350)
+            if field:
+                page.locator(f"#history-fields button[data-field={field}]").click()
+                page.wait_for_timeout(500)
+            assert page.locator("#history-controls").get_attribute(
+                "data-measurement-kind") == kind, (group, field)
+            counter_visible = page.locator("#history-counter").is_visible()
+            trend_visible = page.locator("#history-trend-controls").is_visible()
+            assert counter_visible == (kind == "counter"), (group, kind)
+            assert trend_visible == (kind not in ("counter", "state")), (group, kind)
+            summary = page.locator("#energy-summary").inner_text()
+            heading = page.locator("#energy-meta .energy-heading strong").inner_text()
+            if kind == "counter":
+                assert page.locator("#energy-meta").is_visible()
+                assert "Resets" in summary and "Device-reported" in summary
+                assert "Device-reported counters" in heading
+            elif kind == "instantaneous":
+                assert "Series" in summary or page.locator("#history-location").is_visible()
+                assert "Energy over selected time range" in heading
+            else:
+                assert "Resets" not in summary
+        # Repeated counter/instantaneous switching must not leak counter state.
+        for _ in range(2):
+            page.locator("#history-group").select_option("counters")
+            page.wait_for_timeout(300)
+            page.locator("#history-group").select_option("ac")
+            page.wait_for_timeout(500)
+            page.locator("#history-location").select_option("pcc")
+            page.wait_for_timeout(600)
+            assert page.locator("#history-controls").get_attribute(
+                "data-measurement-kind") == "instantaneous"
+            assert not page.locator("#history-counter").is_visible()
+            energy = page.locator("#energy-summary").inner_text()
+            assert "Resets" not in energy and "Device-reported" not in energy
+        page.close()
+        browser.close()
+
+
+def test_history_browser_trend_hierarchy_and_selected_sample(history_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1665, "height": 895})
+        open_history(page, history_service)
+        page.locator("#history-plot circle").last.click()
+        page.wait_for_timeout(200)
+        selected = page.locator("#history-plot circle[stroke='#edf3f8']")
+        assert selected.count() == 1
+        base = page.locator("#history-plot circle").first
+        base_radius = float(base.get_attribute("r"))
+        base_opacity = float(base.get_attribute("opacity"))
+        page.locator("#history-layer-trend").check()
+        page.wait_for_timeout(500)
+        assert not page.locator("#history-trace").is_checked()
+        trend = page.locator(".history-trend").first
+        assert trend.get_attribute("data-interpolation") == "monotone"
+        if history_service["layout"] == "contiguous":
+            # Three or more derived points per run use the bounded cubic curve.
+            assert "C " in trend.get_attribute("d")
+        assert float(page.locator("#history-plot circle").first.get_attribute("r")) < base_radius
+        assert float(page.locator("#history-plot circle").first.get_attribute(
+            "opacity")) < base_opacity
+        # The pinned point stays prominent while samples fade.
+        assert float(selected.get_attribute("r")) >= 5
+        assert float(selected.get_attribute("opacity")) == 1.0
+        page.locator("#history-trace").check()
+        page.wait_for_timeout(200)
+        trace = page.locator(".history-signal-trace").first
+        assert "is-secondary" in (trace.get_attribute("class") or "")
+        # Turning the trend off restores ordinary sample prominence.
+        page.locator("#history-layer-trend").uncheck()
+        page.wait_for_timeout(300)
+        assert float(page.locator("#history-plot circle").first.get_attribute("r")) == base_radius
+        assert float(page.locator("#history-plot circle").first.get_attribute(
+            "opacity")) == base_opacity
+        page.close()
+        browser.close()
+
+
+def test_history_browser_controls_are_compact_at_operator_viewport(history_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1665, "height": 895})
+        open_history(page, history_service)
+        page.locator("#history-layer-trend").check()
+        page.wait_for_timeout(400)
+        metrics = page.evaluate("""() => {
+          const controls = document.querySelector('#history-controls').getBoundingClientRect();
+          const chart = document.querySelector('#history-plot').getBoundingClientRect();
+          const panel = document.querySelector('.history-panel');
+          return {controls: controls.height, chart: chart.height,
+            panelOverflow: panel.scrollHeight > panel.clientHeight + 1,
+            pageOverflow: document.documentElement.scrollWidth >
+              document.documentElement.clientWidth + 1};
+        }""")
+        assert metrics["controls"] <= 92, metrics
+        assert metrics["chart"] >= 260, metrics
+        assert not metrics["panelOverflow"] and not metrics["pageOverflow"], metrics
+        for width, height in ((1366, 900), (1024, 900), (768, 1024)):
+            page.set_viewport_size({"width": width, "height": height})
+            page.wait_for_timeout(300)
+            assert page.evaluate("document.documentElement.scrollWidth > "
+                                 "document.documentElement.clientWidth + 1") is False, width
+            assert page.locator("#history-plot").is_visible()
+            assert page.locator("#history-samples").is_visible()
+        page.screenshot(path="/tmp/opencode/v071-history-compact-1665.png", full_page=True)
         page.close()
         browser.close()
