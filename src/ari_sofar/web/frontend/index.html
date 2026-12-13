@@ -56,17 +56,19 @@
     </div>
   </section>
   <section class="dc-grid" aria-label="DC interface measurements">
-    <article class="dc-panel"><div class="section-title"><h2>DC input</h2></div><div id="pv-measurements" class="dc-table" title="PV1 and PV2 are hardware input designations; energy source is not inferred"></div></article>
-    <article class="dc-panel"><div class="section-title"><h2>Battery</h2><span class="validation-note" title="SOFAR protocol 0x0605/0x0606: charge positive, discharge negative; consistent with stored SOC and lifetime counters; not independently meter-validated">Charge positive · documented</span></div><div id="battery-measurements" class="dc-table"></div></article>
+    <article class="dc-panel" data-workspace-panel="dc-input"><div class="section-title panel-header"><h2>DC input</h2><span class="panel-summary" data-panel-summary="dc-input" aria-live="off">—</span><button type="button" class="panel-collapse" data-workspace-toggle="dc-input" aria-expanded="true" aria-controls="workspace-panel-dc-input" aria-label="Collapse DC input" title="Collapse DC input"><span class="chevron" aria-hidden="true">▾</span></button></div><div id="pv-measurements" class="dc-table" title="PV1 and PV2 are hardware input designations; energy source is not inferred"></div></article>
+    <article class="dc-panel" data-workspace-panel="battery"><div class="section-title panel-header"><h2>Battery</h2><span class="panel-summary" data-panel-summary="battery" aria-live="off">—</span><span class="validation-note" title="SOFAR protocol 0x0605/0x0606: charge positive, discharge negative; consistent with stored SOC and lifetime counters; not independently meter-validated">Charge positive · documented</span><button type="button" class="panel-collapse" data-workspace-toggle="battery" aria-expanded="true" aria-controls="workspace-panel-battery" aria-label="Collapse Battery" title="Collapse Battery"><span class="chevron" aria-hidden="true">▾</span></button></div><div id="battery-measurements" class="dc-table"></div></article>
   </section>
-  <section class="internal-strip" aria-label="Internal inverter measurements">
-    <div class="internal-top">
+  <section class="internal-strip" data-workspace-panel="internal" aria-label="Internal inverter measurements">
+    <div class="internal-top panel-header">
       <div><span class="eyebrow">Internal</span><h2>DC bus and operating state</h2></div>
+      <span class="panel-summary" data-panel-summary="internal" aria-live="off">—</span>
       <div class="internal-actions">
         <span id="internal-freshness" class="internal-freshness">—</span>
         <button type="button" data-internal-history="BUS" title="Open exact stored DC bus history">DC bus history</button>
         <button type="button" data-internal-history="STATE" title="Open exact stored operating-state history">State history</button>
         <button type="button" data-open-device title="Open detailed internal evidence and raw words">Evidence</button>
+        <button type="button" class="panel-collapse" data-workspace-toggle="internal" aria-expanded="true" aria-controls="workspace-panel-internal" aria-label="Collapse Internal measurements" title="Collapse Internal measurements"><span class="chevron" aria-hidden="true">▾</span></button>
       </div>
     </div>
     <div class="internal-grid">
@@ -92,8 +94,8 @@
     </div>
   </section>
   <section class="science-grid">
-    <article class="science-panel quadrant-panel">
-      <div class="section-title"><h2>Four-quadrant power diagram</h2></div>
+    <article class="science-panel quadrant-panel" data-workspace-panel="quadrant">
+      <div class="section-title panel-header"><h2>Four-quadrant power diagram</h2><span class="panel-summary" data-panel-summary="quadrant" aria-live="off">—</span><button type="button" class="panel-collapse" data-workspace-toggle="quadrant" aria-expanded="true" aria-controls="workspace-panel-quadrant" aria-label="Collapse Four-quadrant power diagram" title="Collapse Four-quadrant power diagram"><span class="chevron" aria-hidden="true">▾</span></button></div>
       <div class="inline-controls"><label for="pq-location">Measurement point</label><select id="pq-location"><option value="inverter">Inverter AC</option><option value="pcc">Grid (PCC)</option></select><span>Phase</span><label><input id="show-l1" name="pq-phase" type="radio"> L1</label><label><input id="show-l2" name="pq-phase" type="radio"> L2</label><label><input id="show-l3" name="pq-phase" type="radio"> L3</label><label><input id="show-total" name="pq-phase" type="radio" checked> Total</label><span class="axis-control"><label for="pq-scale">Axis range ±</label><input id="pq-scale" type="number" min="0" step="any" placeholder="Auto" aria-label="Manual P/Q axis limit; blank for automatic"></span></div>
       <div class="quadrant-display">
         <div class="quadrant-graphic">
@@ -104,8 +106,8 @@
       </div>
       <details class="pq-evidence"><summary>Register diagnostics</summary><div id="pq-diagnostics"></div></details>
     </article>
-    <article class="science-panel history-panel">
-       <div class="section-title history-title"><h2>Measurement history</h2><strong id="history-mode">Live</strong></div>
+    <article class="science-panel history-panel" data-workspace-panel="history">
+       <div class="section-title history-title panel-header"><h2>Measurement history</h2><span class="panel-summary" data-panel-summary="history" aria-live="off">—</span><strong id="history-mode">Live</strong><button type="button" class="panel-collapse" data-workspace-toggle="history" aria-expanded="true" aria-controls="workspace-panel-history" aria-label="Collapse Measurement history" title="Collapse Measurement history"><span class="chevron" aria-hidden="true">▾</span></button></div>
        <div class="history-meta"><span>Plotted points<strong id="history-count" title="Individual stored points across all visible series, not acquisition cycles">0</strong></span><span>Latest sample (UTC)<strong id="history-last">—</strong></span><span>Display mode<strong id="history-display-mode">Samples + step trace</strong></span></div>
        <div class="history-controls" id="history-controls" data-measurement-kind="instantaneous">
          <div class="history-row">
@@ -149,7 +151,7 @@
       </div>
     </article>
   </section>
-  <footer class="footer"><strong>ARI SOFAR Monitor</strong><span id="footer-cycle">No acquisition history</span><span title="Calculated from available measurement quantities">* Calculated from available measurement quantities</span><span title="Modbus function code 03; no configuration or control requests">Read-only</span><button type="button" data-open="catalogue">Register catalogue</button><button type="button" data-open="device">Device details</button></footer>
+  <footer class="footer"><strong>ARI SOFAR Monitor</strong><span id="footer-cycle">No acquisition history</span><span title="Calculated from available measurement quantities">* Calculated from available measurement quantities</span><span class="workspace-controls" role="group" aria-label="Workspace panels"><button type="button" id="workspace-expand" title="Expand every workspace panel">Expand all</button><button type="button" id="workspace-collapse" title="Collapse every workspace panel">Collapse all</button><button type="button" id="workspace-reset" title="Restore the default expanded workspace">Reset layout</button></span><span title="Modbus function code 03; no configuration or control requests">Read-only</span><button type="button" data-open="catalogue">Register catalogue</button><button type="button" data-open="device">Device details</button></footer>
 </main>
 <aside class="drawer" data-drawer="diagnostics" hidden aria-label="Communication diagnostics"><header><span>Diagnostics</span><button data-close type="button">Close</button></header><div id="diagnostics-body" class="drawer-body"></div></aside>
 <aside class="drawer" data-drawer="raw" hidden aria-label="Raw registers"><header><span>Raw registers</span><button data-close type="button">Close</button></header><div class="drawer-controls"><label for="raw-block">Register block</label><select id="raw-block"><option value="all">All</option><option value="ac">AC</option><option value="pv">DC input</option><option value="battery">Battery</option><option value="internal">Internal</option></select><button id="copy-raw" type="button">Copy</button></div><div id="raw-body" class="drawer-body"></div></aside>

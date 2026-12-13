@@ -1,13 +1,16 @@
 import {version, registry, latest, diagnostic, catalogue} from "./api.js";
 import {renderMeasurements} from "./measurements.js";
-import {renderQuadrant} from "./quadrant.js";
+import {renderQuadrant, quadrantSummary} from "./quadrant.js";
 import {refreshHistory, resetHistory, setupHistory, state as historyState} from "./history.js";
 import {setupDrawers, updateContext, setDeviceNames} from "./drawers.js";
 import {refreshMeterSummary} from "./meter.js";
 import {renderInternal, setupInternal} from "./internal.js";
+import {setupWorkspace, updateSummaries, isPanelCollapsed,
+  onPanelExpanded} from "./workspace.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
 let selected = null, generation = 0, socket = null, snapshot = null;
+let lastStatus = null;
 let refreshTimer = null, reconnectTimer = null;
 let lastRegistryRefresh = 0;
 async function refreshRegistry() {
@@ -42,7 +45,11 @@ async function refresh(id = selected, token = generation) {
   snapshot = data;
   renderMeasurements(data, devices.get(id), status);
   renderInternal(data);
-  renderQuadrant(data);
+  lastStatus = status;
+  // A collapsed chart does no drawing work; expanding re-renders from the
+  // latest evidence. Header summaries always update from stored measurements.
+  if (!isPanelCollapsed("quadrant")) renderQuadrant(data);
+  updateSummaries({snapshot: data, status, quadrant: quadrantSummary(data)});
   const device = devices.get(id), cycle = data.cycle;
   setChip(id, status);
   text("device-name", device?.name || id);
@@ -128,9 +135,14 @@ function showError(error) {
   console.error(error);
 }
 async function init() {
+  setupWorkspace();
   setupDrawers();
   setupHistory();
   setupInternal();
+  onPanelExpanded("quadrant", () => {
+    renderQuadrant(snapshot);
+    updateSummaries({snapshot, status: lastStatus, quadrant: quadrantSummary(snapshot)});
+  });
   const consistency = document.getElementById("ac-consistency-toggle");
   consistency.addEventListener("click", () => {
     const open = consistency.getAttribute("aria-expanded") === "true";
@@ -146,7 +158,11 @@ async function init() {
     console.error(error);
   }
   for (const name of ["pq-location", "show-l1", "show-l2", "show-l3", "show-total", "pq-scale"])
-    document.getElementById(name).addEventListener("change", () => renderQuadrant(snapshot));
+    document.getElementById(name).addEventListener("change", () => {
+      if (!isPanelCollapsed("quadrant")) renderQuadrant(snapshot);
+      updateSummaries({snapshot, status: lastStatus,
+        quadrant: quadrantSummary(snapshot)});
+    });
   document.getElementById("device-select").addEventListener("change", event => select(event.target.value).catch(showError));
   const result = await registry();
   lastRegistryRefresh = Date.now();

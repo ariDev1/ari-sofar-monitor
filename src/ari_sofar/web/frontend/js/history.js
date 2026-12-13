@@ -2,8 +2,9 @@ import {series as querySeries, sample as querySample, cycle as queryCycle,
   energy as queryEnergy, diagnosticHistory as queryDiagnosticHistory,
   extendedDiagnostics as queryExtendedDiagnostics} from "./api.js";
 import {formatValue} from "./formatting.js";
-import {COLORS, FIELDS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
+import {COLORS, FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
   isCounterGroup, diagnosticField} from "./history-config.js";
+import {isPanelCollapsed, onPanelExpanded, setPanelSummary} from "./workspace.js";
 import {rollingTrend, stepPath, linePath, monotonePath,
   counterIncrements} from "./trend.js";
 
@@ -129,6 +130,14 @@ function mode() {
     !state.samples.some(s => identity(s) === identity(state.selected)) ?
     "Selected · outside time range" : value;
   element("history-pause").textContent = state.paused ? "Resume live" : "Pause";
+  const spec = specFor();
+  const group = GROUPS[state.group] || state.group;
+  const where = state.group === "ac" ?
+    (state.location === "pcc" ? " · PCC" : " · Inverter") : "";
+  const quantity = spec ? spec.label : `${state.field}(t)`;
+  const running = state.pinned ? "selected" : state.paused ? "paused" :
+    state.follow ? "live" : "historical";
+  setPanelSummary("history", `${group}${where} · ${quantity} · ${running}`);
 }
 function invalidate() {
   state.generation++;
@@ -512,9 +521,12 @@ function groupTitle() {
       state.group === "internal" ? "Internal" : "Battery"}`;
 }
 export function renderPlot() {
+  mode();
+  // Collapsed history keeps its data and selections but does no plot work;
+  // expanding re-renders from the latest stored evidence.
+  if (isPanelCollapsed("history")) return;
   const svg = element("history-plot");
   svg.replaceChildren();
-  mode();
   const diagnostic = isDiagnosticGroup(state.group);
   const counter = isCounterGroup(state.group);
   const kind = measurementKind();
@@ -943,5 +955,9 @@ export function setupHistory() {
   element("copy-sample").addEventListener("click", async () => {
     if (state.selectedEvidence)
       await navigator.clipboard.writeText(JSON.stringify(state.selectedEvidence, null, 2));
+  });
+  onPanelExpanded("history", () => {
+    renderPlot();
+    refreshEnergy(true).catch(console.error);
   });
 }

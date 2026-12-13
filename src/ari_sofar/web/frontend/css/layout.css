@@ -126,3 +126,28 @@
   .diagnostic-summary-table td, .diagnostic-summary-table th { font-size: .56rem; }
   .diagnostic-technical > summary { font-size: .55rem; }
 }
+
+/* Collapsible workspace panels (presentation only) */
+.panel-header { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.panel-header h2 { min-width: 0; }
+.panel-summary { display: none; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: .56rem var(--mono); }
+[data-workspace-panel][data-collapsed="true"] > .panel-header .panel-summary { display: block; }
+[data-workspace-panel][data-collapsed="true"] > :not(.panel-header) { display: none !important; }
+[data-workspace-panel][data-collapsed="true"] { padding-top: 2px !important; padding-bottom: 2px !important; }
+[data-workspace-panel][data-collapsed="true"] > .panel-header { border-bottom: 0; margin-bottom: 0; }
+[data-workspace-panel][data-collapsed="true"] .matrix-note,
+[data-workspace-panel][data-collapsed="true"] .validation-note { display: none; }
+[data-workspace-panel="history"][data-collapsed="true"] { display: block; }
+[data-workspace-panel="history"][data-collapsed="true"] #history-mode { display: none; }
+.panel-collapse { flex: 0 0 auto; width: 20px; height: 20px; padding: 0; display: inline-flex; align-items: center; justify-content: center; background: #0e141b; border: 1px solid var(--border); color: var(--muted); cursor: pointer; }
+.panel-collapse:hover { color: var(--text); border-color: #4d6274; }
+.panel-collapse:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.panel-collapse .chevron { font: .72rem/1 var(--mono); transition: transform .12s ease; }
+[data-workspace-panel][data-collapsed="true"] .panel-collapse .chevron { transform: rotate(-90deg); }
+.ac-matrices[data-expanded-count="1"], .ac-matrices[data-expanded-count="0"],
+.dc-grid[data-expanded-count="1"], .dc-grid[data-expanded-count="0"],
+.science-grid[data-expanded-count="1"], .science-grid[data-expanded-count="0"] { grid-template-columns: 1fr; }
+.workspace-controls { display: inline-flex; gap: 3px; align-items: center; }
+.workspace-controls button { padding: 1px 5px; font: .54rem var(--mono); color: var(--muted); background: #0e141b; border: 1px solid var(--border); cursor: pointer; }
+.workspace-controls button:hover { color: var(--text); }
+.workspace-controls button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

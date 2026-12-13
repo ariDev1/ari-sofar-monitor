@@ -1,5 +1,6 @@
 // SOFAR labels map to stable catalogue IDs, never to inferred flow directions.
 import {formatValue, signClass} from "./formatting.js";
+import {attachPanel} from "./workspace.js";
 import {AcPersistence} from "./ac-persistence.js";
 
 const acPersistence = new AcPersistence();
@@ -479,6 +480,7 @@ function buildAcWorkspace() {
     table.append(thead, tbody);
     article.append(header, table);
     host.append(article);
+    attachPanel(article, `ac-${spec.location}`, {header});
   }
   acBuilt = true;
 }

@@ -38,6 +38,22 @@ function axisLimit(peak, key, complete) {
 }
 const tick = value => Number(value.toPrecision(4)).toString();
 
+// Selected quadrant point, phase and P/Q, using the same stored channels and
+// capability rules as the plot. Used for the collapsed panel summary.
+export function quadrantSummary(snapshot) {
+  const location = document.getElementById("pq-location")?.value || "inverter";
+  const phase = ["l1", "l2", "l3", "total"].find(p =>
+    document.getElementById(`show-${p}`)?.checked) || "total";
+  const map = byName(snapshot);
+  const cap = snapshot?.ac_capability;
+  const supported = id => cap?.available ?
+    cap.registers?.find(r => r.measurement_id === id)?.supported === true : false;
+  const p = map.get(`${location}_active_power_${phase}`) || null;
+  const candidate = map.get(`${location}_reactive_power_${phase}`) || null;
+  return {location, phase, p,
+    q: candidate && supported(candidate.name) ? candidate : null};
+}
+
 export function renderQuadrant(snapshot) {
   const svg = document.getElementById("pq-plot");
   svg.replaceChildren();
