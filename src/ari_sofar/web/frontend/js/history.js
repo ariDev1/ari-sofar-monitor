@@ -82,11 +82,15 @@ export const state = {
   visible: new Set(PHASES), paused: false, follow: true, end: null,
   generation: 0, controller: null, selected: null, pinned: false, selectedEvidence: null,
   energyAt: 0, pollInterval: 1, partial: false, lastRefreshAt: 0,
+  trend: false,
 };
 function mode() {
   const value = state.pinned ? `Selected sample${state.paused ? " · Paused" : ""}` :
     state.paused ? "Paused" : state.follow ? "Live" : "Historical";
   element("history-mode").textContent = value;
+  const displayMode = element("history-display-mode");
+  if (displayMode) displayMode.textContent = state.trend ?
+    "Trend lines + samples" : "Discrete samples";
   element("inspector-state").textContent = state.pinned &&
     !state.samples.some(s => identity(s) === identity(state.selected)) ?
     "Selected · outside time range" : value;
@@ -331,7 +335,8 @@ export function renderPlot() {
       state.group === "internal" ? "Internal" : "Battery"}`;
   const diagnostic = state.group === "ac" && state.field === "P" &&
     state.samples.some(s => s.capability_status === "unsupported");
-  element("chart-scale").textContent = `${unit} · ${signed ? "Signed" : "Observed"} · Discrete samples` +
+  element("chart-scale").textContent = `${unit} · ${signed ? "Signed" : "Observed"} · ` +
+    `${state.trend ? "Trend lines + discrete samples" : "Discrete samples"}` +
     (state.partial ? " · More samples available" : "") +
     (diagnostic ? " · DIAGNOSTIC mask-unsupported phase P" : "") +
     (state.field === "PF" && values.some(v => Math.abs(v) > 1) ?
@@ -359,13 +364,31 @@ export function renderPlot() {
       svg.append(mark);
     }
     const points = (state.pages.get(s.channel) || []).sort(ordered);
+    const failureTimes = (state.failures.get(s.channel)?.markers || [])
+      .map(failure => Date.parse(failure.at));
     let previous = null;
     for (const point of points) {
       const time = Date.parse(point.response_received_at);
       const px = x(time), actualY = y(point.value), py = Math.max(49, Math.min(222, actualY));
-      if (previous && time - Date.parse(previous.response_received_at) >
-          state.pollInterval * 2000) {
-        const gap = node("line", {x1: x(Date.parse(previous.response_received_at)), x2: px,
+      const previousTime = previous ? Date.parse(previous.response_received_at) : null;
+      const timeGap = previous && time - previousTime > state.pollInterval * 2000;
+      const failureBetween = previous && failureTimes.some(at =>
+        at > previousTime && at <= time);
+      if (state.trend && previous && !timeGap && !failureBetween) {
+        const diagnosticLine = point.capability_status === "unsupported" ||
+          previous.capability_status === "unsupported";
+        const trendLine = node("line", {
+          x1: x(previousTime), y1: Math.max(49, Math.min(222, y(previous.value))),
+          x2: px, y2: py, class: "history-trend-line",
+          stroke: COLORS[s.phase], "data-series": s.channel,
+          "data-diagnostic": diagnosticLine ? "true" : "false"});
+        if (diagnosticLine) trendLine.setAttribute("stroke-dasharray", "3 3");
+        trendLine.setAttribute("aria-label",
+          `${s.phase} trend segment ${previous.response_received_at} to ${point.response_received_at}`);
+        svg.append(trendLine);
+      }
+      if (timeGap) {
+        const gap = node("line", {x1: x(previousTime), x2: px,
           y1: 229, y2: 229, class: "history-gap"});
         gap.setAttribute("aria-label", `${s.phase} missing interval ` +
           `${previous.response_received_at} to ${point.response_received_at}`);
@@ -521,6 +544,10 @@ export function setupHistory() {
   element("history-window").addEventListener("change", () => {
     state.pages = new Map(); state.energyAt = 0;
     refreshHistory(true).catch(console.error);
+  });
+  element("history-trend").addEventListener("change", event => {
+    state.trend = Boolean(event.target.checked);
+    renderPlot();
   });
   for (const name of ["history-min", "history-max"])
     element(name).addEventListener("change", renderPlot);

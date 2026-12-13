@@ -106,13 +106,14 @@
     </article>
     <article class="science-panel history-panel">
        <div class="section-title history-title"><h2>Measurement history</h2><strong id="history-mode">Live</strong></div>
-       <div class="history-meta"><span>Plotted points<strong id="history-count" title="Individual stored points across all visible series, not acquisition cycles">0</strong></span><span>Latest sample (UTC)<strong id="history-last">—</strong></span><span>Display mode<strong>Discrete samples</strong></span></div>
+       <div class="history-meta"><span>Plotted points<strong id="history-count" title="Individual stored points across all visible series, not acquisition cycles">0</strong></span><span>Latest sample (UTC)<strong id="history-last">—</strong></span><span>Display mode<strong id="history-display-mode">Discrete samples</strong></span></div>
        <div class="history-controls">
           <div class="history-control-group history-context"><select id="history-group" aria-label="History measurement group"><option value="ac">AC</option><option value="pv">DC input</option><option value="battery">Battery</option><option value="internal">Internal</option></select>
           <select id="history-location" aria-label="Measurement point"><option value="inverter">Inverter AC</option><option value="pcc">Grid (PCC)</option></select></div>
          <div id="history-fields" class="history-control-group history-field-buttons" aria-label="Electrical quantity"></div>
          <div id="history-phases" class="history-control-group history-phase-controls" aria-label="Phase visibility"></div>
           <div class="history-control-group history-time"><label for="history-window">Time range</label><select id="history-window" aria-label="History time range"><option value="30">30 s</option><option value="60">1 min</option><option value="120" selected>2 min</option><option value="300">5 min</option><option value="600">10 min</option><option value="900">15 min</option><option value="1800">30 min</option><option value="3600">60 min</option></select></div>
+          <div class="history-control-group history-trend"><label><input id="history-trend" type="checkbox" aria-label="Connect actual historical samples with trend lines"> Trend</label></div>
           <div class="history-control-group history-range"><label for="history-min">Y-axis min.</label><input id="history-min" type="number" step="any" placeholder="Auto" aria-label="Manual vertical minimum">
           <label for="history-max">Y-axis max.</label><input id="history-max" type="number" step="any" placeholder="Auto" aria-label="Manual vertical maximum"></div>
           <div class="history-control-group history-navigation"><button id="history-pause" type="button">Pause</button><button id="history-live" type="button">Resume live</button>

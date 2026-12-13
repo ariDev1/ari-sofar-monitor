@@ -53,8 +53,12 @@
 .history-field-buttons { grid-column: span 5; }
 .history-phase-controls { grid-column: span 3; }
 .history-time { grid-column: span 3; }
-.history-range { grid-column: span 5; }
+.history-trend { grid-column: span 1; }
+.history-range { grid-column: span 4; }
 .history-navigation { grid-column: span 4; justify-content: flex-end; }
+.history-trend label { display: flex; align-items: center; gap: 3px; }
+.history-trend-line { fill: none; stroke-width: 1.1; stroke-linecap: round; opacity: .78; pointer-events: none; }
+.history-trend-line[data-diagnostic=true] { stroke-dasharray: 3 3; opacity: .5; }
 .history-controls select, .history-controls button { min-height: 27px; padding: 4px 6px; background: #0e141b; font: .63rem var(--mono); }
 .history-context select { min-width: 0; max-width: 55%; }
 .history-controls input[type=number] { width: 61px; min-height: 27px; padding: 3px; background: #0e141b; color: var(--text); border: 1px solid var(--border); font: .56rem var(--mono); }
@@ -101,7 +105,7 @@
   .pq-calculations { grid-template-columns: 1fr; }
   .history-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .history-context, .history-field-buttons, .history-phase-controls,
-  .history-time, .history-range, .history-navigation { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-start; }
+  .history-time, .history-trend, .history-range, .history-navigation { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-start; }
   .history-context select { max-width: none; }
 }
 @container (max-width: 690px) {

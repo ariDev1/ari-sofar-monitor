@@ -92,6 +92,33 @@ def browser_service(tmp_path):
     loop.close()
 
 
+def test_browser_dc_meter_bars_and_trend_toggle(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1920, "height": 1080})
+        page.goto(browser_service)
+        page.locator("#history-plot circle").first.wait_for(timeout=8000)
+        assert page.locator("#pv-measurements .measurement-row.metered").count() == 7
+        assert page.locator("#battery-measurements .measurement-row.metered").count() == 3
+        assert page.locator("#battery-measurements [data-channel=battery1_current]"
+                            "[data-meter=signed]").count() == 1
+        assert page.locator("#battery-measurements [data-channel=battery1_power]"
+                            "[data-meter=signed]").count() == 1
+        assert page.locator("#pv-measurements [data-channel=calculated]"
+                            "[data-meter=unsigned]").count() == 1
+        page.locator("#history-trend").check()
+        page.wait_for_timeout(100)
+        assert page.locator(".history-trend-line").count() > 0
+        assert page.locator("#history-display-mode").inner_text() ==             "Trend lines + samples"
+        page.screenshot(path="/tmp/opencode/v063-trend-dc-bars-synthetic.png",
+                        full_page=True)
+        page.locator("#history-trend").uncheck()
+        assert page.locator(".history-trend-line").count() == 0
+        assert page.locator("#history-display-mode").inner_text() == "Discrete samples"
+        browser.close()
+
+
 def test_browser_signed_samples_drawers_device_isolation_and_pause(browser_service):
     playwright = pytest.importorskip("playwright.sync_api")
     with playwright.sync_playwright() as tool:

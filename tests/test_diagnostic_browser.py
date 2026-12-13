@@ -52,7 +52,7 @@ def build_database(path):
         cycle_id, _, _ = acquire_cycle(device, DiagnosticTransport(), catalogue, store)
         after = datetime.now(timezone.utc)
         # Move the stored cycle/block times into a short deterministic window.
-        at = start + timedelta(seconds=index * 5)
+        at = start + timedelta(seconds=index)
         with store.db:
             store.db.execute("UPDATE cycles SET started_at=?,completed_at=? WHERE cycle_id=?",
                              (at.isoformat(), at.isoformat(), cycle_id))
@@ -148,6 +148,9 @@ def test_browser_diagnostic_labor_phase_power(diagnostic_service):
         page.locator("#history-fields button[data-field=P]").click()
         page.locator("#history-plot circle").first.wait_for(timeout=8000)
         assert "DIAGNOSTIC" in page.locator("#chart-scale").inner_text()
+        page.locator("#history-trend").check()
+        page.wait_for_timeout(100)
+        assert page.locator(".history-trend-line[data-diagnostic=true]").count() > 0
         page.locator("#energy-summary table").wait_for(timeout=8000)
         energy_text = page.locator("#energy-summary").inner_text()
         assert "Total" in energy_text

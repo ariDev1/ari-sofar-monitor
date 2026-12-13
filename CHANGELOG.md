@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.3 — DC/battery animated bars and historical trend overlay
+- Reuse the existing AC bar component for PV1/PV2 voltage, current and power, total DC input power, and battery voltage/current/power, with quantity-specific scales.
+- Battery current and power are bidirectional; positive remains charging and negative discharging under the existing sign convention. The existing SOC bar is unchanged.
+- Add a compact History “Trend” toggle. It connects actual chronological samples with thin per-channel lines, leaves original sample dots visible, breaks at missing-data gaps and failed requests, and does not smooth, average or insert points.
+- Preserve sample selection, zoom, time navigation, diagnostic markings and energy calculations. Diagnostic phase-P trend segments are dashed.
+- No backend, acquisition, calculation, configuration or database changes.
+
 ## 0.6.2 — diagnostic Labor phase active-power presentation
 - Present Labor’s stored phase active-power values at `0x048F/0x049A/0x04A5` in the existing AC matrix despite their cleared capability bits, with a compact `diag` indicator and explanatory tooltip.
 - Calculate diagnostic phase PF = P/S and N = sqrt(S²−P²) from co-located U/I/P, preserving zero-S, undefined and P>S inconsistent states without clamping.

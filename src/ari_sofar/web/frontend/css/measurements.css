@@ -137,3 +137,28 @@
 .ac-table td.diagnostic strong { color: #f2bd55; }
 .ac-table td .diagnostic-badge { display: inline-block; margin-left: 3px; padding: 0 3px; border: 1px solid #8a6a2d; color: #f2bd55; font: .45rem/1.25 var(--mono); text-transform: uppercase; vertical-align: top; }
 .ac-table td.diagnostic { box-shadow: inset 0 -2px 0 #8a6a2d; }
+
+/* Reused animation component for DC input and battery rows */
+.measurement-row.metered { position: relative; padding-bottom: 5px; }
+.measurement-row .cell-meter { left: 0; right: 0; bottom: 0; }
+.measurement-row[data-meter=signed] .cell-meter::before { content: ""; position: absolute; left: 50%; bottom: 0; width: 1px; height: 4px; background: #8fa6b8; opacity: .45; }
+.measurement-row[data-meter=unsigned] .meter-level.pos,
+.measurement-row[data-meter=unsigned] .meter-trail.pos { left: 0; }
+.measurement-row[data-meter=unsigned] .meter-level.neg,
+.measurement-row[data-meter=unsigned] .meter-trail.neg,
+.measurement-row[data-meter=unsigned] .meter-peak.neg { display: none; }
+.measurement-row[data-meter-state=na] .cell-meter { display: none; }
+.measurement-row[data-phase=l1] .meter-level,
+.measurement-row[data-phase=l1] .meter-trail,
+.measurement-row[data-phase=l1] .meter-peak,
+.measurement-row[data-phase=l1] .meter-instant { background: #70d7ff; }
+.measurement-row[data-phase=l2] .meter-level,
+.measurement-row[data-phase=l2] .meter-trail,
+.measurement-row[data-phase=l2] .meter-peak,
+.measurement-row[data-phase=l2] .meter-instant { background: #76e2a0; }
+.measurement-row[data-phase=total] .meter-level,
+.measurement-row[data-phase=total] .meter-trail,
+.measurement-row[data-phase=total] .meter-peak,
+.measurement-row[data-phase=total] .meter-instant { background: #ff8bd1; }
+.measurement-row .meter-level, .measurement-row .meter-trail,
+.measurement-row .meter-peak, .measurement-row .meter-instant { background: var(--accent); }

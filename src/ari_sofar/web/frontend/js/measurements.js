@@ -12,6 +12,16 @@ const AC_METER_GROUPS = {
   inverter_apparent_power: {unit: "VA", min: 50, signed: false},
   inverter_calculated_pf: {unit: "", min: 1, signed: true, pf: true},
 };
+const DC_METER_GROUPS = Object.freeze({
+  pv_voltage: {unit: "V", min: 50, signed: false},
+  pv_current: {unit: "A", min: 0.1, signed: false},
+  pv_power: {unit: "W", min: 50, signed: false},
+  pv_total_power: {unit: "W", min: 50, signed: false},
+  battery_voltage: {unit: "V", min: 50, signed: false},
+  battery_current: {unit: "A", min: 1, signed: true},
+  battery_power: {unit: "W", min: 50, signed: true},
+});
+
 const AC_PHASES = ["l1", "l2", "l3", "total"];
 const AC_MATRICES = [
   {
@@ -75,6 +85,29 @@ function createRow(label, id) {
   element.append(name, value, unit);
   return element;
 }
+function attachMeter(row, {group, phase = "total", config}) {
+  if (row.querySelector(".cell-meter")) return null;
+  row.classList.add("metered");
+  row.dataset.phase = phase;
+  row.dataset.meter = config.signed ? "signed" : "unsigned";
+  const meter = document.createElement("span");
+  meter.className = "cell-meter";
+  meter.setAttribute("aria-hidden", "true");
+  for (const part of ["meter-track", "meter-trail pos", "meter-trail neg",
+                      "meter-level pos", "meter-level neg",
+                      "meter-peak pos", "meter-peak neg", "meter-instant"]) {
+    const span = document.createElement("span");
+    span.className = part;
+    meter.append(span);
+  }
+  row.append(meter);
+  const item = {cell: row, channel: row.dataset.channel, phase,
+                meter: true, group, config, diagnosticChannel: null,
+                row: row.dataset.channel};
+  dcMeterCells.push(item);
+  return item;
+}
+
 function setValue(element, m, channel) {
   const number = element.querySelector("strong");
   const diagnostic = Boolean(m?.diagnostic_display || m?.diagnostic_only);
@@ -340,6 +373,7 @@ export function renderBatteryInfo(target, device) {
 }
 let acBuilt = false;
 const acCells = [];
+const dcMeterCells = [];
 const acKeyCells = [];
 function buildAcWorkspace() {
   const keys = document.getElementById("ac-keys");
@@ -507,7 +541,7 @@ function applyMeter(item, view) {
 function applyAcViews(views) {
   const deviceId = acPersistence.deviceId;
   if (deviceId == null) return;
-  for (const item of acCells) {
+  for (const item of [...acCells, ...dcMeterCells]) {
     if (!item.meter) continue;
     applyMeter(item, views.get(acPersistence.key(deviceId, item.group, item.phase)));
   }
@@ -635,6 +669,30 @@ function renderAcWorkspace(snapshot, map, deviceId, stale = false, pccSource = n
   applyAcViews(views);
   scheduleAcAnimation();
 }
+function renderDcMeters(deviceId, stale = false) {
+  if (!dcMeterCells.length) return;
+  if (stale) {
+    acPersistence.markStale(performance.now());
+    applyAcViews(acPersistence.views());
+    return;
+  }
+  acPersistence.markValid(performance.now());
+  const entries = [];
+  for (const item of dcMeterCells) {
+    const raw = item.cell.dataset.numeric;
+    const value = raw === "" ? null : Number(raw);
+    entries.push({
+      group: item.group, phase: item.phase, value,
+      unit: item.config.unit, signed: item.config.signed,
+      minScale: item.config.min, pf: false,
+    });
+  }
+  const now = performance.now();
+  const views = acPersistence.update(deviceId, entries, now);
+  applyAcViews(views);
+  scheduleAcAnimation();
+}
+
 export function renderMeasurements(snapshot, device = null, status = null) {
   const map = byName(snapshot);
   const support = snapshot?.ac_capability;
@@ -660,12 +718,24 @@ export function renderMeasurements(snapshot, device = null, status = null) {
   renderAcWorkspace(snapshot, map, deviceId, stale, device?.pcc_source || null);
   const pv = document.getElementById("pv-measurements");
   if (!pv.childElementCount) {
-    for (const input of ["pv1", "pv2"])
-      pv.append(createGroup(input.toUpperCase(), [["Voltage", `${input}_voltage`],
-        ["Current", `${input}_current`], ["Power", `${input}_power`]]));
+    for (const input of ["pv1", "pv2"]) {
+      const group = createGroup(input.toUpperCase(), [["Voltage", `${input}_voltage`],
+        ["Current", `${input}_current`], ["Power", `${input}_power`]]);
+      const phase = input === "pv1" ? "l1" : "l2";
+      for (const [suffix, groupName] of [["voltage", "pv_voltage"],
+                                         ["current", "pv_current"],
+                                         ["power", "pv_power"]]) {
+        const row = group.querySelector(`[data-channel="${input}_${suffix}"]`);
+        if (row) attachMeter(row, {group: groupName, phase,
+                                   config: DC_METER_GROUPS[groupName]});
+      }
+      pv.append(group);
+    }
     const combined = createRow("Total DC input power*", "calculated");
     combined.dataset.derived = "pv";
     combined.classList.add("derived");
+    attachMeter(combined, {group: "pv_total_power",
+                           config: DC_METER_GROUPS.pv_total_power});
     pv.append(combined);
   }
   for (const row of pv.querySelectorAll("[data-channel]:not([data-derived])"))
@@ -673,6 +743,13 @@ export function renderMeasurements(snapshot, device = null, status = null) {
   const battery = document.getElementById("battery-measurements");
   if (!battery.childElementCount) {
     const electrical = createGroup("Electrical", batteryElectrical);
+    for (const [suffix, groupName] of [["voltage", "battery_voltage"],
+                                       ["current", "battery_current"],
+                                       ["power", "battery_power"]]) {
+      const row = electrical.querySelector(`[data-channel="battery1_${suffix}"]`);
+      if (row) attachMeter(row, {group: groupName,
+                                 config: DC_METER_GROUPS[groupName]});
+    }
     const capacity = createRow("Nominal capacity*", "calculated_capacity");
     capacity.dataset.derived = "capacity";
     capacity.classList.add("derived");
@@ -756,6 +833,7 @@ export function renderMeasurements(snapshot, device = null, status = null) {
   }
   setRow(pv.querySelector("[data-derived='pv']"),
           derived.pv_interface_combined_power ? {...derived.pv_interface_combined_power, semantic_status: "calculated", sign_status: "unvalidated"} : null);
+  renderDcMeters(deviceId, stale);
 }
 function createGroup(heading, definitions, calculated = false) {
   const group = document.createElement("section");
