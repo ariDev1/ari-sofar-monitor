@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.7.4 — Emonio visual-language alignment
+- Align the viewer with ARI Emonio Viewer v0.4.31 (Instrument theme): deeper
+  charcoal/green palette, Inter/JetBrains Mono type stacks, 13.12 px bold
+  tabular measurement values, 9.28 px letter-spaced labels, 8.96 px units,
+  20 px measurement rows, 29 px panel headers, 3 px panel radii and 2 px control
+  radii.
+- Consolidate the colour, typography and geometry into documented design tokens
+  in `css/base.css`; phase colours are read from the tokens by the history and
+  quadrant code.
+- Restyle AC, PCC, DC input, battery and internal readouts as instrumentation
+  tables: surface panels with row dividers, bold tabular values and consistent
+  units. The animated measurement bars keep their exact geometry, scaling,
+  signed behaviour and phase association.
+- Apply the reference panel/header, application-header, control, history-chart,
+  quadrant and drawer styling, including inset plot surfaces, plot-token grid
+  colours, 10 px axis labels, 15 px quadrant labels at 0.42 opacity and readable
+  technical evidence.
+- Preserve SOFAR phase identity colours, charge-positive battery convention,
+  signed-power colours, measurement organization, collapsible workspace,
+  information hierarchy and all technical evidence; document these intentional
+  differences from the reference.
+- Add browser acceptance for design tokens, computed typography and table
+  geometry, panel consistency, chart/quadrant styling, controls, preserved
+  animated bars, technical evidence and responsiveness at 1665×895, 1366×900,
+  1024×900, 976×1050 and 768×1024, with side-by-side screenshots against the
+  reference.
+- No acquisition, scheduler, polling, calculation, sign, energy, catalogue,
+  configuration, schema or database change.
+
 ## 0.7.3 — professional interface refinement
 - Reorganise the viewer around a three-level hierarchy: measurement workspace,
   keyboard-accessible contextual explanations, and unchanged technical evidence
