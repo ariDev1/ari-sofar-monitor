@@ -12,6 +12,11 @@ from ari_sofar.calculations import (apparent_power_va, non_active_power_var,
                                     signed_power_factor, integrate_signed_energy,
                                     total_power_difference)
 
+PHASE_ACTIVE_POWER_NAMES = {
+    "inverter_active_power_l1", "inverter_active_power_l2",
+    "inverter_active_power_l3",
+}
+
 MEASUREMENT_COLUMNS = """m.measurement_id,m.device_id,m.cycle_id,m.block_id,m.name,
  m.raw_address,m.raw_words_json,m.value,m.unit,m.decoder_version,m.semantic_status,
  m.validation_status,m.sign_status,m.catalogue_id,m.catalogue_version,
@@ -69,6 +74,14 @@ def _annotate_ac_support(db, items, all_ac=False):
         except ValueError:
             continue
         item["capability_status"] = "supported" if supported else "unsupported"
+        if not supported and item["name"] in PHASE_ACTIVE_POWER_NAMES:
+            # Diagnostic presentation is limited to phase active power. The
+            # original mask bit remains unsupported; no reactive-power register
+            # is promoted by this path.
+            item["diagnostic_display"] = True
+            item["diagnostic_reason"] = (
+                "mask_unsupported_phase_active_power; "
+                "diagnostic arithmetic only, not independently validated")
 
 
 def calculation_inputs(db, measurements):
@@ -107,6 +120,44 @@ def derived(measurements):
                 out[f"inverter_apparent_power_{phase}"] = {"value": s, "unit": "VA",
                     "assumption": "Inverter AC voltage and inverter current are co-located",
                     "sources": sources(f"ac_voltage_{phase}", f"inverter_current_{phase}")}
+                diagnostic = evidence.get(f"inverter_active_power_{phase}")
+                if (diagnostic and diagnostic.get("diagnostic_display") and
+                        diagnostic["block_id"] ==
+                        evidence[f"ac_voltage_{phase}"]["block_id"]):
+                    diagnostic_p = diagnostic["value"]
+                    diagnostic_pf = signed_power_factor(diagnostic_p, s)
+                    out[f"inverter_diagnostic_pf_{phase}"] = {
+                        "value": diagnostic_pf, "unit": "1",
+                        "outside_expected_range": (diagnostic_pf is not None and
+                                                   abs(diagnostic_pf) > 1),
+                        "diagnostic_only": True,
+                        "not_calculation_eligible": True,
+                        "capability_status": "unsupported",
+                        "basis": "diagnostic_mask_unsupported_phase_active_power",
+                        "sources": sources(f"inverter_active_power_{phase}",
+                                           f"ac_voltage_{phase}",
+                                           f"inverter_current_{phase}"),
+                        "assumption": ("Diagnostic P/S from mask-unsupported "
+                                       "phase active power and co-located U/I; "
+                                       "not physically validated"),
+                    }
+                    diagnostic_n = non_active_power_var(
+                        voltage, current, diagnostic_p,
+                        voltage_location=f"inverter {phase}",
+                        current_location=f"inverter {phase}")
+                    out[f"inverter_diagnostic_non_active_power_{phase}"] = {
+                        "value": diagnostic_n.value, "unit": "VA",
+                        "sign": "unresolved",
+                        "p_exceeds_s": diagnostic_n.p_exceeds_s,
+                        "diagnostic_only": True,
+                        "not_calculation_eligible": True,
+                        "capability_status": "unsupported",
+                        "basis": "diagnostic_mask_unsupported_phase_active_power",
+                        "sources": sources(f"inverter_active_power_{phase}",
+                                           f"ac_voltage_{phase}",
+                                           f"inverter_current_{phase}"),
+                        "assumption": diagnostic_n.assumption,
+                    }
                 if (p is not None and evidence[f"inverter_active_power_{phase}"]["block_id"] ==
                         evidence[f"ac_voltage_{phase}"]["block_id"]):
                     pf = signed_power_factor(p, s)
@@ -668,7 +719,8 @@ class EvidenceQueries:
                 ORDER BY m.measurement_id DESC LIMIT ?""",
                 (*args, limit + 1)).fetchall()
             items = [_measurement(r) for r in rows[:limit]]
-            _annotate_ac_support(db, items)
+            _annotate_ac_support(db, items,
+                                 all_ac=name in PHASE_ACTIVE_POWER_NAMES)
             items.sort(key=lambda m: (m["response_received_at"], m["measurement_id"]))
             return {"device_id": device_id, "channel": name, "samples": items,
                     "has_more": len(rows) > limit, "limit": limit,

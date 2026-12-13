@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.2 — diagnostic Labor phase active-power presentation
+- Present Labor’s stored phase active-power values at `0x048F/0x049A/0x04A5` in the existing AC matrix despite their cleared capability bits, with a compact `diag` indicator and explanatory tooltip.
+- Calculate diagnostic phase PF = P/S and N = sqrt(S²−P²) from co-located U/I/P, preserving zero-S, undefined and P>S inconsistent states without clamping.
+- Keep the original mask, raw words, timestamps and provenance intact. No unsupported reactive-power register is exposed.
+- Exclude diagnostic values from qualified aggregates, ΣP/ΔP, PF/N production calculations and energy integration; the energy endpoint returns `diagnostic_only_not_energy_eligible`.
+- Add historical diagnostic marking and regression/browser coverage for Labor-like masks; ARI supported measurements remain unchanged.
+- No register requests, acquisition changes, private configuration changes or database migration.
+
 ## 0.6.1 — measurement visibility and professional UI organization
 - Add a compact main-workspace Internal area showing DC bus voltage, operating-state code/interpretation, observation age, capability, target/freshness thresholds and latest request outcome without removing existing electrical panels.
 - Separate latest-cycle presence from independent latest-success evidence. The API now returns `acquired_latest_cycle`, `fresh_previous_observation`, `last_successful_observation`, `stale_observation`, `never_acquired`, `unsupported`, `capability_unknown` and `communication_failure` with exact timestamps, ages, latest-cycle and last-success measurements, target intervals and capability fields. Historical values are never relabelled as newly acquired.

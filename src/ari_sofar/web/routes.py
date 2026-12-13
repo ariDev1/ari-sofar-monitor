@@ -520,6 +520,24 @@ async def energy(request):
                                          ("active_power" in d.id or
                                           d.id in {"pv1_power", "pv2_power", "battery1_power"})}:
         raise web.HTTPBadRequest(text="Select an active-power channel in watts")
+    if channel.startswith("inverter_active_power_"):
+        snapshot = await _query(request, "latest", device.id)
+        ac_block = next((block for block in snapshot["blocks"]
+                         if block["name"] == "ac"), None)
+        support = ac_capability(ac_block, catalogue.definitions)
+        declared = next((row for row in support.get("registers", [])
+                         if row["measurement_id"] == channel), None)
+        if declared is not None and not declared["supported"]:
+            return web.json_response({
+                "device_id": device.id, "channel": channel,
+                "status": "diagnostic_only_not_energy_eligible",
+                "reason": ("capability mask declares this phase active-power "
+                           "channel unsupported; diagnostic presentation only"),
+                "positive_kwh": None, "negative_kwh": None, "net_kwh": None,
+                "coverage_seconds": 0, "total_seconds": None,
+                "coverage_fraction": None,
+                "assumption": "Diagnostic-only values are excluded from production "
+                              "energy integration."})
     start, end = _range(request)
     if start == end:
         raise web.HTTPBadRequest(text="Energy interval must have positive duration")

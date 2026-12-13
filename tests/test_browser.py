@@ -1180,7 +1180,7 @@ def test_browser_pcc_source_note_and_battery_direction(browser_service):
         browser.close()
 
 
-def test_browser_mask_unsupported_phase_power_stays_evidence_not_display(browser_service):
+def test_browser_unsupported_phase_power_is_diagnostic_and_q_stays_hidden(browser_service):
     playwright = pytest.importorskip("playwright.sync_api")
     with playwright.sync_playwright() as tool:
         browser = tool.chromium.launch()
@@ -1195,19 +1195,31 @@ def test_browser_mask_unsupported_phase_power_stays_evidence_not_display(browser
           const register = snapshot.ac_capability.registers.find(
             r => r.measurement_id === 'inverter_active_power_l2');
           register.supported = false;
+          const qRegister = snapshot.ac_capability.registers.find(
+            r => r.measurement_id === 'inverter_reactive_power_l2');
+          if (qRegister) qRegister.supported = false;
           renderMeasurements(snapshot);
           const cell = document.querySelector(
             'td[data-channel=inverter_active_power_l2]');
+          const qCell = document.querySelector(
+            'td[data-channel=inverter_reactive_power_l2]');
           return {
             stored: measurement.value,
             text: cell.querySelector('strong').textContent,
             available: cell.dataset.valueAvailable,
-            title: cell.querySelector('strong').title
+            diagnostic: cell.dataset.diagnostic,
+            badge: cell.querySelector('.diagnostic-badge')?.textContent,
+            title: cell.querySelector('strong').title,
+            qText: qCell?.querySelector('strong').textContent,
+            qDiagnostic: qCell?.dataset.diagnostic
           };
         }""")
-        # The decoded word is not discarded: only the matrix cell is withheld.
         assert result["stored"] is not None
-        assert result["text"] == "—"
-        assert result["available"] == "false"
-        assert "capability: unsupported" in result["title"]
+        assert result["text"] != "—"
+        assert result["available"] == "true"
+        assert result["diagnostic"] == "true"
+        assert result["badge"].lower() == "diag"
+        assert "DIAGNOSTIC ONLY" in result["title"]
+        assert result["qText"] == "—"
+        assert result["qDiagnostic"] != "true"
         browser.close()

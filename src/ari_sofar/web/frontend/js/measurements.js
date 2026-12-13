@@ -28,9 +28,12 @@ const AC_MATRICES = [
       {label: "Apparent S*", channel: p => p === "total" ? null :
         `inverter_apparent_power_${p}`, calc: true, meter: "unsigned", group: "inverter_apparent_power"},
       {label: "Nonactive N*", channel: p => p === "total" ? null :
-        `inverter_non_active_power_${p}`, calc: true},
+        `inverter_non_active_power_${p}`, diagnosticChannel: p => p === "total" ? null :
+        `inverter_diagnostic_non_active_power_${p}`, calc: true},
       {label: "Calculated PF*", channel: p => p === "total" ? null :
-        `inverter_calculated_pf_${p}`, calc: true, meter: "signed", group: "inverter_calculated_pf"},
+        `inverter_calculated_pf_${p}`, diagnosticChannel: p => p === "total" ? null :
+        `inverter_diagnostic_pf_${p}`, calc: true, meter: "signed",
+        group: "inverter_calculated_pf"},
     ],
   },
   {
@@ -74,13 +77,17 @@ function createRow(label, id) {
 }
 function setValue(element, m, channel) {
   const number = element.querySelector("strong");
+  const diagnostic = Boolean(m?.diagnostic_display || m?.diagnostic_only);
   number.textContent = m ? formatValue(m.value, channel, m.unit) : "—";
-  if (m?.capability_status === "unsupported") number.textContent = "—";
+  if (m?.capability_status === "unsupported" && !diagnostic)
+    number.textContent = "—";
   else if (m?.capability_status === "unknown") number.textContent += " ?";
   const color = signClass(m?.value, channel, m?.unit);
   number.classList.toggle("positive", color === "positive");
   number.classList.toggle("negative", color === "negative");
   const word = m?.capability_word;
+  const diagnosticNote = diagnostic ?
+    "; DIAGNOSTIC ONLY: mask-unsupported phase active power; arithmetic consistency only, not physically validated; excluded from production aggregates and energy" : "";
   number.title = m ? `${m.semantic_status}; sign: ${m.sign_status}; capability: ${m.capability_status || "unknown"}${
     word == null ? "" : `; original word 0x${word.toString(16).toUpperCase().padStart(4, "0")}`}${
     m.capability_status === "unsupported" && word ?
@@ -88,23 +95,35 @@ function setValue(element, m, channel) {
     m.response_received_at || "calculation"}${
     m.assumption ? `; ${m.assumption}` : ""}${
     m.p_exceeds_s ? "; P MAGNITUDE EXCEEDS U·I (N withheld, not clamped)" : ""}${
-    m.outside_expected_range ? "; OUTSIDE EXPECTED |PF| ≤ 1 (unchanged)" : ""}` :
+    m.outside_expected_range ? "; OUTSIDE EXPECTED |PF| ≤ 1 (unchanged)" : ""}${diagnosticNote}` :
     "No acquired measurement in latest cycle";
   const label = element.querySelector(".label");
   if (label) label.title = m?.outside_expected_range ?
     "Unexpected calculated PF magnitude; original P/S is preserved" :
+    diagnostic ?
+      "Diagnostic only: mask-unsupported phase active power; not independently validated or calculation-eligible" :
     m?.capability_status === "unsupported" ?
       "Declared unsupported by this response's capability mask; the original word remains stored" :
     channel.includes("power_factor_") && channel.endsWith("_candidate") ?
       "Candidate inverter power-factor definition; validation pending" : "";
   element.classList.toggle("unexpected", Boolean(m?.outside_expected_range));
+  element.classList.toggle("diagnostic", diagnostic);
   element.classList.toggle("provisional", Boolean(m && (
     m.semantic_status === "candidate" || m.semantic_status === "provisional" ||
-    m.capability_status === "unknown")));
+    m.capability_status === "unknown" || diagnostic)));
+  let badge = element.querySelector(".diagnostic-badge");
+  if (diagnostic && !badge) {
+    badge = document.createElement("span");
+    badge.className = "diagnostic-badge";
+    badge.textContent = "diag";
+    badge.title = "Diagnostic phase active-power presentation: mask bit is unsupported; arithmetic consistency only, not independently physically validated; excluded from qualified aggregates and energy integration.";
+    element.append(badge);
+  } else if (!diagnostic && badge) badge.remove();
   const unit = element.querySelector(".unit");
   if (unit) unit.textContent = m?.unit === "1" ? "" : m?.unit || "";
   element.classList.toggle("unavailable", !m || number.textContent === "—");
   element.dataset.valueAvailable = m && number.textContent !== "—" ? "true" : "false";
+  element.dataset.diagnostic = diagnostic ? "true" : "false";
   const numeric = m && number.textContent !== "—" ? Number(m.value) : null;
   element.dataset.numeric = numeric != null && Number.isFinite(numeric) ? String(numeric) : "";
 }
@@ -409,6 +428,8 @@ function buildAcWorkspace() {
             cell.append(meter);
           }
           acCells.push({cell, channel, phase,
+                        diagnosticChannel: row.diagnosticChannel ?
+                          row.diagnosticChannel(phase) : null,
                         meter: Boolean(row.meter && phase !== "total"),
                         group: row.group,
                         config: row.meter && phase !== "total" ? AC_METER_GROUPS[row.group] : null,
@@ -574,6 +595,13 @@ function renderAcWorkspace(snapshot, map, deviceId, stale = false, pccSource = n
       measurement = {...calculation, semantic_status: "calculated",
         sign_status: calculation.sign || "assumed co-location"};
     }
+    if ((!measurement || measurement.capability_status === "unsupported") &&
+        item.diagnosticChannel && snapshot?.derived?.[item.diagnosticChannel]) {
+      const calculation = snapshot.derived[item.diagnosticChannel];
+      measurement = {...calculation, semantic_status: "calculated",
+        sign_status: "diagnostic_mask_unsupported",
+        diagnostic_only: true};
+    }
     setValue(item.cell, measurement, item.channel);
     if (item.meter) {
       const raw = item.cell.dataset.numeric;
@@ -614,10 +642,16 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     const sameBlock = support?.available && support.block_id === measurement.block_id;
     const declared = sameBlock ? support.registers?.find(r => r.measurement_id === name) : null;
     if (declared || name.includes("_reactive_power_") ||
-        name.includes("apparent_power_total_reported") || name.includes("power_factor"))
+        name.includes("apparent_power_total_reported") || name.includes("power_factor")) {
+      const diagnostic = Boolean(declared && !declared.supported &&
+        /^inverter_active_power_l[123]$/.test(name));
       map.set(name, {...measurement, capability_status: declared ?
         (declared.supported ? "supported" : "unsupported") : "unknown",
-        capability_word: declared?.raw_word ?? null});
+        capability_word: declared?.raw_word ?? null,
+        diagnostic_display: diagnostic,
+        diagnostic_reason: diagnostic ?
+          "mask_unsupported_phase_active_power; diagnostic arithmetic only" : null});
+    }
   }
   const deviceId = device?.id || snapshot?.device_id || null;
   const stale = Boolean(status && status.fresh === false) ||

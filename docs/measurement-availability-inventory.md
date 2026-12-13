@@ -1,4 +1,4 @@
-# Measurement availability inventory (v0.6.1)
+# Measurement availability inventory (v0.6.2)
 
 Consolidated review of documented definitions, live coverage and research value.
 The machine-readable register-level matrix remains
@@ -9,7 +9,7 @@ qualified or calculation-eligible by itself.
 
 | Area | Definitions | Status | Notes |
 |---|---|---|---|
-| Inverter AC, PCC block `0x0480/62` | 52 base definitions | Live, read-verified | Signed phase/total P/Q, voltages, currents, reported S, PF candidates; mask contradictions preserved |
+| Inverter AC, PCC block `0x0480/62` | 52 base definitions | Live, read-verified | Signed phase/total P/Q, voltages, currents, reported S, PF candidates; mask contradictions preserved. Labor phase P is now displayable diagnostically when mask-unsupported, without calculation eligibility. |
 | PV input `0x0584/6` | PV1/PV2 voltage/current/power | Live | Input designations, not source identity |
 | Battery `0x0604/6` | voltage/current/power/SOC/SOH/temperature | Live | Charge-positive documented; not meter-validated |
 | Operating state `0x0404/1` | `inverter_operating_state` | Live, provisional | Code 2 documented grid-connected; other codes numeric; no transition instant inferred |

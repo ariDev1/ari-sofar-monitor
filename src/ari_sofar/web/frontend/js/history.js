@@ -266,7 +266,16 @@ async function refreshEnergy(force = false) {
   const end = state.end, start = new Date(Date.parse(end) -
     Number(element("history-window").value) * 1000).toISOString();
   const requested = state.series.filter(s => state.visible.has(s.phase) &&
-    !s.channel.includes("combined"));
+    !s.channel.includes("combined") &&
+    !(s.channel.startsWith("inverter_active_power_") &&
+      (state.pages.get(s.channel) || []).some(p =>
+        p.capability_status === "unsupported")));
+  if (!requested.length) {
+    element("energy-summary").textContent =
+      "Diagnostic phase active power is excluded from production energy integration";
+    state.energyAt = Date.now();
+    return;
+  }
   const results = await Promise.all(requested.map(async s => {
     try { return {phase: s.phase, energy: await queryEnergy(state.deviceId, s.channel, start, end)}; }
     catch (error) { return {phase: s.phase, error: error.message}; }
@@ -320,8 +329,11 @@ export function renderPlot() {
     state.group === "ac" ? state.location === "pcc" ? "Grid (PCC)" : "Inverter AC" :
       state.group === "pv" ? "DC input" :
       state.group === "internal" ? "Internal" : "Battery"}`;
+  const diagnostic = state.group === "ac" && state.field === "P" &&
+    state.samples.some(s => s.capability_status === "unsupported");
   element("chart-scale").textContent = `${unit} · ${signed ? "Signed" : "Observed"} · Discrete samples` +
     (state.partial ? " · More samples available" : "") +
+    (diagnostic ? " · DIAGNOSTIC mask-unsupported phase P" : "") +
     (state.field === "PF" && values.some(v => Math.abs(v) > 1) ?
       " · |PF| > 1 unexpected, unchanged" : "");
   const legend = element("history-legend"); legend.replaceChildren();
@@ -334,7 +346,11 @@ export function renderPlot() {
       state.group === "internal" ? "Internal" : s.phase.toUpperCase()}${s.channel.includes("calculated") ||
       s.channel.includes("combined") || s.channel === `inverter_apparent_power_${s.phase}` ||
       s.channel.includes("non_active_power") ? " *" : ""}`;
-    segment.title = `${s.channel} · ${s.channel.includes("candidate") ? "provisional definition" : "exact stored channel"}`;
+    const unsupported = (state.pages.get(s.channel) || []).some(p =>
+      p.capability_status === "unsupported");
+    segment.title = `${s.channel} · ${s.channel.includes("candidate") ? "provisional definition" :
+      "exact stored channel"}${unsupported ?
+        " · DIAGNOSTIC: mask-unsupported phase active power; not physically validated; excluded from energy integration" : ""}`;
     legend.append(segment);
     for (const failure of state.failures.get(s.channel)?.markers || []) {
       const fx = x(Date.parse(failure.at));

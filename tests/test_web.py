@@ -81,6 +81,51 @@ def test_backend_calculated_pf_preserves_unexpected_value_and_sources():
         for row in rows])
 
 
+def test_diagnostic_unsupported_phase_power_is_separate_from_qualified_calculations():
+    base = {"block_id": 7, "response_received_at": "2026-01-01T00:00:00+00:00"}
+    rows = [
+        {**base, "name": "ac_voltage_l1", "value": 230.0,
+         "measurement_id": 1, "capability_status": "supported"},
+        {**base, "name": "inverter_current_l1", "value": 2.0,
+         "measurement_id": 2, "capability_status": "supported"},
+        {**base, "name": "inverter_active_power_l1", "value": 300.0,
+         "measurement_id": 3, "capability_status": "unsupported",
+         "diagnostic_display": True},
+        {**base, "name": "inverter_reactive_power_l1", "value": 50.0,
+         "measurement_id": 4, "capability_status": "unsupported"},
+    ]
+    result = derived(rows)
+    assert "inverter_calculated_pf_l1" not in result
+    assert "inverter_non_active_power_l1" not in result
+    pf = result["inverter_diagnostic_pf_l1"]
+    n = result["inverter_diagnostic_non_active_power_l1"]
+    assert pf["diagnostic_only"] and pf["not_calculation_eligible"]
+    assert pf["capability_status"] == "unsupported"
+    assert pf["value"] == pytest.approx(300.0 / (230.0 * 2.0))
+    assert n["diagnostic_only"] and n["not_calculation_eligible"]
+    assert n["value"] == pytest.approx((460.0 ** 2 - 300.0 ** 2) ** 0.5)
+    assert n["p_exceeds_s"] is False
+    assert result["inverter_diagnostic_non_active_power_l1"]["sources"][0][
+        "measurement_id"] == 3
+
+
+def test_diagnostic_unsupported_phase_power_preserves_inconsistent_triangle():
+    base = {"block_id": 7, "response_received_at": "2026-01-01T00:00:00+00:00"}
+    result = derived([
+        {**base, "name": "ac_voltage_l1", "value": 100.0,
+         "measurement_id": 1, "capability_status": "supported"},
+        {**base, "name": "inverter_current_l1", "value": 1.0,
+         "measurement_id": 2, "capability_status": "supported"},
+        {**base, "name": "inverter_active_power_l1", "value": 200.0,
+         "measurement_id": 3, "capability_status": "unsupported",
+         "diagnostic_display": True},
+    ])
+    n = result["inverter_diagnostic_non_active_power_l1"]
+    assert n["p_exceeds_s"] is True
+    assert n["value"] is None
+    assert result["inverter_diagnostic_pf_l1"]["outside_expected_range"] is True
+
+
 def test_unsupported_phase_q_is_not_summed_or_used_for_consistency():
     rows = [{"name": f"inverter_reactive_power_{phase}", "value": 0,
              "measurement_id": index, "block_id": 7,

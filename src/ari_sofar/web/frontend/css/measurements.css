@@ -132,3 +132,8 @@
 .meter-chart-title { fill: #c8d4df; font: 10px var(--mono); }
 .meter-chart text { fill: var(--muted); font: 9px var(--mono); }
 .meter-group table, .meter-raw table, .meter-comparison table { display: block; overflow-x: auto; }
+
+/* Diagnostic-only presentation for mask-unsupported phase active power */
+.ac-table td.diagnostic strong { color: #f2bd55; }
+.ac-table td .diagnostic-badge { display: inline-block; margin-left: 3px; padding: 0 3px; border: 1px solid #8a6a2d; color: #f2bd55; font: .45rem/1.25 var(--mono); text-transform: uppercase; vertical-align: top; }
+.ac-table td.diagnostic { box-shadow: inset 0 -2px 0 #8a6a2d; }
