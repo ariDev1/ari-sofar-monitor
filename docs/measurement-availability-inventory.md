@@ -1,4 +1,4 @@
-# Measurement availability inventory (v0.6.2)
+# Measurement availability inventory (v0.6.4 development)
 
 Consolidated review of documented definitions, live coverage and research value.
 The machine-readable register-level matrix remains
@@ -59,6 +59,21 @@ an inverter PCC value.
 | CHINT direct meter registers | CHINT ZTY0.464.1002; research catalogue only | Passive path implemented; physical capture blocked by receive-only hardware, authorization and unknown serial parameters | Direct meter comparison after a separately authorized passive capture |
 | Internal mask and other auxiliary masks | V1.22/2021; read | Generic capability declarations | Explain unsupported/unknown availability, not physical values |
 | Settings/regulation/energy management registers | Reviewed auxiliary catalogue | Configuration; selector/page reads excluded | Firmware/configuration comparison only |
+
+## 3b. Extended diagnostics prepared in v0.6.4 (not physically accepted)
+
+| Area | Definitions | Capability evidence | Status |
+|---|---|---|---|
+| Inverter faults `0x0405–0x0416`, `0x0432–0x043D` | 30 U16 fault words, 480 documented bits | Mask `0x0400` not yet acquired | Catalogue/decoder/UI prepared; opt-in and disabled; V1.22 firmware applicability unverified |
+| Device energy `0x0684–0x069B` | 12 U32 counters | Mask `0x0680` read and supports all words on both current devices | Prepared; separate from sample integration; reset/rollover unresolved |
+| Internal diagnostics `0x06C4–0x06CB`, `0x06CD–0x06D0` | 12 internal values | Mask `0x06C0` supports them on both current devices | Prepared; `0x06CC` remains the existing live value |
+| BMS `0x900E–0x9015`, `0x9018–0x901B` | 12 BMS values/protection/version words | Mask `0x9000` supports the addresses | Prepared; current sign and bit meanings unresolved |
+| System `0x0417–0x0422`, `0x0426–0x042B`, `0x042C–0x0431` | 22 values | Mask `0x0400` not yet acquired | Prepared; clock does not establish timezone/reset boundary |
+| Battery limits/protocol `0x0644`/`0x0645`, `0x1046` | 3 configuration values | Masks `0x0640`/`0x1040` support them | Prepared; dynamic BMS authority unverified |
+| PCC context `0x1062`; `0x1060` conditional | 2 configuration values | `0x1062` supported; `0x1060` mask exception disabled | Prepared; `0x1069` documented but mask-unsupported and not requested |
+
+No extended diagnostic value is calculation-eligible. The plans are opt-in
+and are not active in the operational service.
 
 ## 4. Availability classification
 

@@ -1,6 +1,20 @@
 # Architecture
 
-Python 3.12 package layers are device registry (`devices`), per-device catalogue and pure decoder, read-only transport, one authoritative worker engine, SQLite evidence store, separate calculations and CLI. Transport exposes only holding-register reads and disconnect; RTU can implement the same contract later.
+Python 3.12 package layers are device registry (`devices`), per-device catalogue and pure decoder, read-only transport, one authoritative worker engine, SQLite evidence store, separate calculations and CLI.
+
+## v0.6.4 extended digital acquisition (development)
+
+v0.6.4 adds an opt-in, disabled-by-default diagnostic layer on the same
+per-device worker. It uses the immutable
+`sofar_g3_aux_122_research@0.5.0-candidate6` catalogue and a fixed reviewed
+block plan for faults, device energy counters, internal electrical diagnostics,
+BMS-origin measurements, system temperatures/runtime/clock, battery limits and
+PCC context. One block is requested after a completed essential cycle; masks
+are acquired first, unsupported runs are skipped, and work is deferred rather
+than delaying essential acquisition. Raw words are committed before decoding.
+No schema migration is required: diagnostic snapshots reuse the auxiliary
+tables with `kind=diagnostics_<plan>`. The operational service remains on the
+v0.6.3 path until physical acceptance and release approval. Transport exposes only holding-register reads and disconnect; RTU can implement the same contract later.
 
 ## v0.6.1 measurement visibility
 

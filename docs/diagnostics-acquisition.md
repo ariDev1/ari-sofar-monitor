@@ -1,0 +1,126 @@
+# Extended diagnostics acquisition (v0.6.4 development)
+
+This layer is **opt-in, read-only and disabled by default**. It extends the
+existing owning electrical worker with a small number of reviewed FC03 block
+reads after the essential AC/PV/battery cycle. It never changes the essential
+1-second plan, never writes a register, never selects a firmware page and never
+scans an address.
+
+The implementation is offline-only at this stage. Physical acceptance is a
+separate, explicitly authorized procedure.
+
+## Catalogue and request authority
+
+The definitions live in the immutable research catalogue
+`sofar_g3_aux_122_research@0.5.0-candidate6`, extending candidate5. Catalogue
+presence is **not** request authorization. The fixed `PLANS` tuple in
+`src/ari_sofar/diagnostics.py` is the reviewed allowlist; each block also
+requires a successful capability-mask response and a supported bit for every
+requested word.
+
+| Plan | Interval | Capability mask | Reviewed blocks |
+|---|---:|---|---|
+| `fault_status` | 60 s | `0x0400` | `0x0405/18`, `0x0432/12` |
+| `internal` | 60 s | `0x06C0` | `0x06C4/8`, `0x06CD/4` |
+| `energy` | 300 s | `0x0680` | `0x0684/24` |
+| `bms` | 300 s | `0x9000` | `0x900E/8`, `0x9018/4` |
+| `system` | 300 s | `0x0400` | `0x0417/1`, `0x0418/11`, `0x0426/6`, `0x042C/6` |
+| `battery_limits` | 3600 s | `0x0640` | `0x0644/2` |
+| `battery_protocol` | 3600 s | `0x1040` | `0x1046/1` |
+| `pcc_source` | 3600 s | `0x1040` | `0x1062/1`; `0x1060/1` only with a separately authorized mask exception |
+
+The existing `0x06CC` DC bus remains owned by the v0.5.0 live catalogue and is
+**not** duplicated here. `0x1069` PCC power deviation is documented in the
+catalogue but is mask-declared unsupported on both currently known devices and
+is not in any plan.
+
+## Fault decoder
+
+`src/ari_sofar/faults.py` contains the V1.22 fault map generated from the
+manufacturer workbook sheet `Fault Bit Field Description`:
+
+- 30 fault words, 480 numbered bits.
+- 355 documented names/descriptions; unlisted numbers remain unknown.
+- `CTDisconnect` is fault 45; `MeterCommFault` is fault 105.
+- BMS communication faults 157–160 and the documented grid, battery, thermal
+  and internal fault bits are included.
+- The map version is `sofar-g3-v1.22-faults/1`.
+
+The map is a documented candidate, not proof that protocol 1.08/1.36 uses the
+same numbering. Raw words are always stored before the map is applied. The UI
+distinguishes active documented bits, unknown active bits, inactive bits,
+unavailable blocks and stale snapshots. It never claims that a zero bit means
+fault-free or that a meter is healthy.
+
+## Device-reported energy
+
+The `energy` plan reads all twelve documented U32 counters at
+`0x0684–0x069B` with the documented high-word-first order and scales of
+0.01 kWh (today) and 0.1 kWh (total). This is a **separate device-reported
+layer** from the existing sample-integrated energy. It never replaces
+historical integration. Daily reset timezone, rollover and continuity remain
+unresolved.
+
+## Internal electrical diagnostics
+
+The `internal` plan covers `0x06C4–0x06CB` and `0x06CD–0x06D0`: leakage
+current, bus balance current, phase DC current/voltage components, positive
+and negative bus voltages, LLC bus voltage and buck-boost current. The existing
+`0x06CC` value is not redefined.
+
+## BMS-origin measurements
+
+The `bms` plan reads `0x900E–0x9015` and `0x9018–0x901B`: BMS remaining
+capacity, total voltage/current, average cell temperature, SOC/SOH, two
+protection words and the BMS version components. Inverter-origin battery
+measurements remain separate; neither source replaces the other. The BMS
+current sign convention and protection-bit meanings remain unresolved.
+
+`0x0667` total battery power is handled as a separate versioned signed
+interpretation (`battery-total-power/1`) of the already stored U16 raw word.
+The original raw definition is not rewritten.
+
+## System diagnostics
+
+The `system` plan reads documented subranges only: grid-connection countdown,
+ambient/heat-sink/module temperatures, generation/runtime minutes, insulation
+resistance and inverter clock components. Reserved gaps are not read. The
+clock does not establish a timezone or a daily-counter reset boundary.
+
+## Battery configuration context
+
+`0x0644`/`0x0645` are documented pack charge/discharge current limits; their
+dynamic BMS authority is unverified. `0x1046` is the inverter-held BMS
+communication protocol selection (code 11 documented as BTS 5K). These are
+configuration context, not electrical measurements.
+
+## PCC context
+
+`0x1062` is a configured CT ratio, not proof of the physical CT. `0x1060` is
+the inverter PCC sample-mode configuration; it is mask-declared unsupported on
+both known devices and remains behind an explicit reviewed exception that is
+**disabled by default**. `0x1069` is documented but mask-unsupported and is not
+requested. No CT/PT correction is applied to any inverter measurement.
+
+## Storage and scheduling
+
+No database migration is required. Diagnostic snapshots use the existing
+`auxiliary_snapshots`, `auxiliary_blocks` and `auxiliary_values` tables with
+`kind = diagnostics_<plan>`. Each multi-field block stores one JSON value with
+every field's address, word offset, raw words, scale, unit, source and semantic
+status. Raw block words are committed before decoding.
+
+The job processes one block per completed electrical cycle. It reads a mask
+first, caches it for the worker session, skips unsupported blocks and defers
+when the remaining time to the next essential start is below the conservative
+latency estimate. It never opens a second connection or overlaps requests.
+
+## Limitations
+
+- The fault map and all new measurements remain `documented_unverified`.
+- The BMS current sign, protection bits, version formatting and cell-type codes
+  remain unresolved.
+- Device-reported energy is not a validated billing or accuracy measurement.
+- Physical acceptance has not been performed.
+- The operational configuration remains disabled until acceptance and release
+  approval.

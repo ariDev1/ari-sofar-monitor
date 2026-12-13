@@ -2,10 +2,12 @@
 
 The **complete register-level matrix** is produced from 52 base live
 definitions, 53 `sofar_hyd_g3_v05` live definitions (base plus the internal DC
-bus), 63 versioned auxiliary definitions (candidate5), 13 documented `0x04B0`
+bus), 150 versioned auxiliary definitions (candidate6), 13 documented `0x04B0`
 PCC candidates and 32 research-only CHINT DTSU666 meter-side definitions. The
-separate research-only BMS candidates and the meter-side catalogue are kept out
-of any inverter request list:
+matrix separates documented, defined, scheduled, mask-gated, observed, decoded
+and displayed states; a catalogue entry alone is never reported as live
+acquisition. The separate research-only BMS candidates and the meter-side
+catalogue are kept out of any inverter request list:
 
 ```sh
 .venv/bin/python scripts/coverage_matrix.py > /tmp/ari-coverage.csv
@@ -20,22 +22,23 @@ Meter-side rows carry `not applicable; meter address space` in the mask column
 and are never part of an inverter request list. v0.6.0 implements a separate
 passive receive-only meter path for those definitions, but no physical meter
 capture has been performed and all shipped CHINT observations are synthetic.
-CSV rows marked "reviewed optional identity acquisition" are not enabled
-unless a device is explicitly assigned the reviewed candidate3 catalogue.
+CSV rows marked as metadata or diagnostic acquisition are not enabled
+unless the device explicitly assigns the reviewed catalogue and, for
+diagnostics, the separate opt-in policy is enabled after physical acceptance.
 
 | Region | Present coverage | Missing information / next step |
 |---|---|---|
 | 0x0040 protocol | Optional general mask and BCD protocol version; unknown firmware applicability | Validate on each device; do not infer transport or logger firmware. |
-| 0x0400 identity | Optional system mask, 14-character serial (stored privately), hardware and distinct communication/master/slave firmware | Manufacturer and exact model not established by these registers; do not infer from serial prefixes without independent validation. |
-| 0x0480 AC | 62-word live block; 52 live catalogue definitions overall across AC/PV/battery; per-value mask-aware derived quantities; documented `0x04B0–0x04BC` grid/CT words are inside the block | Per-phase Q/PF, PCC Q and reported S are mask-declared unsupported and return `0x0000` on both devices; only device_1 total Q is exposed. `0x04B0–0x04BC` are zero and mask-unsupported, so PCC phase voltage is unavailable. `0x1060` reports inverter sample mode 1 on ARI and 0 on Labor; both installations have an operator-confirmed CHINT DTSU666 meter, and the mode is neither presence nor communication status. No meter identity register exists. `0x04BD` is documented total PF but constant and unresolved. See [measurement-source architecture](measurement-source-architecture.md) and the [CHINT communication research](chint-communication-research.md). |
-| 0x0500 off-grid | No assigned catalogue or authorized reads | Documented candidate only; needs per-device support and review. |
-| 0x0580 PV | Live bounded 0x0584–0x0589; original responses preserved | Other PV strings and masks not acquired; no unrestricted scan. |
-| 0x0600 battery | Live bounded 0x0604–0x0609; block mask `0x0600`, cycle count `0x060A`, battery totals `0x0667–0x0669`, lifetime charge/discharge `0x0696`/`0x069A` read on both devices; charge-positive direction documented and observed | No device-reported nominal kWh, usable energy, chemistry or BMS dynamic limits; a 10.24 kWh nominal figure is a **calculated documented candidate**. Inverter-held configuration (200 Ah / 450 V) contradicts the installation and is not used. See [battery and BMS coverage](battery-bms-coverage.md). |
-| 0x06C0/0x06CC internal | Reviewed v05 catalogue adds `0x06CC`; capability-gated optional acquisition is implemented and activated on both installations after integrated acceptance; mask raw block cached per worker | Bus semantics remain provisional and not calculation-eligible; no live bus value in the base catalogue; UI internal group shows stored evidence with v05 provenance |
-| 0x0680 energy/internal | Versioned auxiliary masks and guarded counters; `0x06C0` mask read on both devices | `0x06ED` rated power is mask-declared unsupported on both (no request); counters not automatically refreshed; energy origin not independently validated. |
-| 0x1000 settings | Versioned auxiliary research catalogues; `0x1060` PCC sample mode and `0x1062` CT ratio read on both devices (reviewed exception for `0x1060`); separate CHINT DTSU666 research catalogue with a passive offline path | `0x1060` is an inverter configuration, not meter presence or communication; no meter identity/status register exists. Meter-side registers are outside the inverter address space; passive capture remains physically unauthorized. |
+| 0x0400 identity/status | Optional system mask and identity fields; candidate6 adds the missing `0x0400–0x0403` mask, 30 fault words `0x0405–0x0416`/`0x0432–0x043D`, temperatures, insulation resistance, runtime and inverter clock | Fault map is V1.22 documentation with unverified firmware applicability; mask not yet physically acquired; no fault-free claim. See [diagnostics acquisition](diagnostics-acquisition.md). |
+| 0x0480 AC | 62-word live block; 52 live catalogue definitions overall across AC/PV/battery; per-value mask-aware derived quantities; documented `0x04B0–0x04BC` grid/CT words are inside the block | Per-phase Q/PF, PCC Q and reported S are mask-declared unsupported and return `0x0000` on both devices; only device_1 total Q is exposed. `0x04B0–0x04BC` are zero and mask-unsupported, so PCC phase voltage is unavailable. `0x1060` reports inverter sample mode 1 on ARI and 0 on Labor; both installations have an operator-confirmed CHINT DTSU666 meter, and the mode is neither presence nor communication status. No meter manufacturer/model/firmware/address register exists; V1.22 documents only a `MeterCommFault` fault bit and `0x1069` PCC deviation configuration. `0x04BD` is documented total PF but constant and unresolved. See [measurement-source architecture](measurement-source-architecture.md) and the [CHINT communication research](chint-communication-research.md). |
+| 0x0500 off-grid | No assigned catalogue or authorized reads | Documented candidate only; deferred in v0.6.4; needs per-device support and review. |
+| 0x0580 PV | Live bounded 0x0584–0x0589; original responses preserved | Other PV strings and masks not acquired; deferred in v0.6.4; no unrestricted scan. |
+| 0x0600 battery | Live bounded 0x0604–0x0609; block mask `0x0600`, cycle count `0x060A`, battery totals `0x0667–0x0669`, lifetime charge/discharge `0x0696`/`0x069A` read on both devices; candidate6 adds documented pack charge/discharge limits `0x0644`/`0x0645` and BMS protocol `0x1046` | No device-reported nominal kWh, usable energy, chemistry or validated BMS dynamic limits; a 10.24 kWh nominal figure is a **calculated documented candidate**. `0x0667` is retained raw and also has a separate signed candidate layer. Inverter-held configuration (200 Ah / 450 V) contradicts the installation and is not used. See [battery and BMS coverage](battery-bms-coverage.md). |
+| 0x06C0/0x06CC internal | Reviewed v05 catalogue adds `0x06CC`; capability-gated optional acquisition is implemented and activated after integrated acceptance; candidate6 prepares `0x06C4–0x06CB` and `0x06CD–0x06D0` diagnostics without duplicating `0x06CC` | Extended internal values remain provisional and not calculation-eligible; no live value is claimed until physical acceptance. |
+| 0x0680 energy/internal | Energy mask and all twelve documented counters `0x0684–0x069B` are defined in candidate6; the diagnostic plan is prepared but disabled by default | Device-reported counters remain independent of sample integration; daily reset boundaries, rollover and continuity unresolved; `0x06ED` remains mask-declared unsupported. |
+| 0x1000 settings | Versioned auxiliary research catalogues; `0x1060` PCC sample mode and `0x1062` CT ratio read once; candidate6 documents `0x1069` PCC deviation and prepares rate-limited `0x1062` acquisition; `0x1060` remains behind an explicit disabled exception | `0x1060` is inverter configuration, not meter presence or communication; `0x1069` is mask-declared unsupported and not requested; no positive meter identity/status register exists. Meter-side registers are outside the inverter address space; passive capture remains physically unauthorized. |
 | 0x1100 power management | Versioned auxiliary research catalogue and reviewed read-only investigation | No setting is written; never read page/schedule selectors. |
-| 0x9000 BTS tower | Mask, module string, version, cell type, pack layout, alarm words and online-group bitmap `0x9022` **read on both devices**; served pack `0x9044` and pack block `0x9072–0x9074` read without a selector write | Version/cell-type/alarm encodings unresolved; `0x9022` answered with a clear mask bit. Other packs and cell data need the selector write: excluded. See [battery and BMS coverage](battery-bms-coverage.md). |
+| 0x9000 BTS tower | Mask, module string, version, cell type, pack layout, alarm words and online-group bitmap `0x9022` **read on both devices**; served pack `0x9044` and pack block `0x9072–0x9074` read without a selector write; candidate6 prepares BMS real-time `0x900E–0x9015`, protection and version `0x9018–0x901B` | Version/cell-type/alarm/protection encodings and BMS current sign unresolved; `0x9022` answered with a clear mask bit. Other packs and cell data need the selector write: excluded. See [battery and BMS coverage](battery-bms-coverage.md) and [diagnostics acquisition](diagnostics-acquisition.md). |
 
 ## Battery-specific matrix (partly read-verified in v0.4.0)
 

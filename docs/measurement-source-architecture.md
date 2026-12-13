@@ -57,9 +57,15 @@ reference information, not locally acquired metadata. It means:
   inverter register map. No identity/status register is documented in the
   inspected protocols.
 
-**No meter manufacturer, model, address, firmware or communication-status
-register is documented in the inspected protocols.** Automatic meter-model
-identification is therefore **not supported** by this interface.
+**No meter manufacturer, model, address, firmware or positive communication-
+status register is documented in the inspected protocols.** Automatic
+meter-model identification is therefore **not supported** by this interface.
+The V1.22 fault table does document a `MeterCommFault` fault bit (fault 105)
+and a `CTDisconnect` bit (fault 45). v0.6.4 prepares read-only acquisition of
+the fault words, but a zero fault bit is not proof that the meter is healthy or
+that native meter registers are reachable. `0x1069` `PCCPowerDeviation` is
+documented as an inverter configuration value, but both currently known
+devices declare it unsupported, so it is not requested.
 
 ## CHINT DTSU666 meter interface
 

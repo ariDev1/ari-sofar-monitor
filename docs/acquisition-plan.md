@@ -164,3 +164,16 @@ the essential electrical and operating-state sequence only when
 `dc_bus_policy = "adaptive"` (default five-second `dc_bus_interval_s`) and the cached `0x06C0/4` mask bit 12 is set. The
 policy is disabled by default and no bus request is included in the current
 operational configuration. See [v0.5.0 acceptance](v0.5.0-acceptance.md).
+
+## v0.6.4 extended diagnostics (prepared, disabled)
+
+The opt-in `diagnostics_policy = "adaptive"` path uses candidate6 and the fixed
+`PLANS` allowlist. It reads masks first and then one block per completed
+electrical cycle for faults, energy counters, internal diagnostics, BMS
+measurements, system values, battery limits/protocol and PCC context. Suggested
+intervals are 60 s for fault/internal, 300 s for energy/BMS/system and 3600 s
+for configuration. `0x1060` remains behind a disabled explicit mask exception;
+`0x1069` is documented but mask-unsupported and not requested. No operational
+configuration is changed and physical acceptance is separate. See
+[diagnostics acquisition](diagnostics-acquisition.md) and
+[physical acceptance](v0.6.4-physical-acceptance.md).

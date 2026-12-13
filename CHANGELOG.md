@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.6.4rc1 — extended digital acquisition (unpublished release candidate)
+
+- Add an opt-in, disabled-by-default diagnostic layer on the existing
+  per-device worker using the immutable
+  `sofar_g3_aux_122_research@0.5.0-candidate6` catalogue and a fixed reviewed
+  block allowlist.
+- Prepare 30 inverter fault words (`0x0405–0x0416`, `0x0432–0x043D`) and the
+  V1.22 fault-bit map (480 bits, undefined bits explicit) with
+  `CTDisconnect`, `MeterCommFault` and BMS communication faults. A zero bit is
+  never a fault-free claim.
+- Prepare all twelve device-reported energy counters `0x0684–0x069B`,
+  independent of sample-integrated energy, with high-word-first U32 decoding
+  and unresolved reset/rollover semantics.
+- Prepare internal diagnostics `0x06C4–0x06CB`/`0x06CD–0x06D0` without
+  duplicating the existing `0x06CC` live DC bus.
+- Prepare BMS-origin `0x900E–0x9015`/`0x9018–0x901B` values, protection words
+  and version components; BMS current sign remains unresolved.
+- Prepare documented system temperatures, insulation resistance, runtime,
+  countdown and inverter-clock components, plus battery limits/protocol and
+  rate-limited PCC context. `0x1069` is documented but mask-unsupported and not
+  requested; `0x1060` remains behind a disabled explicit mask exception.
+- Store diagnostic blocks in the existing auxiliary evidence tables with no
+  schema migration; raw words are persisted before decoding and each field
+  keeps its word offset, scale, unit, source and semantic status.
+- Add `extended-diagnostics` API and Device-details/Energy-drawer presentation,
+  including active/unknown fault bits, device counters, internal diagnostics,
+  BMS-origin values and the separate signed 0x0667 candidate.
+- Correct coverage-matrix accounting and documentation that overstated meter
+  communication availability and Labor's PCC-source meaning.
+- Add synthetic regression/browser coverage and a separate bounded physical
+  acceptance tool. Physical acceptance, operational activation and the stable
+  v0.6.4 release remain pending; this is an unpublished release candidate.
+
 ## 0.6.3 — DC/battery animated bars and historical trend overlay
 - Reuse the existing AC bar component for PV1/PV2 voltage, current and power, total DC input power, and battery voltage/current/power, with quantity-specific scales.
 - Battery current and power are bidirectional; positive remains charging and negative discharging under the existing sign convention. The existing SOC bar is unchanged.

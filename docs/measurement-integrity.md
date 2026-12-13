@@ -1,5 +1,16 @@
 # Measurement integrity
 
+## v0.6.4 extended diagnostics
+
+Extended diagnostics remain a separate, opt-in evidence layer. Raw responses
+are committed before decoding. Multi-field diagnostic blocks retain each
+field's word offset, raw words, scale, unit, source and semantic status in one
+JSON value. Fault words are decoded with the V1.22 map, but unknown bits remain
+explicit and the map's firmware applicability is unverified. A zero fault bit,
+an unread block and a stale snapshot are distinct states. No diagnostic value
+is calculation-eligible or substituted for an existing live measurement.
+Device-reported energy counters never replace sample-integrated energy.
+
 ## v0.3.7 device information
 
 Discovery remains a separate opt-in auxiliary evidence layer on the owning
@@ -28,7 +39,7 @@ Display output is informational. Calculated quantities are never written over ac
 
 The v0.2.0 browser obtains its evidence from read-only SQLite queries; a WebSocket notification only tells it to fetch new persisted rows. Switching inverters clears the previous visualization context and generation-checks delayed responses. The latest live snapshot references a **completed** cycle to avoid displaying a partially acquired three-block cycle as a complete observation. Each raw word, including unknown words, remains available in the raw inspector. A point on the discrete history plot carries a persisted measurement ID, and clicking it or navigating by keyboard loads exact raw-word/decoder/timing provenance. Overlapping dots still represent separate rows. Pausing browser rendering never pauses acquisition.
 
-**Measurement-source and direction labels (v0.4.2).** PCC sample mode and CT ratio are configuration observations, not meter identity or communication status; the viewer labels ARI as power-meter-fed and Labor as having no external PCC source. Battery power/current use the documented SOFAR sign (charge positive, discharge negative); the Charging/Discharging/Idle label is presentation-only and every stored signed value remains unchanged.
+**Measurement-source and direction labels (v0.4.2, corrected v0.6.4).** PCC sample mode and CT ratio are configuration observations, not meter identity or communication status. ARI's mode selects power-meter sampling; Labor's mode 0 means the inverter is not configured to use a PCC sample source, **not** that a physical meter is absent or that no external source exists. Battery power/current use the documented SOFAR sign (charge positive, discharge negative); the Charging/Discharging/Idle label is presentation-only and every stored signed value remains unchanged.
 
 **Mathematical definitions used by the derived layer.** PF = P/S is undefined only when S = 0; at P = 0 with S > 0 it is exactly 0, not missing. Equipment-reported PF may use another sign convention and is never silently converted. Non-active power N = √(S² − P²) is an unsigned magnitude that includes distortion and is not interchangeable with signed fundamental Q. √(P² + Q²) is a **P/Q vector magnitude**; calling it total RMS apparent power requires waveform, aggregation and measurement-point assumptions. Independently reported total P, the sum of phase P, independently reported total Q, the sum of signed phase Q, the sum of phase apparent powers, total effective apparent power, the sum of phase non-active magnitudes and the P/Q vector magnitude are distinct quantities and are never interchanged. Discrepancies between them are preserved as measurement information.
 
