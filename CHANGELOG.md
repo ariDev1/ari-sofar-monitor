@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.7.0 — extended measurement history and trend redesign
+- Separate three display concepts in the Measurement history workspace:
+  authoritative **samples** (unchanged circles), an optional **step/hold signal
+  trace** (the last stored value is held until the next stored value, broken at
+  gaps) and an independent **derived trend** (trailing rolling mean, optional
+  rolling median, 5/15/30/60 s window) that is visibly heavier and labelled as
+  derived. Samples and trace default on; the trend defaults off.
+- Never smooth or connect across missing coverage: gaps break the trace and reset
+  the trend window, and a trend point requires at least three contiguous stored
+  samples. A channel without enough samples states that instead of drawing a
+  line. The previous straight-line "trend" is removed.
+- Add history for already-stored diagnostic evidence through the new
+  `diagnostic-history` API: BMS SOC/SOH/voltage/current/reported capacity/
+  temperature and battery current limits, internal leakage/balance/DC currents/
+  DC voltages/bus halves/LLC/buck-boost, system temperatures/insulation/countdown,
+  with exact raw words, addresses, scales, snapshot identity/status, catalogue
+  and decoder. Unresolved fields stay raw (`0x900E` is never shown as a
+  percentage). No new Modbus request is introduced.
+- Present device energy counters as cumulative staircase series with exact
+  markers, a derived-increment view, explicit reset/rollover and coverage-gap
+  markers, and a summary that keeps device counters distinct from
+  sample-integrated energy. Trend smoothing is disabled for counters.
+- Preserve phase colours and visibility, pinned sample inspection, exact numeric
+  evidence, keyboard navigation, pause/live and energy integration. Trace and
+  trend are SVG paths, keeping the DOM small at high point counts; a 60-minute
+  four-channel window with ~13.6 k stored markers settles in about 1.7 s and the
+  trend toggle re-renders in about 1 s.
+- Add Node-level tests for the trend/trace/geometry helpers and browser acceptance
+  for every layer combination, gap breaking, diagnostic history, counter
+  presentation, selection/keyboard behaviour and responsive layout.
+- No acquisition, catalogue, configuration or database schema change.
+
 ## 0.6.5 — diagnostic integrity and semantic investigation
 - Repair the diagnostic snapshot integrity defect that could show an empty
   fault observation: the newest snapshot per plan was selected even while it was
