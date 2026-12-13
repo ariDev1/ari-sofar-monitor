@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.6.4 — extended diagnostics physically accepted and activated
+- Publish v0.6.4 after bounded physical acceptance of the mask gating and of
+  every reviewed diagnostic plan on both installations, and after operational
+  activation of the accepted plans with `diagnostics_policy = "adaptive"` and
+  the reviewed candidate6 diagnostic catalogue. See the
+  [physical acceptance record](docs/v0.6.4-physical-acceptance-record.md).
+- Acquire on both installations: 24 of 30 documented inverter fault words
+  (`0x0405-0x0410`, `0x0432-0x043D`; `0x0411-0x0416` are mask-declared
+  unsupported), the twelve device-reported energy counters, internal electrical
+  diagnostics, BMS-origin real-time/protection/version values, the supported
+  system temperature/runtime/clock registers, battery current limits, the
+  BMS communication protocol code and the configured CT ratio. `0x1069` is not
+  requested, `0x06CC` is not duplicated, and the `0x1060` mask exception stays
+  disabled because both installations already hold a stored successful
+  observation and the configuration mask declares it unsupported.
+- Record semantic findings without promoting them: `0x0426` matches minutes
+  since midnight and the inverter clock rather than the documented
+  "generation time today"; BMS-origin voltage/SOC disagree with the inverter
+  battery interface on one installation; the `0x900E` capacity unit is
+  implausible as a percentage; BMS current sign, protection bits, version
+  formatting and cell-type codes remain unresolved. All new values stay
+  `documented_unverified`.
+- Fix two defects in the bounded acceptance tool that had prevented it from
+  issuing its first reviewed request: allowlist ranges are normalised from
+  `(name, address, count)` essential blocks to `(address, count)` intervals,
+  and evidence summaries read named SQLite rows instead of assuming a mapping.
+  Add offline regression tests for the allowlist, the range derivation and the
+  evidence summary.
+- Keep the v0.6.4rc2 Device-details rendering repair, the same request
+  allowlist, storage layout and schema (no migration), and the essential 1 Hz
+  electrical schedule. Rollback is removing the two diagnostic settings from
+  each device block and restarting the service.
+
 ## 0.6.4rc2 — Device-details tab rendering repair (unpublished release candidate)
 
 - Repair the v0.6.4rc1 regression in which only the Overview tab of Device

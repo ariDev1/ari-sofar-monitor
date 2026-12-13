@@ -127,12 +127,18 @@ availability: disabled by policy, configured but not yet observed, not acquired,
 or unavailable. Background measurement refreshes (one per completed cycle) never
 abandon an in-flight drawer render.
 
+## Physical acceptance
+
+Bounded physical acceptance of the mask gating and of every reviewed plan was
+performed on both installations on 2026-12-13 and is recorded in the
+[physical acceptance record](v0.6.4-physical-acceptance-record.md). The plans
+are activated with `diagnostics_policy = "adaptive"`; the `0x1060` mask
+exception remains disabled. Acceptance does not validate semantics: every new
+value stays `documented_unverified` until independent validation.
+
 ## Limitations
 
 - The fault map and all new measurements remain `documented_unverified`.
 - The BMS current sign, protection bits, version formatting and cell-type codes
   remain unresolved.
 - Device-reported energy is not a validated billing or accuracy measurement.
-- Physical acceptance has not been performed.
-- The operational configuration remains disabled until acceptance and release
-  approval.

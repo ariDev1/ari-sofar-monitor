@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import time
@@ -34,11 +35,22 @@ DEFAULT_JSON = Path("/tmp/opencode/ari-sofar-diagnostics-acceptance.json")
 class AllowlistTransport:
     """Refuse any request outside reviewed essential or diagnostic ranges."""
 
-    def __init__(self, inner, ranges, recorder):
+    def __init__(self, inner, ranges, recorder, on_violation=None):
+        normalized = []
+        for item in ranges:
+            try:
+                address, count = item
+            except (TypeError, ValueError) as exc:
+                # A malformed allowlist is a local programming error, never a
+                # device communication outcome.
+                raise ValueError(
+                    f"reviewed ranges must be (address, count) pairs, got {item!r}") from exc
+            normalized.append((int(address), int(count)))
         self.inner = inner
-        self.ranges = tuple(ranges)
+        self.ranges = tuple(normalized)
         self.recorder = recorder
         self.out_of_plan = []
+        self.on_violation = on_violation
 
     def _allowed(self, address, count):
         end = address + count
@@ -48,6 +60,8 @@ class AllowlistTransport:
     def read_holding_registers(self, address, count):
         if not self._allowed(address, count):
             self.out_of_plan.append((address, count))
+            if self.on_violation is not None:
+                self.on_violation(address, count)
             raise ValueError(
                 f"request outside the reviewed diagnostic plan: 0x{address:04X}/{count}")
         started = time.monotonic()
@@ -74,10 +88,15 @@ class AllowlistTransport:
 
 
 def reviewed_ranges(stage):
-    ranges = list(BLOCKS)
+    """Reviewed (address, count) intervals for the selected stage.
+
+    ``BLOCKS`` names essential blocks as ``(name, address, count)`` triples; the
+    allowlist compares intervals only, so the name is dropped here.
+    """
+    ranges = [(address, count) for _name, address, count in BLOCKS]
     if stage == "mask":
         ranges.append((0x0400, 4))
-        return tuple(ranges)
+        return tuple(dict.fromkeys(ranges))
     for plan in PLANS:
         for block in plan.blocks:
             ranges.append((block.address, block.count))
@@ -89,6 +108,40 @@ def reviewed_ranges(stage):
 
 def refused_database(path, operational):
     return Path(path).resolve() == Path(operational).resolve()
+
+
+def device_evidence(store, device_id):
+    """Per-device acceptance evidence read back from the acceptance database.
+
+    ``Store`` connections return plain tuples; name the columns explicitly so
+    the evidence summary can never silently mis-shape its own output.
+    """
+    previous = store.db.row_factory
+    store.db.row_factory = sqlite3.Row
+    try:
+        snapshots = store.db.execute(
+            "SELECT snapshot_id,kind,started_at,completed_at,discovery_status "
+            "FROM auxiliary_snapshots WHERE device_id=? ORDER BY started_at",
+            (device_id,)).fetchall()
+        blocks = store.db.execute(
+            "SELECT b.parameter_id,b.start_address,b.register_count,b.outcome,"
+            "b.error,b.raw_words_json,b.decode_outcome,b.decode_error,"
+            "b.latency_ms,b.request_started_at,b.response_received_at,"
+            "v.value_json,v.unit,v.semantic_status"
+            " FROM auxiliary_blocks b"
+            " JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id"
+            " LEFT JOIN auxiliary_values v ON v.block_id=b.block_id"
+            " WHERE s.device_id=? ORDER BY b.block_id", (device_id,)).fetchall()
+        cycles_row = store.db.execute(
+            "SELECT COUNT(*),SUM(overrun) FROM cycles WHERE device_id=?",
+            (device_id,)).fetchone()
+    finally:
+        store.db.row_factory = previous
+    return {
+        "cycles": cycles_row[0], "overruns": cycles_row[1] or 0,
+        "diagnostic_snapshots": [dict(row) for row in snapshots],
+        "diagnostic_blocks": [dict(row) for row in blocks],
+    }
 
 
 def main(argv=None):
@@ -123,6 +176,8 @@ def main(argv=None):
     diagnostic_catalogue = load_diagnostic_catalogue(
         ROOT / "registers/sofar_g3_aux_122_candidate6.toml")
     ranges = reviewed_ranges(args.stage)
+    # Fail before any socket is opened if the allowlist itself is malformed.
+    AllowlistTransport(None, ranges, [])
     results = {}
 
     def run(device):
@@ -132,36 +187,30 @@ def main(argv=None):
             metadata_catalogue=None, diagnostics_policy="adaptive",
             diagnostics_catalogue="registers/sofar_g3_aux_122_candidate6.toml")
         recorder = []
+        violations = []
         store = Store(args.database)
         plan_names = ("fault_status",) if args.stage == "mask" else None
         job = DiagnosticsJob(
             diagnostic_catalogue, plan_names=plan_names,
             mask_only=args.stage == "mask", allow_pcc_mode_exception=False)
         def factory(dev):
-            return AllowlistTransport(_transport(dev), ranges, recorder)
+            return AllowlistTransport(
+                _transport(dev), ranges, recorder,
+                on_violation=lambda address, count: violations.append((address, count)))
         try:
             run_worker(acceptance_device, factory, electrical[device.id], store,
                        cycles=cycles, diagnostics_job=job)
-            snapshot_rows = store.db.execute(
-                "SELECT snapshot_id,kind,started_at,completed_at,discovery_status "
-                "FROM auxiliary_snapshots WHERE device_id=? ORDER BY started_at",
-                (device.id,)).fetchall()
-            blocks = store.db.execute(
-                "SELECT parameter_id,start_address,register_count,outcome,error,"
-                "raw_words_json,decode_outcome FROM auxiliary_blocks b "
-                "JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id "
-                "WHERE s.device_id=? ORDER BY b.block_id", (device.id,)).fetchall()
-            cycles_row = store.db.execute(
-                "SELECT COUNT(*),SUM(overrun) FROM cycles WHERE device_id=?",
-                (device.id,)).fetchone()
             return {
                 "device_id": device.id,
-                "cycles": cycles_row[0], "overruns": cycles_row[1] or 0,
-                "diagnostic_snapshots": [dict(row) for row in snapshot_rows],
-                "diagnostic_blocks": [dict(row) for row in blocks],
+                # ``cycles`` in the evidence summary counts every stored cycle
+                # for this device in the acceptance database (cumulative when a
+                # device is re-run); the requested bound is recorded separately.
+                "cycles_requested": cycles,
+                **device_evidence(store, device.id),
                 "requests": recorder,
                 "request_count": len(recorder),
-                "out_of_plan": [],
+                "out_of_plan": [f"0x{address:04X}/{count}"
+                                for address, count in violations],
             }
         finally:
             store.close()
