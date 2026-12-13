@@ -194,6 +194,7 @@ def test_browser_auxiliary_drawers_remain_read_only_without_snapshots(browser_se
         assert page.locator("#acquisition-state").inner_text() == "Not running"
         page.locator("[data-drawer=energy-counters] [data-close]").click()
         page.locator("[data-open=device]").click()
+        page.locator("button[data-device-tab=identity]").click()
         page.locator("#device-body").get_by_text("Serial number withheld").wait_for()
         assert "SYNTHETICONLY1" not in page.locator("#device-body").inner_text()
         assert not errors

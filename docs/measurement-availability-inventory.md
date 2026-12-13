@@ -1,4 +1,4 @@
-# Measurement availability inventory (v0.6.0)
+# Measurement availability inventory (v0.6.1)
 
 Consolidated review of documented definitions, live coverage and research value.
 The machine-readable register-level matrix remains
@@ -13,7 +13,7 @@ qualified or calculation-eligible by itself.
 | PV input `0x0584/6` | PV1/PV2 voltage/current/power | Live | Input designations, not source identity |
 | Battery `0x0604/6` | voltage/current/power/SOC/SOH/temperature | Live | Charge-positive documented; not meter-validated |
 | Operating state `0x0404/1` | `inverter_operating_state` | Live, provisional | Code 2 documented grid-connected; other codes numeric; no transition instant inferred |
-| Internal DC bus `0x06CC/1` | `dc_bus_voltage` in `sofar_hyd_g3_v05` | **Active**, read-verified | Capability bit `0x06C0` bit 12 set on both installations; adaptive acquisition activated after integrated acceptance; physical semantics still provisional and not calculation-eligible |
+| Internal DC bus `0x06CC/1` | `dc_bus_voltage` in `sofar_hyd_g3_v05` | **Active**, read-verified | Capability bit `0x06C0` bit 12 set on both installations; adaptive acquisition activated after integrated acceptance; main workspace now shows the latest successful observation independently of the latest electrical cycle; physical semantics still provisional and not calculation-eligible |
 | Internal mask `0x06C0/4` | raw capability words | Read-verified | Mask `[0,504,1,65535]` observed on both; raw block preserved; not a normal measurement |
 
 The v0.5.0 activation corrected the earlier inventory statement that the internal

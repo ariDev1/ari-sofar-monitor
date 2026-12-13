@@ -36,7 +36,12 @@ function rawTable(registers) {
   table.append(head);
   for (const reg of registers) {
     const tr = document.createElement("tr");
-    for (const value of [`0x${reg.address.toString(16).toUpperCase()}`, reg.word,
+    const searchable = [`0x${reg.address.toString(16).toUpperCase().padStart(4, "0")}`, reg.address,
+      reg.word, reg.hex, reg.definition, reg.decoded_measurement_id,
+      reg.decoded_value, reg.semantic_status, reg.location]
+      .filter(value => value != null).join(" ").toLowerCase();
+    tr.dataset.search = searchable;
+    for (const value of [`0x${reg.address.toString(16).toUpperCase().padStart(4, "0")}`, reg.word,
       reg.hex, reg.signed_i16_candidate,
       reg.definition ? `${reg.definition} · ${reg.data_type} ×${reg.scale} · ${reg.location} · ` +
         `${reg.decoded_value == null ? "No decode" : `${reg.decoded_value} ${reg.decoded_unit}`} · ` +
@@ -239,45 +244,131 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     return;
   }
   if (name === "device") {
-    body(name).querySelectorAll(".current-cycle").forEach(element => element.remove());
-    body(name).querySelectorAll(".acquired-identity").forEach(element => element.remove());
-    const cycleCard = card("Latest completed cycle", {cycle_id: cycleId});
+    const host = body(name);
+    host.replaceChildren();
+    const tabDefinitions = [
+      ["overview", "Overview"], ["internal", "Internal measurements"],
+      ["battery", "Battery / BMS"], ["pcc", "PCC & meter"],
+      ["identity", "Firmware & identity"], ["raw", "Raw evidence"],
+    ];
+    const tabBar = document.createElement("div");
+    tabBar.className = "drawer-tabs";
+    tabBar.setAttribute("role", "tablist");
+    const panels = {};
+    const tabButtons = [];
+    for (const [key, title] of tabDefinitions) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = title;
+      button.dataset.deviceTab = key;
+      button.setAttribute("role", "tab");
+      button.setAttribute("aria-selected", "false");
+      tabBar.append(button);
+      tabButtons.push(button);
+      const panel = document.createElement("section");
+      panel.className = "device-panel";
+      panel.dataset.devicePanel = key;
+      panel.setAttribute("role", "tabpanel");
+      panel.hidden = key !== "overview";
+      panels[key] = panel;
+      host.append(panel);
+    }
+    host.prepend(tabBar);
+    function activateTab(key) {
+      for (const button of tabButtons) {
+        const active = button.dataset.deviceTab === key;
+        button.setAttribute("aria-selected", String(active));
+        button.classList.toggle("is-active", active);
+      }
+      for (const [panelKey, panel] of Object.entries(panels))
+        panel.hidden = panelKey !== key;
+    }
+    tabBar.addEventListener("click", event => {
+      const button = event.target.closest("[data-device-tab]");
+      if (button) activateTab(button.dataset.deviceTab);
+    });
+    activateTab("overview");
+    const cycleCard = card("Latest completed cycle", {
+      cycle_id: cycleId || "No completed cycle",
+      device_id: deviceId,
+    });
     cycleCard.classList.add("current-cycle");
-    body(name).append(cycleCard);
+    panels.overview.append(cycleCard);
+    panels.overview.append(card("Configured device · local reference", {
+      id: currentDevice?.id, name: currentDevice?.name,
+      model: currentDevice?.model, firmware: currentDevice?.firmware,
+      transport: currentDevice?.transport, address: currentDevice?.address,
+      poll_interval: currentDevice?.poll_interval,
+      catalogue: currentDevice?.catalogue,
+      configured_battery_capacity_kwh: currentDevice?.battery_capacity_kwh,
+      installation_description: currentDevice?.installation_description,
+      note: "Engineering summary first; detailed raw evidence is in the Raw evidence tab.",
+    }));
+    let snapshot = null;
     try {
-      const snapshot = await latestSnapshot(deviceId);
+      snapshot = await latestSnapshot(deviceId);
       if (version !== generation) return;
       const internal = snapshot.internal || {};
       const state = internal.state || {};
       const bus = internal.dc_bus || {};
       const stateMeasurement = state.measurement;
       const busMeasurement = bus.measurement;
-      const internalCard = card("Internal measurements · stored evidence", {
-        "Operating state": stateMeasurement ?
-          `${stateMeasurement.value} code · acquired · ${stateMeasurement.response_received_at}` :
-          "Not observed in this cycle · no last-known value shown here",
+      const observation = (item, unit) => item?.measurement == null ?
+        `${item?.status_label || "No stored observation"} · ${item?.note || ""}` :
+        `${Number(item.measurement.value.toPrecision(8))} ${unit} · ` +
+        `${item.status_label} · observed ${item.observed_at} · ` +
+        `age ${item.age_seconds == null ? "—" : `${item.age_seconds.toFixed(1)} s`} · ` +
+        `${item.in_latest_cycle ? "latest cycle" : "previous observation"}`;
+      const internalCard = card("Internal measurements · independent latest-success evidence", {
+        "Operating state": observation(state, "code"),
+        "State interpretation": state.interpretation || "No documented interpretation available",
+        "State in latest cycle": state.in_latest_cycle ? "Yes" : "No",
         "State raw words": stateMeasurement ?
-          `${JSON.stringify(stateMeasurement.raw_words)} · ${stateMeasurement.catalogue_id}/${stateMeasurement.catalogue_version} · ${stateMeasurement.decoder_version} · ${stateMeasurement.semantic_status}` :
+          `${JSON.stringify(stateMeasurement.raw_words)} · ${stateMeasurement.catalogue_id}/${stateMeasurement.catalogue_version} · ${stateMeasurement.decoder_version} · ${stateMeasurement.semantic_status}/${stateMeasurement.validation_status}` :
           "Not acquired",
-        "DC bus voltage": busMeasurement ?
-          `${Number(busMeasurement.value.toPrecision(8))} ${busMeasurement.unit} · ${busMeasurement.response_received_at}` :
-          `Not observed · ${bus.status}`,
+        "DC bus voltage": observation(bus, "V"),
+        "DC bus in latest cycle": bus.in_latest_cycle ? "Yes" : "No",
         "DC bus raw words": busMeasurement ?
-          `${JSON.stringify(busMeasurement.raw_words)} · provisional candidate` :
+          `${JSON.stringify(busMeasurement.raw_words)} · ${busMeasurement.catalogue_id}/${busMeasurement.catalogue_version} · ${busMeasurement.decoder_version} · ${busMeasurement.semantic_status}/${busMeasurement.validation_status} · ${busMeasurement.response_received_at}` :
           "Not acquired",
-        "DC bus capability": `${bus.capability || "not_acquired"}${bus.capability_supported === true ? " · bit 12 set" : ""}`,
+        "DC bus capability": `${bus.capability || "not acquired"}${bus.capability_supported === true ? " · bit 12 set" : ""}`,
         "Internal mask words": bus.mask_words ? JSON.stringify(bus.mask_words) : "Not acquired",
         "Mask observed": bus.mask_observed_at || "Not acquired",
-        "Limitation": bus.note || "State and bus are stored evidence, not independently validated physical measurements",
+        "Target intervals": `DC bus ${bus.target_interval_s ?? "—"} s · state ${state.target_interval_s ?? "—"} s`,
+        "Fresh / stale thresholds": `fresh ≤ ${bus.fresh_after_s ?? "—"} s · stale > ${bus.stale_after_s ?? "—"} s`,
+        "Latest internal request": bus.latest_block ?
+          `${bus.latest_block.outcome || "unknown"} · ${bus.latest_block.error || "no error"} · ${bus.latest_block.request_started_at || bus.latest_block.response_received_at || ""}` :
+          "No block outcome stored",
+        "Limitation": internal.note || "Internal evidence is not independently physically validated",
       });
-      internalCard.classList.add("current-cycle");
-      body(name).append(internalCard);
+      panels.internal.append(internalCard);
+      panels.overview.append(card("Internal summary · independent latest success", {
+        "DC bus voltage": observation(bus, "V"),
+        "Operating state": observation(state, "code"),
+        "DC bus capability": `${bus.capability || "not acquired"}${bus.capability_supported === true ? " · bit 12 set" : ""}`,
+        "Latest internal request": bus.latest_block ?
+          `${bus.latest_block.outcome || "unknown"}${bus.latest_block.error ? ` · ${bus.latest_block.error}` : ""}` :
+          "No internal request outcome",
+      }));
+      const internalActions = document.createElement("div");
+      internalActions.className = "drawer-controls";
+      for (const [field, title] of [["BUS", "DC bus history"], ["STATE", "State history"]]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = title;
+        button.dataset.internalHistory = field;
+        internalActions.append(button);
+      }
+      const rawButton = document.createElement("button");
+      rawButton.type = "button";
+      rawButton.textContent = "Raw internal evidence";
+      rawButton.addEventListener("click", () => activateTab("raw"));
+      internalActions.append(rawButton);
+      panels.internal.append(internalActions);
     } catch (error) {
-      const internalCard = card("Internal measurements · stored evidence", {
-        status: `Stored evidence unavailable: ${error.message}`,
-      });
-      internalCard.classList.add("current-cycle");
-      body(name).append(internalCard);
+      panels.internal.append(card("Internal measurements · stored evidence unavailable", {
+        status: error.message,
+      }));
     }
     const discovery = currentDevice?.discovery;
     const values = discovery?.values || {};
@@ -296,9 +387,8 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     acquired["Serial reference agreement"] = discovery?.serial_matches_config === null ?
       "Not compared" : discovery.serial_matches_config ? "Agrees" : "Disagrees";
     acquired["Last discovery attempt"] = discovery?.last_attempt_at || "Not attempted";
-    const observed = card("Inverter observations · awaiting independent validation", acquired);
-    observed.classList.add("acquired-identity");
-    body(name).append(observed);
+    panels.identity.append(card("Inverter observations · awaiting independent validation", acquired));
+
     const battery = {};
     for (const [key, label] of Object.entries(batteryLabels)) {
       const observation = values[key];
@@ -356,12 +446,11 @@ async function loadDrawer(name, deviceId, cycleId, version) {
           `${observation.value} ${unit} · ${observation.observed_at} · ${hexWord(observation.register)}`;
       }
     }
-    const batteryObserved = card("Battery observations · equipment-reported candidates", battery);
-    batteryObserved.classList.add("acquired-identity");
-    body(name).append(batteryObserved);
+    panels.battery.append(card("Battery observations · equipment-reported candidates", battery));
+
     const pcc = currentDevice?.pcc_source;
     if (pcc) {
-      const source = card("PCC measurement source · stored observation", {
+      panels.pcc.append(card("PCC measurement source · stored observation", {
         "Sample mode": `${pcc.mode} · ${pcc.label}`,
         "Register": `0x${pcc.register.toString(16).toUpperCase()}`,
         "Physical meter": "Not inferred from this register; operator reference separate",
@@ -370,32 +459,128 @@ async function loadDrawer(name, deviceId, cycleId, version) {
         "Observed": pcc.observed_at,
         "Snapshot": pcc.snapshot_id,
         "Limitation": pcc.note,
+      }));
+    } else {
+      panels.pcc.append(card("PCC measurement source", {
+        status: "No stored PCC source observation",
+      }));
+    }
+    const meterButton = document.createElement("button");
+    meterButton.type = "button";
+    meterButton.textContent = "Open CHINT meter evidence";
+    meterButton.addEventListener("click", () => {
+      document.querySelector('button[data-open="meter"]')?.click();
+    });
+    const meterControls = document.createElement("div");
+    meterControls.className = "drawer-controls";
+    meterControls.append(meterButton);
+    panels.pcc.append(meterControls);
+
+    try {
+      const listing = await auxiliarySnapshots(deviceId);
+      if (version !== generation) return;
+      if (!listing.snapshots.length) {
+        panels.identity.append(card("Stored identity evidence", {
+          status: "No stored auxiliary snapshots",
+        }));
+      } else {
+        const identitySnapshot = listing.snapshots.find(s => s.kind === "device_metadata") ||
+          listing.snapshots[0];
+        const latest = await auxiliarySnapshot(deviceId, identitySnapshot.snapshot_id);
+        if (version !== generation) return;
+        for (const block of latest.blocks.filter(b => /firmware|protocol_version|rated_power|hardware_version|^bms_|^battery_(cycle_count|capacity_total|soh_total|string_count)$/.test(
+          b.parameter_id))) {
+          panels.identity.append(auxEvidence(block, latest.snapshot));
+        }
+        if (latest.blocks.some(b => b.parameter_id.includes("serial"))) {
+          panels.identity.append(card("Serial number withheld", {
+            status: "A serial was read and remains in local SQLite only; this view does not render it.",
+            snapshot_id: latest.snapshot.snapshot_id,
+          }));
+        }
+      }
+    } catch (error) {
+      panels.identity.append(card("Stored identity evidence unavailable", {
+        status: error.message,
+      }));
+    }
+
+    const rawControls = document.createElement("div");
+    rawControls.className = "drawer-controls";
+    const rawFilter = document.createElement("input");
+    rawFilter.type = "search";
+    rawFilter.id = "device-raw-filter";
+    rawFilter.placeholder = "Filter address, word, hex, definition or decoded value";
+    rawFilter.setAttribute("aria-label", "Filter raw register evidence");
+    const rawOpen = document.createElement("button");
+    rawOpen.type = "button";
+    rawOpen.textContent = "Open full Raw registers drawer";
+    rawOpen.addEventListener("click", () => {
+      document.querySelector('button[data-open="raw"]')?.click();
+    });
+    rawControls.append(rawFilter, rawOpen);
+    const rawTarget = document.createElement("div");
+    const rawEmpty = document.createElement("div");
+    panels.raw.append(rawControls, rawTarget, rawEmpty);
+    const applyRawFilter = () => {
+      const query = rawFilter.value.trim().toLowerCase();
+      for (const row of rawTarget.querySelectorAll("tr[data-search]"))
+        row.hidden = Boolean(query) && !row.dataset.search.includes(query);
+      let anyVisible = false;
+      for (const details of rawTarget.querySelectorAll(".raw-evidence-block")) {
+        if (!query) {
+          details.hidden = false;
+          anyVisible = true;
+          continue;
+        }
+        const matches = [...details.querySelectorAll("tr[data-search]")]
+          .some(row => !row.hidden);
+        details.hidden = !matches;
+        if (matches) {
+          details.open = true;
+          anyVisible = true;
+        }
+      }
+      rawEmpty.replaceChildren();
+      if (query && !anyVisible) {
+        rawEmpty.append(card("No matching raw register in the latest completed cycle", {
+          filter: rawFilter.value,
+          note: "The Internal measurements tab retains the latest successful DC bus observation with its original words, exact timestamp and provenance. Use the full Raw registers drawer or earlier-cycle evidence if the block is not in this cycle.",
+        }));
+      }
+    };
+    rawFilter.addEventListener("input", applyRawFilter);
+    try {
+      const payload = await raw(deviceId, cycleId, "all");
+      if (version !== generation) return;
+      if (!payload.blocks.length) {
+        rawTarget.append(card("No stored raw blocks", {device_id: deviceId}));
+      }
+      payload.blocks.forEach((block, index) => {
+        const details = document.createElement("details");
+        details.className = "raw-evidence-block";
+        details.open = index === 0;
+        const summary = document.createElement("summary");
+        summary.textContent = `${block.name.toUpperCase()} · ${block.start_address
+          .toString(16).toUpperCase()} · ${block.register_count} register(s) · ${block.outcome}`;
+        details.append(summary);
+        details.append(card(`Block ${block.block_id} · ${block.request_started_at || ""}`, {
+          communication: block.outcome, error: block.error,
+          catalogue: `${block.catalogue_id}@${block.catalogue_version}`,
+          decoder_version: block.decoder_version,
+          request_at: block.request_started_at,
+          response_at: block.response_received_at,
+          decode_outcome: block.decode_outcome,
+          storage_outcome: block.storage_outcome,
+          storage_error: block.storage_error,
+          decode_error: block.decode_error,
+        }));
+        if (block.registers?.length) details.append(rawTable(block.registers));
+        rawTarget.append(details);
       });
-      source.classList.add("acquired-identity");
-      body(name).append(source);
-    }
-    const listing = await auxiliarySnapshots(deviceId);
-    if (version !== generation) return;
-    if (!listing.snapshots.length) {
-      return;
-    }
-    const identitySnapshot = listing.snapshots.find(s => s.kind === "device_metadata") ||
-      listing.snapshots[0];
-    const latest = await auxiliarySnapshot(deviceId, identitySnapshot.snapshot_id);
-    if (version !== generation) return;
-    for (const block of latest.blocks.filter(b => /firmware|protocol_version|rated_power|hardware_version|^bms_|^battery_(cycle_count|capacity_total|soh_total|string_count)$/.test(
-      b.parameter_id))) {
-      const section = auxEvidence(block, latest.snapshot);
-      section.classList.add("acquired-identity");
-      body(name).append(section);
-    }
-    if (latest.blocks.some(b => b.parameter_id.includes("serial"))) {
-      const withheld = card("Serial number withheld", {
-        status: "A serial was read and remains in local SQLite only; this view does not render it.",
-        snapshot_id: latest.snapshot.snapshot_id,
-      });
-      withheld.classList.add("acquired-identity");
-      body(name).append(withheld);
+      applyRawFilter();
+    } catch (error) {
+      rawTarget.append(card("Raw evidence unavailable", {status: error.message}));
     }
     return;
   }

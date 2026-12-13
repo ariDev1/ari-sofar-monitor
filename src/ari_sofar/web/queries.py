@@ -599,6 +599,24 @@ class EvidenceQueries:
             """, (device_id,)).fetchone()
             return _block(row) if row is not None else None
 
+    def latest_measurement(self, device_id, name):
+        """Latest successful persisted observation, independent of the cycle."""
+        with self.connect() as db:
+            row = db.execute(f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
+                LEFT JOIN blocks b ON b.block_id=m.block_id
+                JOIN cycles c ON c.cycle_id=m.cycle_id
+                WHERE m.device_id=? AND m.name=?
+                ORDER BY m.measurement_id DESC LIMIT 1""",
+                (device_id, name)).fetchone()
+            return _measurement(row) if row is not None else None
+
+    def latest_block(self, device_id, name):
+        """Latest request outcome for one internal block, including failures."""
+        with self.connect() as db:
+            row = db.execute("""SELECT * FROM blocks WHERE device_id=? AND name=?
+                ORDER BY block_id DESC LIMIT 1""", (device_id, name)).fetchone()
+            return _block(row) if row is not None else None
+
     def latest(self, device_id):
         with self.connect() as db:
             cycle = db.execute("""SELECT * FROM cycles WHERE device_id=? AND completed_at IS NOT NULL

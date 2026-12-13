@@ -4,6 +4,7 @@ import {renderQuadrant} from "./quadrant.js";
 import {refreshHistory, resetHistory, setupHistory, state as historyState} from "./history.js";
 import {setupDrawers, updateContext, setDeviceNames} from "./drawers.js";
 import {refreshMeterSummary} from "./meter.js";
+import {renderInternal, setupInternal} from "./internal.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
 let selected = null, generation = 0, socket = null, snapshot = null;
@@ -40,6 +41,7 @@ async function refresh(id = selected, token = generation) {
       data.cycle.started_at < snapshot.cycle.started_at) return;
   snapshot = data;
   renderMeasurements(data, devices.get(id), status);
+  renderInternal(data);
   renderQuadrant(data);
   const device = devices.get(id), cycle = data.cycle;
   setChip(id, status);
@@ -128,6 +130,7 @@ function showError(error) {
 async function init() {
   setupDrawers();
   setupHistory();
+  setupInternal();
   const consistency = document.getElementById("ac-consistency-toggle");
   consistency.addEventListener("click", () => {
     const open = consistency.getAttribute("aria-expanded") === "true";

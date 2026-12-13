@@ -97,6 +97,20 @@ function invalidate() {
   state.controller?.abort();
   state.controller = null;
 }
+export function showInternalHistory(field = "BUS") {
+  if (!state.deviceId) return;
+  const selectedField = field === "STATE" ? "STATE" : "BUS";
+  state.group = "internal";
+  state.location = "inverter";
+  state.field = selectedField;
+  element("history-group").value = "internal";
+  changeContext(() => {
+    state.group = "internal";
+    state.location = "inverter";
+    state.field = selectedField;
+  });
+}
+
 export function resetHistory(deviceId, definitions = []) {
   invalidate();
   state.deviceId = deviceId;

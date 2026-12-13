@@ -59,6 +59,38 @@
     <article class="dc-panel"><div class="section-title"><h2>DC input</h2></div><div id="pv-measurements" class="dc-table" title="PV1 and PV2 are hardware input designations; energy source is not inferred"></div></article>
     <article class="dc-panel"><div class="section-title"><h2>Battery</h2><span class="validation-note" title="SOFAR protocol 0x0605/0x0606: charge positive, discharge negative; consistent with stored SOC and lifetime counters; not independently meter-validated">Charge positive · documented</span></div><div id="battery-measurements" class="dc-table"></div></article>
   </section>
+  <section class="internal-strip" aria-label="Internal inverter measurements">
+    <div class="internal-top">
+      <div><span class="eyebrow">Internal</span><h2>DC bus and operating state</h2></div>
+      <div class="internal-actions">
+        <span id="internal-freshness" class="internal-freshness">—</span>
+        <button type="button" data-internal-history="BUS" title="Open exact stored DC bus history">DC bus history</button>
+        <button type="button" data-internal-history="STATE" title="Open exact stored operating-state history">State history</button>
+        <button type="button" data-open-device title="Open detailed internal evidence and raw words">Evidence</button>
+      </div>
+    </div>
+    <div class="internal-grid">
+      <article class="internal-card">
+        <div class="internal-label">DC bus voltage <span id="internal-bus-capability" class="internal-badge">—</span></div>
+        <div class="internal-value"><strong id="internal-bus-value">—</strong><span id="internal-bus-unit"></span></div>
+        <div id="internal-bus-status" class="internal-meta">No stored observation</div>
+        <div id="internal-bus-age" class="internal-meta">—</div>
+      </article>
+      <article class="internal-card">
+        <div class="internal-label">Operating state <span id="internal-state-capability" class="internal-badge">code</span></div>
+        <div class="internal-value"><strong id="internal-state-value">—</strong><span id="internal-state-unit"></span></div>
+        <div id="internal-state-status" class="internal-meta">No stored observation</div>
+        <div id="internal-state-age" class="internal-meta">—</div>
+        <div id="internal-state-interpretation" class="internal-meta">—</div>
+      </article>
+      <article class="internal-card">
+        <div class="internal-label">Capability and observation policy</div>
+        <div id="internal-capability" class="internal-meta">—</div>
+        <div id="internal-policy" class="internal-meta">—</div>
+        <div id="internal-block" class="internal-meta">—</div>
+      </article>
+    </div>
+  </section>
   <section class="science-grid">
     <article class="science-panel quadrant-panel">
       <div class="section-title"><h2>Four-quadrant power diagram</h2></div>

@@ -2,6 +2,17 @@
 
 Python 3.12 package layers are device registry (`devices`), per-device catalogue and pure decoder, read-only transport, one authoritative worker engine, SQLite evidence store, separate calculations and CLI. Transport exposes only holding-register reads and disconnect; RTU can implement the same contract later.
 
+## v0.6.1 measurement visibility
+
+v0.6.1 changes presentation and diagnostics only. The main workspace gains a
+compact Internal area that distinguishes latest-cycle acquisition from the
+latest successful DC-bus/state observation, reports exact age and freshness,
+and links directly to internal history. Device details is reorganized into
+Overview, Internal measurements, Battery/BMS, PCC & meter, Firmware & identity
+and Raw evidence tabs; raw register evidence remains complete and filterable.
+No register request, scheduling policy, schema, database migration, private
+configuration or calculation eligibility changes.
+
 ## v0.6.0 CHINT measurement-source integration
 
 v0.6.0 adds an independent CHINT DTSU666 measurement-source path. It parses

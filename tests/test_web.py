@@ -621,35 +621,74 @@ def test_v4_copy_migration_adds_only_indexes(tmp_path):
     migrated.close()
 
 
-def _internal_measurement(name, value, unit, raw, measurement_id=1):
+def _internal_measurement(name, value, unit, raw, measurement_id=1,
+                          cycle_id="c1",
+                          observed_at="2026-01-01T00:00:01+00:00"):
     return {"measurement_id": measurement_id, "name": name, "value": value,
-            "unit": unit, "raw_words": raw,
+            "unit": unit, "raw_words": raw, "cycle_id": cycle_id,
             "request_started_at": "2026-01-01T00:00:00+00:00",
-            "response_received_at": "2026-01-01T00:00:01+00:00",
+            "response_received_at": observed_at,
             "catalogue_id": "sofar_hyd_g3_v05", "catalogue_version": "0.5.0",
             "decoder_version": "ari-sofar-decoder/0.1.1",
             "semantic_status": "provisional", "validation_status": "provisional"}
 
 
 def test_internal_status_distinguishes_state_bus_and_capability():
+    now = datetime(2026, 1, 1, 0, 0, 2, tzinfo=timezone.utc)
     state = _internal_measurement("inverter_operating_state", 2, "code", [2], 1)
     bus = _internal_measurement("dc_bus_voltage", 684.3, "V", [6843], 2)
-    snapshot = {"measurements": [state, bus]}
+    snapshot = {"cycle": {"cycle_id": "c1"}, "measurements": [state, bus]}
     mask = {"raw_words": [0, 504, 1, 65535],
             "response_received_at": "2026-01-01T00:00:00+00:00",
             "block_id": 9}
-    result = internal_status(snapshot, mask)
-    assert result["state"]["status"] == "acquired"
+    result = internal_status(snapshot, mask, latest_state=state, latest_bus=bus,
+                             now=now, bus_target_interval_s=5,
+                             state_target_interval_s=1)
+    assert result["state"]["status"] == "acquired_latest_cycle"
+    assert result["state"]["interpretation"].startswith("grid-connected")
     assert result["state"]["measurement"]["raw_words"] == [2]
-    assert result["dc_bus"]["status"] == "acquired"
+    assert result["dc_bus"]["status"] == "acquired_latest_cycle"
     assert result["dc_bus"]["capability"] == "supported"
     assert result["dc_bus"]["mask_words"] == [0, 504, 1, 65535]
+    assert result["dc_bus"]["in_latest_cycle"] is True
+    assert result["dc_bus"]["age_seconds"] == 1.0
 
-    clear = internal_status({"measurements": [state]},
-                            {"raw_words": [0, 0, 0, 0x0FFF], "response_received_at": "t",
-                             "block_id": 10})
-    assert clear["dc_bus"]["status"] == "mask_declared_unsupported"
-    unknown = internal_status({"measurements": []}, None)
-    assert unknown["dc_bus"]["status"] == "not_acquired"
+    # Independent previous bus observation: state is in the latest cycle,
+    # bus is not, but it is still fresh for its 5 s target.
+    newer = {"cycle": {"cycle_id": "c2"}, "measurements": [state]}
+    previous = internal_status(newer, mask, latest_state=state, latest_bus=bus,
+                               now=now, bus_target_interval_s=5,
+                               state_target_interval_s=1)
+    assert previous["dc_bus"]["status"] == "fresh_previous_observation"
+    assert previous["dc_bus"]["in_latest_cycle"] is False
+    assert previous["dc_bus"]["latest_cycle_measurement"] is None
+    assert previous["dc_bus"]["measurement"]["raw_words"] == [6843]
+
+    stale = internal_status(newer, mask, latest_state=state, latest_bus=bus,
+                            now=datetime(2026, 1, 1, 0, 2, 0,
+                                         tzinfo=timezone.utc),
+                            bus_target_interval_s=5, state_target_interval_s=1)
+    assert stale["dc_bus"]["status"] == "stale_observation"
+    assert stale["dc_bus"]["freshness"] == "stale"
+
+    failed = internal_status(
+        newer, mask, latest_state=state, latest_bus=bus,
+        bus_block={"outcome": "communication_error", "error": "timeout",
+                   "request_started_at": "2026-01-01T00:00:03+00:00",
+                   "response_received_at": None, "block_id": 11},
+        now=datetime(2026, 1, 1, 0, 0, 4, tzinfo=timezone.utc),
+        bus_target_interval_s=5, state_target_interval_s=1)
+    assert failed["dc_bus"]["status"] == "communication_failure"
+    assert failed["dc_bus"]["measurement"]["raw_words"] == [6843]
+
+    clear = internal_status({"cycle": {"cycle_id": "c1"}, "measurements": [state]},
+                            {"raw_words": [0, 0, 0, 0x0FFF],
+                             "response_received_at": "t", "block_id": 10},
+                            latest_state=state, now=now)
+    assert clear["dc_bus"]["status"] == "unsupported"
+
+    unknown = internal_status({"cycle": {"cycle_id": "c1"}, "measurements": []},
+                              None, now=now)
+    assert unknown["dc_bus"]["status"] == "never_acquired"
     assert unknown["dc_bus"]["capability"] == "not_acquired"
-    assert unknown["state"]["status"] == "not_observed"
+    assert unknown["state"]["status"] == "never_acquired"

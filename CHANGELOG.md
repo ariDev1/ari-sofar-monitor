@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1 — measurement visibility and professional UI organization
+- Add a compact main-workspace Internal area showing DC bus voltage, operating-state code/interpretation, observation age, capability, target/freshness thresholds and latest request outcome without removing existing electrical panels.
+- Separate latest-cycle presence from independent latest-success evidence. The API now returns `acquired_latest_cycle`, `fresh_previous_observation`, `last_successful_observation`, `stale_observation`, `never_acquired`, `unsupported`, `capability_unknown` and `communication_failure` with exact timestamps, ages, latest-cycle and last-success measurements, target intervals and capability fields. Historical values are never relabelled as newly acquired.
+- Reorganize Device details into Overview, Internal measurements, Battery/BMS, PCC & meter, Firmware & identity and Raw evidence tabs. Add a raw-register search filter that reveals matching blocks, while preserving every original word, timestamp, catalogue/decoder identity, semantic status and acquisition outcome.
+- Add direct DC bus and operating-state history navigation plus CHINT/evidence access. CHINT remains explicitly awaiting physical capture when no real observations exist; synthetic fixtures are not inserted into the operational workspace.
+- Preserve existing calculation eligibility, provenance, acquisition scheduling, schema and visual language.
+- Verify actual operational DC-bus storage and independent presentation for both installations; regression and browser coverage updated for fresh previous, stale, missing, unsupported, device switching, raw filter and responsive layout.
+
 ## 0.6.0 — complete CHINT DTSU666 passive measurement-source integration
 - Add an independent CHINT meter evidence path: passive Modbus RTU framing, CRC-16, request/response association, exception/timeout/duplicate handling, partial/corrupt frame preservation, observation timestamps and communication diagnostics. The receiver has no transmit method; a read-only tap wrapper refuses `write()`.
 - Add a separate meter schema v1 SQLite store. Raw frames and exchanges are committed before decoding. Secondary values, fixed catalogue scales, unvalidated primary candidates, ratio status, catalogue/decoder identity, semantic/sign status and `not_calculation_eligible` policy are separate layers. Operational inverter schema v7 is not migrated.

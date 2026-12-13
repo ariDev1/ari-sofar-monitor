@@ -489,19 +489,23 @@ export async function loadMeterDrawer(deviceId) {
   const [listing, latest] = await Promise.all([meters(), meterLatestForDevice(deviceId)]);
   const meter = listing.meters.find(item => item.installation_id === deviceId);
   if (!meter) {
-    target.replaceChildren(card("No CHINT meter configured for this installation", {
+    target.replaceChildren(card("CHINT meter · awaiting physical capture", {
       device_id: deviceId,
       configured_meters: listing.meters.length,
-      note: "A meter requires an explicit persistent identity in the local meter registry. " +
-        "No meter interface is opened by this service and no value is inferred from the inverter.",
+      status: "No passive CHINT capture is configured for this installation.",
+      note: "A meter requires an explicit persistent identity in the local meter registry " +
+        "and an operator-approved receive-only capture. No synthetic meter values are " +
+        "inserted into the operational workspace; the service opens no meter interface " +
+        "and infers no value from the inverter.",
     }));
     return;
   }
   if (!latest) {
-    target.replaceChildren(card("Meter evidence database unavailable", {
+    target.replaceChildren(card("CHINT meter · awaiting physical capture", {
       meter_id: meter.meter_id,
       status: "No persisted meter observations were found.",
-      note: "Absence is not a zero measurement and does not prove physical meter absence.",
+      note: "Absence is not a zero measurement and does not prove physical meter absence. " +
+        "No synthetic values are shown in the operational workspace.",
     }));
     return;
   }
