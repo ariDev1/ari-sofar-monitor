@@ -71,13 +71,13 @@ def rows():
                     mask_for(address) if address >= 0x40 else "unknown"),
                 "implementation_status": (
                     "already implemented · live acquisition" if kind == "live"
-                    else "research only · not assigned, not read-authorized"
+                    else "passive decoder/store/API implemented · offline synthetic only"
                     if kind == "meter_research"
                     else "reviewed optional metadata acquisition" if
                     definition.id in REVIEWED_METADATA else
                     "documented candidate"),
                 "physical_read_verification": (
-                    "not read; meter-side RS485, no documented inverter forwarding"
+                    "not physically captured; isolated receive-only path prepared"
                     if kind == "meter_research" else
                     "consult per-device private evidence; not assumed"
                     if kind != "bms_research" else "not read"),

@@ -78,9 +78,11 @@ part of the live acquisition path.
 
 No documented forwarding of arbitrary CHINT register requests through the
 inverter or the SOLARMAN V5 logger was found. The inverter exposes only its
-mapped PCC values. Accessing meter registers would require a separately reviewed
-meter-side master/wiring arrangement and must not add a second active master to
-the inverter–meter bus. That work is reserved for v0.4.3.
+mapped PCC values. v0.6.0 implements a **separate passive receive-only**
+meter-side evidence path, offline-tested with synthetic fixtures. A physical
+capture still requires a separately reviewed isolated listener, exclusive bus
+ownership and operator authorization; no second active master is added. See
+[CHINT integration](chint-integration.md).
 
 ## Consequences
 

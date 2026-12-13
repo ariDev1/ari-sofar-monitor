@@ -27,3 +27,22 @@ export const auxiliaryComparison = () => get("/api/v1/auxiliary/comparison");
 export const auxiliaryCounterIncrements = (id, start, end) => get(
   `${path(id)}/auxiliary/counter-increments?${new URLSearchParams({
     start_snapshot: start, end_snapshot: end})}`);
+const meterPath = id => `/api/v1/meters/${encodeURIComponent(id)}`;
+export const meters = () => get("/api/v1/meters");
+export const meterLatest = (id, signal) => get(`${meterPath(id)}/latest`, signal);
+export const meterHistory = (id, channel, start, end, limit = 600, cursor = null, signal) => get(
+  `${meterPath(id)}/history?${new URLSearchParams({
+    channel, start, end, limit, ...(cursor ? {cursor} : {})})}`, signal);
+export const meterSessions = (id, limit = 20) => get(`${meterPath(id)}/sessions?limit=${limit}`);
+export const meterSession = (id, sessionId) => get(
+  `${meterPath(id)}/sessions/${encodeURIComponent(sessionId)}`);
+export const meterFrames = (id, sessionId, limit = 200) => get(
+  `${meterPath(id)}/frames?${new URLSearchParams({
+    limit, ...(sessionId ? {session_id: sessionId} : {})})}`);
+export const meterExchanges = (id, sessionId, limit = 200) => get(
+  `${meterPath(id)}/exchanges?${new URLSearchParams({
+    limit, ...(sessionId ? {session_id: sessionId} : {})})}`);
+export const meterCatalogue = (id) => get(`${meterPath(id)}/catalogue`);
+export const meterComparison = (id, start, end, tolerance = 2) => get(
+  `/api/v1/meters/comparison?${new URLSearchParams({meter_id: id, start, end,
+    tolerance_s: tolerance})}`);

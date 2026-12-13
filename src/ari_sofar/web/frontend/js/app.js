@@ -3,6 +3,7 @@ import {renderMeasurements} from "./measurements.js";
 import {renderQuadrant} from "./quadrant.js";
 import {refreshHistory, resetHistory, setupHistory, state as historyState} from "./history.js";
 import {setupDrawers, updateContext, setDeviceNames} from "./drawers.js";
+import {refreshMeterSummary} from "./meter.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
 let selected = null, generation = 0, socket = null, snapshot = null;
@@ -75,6 +76,7 @@ async function refresh(id = selected, token = generation) {
   text("footer-cycle", cycle ? `${device?.name || id} · ${
     cycle.communication_outcome === "success" ? "Received" : cycle.communication_outcome}` : "No acquisition history");
   updateContext(device, cycle?.cycle_id);
+  refreshMeterSummary(id).catch(() => {});
   if (!historyState.paused && historyState.follow) await refreshHistory();
 }
 async function select(id) {

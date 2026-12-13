@@ -44,6 +44,8 @@ class Settings:
     catalogue_path: str
     devices: tuple[Device, ...]
     invalid_devices: tuple[tuple[str, str], ...] = ()
+    meter_database: str | None = None
+    meter_registry: str | None = None
 
 
 def load_settings(path: str | Path) -> Settings:
@@ -118,7 +120,9 @@ def load_settings(path: str | Path) -> Settings:
     return Settings(data.get("database", "ari-sofar.sqlite"),
                      data.get("catalogue", "registers/sofar_hyd_g3.toml"),
                      tuple(d for d in devices if d.id not in unsafe),
-                     tuple(dict.fromkeys(invalid)))
+                     tuple(dict.fromkeys(invalid)),
+                     data.get("meter_database"),
+                     data.get("meter_registry"))
 
 
 def get_device(settings: Settings, device_id: str) -> Device:

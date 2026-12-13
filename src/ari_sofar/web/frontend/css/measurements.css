@@ -115,3 +115,20 @@
 .raw-table td, .raw-table th { padding: 4px 5px; border-bottom: 1px solid var(--border); }
 .raw-table td:nth-child(2), .raw-table td:nth-child(3) { color: var(--accent); }
 .measurement-row.unexpected .label::after { content: " !"; color: var(--danger); }
+
+/* CHINT meter evidence drawer */
+.synthetic-notice { border-color: #d79a2b; background: #241b08; }
+.synthetic-notice h3 { color: #f2bd55; }
+.meter-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0; font: .61rem var(--mono); }
+.meter-controls select, .meter-controls button { padding: 4px 6px; }
+.meter-note { margin: 5px 0 9px; color: var(--muted); font: .58rem var(--mono); }
+.meter-category { margin: 5px 0 8px; border: 1px solid var(--border); }
+.meter-category > summary, .meter-group details > summary { padding: 5px 6px; cursor: pointer; background: var(--surface-2); font: .62rem var(--mono); }
+.meter-group > h3, .meter-history > h3, .meter-raw > h3, .meter-comparison > h3 { margin: 9px 0 5px; color: var(--accent); font: 800 .66rem var(--mono); }
+.meter-chart { overflow-x: auto; border: 1px solid var(--border); background: #0e141b; }
+.meter-chart svg { display: block; width: 100%; min-width: 560px; height: auto; }
+.meter-axis { stroke: #536273; stroke-width: 1; }
+.meter-point { fill: var(--accent); }
+.meter-chart-title { fill: #c8d4df; font: 10px var(--mono); }
+.meter-chart text { fill: var(--muted); font: 9px var(--mono); }
+.meter-group table, .meter-raw table, .meter-comparison table { display: block; overflow-x: auto; }

@@ -10,7 +10,6 @@ from ari_sofar.battery import (configured_capacity_estimate,
                                inferred_nominal_capacity)
 from .capability import ac_capability, internal_status
 from .keys import RUNTIME
-
 # Repository-root research catalogue. Installed deployments may not ship it;
 # comparison then reports only stored definitions rather than inventing one.
 AUXILIARY_COMPARISON_CATALOGUE = (
@@ -27,6 +26,38 @@ def _device(request):
     if device is None:
         raise web.HTTPNotFound(text="Unknown device")
     return device
+
+
+def _meter(request):
+    meter_id = request.match_info.get("meter_id", request.query.get("meter_id"))
+    meter = next((m for m in _runtime(request).meters if m.meter_id == meter_id), None)
+    if meter is None:
+        raise web.HTTPNotFound(text="Unknown meter")
+    catalogue = _runtime(request).meter_catalogues.get(meter_id)
+    if catalogue is None:
+        raise web.HTTPNotFound(text="Meter catalogue unavailable")
+    return meter, catalogue
+
+
+async def _meter_status(request, meter, catalogue):
+    runtime = _runtime(request)
+    queries = runtime.meter_queries
+    status = (await asyncio.to_thread(queries.status, meter.meter_id)
+              if queries is not None else
+              {"sessions": 0, "observations": 0, "frames": 0, "exchanges": 0,
+               "latest_session": None, "latest_observation_at": None,
+               "synthetic": False})
+    return {
+        **meter.public_identity(),
+        "catalogue": {"id": catalogue.id, "version": catalogue.version},
+        "installation_known": any(d.id == meter.installation_id
+                                  for d in runtime.settings.devices),
+        "data": status,
+        "passive_receive_only": True,
+        "transmit_capability": "absent",
+        "note": ("Configured passive meter source. The web service never opens a "
+                 "meter interface or starts acquisition."),
+    }
 
 
 def _time(value):
@@ -61,6 +92,11 @@ def _bounded_int(value, name, maximum, minimum=0):
 
 async def _query(request, method, *args):
     return await asyncio.to_thread(getattr(_runtime(request).queries, method), *args)
+
+
+async def _meter_query(request, method, *args):
+    return await asyncio.to_thread(getattr(_runtime(request).meter_queries, method),
+                                   *args)
 
 
 def _input_summary(observation):
@@ -582,6 +618,151 @@ async def auxiliary_counter_increments(request):
     return web.json_response(result)
 
 
+async def meters(request):
+    runtime = _runtime(request)
+    rows = []
+    for meter in runtime.meters:
+        catalogue = runtime.meter_catalogues.get(meter.meter_id)
+        if catalogue is None:
+            rows.append({**meter.public_identity(),
+                         "catalogue": {"id": meter.catalogue, "version": None},
+                         "installation_known": any(
+                             d.id == meter.installation_id
+                             for d in runtime.settings.devices),
+                         "data": None,
+                         "passive_receive_only": True,
+                         "transmit_capability": "absent",
+                         "status": "catalogue_unavailable"})
+        else:
+            rows.append(await _meter_status(request, meter, catalogue))
+    return web.json_response({
+        "meters": rows,
+        "configured": bool(rows),
+        "passive_receive_only": True,
+        "note": ("CHINT meter evidence is independent of inverter evidence. "
+                 "Browsers only query persisted observations and raw frames."),
+    })
+
+
+async def meter_latest(request):
+    meter, catalogue = _meter(request)
+    queries = _runtime(request).meter_queries
+    if queries is None or not queries.available:
+        raise web.HTTPNotFound(text="Meter database is not configured")
+    result = await _meter_query(request, "latest", meter.meter_id, catalogue)
+    result["meter"] = await _meter_status(request, meter, catalogue)
+    result["available_channels"] = [
+        {"id": d.id, "category": d.category, "unit": d.unit,
+         "data_type": d.data_type}
+        for d in catalogue.definitions]
+    result["catalogue"] = {"id": catalogue.id, "version": catalogue.version}
+    return web.json_response(result)
+
+
+async def meter_history(request):
+    meter, catalogue = _meter(request)
+    queries = _runtime(request).meter_queries
+    if queries is None or not queries.available:
+        raise web.HTTPNotFound(text="Meter database is not configured")
+    channel = request.query.get("channel")
+    if not channel or catalogue.by_id(channel) is None:
+        raise web.HTTPBadRequest(text="Unknown meter measurement channel")
+    start, end = _range(request)
+    if datetime.fromisoformat(end) - datetime.fromisoformat(start) > timedelta(hours=1):
+        raise web.HTTPBadRequest(text="History window must be no longer than 60 minutes")
+    limit = _bounded_int(request.query.get("limit", 600), "limit", 2000, 1)
+    cursor = (request.query.get("cursor")
+              and _bounded_int(request.query.get("cursor"), "cursor", 2**63 - 1, 1))
+    return web.json_response(await _meter_query(
+        request, "history", meter.meter_id, channel, start, end, limit, cursor))
+
+
+async def meter_sessions(request):
+    meter, _ = _meter(request)
+    if (_runtime(request).meter_queries is None or
+            not _runtime(request).meter_queries.available):
+        raise web.HTTPNotFound(text="Meter database is not configured")
+    limit = _bounded_int(request.query.get("limit", 20), "limit", 100, 1)
+    return web.json_response({"meter_id": meter.meter_id,
+        "sessions": await _meter_query(request, "sessions", meter.meter_id, limit)})
+
+
+async def meter_session(request):
+    meter, _ = _meter(request)
+    if (_runtime(request).meter_queries is None or
+            not _runtime(request).meter_queries.available):
+        raise web.HTTPNotFound(text="Meter database is not configured")
+    result = await _meter_query(request, "session", meter.meter_id,
+                          request.match_info["session_id"])
+    if result is None:
+        raise web.HTTPNotFound()
+    return web.json_response(result)
+
+
+async def meter_frames(request):
+    meter, _ = _meter(request)
+    if (_runtime(request).meter_queries is None or
+            not _runtime(request).meter_queries.available):
+        raise web.HTTPNotFound(text="Meter database is not configured")
+    limit = _bounded_int(request.query.get("limit", 200), "limit", 1000, 1)
+    session_id = request.query.get("session_id")
+    return web.json_response({"meter_id": meter.meter_id,
+        "session_id": session_id,
+        "frames": await _meter_query(request, "frames", meter.meter_id, session_id, limit),
+        "note": "Original observed bytes are preserved; no repair or normalisation."})
+
+
+async def meter_exchanges(request):
+    meter, _ = _meter(request)
+    if (_runtime(request).meter_queries is None or
+            not _runtime(request).meter_queries.available):
+        raise web.HTTPNotFound(text="Meter database is not configured")
+    limit = _bounded_int(request.query.get("limit", 200), "limit", 1000, 1)
+    session_id = request.query.get("session_id")
+    return web.json_response({"meter_id": meter.meter_id,
+        "session_id": session_id,
+        "exchanges": await _meter_query(request, "exchanges", meter.meter_id,
+                                  session_id, limit)})
+
+
+async def meter_catalogue(request):
+    meter, catalogue = _meter(request)
+    from dataclasses import asdict
+    return web.json_response({
+        "meter_id": meter.meter_id,
+        "id": catalogue.id, "version": catalogue.version,
+        "research_only": True,
+        "definitions": [asdict(d) for d in catalogue.definitions]})
+
+
+async def meter_comparison(request):
+    from ari_sofar.chint.comparison import compare
+    meter, catalogue = _meter(request)
+    runtime = _runtime(request)
+    if runtime.meter_queries is None or not runtime.meter_queries.available:
+        raise web.HTTPNotFound(text="Meter database is not configured")
+    if not any(d.id == meter.installation_id for d in runtime.settings.devices):
+        raise web.HTTPBadRequest(text="Meter installation is not a configured device")
+    start, end = _range(request)
+    if datetime.fromisoformat(end) - datetime.fromisoformat(start) > timedelta(hours=1):
+        raise web.HTTPBadRequest(text="Comparison window must be no longer than 60 minutes")
+    try:
+        tolerance = float(request.query.get("tolerance_s", 2.0))
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text="Invalid tolerance") from exc
+    if not 0.1 <= tolerance <= 60:
+        raise web.HTTPBadRequest(text="tolerance_s must be 0.1..60")
+    try:
+        result = await asyncio.to_thread(
+            compare, runtime.meter_queries.path, runtime.queries.path,
+            meter.meter_id, meter.installation_id, catalogue, start, end,
+            tolerance_s=tolerance)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    result["device_id"] = meter.installation_id
+    return web.json_response(result)
+
+
 async def export(request):
     device = _device(request)
     format_ = request.query.get("format", "csv")
@@ -624,4 +805,13 @@ def register_routes(app):
                        operating_transitions)
     app.router.add_get("/api/v1/devices/{device_id}/auxiliary/counter-increments",
                        auxiliary_counter_increments)
+    app.router.add_get("/api/v1/meters", meters)
+    app.router.add_get("/api/v1/meters/{meter_id}/latest", meter_latest)
+    app.router.add_get("/api/v1/meters/{meter_id}/history", meter_history)
+    app.router.add_get("/api/v1/meters/{meter_id}/sessions", meter_sessions)
+    app.router.add_get("/api/v1/meters/{meter_id}/sessions/{session_id}", meter_session)
+    app.router.add_get("/api/v1/meters/{meter_id}/frames", meter_frames)
+    app.router.add_get("/api/v1/meters/{meter_id}/exchanges", meter_exchanges)
+    app.router.add_get("/api/v1/meters/{meter_id}/catalogue", meter_catalogue)
+    app.router.add_get("/api/v1/meters/comparison", meter_comparison)
     app.router.add_get("/api/v1/export", export)

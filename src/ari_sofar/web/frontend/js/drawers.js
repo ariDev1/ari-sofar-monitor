@@ -1,6 +1,7 @@
 import {diagnostic, raw, catalogue, cycle, latest as latestSnapshot, auxiliarySnapshots,
   auxiliarySnapshot, auxiliaryComparison, auxiliaryCounterIncrements} from "./api.js";
 import {displayUnit, hexWord, onlineGroups, setBitList, packLayoutText} from "./measurements.js";
+import {loadMeterDrawer} from "./meter.js";
 let currentDevice = null, currentCycle = null, generation = 0, lastRaw = null;
 let comparisonMode = false, comparisonData = null, lastSettings = null;
 let deviceNames = new Map();
@@ -233,6 +234,10 @@ async function loadAuxiliary(name, deviceId, version) {
   });
 }
 async function loadDrawer(name, deviceId, cycleId, version) {
+  if (name === "meter") {
+    await loadMeterDrawer(deviceId, version);
+    return;
+  }
   if (name === "device") {
     body(name).querySelectorAll(".current-cycle").forEach(element => element.remove());
     body(name).querySelectorAll(".acquired-identity").forEach(element => element.remove());
@@ -471,6 +476,7 @@ export function updateContext(device, cycleId) {
       loadDrawer(open.dataset.drawer, currentDevice.id, currentCycle, generation).catch(showError);
 }
 function showError(error) {
+  console.error("drawer error", error);
   const open = document.querySelector(".drawer:not([hidden])");
   if (open) open.querySelector(".drawer-body").replaceChildren(card("Data request failed", {detail: error.message}));
 }

@@ -52,8 +52,8 @@
 .export-form p { color: var(--muted); font-size: .68rem; }
 @media (max-width: 1450px) {
   .status-bar { grid-template-columns: 155px minmax(0, 1fr); }
-  .utility-controls { grid-column: 1 / -1; }
-  .utility-button { flex: 1; }
+  .utility-controls { grid-column: 1 / -1; flex-wrap: wrap; }
+  .utility-button { flex: 1 1 110px; min-width: 0; }
   .status-items { grid-template-columns: repeat(5, minmax(70px, 1fr)); }
 }
 @media (max-width: 1050px), (max-height: 760px) {

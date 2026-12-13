@@ -1,0 +1,33 @@
+# Synthetic CHINT fixture registry. No real serial numbers or addresses.
+# These meters are offline fixture sources, not activated physical sources.
+[[meter]]
+meter_id = "chint_home_synthetic"
+name = "CHINT DTSU666 · synthetic home fixture"
+installation_id = "inverter_home"
+model = "CHINT DTSU666"
+catalogue = "chint_dtsu666_research"
+transport = "passive_rtu"
+measurement_point = "pcc_meter"
+slave_address = 1
+baud = 9600
+parity = "unknown"
+data_bits = 8
+stop_bits = 1
+interface = "offline JSONL replay"
+notes = "Synthetic fixture only; not a physical meter observation."
+
+[[meter]]
+meter_id = "chint_lab_synthetic"
+name = "CHINT DTSU666 · synthetic lab fixture"
+installation_id = "inverter_lab"
+model = "CHINT DTSU666"
+catalogue = "chint_dtsu666_research"
+transport = "passive_rtu"
+measurement_point = "pcc_meter"
+slave_address = 1
+baud = 9600
+parity = "unknown"
+data_bits = 8
+stop_bits = 1
+interface = "offline JSONL replay"
+notes = "Synthetic fixture only; not a physical meter observation."

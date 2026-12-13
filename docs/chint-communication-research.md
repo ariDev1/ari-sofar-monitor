@@ -1,5 +1,12 @@
 # CHINT DTSU666 communication research (v0.4.3a1)
 
+> **v0.6.0 update:** the documented research conclusion is unchanged: no
+> inverter/SOLARMAN forwarding path is claimed. v0.6.0 implements the separate
+> **passive meter-side** evidence path with synthetic offline validation. No
+> physical capture, second master, write or scan was performed. See
+> [CHINT integration](chint-integration.md) and
+> [physical integration](chint-physical-integration.md).
+
 Scope: determine whether the existing SOLARMAN V5 / SOFAR inverter path can
 reach the CHINT DTSU666 meters that the operator confirms are installed on both
 sites, and which mechanisms remain hypotheses. **No physical request, connection
@@ -256,4 +263,6 @@ against ZTY0.464.1002:
 * No physical requests, writes, scans, new connections or second master.
 * No forwarding path is claimed or activated.
 * Raw CHINT access is a **documented candidate requiring a separate meter-side
-  transport and operator review**; work is reserved for v0.4.3.
+  transport and operator review**; v0.6.0 implements passive receive-only parsing
+  and offline replay, but the physical meter-side capture remains unauthorized
+  and blocked by hardware/serial-parameter/ownership prerequisites.

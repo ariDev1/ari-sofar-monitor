@@ -2,11 +2,28 @@
 
 Python 3.12 package layers are device registry (`devices`), per-device catalogue and pure decoder, read-only transport, one authoritative worker engine, SQLite evidence store, separate calculations and CLI. Transport exposes only holding-register reads and disconnect; RTU can implement the same contract later.
 
+## v0.6.0 CHINT measurement-source integration
+
+v0.6.0 adds an independent CHINT DTSU666 measurement-source path. It parses
+passively observed Modbus RTU bytes only; there is no transmit method, no
+second master and no browser-triggered meter acquisition. A separate meter
+schema v1 SQLite database stores raw frames/exchanges before decoding and keeps
+secondary values, unvalidated primary candidates and calculated RMS S/PF/N in
+distinct layers. The operational inverter schema v7 is unchanged. Synthetic
+fixtures exercise F32 decoding, scaling once, CT/PT authority, signed P/Q, PF,
+frequency, energy counters, CRC/framing failures, exceptions, duplicates,
+timeouts and missing data. A read-only API and the existing drawer pattern
+expose status, latest/history, raw frames and an explicit asynchronous
+comparison with inverter-reported PCC values. No physical CHINT capture, semantic
+promotion or calculation eligibility is included. See
+[CHINT integration](chint-integration.md) and
+[physical integration](chint-physical-integration.md).
+
 ## Accepted v0.4.2 baseline and v0.5.0 functional release
 
 v0.4.2 documents and preserves the complete measurement-source architecture: inverter-internal AC, the inverter's separate PCC register block, the configured PCC sample mode, BMS/battery evidence, energy counters and the logger transport. `0x1060` is recorded as **inverter configuration**, not meter identity, presence, wiring or communication status; the operator-confirmed CHINT DTSU666 meters on both installations are installation reference, not acquired metadata. Raw words, decoded rows and calculated quantities remain separate layers.
 
-v0.5.0 adds one reviewed live catalogue extension, `sofar_hyd_g3_v05/0.5.0`, which inherits every base definition and defines `dc_bus_voltage` at `0x06CC`. The adaptive scheduler now supports the state and internal DC-bus optional measurements with independent latency, freshness, deferral and capability state. The DC bus is capability-gated by `0x06C0` bit 12 and is disabled by default; no policy is activated in this release. The latest API, Device details, historical Internal group and offline analysis expose state and (when stored) bus evidence without treating historical values as live. Essential AC/PV/battery acquisition remains first and the base `sofar_hyd_g3/0.2.0` catalogue remains valid for state-only operation.
+v0.5.0 adds one reviewed live catalogue extension, `sofar_hyd_g3_v05/0.5.0`, which inherits every base definition and defines `dc_bus_voltage` at `0x06CC`. The adaptive scheduler now supports the state and internal DC-bus optional measurements with independent latency, freshness, deferral and capability state. The DC bus is capability-gated by `0x06C0` bit 12; the software default is disabled, and adaptive DC-bus monitoring was activated operationally on both installations after separate integrated acceptance. The latest API, Device details, historical Internal group and offline analysis expose state and stored bus evidence without treating historical values as live. Essential AC/PV/battery acquisition remains first and the base `sofar_hyd_g3/0.2.0` catalogue remains valid for state-only operation.
 
 v0.4.3b5 prepares productive adaptive operating-state acquisition on the existing `sofar_hyd_g3/0.2.0` catalogue without changing its identity, definitions or essential electrical layout. It documents reversible private activation/rollback, adds state observation-interval/max-gap diagnostics, and prepares a capability-gated internal DC-bus integration and compact visualization path without activating `0x06CC`.
 

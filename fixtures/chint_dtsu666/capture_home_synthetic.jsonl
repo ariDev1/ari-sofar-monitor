@@ -1,0 +1,107 @@
+{"direction": "request", "hex": "01 03 00 00 00 01 84 0A", "observed_at": "2026-12-13T06:00:00+00:00"}
+{"direction": "response", "hex": "01 03 02 01 02 38 15", "observed_at": "2026-12-13T06:00:00.035000+00:00"}
+{"direction": "request", "hex": "01 03 00 03 00 01 74 0A", "observed_at": "2026-12-13T06:00:00.060000+00:00"}
+{"direction": "response", "hex": "01 03 02 00 00 B8 44", "observed_at": "2026-12-13T06:00:00.095000+00:00"}
+{"direction": "request", "hex": "01 03 00 06 00 01 64 0B", "observed_at": "2026-12-13T06:00:00.120000+00:00"}
+{"direction": "response", "hex": "01 03 02 00 01 79 84", "observed_at": "2026-12-13T06:00:00.155000+00:00"}
+{"direction": "request", "hex": "01 03 00 07 00 01 35 CB", "observed_at": "2026-12-13T06:00:00.180000+00:00"}
+{"direction": "response", "hex": "01 03 02 00 0A 38 43", "observed_at": "2026-12-13T06:00:00.215000+00:00"}
+{"direction": "request", "hex": "01 03 20 00 00 06 CE 08", "observed_at": "2026-12-13T06:00:00.240000+00:00"}
+{"direction": "response", "hex": "01 03 0C 45 79 30 00 45 79 50 00 45 79 70 00 DB 6C", "observed_at": "2026-12-13T06:00:00.275000+00:00"}
+{"direction": "request", "hex": "01 03 20 06 00 06 2E 09", "observed_at": "2026-12-13T06:00:00.300000+00:00"}
+{"direction": "response", "hex": "01 03 0C 45 0F E0 00 45 0F B0 00 45 10 10 00 92 37", "observed_at": "2026-12-13T06:00:00.335000+00:00"}
+{"direction": "request", "hex": "01 03 20 0C 00 06 0E 0B", "observed_at": "2026-12-13T06:00:00.360000+00:00"}
+{"direction": "response", "hex": "01 03 0C 45 B8 60 00 45 B2 20 00 45 B5 40 00 85 11", "observed_at": "2026-12-13T06:00:00.395000+00:00"}
+{"direction": "request", "hex": "01 03 20 12 00 10 EF C3", "observed_at": "2026-12-13T06:00:00.420000+00:00"}
+{"direction": "response", "hex": "01 03 20 47 1E 34 00 46 53 B8 00 46 51 60 00 46 53 B8 00 C5 03 40 00 C4 2F 00 00 C4 22 80 00 C4 3B 80 00 C0 61", "observed_at": "2026-12-13T06:00:00.455000+00:00"}
+{"direction": "request", "hex": "01 03 20 2A 00 08 6E 04", "observed_at": "2026-12-13T06:00:00.480000+00:00"}
+{"direction": "response", "hex": "01 03 10 44 79 80 00 44 79 80 00 44 79 40 00 44 79 80 00 DB 60", "observed_at": "2026-12-13T06:00:00.515000+00:00"}
+{"direction": "request", "hex": "01 03 20 44 00 02 8F DE", "observed_at": "2026-12-13T06:00:00.540000+00:00"}
+{"direction": "response", "hex": "01 03 04 45 9C 40 00 1E D1", "observed_at": "2026-12-13T06:00:00.575000+00:00"}
+{"direction": "request", "hex": "01 03 10 1E 00 02 A0 CD", "observed_at": "2026-12-13T06:00:00.600000+00:00"}
+{"direction": "response", "hex": "01 03 04 46 40 E6 66 24 E5", "observed_at": "2026-12-13T06:00:00.635000+00:00"}
+{"direction": "request", "hex": "01 03 10 28 00 02 40 C3", "observed_at": "2026-12-13T06:00:00.660000+00:00"}
+{"direction": "response", "hex": "01 03 04 41 44 CC CD 3A 8F", "observed_at": "2026-12-13T06:00:00.695000+00:00"}
+{"direction": "request", "hex": "01 03 10 32 00 02 61 04", "observed_at": "2026-12-13T06:00:00.720000+00:00"}
+{"direction": "response", "hex": "01 03 04 43 E4 59 9A 15 BB", "observed_at": "2026-12-13T06:00:00.755000+00:00"}
+{"direction": "request", "hex": "01 03 20 06 00 06 2E 09", "observed_at": "2026-12-13T06:00:05+00:00"}
+{"direction": "response", "hex": "01 03 0C 45 0F E6 66 45 0F B4 CD 45 10 0C CD 14 8B", "observed_at": "2026-12-13T06:00:05.035000+00:00"}
+{"direction": "request", "hex": "01 03 20 0C 00 06 0E 0B", "observed_at": "2026-12-13T06:00:05.060000+00:00"}
+{"direction": "response", "hex": "01 03 0C 45 B8 B0 00 45 B2 70 00 45 B5 90 00 D0 28", "observed_at": "2026-12-13T06:00:05.095000+00:00"}
+{"direction": "request", "hex": "01 03 20 12 00 10 EF C3", "observed_at": "2026-12-13T06:00:05.120000+00:00"}
+{"direction": "response", "hex": "01 03 20 47 1E 84 00 46 53 E0 00 46 51 88 00 46 54 A8 00 C5 03 E0 00 C4 2F 00 00 C4 22 80 00 C4 3B 80 00 79 2E", "observed_at": "2026-12-13T06:00:05.155000+00:00"}
+{"direction": "request", "hex": "01 03 20 2A 00 08 6E 04", "observed_at": "2026-12-13T06:00:05.180000+00:00"}
+{"direction": "response", "hex": "01 03 10 44 79 80", "observed_at": "2026-12-13T06:00:05.215000+00:00"}
+{"direction": "request", "hex": "01 03 20 44 00 02 8F DE", "observed_at": "2026-12-13T06:00:05.240000+00:00"}
+{"direction": "response", "hex": "01 03 04 45 9C 44 00 1C 11", "observed_at": "2026-12-13T06:00:05.275000+00:00"}
+{"direction": "request", "hex": "01 03 10 1E 00 02 A0 CD", "observed_at": "2026-12-13T06:00:05.300000+00:00"}
+{"direction": "response", "hex": "01 03 04 46 40 E6 72 24 EA", "observed_at": "2026-12-13T06:00:05.335000+00:00"}
+{"direction": "request", "hex": "01 03 10 28 00 02 40 C3", "observed_at": "2026-12-13T06:00:05.360000+00:00"}
+{"direction": "response", "hex": "01 03 04 41 44 CC CD 3A 8F", "observed_at": "2026-12-13T06:00:05.395000+00:00"}
+{"direction": "request", "hex": "01 03 10 32 00 02 61 04", "observed_at": "2026-12-13T06:00:05.420000+00:00"}
+{"direction": "response", "hex": "01 03 04 43 E4 59 9A 15 BB", "observed_at": "2026-12-13T06:00:05.455000+00:00"}
+{"direction": "request", "hex": "01 03 20 06 00 06 2E 09", "observed_at": "2026-12-13T06:00:10+00:00"}
+{"direction": "response", "hex": "01 03 0C 45 0F EC CD 45 0F B9 9A 45 10 09 9A 89 E3", "observed_at": "2026-12-13T06:00:10.035000+00:00"}
+{"direction": "request", "hex": "01 03 20 0C 00 06 0E 0B", "observed_at": "2026-12-13T06:00:10.060000+00:00"}
+{"direction": "response", "hex": "01 03 0C 45 B9 00 00 45 B2 C0 00 45 B5 E0 00 EC 33", "observed_at": "2026-12-13T06:00:10.095000+00:00"}
+{"direction": "request", "hex": "01 03 20 12 00 10 EF C3", "observed_at": "2026-12-13T06:00:10.120000+00:00"}
+{"direction": "response", "hex": "01 03 20 47 1E D4 00 46 54 08 00 46 51 B0 00 46 55 98 00 C5 04 80 00 C4 2F 00 00 C4 22 80 00 C4 3B 80 00 5B 3F", "observed_at": "2026-12-13T06:00:10.155000+00:00"}
+{"direction": "request", "hex": "01 03 20 2A 00 08 6E 04", "observed_at": "2026-12-13T06:00:10.180000+00:00"}
+{"direction": "response", "hex": "01 03 10 44 79 80 00 44 79 80 00 44 79 40 00 44 79 80 00 DB 60", "observed_at": "2026-12-13T06:00:10.215000+00:00"}
+{"direction": "request", "hex": "01 03 20 44 00 02 8F DE", "observed_at": "2026-12-13T06:00:10.240000+00:00"}
+{"direction": "response", "hex": "01 03 04 45 9C 48 00 19 11", "observed_at": "2026-12-13T06:00:10.275000+00:00"}
+{"direction": "request", "hex": "01 03 10 1E 00 02 A0 CD", "observed_at": "2026-12-13T06:00:10.300000+00:00"}
+{"direction": "response", "hex": "01 03 04 46 40 E6 7D 64 EE", "observed_at": "2026-12-13T06:00:10.335000+00:00"}
+{"direction": "request", "hex": "01 03 10 28 00 02 40 C3", "observed_at": "2026-12-13T06:00:10.360000+00:00"}
+{"direction": "response", "hex": "01 03 04 41 44 CC CD 3A 8F", "observed_at": "2026-12-13T06:00:10.395000+00:00"}
+{"direction": "request", "hex": "01 03 10 32 00 02 61 04", "observed_at": "2026-12-13T06:00:10.420000+00:00"}
+{"direction": "response", "hex": "01 03 04 43 E4 59 9A 15 BB", "observed_at": "2026-12-13T06:00:10.455000+00:00"}
+{"direction": "request", "hex": "01 03 20 06 00 06 2E 09", "observed_at": "2026-12-13T06:00:15+00:00"}
+{"direction": "response", "hex": "01 03 0C 45 0F F3 33 45 0F BE 66 45 10 06 66 A4 30", "observed_at": "2026-12-13T06:00:15.035000+00:00"}
+{"direction": "request", "hex": "01 03 20 0C 00 06 0E 0B", "observed_at": "2026-12-13T06:00:15.060000+00:00"}
+{"direction": "request", "hex": "01 03 20 12 00 10 EF C3", "observed_at": "2026-12-13T06:00:15.120000+00:00"}
+{"direction": "response", "hex": "01 03 20 47 1F 24 00 46 54 30 00 46 51 D8 00 46 56 88 00 C5 05 20 00 C4 2F 00 00 C4 22 80 00 C4 3B 80 00 C5 96", "observed_at": "2026-12-13T06:00:15.155000+00:00"}
+{"direction": "request", "hex": "01 03 20 2A 00 08 6E 04", "observed_at": "2026-12-13T06:00:15.180000+00:00"}
+{"direction": "response", "hex": "01 03 10 44 79 80 00 44 79 80 00 44 79 40 00 44 79 80 00 DB 60", "observed_at": "2026-12-13T06:00:15.215000+00:00"}
+{"direction": "request", "hex": "01 03 20 44 00 02 8F DE", "observed_at": "2026-12-13T06:00:15.240000+00:00"}
+{"direction": "response", "hex": "01 03 04 45 9C 4C 00 1B D1", "observed_at": "2026-12-13T06:00:15.275000+00:00"}
+{"direction": "request", "hex": "01 03 10 1E 00 02 A0 CD", "observed_at": "2026-12-13T06:00:15.300000+00:00"}
+{"direction": "response", "hex": "01 03 04 46 40 E6 88 A4 A9", "observed_at": "2026-12-13T06:00:15.335000+00:00"}
+{"direction": "request", "hex": "01 03 10 28 00 02 40 C3", "observed_at": "2026-12-13T06:00:15.360000+00:00"}
+{"direction": "response", "hex": "01 03 04 41 44 CC CD 3A 8F", "observed_at": "2026-12-13T06:00:15.395000+00:00"}
+{"direction": "request", "hex": "01 03 10 32 00 02 61 04", "observed_at": "2026-12-13T06:00:15.420000+00:00"}
+{"direction": "response", "hex": "01 03 04 43 E4 59 9A 15 BB", "observed_at": "2026-12-13T06:00:15.455000+00:00"}
+{"direction": "request", "hex": "01 03 20 06 00 06 2E 09", "observed_at": "2026-12-13T06:00:20+00:00"}
+{"direction": "response", "hex": "01 03 0C 45 0F F9 9A 45 0F C3 33 45 10 03 33 D3 09", "observed_at": "2026-12-13T06:00:20.035000+00:00"}
+{"direction": "request", "hex": "01 03 20 0C 00 06 0E 0B", "observed_at": "2026-12-13T06:00:20.060000+00:00"}
+{"direction": "response", "hex": "01 03 0C 45 B9 A0 00 45 B3 60 00 45 B6 80 00 3A D1", "observed_at": "2026-12-13T06:00:20.095000+00:00"}
+{"direction": "request", "hex": "01 03 20 12 00 10 EF C3", "observed_at": "2026-12-13T06:00:20.120000+00:00"}
+{"direction": "response", "hex": "01 03 20 47 1F 74 00 46 54 58 00 46 52 00 00 46 57 78 00 C5 05 C0 00 C4 2F 00 00 C4 22 80 00 C4 3B 80 00 F2 95", "observed_at": "2026-12-13T06:00:20.155000+00:00"}
+{"direction": "request", "hex": "01 03 20 2A 00 08 6E 04", "observed_at": "2026-12-13T06:00:20.180000+00:00"}
+{"direction": "response", "hex": "01 03 10 44 79 80 00 44 79 80 00 44 79 40 00 44 79 80 00 DB 60", "observed_at": "2026-12-13T06:00:20.215000+00:00"}
+{"direction": "request", "hex": "01 03 20 44 00 02 8F DE", "observed_at": "2026-12-13T06:00:20.240000+00:00"}
+{"direction": "response", "hex": "01 03 04 45 9C 50 00 13 11", "observed_at": "2026-12-13T06:00:20.275000+00:00"}
+{"direction": "request", "hex": "01 03 10 1E 00 02 A0 CD", "observed_at": "2026-12-13T06:00:20.300000+00:00"}
+{"direction": "response", "hex": "01 03 04 46 40 E6 93 E4 A2", "observed_at": "2026-12-13T06:00:20.335000+00:00"}
+{"direction": "request", "hex": "01 03 10 28 00 02 40 C3", "observed_at": "2026-12-13T06:00:20.360000+00:00"}
+{"direction": "response", "hex": "01 03 04 41 44 CC CD 3A 8F", "observed_at": "2026-12-13T06:00:20.395000+00:00"}
+{"direction": "request", "hex": "01 03 10 32 00 02 61 04", "observed_at": "2026-12-13T06:00:20.420000+00:00"}
+{"direction": "response", "hex": "01 83 02 C0 F1", "observed_at": "2026-12-13T06:00:20.455000+00:00"}
+{"direction": "request", "hex": "01 03 20 06 00 06 2E 09", "observed_at": "2026-12-13T06:00:25+00:00"}
+{"direction": "response", "hex": "01 03 0C 45 10 00 00 45 0F C8 00 45 10 00 00 F5 0D", "observed_at": "2026-12-13T06:00:25.035000+00:00"}
+{"direction": "request", "hex": "01 03 20 0C 00 06 0E 0B", "observed_at": "2026-12-13T06:00:25.060000+00:00"}
+{"direction": "response", "hex": "01 03 0C 45 B9 F0 00 45 B3 B0 00 45 B6 D0 00 16 00", "observed_at": "2026-12-13T06:00:25.095000+00:00"}
+{"direction": "request", "hex": "01 03 20 12 00 10 EF C3", "observed_at": "2026-12-13T06:00:25.120000+00:00"}
+{"direction": "response", "hex": "01 03 20 47 1F C4 00 46 54 80 00 46 52 28 00 46 58 68 00 C5 06 60 00 C4 2F 00 00 C4 22 80 00 C4 3B 80 00 8C 9A", "observed_at": "2026-12-13T06:00:25.155000+00:00"}
+{"direction": "request", "hex": "01 03 20 2A 00 08 6E 04", "observed_at": "2026-12-13T06:00:25.180000+00:00"}
+{"direction": "response", "hex": "01 03 10 44 79 80 00 44 79 80 00 44 79 40 00 44 79 80 00 DB 60", "observed_at": "2026-12-13T06:00:25.215000+00:00"}
+{"direction": "request", "hex": "01 03 20 44 00 02 8F DE", "observed_at": "2026-12-13T06:00:25.240000+00:00"}
+{"direction": "response", "hex": "01 03 04 45 9C 54 00 11 D1", "observed_at": "2026-12-13T06:00:25.275000+00:00"}
+{"direction": "request", "hex": "01 03 20 44 00 02 8F DE", "observed_at": "2026-12-13T06:00:25.250000+00:00"}
+{"direction": "response", "hex": "01 03 04 45 9C 54 00 11 D1", "observed_at": "2026-12-13T06:00:25.285000+00:00"}
+{"direction": "request", "hex": "01 03 10 1E 00 02 A0 CD", "observed_at": "2026-12-13T06:00:25.300000+00:00"}
+{"direction": "response", "hex": "01 03 04 46 40 E6 9F E4 A7", "observed_at": "2026-12-13T06:00:25.335000+00:00"}
+{"direction": "request", "hex": "01 03 10 28 00 02 40 C3", "observed_at": "2026-12-13T06:00:25.360000+00:00"}
+{"direction": "response", "hex": "01 03 04 41 44 CC CD 3A 8F", "observed_at": "2026-12-13T06:00:25.395000+00:00"}
+{"direction": "request", "hex": "01 03 10 32 00 02 61 04", "observed_at": "2026-12-13T06:00:25.420000+00:00"}
+{"direction": "response", "hex": "01 03 04 43 E4 59 9A 15 BB", "observed_at": "2026-12-13T06:00:25.455000+00:00"}

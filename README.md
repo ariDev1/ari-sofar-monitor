@@ -1,8 +1,21 @@
 # ARI SOFAR Monitor
 
-Version 0.4.2 is the accepted local ARI/Labor electrical workstation: read-only, function-code-03 acquisition of SOFAR HYD inverters through their SOLARMAN loggers, append-only SQLite evidence, and a browser that only reads persisted data. Closing a tab does not stop independent inverter workers. No cloud integration, external assets or Node build is required.
+Version 0.6.0 is the local ARI/Labor electrical workstation: read-only,
+function-code-03 acquisition of SOFAR HYD inverters through their SOLARMAN
+loggers, append-only SQLite evidence, and a browser that only reads persisted
+data. Closing a tab does not stop independent inverter workers. No cloud
+integration, external assets or Node build is required.
 
-This tree additionally contains v0.5.0 research that is **not yet accepted**: CHINT DTSU666 communication research, an isolated research catalogue for the operator-confirmed CHINT meters, F32 decoder corrections and an offline electrical consistency utility with operating-state-conditioned current-floor and total-Q transition analysis and counter-continuity safeguards. None of it makes physical requests, changes acquisition schedules, promotes research candidates or alters measurement eligibility.
+v0.6.0 adds an **independent passive CHINT DTSU666 measurement-source path**.
+It parses existing inverter-to-meter Modbus RTU traffic without transmitting,
+stores raw frames before decoding in a separate meter SQLite database, exposes
+read-only status/history/raw-frame views and performs an explicitly asynchronous
+comparison with inverter-reported PCC values. No physical CHINT capture has been
+performed; all shipped CHINT observations are clearly labelled synthetic
+fixtures. The operational inverter schema v7, existing device identities,
+acquisition architecture and calculation-eligibility policy are unchanged. See
+[CHINT integration](docs/chint-integration.md) and the
+[physical integration procedure](docs/chint-physical-integration.md).
 
 ## Install
 
@@ -49,6 +62,32 @@ Both tools use local ownership locks, function code 03 only, raw-first evidence 
 
 Run offline checks with `python -m pytest -q`; optional Chromium browser tests require `pip install -e '.[browser]'` and `python -m playwright install chromium` (testing only, not runtime). For deliberately bounded, **physical** read-only acceptance, see `python tools/hardware_acceptance.py --help`. Do not run physical acceptance if another workstation owns acquisition.
 
+## CHINT DTSU666 passive evidence
+
+The CHINT path is separate from inverter acquisition. It accepts only bytes from
+an external receive-only tap and has no transmit method. The local private meter
+registry associates each meter with one installation; the service never opens a
+meter interface and browsers only query persisted evidence.
+
+```bash
+# Offline synthetic demonstration, no serial or network device is contacted
+python scripts/chint_offline_demo.py --output /tmp/opencode/chint-demo
+python scripts/chint_offline_demo.py --output /tmp/opencode/chint-demo --serve --port 8790
+
+# Replay a captured JSONL stream (no transmission)
+ari-sofar --config config.toml meters replay \
+  --registry /path/to/meters.toml --meter <meter-id> \
+  --capture /path/to/capture.jsonl --database /path/to/meters.sqlite \
+  --mode passive_capture --source-label passive_capture
+```
+
+Use `ARI_SOFAR_METERS` / `ARI_SOFAR_METER_DB` or optional `meter_registry` /
+`meter_database` settings to point the service at local private meter files.
+Do not commit real meter serials, captures or operational databases. Physical
+capture requires an isolated receive-only listener, exclusive bus ownership,
+operator authorization and observed serial parameters; see
+[CHINT physical integration](docs/chint-physical-integration.md).
+
 ## CLI
 
 ```bash
@@ -60,6 +99,10 @@ ari-sofar acquire --device inverter_lab --cycles 60
 ari-sofar acquire --device inverter_lab
 ari-sofar acquire --all
 ari-sofar status
+ari-sofar meters list
+ari-sofar meters status
+ari-sofar meters frames --meter <meter-id> --limit 50
+ari-sofar meters compare --meter <meter-id> --start ... --end ...
 ari-sofar export --device inverter_lab
 ari-sofar export --device inverter_lab --raw --format csv
 ari-sofar export --device inverter_lab --raw --format jsonl
@@ -73,4 +116,4 @@ The tracked laboratory fixture is a sanitized public test copy: its logger seria
 
 ## Integrity and uncertainty
 
-See [AGENTS.md](AGENTS.md), [measurement integrity](docs/measurement-integrity.md), [architecture](docs/architecture.md), [register validation](docs/register-validation.md), [hardware evidence](docs/hardware-evidence.md), the [measurement-source architecture](docs/measurement-source-architecture.md), the [reactive power investigation](docs/reactive-power-investigation.md), [battery and BMS coverage](docs/battery-bms-coverage.md), [capability-mask semantics](docs/capability-mask-semantics.md), the [bounded acquisition plan](docs/acquisition-plan.md), the [CHINT communication research](docs/chint-communication-research.md), the [operating-state acquisition investigation](docs/operating-state-acquisition.md), the [operational activation procedure](docs/operational-state-activation.md), the [adaptive scheduling design](docs/adaptive-acquisition-scheduling.md), the [internal DC bus research](docs/internal-dc-bus-research.md), the [DC bus integration design](docs/dc-bus-integration-design.md), the [measurement availability inventory](docs/measurement-availability-inventory.md), the [v0.5.0 acceptance procedure](docs/v0.5.0-acceptance.md), the [v0.5.0 browser acceptance](docs/v0.5.0-browser-acceptance.md), the [offline electrical consistency analysis](docs/electrical-consistency-analysis.md) and the optional, development-only [Emonio validation procedure](docs/emonia-validation.md). Register definitions marked candidate or provisional are not validated merely because reads succeeded.
+See [AGENTS.md](AGENTS.md), [measurement integrity](docs/measurement-integrity.md), [architecture](docs/architecture.md), [register validation](docs/register-validation.md), [hardware evidence](docs/hardware-evidence.md), the [measurement-source architecture](docs/measurement-source-architecture.md), the [reactive power investigation](docs/reactive-power-investigation.md), [battery and BMS coverage](docs/battery-bms-coverage.md), [capability-mask semantics](docs/capability-mask-semantics.md), the [bounded acquisition plan](docs/acquisition-plan.md), the [CHINT communication research](docs/chint-communication-research.md), the [CHINT integration](docs/chint-integration.md), the [CHINT physical integration procedure](docs/chint-physical-integration.md), the [v0.6.0 offline acceptance record](docs/v0.6.0-offline-acceptance.md), the [operating-state acquisition investigation](docs/operating-state-acquisition.md), the [operational activation procedure](docs/operational-state-activation.md), the [adaptive scheduling design](docs/adaptive-acquisition-scheduling.md), the [internal DC bus research](docs/internal-dc-bus-research.md), the [DC bus integration design](docs/dc-bus-integration-design.md), the [measurement availability inventory](docs/measurement-availability-inventory.md), the [v0.5.0 acceptance procedure](docs/v0.5.0-acceptance.md), the [v0.5.0 browser acceptance](docs/v0.5.0-browser-acceptance.md), the [offline electrical consistency analysis](docs/electrical-consistency-analysis.md) and the optional, development-only [Emonio validation procedure](docs/emonia-validation.md). Register definitions marked candidate or provisional are not validated merely because reads succeeded.

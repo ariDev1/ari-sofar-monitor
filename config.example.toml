@@ -1,5 +1,9 @@
 database = "ari-sofar.sqlite"
 catalogue = "registers/sofar_hyd_g3.toml"
+# Optional local private CHINT passive evidence files. Leave absent to disable
+# the meter path; the web service never opens a meter interface itself.
+# meter_database = "ari-sofar-meters.sqlite"
+# meter_registry = "meters.toml"
 
 # Copy to config.toml and fill in site-specific addresses. config.toml is ignored by git.
 [[devices]]

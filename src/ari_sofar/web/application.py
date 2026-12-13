@@ -16,6 +16,9 @@ from aiohttp import web, WSMsgType
 
 from ari_sofar import __version__
 from ari_sofar.acquisition import run_worker
+from ari_sofar.chint.catalogue import load_meter_catalogue
+from ari_sofar.chint.read import MeterReadQueries
+from ari_sofar.chint.registry import load_meter_registry
 from ari_sofar.cli import _load_device_catalogue, _transport
 from ari_sofar.devices import load_settings
 from ari_sofar.auxiliary import load_auxiliary
@@ -66,10 +69,14 @@ async def local_security(request, handler):
 
 class MonitorRuntime:
     def __init__(self, settings, catalogues, database, *, transport_factory=_transport,
-                  cycles=None, metadata_catalogues=None):
+                  cycles=None, metadata_catalogues=None, meters=(),
+                  meter_catalogues=None, meter_queries=None):
         self.settings = settings
         self.catalogues = catalogues
         self.metadata_catalogues = metadata_catalogues or {}
+        self.meters = tuple(meters)
+        self.meter_catalogues = meter_catalogues or {}
+        self.meter_queries = meter_queries
         self.queries = EvidenceQueries(database)
         self.transport_factory = transport_factory
         self.cycles = cycles
@@ -131,10 +138,13 @@ class MonitorRuntime:
 
 def create_app(settings, catalogues, database, *, start_workers=True,
                access_token=None, transport_factory=_transport, cycles=None, bind_host="127.0.0.1",
-               metadata_catalogues=None):
+               metadata_catalogues=None, meters=(), meter_catalogues=None,
+               meter_queries=None):
     runtime = MonitorRuntime(settings, catalogues, database,
                               transport_factory=transport_factory, cycles=cycles,
-                              metadata_catalogues=metadata_catalogues)
+                              metadata_catalogues=metadata_catalogues,
+                              meters=meters, meter_catalogues=meter_catalogues,
+                              meter_queries=meter_queries)
     app = web.Application(middlewares=[local_security], client_max_size=16_384)
     app[RUNTIME] = runtime
     app[ACCESS_TOKEN] = access_token
@@ -232,15 +242,51 @@ def main(argv=None):
     if not catalogues:
         parser.error("no valid enabled and configured devices")
 
+    def resolved(value):
+        path = Path(value)
+        return path if path.is_absolute() else Path(args.config).parent / path
+
+    meter_registry_path = os.environ.get("ARI_SOFAR_METERS") or settings.meter_registry
+    meter_registry = (load_meter_registry(resolved(meter_registry_path))
+                      if meter_registry_path else load_meter_registry(None))
+    meter_catalogues = {}
+    for label, reason in meter_registry.invalid_meters:
+        print(f"{label}: invalid meter configuration: {reason}", flush=True)
+    for meter in meter_registry.meters:
+        candidates = [
+            resolved(f"registers/{meter.catalogue}.toml"),
+            Path("registers") / f"{meter.catalogue}.toml",
+        ]
+        for path in dict.fromkeys(candidates):
+            if path.is_file():
+                try:
+                    candidate = load_meter_catalogue(path)
+                except (OSError, ValueError, KeyError) as exc:
+                    print(f"{meter.meter_id}: meter catalogue error: {exc}", flush=True)
+                    break
+                if candidate.id == meter.catalogue:
+                    meter_catalogues[meter.meter_id] = candidate
+                    break
+        else:
+            print(f"{meter.meter_id}: meter catalogue {meter.catalogue!r} is missing",
+                  flush=True)
+    meter_database = os.environ.get("ARI_SOFAR_METER_DB") or settings.meter_database
+    meter_queries = (MeterReadQueries(resolved(meter_database))
+                     if meter_database and meter_catalogues else None)
+
     def announce(_aiohttp_banner):
         # Called only after ownership and server binding have succeeded.
         print(f"ARI SOFAR Monitor v{__version__}: http://{args.host}:{args.port}/ "
-              f"({len(catalogues)} independent workers)", flush=True)
+              f"({len(catalogues)} independent workers, "
+              f"{len(meter_catalogues)} configured passive meter sources)", flush=True)
 
     try:
         web.run_app(create_app(settings, catalogues, settings.database, access_token=token,
                                bind_host=args.host,
-                               metadata_catalogues=metadata_catalogues),
+                               metadata_catalogues=metadata_catalogues,
+                               meters=meter_registry.meters,
+                               meter_catalogues=meter_catalogues,
+                               meter_queries=meter_queries),
                     host=args.host, port=args.port, print=announce,
                     handle_signals=True)
     except ServiceOwnershipError as exc:

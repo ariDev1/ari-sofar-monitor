@@ -1,5 +1,6 @@
 """Command-line entry point for read-only acquisition and evidence export."""
 import argparse
+import json
 import os
 from pathlib import Path
 import sys
@@ -67,6 +68,35 @@ def parser():
     serve = commands.add_parser("serve")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8788)
+    meters = commands.add_parser("meters")
+    meters_commands = meters.add_subparsers(dest="meters_command", required=True)
+    meter_list = meters_commands.add_parser("list")
+    meter_list.add_argument("--registry")
+    meter_list.add_argument("--database")
+    replay = meters_commands.add_parser("replay")
+    replay.add_argument("--meter", required=True)
+    replay.add_argument("--capture", required=True)
+    replay.add_argument("--database")
+    replay.add_argument("--registry")
+    replay.add_argument("--mode", default="synthetic_fixture",
+                        choices=("synthetic_fixture", "offline_replay", "passive_capture"))
+    replay.add_argument("--source-label", default="synthetic_fixture")
+    meter_status = meters_commands.add_parser("status")
+    meter_status.add_argument("--registry")
+    meter_status.add_argument("--database")
+    meter_frames = meters_commands.add_parser("frames")
+    meter_frames.add_argument("--meter", required=True)
+    meter_frames.add_argument("--session")
+    meter_frames.add_argument("--database")
+    meter_frames.add_argument("--registry")
+    meter_frames.add_argument("--limit", type=int, default=50)
+    compare_command = meters_commands.add_parser("compare")
+    compare_command.add_argument("--meter", required=True)
+    compare_command.add_argument("--start", required=True)
+    compare_command.add_argument("--end", required=True)
+    compare_command.add_argument("--tolerance", type=float, default=2.0)
+    compare_command.add_argument("--database")
+    compare_command.add_argument("--registry")
     export = commands.add_parser("export")
     export.add_argument("--device", required=True)
     export.add_argument("--output")
@@ -104,6 +134,97 @@ def _print_cycle(device, catalogue, cycle_id, blocks, overrun, raw=False, **erro
         print(f"{device.id}: {key.replace('_', ' ')}: {error}", file=sys.stderr)
 
 
+def _resolve_config_path(config_path, value):
+    path = Path(value)
+    return path if path.is_absolute() else Path(config_path).parent / path
+
+
+def _meter_registry(settings, args):
+    from .chint.registry import load_meter_registry
+    configured = (getattr(args, "registry", None) or os.environ.get("ARI_SOFAR_METERS") or
+                  settings.meter_registry)
+    return load_meter_registry(_resolve_config_path(args.config, configured)
+                               if configured else None)
+
+
+def _meter_context(settings, args):
+    from .chint.catalogue import load_meter_catalogue
+    registry = _meter_registry(settings, args)
+    meter = registry.get(args.meter)
+    if meter is None:
+        raise ValueError(f"Unknown meter {args.meter!r}")
+    candidates = [
+        _resolve_config_path(args.config, f"registers/{meter.catalogue}.toml"),
+        Path("registers") / f"{meter.catalogue}.toml",
+    ]
+    catalogue = None
+    for path in dict.fromkeys(candidates):
+        if path.is_file():
+            candidate = load_meter_catalogue(path)
+            if candidate.id == meter.catalogue:
+                catalogue = candidate
+                break
+    if catalogue is None:
+        raise ValueError(f"Meter catalogue {meter.catalogue!r} is missing")
+    database = (getattr(args, "database", None) or os.environ.get("ARI_SOFAR_METER_DB") or
+                settings.meter_database or "ari-sofar-meters.sqlite")
+    return meter, catalogue, _resolve_config_path(args.config, database)
+
+
+def _meters_command(settings, args):
+    from .chint.ingest import replay_file
+    from .chint.read import MeterReadQueries
+    from .chint.store import MeterStore
+    registry = _meter_registry(settings, args)
+    for label, reason in registry.invalid_meters:
+        print(f"{label}: invalid meter configuration: {reason}", file=sys.stderr)
+    if args.meters_command == "list":
+        for meter in registry.meters:
+            print(f"{meter.meter_id}\t{meter.name}\t{meter.installation_id}\t"
+                  f"{meter.transport}\t{meter.catalogue}")
+        if not registry.meters:
+            print("No passive CHINT meter sources configured.")
+        return 0
+    if args.meters_command == "status":
+        queries = MeterReadQueries(getattr(args, "database", None) or
+                                   os.environ.get("ARI_SOFAR_METER_DB") or
+                                   settings.meter_database or
+                                   _resolve_config_path(args.config,
+                                                        "ari-sofar-meters.sqlite"))
+        for item in registry.meters:
+            status = queries.status(item.meter_id)
+            print(f"{item.meter_id}: {status['sessions']} session(s), "
+                  f"{status['observations']} observation(s), {status['frames']} frame(s), "
+                  f"latest {status['latest_observation_at']}, "
+                  f"source {'synthetic' if status['synthetic'] else 'captured'}")
+        return 0
+    meter, catalogue, database = _meter_context(settings, args)
+    if args.meters_command == "replay":
+        store = MeterStore(database)
+        try:
+            result = replay_file(store, meter, catalogue, args.capture,
+                                 mode=args.mode, source_label=args.source_label)
+        finally:
+            store.close()
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    queries = MeterReadQueries(database)
+    if args.meters_command == "frames":
+        limit = max(1, min(args.limit, 1000))
+        for frame in queries.frames(meter.meter_id, args.session, limit):
+            print(f"{frame['frame_id']}\t{frame['observed_at']}\t{frame['direction']}\t"
+                  f"{frame['raw_hex']}\t{frame['parse_status']}\t{frame['error'] or ''}")
+        return 0
+    if args.meters_command == "compare":
+        from .chint.comparison import compare
+        result = compare(database, settings.database, meter.meter_id,
+                         meter.installation_id, catalogue, args.start, args.end,
+                         tolerance_s=args.tolerance)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    raise ValueError("Unknown meters command")
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     if args.command == "serve":
@@ -115,6 +236,8 @@ def main(argv=None):
         if settings.invalid_devices:
             for name, reason in settings.invalid_devices:
                 print(f"{name}: invalid device configuration: {reason}", file=sys.stderr)
+        if args.command == "meters":
+            return _meters_command(settings, args)
         if args.command == "devices":
             if args.devices_command == "list":
                 for d in settings.devices:
