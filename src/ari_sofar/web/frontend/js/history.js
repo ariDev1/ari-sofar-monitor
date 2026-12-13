@@ -748,9 +748,32 @@ export async function select(item, pin = true) {
     return;
   }
   const generation = state.generation, selectedId = identity(pinned);
-  const [exact, related] = await Promise.all([
-    querySample(pinned.device_id, pinned.measurement_id),
-    queryCycle(pinned.device_id, pinned.cycle_id)]);
+  let exact, related;
+  try {
+    [exact, related] = await Promise.all([
+      querySample(pinned.device_id, pinned.measurement_id),
+      queryCycle(pinned.device_id, pinned.cycle_id)]);
+  } catch (error) {
+    if (!/^404\b/.test(error.message)) throw error;
+    if (generation !== state.generation || selectedId !== identity(state.selected)) return;
+    const summary = element("sample-summary"); summary.replaceChildren();
+    const note = document.createElement("span");
+    note.textContent = "This sample is no longer retained. The configured recording " +
+      "period has expired or rolling cleanup removed its cycle.";
+    summary.append(note);
+    const details = element("sample-details"); details.replaceChildren();
+    renderDetails(details, {
+      Status: "No longer retained",
+      "Measurement ID": pinned.measurement_id,
+      Cycle: pinned.cycle_id,
+      Channel: pinned.series_id,
+      "Last known timestamp (UTC)": pinned.response_received_at,
+      "Selected value (last known)": `${pinned.value} ${pinned.unit}`,
+      Note: "Previously deleted measurements cannot be restored.",
+    });
+    state.selectedEvidence = null;
+    return;
+  }
   if (generation !== state.generation || selectedId !== identity(state.selected)) return;
   const sameBlock = related.measurements.filter(m => m.block_id === pinned.block_id);
   const byName = new Map(sameBlock.map(m => [m.name, m]));

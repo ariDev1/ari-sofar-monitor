@@ -1,6 +1,11 @@
-"""Append-only SQLite evidence storage with explicit, loss-preserving migrations."""
+"""Versioned SQLite evidence storage with loss-preserving migrations.
+
+Rolling retention deletes expired history through explicit bounded batches; the
+latest device knowledge remains available independently of the recording window.
+"""
 import json
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from .measurements import BlockResult, DecodedMeasurement, iso
@@ -457,6 +462,251 @@ class Store:
     def export_raw_jsonl(self, device_id: str, destination) -> None:
         from .evidence_export import export_lines
         destination.writelines(export_lines(self.db, device_id, "raw", "jsonl"))
+
+
+    # ---- rolling retention -------------------------------------------------
+    def _keep_cycle_ids(self):
+        """Create a run-local keep set for current device knowledge.
+
+        The latest cycle per device preserves the newest complete presentation.
+        The latest block per device/name preserves the latest state, capability
+        mask, internal observation and last-failure evidence even when those
+        blocks are acquired less often than electrical cycles.
+        """
+        self.db.execute("DROP TABLE IF EXISTS temp.retention_keep_cycles")
+        self.db.execute("CREATE TEMP TABLE retention_keep_cycles("
+                        "cycle_id TEXT PRIMARY KEY)")
+        self.db.execute("""INSERT OR IGNORE INTO temp.retention_keep_cycles(cycle_id)
+          SELECT cycle_id FROM (
+            SELECT cycle_id, ROW_NUMBER() OVER (
+              PARTITION BY device_id ORDER BY started_at DESC, cycle_id DESC) AS rn
+            FROM cycles) WHERE rn=1""")
+        self.db.execute("""INSERT OR IGNORE INTO temp.retention_keep_cycles(cycle_id)
+          SELECT cycle_id FROM blocks WHERE block_id IN (
+            SELECT MAX(block_id) FROM blocks GROUP BY device_id, name)""")
+        self.db.execute("""INSERT OR IGNORE INTO temp.retention_keep_cycles(cycle_id)
+          SELECT cycle_id FROM blocks WHERE block_id IN (
+            SELECT MAX(block_id) FROM blocks WHERE outcome='success'
+            GROUP BY device_id, name)""")
+        self.db.commit()
+
+    def _keep_snapshot_ids(self):
+        """Latest metadata/diagnostic snapshots remain device knowledge.
+
+        Latest overall and latest completed snapshots cover current presentation;
+        one snapshot per device/kind/parameter preserves the last successful
+        observation of infrequently acquired fields.
+        """
+        self.db.execute("DROP TABLE IF EXISTS temp.retention_keep_snapshots")
+        self.db.execute("CREATE TEMP TABLE retention_keep_snapshots("
+                        "snapshot_id TEXT PRIMARY KEY)")
+        self.db.execute("""INSERT OR IGNORE INTO temp.retention_keep_snapshots(snapshot_id)
+          SELECT snapshot_id FROM (
+            SELECT snapshot_id, ROW_NUMBER() OVER (
+              PARTITION BY device_id, kind ORDER BY started_at DESC, snapshot_id DESC) AS rn
+            FROM auxiliary_snapshots) WHERE rn=1""")
+        self.db.execute("""INSERT OR IGNORE INTO temp.retention_keep_snapshots(snapshot_id)
+          SELECT snapshot_id FROM (
+            SELECT snapshot_id, ROW_NUMBER() OVER (
+              PARTITION BY device_id, kind ORDER BY completed_at DESC, snapshot_id DESC) AS rn
+            FROM auxiliary_snapshots WHERE completed_at IS NOT NULL) WHERE rn=1""")
+        self.db.execute("""INSERT OR IGNORE INTO temp.retention_keep_snapshots(snapshot_id)
+          SELECT s.snapshot_id FROM auxiliary_snapshots s
+          JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
+          WHERE b.block_id IN (
+            SELECT MAX(b2.block_id) FROM auxiliary_blocks b2
+            JOIN auxiliary_snapshots s2 ON s2.snapshot_id=b2.snapshot_id
+            JOIN auxiliary_values v2 ON v2.block_id=b2.block_id
+            GROUP BY s2.device_id, s2.kind, b2.parameter_id)""")
+        self.db.commit()
+
+    def _delete_cycle_batch(self, cycle_ids):
+        placeholders = ",".join("?" for _ in cycle_ids)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            audit = self.db.execute(
+                f"""DELETE FROM provenance_audit WHERE measurement_id IN (
+                    SELECT measurement_id FROM measurements
+                    WHERE cycle_id IN ({placeholders}))""", cycle_ids).rowcount
+            measurements = self.db.execute(
+                f"DELETE FROM measurements WHERE cycle_id IN ({placeholders})",
+                cycle_ids).rowcount
+            blocks = self.db.execute(
+                f"DELETE FROM blocks WHERE cycle_id IN ({placeholders})",
+                cycle_ids).rowcount
+            cycles = self.db.execute(
+                f"DELETE FROM cycles WHERE cycle_id IN ({placeholders})",
+                cycle_ids).rowcount
+            self.db.commit()
+            return {"audit": audit, "measurements": measurements,
+                    "blocks": blocks, "cycles": cycles}
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def _delete_auxiliary_batch(self, snapshot_ids):
+        placeholders = ",".join("?" for _ in snapshot_ids)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            values = self.db.execute(
+                f"""DELETE FROM auxiliary_values WHERE block_id IN (
+                    SELECT block_id FROM auxiliary_blocks
+                    WHERE snapshot_id IN ({placeholders}))""", snapshot_ids).rowcount
+            blocks = self.db.execute(
+                f"DELETE FROM auxiliary_blocks WHERE snapshot_id IN ({placeholders})",
+                snapshot_ids).rowcount
+            snapshots = self.db.execute(
+                f"DELETE FROM auxiliary_snapshots WHERE snapshot_id IN ({placeholders})",
+                snapshot_ids).rowcount
+            self.db.commit()
+            return {"aux_values": values, "aux_blocks": blocks,
+                    "aux_snapshots": snapshots}
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def cleanup_expired(self, cutoff: str, *, batch_cycles: int = 500,
+                        batch_aux: int = 250, max_batches: int = 80,
+                        time_budget_s: float = 6.0, yield_seconds: float = 0.02) -> dict:
+        """Delete expired measurement history in bounded, committed batches.
+
+        The cutoff is compared with the original acquisition timestamp. The
+        latest cycle, latest block per device/name and latest auxiliary
+        observations are retained as persistent device knowledge. Each batch is
+        a short ``BEGIN IMMEDIATE`` transaction, so an interrupted or busy run
+        leaves only completed batches behind and can resume safely.
+        """
+        parsed = datetime.fromisoformat(cutoff)
+        if parsed.tzinfo is None:
+            raise ValueError("cutoff must include a UTC offset")
+        cutoff = parsed.astimezone(timezone.utc).isoformat()
+        started = time.monotonic()
+        totals = {"cycles": 0, "blocks": 0, "measurements": 0, "audit": 0,
+                  "aux_snapshots": 0, "aux_blocks": 0, "aux_values": 0,
+                  "batches": 0, "error": None, "busy": False}
+        try:
+            self.db.execute("PRAGMA foreign_keys=ON")
+            self._keep_cycle_ids()
+            devices = [row[0] for row in self.db.execute(
+                "SELECT DISTINCT device_id FROM cycles ORDER BY device_id")]
+            cycle_batches = 0
+            while cycle_batches < max_batches and time.monotonic() - started < time_budget_s:
+                batch = []
+                for device in devices:
+                    remaining = batch_cycles - len(batch)
+                    if remaining <= 0:
+                        break
+                    batch.extend(row[0] for row in self.db.execute("""
+                      SELECT cycle_id FROM cycles
+                      WHERE device_id=? AND started_at < ?
+                        AND cycle_id NOT IN (SELECT cycle_id FROM temp.retention_keep_cycles)
+                      ORDER BY started_at LIMIT ?""", (device, cutoff, remaining)))
+                if not batch:
+                    break
+                deleted = self._delete_cycle_batch(batch)
+                for key, value in deleted.items():
+                    totals[key] += value
+                cycle_batches += 1
+                totals["batches"] += 1
+                if yield_seconds:
+                    time.sleep(yield_seconds)
+            self._keep_snapshot_ids()
+            pairs = [tuple(row) for row in self.db.execute(
+                "SELECT DISTINCT device_id,kind FROM auxiliary_snapshots "
+                "ORDER BY device_id,kind")]
+            aux_batches = 0
+            while aux_batches < max_batches and time.monotonic() - started < time_budget_s:
+                batch = []
+                for device, kind in pairs:
+                    remaining = batch_aux - len(batch)
+                    if remaining <= 0:
+                        break
+                    batch.extend(row[0] for row in self.db.execute("""
+                      SELECT snapshot_id FROM auxiliary_snapshots
+                      WHERE device_id=? AND kind=? AND started_at < ?
+                        AND snapshot_id NOT IN (
+                          SELECT snapshot_id FROM temp.retention_keep_snapshots)
+                      ORDER BY started_at LIMIT ?""",
+                      (device, kind, cutoff, remaining)))
+                if not batch:
+                    break
+                deleted = self._delete_auxiliary_batch(batch)
+                for key, value in deleted.items():
+                    totals[key] += value
+                aux_batches += 1
+                totals["batches"] += 1
+                if yield_seconds:
+                    time.sleep(yield_seconds)
+            # A cheap indexed probe tells the caller whether catch-up remains.
+            backlog = False
+            for device in devices:
+                if self.db.execute("""SELECT 1 FROM cycles
+                    WHERE device_id=? AND started_at < ?
+                      AND cycle_id NOT IN (
+                        SELECT cycle_id FROM temp.retention_keep_cycles) LIMIT 1""",
+                    (device, cutoff)).fetchone():
+                    backlog = True
+                    break
+            if not backlog:
+                for device, kind in pairs:
+                    if self.db.execute("""SELECT 1 FROM auxiliary_snapshots
+                        WHERE device_id=? AND kind=? AND started_at < ?
+                          AND snapshot_id NOT IN (
+                            SELECT snapshot_id FROM temp.retention_keep_snapshots)
+                        LIMIT 1""", (device, kind, cutoff)).fetchone():
+                        backlog = True
+                        break
+            totals["backlog"] = backlog
+            totals["cutoff"] = cutoff
+            totals["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            return totals
+        except sqlite3.OperationalError as exc:
+            totals["error"] = str(exc)
+            totals["busy"] = "busy" in str(exc).lower() or "locked" in str(exc).lower()
+            totals["backlog"] = True
+            totals["cutoff"] = cutoff
+            totals["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            return totals
+
+    def retention_plan(self, cutoff: str, *, sample_cycles: int = 200) -> dict:
+        """Bounded estimate of expired evidence; no rows are deleted."""
+        parsed = datetime.fromisoformat(cutoff)
+        if parsed.tzinfo is None:
+            raise ValueError("cutoff must include a UTC offset")
+        cutoff = parsed.astimezone(timezone.utc).isoformat()
+        total_cycles = self.db.execute("SELECT COUNT(*) FROM cycles").fetchone()[0]
+        expired_cycles = self.db.execute(
+            "SELECT COUNT(*) FROM cycles WHERE started_at < ?", (cutoff,)).fetchone()[0]
+        sample = [row[0] for row in self.db.execute(
+            "SELECT cycle_id FROM cycles WHERE started_at < ? LIMIT ?",
+            (cutoff, max(1, sample_cycles)))]
+        if sample:
+            placeholders = ",".join("?" for _ in sample)
+            sample_measurements = self.db.execute(
+                f"SELECT COUNT(*) FROM measurements WHERE cycle_id IN ({placeholders})",
+                sample).fetchone()[0]
+            sample_blocks = self.db.execute(
+                f"SELECT COUNT(*) FROM blocks WHERE cycle_id IN ({placeholders})",
+                sample).fetchone()[0]
+        else:
+            sample_measurements = sample_blocks = 0
+        ratio = (sample_measurements / len(sample)) if sample else 0.0
+        block_ratio = (sample_blocks / len(sample)) if sample else 0.0
+        aux_total = self.db.execute("SELECT COUNT(*) FROM auxiliary_snapshots").fetchone()[0]
+        aux_expired = self.db.execute(
+            "SELECT COUNT(*) FROM auxiliary_snapshots WHERE started_at < ?",
+            (cutoff,)).fetchone()[0]
+        return {
+            "cutoff": cutoff,
+            "total_cycles": total_cycles,
+            "expired_cycles": expired_cycles,
+            "estimated_expired_measurements": round(ratio * expired_cycles),
+            "estimated_expired_blocks": round(block_ratio * expired_cycles),
+            "sampled_cycles": len(sample),
+            "auxiliary_snapshots_total": aux_total,
+            "auxiliary_snapshots_expired": aux_expired,
+            "expired_fraction": (expired_cycles / total_cycles) if total_cycles else 0.0,
+        }
 
     def close(self) -> None:
         self.db.close()

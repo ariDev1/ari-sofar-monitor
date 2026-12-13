@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import threading
 
@@ -97,6 +98,18 @@ def parser():
     compare_command.add_argument("--tolerance", type=float, default=2.0)
     compare_command.add_argument("--database")
     compare_command.add_argument("--registry")
+    retention = commands.add_parser("retention")
+    retention_commands = retention.add_subparsers(dest="retention_command", required=True)
+    retention_commands.add_parser("status")
+    retention_plan_parser = retention_commands.add_parser("plan")
+    retention_plan_parser.add_argument("--hours", type=int,
+                                       help="Estimate a candidate period without writing configuration")
+    retention_run = retention_commands.add_parser("run")
+    retention_run.add_argument("--confirm", action="store_true")
+    retention_run.add_argument("--max-batches", type=int, default=20)
+    retention_run.add_argument("--batch-cycles", type=int, default=500)
+    retention_run.add_argument("--batch-aux", type=int, default=250)
+    retention_run.add_argument("--time-budget", type=float, default=3.0)
     export = commands.add_parser("export")
     export.add_argument("--device", required=True)
     export.add_argument("--output")
@@ -225,6 +238,47 @@ def _meters_command(settings, args):
     raise ValueError("Unknown meters command")
 
 
+def _retention_command(settings, args):
+    from datetime import datetime, timezone
+    from .retention import (plan_retention, policy_description, read_state,
+                            retention_cutoff, storage_report)
+    from .storage import Store
+    if args.retention_command == "status":
+        report = storage_report(settings.database, settings.retention_hours,
+                                read_state(settings.database),
+                                devices=tuple(d.id for d in settings.devices))
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    if args.retention_command == "plan" and getattr(args, "hours", None) is not None:
+        from .devices import parse_retention_hours
+        hours = parse_retention_hours(args.hours)
+    else:
+        hours = settings.retention_hours
+    if hours is None:
+        raise ValueError("Retention is unlimited; configure retention_hours or use --hours")
+    now = datetime.now(timezone.utc)
+    cutoff = retention_cutoff(now, hours)
+    if args.retention_command == "plan":
+        plan = plan_retention(settings.database, cutoff)
+        plan["policy"] = policy_description(hours)
+        print(json.dumps(plan, indent=2, sort_keys=True))
+        return 0
+    if not args.confirm:
+        raise ValueError("retention run requires --confirm")
+    if args.max_batches <= 0:
+        raise ValueError("--max-batches must be positive")
+    store = Store(settings.database)
+    try:
+        counts = store.cleanup_expired(
+            cutoff, batch_cycles=max(1, args.batch_cycles),
+            batch_aux=max(1, args.batch_aux), max_batches=args.max_batches,
+            time_budget_s=max(0.1, args.time_budget))
+        print(json.dumps(counts, indent=2, sort_keys=True))
+        return 0 if not counts.get("error") else 2
+    finally:
+        store.close()
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     if args.command == "serve":
@@ -238,6 +292,8 @@ def main(argv=None):
                 print(f"{name}: invalid device configuration: {reason}", file=sys.stderr)
         if args.command == "meters":
             return _meters_command(settings, args)
+        if args.command == "retention":
+            return _retention_command(settings, args)
         if args.command == "devices":
             if args.devices_command == "list":
                 for d in settings.devices:
@@ -378,7 +434,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("Acquisition stopped.", file=sys.stderr)
         return 130
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+    except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error) as exc:
         print(f"ari-sofar: {exc}", file=sys.stderr)
         return 2
     finally:

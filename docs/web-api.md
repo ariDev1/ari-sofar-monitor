@@ -1,10 +1,12 @@
-# Local read-only API v1
+# Local API v1
 
-The aiohttp service listens on `127.0.0.1:8788` by default. All response evidence originates from SQLite. It does not expose a register read/write operation, arbitrary SQL, a control action, or a firmware action. Routes are GET-only.
+The aiohttp service listens on `127.0.0.1:8788` by default. All response evidence originates from SQLite. It does not expose a register read/write operation, arbitrary SQL, a control action, or a firmware action. Evidence routes are GET-only. The sole state-changing route is the narrowly validated local retention setting (`POST /api/v1/storage/retention`); it changes only `retention_hours` in `config.toml` and never talks to a device.
 
 | Route | Purpose |
 |---|---|
 | `/api/v1/version` | The running backend version, the only value the frontend displays in the header |
+| `/api/v1/storage` | Cached measurement-storage policy, database/WAL and filesystem sizes, available recording duration, cleanup status and expandable SQLite page/free-page details. Read-only. |
+| `/api/v1/storage/retention` (POST) | Validated local retention policy change: `{"hours": 6\|12\|24\|48\|168\|"unlimited", "confirm": bool}`. Destructive changes require explicit confirmation. No Modbus, firmware, file-editing or SQL capability. |
 | `/api/v1/devices` | Sanitized registry, invalid-device reports, worker identities; completed discovery observations carry independent source/timestamps, stale flag and masked serial agreement |
 | `/api/v1/devices/{device_id}/latest` | Latest **completed** cycle, its independently timed blocks, decoded rows, separately calculated values, and an `internal` object that separates latest-cycle presence from independent latest-success state/DC-bus observations with exact timestamps, ages, target/freshness thresholds, capability and latest block outcome |
 | `/api/v1/devices/{device_id}/history?channel=...&start=...&end=...&limit=...&cursor=...` | Exact persisted observations; 1–1,000 per page, stable measurement-ID cursor |
@@ -55,6 +57,6 @@ The registry endpoint omits logger and inverter serials. New device-metadata sna
 
 Every response carries `Cache-Control: no-store`, including the packaged frontend, so an application update cannot be masked by an older cached bundle. `pyproject.toml` is the single version source; `/api/v1/version` reads the installed package metadata.
 
-Query read connections use SQLite `mode=ro`; the service initializes/migrates the database before workers start. Schema v5 adds `measurements_history(device_id,name,response_received_at,measurement_id)` and `measurements_cycle(cycle_id,measurement_id)`. Historical query limits and energy density limits prevent unbounded browser reads. Exports intentionally stream the requested interval in bounded batches.
+Historical query connections use SQLite `mode=ro`; the service initializes/migrates the database before workers start. Rolling retention runs in the acquisition service with short write transactions and preserves the latest device knowledge. The storage GET route and `retention status/plan` inspect read-only; the settings POST writes only the validated local configuration key. Schema v5 adds `measurements_history(device_id,name,response_received_at,measurement_id)` and `measurements_cycle(cycle_id,measurement_id)`. Historical query limits and energy density limits prevent unbounded browser reads. Exports intentionally stream the requested interval in bounded batches.
 
 CHINT meter evidence uses a **separate meter SQLite database** with its own schema version 1. The operational inverter schema v7 is not migrated. Meter endpoints are read-only and never start acquisition or open a serial interface. A missing meter database returns no observations, not zeros; synthetic sessions remain labelled `synthetic_fixture` in every response.

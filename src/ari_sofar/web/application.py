@@ -24,6 +24,7 @@ from ari_sofar.devices import load_settings
 from ari_sofar.auxiliary import load_auxiliary
 from ari_sofar.diagnostics import DiagnosticsJob, load_diagnostic_catalogue
 from ari_sofar.metadata_discovery import MetadataDiscovery
+from ari_sofar.retention import RetentionManager
 from ari_sofar.storage import Store
 from .ownership import ServiceOwnership, ServiceOwnershipError
 from .keys import RUNTIME, ACCESS_TOKEN, BIND_HOST
@@ -71,7 +72,8 @@ async def local_security(request, handler):
 class MonitorRuntime:
     def __init__(self, settings, catalogues, database, *, transport_factory=_transport,
                   cycles=None, metadata_catalogues=None, diagnostics_catalogues=None,
-                  meters=(), meter_catalogues=None, meter_queries=None):
+                  meters=(), meter_catalogues=None, meter_queries=None,
+                  config_path=None, start_retention=False):
         self.settings = settings
         self.catalogues = catalogues
         self.metadata_catalogues = metadata_catalogues or {}
@@ -90,6 +92,9 @@ class MonitorRuntime:
         self.loop = None
         self.executor = ThreadPoolExecutor(max_workers=max(2, len(catalogues) + 1),
                                            thread_name_prefix="sofar-worker")
+        self.retention = RetentionManager(database, config_path,
+                                          settings.retention_hours)
+        self.start_retention = start_retention
 
     def publish(self, device_id, cycle_id, **errors):
         if errors:
@@ -123,8 +128,18 @@ class MonitorRuntime:
         finally:
             store.close()
 
+    def storage_status(self, *, force=False):
+        return self.retention.stats(force=force,
+                                    devices=tuple(d.id for d in self.settings.devices))
+
+    def set_retention(self, hours, *, confirm=False):
+        policy = self.retention.apply_policy(hours, confirm=confirm)
+        return policy, self.storage_status(force=True)
+
     async def start(self):
         self.loop = asyncio.get_running_loop()
+        if self.start_retention:
+            self.retention.start()
         devices = [d for d in self.settings.devices if d.id in self.catalogues]
         self.ownership = ServiceOwnership(devices)
         try:
@@ -136,6 +151,7 @@ class MonitorRuntime:
 
     async def close(self):
         self.stop.set()
+        self.retention.close()
         if self.workers:
             await asyncio.gather(*self.workers.values(), return_exceptions=True)
             self.workers.clear()
@@ -148,13 +164,14 @@ class MonitorRuntime:
 def create_app(settings, catalogues, database, *, start_workers=True,
                access_token=None, transport_factory=_transport, cycles=None, bind_host="127.0.0.1",
                metadata_catalogues=None, diagnostics_catalogues=None, meters=(),
-               meter_catalogues=None, meter_queries=None):
+               meter_catalogues=None, meter_queries=None, config_path=None):
     runtime = MonitorRuntime(settings, catalogues, database,
                               transport_factory=transport_factory, cycles=cycles,
                               metadata_catalogues=metadata_catalogues,
                               diagnostics_catalogues=diagnostics_catalogues,
                               meters=meters, meter_catalogues=meter_catalogues,
-                              meter_queries=meter_queries)
+                              meter_queries=meter_queries, config_path=config_path,
+                              start_retention=start_workers and config_path is not None)
     app = web.Application(middlewares=[local_security], client_max_size=16_384)
     app[RUNTIME] = runtime
     app[ACCESS_TOKEN] = access_token
@@ -305,7 +322,8 @@ def main(argv=None):
                                diagnostics_catalogues=diagnostics_catalogues,
                                meters=meter_registry.meters,
                                meter_catalogues=meter_catalogues,
-                               meter_queries=meter_queries),
+                               meter_queries=meter_queries,
+                               config_path=args.config),
                     host=args.host, port=args.port, print=announce,
                     handle_signals=True)
     except ServiceOwnershipError as exc:

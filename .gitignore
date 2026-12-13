@@ -22,3 +22,4 @@ private/
 *.private.jsonl
 *.private.csv
 *.measurement-export.*
+*.retention-state.json

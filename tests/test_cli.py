@@ -62,3 +62,34 @@ def test_cli_acquisition_respects_local_service_owner(tmp_path, capsys, monkeypa
         assert main(["--config", str(path), "acquire", "--device", device.id, "--once"]) == 2
         assert main(["--config", str(path), "devices", "test", "--device", device.id]) == 2
     assert "already owns" in capsys.readouterr().err
+
+
+def test_retention_plan_is_read_only_and_run_requires_confirmation(tmp_path, capsys):
+    import hashlib
+    import json
+    import sys
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_history_layers_browser import build_history_database
+    from ari_sofar.storage import Store
+
+    database = tmp_path / "retention.sqlite"
+    build_history_database(database)
+    config = (ROOT / "config.example.toml").read_text().replace(
+        'database = "ari-sofar.sqlite"', f'database = "{database}"')
+    path = tmp_path / "config.toml"
+    path.write_text(config)
+    before = hashlib.sha256(database.read_bytes()).hexdigest()
+    assert main(["--config", str(path), "retention", "plan", "--hours", "24"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["policy"]["hours"] == 24
+    assert plan["total_cycles"] > 0
+    assert hashlib.sha256(database.read_bytes()).hexdigest() == before
+    assert main(["--config", str(path), "retention", "run"]) == 2
+    assert "--confirm" in capsys.readouterr().err
+    assert main(["--config", str(path), "retention", "run", "--confirm",
+                 "--max-batches", "1"]) == 0
+    counts = json.loads(capsys.readouterr().out)
+    assert "cycles" in counts
+    store = Store(database)
+    assert store.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    store.close()

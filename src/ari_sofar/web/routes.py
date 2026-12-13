@@ -8,7 +8,10 @@ from ari_sofar import __version__
 from ari_sofar.battery import (configured_capacity_estimate,
                                decode_served_pack,
                                inferred_nominal_capacity)
+from ari_sofar.devices import RETENTION_HOURS
 from ari_sofar.diagnostics import HISTORY_FIELDS
+from ari_sofar.retention import (RetentionConfirmationRequired,
+                                 RetentionError)
 from .capability import ac_capability, internal_status
 from .keys import RUNTIME
 # Repository-root research catalogue. Installed deployments may not ship it;
@@ -839,8 +842,41 @@ async def export(request):
     return response
 
 
+async def storage(request):
+    runtime = _runtime(request)
+    return web.json_response(await asyncio.to_thread(runtime.storage_status))
+
+
+async def storage_retention(request):
+    runtime = _runtime(request)
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError) as exc:
+        raise web.HTTPBadRequest(text="JSON body required") from exc
+    if not isinstance(payload, dict) or "hours" not in payload:
+        raise web.HTTPBadRequest(text="hours is required")
+    value = payload["hours"]
+    if isinstance(value, bool) or not (
+            value in (None, "unlimited") or
+            (isinstance(value, int) and value in RETENTION_HOURS)):
+        raise web.HTTPBadRequest(text="hours must be 6, 12, 24, 48, 168 or 'unlimited'")
+    confirm = payload.get("confirm", False)
+    if not isinstance(confirm, bool):
+        raise web.HTTPBadRequest(text="confirm must be a boolean")
+    try:
+        policy, stats = await asyncio.to_thread(
+            runtime.set_retention, value, confirm=confirm)
+    except RetentionConfirmationRequired as exc:
+        raise web.HTTPConflict(text=str(exc)) from exc
+    except RetentionError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    return web.json_response({"ok": True, "policy": policy, "stats": stats})
+
+
 def register_routes(app):
     app.router.add_get("/api/v1/version", version)
+    app.router.add_get("/api/v1/storage", storage)
+    app.router.add_post("/api/v1/storage/retention", storage_retention)
     app.router.add_get("/api/v1/devices", devices)
     app.router.add_get("/api/v1/devices/{device_id}/latest", latest)
     app.router.add_get("/api/v1/devices/{device_id}/history", history)

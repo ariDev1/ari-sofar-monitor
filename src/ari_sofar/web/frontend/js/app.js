@@ -3,6 +3,7 @@ import {renderMeasurements} from "./measurements.js";
 import {renderQuadrant, quadrantSummary} from "./quadrant.js";
 import {refreshHistory, resetHistory, setupHistory, state as historyState} from "./history.js";
 import {setupDrawers, updateContext, setDeviceNames} from "./drawers.js";
+import {setupStorage} from "./storage.js";
 import {refreshMeterSummary} from "./meter.js";
 import {renderInternal, setupInternal} from "./internal.js";
 import {setupWorkspace, updateSummaries, isPanelCollapsed,
@@ -139,6 +140,7 @@ function showError(error) {
 async function init() {
   setupWorkspace();
   setupDrawers();
+  setupStorage();
   setupHistory();
   setupInternal();
   onPanelExpanded("quadrant", () => {

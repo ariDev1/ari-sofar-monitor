@@ -6,6 +6,16 @@ async function get(path, signal) {
 }
 const path = id => `/api/v1/devices/${encodeURIComponent(id)}`;
 export const version = () => get("/api/v1/version");
+export const storageStatus = () => get("/api/v1/storage");
+export async function updateRetention(hours, confirm = false) {
+  const response = await fetch("/api/v1/storage/retention", {
+    method: "POST", credentials: "same-origin",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({hours, confirm}),
+  });
+  if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
+  return response.json();
+}
 export const registry = () => get("/api/v1/devices");
 export const latest = (id, signal) => get(`${path(id)}/latest`, signal);
 export const diagnostic = (id, signal) => get(`${path(id)}/diagnostics`, signal);

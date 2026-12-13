@@ -1,5 +1,10 @@
 database = "ari-sofar.sqlite"
 catalogue = "registers/sofar_hyd_g3.toml"
+# Rolling measurement retention for new installations: 24 hours.
+# Existing installations without this key keep all history (non-destructive)
+# until the operator explicitly activates a finite policy in Settings.
+# Supported: 6, 12, 24, 48, 168 (7 days) or "unlimited".
+retention_hours = 24
 # Optional local private CHINT passive evidence files. Leave absent to disable
 # the meter path; the web service never opens a meter interface itself.
 # meter_database = "ari-sofar-meters.sqlite"
