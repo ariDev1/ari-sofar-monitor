@@ -43,6 +43,8 @@ export const meterExchanges = (id, sessionId, limit = 200) => get(
   `${meterPath(id)}/exchanges?${new URLSearchParams({
     limit, ...(sessionId ? {session_id: sessionId} : {})})}`);
 export const meterCatalogue = (id) => get(`${meterPath(id)}/catalogue`);
+export const extendedDiagnostics = (id, signal) => get(
+  `/api/v1/devices/${encodeURIComponent(id)}/extended-diagnostics`, signal);
 export const meterComparison = (id, start, end, tolerance = 2) => get(
   `/api/v1/meters/comparison?${new URLSearchParams({meter_id: id, start, end,
     tolerance_s: tolerance})}`);

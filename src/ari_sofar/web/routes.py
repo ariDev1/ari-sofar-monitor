@@ -503,6 +503,15 @@ async def diagnostics(request):
     return web.json_response(details)
 
 
+async def extended_diagnostics(request):
+    device = _device(request)
+    return web.json_response({
+        "device_id": device.id,
+        "diagnostics_policy": device.diagnostics_policy,
+        **await _query(request, "extended_diagnostics", device.id),
+    })
+
+
 async def derived(request):
     device = _device(request)
     latest = await _query(request, "latest", device.id)
@@ -827,6 +836,8 @@ def register_routes(app):
     app.router.add_get("/api/v1/devices/{device_id}/raw", raw)
     app.router.add_get("/api/v1/devices/{device_id}/catalogue", catalogue)
     app.router.add_get("/api/v1/devices/{device_id}/diagnostics", diagnostics)
+    app.router.add_get("/api/v1/devices/{device_id}/extended-diagnostics",
+                       extended_diagnostics)
     app.router.add_get("/api/v1/devices/{device_id}/derived", derived)
     app.router.add_get("/api/v1/devices/{device_id}/energy", energy)
     app.router.add_get("/api/v1/devices/{device_id}/auxiliary/snapshots", auxiliary_snapshots)

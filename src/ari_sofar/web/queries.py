@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import sqlite3
 
+from ari_sofar.diagnostics import (PLAN_BY_NAME, interpret_battery_total_power)
 from ari_sofar.calculations import (apparent_power_va, non_active_power_var,
                                     phase_power_sum, pq_vector_magnitude,
                                     pv_interface_total_power,
@@ -491,6 +492,67 @@ class EvidenceQueries:
                     "completed_at": snapshot["completed_at"],
                     "discovery_status": snapshot["discovery_status"],
                     "values": values}
+
+    def extended_diagnostics(self, device_id):
+        """Latest persisted snapshot for each reviewed diagnostic plan."""
+        with self.connect() as db:
+            rows = db.execute("""SELECT * FROM auxiliary_snapshots
+                WHERE device_id=? AND kind LIKE 'diagnostics_%'
+                ORDER BY started_at DESC,snapshot_id DESC""", (device_id,)).fetchall()
+            latest = {}
+            for row in rows:
+                plan = row["kind"].removeprefix("diagnostics_")
+                latest.setdefault(plan, dict(row))
+            plans = {}
+            for plan_name, snapshot in latest.items():
+                blocks = []
+                for block in db.execute("""SELECT b.*,v.value_json,v.unit AS value_unit,
+                    v.interpretation,v.semantic_status,v.definition_source,
+                    v.decoder_version AS value_decoder_version
+                    FROM auxiliary_blocks b
+                    LEFT JOIN auxiliary_values v ON v.block_id=b.block_id
+                    WHERE b.snapshot_id=? ORDER BY b.block_id""",
+                    (snapshot["snapshot_id"],)):
+                    entry = dict(block)
+                    entry["raw_words"] = (json.loads(entry.pop("raw_words_json"))
+                                          if entry["raw_words_json"] is not None else None)
+                    entry["value"] = (json.loads(entry.pop("value_json"))
+                                      if entry["value_json"] is not None else None)
+                    if isinstance(entry["value"], int) and abs(entry["value"]) > 2**53 - 1:
+                        entry["value"] = str(entry["value"])
+                    blocks.append(entry)
+                plan = PLAN_BY_NAME.get(plan_name)
+                interval = plan.interval_s if plan else None
+                reference = snapshot["completed_at"] or snapshot["started_at"]
+                age = None
+                if reference:
+                    try:
+                        age = max(0.0, (datetime.now(timezone.utc) -
+                                        datetime.fromisoformat(reference)).total_seconds())
+                    except ValueError:
+                        age = None
+                plans[plan_name] = {
+                    "snapshot": snapshot,
+                    "blocks": blocks,
+                    "interval_s": interval,
+                    "age_seconds": age,
+                    "stale": (age is not None and interval is not None and age > 2 * interval),
+                    "description": plan.description if plan else None,
+                }
+            metadata = self.latest_metadata(device_id)
+            raw = metadata.get("values", {}).get("battery_power_total_raw")
+            battery_total_power = None
+            if raw:
+                candidate = interpret_battery_total_power(raw.get("raw_words"))
+                if candidate:
+                    battery_total_power = {
+                        **candidate,
+                        "observed_at": raw.get("observed_at"),
+                        "snapshot_id": raw.get("snapshot_id"),
+                        "catalogue_id": raw.get("catalogue_id"),
+                        "catalogue_version": raw.get("catalogue_version"),
+                    }
+            return {"plans": plans, "battery_total_power_candidate": battery_total_power}
 
     def auxiliary_snapshot(self, device_id, snapshot_id):
         with self.connect() as db:

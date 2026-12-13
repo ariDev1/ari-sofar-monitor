@@ -1,5 +1,6 @@
 import {diagnostic, raw, catalogue, cycle, latest as latestSnapshot, auxiliarySnapshots,
-  auxiliarySnapshot, auxiliaryComparison, auxiliaryCounterIncrements} from "./api.js";
+  auxiliarySnapshot, auxiliaryComparison, auxiliaryCounterIncrements,
+  extendedDiagnostics} from "./api.js";
 import {displayUnit, hexWord, onlineGroups, setBitList, packLayoutText} from "./measurements.js";
 import {loadMeterDrawer} from "./meter.js";
 let currentDevice = null, currentCycle = null, generation = 0, lastRaw = null;
@@ -108,10 +109,152 @@ function auxEvidence(block, snapshot) {
     storage_outcome: block.storage_outcome,
   });
 }
+function diagnosticFields(plan) {
+  const fields = {};
+  for (const block of plan?.blocks || []) {
+    if (block.value && typeof block.value === "object" && block.value.fields)
+      Object.assign(fields, block.value.fields);
+    else if (block.value !== null && block.value !== undefined)
+      fields[block.parameter_id] = {
+        parameter_id: block.parameter_id, value: block.value,
+        unit: block.value_unit || block.unit, raw_words: block.raw_words,
+        address: block.start_address, semantic_status: block.semantic_status,
+      };
+  }
+  return fields;
+}
+function diagnosticTable(fields) {
+  const table = document.createElement("table");
+  table.className = "raw-table";
+  const head = document.createElement("tr");
+  for (const label of ["Parameter", "Decoded value", "Unit", "Raw words",
+    "Address", "Semantic status", "Sign status"]) {
+    const th = document.createElement("th"); th.textContent = label; head.append(th);
+  }
+  table.append(head);
+  for (const field of Object.values(fields)) {
+    const tr = document.createElement("tr");
+    for (const value of [field.parameter_id, field.value, field.unit,
+      JSON.stringify(field.raw_words), field.address == null ? "—" :
+        `0x${Number(field.address).toString(16).toUpperCase().padStart(4, "0")}`,
+      field.semantic_status || "documented_unverified",
+      field.sign_status || "not_applicable"]) {
+      const td = document.createElement("td"); td.textContent = String(value ?? "—"); tr.append(td);
+    }
+    table.append(tr);
+  }
+  return table;
+}
+function diagnosticPlanCard(title, plan, note) {
+  const section = document.createElement("section");
+  section.className = "evidence-card";
+  const heading = document.createElement("h3"); heading.textContent = title;
+  section.append(heading);
+  if (!plan) {
+    section.append(card("Stored diagnostic evidence", {
+      status: "Not acquired", note: note || "No completed diagnostic snapshot is stored."}));
+    return section;
+  }
+  const snapshot = plan.snapshot || {};
+  section.append(card("Diagnostic snapshot · persisted evidence only", {
+    Plan: plan.description || title,
+    Snapshot: snapshot.snapshot_id,
+    Acquired: snapshot.completed_at || snapshot.started_at,
+    "Observed age": plan.age_seconds == null ? "—" : `${plan.age_seconds.toFixed(1)} s`,
+    Freshness: plan.stale ? "stale" : "current",
+    "Target interval": plan.interval_s == null ? "—" : `${plan.interval_s} s`,
+    "Catalogue/decoder": `${snapshot.catalogue_id}@${snapshot.catalogue_version} · ${snapshot.decoder_version}`,
+    "Firmware applicability": snapshot.compatibility_status,
+    Note: note || "Values are documented candidates, not independently validated measurements.",
+  }));
+  const failures = (plan.blocks || []).filter(block => block.outcome !== "success");
+  if (failures.length) section.append(card("Incomplete diagnostic coverage", Object.fromEntries(
+    failures.map(block => [block.parameter_id, `${block.outcome} · ${block.error || ""}`]))));
+  const fields = diagnosticFields(plan);
+  if (Object.keys(fields).length) section.append(diagnosticTable(fields));
+  for (const block of plan.blocks || []) {
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = `${block.parameter_id} · 0x${Number(block.start_address)
+      .toString(16).toUpperCase()} · ${block.register_count} word(s) · ${block.outcome}`;
+    details.append(summary);
+    details.append(card("Block evidence", {
+      communication: block.outcome, error: block.error,
+      request_at: block.request_started_at, response_at: block.response_received_at,
+      latency_ms: block.latency_ms, raw_words: JSON.stringify(block.raw_words),
+      decode_outcome: block.decode_outcome, decode_error: block.decode_error,
+      storage_outcome: block.storage_outcome,
+      semantic_status: block.semantic_status, decoder_version: block.value_decoder_version,
+    }));
+    section.append(details);
+  }
+  return section;
+}
+function faultPlanCard(plan) {
+  const section = document.createElement("section");
+  section.className = "evidence-card";
+  const heading = document.createElement("h3"); heading.textContent = "Inverter fault and status words";
+  section.append(heading);
+  if (!plan) {
+    section.append(card("Fault evidence", {
+      status: "Not acquired",
+      note: "A missing fault snapshot is not evidence that the inverter is fault-free."}));
+    return section;
+  }
+  const values = plan.blocks.map(block => block.value).filter(Boolean);
+  const active = values.flatMap(value => value.faults?.active || []);
+  const unknown = values.flatMap(value => value.faults?.unknown_active || []);
+  const mapVersion = values.find(value => value.fault_map_version)?.fault_map_version || "—";
+  const snapshot = plan.snapshot || {};
+  section.append(card("Fault snapshot · raw words preserved", {
+    Snapshot: snapshot.snapshot_id,
+    Acquired: snapshot.completed_at || snapshot.started_at,
+    "Observed age": plan.age_seconds == null ? "—" : `${plan.age_seconds.toFixed(1)} s`,
+    Freshness: plan.stale ? "stale" : "current",
+    "Fault map": mapVersion,
+    "Firmware applicability": snapshot.compatibility_status,
+    "Active documented bits": active.length,
+    "Inactive documented bits": values.reduce((total, value) =>
+      total + (value.faults?.inactive_documented || 0), 0),
+    "Unknown active bits": unknown.length,
+    "Coverage blocks": `${plan.blocks.filter(b => b.outcome === "success").length}/${plan.blocks.length}`,
+    Limitation: "A zero bit and an unread block are different. No fault-free or meter-healthy claim is made.",
+  }));
+  if (active.length) {
+    section.append(card("Active documented fault bits", Object.fromEntries(active.map(fault =>
+      [`Fault ${fault.fault_number} · ${fault.name}`,
+        `${fault.description || ""} · 0x${Number(fault.address).toString(16).toUpperCase()} bit ${fault.bit}`]))));
+  } else {
+    section.append(card("Active documented fault bits", {
+      status: "None active in the stored response",
+      note: "This is not a fault-free claim; coverage, staleness and firmware mapping must be checked."}));
+  }
+  if (unknown.length) {
+    section.append(card("Unknown active bits", Object.fromEntries(unknown.map(fault =>
+      [`0x${Number(fault.address).toString(16).toUpperCase()} bit ${fault.bit}`,
+        `uninterpreted fault number ${fault.fault_number}`]))));
+  }
+  for (const block of plan.blocks) {
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = `${block.parameter_id} · ${block.outcome} · raw words ${JSON.stringify(block.raw_words)}`;
+    details.append(summary);
+    details.append(card("Fault block provenance", {
+      address: `0x${Number(block.start_address).toString(16).toUpperCase()}`,
+      count: block.register_count, response_at: block.response_received_at,
+      latency_ms: block.latency_ms, error: block.error,
+      decode_outcome: block.decode_outcome, decode_error: block.decode_error,
+      fault_map_source: block.value?.fault_map_source,
+    }));
+    section.append(details);
+  }
+  return section;
+}
 async function loadAuxiliary(name, deviceId, version) {
   const listing = await auxiliarySnapshots(deviceId);
   if (version !== generation) return;
-  const snapshots = listing.snapshots.filter(snapshot => snapshot.kind !== "device_metadata");
+  const snapshots = listing.snapshots.filter(snapshot =>
+    snapshot.kind !== "device_metadata" && !snapshot.kind.startsWith("diagnostics_"));
   const latest = snapshots[0] ? await auxiliarySnapshot(deviceId, snapshots[0].snapshot_id) : null;
   if (version !== generation) return;
   lastSettings = latest;
@@ -123,6 +266,18 @@ async function loadAuxiliary(name, deviceId, version) {
     unacquired_or_failed: latest?.blocks.filter(b => b.outcome !== "success").length ?? 0,
     firmware_applicability: latest?.snapshot.compatibility_status || "Unknown",
   }));
+  if (name === "energy-counters") {
+    try {
+      const extended = await extendedDiagnostics(deviceId);
+      if (version !== generation) return;
+      target.append(diagnosticPlanCard(
+        "Device-reported energy statistics · independent of sample integration",
+        extended.plans?.energy,
+        "Daily reset boundaries, rollover and counter continuity remain unresolved. These counters never replace the existing sample-integrated energy."));
+    } catch (error) {
+      target.append(card("Device-reported energy statistics unavailable", {status: error.message}));
+    }
+  }
   if (name === "settings" && comparisonMode) {
     comparisonData = await auxiliaryComparison();
     if (version !== generation) return;
@@ -247,9 +402,10 @@ async function loadDrawer(name, deviceId, cycleId, version) {
     const host = body(name);
     host.replaceChildren();
     const tabDefinitions = [
-      ["overview", "Overview"], ["internal", "Internal measurements"],
-      ["battery", "Battery / BMS"], ["pcc", "PCC & meter"],
-      ["identity", "Firmware & identity"], ["raw", "Raw evidence"],
+      ["overview", "Overview"], ["diagnostics", "Faults & status"],
+      ["internal", "Internal measurements"], ["battery", "Battery / BMS"],
+      ["pcc", "PCC & meter"], ["identity", "Firmware & identity"],
+      ["raw", "Raw evidence"],
     ];
     const tabBar = document.createElement("div");
     tabBar.className = "drawer-tabs";
@@ -454,7 +610,7 @@ async function loadDrawer(name, deviceId, cycleId, version) {
         "Sample mode": `${pcc.mode} · ${pcc.label}`,
         "Register": `0x${pcc.register.toString(16).toUpperCase()}`,
         "Physical meter": "Not inferred from this register; operator reference separate",
-        "Communication status": "Not exposed by the inverter map",
+        "Communication status": "No positive status register; MeterCommFault may appear in Faults & status when acquired",
         "CT ratio": pcc.ct_ratio ?? "Not acquired",
         "Observed": pcc.observed_at,
         "Snapshot": pcc.snapshot_id,
@@ -464,6 +620,58 @@ async function loadDrawer(name, deviceId, cycleId, version) {
       panels.pcc.append(card("PCC measurement source", {
         status: "No stored PCC source observation",
       }));
+    }
+    try {
+      const extended = await extendedDiagnostics(deviceId);
+      if (version !== generation) return;
+      const plans = extended.plans || {};
+      panels.diagnostics.append(faultPlanCard(plans.fault_status));
+      panels.diagnostics.append(diagnosticPlanCard(
+        "System status, temperatures, runtime and inverter clock",
+        plans.system,
+        "Inverter clock components do not establish a timezone or an energy-counter reset boundary."));
+      panels.diagnostics.append(card("PCC power deviation calibration", {
+        Register: "0x1069",
+        Status: "Documented in SOFAR G3 V1.22, but declared unsupported by both current device masks",
+        Action: "Not requested; no PCC correction is applied",
+      }));
+      const activeFaults = (plans.fault_status?.blocks || [])
+        .flatMap(block => block.value?.faults?.active || []);
+      panels.overview.append(card("Fault summary · stored diagnostic evidence", {
+        "Active documented bits": plans.fault_status ? activeFaults.length : "Not acquired",
+        "Fault snapshot": plans.fault_status?.snapshot?.completed_at || "Not acquired",
+        "Freshness": plans.fault_status ? (plans.fault_status.stale ? "stale" : "current") : "—",
+        Limitation: "Absence of an acquired fault bit is not a fault-free or meter-healthy claim.",
+      }));
+      panels.internal.append(diagnosticPlanCard(
+        "Extended internal electrical diagnostics", plans.internal,
+        "Leakage current, DC components and bus-half values are documented candidates; 0x06CC remains the existing live DC bus."));
+      panels.battery.append(diagnosticPlanCard(
+        "BMS-origin real-time and protection measurements", plans.bms,
+        "BMS current sign, protection-bit meanings and version formatting remain unresolved; this source never replaces inverter battery measurements."));
+      panels.battery.append(diagnosticPlanCard(
+        "Battery/pack current limits", plans.battery_limits,
+        "Documented pack limits; dynamic BMS authority is not established."));
+      panels.battery.append(diagnosticPlanCard(
+        "BMS communication protocol", plans.battery_protocol,
+        "Inverter-held protocol selection; code 11 is documented as BTS 5K."));
+      const totalBattery = extended.battery_total_power_candidate;
+      panels.battery.append(card("Total battery power · signed candidate", totalBattery ? {
+        "Raw word": totalBattery.raw_word,
+        "Signed I16 candidate": totalBattery.signed_i16_candidate,
+        "Scaled candidate": `${totalBattery.scaled_value_candidate} ${totalBattery.unit}`,
+        Status: totalBattery.status,
+        "Sign convention": totalBattery.sign_status,
+        "Decoder": totalBattery.decoder_version,
+        Source: totalBattery.source,
+        Observed: totalBattery.observed_at,
+        Note: "The stored raw definition remains unchanged; this is a separate versioned interpretation.",
+      } : {status: "No stored raw 0x0667 observation"}));
+      panels.pcc.append(diagnosticPlanCard(
+        "Digital PCC context · sample mode and CT ratio", plans.pcc_source,
+        "0x1060 is inverter configuration, not physical meter presence or communication. 0x1062 is a configured CT ratio, not proof of the installed CT."));
+    } catch (error) {
+      panels.diagnostics.append(card("Extended diagnostics unavailable", {status: error.message}));
     }
     const meterButton = document.createElement("button");
     meterButton.type = "button";
@@ -485,6 +693,7 @@ async function loadDrawer(name, deviceId, cycleId, version) {
         }));
       } else {
         const identitySnapshot = listing.snapshots.find(s => s.kind === "device_metadata") ||
+          listing.snapshots.find(s => !s.kind.startsWith("diagnostics_")) ||
           listing.snapshots[0];
         const latest = await auxiliarySnapshot(deviceId, identitySnapshot.snapshot_id);
         if (version !== generation) return;
