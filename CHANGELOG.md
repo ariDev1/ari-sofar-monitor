@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.3 — professional interface refinement
+- Reorganise the viewer around a three-level hierarchy: measurement workspace,
+  keyboard-accessible contextual explanations, and unchanged technical evidence
+  in the Technical disclosures, Device details, Raw evidence and Diagnostic
+  views.
+- Reduce the main header to Device, Connection, Acquisition, Quality and Sample
+  age, move protocol, IP, polling, firmware and request time into a keyboard
+  operated Technical panel, and show quality as a compact state with the
+  acquisition wording in its tooltip.
+- Remove permanent developer annotations from measurement space: AC “Reported ·
+  calculated”, PCC sample-mode prose, battery “Charge positive · documented”,
+  the footer calculation sentence and internal acquisition boxes. Equivalent
+  explanations remain focusable and accessible, and asterisked calculations keep
+  a contextual explanation.
+- Redesign the internal panel: one-line “Internal measurements” header with the
+  chevron at the far right, a compact collapsed summary (for example
+  “DC bus 684.3 V · Grid-connected”), human-readable operating state, warnings
+  only for stale/unavailable/unsupported conditions, and history/Evidence/
+  capability details moved inside the expanded panel.
+- Unify all seven panel headers at 26 px with consistent typography, spacing and
+  far-right chevrons; no title wrapping.
+- Prioritise timestamp, measurement, value, unit and channel in the pinned
+  sample inspector and move acquisition/source prose into expandable evidence;
+  show the energy section only for active power and device counters.
+- Preserve every integrity indicator: unsupported versus zero, stale age,
+  diagnostic-only markers, unresolved units, calculated notation, missing
+  reactive power and historical timestamps.
+- Add browser acceptance for the header hierarchy and keyboard-accessible help,
+  removed annotations, compact internal panel, consistent headers, inspector,
+  energy visibility, responsive layout and preserved technical evidence.
+- No acquisition, scheduler, polling, calculation, sign, energy, catalogue,
+  configuration, schema or database change.
+
 ## 0.7.2 — collapsible workspace panels
 - Make Inverter AC, Grid (PCC), DC input, Battery, Internal, Four-quadrant and
   Measurement history independently collapsible from a consistent chevron in
