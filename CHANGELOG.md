@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.7.1 — history visualization and integrity
+- Repair the v0.7.0 energy-summary regression: the counter-mode control was
+  never hidden (author CSS overrode the hidden attribute) and its handler ran
+  counter statistics on instantaneous samples, reporting negative power
+  changes as counter resets. Instantaneous active power now always shows the
+  sample-integrated energy table (Series, E+, E−, Net, Coverage); counter
+  statistics are impossible outside the device-counter group.
+- Make every control strictly measurement-kind aware (instantaneous,
+  diagnostic, counter, discrete state): counters expose cumulative/increment
+  and no smoothing; discrete states expose a step trace and no trend; hidden
+  controls cannot affect any calculation. The workspace publishes its
+  `data-measurement-kind`.
+- Render the derived trend as a shape-preserving monotone cubic curve
+  (Fritsch-Carlson) through the calculated trend values, bounded between
+  adjacent values, segmented at gaps and never used as evidence.
+- Introduce the trend visual hierarchy: when the trend is enabled it becomes
+  the dominant curve, the trace fades, samples shrink and fade, and the pinned
+  sample stays prominent. Enabling the trend disables the trace once; explicit
+  user re-enabling is respected.
+- Compact the history controls into two wrapping rows: measured at
+  1665 × 895 the control height drops from 182 px to 51 px and the chart box
+  share rises from 48.4 % to 55.3 %, with no page or panel overflow at the
+  tested responsive sizes.
+- Document the operating-state freshness investigation: optional state reads
+  are deferred by the conservative `max(latency) × factor` estimator after slow
+  outliers (up to 5 s socket timeouts) and by metadata reserves, not by a
+  display defect. No scheduler change was made; a bounded-estimator or
+  forced-read change requires separate authorization.
+- Add browser regression coverage for the operator configuration
+  (AC → PCC → P → Total → 10 min), context transitions and repeated counter
+  switching, trend hierarchy and selected-sample prominence, the monotone
+  curve, compaction/responsive layout, and Node tests for bounded interpolation.
+- No acquisition, catalogue, configuration or database schema change.
+
 ## 0.7.0 — extended measurement history and trend redesign
 - Separate three display concepts in the Measurement history workspace:
   authoritative **samples** (unchanged circles), an optional **step/hold signal
