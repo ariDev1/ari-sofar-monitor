@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.2 — collapsible workspace panels
+- Make Inverter AC, Grid (PCC), DC input, Battery, Internal, Four-quadrant and
+  Measurement history independently collapsible from a consistent chevron in
+  each existing header. Collapsed panels release their height instead of only
+  hiding content; one-column grids expand the remaining panel, and collapsing
+  the quadrant gives Measurement history the full workspace width.
+- Show a compact live summary in each collapsed header using existing
+  measurements and formatting: total active power and frequency, PCC total
+  power, calculated combined DC input power, SOC and signed battery power, DC bus
+  and operating state, selected quadrant point with P/Q, and the history group,
+  quantity and live/paused state. Missing, stale, provisional and
+  mask-unsupported values stay explicit; nothing is fabricated.
+- Add compact global Expand all, Collapse all and Reset layout controls to the
+  footer, and persist per-panel state in browser-local storage
+  (`ari-sofar.workspace.panels.v1`) with safe fallback for missing, corrupt or
+  outdated values. Preferences are independent of the selected inverter.
+- Defer history and quadrant drawing while collapsed and re-render the latest
+  stored evidence on expansion, preserving the full history selection, trend and
+  counter settings, manual limits, paused state and pinned sample.
+- Keep acquisition, polling, Modbus requests, storage, calculations, energy
+  integration, provenance and capability handling untouched. Full regression and
+  browser acceptance suites pass.
+
 ## 0.7.1 — history visualization and integrity
 - Repair the v0.7.0 energy-summary regression: the counter-mode control was
   never hidden (author CSS overrode the hidden attribute) and its handler ran
