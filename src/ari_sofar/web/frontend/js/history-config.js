@@ -2,10 +2,137 @@
 export const COLORS = Object.freeze({l1: "#70d7ff", l2: "#76e2a0",
   l3: "#ffd166", total: "#ff8bd1"});
 export const PHASES = ["l1", "l2", "l3", "total"];
-export const FIELDS = Object.freeze({ac: ["P", "Q", "U", "I", "S", "N", "PF", "f"],
-  pv: ["P", "U", "I"], battery: ["P", "U", "I", "SOC", "SOH", "TEMP"],
-  internal: ["STATE", "BUS"]});
+export const GROUPS = Object.freeze({
+  ac: "Inverter AC / Grid (PCC)",
+  pv: "DC input",
+  battery: "Battery (inverter-reported)",
+  internal: "Internal (live)",
+  bms: "Battery / BMS diagnostics",
+  diag_internal: "Internal diagnostics",
+  diag_system: "System diagnostics",
+  counters: "Device energy counters",
+});
+export const FIELDS = Object.freeze({
+  ac: ["P", "Q", "U", "I", "S", "N", "PF", "f"],
+  pv: ["P", "U", "I"],
+  battery: ["P", "U", "I", "SOC", "SOH", "TEMP"],
+  internal: ["STATE", "BUS"],
+  bms: ["SOC", "SOH", "U", "I", "CAP", "TEMP", "CLIMIT", "DLIMIT"],
+  diag_internal: ["LEAK", "BAL", "IDC_R", "IDC_S", "IDC_T", "UDC_R", "UDC_S",
+    "UDC_T", "BUSP", "BUSN", "LLC", "IBUCK"],
+  diag_system: ["T_AMB", "T_HS", "T_MOD", "INSUL", "COUNTDOWN"],
+  counters: ["PV_TODAY", "PV_TOTAL", "LOAD_TODAY", "LOAD_TOTAL",
+    "PURCHASE_TODAY", "PURCHASE_TOTAL", "FEEDIN_TODAY", "FEEDIN_TOTAL",
+    "CHG_TODAY", "CHG_TOTAL", "DIS_TODAY", "DIS_TOTAL"],
+});
+// Diagnostic history is read from persisted auxiliary evidence. Each field
+// keeps its reviewed source identity and its honest semantic status.
+export const DIAGNOSTIC_FIELDS = Object.freeze({
+  bms: {
+    SOC: {kind: "diagnostics_bms", field: "bms_soc", label: "BMS state of charge",
+      unit: "%"},
+    SOH: {kind: "diagnostics_bms", field: "bms_soh", label: "BMS state of health",
+      unit: "%"},
+    U: {kind: "diagnostics_bms", field: "bms_total_voltage",
+      label: "BMS total voltage", unit: "V",
+      note: "BMS voltage is a different measurement scope from the inverter battery interface."},
+    I: {kind: "diagnostics_bms", field: "bms_total_current",
+      label: "BMS total current", unit: "A",
+      note: "BMS current sign, scale and measurement point remain unresolved."},
+    CAP: {kind: "diagnostics_bms", field: "bms_realtime_capacity",
+      label: "BMS reported capacity", unit: "unresolved",
+      note: "Documented unit is not established; the raw value is shown. " +
+        "Candidate interpretations are 0.1 Ah remaining capacity or a " +
+        "firmware-dependent 0.1 % scale."},
+    TEMP: {kind: "diagnostics_bms", field: "bms_cell_average_temperature",
+      label: "BMS cell average temperature", unit: "°C"},
+    CLIMIT: {kind: "diagnostics_battery_limits", field: "battery_charge_current_limit",
+      label: "Battery charge current limit", unit: "A",
+      note: "Documented pack limit; dynamic BMS authority is not established."},
+    DLIMIT: {kind: "diagnostics_battery_limits",
+      field: "battery_discharge_current_limit",
+      label: "Battery discharge current limit", unit: "A",
+      note: "Documented pack limit; dynamic BMS authority is not established."},
+  },
+  diag_internal: {
+    LEAK: {kind: "diagnostics_internal", field: "leakage_current",
+      label: "Leakage current", unit: "mA"},
+    BAL: {kind: "diagnostics_internal", field: "bus_balance_current",
+      label: "DC bus balance current", unit: "A"},
+    IDC_R: {kind: "diagnostics_internal", field: "dc_current_r",
+      label: "DC current R", unit: "mA"},
+    IDC_S: {kind: "diagnostics_internal", field: "dc_current_s",
+      label: "DC current S", unit: "mA"},
+    IDC_T: {kind: "diagnostics_internal", field: "dc_current_t",
+      label: "DC current T", unit: "mA"},
+    UDC_R: {kind: "diagnostics_internal", field: "dc_voltage_r",
+      label: "DC voltage R", unit: "mV"},
+    UDC_S: {kind: "diagnostics_internal", field: "dc_voltage_s",
+      label: "DC voltage S", unit: "mV"},
+    UDC_T: {kind: "diagnostics_internal", field: "dc_voltage_t",
+      label: "DC voltage T", unit: "mV"},
+    BUSP: {kind: "diagnostics_internal", field: "bus_voltage_positive",
+      label: "DC bus positive half", unit: "V"},
+    BUSN: {kind: "diagnostics_internal", field: "bus_voltage_negative",
+      label: "DC bus negative half", unit: "V"},
+    LLC: {kind: "diagnostics_internal", field: "bus_voltage_llc",
+      label: "DC bus LLC stage", unit: "V"},
+    IBUCK: {kind: "diagnostics_internal", field: "buck_boost_current",
+      label: "Buck/boost current", unit: "A"},
+  },
+  diag_system: {
+    T_AMB: {kind: "diagnostics_system", field: "ambient_temperature_1",
+      label: "Ambient temperature", unit: "°C"},
+    T_HS: {kind: "diagnostics_system", field: "heatsink_temperature_1",
+      label: "Heatsink temperature", unit: "°C"},
+    T_MOD: {kind: "diagnostics_system", field: "module_temperature_1",
+      label: "Module temperature", unit: "°C"},
+    INSUL: {kind: "diagnostics_system", field: "insulation_resistance",
+      label: "Insulation resistance", unit: "kΩ"},
+    COUNTDOWN: {kind: "diagnostics_system", field: "grid_connection_countdown",
+      label: "Grid connection countdown", unit: "s"},
+  },
+  counters: {
+    PV_TODAY: {kind: "diagnostics_energy", field: "pv_energy_today",
+      label: "PV energy today", unit: "kWh", counter: true},
+    PV_TOTAL: {kind: "diagnostics_energy", field: "pv_energy_total",
+      label: "PV energy lifetime", unit: "kWh", counter: true},
+    LOAD_TODAY: {kind: "diagnostics_energy", field: "load_energy_today",
+      label: "Load energy today", unit: "kWh", counter: true},
+    LOAD_TOTAL: {kind: "diagnostics_energy", field: "load_energy_total",
+      label: "Load energy lifetime", unit: "kWh", counter: true},
+    PURCHASE_TODAY: {kind: "diagnostics_energy", field: "grid_purchase_daily",
+      label: "Grid purchase today", unit: "kWh", counter: true},
+    PURCHASE_TOTAL: {kind: "diagnostics_energy", field: "grid_purchase_total",
+      label: "Grid purchase lifetime", unit: "kWh", counter: true},
+    FEEDIN_TODAY: {kind: "diagnostics_energy", field: "grid_feed_in_daily",
+      label: "Grid feed-in today", unit: "kWh", counter: true},
+    FEEDIN_TOTAL: {kind: "diagnostics_energy", field: "grid_feed_in_total",
+      label: "Grid feed-in lifetime", unit: "kWh", counter: true},
+    CHG_TODAY: {kind: "diagnostics_energy", field: "battery_charge_daily",
+      label: "Battery charge today", unit: "kWh", counter: true},
+    CHG_TOTAL: {kind: "diagnostics_energy", field: "battery_charge_total_lifetime",
+      label: "Battery charge lifetime", unit: "kWh", counter: true},
+    DIS_TODAY: {kind: "diagnostics_energy", field: "battery_discharge_daily",
+      label: "Battery discharge today", unit: "kWh", counter: true},
+    DIS_TOTAL: {kind: "diagnostics_energy", field: "battery_discharge_total_lifetime",
+      label: "Battery discharge lifetime", unit: "kWh", counter: true},
+  },
+});
+export function isDiagnosticGroup(group) {
+  return Boolean(DIAGNOSTIC_FIELDS[group]);
+}
+export function diagnosticField(group, field) {
+  return DIAGNOSTIC_FIELDS[group]?.[field] || null;
+}
+export function isCounterGroup(group) {
+  return group === "counters";
+}
 export function channelFor(group, location, field, phase) {
+  if (isDiagnosticGroup(group)) {
+    const spec = diagnosticField(group, field);
+    return phase === "total" && spec ? `${spec.kind}:${spec.field}` : null;
+  }
   if (group === "ac") {
     if (field === "f") return location === "inverter" && phase === "total" ? "ac_frequency" : null;
     if (location === "pcc") {
@@ -46,6 +173,12 @@ export function channelFor(group, location, field, phase) {
   return null;
 }
 export function seriesFor(group, location, field, available) {
+  if (isDiagnosticGroup(group)) {
+    const spec = diagnosticField(group, field);
+    if (!spec) return [];
+    return [{phase: "total", channel: `${spec.kind}:${spec.field}`,
+      field, kind: spec.kind, spec}];
+  }
   return PHASES
     .map(phase => ({
       phase,

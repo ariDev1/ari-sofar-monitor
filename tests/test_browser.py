@@ -165,15 +165,24 @@ def test_browser_dc_meter_bars_and_trend_toggle(browser_service):
                             "[data-meter=signed]").count() == 1
         assert page.locator("#pv-measurements [data-channel=calculated]"
                             "[data-meter=unsigned]").count() == 1
-        page.locator("#history-trend").check()
+        # Samples are always authoritative; the step trace is a display layer.
+        assert page.locator("#history-plot circle").count() == 8
+        assert page.locator(".history-signal-trace").count() > 0
+        assert page.locator("#history-display-mode").inner_text() ==             "Samples + step trace"
+        page.locator("#history-trace").uncheck()
         page.wait_for_timeout(100)
-        assert page.locator(".history-trend-line").count() > 0
-        assert page.locator("#history-display-mode").inner_text() ==             "Trend lines + samples"
-        page.screenshot(path="/tmp/opencode/v063-trend-dc-bars-synthetic.png",
+        assert page.locator(".history-signal-trace").count() == 0
+        assert page.locator("#history-plot circle").count() == 8
+        assert page.locator("#history-display-mode").inner_text() == "Samples"
+        page.locator("#history-trace").check()
+        page.locator("#history-samples").uncheck()
+        assert page.locator("#history-plot circle").count() == 0
+        assert page.locator("#history-display-mode").inner_text() == "Step trace"
+        page.locator("#history-samples").check()
+        page.locator("#history-trace").check()
+        assert page.locator("#history-display-mode").inner_text() ==             "Samples + step trace"
+        page.screenshot(path="/tmp/opencode/v070-history-layers-synthetic.png",
                         full_page=True)
-        page.locator("#history-trend").uncheck()
-        assert page.locator(".history-trend-line").count() == 0
-        assert page.locator("#history-display-mode").inner_text() == "Discrete samples"
         browser.close()
 
 

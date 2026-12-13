@@ -1,0 +1,391 @@
+"""Browser acceptance for the v0.7.0 history layers and diagnostic history.
+
+Synthetic, offline fixture: ten 1 Hz electrical cycles, a deliberately missing
+interval, and stored diagnostic observations for BMS, internal, system and
+device energy counters. No device is contacted.
+"""
+import asyncio
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import threading
+
+import pytest
+from aiohttp import web
+
+from ari_sofar.acquisition import acquire_cycle
+from ari_sofar.catalogue import load_catalogue
+from ari_sofar.devices import get_device, load_settings, Settings
+from ari_sofar.measurements import BlockResult
+from ari_sofar.storage import Store
+from ari_sofar.web.application import create_app
+
+from pathlib import Path
+
+ROOT = Path(__file__).parents[1]
+
+
+class HistoryTransport:
+    def __init__(self, value):
+        self.value = value
+
+    def read_holding_registers(self, address, count):
+        words = [0] * count
+        if address == 0x0480:
+            words[:4] = [0xFFFF] * 4
+            words[4] = 5000
+            words[5] = self.value
+            words[13] = 2300
+            words[14] = 100
+            words[15] = self.value
+            words[24] = 2295
+            words[25] = 100
+            words[26] = 0
+        return words
+
+    def disconnect(self):
+        pass
+
+
+def diag_value(block, address, fields):
+    return {"block": block, "address": address, "count": len(fields), "kind": "diagnostic",
+            "fields": fields}
+
+
+def field(parameter_id, address, value, unit, raw, scale=1, data_type="U16",
+          semantic="documented_unverified"):
+    return {"parameter_id": parameter_id, "address": address, "value": value,
+            "unit": unit, "raw_words": raw if isinstance(raw, list) else [raw],
+            "scale": scale, "data_type": data_type, "semantic_status": semantic}
+
+
+def add_diagnostic(store, device_id, kind, at, blocks, seconds=1):
+    snapshot_id = f"{device_id}-{kind}-{at.timestamp()}"
+    store.begin_auxiliary(snapshot_id, device_id, kind, at.isoformat(),
+                          "sofar_g3_aux_122_research", "0.5.0-candidate6",
+                          "ari-sofar-diagnostics/0.1.0", status="completed")
+    for parameter_id, address, count, words, value in blocks:
+        block_id = store.add_auxiliary_block(
+            snapshot_id, parameter_id,
+            BlockResult(parameter_id, address, count, at, at, 1, tuple(words), "success"))
+        store.add_auxiliary_value(block_id, value, "diagnostic_block", None,
+                                  "documented_unverified", "synthetic",
+                                  "ari-sofar-diagnostics/0.1.0")
+    store.finish_auxiliary(snapshot_id, at.isoformat(), status="completed")
+
+
+def build_history_database(path, *, gap=False):
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3.toml")
+    base = get_device(load_settings(ROOT / "config.example.toml"), "inverter_lab")
+    device = replace(base, id="inverter_history", name="HISTORY SYNTHETIC",
+                     catalogue="sofar_hyd_g3", address="SET_LOCALLY", enabled=True)
+    store = Store(path)
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(seconds=80 if gap else 20)
+    offsets = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    if gap:
+        offsets = [0, 1, 2, 3, 60, 61, 62, 63]
+    for index, offset in enumerate(offsets):
+        cycle_id, _, _ = acquire_cycle(device, HistoryTransport(100 + index * 20),
+                                       catalogue, store)
+        at = start + timedelta(seconds=offset)
+        with store.db:
+            store.db.execute("UPDATE cycles SET started_at=?,completed_at=? WHERE cycle_id=?",
+                             (at.isoformat(), at.isoformat(), cycle_id))
+            store.db.execute("UPDATE blocks SET request_started_at=?,response_received_at=? "
+                             "WHERE cycle_id=?", (at.isoformat(), at.isoformat(), cycle_id))
+            store.db.execute("UPDATE measurements SET request_started_at=?,"
+                             "response_received_at=? WHERE cycle_id=?",
+                             (at.isoformat(), at.isoformat(), cycle_id))
+    # BMS: six observations, 60 s apart (SOC rises, current changes sign).
+    diagnostic_start = now - timedelta(minutes=10)
+    for index in range(6):
+        at = diagnostic_start + timedelta(minutes=index)
+        add_diagnostic(store, device.id, "diagnostics_bms", at, [
+            ("bms_system_mask", 0x9000, 4, [0, 1, 4095, 65535],
+             diag_value("bms_system_mask", 0x9000, {})),
+            ("bms_realtime", 0x900E, 8, [900 + index, 525, 65386 + index, 22, 90 + index, 100, 0, 0],
+             diag_value("bms_realtime", 0x900E, {
+                 "bms_realtime_capacity": field("bms_realtime_capacity", 0x900E,
+                                                900 + index, "%", 900 + index),
+                 "bms_soc": field("bms_soc", 0x9012, 90 + index, "%", 90 + index),
+                 "bms_soh": field("bms_soh", 0x9013, 100, "%", 100),
+                 "bms_total_voltage": field("bms_total_voltage", 0x900F, 52.5, "V",
+                                            525, scale=0.1),
+                 "bms_total_current": field("bms_total_current", 0x9010,
+                                            -15.0, "A", 65386 + index, scale=0.1,
+                                            data_type="I16")})),
+        ])
+    # Internal diagnostics: five observations, 60 s apart.
+    for index in range(5):
+        at = diagnostic_start + timedelta(minutes=1 + index, seconds=30)
+        add_diagnostic(store, device.id, "diagnostics_internal", at, [
+            ("internal_measurement_mask", 0x06C0, 4, [0, 504, 1, 65535],
+             diag_value("internal_measurement_mask", 0x06C0, {})),
+            ("internal_a", 0x06C4, 8, [1 + index, 0, 65535, 65528, 14, 168, 184, 106],
+             diag_value("internal_a", 0x06C4, {
+                 "leakage_current": field("leakage_current", 0x06C4, 1 + index, "mA",
+                                          1 + index),
+                 "bus_balance_current": field("bus_balance_current", 0x06C5, 0.0, "A",
+                                              0, scale=0.01, data_type="I16"),
+                 "dc_voltage_r": field("dc_voltage_r", 0x06C9, 168 + index, "mV",
+                                       168 + index, data_type="I16")})),
+        ])
+    # System diagnostics: three observations, 5 min apart.
+    for index in range(3):
+        at = now - timedelta(minutes=14 - index * 5)
+        add_diagnostic(store, device.id, "diagnostics_system", at, [
+            ("runtime", 0x0426, 6, [956, 25, 64760, 26, 7841, 520 + index],
+             diag_value("runtime", 0x0426, {
+                 "generation_time_today": field("generation_time_today", 0x0426, 956,
+                                                "min", 956),
+                 "insulation_resistance": field("insulation_resistance", 0x042B,
+                                                520 + index, "kΩ", 520 + index)})),
+        ])
+    # Device counters: five observations including one non-monotonic reset.
+    counter_values = [1.00, 1.02, 1.04, 1.03, 1.05]
+    totals = [10.0, 10.02, 10.04, 10.03, 10.05]
+    for index, (today, total) in enumerate(zip(counter_values, totals)):
+        at = now - timedelta(minutes=9 - index * 2)
+        add_diagnostic(store, device.id, "diagnostics_energy", at, [
+            ("energy_statistics_mask", 0x0680, 4, [0, 0, 4095, 65535],
+             diag_value("energy_statistics_mask", 0x0680, {})),
+            ("energy_statistics", 0x0684, 24, [0, int(today * 100), 0, int(total * 10)],
+             diag_value("energy_statistics", 0x0684, {
+                 "pv_energy_today": field("pv_energy_today", 0x0684, today, "kWh",
+                                          [0, int(today * 100)], scale=0.01,
+                                          data_type="U32"),
+                 "pv_energy_total": field("pv_energy_total", 0x0686, total, "kWh",
+                                          [0, int(total * 10)], scale=0.1,
+                                          data_type="U32")})),
+        ])
+    store.close()
+    return device, catalogue
+
+
+@pytest.fixture(params=["contiguous", "gapped"])
+def history_service(request, tmp_path):
+    database = tmp_path / f"history-{request.param}.sqlite"
+    device, catalogue = build_history_database(database, gap=request.param == "gapped")
+    app = create_app(Settings(str(database), str(ROOT / "registers/sofar_hyd_g3.toml"),
+                              (device,)),
+                     {device.id: catalogue}, database, start_workers=False)
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    result = {}
+
+    def run():
+        asyncio.set_event_loop(loop)
+
+        async def start():
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            result.update(runner=runner,
+                          port=site._server.sockets[0].getsockname()[1])
+
+        loop.run_until_complete(start())
+        ready.set()
+        loop.run_forever()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert ready.wait(10)
+    yield {"url": f"http://127.0.0.1:{result['port']}/", "device": device,
+           "layout": request.param}
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(5)
+    loop.run_until_complete(result["runner"].cleanup())
+    loop.close()
+
+
+def open_history(page, service):
+    page.goto(service["url"])
+    page.locator("#device-select option").first.wait_for(state="attached", timeout=20000)
+    page.locator("#footer-cycle").get_by_text(service["device"].name, exact=False).wait_for(
+        timeout=20000)
+    page.locator("#history-plot circle").first.wait_for(timeout=15000)
+
+
+def select_group(page, group):
+    page.locator("#history-group").select_option(group)
+    page.wait_for_timeout(300)
+
+
+def select_field(page, field):
+    page.locator(f"#history-fields button[data-field={field}]").click()
+    page.wait_for_timeout(400)
+
+
+def test_history_browser_layers_samples_trace_and_derived_trend(history_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    if history_service["layout"] != "contiguous":
+        pytest.skip("layer geometry is covered by the contiguous fixture")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        errors = []
+        page.on("console", lambda message: errors.append(message.text)
+                if message.type == "error" else None)
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        open_history(page, history_service)
+        # Default: exact samples plus a light step/hold trace.
+        assert page.locator("#history-plot circle").count() >= 8
+        assert page.locator(".history-signal-trace").count() > 0
+        geometry = page.locator(".history-signal-trace").first.get_attribute("d")
+        assert " H " in geometry and " V " in geometry, "trace must be step/hold"
+        assert page.locator(".history-trend").count() == 0
+        assert page.locator("#history-display-mode").inner_text() == "Samples + step trace"
+        # Trend is off by default and derived only when enabled.
+        page.locator("#history-layer-trend").check()
+        page.wait_for_timeout(200)
+        assert page.locator(".history-trend").count() > 0
+        assert page.locator(".history-trend").first.get_attribute("data-method") == "mean"
+        assert page.locator(".history-trend").first.get_attribute("data-window") == "15"
+        assert "derived" in page.locator("#history-legend").inner_text()
+        # Median mode and a different window are reflected, never replacing samples.
+        page.locator("#history-trend-method").select_option("median")
+        page.locator("#history-trend-window").select_option("30")
+        page.wait_for_timeout(200)
+        assert page.locator(".history-trend").first.get_attribute("data-method") == "median"
+        assert page.locator(".history-trend").first.get_attribute("data-window") == "30"
+        assert page.locator("#history-plot circle").count() >= 8
+        # Independent layers: samples only, trace only, trend only.
+        page.locator("#history-trace").uncheck()
+        page.locator("#history-layer-trend").uncheck()
+        assert page.locator(".history-signal-trace").count() == 0
+        assert page.locator(".history-trend").count() == 0
+        assert page.locator("#history-plot circle").count() >= 8
+        page.locator("#history-samples").uncheck()
+        page.locator("#history-layer-trend").check()
+        page.wait_for_timeout(200)
+        assert page.locator("#history-plot circle").count() == 0
+        assert page.locator(".history-signal-trace").count() == 0
+        assert page.locator(".history-trend").count() > 0
+        assert page.locator("#history-display-mode").inner_text().startswith("Trend")
+        assert not errors, errors
+        page.close()
+        browser.close()
+
+
+def test_history_browser_gap_breaks_trace_and_trend(history_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    if history_service["layout"] != "gapped":
+        pytest.skip("gap geometry is covered by the gapped fixture")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        open_history(page, history_service)
+        page.locator("#history-layer-trend").check()
+        page.wait_for_timeout(300)
+        trace = page.locator(".history-signal-trace").first
+        assert int(trace.get_attribute("data-segments")) >= 2
+        assert page.locator(".history-gap").count() >= 1
+        trend = page.locator(".history-trend").first
+        assert trend.get_attribute("d").count("M ") >= 2, "trend must break at the gap"
+        # No trend point may bridge the 57 s hole: the second segment starts after it.
+        assert page.locator("#history-plot circle").count() >= 15
+        page.close()
+        browser.close()
+
+
+def test_history_browser_bms_and_internal_diagnostic_history(history_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        open_history(page, history_service)
+        page.locator("#history-window").select_option("1800")
+        page.wait_for_timeout(500)
+        select_group(page, "bms")
+        select_field(page, "SOC")
+        page.locator("#history-plot circle[data-evidence-id]").first.wait_for(timeout=10000)
+        assert page.locator("#history-plot circle[data-evidence-id]").count() == 6
+        assert "BMS state of charge" in page.locator("#chart-title").inner_text()
+        page.locator("#history-plot circle[data-evidence-id]").first.click()
+        summary = page.locator("#sample-summary").inner_text()
+        assert "BMS state of charge" in summary
+        assert "stored diagnostic evidence" in summary
+        page.locator("#sample-evidence > summary").click()
+        details = page.locator("#sample-details").inner_text()
+        assert "diagnostics_bms" in details and "bms_soc" in details
+        assert "original words" in details.lower() and "catalogue" in details.lower()
+        # Keyboard navigation keeps selecting exact stored diagnostic evidence.
+        before = page.locator("#sample-summary").inner_text()
+        page.locator("#history-plot").focus()
+        page.keyboard.press("ArrowRight")
+        page.wait_for_timeout(200)
+        assert page.locator("#sample-summary").inner_text() != before
+        # Unresolved capacity is shown as raw, never as a percentage.
+        select_field(page, "CAP")
+        page.wait_for_timeout(300)
+        page.locator("#history-plot circle[data-evidence-id]").first.click()
+        assert "raw 900" in page.locator("#sample-summary").inner_text()
+        assert "raw" in page.locator("#chart-scale").inner_text()
+        assert "unit" in page.locator("#sample-summary").inner_text().lower()
+        select_group(page, "diag_internal")
+        select_field(page, "LEAK")
+        page.locator("#history-plot circle[data-evidence-id]").first.wait_for(timeout=10000)
+        assert page.locator("#history-plot circle[data-evidence-id]").count() == 5
+        assert "Leakage current" in page.locator("#chart-title").inner_text()
+        assert not errors, errors
+        page.close()
+        browser.close()
+
+
+def test_history_browser_system_and_counter_presentation(history_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        open_history(page, history_service)
+        page.locator("#history-window").select_option("1800")
+        page.wait_for_timeout(500)
+        select_group(page, "diag_system")
+        select_field(page, "INSUL")
+        page.locator("#history-plot circle[data-evidence-id]").first.wait_for(timeout=10000)
+        assert page.locator("#history-plot circle[data-evidence-id]").count() == 3
+        assert "Insulation resistance" in page.locator("#chart-title").inner_text()
+        # Counters are staircase series, not oscillating power traces.
+        select_group(page, "counters")
+        assert page.locator("#history-counter").is_visible()
+        assert page.locator("#history-layer-trend").is_disabled()
+        select_field(page, "PV_TODAY")
+        page.locator("#history-plot circle[data-evidence-id]").first.wait_for(timeout=10000)
+        trace = page.locator(".history-signal-trace").first.get_attribute("d")
+        assert " H " in trace and " V " in trace
+        summary = page.locator("#energy-summary").inner_text()
+        assert "Device-reported" in summary
+        assert "Resets" in summary and "Coverage gaps" in summary
+        # The non-monotonic observation is disclosed, not smoothed away.
+        assert page.locator(".history-reset").count() >= 1
+        page.locator("[name=history-counter-mode][value=increment]").check()
+        page.wait_for_timeout(300)
+        assert "Derived increments" in page.locator("#history-display-mode").inner_text()
+        assert page.locator(".history-increment").count() > 0
+        assert "derived increment" in page.locator("#chart-title").inner_text()
+        page.close()
+        browser.close()
+
+
+def test_history_browser_controls_are_responsive(history_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        open_history(page, history_service)
+        for width, height in ((1366, 900), (1024, 900), (768, 1024)):
+            page.set_viewport_size({"width": width, "height": height})
+            overflow = page.evaluate("document.documentElement.scrollWidth > "
+                                     "document.documentElement.clientWidth + 1")
+            assert not overflow, width
+            chart_overflow = page.locator(".history-panel").evaluate(
+                "element => element.scrollWidth > element.clientWidth + 1")
+            assert not chart_overflow, width
+            assert page.locator("#history-plot").is_visible()
+            assert page.locator("#history-samples").is_visible()
+            assert page.locator("#history-trace").is_visible()
+        page.close()
+        browser.close()

@@ -1,7 +1,10 @@
 import {series as querySeries, sample as querySample, cycle as queryCycle,
-  energy as queryEnergy} from "./api.js";
+  energy as queryEnergy, diagnosticHistory as queryDiagnosticHistory,
+  extendedDiagnostics as queryExtendedDiagnostics} from "./api.js";
 import {formatValue} from "./formatting.js";
-import {COLORS, FIELDS, PHASES, channelFor, seriesFor} from "./history-config.js";
+import {COLORS, FIELDS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
+  isCounterGroup, diagnosticField} from "./history-config.js";
+import {rollingTrend, stepPath, linePath, counterIncrements} from "./trend.js";
 
 const SVG = "http://www.w3.org/2000/svg";
 const node = (tag, properties = {}) => {
@@ -14,13 +17,21 @@ const label = (svg, x, y, value, anchor = "start", style = "chart-label") => {
   el.textContent = value;
   svg.append(el);
 };
-const identity = item => `${item.device_id}/${item.cycle_id}/${item.block_id}/${item.series_id || item.name}/${item.measurement_id}`;
-const ordered = (a, b) => a.response_received_at.localeCompare(b.response_received_at) ||
-  a.measurement_id - b.measurement_id || String(a.series_id || a.name).localeCompare(String(b.series_id || b.name));
+// Diagnostic points are identified by snapshot, timestamp and field; electrical
+// measurements keep their exact stored measurement identity.
+const identity = item => item.source === "diagnostic"
+  ? `${item.device_id}/${item.series_id}/${item.evidence_id}`
+  : `${item.device_id}/${item.cycle_id}/${item.block_id}/${item.series_id || item.name}/${item.measurement_id}`;
+const timestamp = item => item.response_received_at || item.observed_at;
+const ordered = (a, b) => timestamp(a).localeCompare(timestamp(b)) ||
+  (a.measurement_id || 0) - (b.measurement_id || 0) ||
+  String(a.series_id || a.name).localeCompare(String(b.series_id || b.name));
 const element = id => document.getElementById(id);
 const utcLabel = value => value ? new Date(value).toLocaleString("en-GB", {
   timeZone: "UTC", day: "2-digit", month: "2-digit", year: "numeric",
   hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false}) + " UTC" : "—";
+const specFor = () => isDiagnosticGroup(state.group) ?
+  diagnosticField(state.group, state.field) : null;
 export function energyDisplayUnit(results) {
   const maximum = Math.max(0, ...results.flatMap(({energy}) =>
     energy?.status === "calculated" ?
@@ -82,15 +93,29 @@ export const state = {
   visible: new Set(PHASES), paused: false, follow: true, end: null,
   generation: 0, controller: null, selected: null, pinned: false, selectedEvidence: null,
   energyAt: 0, pollInterval: 1, partial: false, lastRefreshAt: 0,
-  trend: false,
+  layerSamples: true, layerTrace: true, layerTrend: false,
+  trendWindow: 15, trendMethod: "mean", counterMode: "cumulative",
+  diagnosticFields: null, diagnosticIntervals: new Map(),
 };
+function layersText() {
+  const counter = isCounterGroup(state.group);
+  const layers = [];
+  if (counter && state.counterMode === "increment") layers.push("Derived increments");
+  if (state.layerSamples) layers.push(counter && state.counterMode === "increment"
+    ? "increment points" : "Samples");
+  if (state.layerTrace) layers.push(counter ? "step trace" : "step trace");
+  if (state.layerTrend && !counter)
+    layers.push(`trend ${state.trendMethod} ${state.trendWindow} s (derived)`);
+  if (!layers.length) return "No display layers";
+  const text = layers.join(" + ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
 function mode() {
   const value = state.pinned ? `Selected sample${state.paused ? " · Paused" : ""}` :
     state.paused ? "Paused" : state.follow ? "Live" : "Historical";
   element("history-mode").textContent = value;
   const displayMode = element("history-display-mode");
-  if (displayMode) displayMode.textContent = state.trend ?
-    "Trend lines + samples" : "Discrete samples";
+  if (displayMode) displayMode.textContent = layersText();
   element("inspector-state").textContent = state.pinned &&
     !state.samples.some(s => identity(s) === identity(state.selected)) ?
     "Selected · outside time range" : value;
@@ -127,6 +152,8 @@ export function resetHistory(deviceId, definitions = []) {
   state.end = null; state.follow = true; state.paused = false;
   state.energyAt = 0; state.partial = false;
   state.lastRefreshAt = 0;
+  state.diagnosticFields = null;
+  state.diagnosticIntervals = new Map();
   element("history-group").value = state.group;
   element("history-location").value = state.location;
   element("sample-summary").textContent = "Select a stored point";
@@ -134,19 +161,59 @@ export function resetHistory(deviceId, definitions = []) {
   element("energy-summary").textContent = "Select P(t)";
   updateControls();
   renderPlot();
+  loadDiagnosticAvailability();
+}
+async function loadDiagnosticAvailability() {
+  const deviceId = state.deviceId, generation = state.generation;
+  try {
+    const payload = await queryExtendedDiagnostics(deviceId);
+    if (generation !== state.generation || deviceId !== state.deviceId) return;
+    const available = new Set();
+    for (const [plan, value] of Object.entries(payload.plans || {})) {
+      const kind = `diagnostics_${plan}`;
+      const blocks = [...(value.blocks || []),
+        ...Object.values(value.latest_field_observations || {})];
+      for (const block of blocks)
+        if (block.value && typeof block.value === "object")
+          for (const field of Object.keys(block.value.fields || {}))
+            available.add(`${kind}:${field}`);
+      if (value.snapshot?.kind) state.diagnosticIntervals.set(
+        value.snapshot.kind, value.interval_s);
+    }
+    state.diagnosticFields = available;
+    updateControls();
+  } catch (error) {
+    // Availability is a convenience; a reviewed field stays selectable and
+    // simply reports "no stored samples" when the request is unavailable.
+    if (generation !== state.generation) return;
+    state.diagnosticFields = null;
+    updateControls();
+  }
+}
+function diagnosticAvailable(field) {
+  const spec = diagnosticField(state.group, field);
+  if (!spec) return false;
+  return state.diagnosticFields === null ||
+    state.diagnosticFields.has(`${spec.kind}:${spec.field}`);
 }
 function updateControls() {
+  const diagnostic = isDiagnosticGroup(state.group);
+  const counter = isCounterGroup(state.group);
   const location = element("history-location");
   location.hidden = state.group !== "ac";
   location.disabled = state.group !== "ac";
   const fields = element("history-fields");
   fields.replaceChildren();
   for (const field of FIELDS[state.group]) {
+    const spec = diagnostic ? diagnosticField(state.group, field) : null;
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = `${field}(t)`;
+    button.textContent = spec ? spec.label : `${field}(t)`;
+    button.title = spec ? `${spec.label} · ${spec.kind} · stored diagnostic evidence` :
+      `${field}(t)`;
     button.dataset.field = field;
-    button.disabled = !seriesFor(state.group, state.location, field, state.available).length;
+    button.disabled = diagnostic ? !diagnosticAvailable(field) :
+      !seriesFor(state.group, state.location, field, state.available).length;
     button.classList.toggle("is-active", field === state.field);
     button.setAttribute("aria-pressed", field === state.field ? "true" : "false");
     button.addEventListener("click", () => changeContext(() => { state.field = field; }));
@@ -154,38 +221,56 @@ function updateControls() {
   }
   const controls = element("history-phases");
   controls.replaceChildren();
-  const available = seriesFor(state.group, state.location, state.field, state.available);
-  for (const phase of PHASES) {
-    if ((state.group === "battery" || state.group === "internal") &&
-        phase !== "total") continue;
-    const check = document.createElement("input");
-    check.type = "checkbox"; check.checked = state.visible.has(phase);
-    check.disabled = !available.some(s => s.phase === phase);
-    check.addEventListener("change", () => {
-      if (check.checked) state.visible.add(phase);
-      else state.visible.delete(phase);
-      renderPlot();
-      refreshEnergy(true).catch(console.error);
-    });
-    const l = document.createElement("label");
-    l.dataset.series = phase;
-    l.append(check, document.createTextNode(
-       state.group === "pv" ? {l1: "PV1", l2: "PV2", l3: "—", total: "Total*"}[phase] :
-       state.group === "battery" ? (phase === "total" ? "Battery" : "—") :
-         phase === "total" ? "Total" : phase.toUpperCase()));
-    controls.append(l);
+  controls.hidden = diagnostic;
+  if (!controls.hidden) {
+    const available = seriesFor(state.group, state.location, state.field, state.available);
+    for (const phase of PHASES) {
+      if (state.group === "battery" && phase !== "total") continue;
+      const check = document.createElement("input");
+      check.type = "checkbox"; check.checked = state.visible.has(phase);
+      check.disabled = !available.some(s => s.phase === phase);
+      check.addEventListener("change", () => {
+        if (check.checked) state.visible.add(phase);
+        else state.visible.delete(phase);
+        renderPlot();
+        refreshEnergy(true).catch(console.error);
+      });
+      const l = document.createElement("label");
+      l.dataset.series = phase;
+      l.append(check, document.createTextNode(
+         state.group === "pv" ? {l1: "PV1", l2: "PV2", l3: "—", total: "Total*"}[phase] :
+         state.group === "battery" ? (phase === "total" ? "Battery" : "—") :
+           phase === "total" ? "Total" : phase.toUpperCase()));
+      controls.append(l);
+    }
   }
-  state.series = available;
-  element("energy-meta").hidden = state.group === "internal";
+  element("history-counter").hidden = !counter;
+  syncLayerControls();
+  element("energy-meta").hidden = diagnostic || state.group === "internal";
+  state.series = seriesFor(state.group, state.location, state.field,
+    diagnostic ? new Set() : state.available);
   mode();
+}
+function syncLayerControls() {
+  const counter = isCounterGroup(state.group);
+  const trendToggle = element("history-layer-trend");
+  trendToggle.disabled = counter;
+  trendToggle.title = counter
+    ? "Trend smoothing is not applied to cumulative counters; use the derived increment view"
+    : "Derived rolling average over several stored samples; never a measurement";
+  if (counter && state.layerTrend) state.layerTrend = false;
+  trendToggle.checked = state.layerTrend;
+  for (const id of ["history-trend-window", "history-trend-method"])
+    element(id).disabled = counter || !state.layerTrend;
 }
 function changeContext(change) {
   invalidate();
   change();
-  if (!FIELDS[state.group].includes(state.field) ||
-      !seriesFor(state.group, state.location, state.field, state.available).length)
-    state.field = FIELDS[state.group].find(field =>
-      seriesFor(state.group, state.location, field, state.available).length) || FIELDS[state.group][0];
+  const diagnostic = isDiagnosticGroup(state.group);
+  const usable = field => diagnostic ? diagnosticAvailable(field) :
+    seriesFor(state.group, state.location, field, state.available).length;
+  if (!FIELDS[state.group].includes(state.field) || !usable(state.field))
+    state.field = FIELDS[state.group].find(usable) || FIELDS[state.group][0];
   state.pages = new Map(); state.samples = [];
   state.failures = new Map();
   state.selected = state.selectedEvidence = null; state.pinned = false;
@@ -193,11 +278,40 @@ function changeContext(change) {
   state.lastRefreshAt = 0;
   element("sample-summary").textContent = "Select a stored point";
   element("sample-details").replaceChildren();
-  element("energy-summary").textContent = state.field === "P" ? "Loading stored samples…" : "Select P(t)";
+  element("energy-summary").textContent = state.field === "P" &&
+    !isCounterGroup(state.group) ? "Loading stored samples…" : "—";
   updateControls();
+  renderPlot();
   refreshHistory(true).catch(console.error);
 }
+function diagnosticSample(series, point) {
+  const spec = series.spec;
+  return {
+    ...point,
+    device_id: state.deviceId,
+    response_received_at: point.observed_at,
+    phase: "total",
+    series_id: series.channel,
+    source: "diagnostic",
+    evidence_id: `${point.snapshot_id}/${point.observed_at}/${point.address}`,
+    measurement_id: 0,
+    cycle_id: null,
+    block_id: point.block,
+    field: spec.field,
+    kind: series.kind,
+    display_unit: spec.unit === "unresolved" ? "raw" : (point.unit || spec.unit),
+  };
+}
 async function loadChannel(series, start, end, incremental, signal) {
+  if (isDiagnosticGroup(state.group)) {
+    const payload = await queryDiagnosticHistory(state.deviceId, series.kind,
+      series.spec.field, start, end, signal);
+    state.diagnosticIntervals.set(payload.kind, payload.interval_s);
+    return {
+      samples: payload.points.map(point => diagnosticSample(series, point)),
+      partial: payload.has_more, failures: null,
+    };
+  }
   const previous = state.pages.get(series.channel) || [];
   if (incremental && previous.length) {
     const cursor = Math.max(...previous.map(s => s.calculated ? s.block_id : s.measurement_id));
@@ -230,7 +344,8 @@ export async function refreshHistory(force = false) {
   const end = state.follow ? new Date() : new Date(state.end);
   const start = new Date(end.getTime() - Number(element("history-window").value) * 1000);
   const startISO = start.toISOString(), endISO = end.toISOString();
-  const incremental = !force && state.follow && state.pages.size > 0;
+  const incremental = !force && state.follow && state.pages.size > 0 &&
+    !isDiagnosticGroup(state.group);
   try {
     const result = await Promise.all(state.series.map(async series => ({
       channel: series.channel, ...(await loadChannel(series, startISO, endISO,
@@ -242,18 +357,21 @@ export async function refreshHistory(force = false) {
       .map(item => ({...item, phase: s.phase, series_id: s.channel}))).sort(ordered);
     state.partial = result.some(r => r.partial || r.failures?.truncated);
     state.end = endISO;
-    const visible = state.samples.filter(s => state.visible.has(s.phase));
+    const visible = isDiagnosticGroup(state.group) || isCounterGroup(state.group) ?
+      state.samples : state.samples.filter(s => state.visible.has(s.phase));
     element("history-count").textContent = `${visible.length}${state.partial ? "+" : ""}`;
     element("history-count").title = `${visible.length} individual stored points across visible series${state.partial ?
       "; additional stored points outside this page" : ""}; not acquisition cycles`;
-    element("history-last").textContent = utcLabel(state.samples.at(-1)?.response_received_at);
-    element("history-last").title = state.samples.at(-1)?.response_received_at || "—";
+    const last = state.samples.at(-1);
+    element("history-last").textContent = utcLabel(last && timestamp(last));
+    element("history-last").title = (last && timestamp(last)) || "—";
     if (!state.pinned && state.follow && !state.paused && visible.length &&
         (!state.selected || identity(visible.at(-1)) !== identity(state.selected) ||
          !state.selectedEvidence))
       select(visible.at(-1), false).catch(console.error);
     renderPlot();
-    if (state.field === "P" && (!state.energyAt || Date.now() - state.energyAt > 20000))
+    if (isCounterGroup(state.group)) renderCounterSummary();
+    else if (state.field === "P" && (!state.energyAt || Date.now() - state.energyAt > 20000))
       refreshEnergy().catch(console.error);
   } catch (error) {
     if (error.name !== "AbortError") throw error;
@@ -261,7 +379,45 @@ export async function refreshHistory(force = false) {
     if (state.controller === controller) state.controller = null;
   }
 }
+function counterPoints() {
+  // A counter is a single stored series; phase visibility does not apply.
+  return (state.samples || [])
+    .map(point => ({time: Date.parse(timestamp(point)), value: point.value,
+      sample: point})).sort((a, b) => a.time - b.time);
+}
+function renderCounterSummary() {
+  const target = element("energy-summary");
+  target.replaceChildren();
+  const points = counterPoints();
+  if (!points.length) { target.textContent = "No stored counter observations"; return; }
+  const gaps = counterGapSeconds();
+  const increments = counterIncrements(points, {gapSeconds: gaps});
+  const resets = increments.filter(entry => entry.state === "reset_or_rollover").length;
+  const missing = increments.filter(entry => entry.state === "gap").length;
+  const first = points[0], last = points.at(-1);
+  const table = document.createElement("table");
+  table.className = "energy-table";
+  const header = document.createElement("tr");
+  for (const value of ["Counter", "First / last stored", "Net change", "Resets", "Coverage gaps", "Note"])
+    { const th = document.createElement("th"); th.textContent = value; header.append(th); }
+  table.append(header);
+  const row = document.createElement("tr");
+  const spec = specFor() || {};
+  for (const value of [
+    spec.label || state.field,
+    `${first.value} → ${last.value} ${spec.unit || ""}`,
+    `${Number((last.value - first.value).toPrecision(6))} ${spec.unit || ""}`,
+    String(resets), String(missing),
+    "Device-reported · quantized 0.01/0.1 kWh · not sample-integrated energy",
+  ]) { const td = document.createElement("td"); td.textContent = value; row.append(td); }
+  table.append(row);
+  target.append(table);
+}
 async function refreshEnergy(force = false) {
+  if (isDiagnosticGroup(state.group) || isCounterGroup(state.group)) {
+    element("energy-summary").textContent = "—";
+    return;
+  }
   if (state.field !== "P" || !state.deviceId || !state.end) {
     element("energy-summary").textContent = "Select P(t)";
     return;
@@ -288,22 +444,58 @@ async function refreshEnergy(force = false) {
   state.energyAt = Date.now();
   renderEnergy(results);
 }
+function seriesGapSeconds(series) {
+  if (isDiagnosticGroup(state.group)) {
+    const interval = state.diagnosticIntervals.get(series.kind) || 300;
+    return Math.max(10, interval * 2.5);
+  }
+  return Math.max(2, state.pollInterval * 2);
+}
+function counterGapSeconds() {
+  return seriesGapSeconds(state.series[0] || {});
+}
+function groupTitle() {
+  if (isDiagnosticGroup(state.group)) return specFor()?.label || state.field;
+  return `${state.field}(t) · ${
+    state.group === "ac" ? state.location === "pcc" ? "Grid (PCC)" : "Inverter AC" :
+      state.group === "pv" ? "DC input" :
+      state.group === "internal" ? "Internal" : "Battery"}`;
+}
 export function renderPlot() {
   const svg = element("history-plot");
   svg.replaceChildren();
   mode();
-  const visible = state.samples.filter(s => state.visible.has(s.phase));
-  const unit = visible[0]?.unit || "—";
-  const signed = state.field === "P" || state.field === "Q" || state.field === "PF" ||
-    (state.group === "battery" && state.field === "I");
-  const values = visible.map(s => s.value);
-  let minimum = signed ? -Math.max(1, ...values.map(Math.abs)) : Math.min(...values, 0);
-  let maximum = signed ? -minimum : Math.max(...values, 1);
-  if (!signed && values.length) {
+  const diagnostic = isDiagnosticGroup(state.group);
+  const counter = isCounterGroup(state.group);
+  const incrementMode = counter && state.counterMode === "increment";
+  const visible = diagnostic ? state.samples :
+    state.samples.filter(s => state.visible.has(s.phase));
+  const spec = specFor();
+  const unit = incrementMode ? `${spec?.unit || "kWh"} increment` :
+    (visible[0]?.display_unit || visible[0]?.unit || spec?.unit || "—");
+  const counterData = counter ? counterPoints() : [];
+  const incrementData = incrementMode ?
+    counterIncrements(counterData, {gapSeconds: counterGapSeconds()})
+      .filter(entry => entry.value !== null)
+      .map(entry => ({time: entry.time, value: entry.value})) : [];
+  const plotted = incrementMode ? incrementData :
+    (counter ? counterData : visible.map(s => ({time: Date.parse(timestamp(s)),
+      value: s.value, sample: s})));
+  const values = plotted.map(p => p.value);
+  const signed = !counter && (state.field === "P" || state.field === "Q" ||
+    state.field === "PF" || (state.group === "battery" && state.field === "I"));
+  let minimum, maximum;
+  if (signed) {
+    minimum = -Math.max(1, ...values.map(Math.abs));
+    maximum = -minimum;
+  } else if (values.length) {
     minimum = Math.min(...values);
     maximum = Math.max(...values);
-    const padding = Math.max(0.01, (maximum - minimum) * .1, Math.abs(minimum) * .005);
+    const padding = Math.max(counter ? 1e-9 : 0.01,
+      (maximum - minimum) * .1, Math.abs(minimum) * .005);
     minimum -= padding; maximum += padding;
+  } else {
+    minimum = 0; maximum = 1;
   }
   const manualMin = element("history-min").value, manualMax = element("history-max").value;
   if (manualMin !== "") minimum = Number(manualMin);
@@ -316,6 +508,7 @@ export function renderPlot() {
   const start = end - Number(element("history-window").value) * 1000;
   const x = t => 62 + Math.max(0, Math.min(1, (t - start) / Math.max(1, end - start))) * 680;
   const y = v => 224 - (v - minimum) / (maximum - minimum) * 175;
+  const clamp = v => Math.max(49, Math.min(222, v));
   for (const fraction of [0, .25, .5, .75, 1]) {
     const gx = 62 + fraction * 680;
     svg.append(node("line", {x1: gx, x2: gx, y1: 47, y2: 224, class: "chart-grid"}));
@@ -329,93 +522,144 @@ export function renderPlot() {
   if (minimum > 0 || maximum < 0) label(svg, 66, 39, "Zero outside visible range");
   label(svg, 62, 250, new Date(start).toISOString().slice(11, 19) + " UTC");
   label(svg, 742, 250, new Date(end).toISOString().slice(11, 19) + " UTC", "end");
-  element("chart-title").textContent = `${state.field}(t) · ${
-    state.group === "ac" ? state.location === "pcc" ? "Grid (PCC)" : "Inverter AC" :
-      state.group === "pv" ? "DC input" :
-      state.group === "internal" ? "Internal" : "Battery"}`;
-  const diagnostic = state.group === "ac" && state.field === "P" &&
+  element("chart-title").textContent = groupTitle() + (incrementMode ? " · derived increment" : "");
+  const diagnosticPower = state.group === "ac" && state.field === "P" &&
     state.samples.some(s => s.capability_status === "unsupported");
   element("chart-scale").textContent = `${unit} · ${signed ? "Signed" : "Observed"} · ` +
-    `${state.trend ? "Trend lines + discrete samples" : "Discrete samples"}` +
-    (state.partial ? " · More samples available" : "") +
-    (diagnostic ? " · DIAGNOSTIC mask-unsupported phase P" : "") +
+    layersText() + (state.partial ? " · More samples available" : "") +
+    (diagnosticPower ? " · DIAGNOSTIC mask-unsupported phase P" : "") +
     (state.field === "PF" && values.some(v => Math.abs(v) > 1) ?
       " · |PF| > 1 unexpected, unchanged" : "");
   const legend = element("history-legend"); legend.replaceChildren();
-  let outside = 0;
-  for (const s of state.series.filter(s => state.visible.has(s.phase))) {
+  const layerLegend = document.createElement("span");
+  layerLegend.className = "history-layer-legend";
+  layerLegend.textContent = [
+    state.layerSamples ? "● stored samples" : null,
+    state.layerTrace ? "— step trace (display)" : null,
+    state.layerTrend && !counter ? `━ trend (${state.trendMethod}, derived)` : null,
+  ].filter(Boolean).join("  ") || "no layers";
+  layerLegend.title = "Only the stored samples are measurements; the step trace " +
+    "and trend are derived display geometry.";
+  legend.append(layerLegend);
+  for (const s of state.series.filter(s => state.visible.has(s.phase) || diagnostic)) {
     const segment = document.createElement("span");
     segment.style.color = COLORS[s.phase];
-    segment.textContent = `${state.group === "pv" ? {l1: "PV1", l2: "PV2", total: "Total"}[s.phase] :
+    segment.textContent = diagnostic ? (spec?.label || s.channel) :
+      `${state.group === "pv" ? {l1: "PV1", l2: "PV2", total: "Total"}[s.phase] :
       state.group === "battery" ? "Battery" :
       state.group === "internal" ? "Internal" : s.phase.toUpperCase()}${s.channel.includes("calculated") ||
       s.channel.includes("combined") || s.channel === `inverter_apparent_power_${s.phase}` ||
       s.channel.includes("non_active_power") ? " *" : ""}`;
     const unsupported = (state.pages.get(s.channel) || []).some(p =>
       p.capability_status === "unsupported");
-    segment.title = `${s.channel} · ${s.channel.includes("candidate") ? "provisional definition" :
-      "exact stored channel"}${unsupported ?
+    segment.title = `${s.channel} · ${diagnostic ? "stored diagnostic evidence" :
+      s.channel.includes("candidate") ? "provisional definition" : "exact stored channel"}${unsupported ?
         " · DIAGNOSTIC: mask-unsupported phase active power; not physically validated; excluded from energy integration" : ""}`;
     legend.append(segment);
-    for (const failure of state.failures.get(s.channel)?.markers || []) {
-      const fx = x(Date.parse(failure.at));
-      const mark = node("line", {x1: fx, x2: fx, y1: 46, y2: 223, class: "history-gap"});
-      mark.setAttribute("aria-label", `${s.phase} failed request ${failure.at} ${failure.reason}`);
-      svg.append(mark);
+    if (!diagnostic) {
+      for (const failure of state.failures.get(s.channel)?.markers || []) {
+        const fx = x(Date.parse(failure.at));
+        const mark = node("line", {x1: fx, x2: fx, y1: 46, y2: 223, class: "history-gap"});
+        mark.setAttribute("aria-label", `${s.phase} failed request ${failure.at} ${failure.reason}`);
+        svg.append(mark);
+      }
     }
-    const points = (state.pages.get(s.channel) || []).sort(ordered);
-    const failureTimes = (state.failures.get(s.channel)?.markers || [])
-      .map(failure => Date.parse(failure.at));
-    let previous = null;
-    for (const point of points) {
-      const time = Date.parse(point.response_received_at);
-      const px = x(time), actualY = y(point.value), py = Math.max(49, Math.min(222, actualY));
-      const previousTime = previous ? Date.parse(previous.response_received_at) : null;
-      const timeGap = previous && time - previousTime > state.pollInterval * 2000;
-      const failureBetween = previous && failureTimes.some(at =>
-        at > previousTime && at <= time);
-      if (state.trend && previous && !timeGap && !failureBetween) {
-        const diagnosticLine = point.capability_status === "unsupported" ||
-          previous.capability_status === "unsupported";
-        const trendLine = node("line", {
-          x1: x(previousTime), y1: Math.max(49, Math.min(222, y(previous.value))),
-          x2: px, y2: py, class: "history-trend-line",
-          stroke: COLORS[s.phase], "data-series": s.channel,
-          "data-diagnostic": diagnosticLine ? "true" : "false"});
-        if (diagnosticLine) trendLine.setAttribute("stroke-dasharray", "3 3");
-        trendLine.setAttribute("aria-label",
-          `${s.phase} trend segment ${previous.response_received_at} to ${point.response_received_at}`);
-        svg.append(trendLine);
+    const storedPoints = counter ? counterData :
+      (state.pages.get(s.channel) || []).sort(ordered)
+        .map(point => ({time: Date.parse(timestamp(point)), value: point.value, sample: point}));
+    const increments = counter ? counterIncrements(storedPoints, {gapSeconds: counterGapSeconds()}) : [];
+    const sampleAt = new Map(counterData.map(point => [point.time, point.sample]));
+    const displayPoints = counter && incrementMode ?
+      increments.filter(entry => entry.value !== null)
+        .map(entry => ({time: entry.time, value: entry.value,
+          sample: sampleAt.get(entry.time)})) : storedPoints;
+    const gapSeconds = seriesGapSeconds(s);
+    // Step/hold trace: stored samples only, horizontal then vertical, broken at gaps.
+    const diagnosticLine = !diagnostic && (state.pages.get(s.channel) || []).some(p =>
+      p.capability_status === "unsupported");
+    if (state.layerTrace && displayPoints.length) {
+      const geometry = stepPath(displayPoints, {x, y, gapSeconds, clamp});
+      const path = node("path", {d: geometry.d,
+        class: counter && incrementMode ? "history-increment" : "history-signal-trace",
+        stroke: COLORS[s.phase], fill: "none", "data-series": s.channel,
+        "data-diagnostic": diagnosticLine ? "true" : "false",
+        "data-segments": geometry.segments});
+      if (diagnosticLine) path.setAttribute("stroke-dasharray", "3 3");
+      path.setAttribute("aria-label", `${s.phase} step/hold trace of ` +
+        `${counter && incrementMode ? "derived counter increments" : "stored samples"}; ` +
+        `${geometry.segments} segment(s), broken at missing data`);
+      svg.append(path);
+    }
+    if (counter) {
+      for (const entry of increments) {
+        if (entry.state === "increment") continue;
+        const ex = x(entry.time);
+        const mark = node("line", {x1: ex, x2: ex, y1: 46, y2: 223,
+          class: entry.state === "gap" ? "history-gap" : "history-reset"});
+        mark.setAttribute("aria-label", `${s.phase} counter ${entry.state.replaceAll("_", " ")} ` +
+          `at ${new Date(entry.time).toISOString()}`);
+        svg.append(mark);
       }
-      if (timeGap) {
-        const gap = node("line", {x1: x(previousTime), x2: px,
-          y1: 229, y2: 229, class: "history-gap"});
-        gap.setAttribute("aria-label", `${s.phase} missing interval ` +
-          `${previous.response_received_at} to ${point.response_received_at}`);
-        svg.append(gap);
+    } else {
+      for (let index = 1; index < storedPoints.length; index++) {
+        if (storedPoints[index].time - storedPoints[index - 1].time > gapSeconds * 1000) {
+          const gap = node("line", {x1: x(storedPoints[index - 1].time),
+            x2: x(storedPoints[index].time), y1: 229, y2: 229, class: "history-gap"});
+          gap.setAttribute("aria-label", `${s.phase} ` +
+            `${diagnostic ? "missing diagnostic interval" : "missing interval"}`);
+          svg.append(gap);
+        }
       }
-      if (point.value < minimum || point.value > maximum) outside++;
-      const selected = state.selected && identity({...point, series_id: s.channel}) ===
-        identity(state.selected);
-      // Small solid points; slight radius differences expose coincident L3
-      // and TOTAL samples without changing timestamps or evidence values.
-      const circle = node("circle", {cx: px, cy: py,
-        r: selected ? 5 : {l1: 2.7, l2: 3, l3: 3.5, total: 2.5}[s.phase],
-        fill: COLORS[s.phase],
-        opacity: point.capability_status === "unsupported" ? .35 : 1,
-        stroke: selected ? "#edf3f8" : "none", "stroke-width": 1.4,
-        "data-measurement-id": point.measurement_id, "data-series": s.channel,
-        "data-outside-range": actualY !== py,
-        "data-capability": point.capability_status || "unknown"});
-      circle.setAttribute("aria-label", `${s.phase} ${point.response_received_at} ` +
-        `${point.value} ${point.unit} · capability ${point.capability_status || "unknown"}${actualY !== py ? " outside vertical range" : ""}`);
-      circle.addEventListener("click", () => select({...point, phase: s.phase, series_id: s.channel}));
-      svg.append(circle);
-      previous = point;
+    }
+    // Derived trend: rolling mean/median over contiguous stored samples only.
+    if (state.layerTrend && !counter && storedPoints.length) {
+      const trend = rollingTrend(storedPoints, {windowSeconds: state.trendWindow,
+        method: state.trendMethod, gapSeconds, minSamples: 3});
+      if (trend.length > 1) {
+        const geometry = linePath(trend, {x, y, gapSeconds, clamp});
+        const path = node("path", {d: geometry.d, class: "history-trend",
+          stroke: COLORS[s.phase], fill: "none", "data-series": s.channel,
+          "data-diagnostic": diagnosticLine ? "true" : "false",
+          "data-window": state.trendWindow, "data-method": state.trendMethod});
+        if (diagnosticLine) path.setAttribute("stroke-dasharray", "3 3");
+        path.setAttribute("aria-label", `${s.phase} derived ${state.trendMethod} trend ` +
+          `over ${state.trendWindow} s; not a measurement`);
+        svg.append(path);
+      } else {
+        label(svg, 90, 40,
+          `Trend needs at least 3 stored samples within ${state.trendWindow} s`, "start",
+          "history-trend-note");
+      }
+    }
+    if (state.layerSamples) {
+      for (const point of displayPoints) {
+        const px = x(point.time);
+        const sample = point.sample;
+        const actualY = y(point.value), py = clamp(actualY);
+        const selected = sample && state.selected &&
+          identity({...sample, series_id: s.channel}) === identity(state.selected);
+        const circle = node("circle", {cx: px, cy: py,
+          r: selected ? 5 : {l1: 2.7, l2: 3, l3: 3.5, total: 2.5}[s.phase],
+          fill: COLORS[s.phase],
+          opacity: sample?.capability_status === "unsupported" ? .35 : 1,
+          stroke: selected ? "#edf3f8" : "none", "stroke-width": 1.4,
+          "data-measurement-id": sample?.measurement_id || null,
+          "data-evidence-id": sample?.evidence_id || null,
+          "data-series": s.channel,
+          "data-outside-range": actualY !== py,
+          "data-capability": sample?.capability_status || "unknown"});
+        circle.setAttribute("aria-label", `${s.phase} ${sample ? timestamp(sample) : ""} ` +
+          `${sample ? sample.value : point.value} ${unit}${sample?.source === "diagnostic" ?
+            " · stored diagnostic evidence" : ""}${counter && incrementMode ?
+            " · derived increment" : ""}${actualY !== py ? " outside vertical range" : ""}`);
+        if (sample) circle.addEventListener("click", () =>
+          select({...sample, phase: s.phase, series_id: s.channel}));
+        svg.append(circle);
+      }
     }
   }
-  if (outside) label(svg, 738, 36, `${outside} outside Y-axis range · select edge points`, "end", "history-outside");
-  if (!visible.length) label(svg, 90, 130, "No stored samples in selected time range");
+  if (!visible.length && !counter) label(svg, 90, 130, "No stored samples in selected time range");
+  if (counter && !counterData.length) label(svg, 90, 130, "No stored counter observations in selected time range");
 }
 export async function select(item, pin = true) {
   if (!item) return;
@@ -424,6 +668,10 @@ export async function select(item, pin = true) {
   state.pinned = pin;
   mode();
   renderPlot();
+  if (pinned.source === "diagnostic") {
+    renderDiagnosticSelection(pinned);
+    return;
+  }
   const generation = state.generation, selectedId = identity(pinned);
   const [exact, related] = await Promise.all([
     querySample(pinned.device_id, pinned.measurement_id),
@@ -485,6 +733,11 @@ export async function select(item, pin = true) {
     Semantics: exact.semantic_status, Validation: exact.validation_status,
     "Sign status": exact.sign_status,
   };
+  renderDetails(details, values);
+  state.selectedEvidence = {selected: pinned, exact, same_block: sameBlock,
+    derived: related.derived, original_block: related.blocks.find(b => b.block_id === pinned.block_id)};
+}
+function renderDetails(details, values) {
   for (const [title, value] of Object.entries(values)) {
     const dt = document.createElement("dt"), dd = document.createElement("dd");
     dt.textContent = title;
@@ -500,8 +753,54 @@ export async function select(item, pin = true) {
     } else dd.textContent = printed;
     details.append(dt, dd);
   }
-  state.selectedEvidence = {selected: pinned, exact, same_block: sameBlock,
-    derived: related.derived, original_block: related.blocks.find(b => b.block_id === pinned.block_id)};
+}
+function renderDiagnosticSelection(pinned) {
+  const spec = specFor() || {};
+  const summary = element("sample-summary"); summary.replaceChildren();
+  const add = (title, value) => {
+    const span = document.createElement("span");
+    span.textContent = `${title}: ${value}`;
+    summary.append(span);
+  };
+  const unresolved = spec.unit === "unresolved";
+  add("Timestamp (UTC)", pinned.observed_at);
+  add("Measurement", `${spec.label || state.field} · ` +
+    `${unresolved ? `raw ${pinned.value}` : `${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`}`);
+  add("Source", `${spec.kind} · stored diagnostic evidence`);
+  add("Observation status", pinned.snapshot_status || "unknown");
+  add("Semantics", pinned.semantic_status || "documented_unverified");
+  if (spec.note) add("Limitation", spec.note);
+  const details = element("sample-details"); details.replaceChildren();
+  renderDetails(details, {
+    "Source kind": spec.kind, Field: spec.field, Device: state.deviceId,
+    "Timestamp (UTC)": pinned.observed_at,
+    Value: pinned.value, Unit: pinned.unit || spec.unit,
+    "Displayed unit": unresolved ? "raw (unit unresolved)" : pinned.unit,
+    "Original words": JSON.stringify(pinned.raw_words),
+    Register: pinned.address == null ? "—" :
+      `0x${Number(pinned.address).toString(16).toUpperCase()}`,
+    Scale: pinned.scale, "Data type": pinned.data_type,
+    "Semantic status": pinned.semantic_status,
+    "Snapshot": pinned.snapshot_id, "Snapshot status": pinned.snapshot_status,
+    "Snapshot completed (UTC)": pinned.snapshot_completed_at,
+    "Block": pinned.block, "Block address": pinned.block_address == null ? "—" :
+      `0x${Number(pinned.block_address).toString(16).toUpperCase()}`,
+    "Block registers": pinned.block_count,
+    "Acquisition time (ms)": pinned.latency_ms,
+    Catalogue: pinned.catalogue, Decoder: pinned.decoder_version,
+    "Series ID": identity(pinned),
+  });
+  state.selectedEvidence = {selected: pinned, diagnostic: {
+    kind: spec.kind, field: spec.field, snapshot_id: pinned.snapshot_id,
+    snapshot_status: pinned.snapshot_status, raw_words: pinned.raw_words,
+    address: pinned.address, scale: pinned.scale, data_type: pinned.data_type,
+    semantic_status: pinned.semantic_status, catalogue: pinned.catalogue,
+    decoder_version: pinned.decoder_version}};
+}
+function setLayer(name, value) {
+  state[name] = value;
+  renderPlot();
+  if (isCounterGroup(state.group)) renderCounterSummary();
 }
 export function setupHistory() {
   element("history-group").addEventListener("change", event =>
@@ -545,10 +844,30 @@ export function setupHistory() {
     state.pages = new Map(); state.energyAt = 0;
     refreshHistory(true).catch(console.error);
   });
-  element("history-trend").addEventListener("change", event => {
-    state.trend = Boolean(event.target.checked);
+  element("history-samples").addEventListener("change", event =>
+    setLayer("layerSamples", Boolean(event.target.checked)));
+  element("history-trace").addEventListener("change", event =>
+    setLayer("layerTrace", Boolean(event.target.checked)));
+  element("history-layer-trend").addEventListener("change", event => {
+    setLayer("layerTrend", Boolean(event.target.checked));
+    syncLayerControls();
+  });
+  element("history-trend-window").addEventListener("change", event => {
+    state.trendWindow = Number(event.target.value);
     renderPlot();
   });
+  element("history-trend-method").addEventListener("change", event => {
+    state.trendMethod = event.target.value;
+    renderPlot();
+  });
+  for (const radio of document.querySelectorAll("[name=history-counter-mode]"))
+    radio.addEventListener("change", event => {
+      if (!event.target.checked) return;
+      state.counterMode = event.target.value;
+      renderPlot();
+      renderCounterSummary();
+      mode();
+    });
   for (const name of ["history-min", "history-max"])
     element(name).addEventListener("change", renderPlot);
   element("copy-sample").addEventListener("click", async () => {

@@ -106,14 +106,25 @@
     </article>
     <article class="science-panel history-panel">
        <div class="section-title history-title"><h2>Measurement history</h2><strong id="history-mode">Live</strong></div>
-       <div class="history-meta"><span>Plotted points<strong id="history-count" title="Individual stored points across all visible series, not acquisition cycles">0</strong></span><span>Latest sample (UTC)<strong id="history-last">—</strong></span><span>Display mode<strong id="history-display-mode">Discrete samples</strong></span></div>
+       <div class="history-meta"><span>Plotted points<strong id="history-count" title="Individual stored points across all visible series, not acquisition cycles">0</strong></span><span>Latest sample (UTC)<strong id="history-last">—</strong></span><span>Display mode<strong id="history-display-mode">Samples + step trace</strong></span></div>
        <div class="history-controls">
-          <div class="history-control-group history-context"><select id="history-group" aria-label="History measurement group"><option value="ac">AC</option><option value="pv">DC input</option><option value="battery">Battery</option><option value="internal">Internal</option></select>
+          <div class="history-control-group history-context"><select id="history-group" aria-label="History measurement group"><option value="ac">AC</option><option value="pv">DC input</option><option value="battery">Battery (live)</option><option value="internal">Internal (live)</option><option value="bms">Battery / BMS diagnostics</option><option value="diag_internal">Internal diagnostics</option><option value="diag_system">System diagnostics</option><option value="counters">Device energy counters</option></select>
           <select id="history-location" aria-label="Measurement point"><option value="inverter">Inverter AC</option><option value="pcc">Grid (PCC)</option></select></div>
          <div id="history-fields" class="history-control-group history-field-buttons" aria-label="Electrical quantity"></div>
          <div id="history-phases" class="history-control-group history-phase-controls" aria-label="Phase visibility"></div>
           <div class="history-control-group history-time"><label for="history-window">Time range</label><select id="history-window" aria-label="History time range"><option value="30">30 s</option><option value="60">1 min</option><option value="120" selected>2 min</option><option value="300">5 min</option><option value="600">10 min</option><option value="900">15 min</option><option value="1800">30 min</option><option value="3600">60 min</option></select></div>
-          <div class="history-control-group history-trend"><label><input id="history-trend" type="checkbox" aria-label="Connect actual historical samples with trend lines"> Trend</label></div>
+          <div class="history-control-group history-layers" aria-label="Display layers">
+            <label title="Authoritative stored measurements"><input id="history-samples" type="checkbox" checked> Samples</label>
+            <label title="Step/hold connection of consecutive stored samples; broken at missing data"><input id="history-trace" type="checkbox" checked> Step trace</label>
+            <label title="Derived rolling average over several stored samples; never a measurement"><input id="history-layer-trend" type="checkbox"> Trend</label>
+            <label for="history-trend-window">Window</label>
+            <select id="history-trend-window" aria-label="Trend window"><option value="5">5 s</option><option value="15" selected>15 s</option><option value="30">30 s</option><option value="60">60 s</option></select>
+            <select id="history-trend-method" aria-label="Trend method"><option value="mean">Mean</option><option value="median">Median (robust)</option></select>
+          </div>
+          <div id="history-counter" class="history-control-group history-counter" aria-label="Counter display" hidden>
+            <label><input type="radio" name="history-counter-mode" value="cumulative" checked> Cumulative</label>
+            <label><input type="radio" name="history-counter-mode" value="increment"> Derived increment</label>
+          </div>
           <div class="history-control-group history-range"><label for="history-min">Y-axis min.</label><input id="history-min" type="number" step="any" placeholder="Auto" aria-label="Manual vertical minimum">
           <label for="history-max">Y-axis max.</label><input id="history-max" type="number" step="any" placeholder="Auto" aria-label="Manual vertical maximum"></div>
           <div class="history-control-group history-navigation"><button id="history-pause" type="button">Pause</button><button id="history-live" type="button">Resume live</button>
@@ -124,7 +135,7 @@
           <div id="energy-summary">Select P(t)</div>
         </section>
       <div class="history-workspace">
-          <div class="chart-wrap"><div class="chart-heading"><strong id="chart-title">P(t)</strong><span id="chart-scale" title="Exact stored timestamps and discrete samples; no interpolation">Discrete samples · UTC</span></div><div id="history-legend" class="history-legend"></div><svg id="history-plot" viewBox="0 0 760 270" tabindex="0" role="img" aria-label="Exact stored measurement points; arrow keys inspect"></svg></div>
+          <div class="chart-wrap"><div class="chart-heading"><strong id="chart-title">P(t)</strong><span id="chart-scale" title="Samples are exact stored measurements; step trace is a display connection; trend is derived by a rolling average and is never a measurement">Samples · step trace · UTC</span></div><div id="history-legend" class="history-legend"></div><svg id="history-plot" viewBox="0 0 760 270" tabindex="0" role="img" aria-label="Exact stored measurement points; arrow keys inspect"></svg></div>
         <section class="sample-inspector" aria-label="Exact stored sample">
             <div class="inspector-heading"><h3>Selected sample</h3><span id="inspector-state">Live</span><button id="copy-sample" type="button">Copy</button></div>
             <div id="sample-summary">Select a stored point</div>
