@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.7.6 — Rolling measurement storage
+- Add rolling retention for measurement evidence in the acquisition service:
+  6/12/24/48 hours, 7 days, or unlimited; new installations default to 24 hours
+  and existing configurations without the key remain non-destructive.
+- Use a moving UTC cutoff and bounded, child-first SQLite transactions to delete
+  expired cycles, blocks, decoded measurements, provenance audits and auxiliary
+  snapshots without orphaning records.
+- Preserve persistent device knowledge outside the window: latest cycle, latest
+  block per device/name, and latest auxiliary snapshot per kind and parameter,
+  with original timestamps.
+- Run cleanup every five minutes (30 seconds while catching up), with a single
+  job lock, short busy timeouts, restart-safe sidecar state and a forward
+  clock-jump guard that limits cutoff advances.
+- Add the compact Measurement storage section to Settings: policy selector,
+  database size, available disk space, recorded history, cleanup status and
+  expandable SQLite page/WAL details; destructive changes require explicit
+  confirmation.
+- Add `GET /api/v1/storage` and the narrowly validated
+  `POST /api/v1/storage/retention`; no Modbus, inverter-control, file-editing or
+  SQL endpoints are added.
+- Add `retention status`, `retention plan` (read-only) and bounded
+  `retention run --confirm` CLI operations.
+- Indicate explicitly when a selected historical sample is no longer retained;
+  existing history/export functionality continues for retained evidence.
+- Verify page reuse and stable growth with synthetic accelerated multi-day
+  sequences; no automatic VACUUM or database rebuild.
+- No acquisition, frequency, precision, sign, calculation, energy, catalogue or
+  schema change.
+
 ## 0.7.5 — Consistent measurement colour language
 - Establish four independent colour authorities: electrical quantity identity,
   phase/channel identity, active-power arithmetic sign, and operational status.
