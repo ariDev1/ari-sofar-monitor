@@ -1,10 +1,19 @@
 // SOFAR labels map to stable catalogue IDs, never to inferred flow directions.
-import {formatValue, signClass} from "./formatting.js";
+import {formatValue} from "./formatting.js";
+import {quantityOf, powerSignClass} from "./color-semantics.js";
 import {attachPanel} from "./workspace.js";
 import {AcPersistence} from "./ac-persistence.js";
 
 const acPersistence = new AcPersistence();
 let acAnimationFrame = null;
+const GROUP_QUANTITY = {
+  inverter_current: "current", pcc_current: "current",
+  inverter_active_power: "active", pcc_active_power: "active",
+  inverter_apparent_power: "apparent", inverter_calculated_pf: "pf",
+  pv_voltage: "voltage", pv_current: "current", pv_power: "active",
+  pv_total_power: "active", battery_voltage: "voltage",
+  battery_current: "current", battery_power: "active",
+};
 const AC_METER_GROUPS = {
   inverter_current: {unit: "A", min: 0.25, signed: false},
   pcc_current: {unit: "A", min: 0.25, signed: false},
@@ -90,6 +99,7 @@ function attachMeter(row, {group, phase = "total", config}) {
   if (row.querySelector(".cell-meter")) return null;
   row.classList.add("metered");
   row.dataset.phase = phase;
+  row.dataset.quantity = GROUP_QUANTITY[group] || quantityOf(row.dataset.channel);
   row.dataset.meter = config.signed ? "signed" : "unsigned";
   const meter = document.createElement("span");
   meter.className = "cell-meter";
@@ -112,13 +122,21 @@ function attachMeter(row, {group, phase = "total", config}) {
 function setValue(element, m, channel) {
   const number = element.querySelector("strong");
   const diagnostic = Boolean(m?.diagnostic_display || m?.diagnostic_only);
+  const quantity = quantityOf(channel, m?.unit);
+  element.dataset.quantity = quantity;
   number.textContent = m ? formatValue(m.value, channel, m.unit) : "—";
   if (m?.capability_status === "unsupported" && !diagnostic)
     number.textContent = "—";
   else if (m?.capability_status === "unknown") number.textContent += " ?";
-  const color = signClass(m?.value, channel, m?.unit);
-  number.classList.toggle("positive", color === "positive");
-  number.classList.toggle("negative", color === "negative");
+  // Active power alone follows the arithmetic-sign colour convention; other
+  // quantities keep the primary readable text colour.
+  const powerClass = quantity === "active" && m && m.value != null &&
+    number.textContent !== "—" ? powerSignClass(m.value) : "";
+  number.classList.remove("power-positive", "power-negative", "power-zero");
+  if (powerClass) number.classList.add(powerClass);
+  if (powerClass) element.dataset.sign = powerClass.replace("power-", "");
+  else delete element.dataset.sign;
+  number.classList.remove("positive", "negative");
   const word = m?.capability_word;
   const diagnosticNote = diagnostic ?
     "; DIAGNOSTIC ONLY: mask-unsupported phase active power; arithmetic consistency only, not physically validated; excluded from production aggregates and energy" : "";
@@ -170,6 +188,12 @@ function setDerivedRow(row, value, unit, title, provisional = false) {
   strong.textContent = value == null ? "—" : value;
   strong.title = title || "";
   row.querySelector(".unit").textContent = unit || "";
+  strong.classList.remove("power-positive", "power-negative", "power-zero");
+  if (row.dataset.quantity === "active" && value != null) {
+    const klass = powerSignClass(value);
+    if (klass) strong.classList.add(klass);
+    if (klass) row.dataset.sign = klass.replace("power-", "");
+  }
   row.classList.toggle("provisional", Boolean(provisional));
 }
 const UNIT_SUFFIXES = new Set(["text", "raw", "bitmask", "count", "cycle"]);
@@ -445,6 +469,8 @@ function buildAcWorkspace() {
         cell.append(strong, unit);
         if (channel) {
           cell.dataset.channel = channel;
+          cell.dataset.quantity = quantityOf(channel,
+            row.meter ? AC_METER_GROUPS[row.group]?.unit : "");
           if (row.meter && phase !== "total") {
             cell.dataset.meter = row.meter;
             const meter = document.createElement("span");
@@ -497,6 +523,11 @@ function applyMeter(item, view) {
   }
   meter.hidden = false;
   cell.dataset.meterState = view.value === 0 ? "zero" : "set";
+  if (cell.dataset.quantity === "active") {
+    const klass = powerSignClass(view.value);
+    if (klass) cell.dataset.sign = klass.replace("power-", "");
+    else delete cell.dataset.sign;
+  }
   const setWidth = (selector, percent) => {
     const part = meter.querySelector(selector);
     if (part) part.style.width = `${percent.toFixed(2)}%`;
@@ -823,7 +854,8 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     const span = document.createElement("span");
     const strong = document.createElement("strong");
     strong.textContent = derived[name] ? `${formatValue(derived[name].value, name, derived[name].unit)} ${derived[name].unit}` : "—";
-    strong.className = signClass(derived[name]?.value, name, derived[name]?.unit);
+    strong.className = quantityOf(name, derived[name]?.unit) === "active" ?
+      powerSignClass(derived[name]?.value) : "";
     span.title = name.includes("difference") ?
       "Δ = sum of three reported phases − independently reported total; only when all inputs share a block" :
       "Σ = sum of all three reported phase values from the same block; unavailable if any input is unavailable";

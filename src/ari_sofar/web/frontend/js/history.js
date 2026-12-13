@@ -2,8 +2,9 @@ import {series as querySeries, sample as querySample, cycle as queryCycle,
   energy as queryEnergy, diagnosticHistory as queryDiagnosticHistory,
   extendedDiagnostics as queryExtendedDiagnostics} from "./api.js";
 import {formatValue} from "./formatting.js";
+import {powerSignClass} from "./color-semantics.js";
 import {COLORS, FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
-  isCounterGroup, diagnosticField} from "./history-config.js";
+  isCounterGroup, diagnosticField, seriesColor} from "./history-config.js";
 import {isPanelCollapsed, onPanelExpanded, setPanelSummary} from "./workspace.js";
 import {rollingTrend, stepPath, linePath, monotonePath,
   counterIncrements} from "./trend.js";
@@ -608,7 +609,7 @@ export function renderPlot() {
   legend.append(layerLegend);
   for (const s of state.series.filter(s => state.visible.has(s.phase) || diagnostic)) {
     const segment = document.createElement("span");
-    segment.style.color = COLORS[s.phase];
+    segment.style.color = seriesColor(state.group, state.field, s.phase, s.channel);
     segment.textContent = diagnostic ? (spec?.label || s.channel) :
       `${state.group === "pv" ? {l1: "PV1", l2: "PV2", total: "Total"}[s.phase] :
       state.group === "battery" ? "Battery" :
@@ -647,7 +648,7 @@ export function renderPlot() {
       const path = node("path", {d: geometry.d,
         class: (counter && incrementMode ? "history-increment" : "history-signal-trace") +
           (trendActive ? " is-secondary" : ""),
-        stroke: COLORS[s.phase], fill: "none", "data-series": s.channel,
+        stroke: seriesColor(state.group, state.field, s.phase, s.channel), fill: "none", "data-series": s.channel,
         "data-diagnostic": diagnosticLine ? "true" : "false",
         "data-segments": geometry.segments});
       if (diagnosticLine) path.setAttribute("stroke-dasharray", "3 3");
@@ -685,7 +686,7 @@ export function renderPlot() {
         // Monotone cubic display curve through the derived values only.
         const geometry = monotonePath(trend, {x, y, gapSeconds, clamp});
         const path = node("path", {d: geometry.d, class: "history-trend",
-          stroke: COLORS[s.phase], fill: "none", "data-series": s.channel,
+          stroke: seriesColor(state.group, state.field, s.phase, s.channel), fill: "none", "data-series": s.channel,
           "data-diagnostic": diagnosticLine ? "true" : "false",
           "data-interpolation": "monotone",
           "data-window": state.trendWindow, "data-method": state.trendMethod});
@@ -709,7 +710,7 @@ export function renderPlot() {
         const baseRadius = {l1: 2.7, l2: 3, l3: 3.5, total: 2.5}[s.phase];
         const circle = node("circle", {cx: px, cy: py,
           r: selected ? (trendActive ? 5.5 : 5) : trendActive ? baseRadius * .62 : baseRadius,
-          fill: COLORS[s.phase],
+          fill: seriesColor(state.group, state.field, s.phase, s.channel),
           opacity: selected ? 1 : trendActive ? .5 :
             sample?.capability_status === "unsupported" ? .35 : 1,
           stroke: selected ? "var(--text)" : "none", "stroke-width": 1.4,
@@ -754,10 +755,11 @@ export async function select(item, pin = true) {
   const sameBlock = related.measurements.filter(m => m.block_id === pinned.block_id);
   const byName = new Map(sameBlock.map(m => [m.name, m]));
   const summary = element("sample-summary"); summary.replaceChildren();
-  const add = (title, value, color) => {
+  const add = (title, value, color, className = "") => {
     const span = document.createElement("span");
     span.textContent = `${title}: ${value}`;
     if (color) { span.style.color = color; span.classList.add("sample-marker"); }
+    if (className) span.classList.add(className);
     summary.append(span);
   };
   const domainName = state.group === "battery" ? "Battery" :
@@ -777,8 +779,11 @@ export async function select(item, pin = true) {
       const channel = channelFor(state.group, state.location, state.field, phase);
       const row = byName.get(channel);
       const value = channel === pinned.series_id && pinned.calculated ? pinned : row;
+      // Selected active-power values follow the arithmetic-sign convention;
+      // other quantities keep their channel identity in the inspector.
+      const signClass = state.field === "P" && value ? powerSignClass(value.value) : "";
       add(phaseName(phase), value ? `${formatValue(value.value, channel, value.unit)} ${value.unit}` : "—",
-        COLORS[phase]);
+        signClass ? undefined : COLORS[phase], signClass);
     }
   }
   const measurementPoint = state.group === "battery" ? "Battery (inverter-reported)" :

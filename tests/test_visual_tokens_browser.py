@@ -162,14 +162,14 @@ def test_visual_measurement_bars_are_preserved(workspace_service):
         browser = tool.chromium.launch()
         page = browser.new_page(viewport={"width": 1665, "height": 895})
         open_viewer(page, workspace_service)
-        # AC bars: one per measured cell, phase-coloured and signed where required.
+        # AC bars: one per measured cell, quantity-coloured and signed where required.
         ac_meters = page.locator("#ac-matrices .cell-meter").count()
         assert ac_meters > 12
         assert page.locator("[data-meter=signed]").count() > 0
         assert page.locator("[data-meter=unsigned]").count() > 0
         l1_colour = page.evaluate("""() => getComputedStyle(
-          document.documentElement).getPropertyValue('--phase-a').trim()""")
-        assert l1_colour == "#70d7ff"
+          document.documentElement).getPropertyValue('--phase-l1').trim()""")
+        assert l1_colour == "#35e0ff"
         # DC/battery bars keep their accepted geometry and signed behaviour.
         assert page.locator("#pv-measurements .cell-meter").count() == 7
         assert page.locator("#battery-measurements [data-channel=battery1_power]"

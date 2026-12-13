@@ -2,6 +2,7 @@
 // register; unsigned inverter N cannot establish an angle or a quadrant.
 import {byName, signed} from "./measurements.js";
 import {COLORS} from "./history-config.js";
+import {powerSignClass} from "./color-semantics.js";
 
 const SVG = "http://www.w3.org/2000/svg";
 const shape = (tag, attrs, text) => {
@@ -131,19 +132,21 @@ export function renderQuadrant(snapshot) {
 
   const info = document.getElementById("pq-calculations");
   info.replaceChildren();
-  const readout = (label, value, evidence) => {
+  const readout = (label, value, evidence, signValue) => {
     const row = document.createElement("span");
     row.title = evidence || "";
     const title = document.createElement("b");
     title.textContent = label;
     const number = document.createElement("strong");
     number.textContent = value;
+    const klass = signValue == null ? "" : powerSignClass(signValue);
+    if (klass) number.classList.add(klass);
     row.append(title, number);
     info.append(row);
   };
   readout("Measurement point", location === "pcc" ? "PCC" : "Inverter AC");
   readout("Phase", phase.toUpperCase());
-  readout("Active power (P)", p ? `${signed(p.value)} W` : "—", "Reported register");
+  readout("Active power (P)", p ? `${signed(p.value)} W` : "—", "Reported register", p?.value);
   readout("Reactive power (Q)", validQ ? `${signed(q.value)} var` : "—",
     q ? `capability ${supportLabel(qStatus)}; original words ${JSON.stringify(q.raw_words)}` : "not acquired");
   readout(s?.sources ? "Apparent power (S)*" : "Apparent power (S)",

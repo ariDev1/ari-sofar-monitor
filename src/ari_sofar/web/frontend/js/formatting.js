@@ -1,4 +1,5 @@
 // Display only. Never use formatted strings as measurement evidence.
+import {powerSignClass, quantityOf} from "./color-semantics.js";
 export function signedQuantity(name, unit) {
   if (name === "configured_capacity") return false;
   return unit === "var" || unit === "kWh" || unit === "W" ||
@@ -20,6 +21,8 @@ export function formatValue(value, name = "", unit = "", signed = signedQuantity
   return signed && value > 0 ? `+${formatted}` : formatted;
 }
 export function signClass(value, name, unit) {
-  if (!signedQuantity(name, unit) || value == null) return "";
-  return value > 0 ? "positive" : value < 0 ? "negative" : "";
+  // Only active power carries the red/green arithmetic-sign convention. Other
+  // quantities keep their normal readable text colour.
+  if (value == null || quantityOf(name, unit) !== "active") return "";
+  return powerSignClass(value).replace("power-", "");
 }

@@ -4,6 +4,7 @@
 // calculations or provenance. The workspace preference belongs to this browser
 // and is keyed by stable panel identifiers, never by device.
 import {formatValue} from "./formatting.js";
+import {powerSignClass, quantityOf} from "./color-semantics.js";
 
 export const PANEL_IDS = Object.freeze([
   "ac-inverter", "ac-pcc", "dc-input", "battery", "internal", "quadrant", "history",
@@ -194,9 +195,17 @@ const statusText = (measurement, status) => {
   if (measurement?.capability_status === "unsupported") marks.push("unsupported");
   return marks.length ? ` · ${marks.join(" · ")}` : "";
 };
+const signClass = (measurement, name) => measurement &&
+  quantityOf(name || measurement.name, measurement.unit) === "active" ?
+  powerSignClass(measurement.value) : "";
 const valueText = (measurement, name) => measurement ?
   `${formatValue(measurement.value, name, measurement.unit)} ${measurement.unit}` :
   "not available";
+// Active-power fragments carry the red/green arithmetic-sign convention; all
+// other summary values stay neutral text. The rendered text is unchanged.
+const valuePart = (measurement, name) => measurement ? {
+  text: valueText(measurement, name), className: signClass(measurement, name),
+} : "not available";
 const find = (snapshot, name) =>
   (snapshot?.measurements || []).find(item => item.name === name) || null;
 const humanState = value => {
@@ -219,26 +228,44 @@ export function setPanelSummary(id, text) {
   target.textContent = text || "—";
   target.title = text || "";
 }
+function setPanelSummaryParts(id, parts) {
+  const target = document.querySelector(`[data-panel-summary="${id}"]`);
+  if (!target) return;
+  target.replaceChildren();
+  for (const part of parts) {
+    if (part === null || part === undefined || part === "") continue;
+    if (typeof part === "string") {
+      target.append(document.createTextNode(part));
+      continue;
+    }
+    const span = document.createElement("span");
+    span.textContent = part.text;
+    if (part.className) span.classList.add(part.className);
+    target.append(span);
+  }
+  target.title = target.textContent || "—";
+}
 export function updateSummaries({snapshot, status, quadrant} = {}) {
   const inverterPower = find(snapshot, "inverter_active_power_total");
   const frequency = find(snapshot, "ac_frequency");
-  setPanelSummary("ac-inverter",
-    `${valueText(inverterPower, "inverter_active_power_total")} · ` +
-    `${valueText(frequency, "ac_frequency")}` +
-    statusText(inverterPower || frequency, status));
+  setPanelSummaryParts("ac-inverter", [
+    valuePart(inverterPower, "inverter_active_power_total"), " · ",
+    valuePart(frequency, "ac_frequency"),
+    statusText(inverterPower || frequency, status)]);
   const pccPower = find(snapshot, "pcc_active_power_total");
-  setPanelSummary("ac-pcc", `${valueText(pccPower, "pcc_active_power_total")}` +
-    statusText(pccPower, status));
+  setPanelSummaryParts("ac-pcc", [
+    valuePart(pccPower, "pcc_active_power_total"), statusText(pccPower, status)]);
   const combined = snapshot?.derived?.pv_interface_combined_power;
-  setPanelSummary("dc-input", combined ?
-    `${formatValue(combined.value, "pv_interface_combined_power", combined.unit)} ` +
-    `${combined.unit} *` : "not available");
+  setPanelSummaryParts("dc-input", combined ? [{
+    text: `${formatValue(combined.value, "pv_interface_combined_power", combined.unit)} ` +
+      `${combined.unit} *`,
+    className: signClass(combined, "pv_interface_combined_power"),
+  }] : ["not available"]);
   const soc = find(snapshot, "battery1_soc");
   const power = find(snapshot, "battery1_power");
-  setPanelSummary("battery",
-    `SOC ${soc ? `${formatValue(soc.value, "battery1_soc", soc.unit)} ${soc.unit}` :
-      "not available"} · ${valueText(power, "battery1_power")}` +
-    statusText(power || soc, status));
+  setPanelSummaryParts("battery", [
+    "SOC ", valuePart(soc, "battery1_soc"), " · ",
+    valuePart(power, "battery1_power"), statusText(power || soc, status)]);
   const bus = snapshot?.internal?.dc_bus;
   const state = snapshot?.internal?.state;
   const stateText = state?.measurement ?
@@ -255,6 +282,8 @@ export function updateSummaries({snapshot, status, quadrant} = {}) {
     const q = quadrant.q ? `${formatValue(quadrant.q.value,
       `${quadrant.location}_reactive_power_${quadrant.phase}`, quadrant.q.unit)} ` +
       `${quadrant.q.unit}` : "not available";
-    setPanelSummary("quadrant", `${location} · ${phase} · P ${p} · Q ${q}`);
+    setPanelSummaryParts("quadrant", [location, " · ", phase, " · P ", {
+      text: p, className: quadrant.p ? powerSignClass(quadrant.p.value) : "",
+    }, " · Q ", q]);
   }
 }

@@ -60,10 +60,10 @@
 .history-phase-controls { gap: 3px; }
 .history-phase-controls label { display: inline-flex; align-items: center; gap: 2px; padding: 1px 2px; white-space: nowrap; }
 .history-phase-controls input { accent-color: var(--accent); }
-.history-phase-controls label[data-series=l1] { color: var(--phase-a); }
-.history-phase-controls label[data-series=l2] { color: var(--phase-b); }
-.history-phase-controls label[data-series=l3] { color: var(--phase-c); }
-.history-phase-controls label[data-series=total] { color: var(--phase-t); }
+.history-phase-controls label[data-series=l1] { color: var(--phase-l1); }
+.history-phase-controls label[data-series=l2] { color: var(--phase-l2); }
+.history-phase-controls label[data-series=l3] { color: var(--phase-l3); }
+.history-phase-controls label[data-series=total] { color: var(--phase-total); }
 .history-layers { flex-wrap: wrap; white-space: normal; }
 .history-layers label, .history-counter label { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
 .history-layers input, .history-counter input { accent-color: var(--accent); }

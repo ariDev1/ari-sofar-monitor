@@ -7,12 +7,37 @@ const token = (() => {
   return name => style.getPropertyValue(name).trim();
 })();
 export const COLORS = Object.freeze({
-  l1: token("--phase-a") || "#70d7ff",
-  l2: token("--phase-b") || "#76e2a0",
-  l3: token("--phase-c") || "#ffd166",
-  total: token("--phase-t") || "#ff8bd1",
+  l1: token("--phase-l1") || "#35e0ff",
+  l2: token("--phase-l2") || "#6dd69c",
+  l3: token("--phase-l3") || "#ebc65b",
+  total: token("--phase-total") || "#e2e8f0",
 });
 export const PHASES = ["l1", "l2", "l3", "total"];
+// Single-channel, quantity-specific history keeps a stable series colour.
+// Phase-resolved AC/DC history uses channel identity above.
+const QUANTITY_TOKENS = Object.freeze({
+  voltage: "--quantity-voltage", current: "--quantity-current",
+  reactive: "--quantity-reactive", apparent: "--quantity-apparent",
+  nonactive: "--quantity-nonactive", pf: "--quantity-pf",
+  frequency: "--quantity-frequency", soc: "--quantity-soc",
+});
+const FIELD_QUANTITY = Object.freeze({
+  P: "active", Q: "reactive", U: "voltage", I: "current", S: "apparent",
+  N: "nonactive", PF: "pf", f: "frequency", SOC: "soc",
+});
+export function seriesColor(group, field, phase, channel = "") {
+  if (group === "ac" || group === "pv") return COLORS[phase] || COLORS.total;
+  if (group === "counters") return token("--accent") || "#35e0ff";
+  const quantity = FIELD_QUANTITY[field];
+  // Non-phase active power keeps one stable, non-pink series colour across sign
+  // changes; the instantaneous numeric readout carries the red/green convention.
+  if (quantity === "active") return token("--phase-total") || "#e2e8f0";
+  if (quantity && QUANTITY_TOKENS[quantity])
+    return token(QUANTITY_TOKENS[quantity]) || COLORS.total;
+  if (/voltage/i.test(channel)) return token("--quantity-voltage") || COLORS.total;
+  if (/current/i.test(channel)) return token("--quantity-current") || COLORS.total;
+  return token("--phase-total") || "#e2e8f0";
+}
 export const GROUPS = Object.freeze({
   ac: "Inverter AC / Grid (PCC)",
   pv: "DC input",

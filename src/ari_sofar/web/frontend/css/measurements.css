@@ -3,6 +3,9 @@
 .ac-header { display: flex; align-items: center; gap: 7px; padding: 3px 6px 0; }
 .ac-keys { display: flex; gap: 6px; flex-wrap: wrap; flex: 1; min-width: 0; }
 .ac-key { display: flex; align-items: baseline; gap: 5px; padding: 2px 9px; border-left: 2px solid var(--accent); background: var(--inset); }
+.ac-key[data-sign=positive] { border-left-color: var(--power-positive); }
+.ac-key[data-sign=negative] { border-left-color: var(--power-negative); }
+.ac-key[data-sign=zero] { border-left-color: var(--quantity-zero); }
 .ac-key .label { color: var(--muted); font: .54rem/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; }
 .ac-key strong { font: 700 .92rem/1.1 var(--mono); font-variant-numeric: tabular-nums; }
 .ac-key .unit { color: var(--muted); font: .57rem/1 var(--mono); min-width: 16px; }
@@ -19,10 +22,10 @@
 .ac-table thead th { padding-top: 3px; padding-bottom: 2px; color: var(--muted); font-size: var(--text-status-label); text-transform: uppercase; letter-spacing: .06em; }
 .ac-table thead th:first-child { width: 30%; }
 .ac-table thead th:not(:first-child) { width: 17.5%; }
-.ac-table thead th[data-phase=l1] { color: var(--phase-a); }
-.ac-table thead th[data-phase=l2] { color: var(--phase-b); }
-.ac-table thead th[data-phase=l3] { color: var(--phase-c); }
-.ac-table thead th[data-phase=total] { color: var(--phase-t); }
+.ac-table thead th[data-phase=l1] { color: var(--phase-l1); }
+.ac-table thead th[data-phase=l2] { color: var(--phase-l2); }
+.ac-table thead th[data-phase=l3] { color: var(--phase-l3); }
+.ac-table thead th[data-phase=total] { color: var(--phase-total); }
 .ac-table tbody th { text-align: left; color: var(--muted); font-size: var(--text-label); letter-spacing: var(--letter-label); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ac-table td { position: relative; height: var(--row-height); text-align: right; font-variant-numeric: tabular-nums; }
 .ac-table td strong { font-size: var(--text-value); font-weight: var(--weight-value); }
@@ -45,18 +48,22 @@
 .ac-table td[data-meter=unsigned] .meter-level.neg,
 .ac-table td[data-meter=unsigned] .meter-trail.neg,
 .ac-table td[data-meter=unsigned] .meter-peak.neg { display: none; }
-.ac-table td[data-phase=l1] .meter-level,
-.ac-table td[data-phase=l1] .meter-trail,
-.ac-table td[data-phase=l1] .meter-peak,
-.ac-table td[data-phase=l1] .meter-instant { background: var(--phase-a); }
-.ac-table td[data-phase=l2] .meter-level,
-.ac-table td[data-phase=l2] .meter-trail,
-.ac-table td[data-phase=l2] .meter-peak,
-.ac-table td[data-phase=l2] .meter-instant { background: var(--phase-b); }
-.ac-table td[data-phase=l3] .meter-level,
-.ac-table td[data-phase=l3] .meter-trail,
-.ac-table td[data-phase=l3] .meter-peak,
-.ac-table td[data-phase=l3] .meter-instant { background: var(--phase-c); }
+:is(.ac-table td[data-quantity=voltage], .measurement-row[data-quantity=voltage]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-voltage); }
+:is(.ac-table td[data-quantity=current], .measurement-row[data-quantity=current]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-current); }
+:is(.ac-table td[data-quantity=reactive], .measurement-row[data-quantity=reactive]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-reactive); }
+:is(.ac-table td[data-quantity=apparent], .measurement-row[data-quantity=apparent]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-apparent); }
+:is(.ac-table td[data-quantity=nonactive], .measurement-row[data-quantity=nonactive]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-nonactive); }
+:is(.ac-table td[data-quantity=pf], .measurement-row[data-quantity=pf]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-pf); }
+:is(.ac-table td[data-quantity=frequency], .measurement-row[data-quantity=frequency]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-frequency); }
+:is(.ac-table td[data-quantity=soc], .measurement-row[data-quantity=soc]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-soc); }
+:is(.ac-table td[data-quantity=active], .measurement-row[data-quantity=active]) :is(.meter-level.pos, .meter-trail.pos, .meter-peak.pos) { background: var(--power-positive); }
+:is(.ac-table td[data-quantity=active], .measurement-row[data-quantity=active]) :is(.meter-level.neg, .meter-trail.neg, .meter-peak.neg) { background: var(--power-negative); }
+:is(.ac-table td[data-quantity=active], .measurement-row[data-quantity=active]) .meter-instant { background: var(--quantity-zero); }
+:is(.ac-table td[data-quantity=active][data-sign=positive], .measurement-row[data-quantity=active][data-sign=positive]) .meter-instant { background: var(--power-positive); }
+:is(.ac-table td[data-quantity=active][data-sign=negative], .measurement-row[data-quantity=active][data-sign=negative]) .meter-instant { background: var(--power-negative); }
+/* Unsigned active power uses the left-origin bar for either sign. */
+:is(.ac-table td[data-quantity=active][data-meter=unsigned][data-sign=negative], .measurement-row[data-quantity=active][data-meter=unsigned][data-sign=negative]) :is(.meter-level.pos, .meter-trail.pos, .meter-peak.pos) { background: var(--power-negative); }
+:is(.ac-table td[data-quantity=active][data-meter=unsigned][data-sign=zero], .measurement-row[data-quantity=active][data-meter=unsigned][data-sign=zero]) :is(.meter-level.pos, .meter-trail.pos) { background: var(--quantity-zero); }
 .ac-table td[data-meter-state=na] .cell-meter { display: none; }
 .ac-table td[data-meter=unsigned][data-meter-state=zero] .meter-instant { left: 0 !important; }
 .ac-table td[data-meter=signed][data-meter-state=zero] .meter-instant { left: 50% !important; }
@@ -101,7 +108,7 @@
 .battery-info strong { font-weight: 500; text-align: right; color: var(--text); overflow-wrap: anywhere; }
 .battery-info p { margin: 4px 0 0; grid-column: 1 / -1; }
 .soc-indicator { grid-column: 1 / -1; height: 5px; margin-top: 4px; border: 1px solid var(--border); border-radius: 2px; background: var(--inset); overflow: hidden; }
-.soc-fill { height: 100%; width: 0; background: var(--accent); transition: width .3s ease; }
+.soc-fill { height: 100%; width: 0; background: var(--quantity-soc); transition: width .3s ease; }
 .battery-diagnostics { margin: 6px 0 0 14px; font: .58rem var(--mono); }
 .battery-diagnostics summary { color: var(--accent); cursor: pointer; }
 .battery-diagnostics div { margin-top: 3px; overflow-wrap: anywhere; }
@@ -148,17 +155,5 @@
 .measurement-row[data-meter=unsigned] .meter-trail.neg,
 .measurement-row[data-meter=unsigned] .meter-peak.neg { display: none; }
 .measurement-row[data-meter-state=na] .cell-meter { display: none; }
-.measurement-row[data-phase=l1] .meter-level,
-.measurement-row[data-phase=l1] .meter-trail,
-.measurement-row[data-phase=l1] .meter-peak,
-.measurement-row[data-phase=l1] .meter-instant { background: var(--phase-a); }
-.measurement-row[data-phase=l2] .meter-level,
-.measurement-row[data-phase=l2] .meter-trail,
-.measurement-row[data-phase=l2] .meter-peak,
-.measurement-row[data-phase=l2] .meter-instant { background: var(--phase-b); }
-.measurement-row[data-phase=total] .meter-level,
-.measurement-row[data-phase=total] .meter-trail,
-.measurement-row[data-phase=total] .meter-peak,
-.measurement-row[data-phase=total] .meter-instant { background: var(--phase-t); }
 .measurement-row .meter-level, .measurement-row .meter-trail,
-.measurement-row .meter-peak, .measurement-row .meter-instant { background: var(--accent); }
+.measurement-row .meter-peak, .measurement-row .meter-instant { background: var(--muted); }
