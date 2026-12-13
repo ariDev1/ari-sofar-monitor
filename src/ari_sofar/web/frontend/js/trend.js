@@ -1,0 +1,141 @@
+// Derived trace geometry and trend smoothing.
+//
+// Samples remain authoritative and are never modified: every function here
+// consumes copies of stored points and returns display-only geometry. A gap
+// larger than the caller's threshold always breaks the trace and resets the
+// trend window, so nothing is drawn or smoothed across missing acquisition.
+
+const DEFAULT_GAP_SECONDS = 5;
+const DEFAULT_MIN_SAMPLES = 3;
+
+function normalize(points) {
+  return points
+    .map(point => ({time: Number(point.time), value: Number(point.value)}))
+    .filter(point => Number.isFinite(point.time) && Number.isFinite(point.value))
+    .sort((a, b) => a.time - b.time);
+}
+
+function median(values) {
+  const ordered = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(ordered.length / 2);
+  return ordered.length % 2 ? ordered[middle] :
+    (ordered[middle - 1] + ordered[middle]) / 2;
+}
+
+// Trailing-window trend. A value is produced only when the window holds at
+// least `minSamples` contiguous stored samples; a gap clears the buffer first.
+// `method` is "mean" (default) or "median" (robust mode for noisy channels).
+export function rollingTrend(points, {
+  windowSeconds = 15, method = "mean", gapSeconds = DEFAULT_GAP_SECONDS,
+  minSamples = DEFAULT_MIN_SAMPLES,
+} = {}) {
+  const ordered = normalize(points);
+  const windowMs = Math.max(0, Number(windowSeconds)) * 1000;
+  const gapMs = Math.max(0, Number(gapSeconds)) * 1000;
+  const buffer = [];
+  const trend = [];
+  let previousTime = null;
+  for (const point of ordered) {
+    if (previousTime !== null && point.time - previousTime > gapMs) buffer.length = 0;
+    previousTime = point.time;
+    buffer.push(point);
+    // Half-open window (t - window, t]: at 1 Hz a 15 s window holds 15 samples.
+    while (buffer.length && buffer[0].time <= point.time - windowMs) buffer.shift();
+    if (buffer.length < minSamples) continue;
+    const values = buffer.map(item => item.value);
+    const value = method === "median" ? median(values) : mean(values);
+    trend.push({time: point.time, value, count: buffer.length,
+      from: buffer[0].time, label: method});
+  }
+  return trend;
+}
+
+function mean(values) {
+  return values.reduce((total, value) => total + value, 0) / values.length;
+}
+
+// Step/hold trace: a stored sample holds its value until the next stored
+// sample, so the connection is horizontal then vertical. A gap or a failed
+// interval breaks the path into independent segments.
+export function stepPath(points, {
+  x, y, gapSeconds = DEFAULT_GAP_SECONDS, clamp = value => value,
+} = {}) {
+  const ordered = normalize(points);
+  const gapMs = Math.max(0, Number(gapSeconds)) * 1000;
+  const segments = [];
+  let current = null;
+  let previous = null;
+  for (const point of ordered) {
+    const px = x(point.time), py = clamp(y(point.value));
+    if (!current || (previous && point.time - previous.time > gapMs)) {
+      current = [];
+      segments.push(current);
+    }
+    current.push({x: px, y: py, time: point.time, value: point.value});
+    previous = point;
+  }
+  const commands = [];
+  let breaks = 0;
+  for (const segment of segments) {
+    if (!segment.length) continue;
+    commands.push(`M ${round(segment[0].x)} ${round(segment[0].y)}`);
+    for (let index = 1; index < segment.length; index++) {
+      commands.push(`H ${round(segment[index].x)}`);
+      commands.push(`V ${round(segment[index].y)}`);
+    }
+    breaks += segment.length > 1 ? 1 : 0;
+  }
+  return {d: commands.join(" "), segments: segments.length, breaks,
+    points: ordered.length};
+}
+
+// Thin linear path; available for channels where a straight connection is a
+// deliberate choice, never used as a substitute for a trend.
+export function linePath(points, {
+  x, y, gapSeconds = DEFAULT_GAP_SECONDS, clamp = value => value,
+} = {}) {
+  const ordered = normalize(points);
+  const gapMs = Math.max(0, Number(gapSeconds)) * 1000;
+  const commands = [];
+  let previous = null;
+  let segments = 0;
+  for (const point of ordered) {
+    const px = round(x(point.time)), py = round(clamp(y(point.value)));
+    if (!previous || point.time - previous.time > gapMs) {
+      commands.push(`M ${px} ${py}`);
+      segments++;
+    } else commands.push(`L ${px} ${py}`);
+    previous = point;
+  }
+  return {d: commands.join(" "), segments, points: ordered.length};
+}
+
+// Derived increments between consecutive counter observations. Negative
+// changes are reported as reset/rollover and excluded from the plotted
+// increments; gaps break the series instead of being bridged.
+export function counterIncrements(points, {gapSeconds = 900} = {}) {
+  const ordered = normalize(points);
+  const gapMs = Math.max(0, Number(gapSeconds)) * 1000;
+  const increments = [];
+  for (let index = 1; index < ordered.length; index++) {
+    const previous = ordered[index - 1], point = ordered[index];
+    if (point.time - previous.time > gapMs) {
+      increments.push({time: point.time, value: null, state: "gap",
+        previous: previous.time});
+      continue;
+    }
+    const delta = point.value - previous.value;
+    if (delta < 0) {
+      increments.push({time: point.time, value: null, state: "reset_or_rollover",
+        previous: previous.time, delta});
+      continue;
+    }
+    increments.push({time: point.time, value: delta, state: "increment",
+      previous: previous.time});
+  }
+  return increments;
+}
+
+function round(value) {
+  return Math.round(Number(value) * 100) / 100;
+}

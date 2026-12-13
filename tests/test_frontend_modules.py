@@ -56,3 +56,64 @@ assert.deepEqual(seriesFor("pv", "inverter", "P", channels).map(s => s.channel),
 """
     result = run_module(script)
     assert result.returncode == 0, result.stderr
+
+
+def test_trend_module_rolling_mean_median_and_gap_reset():
+    source = (JS / "trend.js").read_text()
+    script = f"""
+{source}
+import assert from "node:assert/strict";
+const points = [0, 1, 2, 3, 4].map(second => ({{time: second * 1000, value: second + 1}}));
+const meanTrend = rollingTrend(points, {{windowSeconds: 3, minSamples: 3, gapSeconds: 5}});
+assert.deepEqual(meanTrend.map(p => p.time), [2000, 3000, 4000]);
+assert.deepEqual(meanTrend.map(p => p.value), [2, 3, 4]);
+assert.ok(meanTrend.every(p => p.label === "mean"));
+const wide = rollingTrend(points, {{windowSeconds: 10, minSamples: 3, gapSeconds: 5}});
+assert.deepEqual(wide.map(p => p.value), [2, 2.5, 3]);
+const medianTrend = rollingTrend(
+  [{{time: 0, value: 1}}, {{time: 1000, value: 100}}, {{time: 2000, value: 2}}],
+  {{windowSeconds: 5, minSamples: 3, method: "median"}});
+assert.equal(medianTrend.at(-1).value, 2);
+assert.equal(medianTrend.at(-1).label, "median");
+const evenMedian = rollingTrend(
+  [{{time: 0, value: 1}}, {{time: 1000, value: 4}}, {{time: 2000, value: 2}},
+   {{time: 3000, value: 3}}], {{windowSeconds: 5, minSamples: 4, method: "median"}});
+assert.equal(evenMedian.at(-1).value, 2.5);
+// A gap larger than the threshold clears the window: no trend crosses it.
+const gapped = rollingTrend(
+  [...points, {{time: 60000, value: 6}}], {{windowSeconds: 60, minSamples: 3,
+    gapSeconds: 5}});
+assert.equal(gapped.filter(p => p.time === 60000).length, 0);
+assert.equal(gapped.length, 3);
+"""
+    result = run_module(script)
+    assert result.returncode == 0, result.stderr
+
+
+def test_trend_module_step_line_and_counter_geometry():
+    source = (JS / "trend.js").read_text()
+    script = f"""
+{source}
+import assert from "node:assert/strict";
+const points = [{{time: 0, value: 10}}, {{time: 1000, value: 20}},
+                {{time: 2000, value: 20}}, {{time: 9000, value: 5}}];
+const step = stepPath(points, {{x: t => t / 100, y: v => v, gapSeconds: 5}});
+assert.equal(step.segments, 2);
+assert.equal(step.breaks, 1);
+assert.equal(step.points, 4);
+assert.equal((step.d.match(/H /g) || []).length, 2);
+assert.equal((step.d.match(/V /g) || []).length, 2);
+assert.equal((step.d.match(/M /g) || []).length, 2);
+const line = linePath(points, {{x: t => t / 100, y: v => v, gapSeconds: 5}});
+assert.equal(line.segments, 2);
+assert.equal((line.d.match(/L /g) || []).length, 2);
+const counters = counterIncrements(
+  [{{time: 0, value: 10}}, {{time: 1000, value: 12}}, {{time: 2000, value: 11}},
+   {{time: 60000, value: 15}}], {{gapSeconds: 10}});
+assert.deepEqual(counters.map(c => c.state), ["increment", "reset_or_rollover", "gap"]);
+assert.equal(counters[0].value, 2);
+assert.equal(counters[1].value, null);
+assert.equal(counters[2].value, null);
+"""
+    result = run_module(script)
+    assert result.returncode == 0, result.stderr
