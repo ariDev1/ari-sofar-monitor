@@ -483,6 +483,14 @@ class Store:
         from .evidence_export import export_lines
         destination.writelines(export_lines(self.db, device_id, "raw", "jsonl"))
 
+    def export_calculated_csv(self, device_id: str, destination) -> None:
+        from .evidence_export import export_lines
+        destination.writelines(export_lines(self.db, device_id, "calculated", "csv"))
+
+    def export_calculated_jsonl(self, device_id: str, destination) -> None:
+        from .evidence_export import export_lines
+        destination.writelines(export_lines(self.db, device_id, "calculated", "jsonl"))
+
 
     # ---- rolling retention -------------------------------------------------
     def _keep_cycle_ids(self):

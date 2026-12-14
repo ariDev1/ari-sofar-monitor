@@ -17,6 +17,13 @@ DECODED_COLUMNS = ("device_id", "cycle_id", "block_id", "measurement_id", "name"
                    "semantic_status", "validation_status", "sign_status",
                    "cycle_communication_outcome", "communication_outcome",
                    "decoding_outcome", "storage_outcome", "value", "unit")
+CALCULATED_COLUMNS = ("device_id", "cycle_id", "block_id", "response_received_at",
+                      "channel", "quantity", "value", "unit", "origin", "calculated",
+                      "estimated", "estimate_status", "formula", "location",
+                      "source_location", "assumption", "source_qualified",
+                      "calculation_eligibility", "calculation_version",
+                      "sources_json", "source_qualifications_json", "derivation_json")
+CALCULATED_SCALAR_COLUMNS = CALCULATED_COLUMNS[:19]
 
 
 def export_lines(db, device_id, layer="decoded", format_="csv", start=None, end=None):
@@ -25,18 +32,22 @@ def export_lines(db, device_id, layer="decoded", format_="csv", start=None, end=
     Decoded filters use the measurement's response timestamp; raw filters use the
     block's request timestamp, so failed requests with no response remain visible.
     """
-    if layer not in ("raw", "decoded") or format_ not in ("csv", "jsonl") or (
-            format_ == "jsonl" and layer != "raw"):
+    if layer not in ("raw", "decoded", "calculated") or format_ not in ("csv", "jsonl") or (
+            format_ == "jsonl" and layer == "decoded"):
         raise ValueError("Unsupported evidence export")
     if (start is None) != (end is None):
         raise ValueError("Both timestamps must be specified")
     writer_buffer = io.StringIO()
     writer = csv.writer(writer_buffer)
     if format_ == "csv":
-        writer.writerow(RAW_COLUMNS if layer == "raw" else DECODED_COLUMNS)
+        writer.writerow({"raw": RAW_COLUMNS, "decoded": DECODED_COLUMNS,
+                         "calculated": CALCULATED_COLUMNS}[layer])
         yield writer_buffer.getvalue()
         writer_buffer.seek(0)
         writer_buffer.truncate()
+    if layer == "calculated":
+        yield from _calculated_export_lines(db, device_id, format_, start, end)
+        return
     if layer == "decoded":
         sql = """SELECT m.device_id,m.cycle_id,m.block_id,m.measurement_id,m.name,m.raw_address,
           m.raw_words_json,c.started_at,m.request_started_at,m.response_received_at,
@@ -94,3 +105,100 @@ def export_lines(db, device_id, layer="decoded", format_="csv", start=None, end=
                     yield writer_buffer.getvalue()
             writer_buffer.seek(0)
             writer_buffer.truncate()
+
+
+def _calculated_csv_row(record):
+    return (
+        record["device_id"], record["cycle_id"], record["block_id"],
+        record["response_received_at"], record["channel"], record["quantity"],
+        record["value"], record["unit"], record["origin"], record["calculated"],
+        record["estimated"], record["estimate_status"], record["formula"],
+        record["location"], record["source_location"], record["assumption"],
+        record["source_qualified"], record["calculation_eligibility"],
+        record["calculation_version"],
+        json.dumps(record["sources"], ensure_ascii=False),
+        json.dumps(record["source_qualifications"], ensure_ascii=False),
+        json.dumps(record["derivation"], ensure_ascii=False))
+
+
+def _calculated_export_lines(db, device_id, format_, start, end):
+    """Stream authoritative calculated/estimated quantities by recorded block.
+
+    Reconstruction uses each cycle's own stored rows and same-block responses;
+    source provenance and full-precision values are retained. Missing/failed
+    intervals produce no synthetic calculation rows.
+    """
+    from .calculations import CALCULATION_VERSION
+    from .web.queries import (MEASUREMENT_COLUMNS, _measurement,
+                              calculation_inputs, derived)
+
+    sql = """SELECT b.block_id,b.cycle_id,b.response_received_at,b.name
+        FROM blocks b JOIN cycles c ON c.cycle_id=b.cycle_id
+        WHERE b.device_id=? AND b.name IN ('ac','pv') AND b.outcome='success'
+          AND b.response_received_at IS NOT NULL"""
+    params = [device_id]
+    if start is not None:
+        sql += " AND b.response_received_at>=? AND b.response_received_at<=?"
+        params.extend((start, end))
+    sql += " ORDER BY b.response_received_at,b.block_id"
+    writer_buffer = io.StringIO()
+    writer = csv.writer(writer_buffer)
+    block_cursor = db.cursor()
+    block_cursor.execute(sql, params)
+    while batch := block_cursor.fetchmany(100):
+        cycle_ids = list({row[1] for row in batch})
+        placeholders = ",".join("?" for _ in cycle_ids)
+        measurement_rows = db.cursor().execute(
+            f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
+                JOIN cycles c ON c.cycle_id=m.cycle_id
+                LEFT JOIN blocks b ON b.block_id=m.block_id
+                WHERE m.device_id=? AND m.cycle_id IN ({placeholders})
+                ORDER BY m.cycle_id,m.block_id,m.measurement_id""",
+            (device_id, *cycle_ids)).fetchall()
+        by_cycle = {}
+        for row in measurement_rows:
+            item = _measurement(row)
+            by_cycle.setdefault(item["cycle_id"], []).append(item)
+        derived_by_cycle = {}
+        for cycle_id, items in by_cycle.items():
+            derived_by_cycle[cycle_id] = derived(calculation_inputs(db, items))
+        for block_id, cycle_id, response_received_at, block_name in batch:
+            calculations = derived_by_cycle.get(cycle_id, {})
+            for channel, calculation in calculations.items():
+                entries = calculation.get("sources") or []
+                primary_block = entries[0].get("block_id") if entries else None
+                if primary_block != block_id:
+                    continue
+                record = {
+                    "device_id": device_id,
+                    "cycle_id": cycle_id,
+                    "block_id": block_id,
+                    "response_received_at": response_received_at,
+                    "channel": channel,
+                    "quantity": calculation.get("quantity", channel),
+                    "value": calculation.get("value"),
+                    "unit": calculation.get("unit"),
+                    "origin": calculation.get("origin", "calculated"),
+                    "calculated": calculation.get("calculated", True),
+                    "estimated": bool(calculation.get("estimated", False)),
+                    "estimate_status": calculation.get("estimate_status", "not_estimated"),
+                    "formula": calculation.get("formula"),
+                    "location": calculation.get("location",
+                                                calculation.get("source_location")),
+                    "source_location": calculation.get("source_location"),
+                    "assumption": calculation.get("assumption"),
+                    "source_qualified": bool(calculation.get("source_qualified", False)),
+                    "calculation_eligibility": calculation.get("calculation_eligibility"),
+                    "calculation_version": calculation.get(
+                        "calculation_version", CALCULATION_VERSION),
+                    "sources": calculation.get("sources", []),
+                    "source_qualifications": calculation.get("source_qualifications", []),
+                    "derivation": calculation,
+                }
+                if format_ == "jsonl":
+                    yield json.dumps(record, ensure_ascii=False) + "\n"
+                else:
+                    writer.writerow(_calculated_csv_row(record))
+                    yield writer_buffer.getvalue()
+                    writer_buffer.seek(0)
+                    writer_buffer.truncate()

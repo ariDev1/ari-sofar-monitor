@@ -2,6 +2,7 @@
 import {powerSignClass, quantityOf} from "./color-semantics.js";
 export function signedQuantity(name, unit) {
   if (name === "configured_capacity") return false;
+  if (name?.includes("estimated_reactive_power")) return false;
   return unit === "var" || unit === "kWh" || unit === "W" ||
     name?.includes("reactive_power") || name?.includes("difference") ||
     name?.includes("power_factor") || name?.includes("calculated_pf") ||

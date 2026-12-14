@@ -144,23 +144,37 @@ export function renderQuadrant(snapshot) {
   } : null;
   const validQ = Boolean(q && qStatus === true);
   const derived = snapshot?.derived || {};
-  const nRaw = location === "inverter" && phase !== "total" ?
-    derived[`inverter_non_active_power_${phase}`] : null;
-  const n = nRaw ? {...nRaw, calculated: true, semantic_status: "calculated"} : null;
+  const wrapDerived = raw => raw ? {...raw,
+    calculated: raw.calculated !== false,
+    semantic_status: raw.semantic_status ||
+      (raw.calculated === false ? "estimated" : "calculated")} : null;
+  const nRaw = phase !== "total" ? derived[
+    location === "inverter" ? `inverter_non_active_power_${phase}` :
+      `pcc_non_active_power_${phase}`] : null;
+  const n = wrapDerived(nRaw);
   const sReported = phase === "total" ? map.get(`${location}_apparent_power_total_reported`) : null;
-  const sDerived = phase !== "total" && location === "inverter" ?
-    derived[`inverter_apparent_power_${phase}`] : null;
+  const sDerived = phase !== "total" ? derived[
+    location === "inverter" ? `inverter_apparent_power_${phase}` :
+      `pcc_apparent_power_${phase}`] : null;
   const s = sReported && capability(sReported.name) === false ? null : phase === "total" ? sReported :
-    sDerived ? {...sDerived, calculated: true, semantic_status: "calculated"} : null;
+    wrapDerived(sDerived);
   const pfReported = location === "pcc" && phase !== "total" ?
     map.get(`pcc_power_factor_${phase}`) : location === "inverter" && phase === "total" ?
       map.get("power_factor_total_reported") : null;
-  const pfDerived = location === "inverter" && phase !== "total" ?
-    derived[`inverter_calculated_pf_${phase}`] : null;
-  const pf = pfReported || (pfDerived ?
-    {...pfDerived, calculated: true, semantic_status: "calculated"} : null);
-
-  const validPf = pf && (!pf.name || capability(pf.name) !== false) ? pf : null;
+  const pfDerived = phase !== "total" ? derived[
+    location === "inverter" ? `inverter_calculated_pf_${phase}` :
+      `pcc_calculated_pf_${phase}`] : null;
+  const pfReportedValid = pfReported &&
+    (!pfReported.name || capability(pfReported.name) !== false) ? pfReported : null;
+  const pf = pfReportedValid || wrapDerived(pfDerived);
+  const validPf = pf;
+  const qMagnitude = phase !== "total" ? wrapDerived(derived[
+    location === "inverter" ? `inverter_estimated_reactive_power_${phase}` :
+      `pcc_estimated_reactive_power_${phase}`]) : null;
+  const voltageEstimate = location === "pcc" && phase !== "total" ?
+    (derived[`pcc_voltage_estimated_${phase}`] ?
+      wrapDerived(derived[`pcc_voltage_estimated_${phase}`]) :
+      map.get(`pcc_voltage_${phase}`) || null) : null;
   const requested = Number(document.getElementById("pq-scale").value);
   const peak = Math.max(Math.abs(p?.value ?? 0), p && validQ ? Math.abs(q.value) : 0);
   const limit = requested > 0 && Number.isFinite(requested) ?
@@ -194,9 +208,12 @@ export function renderQuadrant(snapshot) {
   legend.replaceChildren();
   const notice = document.createElement("span");
   notice.className = "plot-note";
+  const magnitudeNotice = qMagnitude && qMagnitude.value != null ?
+    " Estimated |Q| magnitude is shown numerically only; no signed vector is drawn." : "";
   if (!p) notice.textContent = "Active power unavailable — see register diagnostics.";
   else if (!validQ) notice.textContent =
-    "Signed reactive power unavailable — see register diagnostics. P axis only; no physical quadrant.";
+    "Signed reactive power unavailable — see register diagnostics. P axis only; no physical quadrant." +
+    magnitudeNotice;
   else notice.textContent = `${location === "pcc" ? "Grid (PCC)" : "Inverter AC"} ${phase.toUpperCase()} · Reported P / Q`;
   notice.title = q ? `raw words: ${JSON.stringify(q.raw_words)}; Q capability: ${supportLabel(qStatus)}` :
     "No reported Q in this completed cycle";
@@ -268,8 +285,20 @@ export function renderQuadrant(snapshot) {
   } : null;
   readout("Nonactive power (N)",
     n?.value != null ? `${n.value.toFixed(1)} VA` : "—",
-    n?.assumption || "No co-located inverter calculation",
+    n?.assumption || "No co-located calculation",
     null, n);
+  readout("Estimated |Q|",
+    qMagnitude?.value != null ? `${qMagnitude.value.toFixed(1)} var` : "—",
+    qMagnitude?.assumption ||
+      "No phase-resolved estimated reactive magnitude; no total magnitude is inferred",
+    null, qMagnitude);
+  if (location === "pcc") {
+    readout("Estimated PCC voltage",
+      voltageEstimate?.value != null ? `${voltageEstimate.value.toFixed(1)} V` : "—",
+      voltageEstimate?.assumption ||
+        "Experimental PCC voltage estimate unavailable or applicability not established",
+      null, voltageEstimate);
+  }
   readout("Power factor (PF)",
     validPf ? validPf.value.toFixed(3) : "—",
     pf?.sources ? "Calculated P/S; not directly reported" : "Reported register when available",

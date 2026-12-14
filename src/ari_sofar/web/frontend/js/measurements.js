@@ -52,6 +52,9 @@ const AC_MATRICES = [
       {label: "Nonactive N", channel: p => p === "total" ? null :
         `inverter_non_active_power_${p}`, diagnosticChannel: p => p === "total" ? null :
         `inverter_diagnostic_non_active_power_${p}`, calc: true},
+      {label: "Estimated |Q|", channel: p => p === "total" ? null :
+        `inverter_estimated_reactive_power_${p}`, diagnosticChannel: p => p === "total" ? null :
+        `inverter_diagnostic_estimated_reactive_power_${p}`, calc: true},
       {label: "Calculated PF", channel: p => p === "total" ? null :
         `inverter_calculated_pf_${p}`, diagnosticChannel: p => p === "total" ? null :
         `inverter_diagnostic_pf_${p}`, calc: true, meter: "signed",
@@ -59,16 +62,27 @@ const AC_MATRICES = [
     ],
   },
   {
-    location: "pcc", title: "Grid (PCC)", note: "PCC voltage not identified",
+    location: "pcc", title: "Grid (PCC)",
+    note: "Experimental voltage/PCC estimates only with valid same-cycle grid-connected state evidence",
     rows: [
+      {label: "Voltage (est.)", channel: p => p === "total" ? null :
+        `pcc_voltage_estimated_${p}`, calc: true},
       {label: "Current", channel: p => p === "total" ? null : `pcc_current_${p}`,
        meter: "unsigned", group: "pcc_current"},
       {label: "Active power", channel: p => `pcc_active_power_${p}`, meter: "signed", group: "pcc_active_power"},
       {label: "Reactive power", channel: p => `pcc_reactive_power_${p}`},
+      {label: "Estimated |Q|", channel: p => p === "total" ? null :
+        `pcc_estimated_reactive_power_${p}`, calc: true},
       {label: "Power factor", channel: p => p === "total" ? null :
         `pcc_power_factor_${p}`},
+      {label: "Calculated PF", channel: p => p === "total" ? null :
+        `pcc_calculated_pf_${p}`, calc: true},
       {label: "Reported S", channel: p => p === "total" ?
         "pcc_apparent_power_total_reported" : null},
+      {label: "Apparent S (est.)", channel: p => p === "total" ? null :
+        `pcc_apparent_power_${p}`, calc: true},
+      {label: "Nonactive N (est.)", channel: p => p === "total" ? null :
+        `pcc_non_active_power_${p}`, calc: true},
     ],
   },
 ];
@@ -727,7 +741,7 @@ function renderAcWorkspace(snapshot, map, deviceId, stale = false, pccSource = n
         pccSource.mode} · 0x${pccSource.register.toString(16).toUpperCase()} · ${
         pccSource.observed_at} · CT ratio ${pccSource.ct_ratio ?? "not acquired"} · ${
         pccSource.note}` :
-      "No stored PCC sample-mode observation; physical meter and PCC voltage remain unidentified";
+      "No stored PCC sample-mode observation; physical meter and measured PCC voltage remain unidentified (experimental voltage estimate requires valid same-cycle grid-connected state)";
   }
   if (!snapshot) {
     acPersistence.reset();
@@ -744,17 +758,25 @@ function renderAcWorkspace(snapshot, map, deviceId, stale = false, pccSource = n
   const entries = [];
   for (const item of acCells) {
     let measurement = map.get(item.channel);
+    if (!measurement && item.channel?.startsWith("pcc_voltage_estimated_")) {
+      const phase = item.channel.split("_").pop();
+      measurement = map.get(`pcc_voltage_${phase}`) || null;
+    }
     if (!measurement && snapshot?.derived?.[item.channel]) {
       const calculation = snapshot.derived[item.channel];
-      measurement = {...calculation, calculated: true,
-        semantic_status: "calculated",
-        sign_status: calculation.sign || "assumed co-location"};
+      measurement = {...calculation,
+        calculated: calculation.calculated !== false,
+        semantic_status: calculation.semantic_status ||
+          (calculation.calculated === false ? "estimated" : "calculated"),
+        sign_status: calculation.sign_status || calculation.sign ||
+          "assumed co-location"};
     }
     if ((!measurement || measurement.capability_status === "unsupported") &&
         item.diagnosticChannel && snapshot?.derived?.[item.diagnosticChannel]) {
       const calculation = snapshot.derived[item.diagnosticChannel];
-      measurement = {...calculation, calculated: true,
-        semantic_status: "calculated",
+      measurement = {...calculation,
+        calculated: calculation.calculated !== false,
+        semantic_status: calculation.semantic_status || "calculated",
         sign_status: "diagnostic_mask_unsupported",
         diagnostic_only: true};
     }
@@ -987,7 +1009,7 @@ function createGroup(heading, definitions, calculated = false) {
   const title = document.createElement("h3");
   title.textContent = heading;
   if (heading === "Grid (PCC)")
-    title.title = "PCC voltage applicability is unverified; phase S, N and calculated PF are unavailable";
+    title.title = "Experimental PCC phase estimates require valid same-cycle grid-connected state evidence; unavailable otherwise";
   group.append(title);
   for (const [label, channel] of definitions) {
     const row = createRow(label, channel);

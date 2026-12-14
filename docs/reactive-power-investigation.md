@@ -169,7 +169,12 @@ catalogue semantics are `provisional` (Q, PCC PF, reported S) or `candidate`
   when a declared-unsupported address nevertheless returned a nonzero word.
 * Per-phase apparent power, nonactive magnitude and calculated PF remain
   explicitly calculated (`*`) quantities from co-located inverter U and I;
-  PCC phase voltage has not been identified, so no PCC phase S/N/PF is derived.
+  a measured PCC phase voltage has not been identified. Since v0.8.3 an
+  experimental estimated PCC voltage and derived phase S/PF/N/`|Q|_est` may be
+  reconstructed only under valid same-cycle grid-connected state and
+  same-block PCC evidence, with explicit assumptions/provenance and direct
+  reported voltage precedence; see
+  [experimental electrical reconstruction](v0.8.3-experimental-electrical-reconstruction.md).
 * Total apparent power is not substituted: `0x0487`/`0x048A` are reported
   unsupported zeros. A same-block `hypot(P, Q)` value is calculated only when
   the corresponding Q is itself declared supported (device_1 total).

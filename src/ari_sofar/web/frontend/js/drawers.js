@@ -1290,7 +1290,7 @@ export function setupDrawers() {
     if (!currentDevice) return;
     const fields = new FormData(event.currentTarget);
     const layer = fields.get("layer"), format = fields.get("format");
-    if (layer === "decoded" && format === "jsonl") { showError(new Error("JSONL requires raw layer")); return; }
+    if (layer === "decoded" && format === "jsonl") { showError(new Error("JSONL requires raw or calculated layer")); return; }
     const start = new Date(`${fields.get("start")}Z`), end = new Date(`${fields.get("end")}Z`);
     if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || start > end) {
       showError(new Error("Invalid UTC interval")); return;

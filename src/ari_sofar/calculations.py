@@ -11,6 +11,58 @@ from typing import Iterable
 FORMULA_APPARENT_POWER = "S = U_RMS × I_RMS"
 FORMULA_POWER_FACTOR = "PF = P / S"
 FORMULA_NON_ACTIVE_POWER = "N = √(S² − P²)"
+FORMULA_ESTIMATED_REACTIVE_POWER = "|Q|_est ≈ √(S² − P²)"
+FORMULA_PCC_VOLTAGE_ESTIMATE = "U_PCC_est ≈ U_INV"
+FORMULA_PCC_APPARENT_POWER = "S_PCC_est = U_PCC_est × I_PCC"
+FORMULA_PCC_APPARENT_POWER_DIRECT = "S_PCC = U_PCC × I_PCC"
+FORMULA_PCC_POWER_FACTOR = "PF_PCC_est = P_PCC / S_PCC_est"
+FORMULA_PCC_POWER_FACTOR_DIRECT = "PF_PCC = P_PCC / S_PCC"
+FORMULA_PCC_NON_ACTIVE = "N_PCC_est = √(S_PCC_est² − P_PCC²)"
+FORMULA_PCC_NON_ACTIVE_DIRECT = "N_PCC = √(S_PCC² − P_PCC²)"
+FORMULA_PCC_ESTIMATED_REACTIVE_POWER = "|Q_PCC|_est ≈ N_PCC_est"
+CALCULATION_VERSION = "ari-sofar-calculations/0.8.3"
+ESTIMATED_REACTIVE_POWER_ASSUMPTION = (
+    "Sinusoidal approximation: assumes sufficiently sinusoidal voltage and "
+    "current. Under nonsinusoidal conditions nonactive power magnitude N may "
+    "include distortion and other non-fundamental contributions and is not "
+    "universally equivalent to fundamental reactive power. Magnitude only; "
+    "reactive-power direction is unresolved.")
+PCC_VOLTAGE_ESTIMATE_ASSUMPTION = (
+    "Experimental approximation U_PCC,phase_est ≈ U_INV,phase: assumes the "
+    "inverter and PCC are connected to the same synchronized grid-connected "
+    "electrical network, phase identity/assignment is established, and the "
+    "voltage difference due to cable/grid impedance, local load current, "
+    "operating condition, averaging intervals or measurement accuracy is "
+    "sufficiently small. Not validated for all operating conditions or "
+    "EPS/off-grid operation; magnitude only, phase displacement not measured.")
+EXPERIMENTAL_ELIGIBILITY = "experimental_not_validated"
+EXPERIMENTAL_CALCULATION_ELIGIBILITY = "experimental_calculation_not_validated"
+
+
+def is_finite_number(value) -> bool:
+    """True only for an actual finite real number (never bool or text)."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def valid_rms_values(voltage_v, current_a) -> bool:
+    """Existing RMS arithmetic inputs: finite, non-bool and non-negative U/I.
+
+    Zero RMS is a legitimate measured zero and preserves the existing S/N
+    calculations; negative, missing or non-finite RMS evidence is withheld.
+    """
+    return (is_finite_number(voltage_v) and is_finite_number(current_a)
+            and voltage_v >= 0 and current_a >= 0)
+
+
+def positive_rms_values(voltage_v, current_a) -> bool:
+    """Experimental estimates require usable strictly positive RMS evidence."""
+    return valid_rms_values(voltage_v, current_a) and voltage_v > 0 and current_a > 0
+
+
+def experimental_pcc_voltage_estimate(voltage_v) -> float | None:
+    """Return the unchanged inverter phase voltage or withhold an invalid RMS."""
+    return voltage_v if is_finite_number(voltage_v) and voltage_v > 0 else None
 
 
 def phase_power_sum(phase_powers_w: Iterable[float]) -> float:
@@ -38,6 +90,8 @@ def signed_power_factor(active_power_w: float, apparent_power_va_value: float) -
     that is a calculated result, not a missing measurement. Reported PF values
     from equipment may follow a different sign convention.
     """
+    if not is_finite_number(active_power_w) or not is_finite_number(apparent_power_va_value):
+        return None
     if apparent_power_va_value <= 0:
         return None
     return active_power_w / apparent_power_va_value
@@ -59,6 +113,7 @@ class NonActivePower:
     value: float | None
     assumption: str
     p_exceeds_s: bool
+    withheld_reason: str | None = None
 
 
 def non_active_power_var(voltage_v: float, current_a: float, active_power_w: float, *,
@@ -68,17 +123,44 @@ def non_active_power_var(voltage_v: float, current_a: float, active_power_w: flo
     No sign is assigned. The magnitude includes distortion and therefore is not
     interchangeable with a fundamental reactive-power reading. If |P| exceeds
     U*I the triangle is inconsistent; the value is withheld, not clamped.
+    Zero, missing, negative or non-finite RMS/power inputs are withheld.
     """
-    apparent = apparent_power_va(voltage_v, current_a,
-                                 voltage_location=voltage_location,
-                                 current_location=current_location)
+    if not voltage_location or voltage_location != current_location:
+        raise ValueError("Voltage and current must refer to the same measurement location")
     assumption = ("N = sqrt((U*I)^2 - P^2); same-block co-located U, I and P; "
                   "magnitude only; sign unresolved; distortion included")
+    if not valid_rms_values(voltage_v, current_a) or not is_finite_number(active_power_w):
+        return NonActivePower(None, assumption, False,
+                              "invalid_or_nonfinite_rms_or_power")
+    apparent = voltage_v * current_a
     if active_power_w * active_power_w > apparent * apparent:
-        return NonActivePower(None, assumption, True)
+        return NonActivePower(None, assumption, True, "p_exceeds_u_times_i")
     return NonActivePower(math.sqrt(max(0.0, apparent * apparent -
                                          active_power_w * active_power_w)),
                           assumption, False)
+
+
+def estimated_reactive_power_var(voltage_v: float, current_a: float,
+                                 active_power_w: float, *,
+                                 voltage_location: str,
+                                 current_location: str) -> NonActivePower:
+    """Unsigned estimated reactive power magnitude in var.
+
+    Reuses the non-active magnitude calculation result with a distinct
+    sinusoidal-approximation interpretation. It is never a signed Q and does
+    not replace N (expressed in VA).
+    """
+    if not positive_rms_values(voltage_v, current_a) or not is_finite_number(active_power_w):
+        return NonActivePower(None, ESTIMATED_REACTIVE_POWER_ASSUMPTION,
+                              False, "zero_or_invalid_rms_for_estimate")
+    non_active = non_active_power_var(
+        voltage_v, current_a, active_power_w,
+        voltage_location=voltage_location,
+        current_location=current_location)
+    return NonActivePower(non_active.value,
+                          ESTIMATED_REACTIVE_POWER_ASSUMPTION,
+                          non_active.p_exceeds_s,
+                          non_active.withheld_reason)
 
 
 def pv_interface_total_power(power_values_w: Iterable[float]) -> float:

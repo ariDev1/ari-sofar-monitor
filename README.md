@@ -1,5 +1,22 @@
 # ARI SOFAR Monitor
 
+Version 0.8.3 adds **experimental electrical quantity reconstruction** without
+inventing measured values or signed reactive direction. Inverter phase
+estimated reactive magnitude `|Q|_est ≈ √(S² − P²)` is shown in var with `*≈`
+(and `†` when a source qualification is inherited), while N remains non-active
+VA and signed Q remains unavailable when unknown. An experimental PCC phase
+voltage estimate `U_PCC,Lx_est ≈ U_INV,Lx` (`≈`) and PCC phase S/PF/N/`|Q|_est`
+(`*≈`) are derived only from same-block PCC current/active power and a
+same-cycle documented grid-connected operating state; direct reported PCC
+voltage takes precedence if ever available, and unknown/EPS/mismatched evidence
+withholds the estimate. Every new quantity carries authoritative formula,
+location, source measurement IDs/addresses/values/timestamps, assumptions,
+source qualifications, eligibility, estimate status and calculation version;
+the additive `calculated` export layer and inspector retain full precision for
+independent comparison. Existing calculations, signs, summaries, totals, energy
+rules, retention and schema v8 are unchanged. See
+[experimental electrical reconstruction](docs/v0.8.3-experimental-electrical-reconstruction.md).
+
 Version 0.8.2 separates electrical quantity identity from measurement origin and
 qualification. Electrical quantity/sign colours are restored on live values and
 animated bars, permanent DIAG badges and diagnostic colour overrides are
@@ -10,8 +27,6 @@ quantities using an explicit assumption, and `—` for unavailable measurements.
 Symbols are muted, accessible by mouse/keyboard/assistive technology, explained
 by one legend near the measurement workspace and backed by detailed
 calculation/formula/source/assumption tooltips and sample-inspector evidence.
-Calculations, values, eligibility, schemas and machine-readable exports are
-unchanged.
 
 Version 0.8.1 corrects dynamic **Measurement History Focus Mode geometry**.
 Switching from a power measurement with an energy summary, such as Battery
@@ -47,6 +62,19 @@ function-code-03 acquisition of SOFAR HYD inverters through their SOLARMAN
 loggers, versioned SQLite evidence with rolling retention, and a browser that only reads persisted
 data. Closing a tab does not stop independent inverter workers. No cloud
 integration, external assets or Node build is required.
+
+The **v0.8.3 release** reconstructs only experimental estimated magnitudes.
+It adds inverter phase `|Q|_est ≈ √(S² − P²)` (var, `*≈`, `*†≈` when source
+qualified) while retaining N in VA and keeping signed Q direction unresolved.
+PCC phase `U_PCC_est ≈ U_INV` (`≈`) and estimated S/PF/N/`|Q|_est` (`*≈`) are
+available only with valid same-cycle grid-connected state and same-block PCC
+evidence; direct reported PCC voltage takes precedence, and unknown/EPS/state
+or timestamp mismatch intentionally withholds. No estimated total or unsigned
+reactive total is fabricated. All new quantities carry complete additive
+provenance and are available through live tables, Measurement History, sample
+inspector, tooltips, Four-Quadrant numeric readouts and an opt-in calculated
+CSV/JSONL export layer with full precision. See
+[experimental electrical reconstruction](docs/v0.8.3-experimental-electrical-reconstruction.md).
 
 The **v0.8.2 release** refines measurement presentation and calculation
 transparency. It adds one centralized origin/qualification presentation layer
@@ -202,6 +230,7 @@ the [v0.7.8.1 acquisition-state UI correction](docs/v0.7.8.1-acquisition-state-u
 the [v0.8.0 Focus Mode](docs/v0.8.0-focus-mode.md),
 the [v0.8.1 dynamic Focus Mode geometry](docs/v0.8.1-dynamic-focus-geometry.md),
 the [v0.8.2 measurement origin and quality indicators](docs/v0.8.2-measurement-origin-quality.md),
+the [v0.8.3 experimental electrical reconstruction](docs/v0.8.3-experimental-electrical-reconstruction.md),
 the [physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and
 the [re-usable acceptance procedure](docs/v0.6.4-physical-acceptance.md).
 
@@ -244,7 +273,7 @@ For private-network access, set `ARI_SOFAR_WEB_TOKEN` to a strong local secret a
 
 The interface uses the same user-specified ARI dark instrumentation tokens as Emonio Viewer, with independently implemented SOFAR-specific measurement panels and drawers. The reference has a **source-available license restricting company use**; no reference source code is copied. See [visual compatibility](docs/design-compatibility.md), [API](docs/web-api.md), and [architecture](docs/architecture.md).
 
-The history workspace plots available L1/L2/L3 and independently reported TOTAL channels together. Choose AC, PV INTERFACE or BATTERY; AC offers P/Q/U/I/S/PF/f and INVERTER AC/PCC location controls. Unavailable combinations (such as PCC voltage or total current) are disabled, not fabricated. Phase visibility, windows from 30 seconds to 60 minutes, manual Y bounds, keyboard sample navigation, pause, live return and a compact inspector with expandable complete provenance are independent of acquisition. A clicked sample remains pinned until explicitly changed or the measurement/device context changes. Identity colors describe phases; green/yellow signed number colors describe **arithmetic signs only**. Displays round to engineering precision, while original values and exports remain unchanged. The energy panel reports signed E+/E−/net **per visible measured power series** and coverage against the complete requested time interval; it never extrapolates beyond observed samples.
+The history workspace plots available L1/L2/L3 and independently reported TOTAL channels together. Choose AC, PV INTERFACE or BATTERY; AC offers P/Q/|Q|est/U/I/S/N/PF/f and INVERTER AC/PCC location controls, including experimental estimated channels whose stored applicability is resolved per recorded cycle. Unavailable combinations (such as total current or estimated totals) are disabled, not fabricated. Phase visibility, windows from 30 seconds to 60 minutes, manual Y bounds, keyboard sample navigation, pause, live return and a compact inspector with expandable complete provenance are independent of acquisition. A clicked sample remains pinned until explicitly changed or the measurement/device context changes. Identity colors describe phases; green/yellow signed number colors describe **arithmetic signs only**. Displays round to engineering precision, while original values and exports remain unchanged. The energy panel reports signed E+/E−/net **per visible measured power series** and coverage against the complete requested time interval; it never extrapolates beyond observed samples.
 
 ### Focus Mode
 
@@ -301,7 +330,8 @@ button replaces it and reads `Exit focus mode (Esc)`.
   and scroll restoration remain intact.
 
 See the [v0.8.0 Focus Mode design and acceptance](docs/v0.8.0-focus-mode.md)
-and the [v0.8.2 origin and quality indicators](docs/v0.8.2-measurement-origin-quality.md).
+the [v0.8.2 origin and quality indicators](docs/v0.8.2-measurement-origin-quality.md), and the
+[v0.8.3 experimental electrical reconstruction](docs/v0.8.3-experimental-electrical-reconstruction.md).
 
 The new SETTINGS and ENERGY utility drawers inspect **stored read-only auxiliary snapshots** and daily counters, with exact original words in expandable evidence. Browser “refresh stored evidence” requeries SQLite; it **does not acquire settings from an inverter**. Comparison marks raw-word differences separately from confirmed comparable differences; firmware applicability and physical semantics remain provisional. The DEVICE drawer labels locally configured reference separately from physically acquired inverter values.
 
@@ -362,6 +392,7 @@ ari-sofar meters compare --meter <meter-id> --start ... --end ...
 ari-sofar export --device inverter_lab
 ari-sofar export --device inverter_lab --raw --format csv
 ari-sofar export --device inverter_lab --raw --format jsonl
+ari-sofar export --device inverter_lab --calculated --format jsonl
 ```
 
 Acquisition is read-only, uses only function code 03, and requests the three tested blocks serially per cycle. `--once` and `--cycles N` are bounded attempts and terminate even when connection establishment fails. `--raw` with `acquire` includes response words in terminal output. Each device resolves and validates its own catalogue; equal values on separate devices are not assumed to have equal semantics.
@@ -373,4 +404,4 @@ The tracked laboratory fixture is a sanitized public test copy: its logger seria
 ## Integrity and uncertainty
 
 See [AGENTS.md](AGENTS.md), [measurement integrity](docs/measurement-integrity.md), [architecture](docs/architecture.md), [register validation](docs/register-validation.md), [hardware evidence](docs/hardware-evidence.md), the [measurement-source architecture](docs/measurement-source-architecture.md), the [reactive power investigation](docs/reactive-power-investigation.md), [battery and BMS coverage](docs/battery-bms-coverage.md), [capability-mask semantics](docs/capability-mask-semantics.md), the [bounded acquisition plan](docs/acquisition-plan.md), the [CHINT communication research](docs/chint-communication-research.md), the [CHINT integration](docs/chint-integration.md), the [CHINT physical integration procedure](docs/chint-physical-integration.md), the [v0.6.0 offline acceptance record](docs/v0.6.0-offline-acceptance.md), the [v0.6.1 measurement-visibility acceptance record](docs/v0.6.1-ui-acceptance.md), the [v0.6.2 diagnostic phase-power policy](docs/v0.6.2-diagnostic-phase-power.md), the [v0.6.3 visual upgrade](docs/v0.6.3-visual-upgrade.md), the [v0.6.4 diagnostics acquisition design](docs/diagnostics-acquisition.md), the [v0.6.5 diagnostic integrity findings](docs/v0.6.5-diagnostic-integrity.md), the [v0.7.0 history and trend design](docs/v0.7.0-history-trends.md), the [v0.7.1 visualization and integrity findings](docs/v0.7.1-history-integrity.md),
-the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the [v0.7.5 measurement colour language](docs/v0.7.5-measurement-color-language.md), the [v0.7.6 rolling measurement retention](docs/v0.7.6-rolling-retention.md), the [v0.7.7 performance optimization](docs/v0.7.7-performance-optimization.md), the [v0.7.8 device acquisition control](docs/v0.7.8-device-acquisition-control.md), the [v0.7.8.1 acquisition-state UI correction](docs/v0.7.8.1-acquisition-state-ui-correction.md), the [v0.8.0 Focus Mode](docs/v0.8.0-focus-mode.md), the [v0.8.1 dynamic Focus Mode geometry](docs/v0.8.1-dynamic-focus-geometry.md), the [v0.8.2 measurement origin and quality indicators](docs/v0.8.2-measurement-origin-quality.md), the [v0.6.4 physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and [procedure](docs/v0.6.4-physical-acceptance.md), the [operating-state acquisition investigation](docs/operating-state-acquisition.md), the [operational activation procedure](docs/operational-state-activation.md), the [adaptive scheduling design](docs/adaptive-acquisition-scheduling.md), the [internal DC bus research](docs/internal-dc-bus-research.md), the [DC bus integration design](docs/dc-bus-integration-design.md), the [measurement availability inventory](docs/measurement-availability-inventory.md), the [v0.5.0 acceptance procedure](docs/v0.5.0-acceptance.md), the [v0.5.0 browser acceptance](docs/v0.5.0-browser-acceptance.md), the [offline electrical consistency analysis](docs/electrical-consistency-analysis.md) and the optional, development-only [Emonio validation procedure](docs/emonia-validation.md). Register definitions marked candidate or provisional are not validated merely because reads succeeded.
+the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the [v0.7.5 measurement colour language](docs/v0.7.5-measurement-color-language.md), the [v0.7.6 rolling measurement retention](docs/v0.7.6-rolling-retention.md), the [v0.7.7 performance optimization](docs/v0.7.7-performance-optimization.md), the [v0.7.8 device acquisition control](docs/v0.7.8-device-acquisition-control.md), the [v0.7.8.1 acquisition-state UI correction](docs/v0.7.8.1-acquisition-state-ui-correction.md), the [v0.8.0 Focus Mode](docs/v0.8.0-focus-mode.md), the [v0.8.1 dynamic Focus Mode geometry](docs/v0.8.1-dynamic-focus-geometry.md), the [v0.8.2 measurement origin and quality indicators](docs/v0.8.2-measurement-origin-quality.md), the [v0.8.3 experimental electrical reconstruction](docs/v0.8.3-experimental-electrical-reconstruction.md), the [v0.6.4 physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and [procedure](docs/v0.6.4-physical-acceptance.md), the [operating-state acquisition investigation](docs/operating-state-acquisition.md), the [operational activation procedure](docs/operational-state-activation.md), the [adaptive scheduling design](docs/adaptive-acquisition-scheduling.md), the [internal DC bus research](docs/internal-dc-bus-research.md), the [DC bus integration design](docs/dc-bus-integration-design.md), the [measurement availability inventory](docs/measurement-availability-inventory.md), the [v0.5.0 acceptance procedure](docs/v0.5.0-acceptance.md), the [v0.5.0 browser acceptance](docs/v0.5.0-browser-acceptance.md), the [offline electrical consistency analysis](docs/electrical-consistency-analysis.md) and the optional, development-only [Emonio validation procedure](docs/emonia-validation.md). Register definitions marked candidate or provisional are not validated merely because reads succeeded.

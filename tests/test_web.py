@@ -365,8 +365,11 @@ def test_series_pages_newest_first_and_preserves_historical_definition_identity(
             pf = await (await client.get(path, params={
                 **params, "channel": "inverter_calculated_pf_l1"})).json()
             assert pf["samples"] == []
-            assert (await client.get(path, params={
-                **params, "channel": "pcc_apparent_power_l1"})).status == 400
+            pcc = await (await client.get(path, params={
+                **params, "channel": "pcc_apparent_power_l1"})).json()
+            # Accepted calculated channel; without same-cycle state evidence
+            # no experimental PCC estimate is fabricated for this fixture.
+            assert pcc["samples"] == []
     asyncio.run(check())
 
 

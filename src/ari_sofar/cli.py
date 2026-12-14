@@ -114,6 +114,8 @@ def parser():
     export.add_argument("--device", required=True)
     export.add_argument("--output")
     export.add_argument("--raw", action="store_true", help="Export raw blocks rather than decoded measurements")
+    export.add_argument("--calculated", action="store_true",
+                        help="Export calculated/estimated quantities with source provenance")
     export.add_argument("--format", choices=("csv", "jsonl"), default="csv")
     return root
 
@@ -351,11 +353,18 @@ def main(argv=None):
         if args.command == "export":
             output = open(args.output, "w", newline="", encoding="utf-8") if args.output else sys.stdout
             try:
+                if args.raw and args.calculated:
+                    raise ValueError("Choose --raw or --calculated, not both")
                 if args.raw:
                     if args.format == "jsonl":
                         store.export_raw_jsonl(args.device, output)
                     else:
                         store.export_raw_csv(args.device, output)
+                elif args.calculated:
+                    if args.format == "jsonl":
+                        store.export_calculated_jsonl(args.device, output)
+                    else:
+                        store.export_calculated_csv(args.device, output)
                 else:
                     if args.format != "csv":
                         raise ValueError("Decoded measurement export currently supports CSV only")
