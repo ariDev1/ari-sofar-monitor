@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.8.2 — Measurement origin & quality indicators
+- Separate electrical quantity identity, measurement origin and qualification
+  into independent presentation authorities. Quantity/sign colors identify the
+  electrical quantity; subtle symbols identify origin and qualification.
+- Add the visual language: no symbol for directly reported unqualified
+  measurements, `*` calculated by ARI SOFAR Monitor, `†` diagnostic or
+  unvalidated source, `≈` estimated quantity relying on an explicit assumption
+  and `—` unavailable measurement.
+- Add a centralized presentation module (`measurement-presentation.js`) that
+  classifies reported/calculated/diagnostic/estimated/unavailable measurements
+  only from authoritative backend/stored metadata (`calculated`, `sources`,
+  `derivation`, `diagnostic_display`/`diagnostic_only`, `source`,
+  `capability_status`, semantic/validation status and calculation flags). No
+  origin is inferred from labels or values.
+- Add additive backend calculation metadata: authoritative formula labels
+  (`S = U_RMS × I_RMS`, `PF = P / S`, `N = √(S² − P²)` and existing sum/
+  difference/vector comparisons), source measurement names, register
+  addresses, values/units and timestamps, source location and calculation
+  eligibility. All numerical calculation results and eligibility decisions are
+  unchanged.
+- Remove permanent DIAG badges, diagnostic warning color overrides, orange
+  borders/shadows and candidate diamond markers from ordinary measurement
+  presentation. Diagnostic active power keeps ordinary sign/bar colors;
+  diagnostic nonactive and calculated PF keep ordinary text/quantity colors;
+  unavailable values remain `—`.
+- Apply subtle superscript-like indicators consistently in live AC/DC/battery
+  tables and AC keys, calculated phase sums, history legends and chart
+  qualification, sample inspector summary/details, and Four-Quadrant
+  readouts/legends. Do not add symbols to every plotted sample or confuse
+  derived visualization trends with calculated electrical measurements.
+- Add one concise indicator legend near the measurement workspace and
+  accessible tooltip popovers (hover, keyboard focus, Escape dismissal,
+  `aria-label`/`aria-describedby`) with origin, qualification, formula, source
+  measurements, source location/addresses/timestamps, assumptions and
+  calculation eligibility. Detailed tooltips preserve legacy raw-word,
+  semantic, capability and warning information.
+- Preserve raw register evidence, sample-inspector provenance, exact
+  timestamps, pinned samples, Focus Mode geometry and behavior, collapsible
+  panels, Device details technical evidence and machine-readable CSV/JSON
+  export formats/classification fields.
+- Keep all v0.7.7/v0.8.0/v0.8.1 performance safeguards: no new acquisition,
+  periodic requests, refresh timers or animation loops; cached indicator
+  elements update only when their state changes; no duplicate event listeners
+  or repeated dashboard reconstruction.
+- No acquisition, electrical calculation, sign convention, history integration,
+  trend mathematics, catalogue, database schema (v8), retention or device
+  Pause/Resume change. No unrelated features.
+
 ## 0.8.1 — Dynamic Focus Mode geometry
 - Fix the reported Measurement History Focus Mode defect where switching from a
   power measurement with an energy summary (e.g. Battery P(t)) to a measurement
