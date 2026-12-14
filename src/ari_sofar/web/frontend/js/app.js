@@ -22,6 +22,7 @@ const chipStatusAt = new Map();
 let acquisition = null;
 let acquisitionPollTimer = null;
 let acquisitionPollUntil = 0;
+let acquisitionPending = false;
 async function refreshRegistry() {
   const result = await registry();
   for (const device of result.devices) devices.set(device.id, device);
@@ -54,6 +55,20 @@ function acquisitionLabel(actual) {
   return {online: "Online", paused: "Paused", pausing: "Pausing…",
           resuming: "Resuming…", offline: "Offline"}[actual] || "Unknown";
 }
+function acquisitionTimestamp(value) {
+  const parsed = Date.parse(value?.updated_at || "");
+  return Number.isFinite(parsed) ? parsed : null;
+}
+function acceptAcquisition(value) {
+  if (!value) return !acquisition;
+  if (selected && value.device_id && value.device_id !== selected) return false;
+  if (!acquisition) return true;
+  if (value.device_id && acquisition.device_id &&
+      value.device_id !== acquisition.device_id) return true;
+  const next = acquisitionTimestamp(value);
+  const current = acquisitionTimestamp(acquisition);
+  return next == null || current == null || next >= current;
+}
 function clearAcquisitionPoll() {
   if (acquisitionPollTimer !== null) {
     clearInterval(acquisitionPollTimer);
@@ -61,6 +76,7 @@ function clearAcquisitionPoll() {
   }
 }
 function renderAcquisition(value) {
+  if (!acceptAcquisition(value)) return;
   acquisition = value || null;
   const actual = value?.actual || "unknown";
   const button = document.getElementById("acquisition-toggle");
@@ -125,15 +141,24 @@ async function toggleAcquisition() {
   if (!selected || !acquisition) return;
   const action = acquisition.actual === "paused" ? "resume" : "pause";
   const button = document.getElementById("acquisition-toggle");
-  if (button) button.disabled = true;
-  text("strip-state", action === "pause" ? "Pausing acquisition…" : "Resuming acquisition…");
+  if (button) {
+    button.disabled = true;
+    button.dataset.state = "pending";
+    button.textContent = action === "pause" ? "Requesting pause…" : "Requesting resume…";
+  }
+  text("strip-state", action === "pause" ? "Requesting pause…" : "Requesting resume…");
+  const prior = acquisition;
+  acquisitionPending = true;
   try {
     const state = await setAcquisition(selected, action);
     text("strip-state", "");
+    acquisitionPending = false;
     renderAcquisition(state);
     startAcquisitionPoll();
   } catch (error) {
+    acquisitionPending = false;
     text("strip-state", `Acquisition control failed · ${error.message}`);
+    renderAcquisition(prior);
     const current = document.getElementById("acquisition-toggle");
     if (current) current.disabled = false;
   }
@@ -176,7 +201,6 @@ async function refresh(id = selected, token = generation, options = {}) {
     if (!isPanelCollapsed("quadrant")) renderQuadrant(data);
     updateSummaries({snapshot: data, status, quadrant: quadrantSummary(data)});
     const device = devices.get(id), cycle = data.cycle;
-    setChip(id, status);
     text("device-name", device?.name || id);
     document.getElementById("device-name").title = device?.name || id;
     text("target-address", device?.address);
@@ -191,10 +215,12 @@ async function refresh(id = selected, token = generation, options = {}) {
         status.has_history ? "No fresh response" : "No history");
     document.getElementById("device-state").title = workerLabel(device, status) +
       ` · ${status.last_communication_failure?.error || "no recorded failure"}`;
-    renderAcquisition(status.acquisition || {
-      actual: status.worker_running ? (status.fresh ? "online" : "offline") : "paused",
-      requested: status.worker_running,
-    });
+    if (!acquisitionPending)
+      renderAcquisition(status.acquisition || {
+        device_id: id,
+        actual: status.worker_running ? (status.fresh ? "online" : "offline") : "paused",
+        requested: status.worker_running,
+      });
     if (!status.worker_running && acquisition?.actual !== "paused" &&
         acquisition?.actual !== "pausing") {
       text("acquisition-state", "Not running");
@@ -265,8 +291,8 @@ async function select(id) {
   statusCache = {id: null, at: 0, value: null};
   chipStatusAt.delete(id);
   clearAcquisitionPoll();
-  acquisition = devices.get(id)?.acquisition || null;
-  renderAcquisition(acquisition);
+  acquisition = null;
+  renderAcquisition(null);
   await refresh(id, token, {force: true, forceStatus: true});
 }
 function connect() {

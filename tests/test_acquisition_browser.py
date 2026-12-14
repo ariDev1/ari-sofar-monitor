@@ -109,6 +109,8 @@ def test_pause_selected_device_is_silent_and_other_device_continues(
         assert wait_for(page, lambda: acquisition_service["counts"].get(first, 0) > 0)
         assert selected_toggle(page).inner_text().strip() == "Ⅱ Pause"
         selected_toggle(page).click()
+        assert selected_toggle(page).inner_text().strip() in (
+            "Requesting pause…", "Pausing…", "▶ Resume")
         assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "▶ Resume")
         assert page.locator("#acquisition-note").is_visible()
         assert "Acquisition paused. Showing last recorded measurements." in             page.locator("#acquisition-note").inner_text()
@@ -200,4 +202,86 @@ def test_acquisition_api_rejects_invalid_or_unknown_operations(acquisition_servi
             data={"action": "pause"})
         assert response.status == 200
         assert response.json()["actual"] in ("pausing", "paused")
+        page.close(); browser.close()
+
+
+def test_pause_stays_visible_when_a_stale_measurement_refresh_finishes(
+        acquisition_service):
+    """Regression: a delayed latest response must not overwrite pause state."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1665, "height": 895})
+        open_viewer(page, acquisition_service)
+        # Delay only latest responses after the initial page is ready. A cycle
+        # event starts one of these delayed refreshes before Pause is clicked.
+        page.evaluate("""() => {
+          window.__latestStarted = 0;
+          const realFetch = window.fetch;
+          window.fetch = async (...args) => {
+            const url = typeof args[0] === 'string' ? args[0] : args[0].url;
+            if (url.includes('/latest')) {
+              window.__latestStarted = Date.now();
+              await new Promise(resolve => setTimeout(resolve, 2500));
+            }
+            return realFetch(...args);
+          };
+        }""")
+        assert wait_for(page, lambda: page.evaluate("window.__latestStarted > 0"))
+        selected_toggle(page).click()
+        # Polling should already show Paused; wait past the stale latest reply.
+        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "▶ Resume")
+        assert page.locator("#acquisition-note").is_visible()
+        page.wait_for_timeout(3000)
+        assert selected_toggle(page).inner_text().strip() == "▶ Resume"
+        assert page.locator("#acquisition-note").is_visible()
+        assert page.locator("#acquisition-state").inner_text() == "Paused"
+        page.close(); browser.close()
+
+
+def test_pause_and_resume_work_when_all_devices_are_paused(acquisition_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1665, "height": 895})
+        open_viewer(page, acquisition_service)
+        first = acquisition_service["first"].id
+        second = acquisition_service["second"].id
+        selected_toggle(page).click()
+        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "▶ Resume")
+        page.select_option("#device-select", second)
+        assert wait_for(page, lambda: page.locator("#acquisition-state").inner_text() == "Online")
+        selected_toggle(page).click()
+        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "▶ Resume")
+        page.select_option("#device-select", first)
+        assert wait_for(page, lambda: page.locator("#acquisition-state").inner_text() == "Paused")
+        # Both devices are paused; Resume the selected one without switching.
+        selected_toggle(page).click()
+        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "Ⅱ Pause")
+        assert wait_for(page, lambda: acquisition_service["counts"].get(first, 0) > 0)
+        assert page.locator("#acquisition-state").inner_text() == "Online"
+        chips = page.locator(".device-chips button").all_inner_texts()
+        assert any("Paused" in text for text in chips)
+        page.close(); browser.close()
+
+
+def test_failed_pause_request_does_not_claim_paused(acquisition_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1366, "height": 900})
+        open_viewer(page, acquisition_service)
+        def fail(route):
+            if route.request.method == "PUT":
+                route.fulfill(status=409, content_type="text/plain",
+                              body="local persistence unavailable")
+            else:
+                route.continue_()
+        page.route("**/acquisition", fail)
+        selected_toggle(page).click()
+        page.locator("#strip-state").get_by_text(
+            "Acquisition control failed", exact=False).wait_for(timeout=5000)
+        assert selected_toggle(page).inner_text().strip() == "Ⅱ Pause"
+        assert page.locator("#acquisition-note").is_hidden()
+        assert page.locator("#acquisition-state").inner_text() == "Online"
         page.close(); browser.close()
