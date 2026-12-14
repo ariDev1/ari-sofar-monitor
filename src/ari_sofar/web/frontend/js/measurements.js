@@ -601,9 +601,24 @@ function applyAcViews(views) {
     applyMeter(item, views.get(acPersistence.key(deviceId, item.group, item.phase)));
   }
 }
+let acPaused = false;
+export function setAcBarsPaused(paused) {
+  acPaused = Boolean(paused);
+  if (acPaused) {
+    if (acAnimationFrame !== null) {
+      cancelAnimationFrame(acAnimationFrame);
+      acAnimationFrame = null;
+    }
+    const now = performance.now();
+    acPersistence.settle(now);
+    applyAcViews(acPersistence.views());
+    return;
+  }
+  scheduleAcAnimation();
+}
 function scheduleAcAnimation() {
-  if (acAnimationFrame !== null || document.visibilityState === "hidden" ||
-      !acVisible) return;
+  if (acPaused || acAnimationFrame !== null ||
+      document.visibilityState === "hidden" || !acVisible) return;
   acAnimationFrame = requestAnimationFrame(stepAcAnimation);
 }
 const AC_FRAME_MS = 1000 / 15;
@@ -650,7 +665,7 @@ function bindAcVisibility() {
     const now = performance.now();
     acPersistence.settle(now);
     applyAcViews(acPersistence.views());
-    scheduleAcAnimation();
+    if (!acPaused) scheduleAcAnimation();
   });
 }
 function renderAcWorkspace(snapshot, map, deviceId, stale = false, pccSource = null) {

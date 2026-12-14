@@ -8,6 +8,7 @@ from ari_sofar import __version__
 from ari_sofar.battery import (configured_capacity_estimate,
                                decode_served_pack,
                                inferred_nominal_capacity)
+from ari_sofar.acquisition_control import AcquisitionControlError
 from ari_sofar.devices import RETENTION_HOURS
 from ari_sofar.diagnostics import HISTORY_FIELDS
 from ari_sofar.retention import (RetentionConfirmationRequired,
@@ -320,9 +321,12 @@ async def devices(request):
         return discovery, evidence, pack, pcc
 
     collected = await asyncio.gather(*(collect(d) for d in devices))
-    return web.json_response({"devices": [_metadata(d, discovery, evidence, pack, pcc)
-                                          for d, (discovery, evidence, pack, pcc)
-                                          in zip(devices, collected)],
+    payload = []
+    for device, (discovery, evidence, pack, pcc) in zip(devices, collected):
+        item = _metadata(device, discovery, evidence, pack, pcc)
+        item["acquisition"] = runtime.acquisition_status(device.id)
+        payload.append(item)
+    return web.json_response({"devices": payload,
                               "invalid_devices": list(runtime.settings.invalid_devices),
                               "workers": list(runtime.workers)})
 
@@ -501,6 +505,7 @@ async def diagnostics(request):
     details["poll_interval"] = device.poll_interval
     details["catalogue"] = device.catalogue
     details["last_worker_error"] = _runtime(request).last_errors.get(device.id)
+    details["acquisition"] = _runtime(request).acquisition_status(device.id)
     return web.json_response(details)
 
 
@@ -524,6 +529,30 @@ async def diagnostic_history(request):
         raise web.HTTPBadRequest(text="History window must be no longer than 60 minutes")
     return web.json_response(await _query(request, "diagnostic_history",
                                            device.id, kind, field, start, end))
+
+
+async def acquisition(request):
+    device = _device(request)
+    return web.json_response(_runtime(request).acquisition_status(device.id))
+
+
+async def set_acquisition(request):
+    device = _device(request)
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError) as exc:
+        raise web.HTTPBadRequest(text="JSON body required") from exc
+    if not isinstance(payload, dict):
+        raise web.HTTPBadRequest(text="JSON object required")
+    action = payload.get("action")
+    if action not in ("pause", "resume"):
+        raise web.HTTPBadRequest(text="action must be pause or resume")
+    try:
+        snapshot = await asyncio.to_thread(
+            _runtime(request).set_acquisition, device.id, action)
+    except AcquisitionControlError as exc:
+        raise web.HTTPConflict(text=str(exc)) from exc
+    return web.json_response(snapshot)
 
 
 async def derived(request):
@@ -883,6 +912,8 @@ def register_routes(app):
     app.router.add_get("/api/v1/devices/{device_id}/raw", raw)
     app.router.add_get("/api/v1/devices/{device_id}/catalogue", catalogue)
     app.router.add_get("/api/v1/devices/{device_id}/diagnostics", diagnostics)
+    app.router.add_get("/api/v1/devices/{device_id}/acquisition", acquisition)
+    app.router.add_put("/api/v1/devices/{device_id}/acquisition", set_acquisition)
     app.router.add_get("/api/v1/devices/{device_id}/extended-diagnostics",
                        extended_diagnostics)
     app.router.add_get("/api/v1/devices/{device_id}/diagnostic-history",

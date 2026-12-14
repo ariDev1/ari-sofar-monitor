@@ -44,6 +44,8 @@
   <section class="device-strip">
     <label for="device-select">Selected inverter</label>
     <select id="device-select" aria-label="Select inverter for display" title="Selection changes the displayed device; acquisition continues independently"></select>
+    <button id="acquisition-toggle" class="acquisition-toggle" type="button" aria-live="polite" title="Pause or resume read-only acquisition for the selected device">Ⅱ Pause</button>
+    <span id="acquisition-note" class="acquisition-note" hidden>Acquisition paused. Showing last recorded measurements.</span>
     <div id="device-chips" class="device-chips" aria-label="Configured inverter states"></div>
     <span class="strip-state" id="strip-state" role="status" aria-live="polite"></span>
   </section>

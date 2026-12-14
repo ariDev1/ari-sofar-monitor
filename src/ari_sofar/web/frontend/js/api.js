@@ -7,6 +7,16 @@ async function get(path, signal) {
 const path = id => `/api/v1/devices/${encodeURIComponent(id)}`;
 export const version = () => get("/api/v1/version");
 export const storageStatus = () => get("/api/v1/storage");
+export const acquisitionState = id => get(`${path(id)}/acquisition`);
+export async function setAcquisition(id, action) {
+  const response = await fetch(`${path(id)}/acquisition`, {
+    method: "PUT", credentials: "same-origin",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action}),
+  });
+  if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
+  return response.json();
+}
 export async function updateRetention(hours, confirm = false) {
   const response = await fetch("/api/v1/storage/retention", {
     method: "POST", credentials: "same-origin",

@@ -24,6 +24,9 @@ from ari_sofar.devices import load_settings
 from ari_sofar.auxiliary import load_auxiliary
 from ari_sofar.diagnostics import DiagnosticsJob, load_diagnostic_catalogue
 from ari_sofar.metadata_discovery import MetadataDiscovery
+from ari_sofar.acquisition_control import (AcquisitionControl,
+                                           AcquisitionControlError,
+                                           AcquisitionStateStore, GatedTransport)
 from ari_sofar.retention import RetentionManager
 from ari_sofar.storage import Store
 from .ownership import ServiceOwnership, ServiceOwnershipError
@@ -95,6 +98,15 @@ class MonitorRuntime:
         self.retention = RetentionManager(database, config_path,
                                           settings.retention_hours)
         self.start_retention = start_retention
+        self.acquisition_store = (AcquisitionStateStore(config_path)
+                                  if config_path is not None else None)
+        self.controls = {
+            device.id: AcquisitionControl(
+                device.id,
+                self.acquisition_store.requested(device.id)
+                if self.acquisition_store is not None else True)
+            for device in settings.devices
+        }
 
     def publish(self, device_id, cycle_id, **errors):
         if errors:
@@ -108,11 +120,15 @@ class MonitorRuntime:
 
     def _run(self, device):
         store = Store(self.queries.path)
+        control = self.controls[device.id]
         def report(cycle, blocks, overrun, **errors):
             self.loop.call_soon_threadsafe(self.publish, device.id, cycle, **errors)
+        def gated_factory(target):
+            return GatedTransport(control, self.transport_factory(target))
         try:
-            run_worker(device, self.transport_factory, self.catalogues[device.id],
+            run_worker(device, gated_factory, self.catalogues[device.id],
                        store, cycles=self.cycles, stop_event=self.stop, report=report,
+                       control=control,
                        metadata_job=MetadataDiscovery(
                            self.metadata_catalogues[device.id],
                            device.metadata_interval_s,
@@ -131,6 +147,32 @@ class MonitorRuntime:
     def storage_status(self, *, force=False):
         return self.retention.stats(force=force,
                                     devices=tuple(d.id for d in self.settings.devices))
+
+    def acquisition_status(self, device_id):
+        control = self.controls.get(device_id)
+        if control is None:
+            raise AcquisitionControlError("Unknown device")
+        return control.snapshot()
+
+    def set_acquisition(self, device_id, action):
+        if action not in ("pause", "resume"):
+            raise AcquisitionControlError("action must be pause or resume")
+        control = self.controls.get(device_id)
+        if control is None:
+            raise AcquisitionControlError("Unknown device")
+        if device_id not in self.catalogues:
+            raise AcquisitionControlError("Device is not configured for acquisition")
+        if self.acquisition_store is None:
+            raise AcquisitionControlError("Local configuration path is unavailable")
+        requested = action == "resume"
+        # Persist before changing the live gate: a failed write must not report
+        # a successful state change, and a restart must reflect the same choice.
+        self.acquisition_store.set_requested(device_id, requested)
+        if requested:
+            control.request_resume()
+        else:
+            control.request_pause()
+        return control.snapshot()
 
     def set_retention(self, hours, *, confirm=False):
         policy = self.retention.apply_policy(hours, confirm=confirm)
@@ -333,5 +375,11 @@ def main(argv=None):
               "Stop that process and retry.", file=sys.stderr)
         print("  No process was terminated and no lock file was removed.",
               file=sys.stderr)
+        return 2
+    except AcquisitionControlError as exc:
+        print("ARI SOFAR Monitor: cannot start.", file=sys.stderr)
+        print(f"  Acquisition state: {exc}", file=sys.stderr)
+        print("  Fix or restore the local acquisition-state sidecar; the service "
+              "does not silently resume paused devices.", file=sys.stderr)
         return 2
     return 0

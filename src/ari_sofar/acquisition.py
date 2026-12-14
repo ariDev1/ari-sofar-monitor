@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 
+from .acquisition_control import AcquisitionPaused
 from .decoder import DECODER_VERSION, decode_block
 from .measurements import BlockResult
 from .scheduling import DcBusScheduler, StateScheduler
@@ -119,7 +120,7 @@ def _disconnect(device, transport):
 
 def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
                   optional_schedulers=None, next_deadline=None,
-                  metadata_reserve=0.0):
+                  metadata_reserve=0.0, control=None):
     compatible, compatibility_status = catalogue.compatibility(device.model, device.firmware)
     if not compatible:
         raise ValueError(f"{device.id}: {compatibility_status}")
@@ -137,6 +138,8 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
                 monotonic_start = time.monotonic()
                 try:
                     raw = tuple(transport.read_holding_registers(address, count))
+                except AcquisitionPaused:
+                    return None
                 except Exception as exc:
                     communication = BlockResult(
                         name, address, count, request_at, datetime.now(timezone.utc),
@@ -155,6 +158,8 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
                             name, address, count, request_at, response_at,
                             latency, raw, "success")
 
+        except AcquisitionPaused:
+            return None
         except ChannelLockError as exc:
             # A local contention is not a request or a response.
             store.finish_cycle(cycle_id, _iso(datetime.now(timezone.utc)), False,
@@ -198,16 +203,26 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
         optional_schedulers = [state_scheduler]
     if optional_schedulers is None:
         for name, address, count in acquisition_plan(catalogue):
-            perform(name, address, count)
+            if control is not None and not control.requested:
+                break
+            if perform(name, address, count) is None:
+                break
     else:
         # Essential electrical sequence is always attempted first.
         for name, address, count in BLOCKS:
-            perform(name, address, count)
+            if control is not None and not control.requested:
+                break
+            if perform(name, address, count) is None:
+                break
         for scheduler in optional_schedulers:
+            if control is not None and not control.requested:
+                break
             if not scheduler.enabled:
                 continue
             if scheduler.requires_mask and scheduler.mask_words is None:
                 mask_result = perform("internal_mask", 0x06C0, 4)
+                if mask_result is None:
+                    break
                 if (mask_result.outcome == "success"
                         and mask_result.raw is not None
                         and len(mask_result.raw) == 4):
@@ -224,6 +239,8 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
             result = perform(scheduler.measurement.name,
                              scheduler.measurement.address,
                              scheduler.measurement.count)
+            if result is None:
+                break
             if result.outcome != "success":
                 status = "communication_failed"
             elif result.decoding_outcome == "error":
@@ -237,15 +254,18 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
     completed = datetime.now(timezone.utc)
     elapsed = time.monotonic() - started_mono
     overrun = elapsed > device.poll_interval
-    communication_outcome = ("success" if all(b.outcome == "success" for b in results)
-                             else "partial_failure")
+    if control is not None and not control.requested:
+        communication_outcome = "paused"
+    else:
+        communication_outcome = ("success" if all(b.outcome == "success" for b in results)
+                                 else "partial_failure")
     store.finish_cycle(cycle_id, _iso(completed), overrun, communication_outcome)
     return cycle_id, tuple(results), overrun
 
 
 def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_event=None,
                report=None, metadata_job=None, state_scheduler=None,
-               diagnostics_job=None):
+               diagnostics_job=None, control=None):
     """Run bounded attempts or continuous acquisition with capped reconnect backoff."""
     if cycles is not None and cycles <= 0:
         raise ValueError("cycles must be positive or None")
@@ -278,10 +298,24 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
         while cycles is None or attempts < cycles:
             if stop_event and stop_event.is_set():
                 break
+            if control is not None and not control.requested:
+                release()
+                if metadata_job:
+                    metadata_job.reconnect(store)
+                if diagnostics_job:
+                    diagnostics_job.reconnect(store)
+                control.mark_paused()
+                if not control.wait_until_active(stop_event):
+                    break
+                control.mark_resuming()
+                continue
             try:
                 if transport is None:
                     with _serialized_channel(device):
                         transport = transport_factory(device)
+                    if control is not None and not control.requested:
+                        release()
+                        continue
                     for optional in optional_schedulers:
                         optional.invalidate_capability()
                     if metadata_job:
@@ -297,26 +331,40 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     device, transport, catalogue, store,
                     optional_schedulers=optional_schedulers,
                     next_deadline=next_deadline,
-                    metadata_reserve=metadata_reserve)
+                    metadata_reserve=metadata_reserve,
+                    control=control)
                 attempts += 1
                 notify(cycle_id, blocks, overrun)
                 electrical_ok = all(block.outcome == "success" for block in blocks)
+                if control is not None and not control.requested:
+                    pass
+                elif any(block.outcome == "success" for block in blocks):
+                    control.mark_online() if control is not None else None
+                else:
+                    error = next((block.error for block in blocks if block.error),
+                                 "communication unsuccessful")
+                    control.mark_offline(error) if control is not None else None
                 ancillary_ok = electrical_ok
-                if metadata_job and electrical_ok:
+                active = control is None or control.requested
+                if metadata_job and electrical_ok and active:
                     try:
                         metadata_job.step(device, transport, store,
                                           cycle_elapsed=time.monotonic() - cycle_started)
+                    except AcquisitionPaused:
+                        pass
                     except Exception as exc:
                         # Metadata/storage failures are not electrical communication failures.
                         ancillary_ok = False
                         notify(None, (), False, metadata_error=type(exc).__name__)
-                if diagnostics_job and ancillary_ok:
+                if diagnostics_job and ancillary_ok and active:
                     try:
                         diagnostics_job.step(
                             device, transport, store,
                             cycle_elapsed=time.monotonic() - cycle_started,
                             next_deadline=next_deadline,
                             metadata_reserve=metadata_reserve)
+                    except AcquisitionPaused:
+                        pass
                     except Exception as exc:
                         # Diagnostics are optional; never turn their failure into an
                         # electrical or metadata communication outcome.
@@ -332,7 +380,9 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                 if not any(block.outcome == "success" for block in blocks):
                     delay = max(delay, wait)
                 if delay > 0 and (cycles is None or attempts < cycles):
-                    if stop_event:
+                    if control is not None:
+                        control.wait(delay, stop_event)
+                    elif stop_event:
                         stop_event.wait(delay)
                     else:
                         time.sleep(delay)
@@ -343,9 +393,16 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
             except Exception as exc:
                 # This includes connection establishment and local storage errors,
                 # reported distinctly and recorded when connection establishment failed.
+                if isinstance(exc, AcquisitionPaused) or (
+                        control is not None and not control.requested):
+                    if transport is not None:
+                        release()
+                    continue
                 if isinstance(exc, ChannelLockError):
                     notify(None, (), False, coordination_error=exc)
                 elif transport is None:
+                    if control is not None:
+                        control.mark_offline(exc)
                     now = datetime.now(timezone.utc).isoformat()
                     failure_outcome = ("connection_error" if isinstance(exc, OSError)
                                        else "configuration_error")
@@ -369,7 +426,9 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     break
                 wait = min(backoff, 60.0)
                 backoff = min(backoff * 2, 60.0)
-                if stop_event:
+                if control is not None:
+                    control.wait(wait, stop_event)
+                elif stop_event:
                     stop_event.wait(wait)
                 else:
                     time.sleep(wait)

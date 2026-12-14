@@ -1005,7 +1005,9 @@ class EvidenceQueries:
 
     def latest(self, device_id):
         with self.connect() as db:
-            cycle = db.execute("""SELECT * FROM cycles WHERE device_id=? AND completed_at IS NOT NULL
+            cycle = db.execute("""SELECT * FROM cycles WHERE device_id=?
+                                  AND completed_at IS NOT NULL
+                                  AND communication_outcome != 'paused'
                                   ORDER BY started_at DESC,
                                   cycle_id DESC LIMIT 1""", (device_id,)).fetchone()
             if cycle is None:

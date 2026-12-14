@@ -1,5 +1,6 @@
-import {version, registry, latest, diagnostic, catalogue} from "./api.js";
-import {renderMeasurements} from "./measurements.js";
+import {version, registry, latest, diagnostic, catalogue,
+  acquisitionState, setAcquisition} from "./api.js";
+import {renderMeasurements, setAcBarsPaused} from "./measurements.js";
 import {renderQuadrant, quadrantSummary} from "./quadrant.js";
 import {refreshHistory, resetHistory, setupHistory, state as historyState} from "./history.js";
 import {setupDrawers, updateContext, setDeviceNames} from "./drawers.js";
@@ -18,6 +19,9 @@ let refreshBusy = false, refreshQueued = false, lastRefreshStarted = 0;
 let lastSocketMessageAt = 0;
 let statusCache = {id: null, at: 0, value: null};
 const chipStatusAt = new Map();
+let acquisition = null;
+let acquisitionPollTimer = null;
+let acquisitionPollUntil = 0;
 async function refreshRegistry() {
   const result = await registry();
   for (const device of result.devices) devices.set(device.id, device);
@@ -27,7 +31,12 @@ async function refreshRegistry() {
 function current(id, token) { return selected === id && generation === token; }
 function workerLabel(device, status) {
   if (!device?.enabled) return "Disabled";
+  const actual = status?.acquisition?.actual;
+  if (actual === "paused") return "Paused";
+  if (actual === "pausing") return "Pausing…";
   if (!status?.worker_running) return "Not acquiring";
+  if (actual === "resuming") return "Resuming…";
+  if (actual === "offline") return "Offline";
   if (status.last_communication_failure?.request_started_at > (status.last_success_at || ""))
     return "Communication error";
   return status.fresh ? "Online" : status.has_history ? "Stale" : "Waiting";
@@ -40,6 +49,94 @@ function setChip(id, status) {
   chip.title = `${device.name} · ${workerLabel(device, status)} · ` +
     `last success ${status?.last_success_at || "never"} · ` +
     `last failure ${status?.last_communication_failure?.error || "none"}`;
+}
+function acquisitionLabel(actual) {
+  return {online: "Online", paused: "Paused", pausing: "Pausing…",
+          resuming: "Resuming…", offline: "Offline"}[actual] || "Unknown";
+}
+function clearAcquisitionPoll() {
+  if (acquisitionPollTimer !== null) {
+    clearInterval(acquisitionPollTimer);
+    acquisitionPollTimer = null;
+  }
+}
+function renderAcquisition(value) {
+  acquisition = value || null;
+  const actual = value?.actual || "unknown";
+  const button = document.getElementById("acquisition-toggle");
+  const note = document.getElementById("acquisition-note");
+  if (!button) return;
+  button.dataset.state = actual;
+  button.disabled = actual === "pausing" || actual === "resuming";
+  button.textContent = actual === "paused" ? "▶ Resume" :
+    actual === "pausing" ? "Pausing…" :
+    actual === "resuming" ? "Resuming…" : "Ⅱ Pause";
+  button.setAttribute("aria-label",
+    actual === "paused" ? "Resume acquisition for the selected device" :
+    "Pause acquisition for the selected device");
+  button.title = actual === "paused"
+    ? "Resume read-only acquisition for the selected device; no inverter setting is changed"
+    : "Pause read-only acquisition for the selected device; no inverter setting is changed";
+  if (note) note.hidden = actual !== "paused";
+  text("acquisition-state", acquisitionLabel(actual));
+  if (actual === "paused" || actual === "pausing") {
+    text("device-state", acquisitionLabel(actual));
+    setAcBarsPaused(true);
+  } else if (actual === "resuming") {
+    text("device-state", "Resuming…");
+    setAcBarsPaused(false);
+  } else if (actual === "offline") {
+    text("device-state", "Offline");
+    setAcBarsPaused(false);
+  } else {
+    setAcBarsPaused(false);
+  }
+  if (selected && lastStatus) setChip(selected, {...lastStatus, acquisition: value});
+  if (actual === "pausing" || actual === "resuming") startAcquisitionPoll();
+}
+function startAcquisitionPoll() {
+  if (!selected) return;
+  if (acquisitionPollTimer !== null) return;
+  acquisitionPollUntil = Date.now() + 30000;
+  acquisitionPollTimer = setInterval(async () => {
+    if (!selected) { clearAcquisitionPoll(); return; }
+    try {
+      const state = await acquisitionState(selected);
+      renderAcquisition(state);
+      if (["paused", "online", "offline"].includes(state.actual)) {
+        clearAcquisitionPoll();
+        return;
+      }
+    } catch (error) {
+      clearAcquisitionPoll();
+      text("strip-state", `Acquisition state unavailable · ${error.message}`);
+      return;
+    }
+    if (Date.now() > acquisitionPollUntil) {
+      clearAcquisitionPoll();
+      text("strip-state",
+        "Acquisition transition did not settle; see Diagnostics for the recorded state.");
+      const button = document.getElementById("acquisition-toggle");
+      if (button) button.disabled = false;
+    }
+  }, 500);
+}
+async function toggleAcquisition() {
+  if (!selected || !acquisition) return;
+  const action = acquisition.actual === "paused" ? "resume" : "pause";
+  const button = document.getElementById("acquisition-toggle");
+  if (button) button.disabled = true;
+  text("strip-state", action === "pause" ? "Pausing acquisition…" : "Resuming acquisition…");
+  try {
+    const state = await setAcquisition(selected, action);
+    text("strip-state", "");
+    renderAcquisition(state);
+    startAcquisitionPoll();
+  } catch (error) {
+    text("strip-state", `Acquisition control failed · ${error.message}`);
+    const current = document.getElementById("acquisition-toggle");
+    if (current) current.disabled = false;
+  }
 }
 async function currentStatus(id, force = false) {
   const now = Date.now();
@@ -94,7 +191,15 @@ async function refresh(id = selected, token = generation, options = {}) {
         status.has_history ? "No fresh response" : "No history");
     document.getElementById("device-state").title = workerLabel(device, status) +
       ` · ${status.last_communication_failure?.error || "no recorded failure"}`;
-    text("acquisition-state", status.worker_running ? "Running" : "Not running");
+    renderAcquisition(status.acquisition || {
+      actual: status.worker_running ? (status.fresh ? "online" : "offline") : "paused",
+      requested: status.worker_running,
+    });
+    if (!status.worker_running && acquisition?.actual !== "paused" &&
+        acquisition?.actual !== "pausing") {
+      text("acquisition-state", "Not running");
+      text("device-state", "Not acquiring");
+    }
     const qualityLabel = !cycle ? "No sample" :
       !data.measurements.length ? "No measurements" :
       data.measurements.some(m => m.semantic_status !== "validated" ||
@@ -116,7 +221,8 @@ async function refresh(id = selected, token = generation, options = {}) {
       .reduce((a, v) => a + v, 0).toFixed(1) + " ms");
     document.getElementById("latency").title =
       "Sum of communication latencies for the latest stored cycle; not wall-clock cycle duration";
-    text("diag-summary", freshNow ? "Fresh" : status.has_history ? "Outdated" : "No data");
+    text("diag-summary", acquisition?.actual === "paused" ? "Paused" :
+      freshNow ? "Fresh" : status.has_history ? "Outdated" : "No data");
     text("raw-summary", `${data.blocks.reduce((n, b) => n + (b.raw_words?.length || 0), 0)} words`);
     text("footer-cycle", cycle ? `${device?.name || id} · ${
       cycle.communication_outcome === "success" ? "Received" : cycle.communication_outcome}` :
@@ -124,7 +230,9 @@ async function refresh(id = selected, token = generation, options = {}) {
     updateContext(device, cycle?.cycle_id);
     refreshMeterSummary(id).catch(() => {});
     if (!historyState.paused && historyState.follow &&
-        !isPanelCollapsed("history") && document.visibilityState === "visible")
+        !isPanelCollapsed("history") && document.visibilityState === "visible" &&
+        (acquisition?.actual !== "paused" && acquisition?.actual !== "pausing" ||
+         !historyState.samples?.length))
       await refreshHistory();
   } finally {
     refreshBusy = false;
@@ -156,6 +264,9 @@ async function select(id) {
   historyState.pollInterval = devices.get(id)?.poll_interval || 1;
   statusCache = {id: null, at: 0, value: null};
   chipStatusAt.delete(id);
+  clearAcquisitionPoll();
+  acquisition = devices.get(id)?.acquisition || null;
+  renderAcquisition(acquisition);
   await refresh(id, token, {force: true, forceStatus: true});
 }
 function connect() {
@@ -217,6 +328,7 @@ async function init() {
         quadrant: quadrantSummary(snapshot)});
     });
   document.getElementById("device-select").addEventListener("change", event => select(event.target.value).catch(showError));
+  document.getElementById("acquisition-toggle").addEventListener("click", toggleAcquisition);
   const result = await registry();
   lastRegistryRefresh = Date.now();
   setDeviceNames(result.devices);

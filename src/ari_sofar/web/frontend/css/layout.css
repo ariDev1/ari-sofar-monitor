@@ -43,6 +43,13 @@
 .device-chips { display: flex; gap: 5px; flex-wrap: wrap; }
 .device-chips button { padding: 5px 8px; font-family: var(--mono); font-size: .64rem; }
 .device-chips button.active { border-color: var(--accent); }
+.acquisition-toggle { min-height: 28px; padding: 4px 10px; white-space: nowrap; font: 700 .62rem var(--mono); letter-spacing: .02em; }
+.acquisition-toggle[data-state=online] { border-color: var(--good); color: var(--text); }
+.acquisition-toggle[data-state=paused], .acquisition-toggle[data-state=pausing] { border-color: var(--warning); color: var(--warning); background: var(--warn-soft); }
+.acquisition-toggle[data-state=resuming] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.acquisition-toggle[data-state=offline] { border-color: var(--danger); color: var(--danger); background: var(--danger-soft); }
+.acquisition-toggle:disabled { opacity: .62; cursor: wait; }
+.acquisition-note { color: var(--warning); font: .60rem/1.4 var(--mono); }
 .device-configuration-error { padding: 5px 7px; color: var(--danger); border: 1px solid var(--danger); font: .56rem var(--mono); }
 #device-state, #quality-state { white-space: normal; overflow-wrap: anywhere; font-size: var(--text-status); text-transform: none; letter-spacing: 0; }
 .strip-state { margin-left: auto; }

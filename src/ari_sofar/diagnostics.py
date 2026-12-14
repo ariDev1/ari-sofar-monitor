@@ -12,6 +12,7 @@ Raw words are persisted before decoding.  Multi-field blocks are stored as one
 offset, scale, unit, source and semantic status.  Existing inverter-origin
 measurements are never replaced by these diagnostic values.
 """
+from .acquisition_control import AcquisitionPaused
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -370,6 +371,8 @@ def diagnostic_block_read(device, transport, store, snapshot_id, block,
         start = time.monotonic()
         try:
             words = tuple(transport.read_holding_registers(block.address, block.count))
+        except AcquisitionPaused:
+            raise
         except Exception as exc:
             result = BlockResult(
                 block.name, block.address, block.count, requested,

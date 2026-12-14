@@ -3,6 +3,7 @@
 Never called by an HTTP request or a browser. Each response is committed before
 decoding. Optional addresses require a successful capability-mask response.
 """
+from .acquisition_control import AcquisitionPaused
 from datetime import datetime, timezone
 from dataclasses import replace
 import time
@@ -127,6 +128,8 @@ def auxiliary_read(device, transport, definition, store, snapshot_id):
         try:
             words = tuple(transport.read_holding_registers(definition.address,
                                                            definition.count))
+        except AcquisitionPaused:
+            raise
         except Exception as exc:
             block = BlockResult(definition.id, definition.address, definition.count,
                                 requested, datetime.now(timezone.utc),
