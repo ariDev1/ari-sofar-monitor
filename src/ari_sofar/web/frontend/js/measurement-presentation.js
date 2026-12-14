@@ -1,0 +1,417 @@
+// Centralized measurement origin and qualification presentation.
+//
+// Quantity identity is still visualised only through color-semantics.js. This
+// module adds two independent, restrained annotations:
+//   origin:      directly reported vs calculated by ARI SOFAR Monitor
+//   qualification: diagnostic/unvalidated source, explicit estimate, unavailable
+// It never calculates or changes a measurement value and never infers origin
+// from display labels or numerical values; it consumes authoritative backend /
+// stored evidence metadata only.
+
+export const INDICATOR_SYMBOL = Object.freeze({
+  calculated: "*",
+  qualified: "†",
+  estimated: "≈",
+  unavailable: "—",
+});
+
+export const INDICATOR_LEGEND = Object.freeze([
+  Object.freeze({symbol: INDICATOR_SYMBOL.calculated,
+    label: "Calculated by ARI SOFAR Monitor"}),
+  Object.freeze({symbol: INDICATOR_SYMBOL.qualified,
+    label: "Diagnostic or unvalidated source"}),
+  Object.freeze({symbol: INDICATOR_SYMBOL.estimated,
+    label: "Estimated from an explicit assumption"}),
+  Object.freeze({symbol: INDICATOR_SYMBOL.unavailable,
+    label: "Unavailable measurement"}),
+]);
+
+const UNVALIDATED_STATUSES = new Set([
+  "candidate", "documented_unverified", "unvalidated", "unverified",
+  "legacy_unknown", "documented_candidate",
+]);
+
+export function isCalculatedMeasurement(measurement) {
+  if (!measurement || typeof measurement !== "object") return false;
+  if (measurement.calculated === true) return true;
+  if (measurement.semantic_status === "calculated") return true;
+  if (measurement.calculation_origin === "calculated") return true;
+  if (measurement.derivation && typeof measurement.derivation === "object" &&
+      (measurement.derivation.formula || measurement.derivation.sources))
+    return true;
+  // Backend derived objects carry explicit source identities and no stored
+  // measurement id when presented directly (e.g. quadrant readouts).
+  if (Array.isArray(measurement.sources) && measurement.sources.length > 0 &&
+      measurement.source !== "diagnostic" && measurement.measurement_id == null &&
+      measurement.calculated !== false)
+    return true;
+  return false;
+}
+
+export function qualificationKind(measurement) {
+  if (!measurement || typeof measurement !== "object") return null;
+  if (measurement.source === "diagnostic" ||
+      measurement.diagnostic_kind === "diagnostic") return "diagnostic";
+  if (measurement.diagnostic_display === true ||
+      measurement.basis === "diagnostic_mask_unsupported_phase_active_power")
+    return "diagnostic";
+  if (measurement.diagnostic_only === true ||
+      measurement.not_calculation_eligible === true) return "diagnostic";
+  if (measurement.capability_status === "unknown") return "capability_unknown";
+  if (typeof measurement.semantic_status === "string" &&
+      UNVALIDATED_STATUSES.has(measurement.semantic_status)) return "unvalidated";
+  if (typeof measurement.validation_status === "string" &&
+      UNVALIDATED_STATUSES.has(measurement.validation_status)) return "unvalidated";
+  return null;
+}
+
+export function isQualifiedMeasurement(measurement) {
+  return Boolean(qualificationKind(measurement));
+}
+
+export function isEstimatedMeasurement(measurement) {
+  if (!measurement || typeof measurement !== "object") return false;
+  return measurement.estimated === true ||
+    measurement.estimated_quantity === true ||
+    measurement.estimation != null ||
+    measurement.validation_status === "estimated";
+}
+
+export function isUnavailableMeasurement(measurement, {valueText} = {}) {
+  if (valueText === "—") return true;
+  if (!measurement) return true;
+  if (measurement.unavailable === true) return true;
+  if (measurement.value === null || measurement.value === undefined) return true;
+  if (typeof measurement.value === "number" && !Number.isFinite(measurement.value))
+    return true;
+  if (measurement.capability_status === "unsupported" &&
+      !measurement.diagnostic_display && !measurement.diagnostic_only)
+    return true;
+  return false;
+}
+
+const hexAddress = value => value == null ? null :
+  `0x${Number(value).toString(16).toUpperCase().padStart(4, "0")}`;
+
+function lookupSource(source, lookup) {
+  if (!source || typeof source !== "object" || !lookup) return null;
+  if (lookup instanceof Map)
+    return lookup.get(source.measurement_id) ||
+      (source.name ? lookup.get(source.name) : null) || null;
+  if (typeof lookup === "object")
+    return lookup[source.measurement_id] || (source.name ? lookup[source.name] : null) || null;
+  return null;
+}
+
+export function formatSourceMeasurement(source, lookup) {
+  if (source === null || source === undefined) return "—";
+  if (typeof source === "string" || typeof source === "number") return String(source);
+  const resolved = lookupSource(source, lookup);
+  const name = source.name || resolved?.name || source.channel;
+  const address = source.raw_address ?? resolved?.raw_address ??
+    source.register ?? resolved?.register;
+  const at = source.response_received_at || source.observed_at ||
+    resolved?.response_received_at || resolved?.observed_at;
+  const value = source.value ?? resolved?.value;
+  const unit = source.unit ?? resolved?.unit ?? "";
+  const pieces = [];
+  if (name) pieces.push(name);
+  else if (source.measurement_id != null)
+    pieces.push(`measurement #${source.measurement_id}`);
+  else if (source.block_id != null) pieces.push(`block #${source.block_id}`);
+  if (address != null) pieces.push(hexAddress(address));
+  if (at) pieces.push(at);
+  if (value != null && Number.isFinite(Number(value)) && name)
+    pieces.push(`value ${value}${unit ? ` ${unit}` : ""}`);
+  if (source.measurement_id != null && !name)
+    pieces.push(`id ${source.measurement_id}`);
+  return pieces.join(" · ") || JSON.stringify(source);
+}
+
+export function calculationSources(measurement) {
+  if (!measurement || typeof measurement !== "object") return [];
+  if (Array.isArray(measurement.sources)) return measurement.sources;
+  if (Array.isArray(measurement.derivation?.sources))
+    return measurement.derivation.sources;
+  return [];
+}
+
+export function calculationFormula(measurement) {
+  return measurement?.formula || measurement?.derivation?.formula || null;
+}
+
+export function calculationAssumption(measurement) {
+  return measurement?.assumption || measurement?.derivation?.assumption || null;
+}
+
+export function calculationSourceLocation(measurement) {
+  return measurement?.source_location ||
+    measurement?.derivation?.source_location || null;
+}
+
+export function calculationEligibility(measurement) {
+  if (!measurement || typeof measurement !== "object") return null;
+  if (measurement.calculation_eligibility)
+    return measurement.calculation_eligibility;
+  if (measurement.derivation?.calculation_eligibility)
+    return measurement.derivation.calculation_eligibility;
+  if (measurement.not_calculation_eligible || measurement.diagnostic_only ||
+      measurement.derivation?.not_calculation_eligible ||
+      measurement.derivation?.diagnostic_only)
+    return "not_calculation_eligible";
+  return null;
+}
+
+const ELIGIBILITY_TEXT = Object.freeze({
+  calculation_eligible: "eligible calculation from co-located stored inputs",
+  not_calculation_eligible:
+    "diagnostic only; not eligible for qualified aggregates or energy integration",
+  comparison_only_not_apparent_power:
+    "comparison/diagnostic only; not interchangeable with RMS apparent power",
+  documented_candidate_estimate_not_usable_energy:
+    "documented candidate estimate; not usable energy and not a measured register",
+});
+export function eligibilityText(measurement) {
+  const eligibility = calculationEligibility(measurement);
+  if (!eligibility) return null;
+  return ELIGIBILITY_TEXT[eligibility] || eligibility;
+}
+
+export function qualificationDescription(measurement) {
+  const kind = qualificationKind(measurement);
+  if (!kind) return "";
+  if (measurement.diagnostic_display === true ||
+      measurement.basis === "diagnostic_mask_unsupported_phase_active_power") {
+    return "Diagnostic or unvalidated reported source: capability mask declares this " +
+      "phase active-power register unsupported; value is retained for diagnostic " +
+      "and arithmetic transparency only, not independently physically validated, " +
+      "and excluded from production aggregates and energy integration";
+  }
+  if (measurement.diagnostic_only === true ||
+      measurement.not_calculation_eligible === true) {
+    return "Diagnostic calculation: depends on a diagnostically qualified active-power " +
+      "input; not calculation-eligible for qualified aggregates or energy integration";
+  }
+  if (measurement.source === "diagnostic" || measurement.diagnostic_kind === "diagnostic") {
+    return "Diagnostic stored evidence: reported by a separate diagnostic snapshot; " +
+      "semantics remain documented/unvalidated and are not calculation-eligible";
+  }
+  if (kind === "capability_unknown")
+    return "Unvalidated source: capability support cannot be established from the stored response mask";
+  if (kind === "unvalidated") {
+    const status = measurement.semantic_status || measurement.validation_status;
+    return `Unvalidated measurement source (${status}); definition/qualification remains provisional`;
+  }
+  return "";
+}
+
+export function measurementIndicator(measurement, options = {}) {
+  const unavailable = isUnavailableMeasurement(measurement, options);
+  const calculated = !unavailable && isCalculatedMeasurement(measurement);
+  const qualified = !unavailable && isQualifiedMeasurement(measurement);
+  const estimated = !unavailable && isEstimatedMeasurement(measurement);
+  const symbols = unavailable ? "" :
+    `${calculated ? INDICATOR_SYMBOL.calculated : ""}` +
+    `${qualified ? INDICATOR_SYMBOL.qualified : ""}` +
+    `${estimated ? INDICATOR_SYMBOL.estimated : ""}`;
+  const origin = calculated ? "calculated" :
+    qualified && (measurement?.source === "diagnostic" ||
+      measurement?.diagnostic_kind === "diagnostic") ? "diagnostic" :
+    "reported";
+  const originLabel = calculated ? "Calculated by ARI SOFAR Monitor" :
+    origin === "diagnostic" ? "Diagnostic stored observation" :
+    "Directly reported measurement";
+  const qualification = unavailable ? null : qualificationKind(measurement);
+  const qualificationText = unavailable ? "" : qualificationDescription(measurement);
+  const sourceLocation = calculationSourceLocation(measurement);
+  const formula = calculationFormula(measurement);
+  const assumption = calculationAssumption(measurement);
+  const eligibility = calculationEligibility(measurement);
+  const sources = calculationSources(measurement);
+  const sourceText = sources.length ?
+    sources.map(source => formatSourceMeasurement(source, options.sourceLookup)).join("; ") : "";
+  const lines = [];
+  if (unavailable) {
+    lines.push("Measurement origin: unavailable");
+    lines.push("Unavailable measurement: no usable value in this context");
+  } else {
+    lines.push(`Measurement origin: ${originLabel}`);
+    if (qualificationText) lines.push(`Qualification: ${qualificationText}`);
+    if (estimated) lines.push(
+      "Qualification: estimated quantity relying on an explicit assumption");
+  }
+  if (formula) lines.push(`Calculation formula: ${formula}`);
+  if (sourceLocation) lines.push(`Source location: ${sourceLocation}`);
+  if (sourceText) lines.push(`Source measurements: ${sourceText}`);
+  if (assumption) lines.push(`Assumption: ${assumption}`);
+  if (eligibility) lines.push(`Calculation eligibility: ${
+    ELIGIBILITY_TEXT[eligibility] || eligibility}`);
+  const eligibilityLabel = eligibility ?
+    (ELIGIBILITY_TEXT[eligibility] || eligibility) : null;
+  if (measurement?.p_exceeds_s)
+    lines.push("Invalid/inconsistent calculation: P magnitude exceeds U·I; N withheld, not clamped");
+  if (measurement?.outside_expected_range)
+    lines.push("Inconsistent calculation: |PF| > 1 is preserved unchanged, not clamped");
+  if (measurement?.capability_status === "unknown")
+    lines.push("Capability: unknown in the stored response mask");
+  const description = lines.join(". ") + (lines.length ? "." : "");
+  const symbolLabels = [
+    calculated ? "asterisk: calculated by ARI SOFAR Monitor" : null,
+    qualified ? "dagger: diagnostic or unvalidated measurement source" : null,
+    estimated ? "approximately equal: estimated quantity relying on an explicit assumption" : null,
+  ].filter(Boolean).join("; ");
+  const accessibleLabel = [
+    symbols ? `Indicator ${symbols}` : "",
+    symbolLabels,
+    description,
+  ].filter(Boolean).join(". ");
+  return {
+    calculated, qualified, estimated, unavailable,
+    qualification, origin, originLabel, symbols,
+    formula, assumption, sourceLocation, eligibility, eligibilityLabel,
+    sources, sourceText, description, accessibleLabel,
+  };
+}
+
+export function applyMeasurementIndicator(host, measurement, options = {}) {
+  if (!host) return null;
+  let indicator = options.indicator ||
+    [...host.children].find(child => child.classList.contains("measurement-indicator"));
+  if (!indicator) {
+    indicator = document.createElement("span");
+    indicator.className = "measurement-indicator";
+    (options.anchor || host).append(indicator);
+  }
+  const info = options.info || measurementIndicator(measurement, options);
+  const tooltip = [options.prefix, info.description,
+    options.suffix].filter(Boolean).join(options.separator || "; ");
+  const stateKey = `${info.symbols}|${info.origin}|${
+    info.qualification || ""}|${info.estimated}|${info.unavailable}`;
+  const key = info.symbols ? `${stateKey}|${tooltip}` : stateKey;
+  if (indicator.dataset.indicatorKey !== key) {
+    indicator.dataset.indicatorKey = key;
+    indicator.textContent = info.symbols;
+    indicator.classList.toggle("is-empty", !info.symbols);
+    indicator.dataset.origin = info.origin;
+    indicator.dataset.qualification = info.qualification || "";
+    indicator.dataset.indicator = info.symbols;
+    if (info.symbols) {
+      indicator.removeAttribute("aria-hidden");
+      indicator.setAttribute("tabindex", "0");
+      indicator.setAttribute("role", "note");
+      indicator.setAttribute("aria-label", [
+        info.accessibleLabel, options.suffix].filter(Boolean).join(". "));
+      indicator.title = tooltip;
+    } else {
+      indicator.setAttribute("aria-hidden", "true");
+      indicator.removeAttribute("tabindex");
+      indicator.removeAttribute("role");
+      indicator.removeAttribute("aria-label");
+      indicator.removeAttribute("title");
+    }
+  }
+  return info;
+}
+
+export function appendIndicator(parent, measurement, options = {}) {
+  if (!parent) return null;
+  return applyMeasurementIndicator(parent, measurement, options);
+}
+
+let tooltipNode = null;
+let tooltipTarget = null;
+let tooltipBound = false;
+
+function ensureTooltipNode() {
+  if (tooltipNode && tooltipNode.isConnected) return tooltipNode;
+  tooltipNode = document.createElement("div");
+  tooltipNode.id = "measurement-origin-tooltip";
+  tooltipNode.className = "measurement-origin-tooltip";
+  tooltipNode.setAttribute("role", "tooltip");
+  tooltipNode.hidden = true;
+  document.body.append(tooltipNode);
+  return tooltipNode;
+}
+
+function positionTooltip(target) {
+  const node = ensureTooltipNode();
+  const rect = target.getBoundingClientRect();
+  node.style.left = "0px";
+  node.style.top = "0px";
+  const box = node.getBoundingClientRect();
+  const width = Math.min(box.width, window.innerWidth - 16);
+  let left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+  let top = rect.bottom + 6;
+  if (top + box.height > window.innerHeight - 8)
+    top = Math.max(8, rect.top - box.height - 6);
+  node.style.left = `${Math.round(left)}px`;
+  node.style.top = `${Math.round(top)}px`;
+}
+
+function showOriginTooltip(target) {
+  if (!target) return;
+  const text = target.title || target.dataset.tooltip || "";
+  if (!text) return;
+  const node = ensureTooltipNode();
+  node.textContent = text.replace(/;\s+/g, "\n");
+  node.hidden = false;
+  tooltipTarget = target;
+  target.setAttribute("aria-describedby", node.id);
+  positionTooltip(target);
+}
+
+function hideOriginTooltip(target = null) {
+  if (!tooltipTarget) return;
+  if (target && target !== tooltipTarget) return;
+  tooltipTarget.removeAttribute("aria-describedby");
+  tooltipTarget = null;
+  if (tooltipNode) tooltipNode.hidden = true;
+}
+
+function bindOriginTooltip() {
+  if (tooltipBound) return;
+  tooltipBound = true;
+  document.addEventListener("mouseover", event => {
+    const target = event.target.closest?.(".measurement-indicator:not(.is-empty)");
+    if (target) showOriginTooltip(target);
+  });
+  document.addEventListener("mouseout", event => {
+    const target = event.target.closest?.(".measurement-indicator:not(.is-empty)");
+    if (target && !target.contains(event.relatedTarget)) hideOriginTooltip(target);
+  });
+  document.addEventListener("focusin", event => {
+    const target = event.target.closest?.(".measurement-indicator:not(.is-empty)");
+    if (target) showOriginTooltip(target);
+  });
+  document.addEventListener("focusout", event => {
+    const target = event.target.closest?.(".measurement-indicator:not(.is-empty)");
+    if (target) hideOriginTooltip(target);
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && tooltipTarget) {
+      event.preventDefault();
+      event.stopPropagation();
+      hideOriginTooltip();
+    }
+  });
+  window.addEventListener("scroll", () => hideOriginTooltip(), true);
+  window.addEventListener("resize", () => hideOriginTooltip());
+}
+
+export function setupMeasurementPresentation() {
+  bindOriginTooltip();
+  const legend = document.getElementById("measurement-indicator-legend");
+  if (legend && !legend.childElementCount) {
+    legend.setAttribute("aria-label", "Measurement indicator legend");
+    for (const item of INDICATOR_LEGEND) {
+      const entry = document.createElement("span");
+      entry.className = "measurement-legend-item";
+      const symbol = document.createElement("b");
+      symbol.className = "measurement-legend-symbol";
+      symbol.textContent = item.symbol;
+      symbol.setAttribute("aria-hidden", "true");
+      entry.append(symbol, document.createTextNode(` ${item.label}`));
+      legend.append(entry);
+    }
+  }
+}

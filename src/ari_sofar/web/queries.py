@@ -9,7 +9,10 @@ import sqlite3
 from ari_sofar.diagnostics import (BLOCK_INTERPRETATIONS, MASK_DEFINITIONS,
                                    PLAN_BY_NAME, interpret_battery_total_power,
                                    supported_block_runs)
-from ari_sofar.calculations import (apparent_power_va, non_active_power_var,
+from ari_sofar.calculations import (FORMULA_APPARENT_POWER,
+                                    FORMULA_NON_ACTIVE_POWER,
+                                    FORMULA_POWER_FACTOR,
+                                    apparent_power_va, non_active_power_var,
                                     phase_power_sum, pq_vector_magnitude,
                                     pv_interface_total_power,
                                     signed_power_factor, integrate_signed_energy,
@@ -104,6 +107,10 @@ def derived(measurements):
     def sources(*names):
         return [{"measurement_id": evidence[name]["measurement_id"],
                  "block_id": evidence[name]["block_id"],
+                 "name": name,
+                 "raw_address": evidence[name].get("raw_address"),
+                 "value": evidence[name].get("value"),
+                 "unit": evidence[name].get("unit"),
                  "response_received_at": evidence[name]["response_received_at"]}
                 for name in names]
     out = {}
@@ -121,6 +128,9 @@ def derived(measurements):
                                       voltage_location=f"inverter {phase}",
                                       current_location=f"inverter {phase}")
                 out[f"inverter_apparent_power_{phase}"] = {"value": s, "unit": "VA",
+                    "formula": FORMULA_APPARENT_POWER,
+                    "source_location": f"inverter AC {phase} (co-located U/I)",
+                    "calculation_eligibility": "calculation_eligible",
                     "assumption": "Inverter AC voltage and inverter current are co-located",
                     "sources": sources(f"ac_voltage_{phase}", f"inverter_current_{phase}")}
                 diagnostic = evidence.get(f"inverter_active_power_{phase}")
@@ -137,6 +147,9 @@ def derived(measurements):
                         "not_calculation_eligible": True,
                         "capability_status": "unsupported",
                         "basis": "diagnostic_mask_unsupported_phase_active_power",
+                        "formula": FORMULA_POWER_FACTOR,
+                        "source_location": f"inverter AC {phase} (co-located U/I/P)",
+                        "calculation_eligibility": "not_calculation_eligible",
                         "sources": sources(f"inverter_active_power_{phase}",
                                            f"ac_voltage_{phase}",
                                            f"inverter_current_{phase}"),
@@ -156,6 +169,9 @@ def derived(measurements):
                         "not_calculation_eligible": True,
                         "capability_status": "unsupported",
                         "basis": "diagnostic_mask_unsupported_phase_active_power",
+                        "formula": FORMULA_NON_ACTIVE_POWER,
+                        "source_location": f"inverter AC {phase} (co-located U/I/P)",
+                        "calculation_eligibility": "not_calculation_eligible",
                         "sources": sources(f"inverter_active_power_{phase}",
                                            f"ac_voltage_{phase}",
                                            f"inverter_current_{phase}"),
@@ -167,6 +183,9 @@ def derived(measurements):
                     if pf is not None:
                         out[f"inverter_calculated_pf_{phase}"] = {"value": pf, "unit": "1",
                             "outside_expected_range": abs(pf) > 1,
+                            "formula": FORMULA_POWER_FACTOR,
+                            "source_location": f"inverter AC {phase} (co-located U/I/P)",
+                            "calculation_eligibility": "calculation_eligible",
                             "sources": sources(f"inverter_active_power_{phase}",
                                 f"ac_voltage_{phase}", f"inverter_current_{phase}"),
                             "assumption": "P/S from inverter-side voltage and current"}
@@ -176,6 +195,9 @@ def derived(measurements):
                                              current_location=f"inverter {phase}")
                     entry = {"value": n.value, "unit": "VA", "sign": "unresolved",
                              "p_exceeds_s": n.p_exceeds_s,
+                             "formula": FORMULA_NON_ACTIVE_POWER,
+                             "source_location": f"inverter AC {phase} (co-located U/I/P)",
+                             "calculation_eligibility": "calculation_eligible",
                              "sources": sources(f"inverter_active_power_{phase}",
                                  f"ac_voltage_{phase}", f"inverter_current_{phase}"),
                              "assumption": n.assumption}
@@ -202,6 +224,10 @@ def derived(measurements):
                 total = phase_power_sum(by_name[key] for key in keys)
                 out[f"{location}_{quantity}_phase_sum"] = {"value": total,
                     "unit": "W" if quantity == "active" else "var",
+                    "formula": ("ΣP = P_L1 + P_L2 + P_L3" if quantity == "active"
+                                else "ΣQ = Q_L1 + Q_L2 + Q_L3"),
+                    "source_location": f"{location} AC phases L1-L3 (same block)",
+                    "calculation_eligibility": "calculation_eligible",
                     "sources": sources(*keys), "assumption": "Sum of three reported phases"}
                 reported = by_name.get(f"{location}_{quantity}_power_total")
                 if (reported is not None and
@@ -210,6 +236,10 @@ def derived(measurements):
                     out[f"{location}_{quantity}_difference"] = {
                         "value": total_power_difference(total, reported),
                         "unit": "W" if quantity == "active" else "var",
+                        "formula": ("ΔP = phase sum − reported total" if quantity == "active"
+                                    else "ΔQ = phase sum − reported total"),
+                        "source_location": f"{location} AC phases L1-L3 and total (same block)",
+                        "calculation_eligibility": "calculation_eligible",
                         "sources": sources(*keys, f"{location}_{quantity}_power_total"),
                         "assumption": "Phase sum minus independently reported total"}
     # Total P/Q/S consistency: compare only same-block reported values. This
@@ -225,6 +255,9 @@ def derived(measurements):
         out["inverter_apparent_power_total_from_pq"] = {
             "value": s_from_pq, "unit": "VA",
             "quantity": "pq_vector_magnitude",
+            "formula": "S_PQ = √(P² + Q²)",
+            "source_location": "inverter AC total P/Q (same block)",
+            "calculation_eligibility": "comparison_only_not_apparent_power",
             "sources": sources("inverter_active_power_total",
                                "inverter_reactive_power_total"),
             "assumption": "sqrt(P^2+Q^2) from same-block reported totals; a P/Q "
@@ -239,6 +272,9 @@ def derived(measurements):
                 "difference_fraction": (abs(difference) / max(s_total, s_from_pq)
                                         if max(s_total, s_from_pq) > 0 else None),
                 "reported_s_zero_with_nonzero_p": s_total == 0 and p_total != 0,
+                "formula": "ΔS = reported S − √(P² + Q²)",
+                "source_location": "inverter AC total P/Q/S (same block)",
+                "calculation_eligibility": "comparison_only_not_apparent_power",
                 "sources": sources("inverter_active_power_total",
                                    "inverter_reactive_power_total",
                                    "inverter_apparent_power_total_reported"),
@@ -249,6 +285,9 @@ def derived(measurements):
             evidence["pv1_power"]["block_id"] == evidence["pv2_power"]["block_id"]):
         out["pv_interface_combined_power"] = {"value": pv_interface_total_power(
             (by_name["pv1_power"], by_name["pv2_power"])), "unit": "W",
+            "formula": "P_total = P_PV1 + P_PV2",
+            "source_location": "DC input PV1 and PV2 (same block)",
+            "calculation_eligibility": "calculation_eligible",
             "sources": sources("pv1_power", "pv2_power"),
             "assumption": "Sum of two PV-interface power channels; not solar attribution"}
     return out

@@ -565,7 +565,7 @@ def test_browser_axis_floor_hysteresis_and_missing_inputs(browser_service):
             p.value = active; q.value = reactive;
             renderQuadrant(snapshot);
             results.push({range: axis(), quadrant: value('Operating quadrant'),
-              angle: value('Power vector angle*')});
+              angle: value('Power vector angle')});
           }
           document.querySelector('#pq-scale').value = '200';
           p.value = 300; q.value = 0; renderQuadrant(snapshot);
@@ -580,7 +580,7 @@ def test_browser_axis_floor_hysteresis_and_missing_inputs(browser_service):
           renderQuadrant(snapshot);
           return {results, manual, missingP,
             missingQ: {vector: document.querySelectorAll('#pq-plot .vector').length,
-              quadrant: value('Operating quadrant'), angle: value('Power vector angle*')}};
+              quadrant: value('Operating quadrant'), angle: value('Power vector angle')}};
         }""")
         samples = result["results"]
         assert [row["quadrant"] for row in samples[:5]] == [
@@ -734,8 +734,8 @@ def test_browser_ac_matrices_and_responsive_rows(browser_service):
         assert page.locator(
             ".ac-matrix[data-location=inverter] tbody tr th").all_inner_texts() == [
                 "Voltage", "Current", "Active power", "Reactive power",
-                "Power factor", "Reported S", "Apparent S*",
-                "Nonactive N*", "Calculated PF*"]
+                "Power factor", "Reported S", "Apparent S",
+                "Nonactive N", "Calculated PF"]
         assert page.locator(
             ".ac-matrix[data-location=pcc] tbody tr th").all_inner_texts() == [
                 "Current", "Active power", "Reactive power", "Power factor",
@@ -777,9 +777,9 @@ def test_browser_ac_matrices_and_responsive_rows(browser_service):
         assert page.locator("#ac-consistency").is_hidden()
         page.locator("#ac-consistency-toggle").click()
         assert page.locator("#ac-consistency").is_visible()
-        assert page.locator("#phase-sums").get_by_text("ΣQ INV*").count() == 1
+        assert page.locator("#phase-sums").get_by_text("ΣQ INV").count() == 1
         assert page.locator("#phase-sums").get_by_text(
-            "ΣQ INV*").locator("strong").text_content() == "0 var"
+            "ΣQ INV").locator("strong").text_content() == "0 var*"
         # The disclosure and keyboard focus survive a live re-render.
         page.locator("#ac-consistency-toggle").focus()
         page.evaluate("""async () => {
@@ -810,10 +810,10 @@ def test_browser_ac_matrices_and_responsive_rows(browser_service):
         assert page.locator("#pv-measurements .phase-group").last.locator("[data-channel]").evaluate_all(
             "(rows) => rows.map(row => row.dataset.channel)") == [
                 "pv2_voltage", "pv2_current", "pv2_power"]
-        assert page.locator("#pv-measurements [data-derived=pv] .label").inner_text() == "Total DC input power*"
+        assert page.locator("#pv-measurements [data-derived=pv] .label").inner_text() == "Total DC input power"
         assert page.locator("#battery-measurements .phase-group").count() == 2
         assert page.locator("#battery-measurements [data-derived=capacity] .label").inner_text() == (
-            "Nominal capacity*")
+            "Nominal capacity")
         assert page.locator("#battery-measurements .soc-indicator").count() == 1
         assert "positive" not in (page.locator("#battery-measurements [data-derived=capacity] strong")
                                   .get_attribute("class") or "")
@@ -1001,7 +1001,7 @@ def test_quadrant_visual_states(browser_service, viewport):
                     vector: document.querySelectorAll('#pq-plot .vector').length,
                     active: document.querySelectorAll('#pq-plot .active-only').length,
                     angle: [...document.querySelectorAll('#pq-calculations span')]
-                      .find(row => row.querySelector('b')?.textContent === 'Power vector angle*')
+                      .find(row => row.querySelector('b')?.textContent === 'Power vector angle')
                       ?.querySelector('strong')?.textContent,
                     quadrant: [...document.querySelectorAll('#pq-calculations span')]
                   .find(row => row.querySelector('b')?.textContent === 'Operating quadrant')
@@ -1334,8 +1334,10 @@ def test_browser_unsupported_phase_power_is_diagnostic_and_q_stays_hidden(browse
             available: cell.dataset.valueAvailable,
             diagnostic: cell.dataset.diagnostic,
             badge: cell.querySelector('.diagnostic-badge')?.textContent,
+            indicator: cell.querySelector('.measurement-indicator')?.textContent,
             title: cell.querySelector('strong').title,
             qText: qCell?.querySelector('strong').textContent,
+            qIndicator: qCell?.querySelector('.measurement-indicator')?.textContent,
             qDiagnostic: qCell?.dataset.diagnostic
           };
         }""")
@@ -1343,8 +1345,10 @@ def test_browser_unsupported_phase_power_is_diagnostic_and_q_stays_hidden(browse
         assert result["text"] != "—"
         assert result["available"] == "true"
         assert result["diagnostic"] == "true"
-        assert result["badge"].lower() == "diag"
+        assert result["badge"] is None
+        assert result["indicator"] == "†"
         assert "DIAGNOSTIC ONLY" in result["title"]
         assert result["qText"] == "—"
+        assert result["qIndicator"] == ""
         assert result["qDiagnostic"] != "true"
         browser.close()

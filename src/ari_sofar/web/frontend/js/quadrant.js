@@ -4,6 +4,8 @@ import {byName, signed} from "./measurements.js";
 import {COLORS} from "./history-config.js";
 import {powerSignClass} from "./color-semantics.js";
 import {isPanelFocused, isPanelContentHidden} from "./workspace.js";
+import {applyMeasurementIndicator, measurementIndicator}
+  from "./measurement-presentation.js";
 
 const SVG = "http://www.w3.org/2000/svg";
 const shape = (tag, attrs, text) => {
@@ -125,18 +127,38 @@ export function renderQuadrant(snapshot) {
   const capability = id => cap?.available ?
     cap.registers?.find(r => r.measurement_id === id)?.supported ?? null : null;
   const p = map.get(`${location}_active_power_${phase}`);
+  const pStatus = capability(p?.name);
+  const pPresentation = p ? {
+    ...p,
+    capability_status: pStatus == null ? p.capability_status :
+      (pStatus ? "supported" : "unsupported"),
+    diagnostic_display: Boolean(pStatus === false &&
+      /^inverter_active_power_l[123]$/.test(p.name || "")),
+  } : null;
   const q = map.get(`${location}_reactive_power_${phase}`);
   const qStatus = capability(`${location}_reactive_power_${phase}`);
+  const qPresentation = q ? {
+    ...q,
+    capability_status: qStatus == null ? q.capability_status :
+      (qStatus ? "supported" : "unsupported"),
+  } : null;
   const validQ = Boolean(q && qStatus === true);
-  const n = location === "inverter" && phase !== "total" ?
-    snapshot?.derived?.[`inverter_non_active_power_${phase}`] : null;
+  const derived = snapshot?.derived || {};
+  const nRaw = location === "inverter" && phase !== "total" ?
+    derived[`inverter_non_active_power_${phase}`] : null;
+  const n = nRaw ? {...nRaw, calculated: true, semantic_status: "calculated"} : null;
   const sReported = phase === "total" ? map.get(`${location}_apparent_power_total_reported`) : null;
+  const sDerived = phase !== "total" && location === "inverter" ?
+    derived[`inverter_apparent_power_${phase}`] : null;
   const s = sReported && capability(sReported.name) === false ? null : phase === "total" ? sReported :
-    location === "inverter" ? snapshot?.derived?.[`inverter_apparent_power_${phase}`] : null;
-  const pf = location === "pcc" && phase !== "total" ?
-    map.get(`pcc_power_factor_${phase}`) : location === "inverter" ?
-      phase === "total" ? map.get("power_factor_total_reported") :
-        snapshot?.derived?.[`inverter_calculated_pf_${phase}`] : null;
+    sDerived ? {...sDerived, calculated: true, semantic_status: "calculated"} : null;
+  const pfReported = location === "pcc" && phase !== "total" ?
+    map.get(`pcc_power_factor_${phase}`) : location === "inverter" && phase === "total" ?
+      map.get("power_factor_total_reported") : null;
+  const pfDerived = location === "inverter" && phase !== "total" ?
+    derived[`inverter_calculated_pf_${phase}`] : null;
+  const pf = pfReported || (pfDerived ?
+    {...pfDerived, calculated: true, semantic_status: "calculated"} : null);
 
   const validPf = pf && (!pf.name || capability(pf.name) !== false) ? pf : null;
   const requested = Number(document.getElementById("pq-scale").value);
@@ -199,34 +221,64 @@ export function renderQuadrant(snapshot) {
 
   const info = document.getElementById("pq-calculations");
   info.replaceChildren();
-  const readout = (label, value, evidence, signValue) => {
+  const readout = (label, value, evidence, signValue, measurement = null) => {
     const row = document.createElement("span");
-    row.title = evidence || "";
     const title = document.createElement("b");
     title.textContent = label;
     const number = document.createElement("strong");
     number.textContent = value;
     const klass = signValue == null ? "" : powerSignClass(signValue);
     if (klass) number.classList.add(klass);
+    if (measurement) {
+      const indicatorInfo = measurementIndicator(measurement, {valueText: value});
+      const indicator = document.createElement("sup");
+      indicator.className = "measurement-indicator";
+      number.append(indicator);
+      applyMeasurementIndicator(number, measurement, {
+        indicator, info: indicatorInfo, prefix: evidence, separator: "; "});
+      row.title = [evidence, indicatorInfo.description].filter(Boolean).join("; ");
+    } else {
+      row.title = evidence || "";
+    }
     row.append(title, number);
     info.append(row);
   };
   readout("Measurement point", location === "pcc" ? "PCC" : "Inverter AC");
   readout("Phase", phase.toUpperCase());
-  readout("Active power (P)", p ? `${signed(p.value)} W` : "—", "Reported register", p?.value);
+  readout("Active power (P)", p ? `${signed(p.value)} W` : "—", "Reported register", p?.value,
+    pPresentation);
   readout("Reactive power (Q)", validQ ? `${signed(q.value)} var` : "—",
-    q ? `capability ${supportLabel(qStatus)}; original words ${JSON.stringify(q.raw_words)}` : "not acquired");
-  readout(s?.sources ? "Apparent power (S)*" : "Apparent power (S)",
+    q ? `capability ${supportLabel(qStatus)}; original words ${JSON.stringify(q.raw_words)}` : "not acquired",
+    null, qPresentation);
+  readout("Apparent power (S)",
     s ? `${s.value.toFixed(1)} VA` : "—",
-    s?.sources ? "Calculated from inverter U and I" : "Reported register when available");
-  readout("Nonactive power (N)*", n?.value != null ? `${n.value.toFixed(1)} VA` : "—",
-    n?.assumption || "No co-located inverter calculation");
-  readout(pf?.sources ? "Power factor (PF)*" : "Power factor (PF)",
+    s?.sources ? "Calculated from inverter U and I" : "Reported register when available",
+    null, s);
+  const angleMeta = p && validQ ? {
+    calculated: true, value: Math.atan2(q.value, p.value) * 180 / Math.PI,
+    formula: "angle = atan2(Q, P)",
+    source_location: `${location === "pcc" ? "Grid (PCC)" : "Inverter AC"} ${phase.toUpperCase()}`,
+    assumption: "Calculated from reported Q and P; not a measured voltage-current phase angle",
+    calculation_eligibility: "calculation_eligible",
+    sources: [pPresentation, qPresentation].filter(Boolean).map(item => ({
+      name: item.name, raw_address: item.raw_address,
+      response_received_at: item.response_received_at,
+      value: item.value, unit: item.unit})),
+    ...(pPresentation?.diagnostic_display ? {diagnostic_only: true} : {}),
+  } : null;
+  readout("Nonactive power (N)",
+    n?.value != null ? `${n.value.toFixed(1)} VA` : "—",
+    n?.assumption || "No co-located inverter calculation",
+    null, n);
+  readout("Power factor (PF)",
     validPf ? validPf.value.toFixed(3) : "—",
-    pf?.sources ? "Calculated P/S; not directly reported" : "Reported register when available");
-  readout("Power vector angle*", p && validQ && (p.value !== 0 || q.value !== 0) ?
-    `${(Math.atan2(q.value, p.value) * 180 / Math.PI).toFixed(1)}°` : "—",
-    "Calculated atan2(reported Q, reported P); not a measured voltage-current phase angle");
+    pf?.sources ? "Calculated P/S; not directly reported" : "Reported register when available",
+    null, validPf);
+  readout("Power vector angle",
+    p && validQ && (p.value !== 0 || q.value !== 0) ?
+      `${(Math.atan2(q.value, p.value) * 180 / Math.PI).toFixed(1)}°` : "—",
+    "Calculated atan2(reported Q, reported P); not a measured voltage-current phase angle",
+    null, angleMeta);
   readout("Operating quadrant", !p || !validQ ? "—" :
     p.value === 0 && q.value === 0 ? "Origin" :
     p.value === 0 ? q.value > 0 ? "+Q axis" : "−Q axis" :

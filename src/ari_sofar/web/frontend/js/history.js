@@ -4,11 +4,14 @@ import {series as querySeries, sample as querySample, cycle as queryCycle,
 import {formatValue} from "./formatting.js";
 import {powerSignClass} from "./color-semantics.js";
 import {COLORS, FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
-  isCounterGroup, diagnosticField, seriesColor} from "./history-config.js";
+  isCounterGroup, diagnosticField, seriesColor,
+  isCalculatedHistoryChannel} from "./history-config.js";
 import {isPanelCollapsed, isPanelContentHidden, isPanelFocused,
   isPanelHiddenByFocus, onPanelExpanded, onFocusChange, setPanelSummary} from "./workspace.js";
 import {rollingTrend, stepPath, linePath, monotonePath,
   counterIncrements} from "./trend.js";
+import {applyMeasurementIndicator, measurementIndicator,
+  qualificationDescription} from "./measurement-presentation.js";
 
 const SVG = "http://www.w3.org/2000/svg";
 const node = (tag, properties = {}) => {
@@ -672,7 +675,7 @@ export function renderPlot() {
     state.samples.some(s => s.capability_status === "unsupported");
   element("chart-scale").textContent = `${unit} · ${signed ? "Signed" : "Observed"} · ` +
     layersText() + (state.partial ? " · More samples available" : "") +
-    (diagnosticPower ? " · DIAGNOSTIC mask-unsupported phase P" : "") +
+    (diagnosticPower ? " · † diagnostic source (mask-unsupported phase P)" : "") +
     (state.field === "PF" && values.some(v => Math.abs(v) > 1) ?
       " · |PF| > 1 unexpected, unchanged" : "");
   const legend = element("history-legend"); legend.replaceChildren();
@@ -689,17 +692,30 @@ export function renderPlot() {
   for (const s of state.series.filter(s => state.visible.has(s.phase) || diagnostic)) {
     const segment = document.createElement("span");
     segment.style.color = seriesColor(state.group, state.field, s.phase, s.channel);
-    segment.textContent = diagnostic ? (spec?.label || s.channel) :
-      `${state.group === "pv" ? {l1: "PV1", l2: "PV2", total: "Total"}[s.phase] :
+    const baseLabel = diagnostic ? (spec?.label || s.channel) :
+      state.group === "pv" ? {l1: "PV1", l2: "PV2", total: "Total"}[s.phase] :
       state.group === "battery" ? "Battery" :
-      state.group === "internal" ? "Internal" : s.phase.toUpperCase()}${s.channel.includes("calculated") ||
-      s.channel.includes("combined") || s.channel === `inverter_apparent_power_${s.phase}` ||
-      s.channel.includes("non_active_power") ? " *" : ""}`;
+      state.group === "internal" ? "Internal" : s.phase.toUpperCase();
+    segment.textContent = baseLabel;
+    const seriesSample = (state.pages.get(s.channel) || []).find(Boolean) ||
+      state.samples.find(item => item.series_id === s.channel) || null;
+    const seriesMeta = seriesSample || (diagnostic ?
+      {source: "diagnostic", semantic_status: "documented_unverified"} :
+      {calculated: isCalculatedHistoryChannel(s.channel)});
+    const seriesInfo = measurementIndicator(seriesMeta);
+    if (seriesInfo.symbols) {
+      const seriesIndicator = document.createElement("sup");
+      seriesIndicator.className = "measurement-indicator";
+      segment.append(seriesIndicator);
+      applyMeasurementIndicator(segment, seriesMeta, {
+        indicator: seriesIndicator, info: seriesInfo});
+    }
     const unsupported = (state.pages.get(s.channel) || []).some(p =>
       p.capability_status === "unsupported");
     segment.title = `${s.channel} · ${diagnostic ? "stored diagnostic evidence" :
       s.channel.includes("candidate") ? "provisional definition" : "exact stored channel"}${unsupported ?
-        " · DIAGNOSTIC: mask-unsupported phase active power; not physically validated; excluded from energy integration" : ""}`;
+        " · † mask-unsupported phase active power; not physically validated; excluded from energy integration" : ""}${
+        seriesInfo.description ? ` · ${seriesInfo.description}` : ""}`;
     legend.append(segment);
     if (!diagnostic) {
       for (const failure of state.failures.get(s.channel)?.markers || []) {
@@ -790,6 +806,7 @@ export function renderPlot() {
         const selected = sample && state.selected &&
           identity({...sample, series_id: s.channel}) === identity(state.selected);
         const baseRadius = {l1: 2.7, l2: 3, l3: 3.5, total: 2.5}[s.phase];
+        const sampleInfo = measurementIndicator(sample || seriesMeta);
         const circle = node("circle", {cx: px, cy: py,
           r: selected ? (trendActive ? 5.5 : 5) : trendActive ? baseRadius * .62 : baseRadius,
           fill: seriesColor(state.group, state.field, s.phase, s.channel),
@@ -799,10 +816,14 @@ export function renderPlot() {
           "data-measurement-id": sample?.measurement_id || null,
           "data-evidence-id": sample?.evidence_id || null,
           "data-series": s.channel,
+          "data-origin": sampleInfo.origin,
+          "data-qualification": sampleInfo.qualification || "",
+          "data-indicator": sampleInfo.symbols,
           "data-outside-range": actualY !== py,
           "data-capability": sample?.capability_status || "unknown"});
         circle.setAttribute("aria-label", `${s.phase} ${sample ? timestamp(sample) : ""} ` +
-          `${sample ? sample.value : point.value} ${unit}${sample?.source === "diagnostic" ?
+          `${sample ? sample.value : point.value} ${unit}${sampleInfo.symbols ?
+            ` ${sampleInfo.originLabel}` : ""}${sample?.source === "diagnostic" ?
             " · stored diagnostic evidence" : ""}${counter && incrementMode ?
             " · derived increment" : ""}${actualY !== py ? " outside vertical range" : ""}`);
         if (sample) {
@@ -894,6 +915,7 @@ export async function select(item, pin = true) {
   } catch (error) {
     if (!/^404\b/.test(error.message)) throw error;
     if (generation !== state.generation || selectedId !== identity(state.selected)) return;
+    const pinnedInfo = measurementIndicator(pinned);
     const summary = element("sample-summary"); summary.replaceChildren();
     const note = document.createElement("span");
     note.textContent = "This sample is no longer retained. The configured recording " +
@@ -906,7 +928,8 @@ export async function select(item, pin = true) {
       Cycle: pinned.cycle_id,
       Channel: pinned.series_id,
       "Last known timestamp (UTC)": pinned.response_received_at,
-      "Selected value (last known)": `${pinned.value} ${pinned.unit}`,
+      "Selected value (last known)": `${pinned.value} ${pinned.unit}${pinnedInfo.symbols}`,
+      "Measurement origin": pinnedInfo.originLabel,
       Note: "Previously deleted measurements cannot be restored.",
     });
     state.selectedEvidence = null;
@@ -915,12 +938,26 @@ export async function select(item, pin = true) {
   if (generation !== state.generation || selectedId !== identity(state.selected)) return;
   const sameBlock = related.measurements.filter(m => m.block_id === pinned.block_id);
   const byName = new Map(sameBlock.map(m => [m.name, m]));
+  const sourceLookup = new Map(related.measurements.map(m => [m.measurement_id, m]));
+  const pinnedInfo = measurementIndicator(pinned, {sourceLookup});
   const summary = element("sample-summary"); summary.replaceChildren();
-  const add = (title, value, color, className = "") => {
+  const add = (title, value, color, className = "", measurement = null,
+               indicatorInfo = null) => {
     const span = document.createElement("span");
     span.textContent = `${title}: ${value}`;
     if (color) { span.style.color = color; span.classList.add("sample-marker"); }
     if (className) span.classList.add(className);
+    const info = indicatorInfo || (measurement ? measurementIndicator(measurement,
+      {sourceLookup}) : null);
+    if (info && info.symbols) {
+      const indicator = document.createElement("sup");
+      indicator.className = "measurement-indicator";
+      span.append(indicator);
+      applyMeasurementIndicator(span, measurement, {
+        indicator, info, prefix: span.textContent,
+        suffix: color ? undefined : undefined});
+      span.title = info.description;
+    }
     summary.append(span);
   };
   const domainName = state.group === "battery" ? "Battery" :
@@ -932,7 +969,9 @@ export async function select(item, pin = true) {
   add("Timestamp (UTC)", pinned.response_received_at);
   const phasePrefix = state.group === "battery" || state.group === "internal" ?
     "" : `${phaseName(pinned.phase)} `;
-  add("Measurement", `${domainName} · ${phasePrefix}${state.field}(t) · ${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`);
+  add("Measurement", `${domainName} · ${phasePrefix}${state.field}(t) · ${
+    formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`,
+    undefined, "", pinned, pinnedInfo);
   add("Channel", pinned.series_id);
   if (state.group !== "battery" && state.group !== "internal") {
     for (const phase of PHASES) {
@@ -944,7 +983,7 @@ export async function select(item, pin = true) {
       // other quantities keep their channel identity in the inspector.
       const signClass = state.field === "P" && value ? powerSignClass(value.value) : "";
       add(phaseName(phase), value ? `${formatValue(value.value, channel, value.unit)} ${value.unit}` : "—",
-        signClass ? undefined : COLORS[phase], signClass);
+        signClass ? undefined : COLORS[phase], signClass, value);
     }
   }
   const measurementPoint = state.group === "battery" ? "Battery (inverter-reported)" :
@@ -954,6 +993,16 @@ export async function select(item, pin = true) {
   const details = element("sample-details"); details.replaceChildren();
   const values = {
     "Measurement point": measurementPoint,
+    "Measurement origin": pinnedInfo.originLabel,
+    "Qualification": pinnedInfo.qualified ?
+      qualificationDescription(pinned) || pinnedInfo.qualified :
+      pinnedInfo.calculated ?
+        "None (calculated quantity without diagnostic source qualification)" :
+        "Directly reported without diagnostic qualification",
+    "Calculation formula": pinnedInfo.formula || "—",
+    "Source location": pinnedInfo.sourceLocation || "—",
+    "Calculation assumptions": pinnedInfo.assumption || "—",
+    "Calculation eligibility": pinnedInfo.eligibilityLabel || "—",
     "Measurement ID": exact.measurement_id, Device: exact.device_id, Cycle: exact.cycle_id,
     Capability: exact.capability_status || "unknown",
     "Same-cycle calculations": JSON.stringify(related.derived || {}),
@@ -961,9 +1010,10 @@ export async function select(item, pin = true) {
     Register: `0x${exact.raw_address.toString(16).toUpperCase()}`,
     "Original words": JSON.stringify(exact.raw_words),
     "Original stored value": `${exact.value} ${exact.unit}`,
-    "Selected value": `${pinned.value} ${pinned.unit}`,
+    "Selected value": `${pinned.value} ${pinned.unit}${pinnedInfo.symbols}`,
     Derivation: pinned.calculated ? JSON.stringify(pinned.derivation) : "Reported decoded measurement",
-    "Source measurements": JSON.stringify(pinned.sources || [exact.measurement_id]),
+    "Source measurements": pinnedInfo.sourceText || JSON.stringify(pinned.sources || [exact.measurement_id]),
+    "Source measurement evidence": JSON.stringify(pinned.sources || [exact.measurement_id]),
     "Request (UTC)": exact.request_started_at, "Timestamp (UTC)": exact.response_received_at,
     "Acquisition time (ms)": exact.communication_latency_ms,
     Catalogue: `${exact.catalogue_id}@${exact.catalogue_version}`,
@@ -997,20 +1047,34 @@ function renderDetails(details, values) {
 }
 function renderDiagnosticSelection(pinned) {
   const spec = specFor() || {};
+  const diagnosticMeta = {...pinned, source: "diagnostic", diagnostic_kind: "diagnostic"};
+  const pinnedInfo = measurementIndicator(diagnosticMeta);
   const summary = element("sample-summary"); summary.replaceChildren();
-  const add = (title, value) => {
+  const add = (title, value, measurement = null, info = null) => {
     const span = document.createElement("span");
     span.textContent = `${title}: ${value}`;
+    if (info && info.symbols) {
+      const indicator = document.createElement("sup");
+      indicator.className = "measurement-indicator";
+      span.append(indicator);
+      applyMeasurementIndicator(span, measurement, {
+        indicator, info, prefix: span.textContent});
+      span.title = info.description;
+    }
     summary.append(span);
   };
   const unresolved = spec.unit === "unresolved";
   add("Timestamp (UTC)", pinned.observed_at);
   add("Measurement", `${spec.label || state.field} · ` +
-    `${unresolved ? `raw ${pinned.value}` : `${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`}`);
+    `${unresolved ? `raw ${pinned.value}` : `${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`}`,
+    diagnosticMeta, pinnedInfo);
   add("Channel", `${spec.kind}`);
   if (unresolved) add("Unit", "unresolved · raw value");
   const details = element("sample-details"); details.replaceChildren();
   renderDetails(details, {
+    "Measurement origin": pinnedInfo.originLabel,
+    "Qualification": qualificationDescription(diagnosticMeta),
+    "Calculation eligibility": "not calculation-eligible (diagnostic stored evidence)",
     "Source kind": spec.kind, Field: spec.field, Device: state.deviceId,
     "Timestamp (UTC)": pinned.observed_at,
     Value: pinned.value, Unit: pinned.unit || spec.unit,

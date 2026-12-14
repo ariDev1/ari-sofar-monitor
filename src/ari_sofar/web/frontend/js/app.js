@@ -9,6 +9,7 @@ import {refreshMeterSummary} from "./meter.js";
 import {renderInternal, setupInternal} from "./internal.js";
 import {setupWorkspace, updateSummaries, isPanelContentHidden, isFocusMode,
   onPanelExpanded, onFocusChange} from "./workspace.js";
+import {setupMeasurementPresentation} from "./measurement-presentation.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
 let selected = null, generation = 0, socket = null, snapshot = null;
@@ -328,6 +329,7 @@ function showError(error) {
   console.error(error);
 }
 async function init() {
+  setupMeasurementPresentation();
   setupWorkspace();
   setupDrawers();
   setupStorage();

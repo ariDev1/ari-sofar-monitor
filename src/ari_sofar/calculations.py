@@ -6,6 +6,13 @@ import math
 from typing import Iterable
 
 
+# Authoritative formula labels for presentation/tooltip transparency. These
+# name the calculations implemented below; they never alter results.
+FORMULA_APPARENT_POWER = "S = U_RMS × I_RMS"
+FORMULA_POWER_FACTOR = "PF = P / S"
+FORMULA_NON_ACTIVE_POWER = "N = √(S² − P²)"
+
+
 def phase_power_sum(phase_powers_w: Iterable[float]) -> float:
     """Sum supplied phase active powers without reconciling against a total."""
     return sum(phase_powers_w)

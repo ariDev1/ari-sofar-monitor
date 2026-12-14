@@ -117,22 +117,41 @@ def test_browser_diagnostic_labor_phase_power(diagnostic_service):
         l2 = page.locator("td[data-channel=inverter_active_power_l2]")
         l3 = page.locator("td[data-channel=inverter_active_power_l3]")
         assert l1.get_attribute("data-diagnostic") == "true"
-        assert "30" in l1.inner_text()
-        assert "diag" in l1.inner_text().lower()
-        assert "10" in l2.inner_text() and "diag" in l2.inner_text().lower()
-        assert "-10" in l3.inner_text() and "diag" in l3.inner_text().lower()
+        assert "30" in l1.inner_text() and "†" in l1.inner_text()
+        assert "10" in l2.inner_text() and "†" in l2.inner_text()
+        assert "-10" in l3.inner_text() and "†" in l3.inner_text()
+        assert page.locator(".diagnostic-badge").count() == 0
+        assert l1.locator(".measurement-indicator").get_attribute("tabindex") == "0"
+        assert l1.locator(".measurement-indicator").get_attribute("aria-label").find(
+            "Diagnostic") >= 0
+        # Diagnostic active power keeps the ordinary positive/negative sign
+        # colours and its ordinary quantity bar colours.
+        assert l1.locator("strong").evaluate("e => getComputedStyle(e).color") == \
+            "rgb(255, 83, 72)"
+        assert l3.locator("strong").evaluate("e => getComputedStyle(e).color") == \
+            "rgb(43, 255, 136)"
 
         pf = page.locator("td[data-channel=inverter_calculated_pf_l1]")
         n = page.locator("td[data-channel=inverter_non_active_power_l1]")
         assert pf.get_attribute("data-diagnostic") == "true"
         assert n.get_attribute("data-diagnostic") == "true"
-        assert "diag" in pf.inner_text().lower()
-        assert "diag" in n.inner_text().lower()
+        assert "*†" in pf.locator(".measurement-indicator").inner_text()
+        assert "*†" in n.locator(".measurement-indicator").inner_text()
+        assert "PF = P / S" in pf.locator("strong").get_attribute("title")
+        assert "N = √(S² − P²)" in n.locator("strong").get_attribute("title")
+        assert pf.locator("strong").evaluate("e => getComputedStyle(e).color") == \
+            "rgb(217, 255, 230)"
+        assert n.locator("strong").evaluate("e => getComputedStyle(e).color") == \
+            "rgb(217, 255, 230)"
+        pf_level = pf.locator(".meter-level.pos").evaluate(
+            "e => getComputedStyle(e).backgroundColor")
+        assert pf_level == "rgb(178, 199, 185)"
 
         # A mask-unsupported reactive register must remain hidden.
         q = page.locator("td[data-channel=inverter_reactive_power_l1]")
         assert "—" in q.inner_text()
         assert q.get_attribute("data-diagnostic") != "true"
+        assert q.locator(".measurement-indicator").inner_text() == ""
 
         energy_api = page.evaluate("""async id => {
           const end = new Date(), start = new Date(end.getTime() - 300000);
@@ -147,7 +166,9 @@ def test_browser_diagnostic_labor_phase_power(diagnostic_service):
 
         page.locator("#history-fields button[data-field=P]").click()
         page.locator("#history-plot circle").first.wait_for(timeout=8000)
-        assert "DIAGNOSTIC" in page.locator("#chart-scale").inner_text()
+        scale = page.locator("#chart-scale").inner_text()
+        assert "†" in scale and "diagnostic source" in scale
+        assert "DIAGNOSTIC" not in scale
         # Diagnostic phase power keeps a visible dashed marking in the step trace.
         assert page.locator(".history-signal-trace[data-diagnostic=true]").count() > 0
         page.locator("#energy-summary table").wait_for(timeout=8000)

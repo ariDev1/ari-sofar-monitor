@@ -56,12 +56,13 @@
       <button id="ac-help" class="context-help" type="button"
               aria-label="About calculated and reported values"
               aria-describedby="ac-help-text"
-              title="Asterisked values are calculated from stored measurements; reported totals are independent.">ⓘ</button>
-      <span id="ac-help-text" class="sr-only">Asterisked values are calculated from available stored measurements. Reported totals are independently reported and are not phase sums. Unavailable or unsupported values are not shown as zero.</span>
+              title="Measurement indicators: * calculated by ARI SOFAR Monitor; † diagnostic or unvalidated source; ≈ estimated from an explicit assumption; — unavailable. Reported totals are independent.">ⓘ</button>
+      <span id="ac-help-text" class="sr-only">Measurement indicators: asterisk means calculated by ARI SOFAR Monitor; dagger means diagnostic or unvalidated measurement source; approximately-equal means an estimated quantity relying on an explicit assumption; em dash means unavailable. Reported totals are independently reported and are not phase sums. Unavailable or unsupported values are not shown as zero.</span>
       <button id="ac-consistency-toggle" class="ac-toggle" type="button"
               aria-expanded="false" aria-controls="ac-consistency"
               title="Phase sums and differences; reported totals are independent">Σ / Δ</button>
     </div>
+    <div id="measurement-indicator-legend" class="measurement-indicator-legend" role="note"></div>
     <div id="ac-matrices" class="ac-matrices"></div>
     <div id="ac-consistency" class="ac-consistency" hidden>
       <div id="phase-sums" class="derived-values" aria-label="Calculated phase-sum comparisons"></div>
@@ -168,8 +169,8 @@
       </div>
     </article>
   </section>
-  <footer class="footer"><strong>ARI SOFAR Monitor</strong><span id="footer-cycle">No acquisition history</span><button type="button" id="calculated-help" class="context-help" aria-label="About asterisked measurements" aria-describedby="calculated-help-text" title="Asterisked values are calculated from available stored measurements.">ⓘ</button>
-<span id="calculated-help-text" class="sr-only">Asterisked measurements are calculated from available stored measurements. Reported measurements remain independent; missing values are never shown as zero.</span><span class="workspace-controls" role="group" aria-label="Workspace panels"><button type="button" id="workspace-expand" title="Expand every workspace panel">Expand all</button><button type="button" id="workspace-collapse" title="Collapse every workspace panel">Collapse all</button><button type="button" id="workspace-reset" title="Restore the default expanded workspace">Reset layout</button></span><span title="Modbus function code 03; no configuration or control requests">Read-only</span><button type="button" data-open="catalogue">Register catalogue</button><button type="button" data-open="device">Device details</button></footer>
+  <footer class="footer"><strong>ARI SOFAR Monitor</strong><span id="footer-cycle">No acquisition history</span><button type="button" id="calculated-help" class="context-help" aria-label="About measurement origin and qualification indicators" aria-describedby="calculated-help-text" title="Measurement indicators: * calculated by ARI SOFAR Monitor; † diagnostic or unvalidated source; ≈ estimated from an explicit assumption; — unavailable.">ⓘ</button>
+<span id="calculated-help-text" class="sr-only">Measurement indicators: * calculated by ARI SOFAR Monitor; † diagnostic or unvalidated measurement source; ≈ estimated quantity relying on an explicit assumption; — unavailable measurement. Reported measurements remain independent; missing values are never shown as zero.</span><span class="workspace-controls" role="group" aria-label="Workspace panels"><button type="button" id="workspace-expand" title="Expand every workspace panel">Expand all</button><button type="button" id="workspace-collapse" title="Collapse every workspace panel">Collapse all</button><button type="button" id="workspace-reset" title="Restore the default expanded workspace">Reset layout</button></span><span title="Modbus function code 03; no configuration or control requests">Read-only</span><button type="button" data-open="catalogue">Register catalogue</button><button type="button" data-open="device">Device details</button></footer>
 </main>
 <aside class="drawer" data-drawer="diagnostics" hidden aria-label="Communication diagnostics"><header><span>Diagnostics</span><button data-close type="button">Close</button></header><div id="diagnostics-body" class="drawer-body"></div></aside>
 <aside class="drawer" data-drawer="raw" hidden aria-label="Raw registers"><header><span>Raw registers</span><button data-close type="button">Close</button></header><div class="drawer-controls"><label for="raw-block">Register block</label><select id="raw-block"><option value="all">All</option><option value="ac">AC</option><option value="pv">DC input</option><option value="battery">Battery</option><option value="internal">Internal</option></select><button id="copy-raw" type="button">Copy</button></div><div id="raw-body" class="drawer-body"></div></aside>

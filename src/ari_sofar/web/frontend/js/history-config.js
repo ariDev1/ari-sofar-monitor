@@ -208,6 +208,17 @@ export function channelFor(group, location, field, phase) {
   }
   return null;
 }
+const CALCULATED_CHANNELS = new Set([
+  "pv_interface_combined_power",
+  ...["l1", "l2", "l3"].flatMap(phase => [
+    `inverter_apparent_power_${phase}`,
+    `inverter_non_active_power_${phase}`,
+    `inverter_calculated_pf_${phase}`,
+  ]),
+]);
+export function isCalculatedHistoryChannel(channel) {
+  return CALCULATED_CHANNELS.has(channel);
+}
 export function seriesFor(group, location, field, available) {
   if (isDiagnosticGroup(group)) {
     const spec = diagnosticField(group, field);
