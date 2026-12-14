@@ -367,8 +367,8 @@ def test_series_pages_newest_first_and_preserves_historical_definition_identity(
             assert pf["samples"] == []
             pcc = await (await client.get(path, params={
                 **params, "channel": "pcc_apparent_power_l1"})).json()
-            # Accepted calculated channel; without same-cycle state evidence
-            # no experimental PCC estimate is fabricated for this fixture.
+            # Accepted calculated channel; without state evidence at or before
+            # the cycle no experimental PCC estimate is fabricated.
             assert pcc["samples"] == []
     asyncio.run(check())
 

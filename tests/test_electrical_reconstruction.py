@@ -1,8 +1,9 @@
-"""v0.8.3 experimental electrical quantity reconstruction and provenance.
+"""v0.8.3/v0.8.3.1 experimental electrical reconstruction and provenance.
 
 All fixtures are synthetic and isolated. These tests pin the mandated numerical
-cases, withholding rules, topology applicability, historical same-cycle
-reconstruction, export full precision and backward compatibility.
+cases, withholding rules, bounded operating-state freshness/topology
+applicability, historical causality, export full precision and backward
+compatibility.
 """
 import asyncio
 import csv
@@ -37,8 +38,11 @@ BASE = {
 def _rows(*, u=230.0, i=2.0, p=300.0, pcc_i=2.0, pcc_p=300.0,
           state=2, direct=None, direct_supported=True, phase="l1",
           voltage_block=7, current_block=7, power_block=7,
-          state_cycle="cycle-1", state_device="synthetic"):
+          state_cycle="cycle-1", state_device="synthetic",
+          timestamp=None, state_timestamp=None):
     rows = []
+    timestamp = timestamp or BASE["response_received_at"]
+    state_timestamp = state_timestamp or timestamp
 
     def add(name, value, address, *, block_id=7, unit="", cycle=None,
             device=None, timestamp=None, **extra):
@@ -56,21 +60,23 @@ def _rows(*, u=230.0, i=2.0, p=300.0, pcc_i=2.0, pcc_p=300.0,
             **extra,
         })
 
-    add(f"ac_voltage_{phase}", u, 0x048D, block_id=voltage_block, unit="V")
+    add(f"ac_voltage_{phase}", u, 0x048D, block_id=voltage_block, unit="V",
+        timestamp=timestamp)
     add(f"inverter_current_{phase}", i, 0x048E, block_id=current_block,
-        unit="A")
+        unit="A", timestamp=timestamp)
     add(f"inverter_active_power_{phase}", p, 0x048F, block_id=power_block,
-        unit="W")
+        unit="W", timestamp=timestamp)
     add(f"pcc_current_{phase}", pcc_i, 0x0492, block_id=current_block,
-        unit="A")
+        unit="A", timestamp=timestamp)
     add(f"pcc_active_power_{phase}", pcc_p, 0x0493, block_id=power_block,
-        unit="W")
+        unit="W", timestamp=timestamp)
     if state is not None:
         add("inverter_operating_state", state, 0x0404, block_id=8,
-            unit="code", cycle=state_cycle, device=state_device)
+            unit="code", cycle=state_cycle, device=state_device,
+            timestamp=state_timestamp)
     if direct is not None:
         add(f"pcc_voltage_{phase}", direct, 0x04B0, block_id=voltage_block,
-            unit="V",
+            unit="V", timestamp=timestamp,
             capability_status="supported" if direct_supported else "unsupported")
     return rows
 
@@ -153,8 +159,12 @@ def test_invalid_triangle_and_invalid_rms_are_withheld_not_clamped():
     assert zero["inverter_estimated_reactive_power_l1"]["value"] is None
     assert zero["inverter_estimated_reactive_power_l1"]["withheld_reason"] == \
         "zero_or_invalid_rms_for_estimate"
-    assert "pcc_apparent_power_l1" not in zero
-    assert "pcc_estimated_reactive_power_l1" not in zero
+    assert zero["pcc_apparent_power_l1"]["value"] is None
+    assert zero["pcc_estimated_reactive_power_l1"]["value"] is None
+    assert zero["pcc_apparent_power_l1"]["withheld"] is True
+    assert zero["pcc_apparent_power_l1"]["withheld_reason"] == \
+        "invalid_or_nonpositive_rms_input"
+    assert zero["pcc_apparent_power_l1"]["withheld_category"] == "invalid_source"
 
     # Missing, non-finite and negative RMS inputs never crash or fabricate.
     for bad_u, bad_i in ((None, 2.0), (float("nan"), 2.0),
@@ -163,9 +173,21 @@ def test_invalid_triangle_and_invalid_rms_are_withheld_not_clamped():
                                pcc_i=bad_i, pcc_p=300.0))
         for key in ("inverter_apparent_power_l1", "inverter_calculated_pf_l1",
                     "inverter_non_active_power_l1",
-                    "inverter_estimated_reactive_power_l1",
-                    "pcc_apparent_power_l1", "pcc_estimated_reactive_power_l1"):
+                    "inverter_estimated_reactive_power_l1"):
             assert key not in result, (bad_u, bad_i, key)
+        import math as _math
+        if bad_u is None:
+            expected_reason = "invalid_source_input"
+        elif not _math.isfinite(bad_u) or not _math.isfinite(bad_i):
+            expected_reason = "invalid_source_input"
+        else:
+            expected_reason = "invalid_or_nonpositive_rms_input"
+        expected_category = "invalid_source"
+        for key in ("pcc_apparent_power_l1", "pcc_estimated_reactive_power_l1"):
+            assert result[key]["value"] is None, (bad_u, bad_i, key)
+            assert result[key]["withheld"] is True
+            assert result[key]["withheld_reason"] == expected_reason
+            assert result[key]["withheld_category"] == expected_category
 
 
 def test_diagnostic_input_is_separate_and_inherits_dagger_qualification():
@@ -195,7 +217,13 @@ def test_diagnostic_input_is_separate_and_inherits_dagger_qualification():
         if row["name"] == "ac_voltage_l1":
             row["capability_status"] = "unsupported"
     result = derived(rows)
-    assert not any("estimated_reactive" in key for key in result)
+    assert "inverter_estimated_reactive_power_l1" not in result
+    assert "inverter_diagnostic_estimated_reactive_power_l1" not in result
+    assert result["pcc_estimated_reactive_power_l1"]["value"] is None
+    assert result["pcc_estimated_reactive_power_l1"]["withheld_reason"] == \
+        "unsupported_source_input"
+    assert result["pcc_estimated_reactive_power_l1"]["withheld_category"] == \
+        "unsupported_source"
 
 
 def test_recorded_block_device_cycle_timestamp_and_phase_mismatch_withhold():
@@ -206,12 +234,18 @@ def test_recorded_block_device_cycle_timestamp_and_phase_mismatch_withhold():
     ):
         result = derived(_rows(**kwargs))
         assert "inverter_estimated_reactive_power_l1" not in result
-        assert "pcc_voltage_estimated_l1" not in result
+        assert result["pcc_voltage_estimated_l1"]["value"] is None
+        assert result["pcc_voltage_estimated_l1"]["withheld_reason"] == \
+            "source_evidence_not_colocated"
+        assert result["pcc_voltage_estimated_l1"]["withheld_category"] == \
+            "source_mismatch"
     rows = _rows()
     rows[0]["response_received_at"] = "2026-01-01T00:00:01+00:00"
     result = derived(rows)
     assert "inverter_estimated_reactive_power_l1" not in result
-    assert "pcc_voltage_estimated_l1" not in result
+    assert result["pcc_voltage_estimated_l1"]["value"] is None
+    assert result["pcc_voltage_estimated_l1"]["withheld_reason"] == \
+        "source_evidence_not_colocated"
     rows = _rows()
     rows[1]["device_id"] = "other-device"
     result = derived(rows)
@@ -220,7 +254,9 @@ def test_recorded_block_device_cycle_timestamp_and_phase_mismatch_withhold():
     rows = _rows()
     rows[3]["device_id"] = "other-device"
     result = derived(rows)
-    assert "pcc_voltage_estimated_l1" not in result
+    assert result["pcc_voltage_estimated_l1"]["value"] is None
+    assert result["pcc_voltage_estimated_l1"]["withheld_reason"] == \
+        "source_evidence_not_colocated"
     assert result["inverter_estimated_reactive_power_l1"]["value"] == pytest.approx(
         (460.0 ** 2 - 300.0 ** 2) ** 0.5)
     rows = _rows()
@@ -231,7 +267,9 @@ def test_recorded_block_device_cycle_timestamp_and_phase_mismatch_withhold():
     rows = _rows()
     rows[4]["cycle_id"] = "other-cycle"
     result = derived(rows)
-    assert "pcc_voltage_estimated_l1" not in result
+    assert result["pcc_voltage_estimated_l1"]["value"] is None
+    assert result["pcc_voltage_estimated_l1"]["withheld_reason"] == \
+        "source_evidence_not_colocated"
     # L1 voltage/P with only L2 current cannot calculate L1 or L2.
     rows = _rows(phase="l1")
     for row in rows:
@@ -242,22 +280,42 @@ def test_recorded_block_device_cycle_timestamp_and_phase_mismatch_withhold():
     result = derived(rows)
     assert "inverter_apparent_power_l1" not in result
     assert "inverter_estimated_reactive_power_l1" not in result
-    assert "pcc_voltage_estimated_l1" not in result
+    assert result["pcc_voltage_estimated_l1"]["value"] is None
+    assert result["pcc_voltage_estimated_l1"]["withheld_reason"] == \
+        "missing_required_input"
+    assert result["pcc_voltage_estimated_l1"]["withheld_category"] == \
+        "missing_input"
+    assert result["pcc_voltage_estimated_l1"]["missing_sources"] == [
+        "pcc_current_l1"]
 
 
 def test_pcc_topology_applicability_and_direct_voltage_precedence():
-    # Same-cycle documented grid-connected state 2 is required.
-    for state, state_cycle, state_device in (
-        (None, "cycle-1", "synthetic"),
-        (8, "cycle-1", "synthetic"),   # EPS/other documented code is withheld
-        (1, "cycle-1", "synthetic"),
-        (2, "cycle-2", "synthetic"),   # state from another cycle is not carried
-        (2, "cycle-1", "other-device"),
+    # Withheld PCC entries expose the actual reason; no value is fabricated.
+    for state, state_cycle, state_device, reason, category, state_ts in (
+        (None, "cycle-1", "synthetic", "operating_state_not_present",
+         "topology_restriction", None),
+        (8, "cycle-1", "synthetic", "not_documented_grid_connected_state",
+         "topology_restriction", None),
+        (1, "cycle-1", "synthetic", "not_documented_grid_connected_state",
+         "topology_restriction", None),
+        (2, "cycle-2", "synthetic", "operating_state_after_measurement",
+         "topology_restriction", "2026-01-01T00:00:01+00:00"),
+        (2, "cycle-1", "other-device", "device_or_cycle_mismatch",
+         "topology_restriction", None),
+        (2, "cycle-1", "synthetic", "operating_state_stale",
+         "stale_state", "2025-12-31T23:58:59+00:00"),
     ):
         result = derived(_rows(state=state, state_cycle=state_cycle,
-                               state_device=state_device))
-        assert not any(key.startswith("pcc_") for key in result), (
-            state, state_cycle, state_device)
+                               state_device=state_device,
+                               state_timestamp=state_ts))
+        for key in ("pcc_voltage_estimated_l1", "pcc_apparent_power_l1",
+                    "pcc_calculated_pf_l1", "pcc_non_active_power_l1",
+                    "pcc_estimated_reactive_power_l1"):
+            assert result[key]["value"] is None, (state, key)
+            assert result[key]["withheld"] is True, (state, key)
+            assert result[key]["withheld_reason"] == reason, (state, key)
+            assert result[key]["withheld_category"] == category, (state, key)
+            assert result[key]["topology_applicability"]["applicable"] is False
         # Inverter phase estimates still depend only on same-block U/I/P.
         assert result["inverter_estimated_reactive_power_l1"]["value"] == pytest.approx(
             (460.0 ** 2 - 300.0 ** 2) ** 0.5)
@@ -277,9 +335,18 @@ def test_pcc_topology_applicability_and_direct_voltage_precedence():
 
     # An unusable direct register does not silently fall back to the proxy.
     blocked = derived(_rows(direct=0.0))
-    assert not any(key.startswith("pcc_") for key in blocked)
+    assert "pcc_voltage_estimated_l1" not in blocked
+    assert blocked["pcc_apparent_power_l1"]["value"] is None
+    assert blocked["pcc_apparent_power_l1"]["withheld_reason"] == \
+        "direct_pcc_voltage_invalid"
+    assert blocked["pcc_apparent_power_l1"]["withheld_category"] == "invalid_source"
     blocked = derived(_rows(direct=240.0, direct_supported=False))
-    assert not any(key.startswith("pcc_") for key in blocked)
+    assert "pcc_voltage_estimated_l1" not in blocked
+    assert blocked["pcc_apparent_power_l1"]["value"] is None
+    assert blocked["pcc_apparent_power_l1"]["withheld_reason"] == \
+        "direct_pcc_voltage_unsupported"
+    assert blocked["pcc_apparent_power_l1"]["withheld_category"] == \
+        "unsupported_source"
 
     # Phase imbalance stays resolved per phase; no phase mixing.
     rows = _rows(u=230.0, i=2.0, p=300.0, pcc_i=2.0, pcc_p=300.0, phase="l1")
@@ -318,7 +385,8 @@ def test_new_quantities_have_complete_authoritative_provenance():
                 "pcc_estimated_reactive_power_l1"):
         entry = result[key]
         assert required <= set(entry), (key, required - set(entry))
-        assert entry["calculation_version"] == "ari-sofar-calculations/0.8.3"
+        assert entry["calculation_version"] == \
+            "ari-sofar-calculations/0.8.3.1"
         assert entry["sources"]
         for source in entry["sources"]:
             for field in ("measurement_id", "name", "channel", "raw_address",
@@ -332,7 +400,16 @@ def test_new_quantities_have_complete_authoritative_provenance():
     assert voltage["topology_applicability"]["applicable"] is True
     assert voltage["topology_applicability"]["operating_state"] == 2
     assert voltage["topology_applicability"]["reason"] == \
-        "same_cycle_inverter_operating_state_grid_connected"
+        "inverter_operating_state_grid_connected_within_freshness"
+    assert voltage["topology_applicability"]["state_relation"] == "same_cycle"
+    assert voltage["topology_applicability"]["state_age_seconds"] == pytest.approx(0.0)
+    assert voltage["topology_applicability"]["max_state_age_seconds"] == 60.0
+    assert voltage["topology_applicability"]["state_observed_at"] == \
+        voltage["topology_applicability"]["response_received_at"]
+    state_source = next(source for source in voltage["sources"]
+                        if source["name"] == "inverter_operating_state")
+    assert state_source["measurement_id"] == \
+        voltage["topology_applicability"]["measurement_id"]
     assert voltage["source_location"]
     assert voltage["location"] == "PCC L1"
     assert voltage["assumption"] == (
@@ -412,7 +489,220 @@ def build_reconstruction_store(path):
     return store, device, catalogue, start, now
 
 
-def test_historical_reconstruction_uses_exact_same_cycle_block_sources(tmp_path):
+def _build_scheduled_store(path, device, catalogue, schedule):
+    """Build exact synthetic cycles with/without a state request at offsets.
+
+    ``schedule`` entries are ``(offset_seconds, state_code_or_None)``. Cycles
+    with ``None`` acquire only the essential electrical blocks (no state
+    request), matching separately scheduled/deferred operating-state cadence.
+    """
+    store = Store(path)
+    start = datetime.now(timezone.utc) - timedelta(seconds=300)
+    cycles = []
+    for offset, state in schedule:
+        transport = ReconstructionTransport(state=2 if state is None else state)
+        kwargs = {"optional_schedulers": []} if state is None else {}
+        cycle_id, _, _ = acquire_cycle(
+            device, transport, catalogue, store, **kwargs)
+        at = (start + timedelta(seconds=offset)).isoformat()
+        with store.db:
+            store.db.execute(
+                "UPDATE cycles SET started_at=?,completed_at=? WHERE cycle_id=?",
+                (at, at, cycle_id))
+            store.db.execute(
+                "UPDATE blocks SET request_started_at=?,response_received_at=? "
+                "WHERE cycle_id=?", (at, at, cycle_id))
+            store.db.execute(
+                "UPDATE measurements SET request_started_at=?,response_received_at=? "
+                "WHERE cycle_id=?", (at, at, cycle_id))
+        cycles.append((offset, cycle_id))
+    return store, start, cycles
+
+
+def test_prior_operating_state_freshness_continuity_and_stale_withholding(tmp_path):
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v03.toml")
+    base = get_device(load_settings(ROOT / "config.example.toml"), "inverter_lab")
+    device = replace(base, id="reconstructed-freshness", name="FRESHNESS SYNTHETIC",
+                     catalogue="sofar_hyd_g3_v03", address="SET_LOCALLY")
+    database = tmp_path / "freshness.sqlite"
+    schedule = [
+        (0, 2),     # valid state observation
+        (5, None),  # reuse prior state (age 5 s)
+        (15, None), # continuous between state observations
+        (30, None),
+        (59, None), # just inside 60 s bound
+        (61, None), # stale -> withheld
+        (70, 2),    # new valid state observation
+        (75, None), # reuse new prior state
+        (140, None),# stale -> withheld
+    ]
+    store, start, cycles = _build_scheduled_store(
+        database, device, catalogue, schedule)
+    state_ids = {}
+    for offset, cycle_id in cycles:
+        row = store.db.execute(
+            "SELECT measurement_id FROM measurements WHERE cycle_id=? "
+            "AND name='inverter_operating_state'", (cycle_id,)).fetchone()
+        if row:
+            state_ids[offset] = row[0]
+    store.close()
+
+    queries = EvidenceQueries(database)
+    for offset, cycle_id in cycles:
+        result = queries.cycle(device.id, cycle_id)["derived"]
+        voltage = result["pcc_voltage_estimated_l1"]
+        if offset in (61, 140):
+            assert voltage["value"] is None
+            assert voltage["withheld"] is True
+            assert voltage["withheld_reason"] == "operating_state_stale"
+            assert voltage["withheld_category"] == "stale_state"
+            topology = voltage["topology_applicability"]
+            assert topology["applicable"] is False
+            assert topology["state_age_seconds"] == pytest.approx(float(offset - (0 if offset == 61 else 70)))
+            assert topology["max_state_age_seconds"] == 60.0
+            assert "60" in voltage["withheld_detail"]
+            for key in ("pcc_apparent_power_l1", "pcc_calculated_pf_l1",
+                        "pcc_non_active_power_l1",
+                        "pcc_estimated_reactive_power_l1"):
+                assert result[key]["value"] is None
+                assert result[key]["withheld_reason"] == "operating_state_stale"
+                assert result[key]["withheld_category"] == "stale_state"
+        else:
+            expected_state_offset = 0 if offset <= 59 else 70
+            expected_age = float(offset - expected_state_offset)
+            assert voltage["value"] == pytest.approx(230.0)
+            assert result["pcc_apparent_power_l1"]["value"] == pytest.approx(460.0)
+            assert result["pcc_calculated_pf_l1"]["value"] == pytest.approx(300.0 / 460.0)
+            assert result["pcc_non_active_power_l1"]["value"] == pytest.approx(
+                (460.0 ** 2 - 300.0 ** 2) ** 0.5)
+            topology = voltage["topology_applicability"]
+            assert topology["applicable"] is True
+            assert topology["reason"] == \
+                "inverter_operating_state_grid_connected_within_freshness"
+            assert topology["state_age_seconds"] == pytest.approx(expected_age)
+            assert topology["max_state_age_seconds"] == 60.0
+            assert topology["measurement_id"] == state_ids[expected_state_offset]
+            assert topology["state_relation"] == (
+                "same_cycle" if offset == expected_state_offset
+                else "prior_observation")
+            assert topology["state_observed_at"] == \
+                topology["response_received_at"]
+            state_source = next(source for source in voltage["sources"]
+                                if source["name"] == "inverter_operating_state")
+            assert state_source["measurement_id"] == state_ids[expected_state_offset]
+            assert state_source["response_received_at"] == topology["state_observed_at"]
+            assert state_source["value"] == 2
+
+    begin = (start - timedelta(seconds=1)).isoformat()
+    end = (start + timedelta(seconds=200)).isoformat()
+    series = queries.calculated_series(
+        device.id, "pcc_voltage_estimated_l1", begin, end, 100,
+        catalogue_id=catalogue.id, catalogue_version=catalogue.version)
+    valid_offsets = [0, 5, 15, 30, 59, 70, 75]
+    assert len(series["samples"]) == len(valid_offsets)
+    assert [sample["response_received_at"] for sample in series["samples"]] == \
+        [(start + timedelta(seconds=offset)).isoformat()
+         for offset in valid_offsets]
+    assert [sample["value"] for sample in series["samples"]] == \
+        pytest.approx([230.0] * len(valid_offsets))
+    # Every historical sample uses the state at/before its own cycle, never latest.
+    assert series["samples"][0]["sources"][-1]["measurement_id"] == state_ids[0]
+    assert series["samples"][4]["sources"][-1]["measurement_id"] == state_ids[0]
+    assert series["samples"][4]["derivation"]["topology_applicability"][
+        "state_age_seconds"] == pytest.approx(59.0)
+    assert series["samples"][5]["sources"][-1]["measurement_id"] == state_ids[70]
+    assert series["samples"][6]["sources"][-1]["measurement_id"] == state_ids[70]
+    assert series["samples"][6]["derivation"]["topology_applicability"][
+        "state_relation"] == "prior_observation"
+
+
+def test_historical_state_never_substitutes_future_or_incompatible_state(tmp_path):
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v03.toml")
+    base = get_device(load_settings(ROOT / "config.example.toml"), "inverter_lab")
+    device = replace(base, id="reconstructed-history-state",
+                     name="STATE HISTORY SYNTHETIC",
+                     catalogue="sofar_hyd_g3_v03", address="SET_LOCALLY")
+    database = tmp_path / "state-history.sqlite"
+    schedule = [
+        (0, None),  # no state at or before cycle
+        (5, None),  # future state at 10 s must not be substituted backwards
+        (10, 2),    # grid-connected
+        (20, 8),    # known incompatible state must withhold
+        (25, None), # latest state is still incompatible; do not fall back to 10 s
+    ]
+    store, start, cycles = _build_scheduled_store(
+        database, device, catalogue, schedule)
+    store.close()
+    queries = EvidenceQueries(database)
+    expected = {
+        0: ("operating_state_not_present", "topology_restriction", None),
+        5: ("operating_state_not_present", "topology_restriction", None),
+        10: (None, None, 2.0),
+        20: ("not_documented_grid_connected_state", "topology_restriction", 8.0),
+        25: ("not_documented_grid_connected_state", "topology_restriction", 8.0),
+    }
+    for offset, cycle_id in cycles:
+        result = queries.cycle(device.id, cycle_id)["derived"]
+        voltage = result["pcc_voltage_estimated_l1"]
+        reason, category, state_value = expected[offset]
+        if reason is None:
+            assert voltage["value"] == pytest.approx(230.0)
+            assert voltage["topology_applicability"]["operating_state"] == 2.0
+        else:
+            assert voltage["value"] is None
+            assert voltage["withheld"] is True
+            assert voltage["withheld_reason"] == reason
+            assert voltage["withheld_category"] == category
+            topology = voltage["topology_applicability"]
+            assert topology["applicable"] is False
+            if state_value is not None:
+                assert topology["operating_state"] == state_value
+                assert topology["state_age_seconds"] == pytest.approx(
+                    float(offset - (20 if offset >= 20 else 0)))
+        assert result["pcc_apparent_power_l1"]["withheld_reason"] == reason \
+            if reason else result["pcc_apparent_power_l1"]["value"] == pytest.approx(460.0)
+    begin = (start - timedelta(seconds=1)).isoformat()
+    end = (start + timedelta(seconds=60)).isoformat()
+    series = queries.calculated_series(
+        device.id, "pcc_voltage_estimated_l1", begin, end, 100,
+        catalogue_id=catalogue.id, catalogue_version=catalogue.version)
+    assert [sample["value"] for sample in series["samples"]] == [pytest.approx(230.0)]
+    latest = queries.latest(device.id)
+    latest_pcc = latest["derived"]["pcc_voltage_estimated_l1"]
+    assert latest_pcc["value"] is None
+    assert latest_pcc["withheld_reason"] == "not_documented_grid_connected_state"
+    assert latest_pcc["withheld_category"] == "topology_restriction"
+
+
+@pytest.mark.parametrize("profile", ["inverter_home", "inverter_lab"])
+def test_both_installation_profiles_reconstruct_with_prior_state(tmp_path, profile):
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v03.toml")
+    base = get_device(load_settings(ROOT / "config.example.toml"), profile)
+    device = replace(base, id=f"synthetic-{profile}", name=f"SYNTHETIC {profile}",
+                     catalogue="sofar_hyd_g3_v03", address="SET_LOCALLY",
+                     enabled=True)
+    database = tmp_path / f"{profile}.sqlite"
+    store, start, cycles = _build_scheduled_store(
+        database, device, catalogue, [(0, 2), (12, None), (24, None)])
+    store.close()
+    queries = EvidenceQueries(database)
+    for offset, cycle_id in cycles:
+        derived_result = queries.cycle(device.id, cycle_id)["derived"]
+        assert derived_result["pcc_voltage_estimated_l1"]["value"] == pytest.approx(230.0)
+        assert derived_result["pcc_apparent_power_l1"]["value"] == pytest.approx(460.0)
+        assert derived_result["pcc_calculated_pf_l1"]["value"] == pytest.approx(
+            300.0 / 460.0)
+        assert derived_result["pcc_non_active_power_l1"]["value"] == pytest.approx(
+            (460.0 ** 2 - 300.0 ** 2) ** 0.5)
+        assert derived_result["pcc_estimated_reactive_power_l1"]["value"] == \
+            pytest.approx((460.0 ** 2 - 300.0 ** 2) ** 0.5)
+        topology = derived_result["pcc_voltage_estimated_l1"][
+            "topology_applicability"]
+        assert topology["state_age_seconds"] == pytest.approx(float(offset))
+        assert topology["applicable"] is True
+
+
+def test_historical_reconstruction_uses_exact_recorded_block_sources(tmp_path):
     store, device, catalogue, start, now = build_reconstruction_store(
         tmp_path / "history.sqlite")
     store.close()
@@ -442,7 +732,7 @@ def test_historical_reconstruction_uses_exact_same_cycle_block_sources(tmp_path)
             assert sample["series_calculated"] is True
             assert sample["sources"]
             assert sample["derivation"]["calculation_version"] == \
-                "ari-sofar-calculations/0.8.3"
+                "ari-sofar-calculations/0.8.3.1"
             # Response time is the exact recorded AC block time.
             assert sample["response_received_at"] in {
                 (start + timedelta(seconds=offset)).isoformat()
@@ -580,5 +870,5 @@ catalogue = "sofar_hyd_g3_v03"
     records = [json.loads(line) for line in output.read_text().splitlines()]
     assert any(record["channel"] == "pcc_voltage_estimated_l1"
                for record in records)
-    assert all(record["calculation_version"] == "ari-sofar-calculations/0.8.3"
+    assert all(record["calculation_version"] == "ari-sofar-calculations/0.8.3.1"
                for record in records)

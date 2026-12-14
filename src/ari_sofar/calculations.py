@@ -20,7 +20,7 @@ FORMULA_PCC_POWER_FACTOR_DIRECT = "PF_PCC = P_PCC / S_PCC"
 FORMULA_PCC_NON_ACTIVE = "N_PCC_est = √(S_PCC_est² − P_PCC²)"
 FORMULA_PCC_NON_ACTIVE_DIRECT = "N_PCC = √(S_PCC² − P_PCC²)"
 FORMULA_PCC_ESTIMATED_REACTIVE_POWER = "|Q_PCC|_est ≈ N_PCC_est"
-CALCULATION_VERSION = "ari-sofar-calculations/0.8.3"
+CALCULATION_VERSION = "ari-sofar-calculations/0.8.3.1"
 ESTIMATED_REACTIVE_POWER_ASSUMPTION = (
     "Sinusoidal approximation: assumes sufficiently sinusoidal voltage and "
     "current. Under nonsinusoidal conditions nonactive power magnitude N may "

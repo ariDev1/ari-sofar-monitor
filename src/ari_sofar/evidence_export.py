@@ -130,9 +130,12 @@ def _calculated_export_lines(db, device_id, format_, start, end):
     """
     from .calculations import CALCULATION_VERSION
     from .web.queries import (MEASUREMENT_COLUMNS, _measurement,
-                              calculation_inputs, derived)
+                              calculation_inputs, derived,
+                              operating_state_for_reference,
+                              operating_state_timeline)
 
-    sql = """SELECT b.block_id,b.cycle_id,b.response_received_at,b.name
+    sql = """SELECT b.block_id,b.cycle_id,b.response_received_at,b.name,
+          c.completed_at,c.started_at
         FROM blocks b JOIN cycles c ON c.cycle_id=b.cycle_id
         WHERE b.device_id=? AND b.name IN ('ac','pv') AND b.outcome='success'
           AND b.response_received_at IS NOT NULL"""
@@ -159,12 +162,32 @@ def _calculated_export_lines(db, device_id, format_, start, end):
         for row in measurement_rows:
             item = _measurement(row)
             by_cycle.setdefault(item["cycle_id"], []).append(item)
+        cycle_references = {}
+        for row in batch:
+            cycle_references.setdefault(
+                row[1], row[4] or row[5] or row[2])
+        references = list(cycle_references.values())
+        timeline = (operating_state_timeline(
+            db, device_id, min(references), max(references))
+            if references else [])
         derived_by_cycle = {}
         for cycle_id, items in by_cycle.items():
-            derived_by_cycle[cycle_id] = derived(calculation_inputs(db, items))
-        for block_id, cycle_id, response_received_at, block_name in batch:
+            reference_time = cycle_references.get(cycle_id) or (
+                items[0]["response_received_at"] if items else None)
+            calculation_rows = list(items)
+            state = operating_state_for_reference(timeline, reference_time)
+            if state is not None and not any(
+                    item["measurement_id"] == state["measurement_id"]
+                    for item in calculation_rows):
+                calculation_rows.append(state)
+            derived_by_cycle[cycle_id] = derived(
+                calculation_inputs(db, calculation_rows),
+                reference_time=reference_time)
+        for block_id, cycle_id, response_received_at, block_name, _, _ in batch:
             calculations = derived_by_cycle.get(cycle_id, {})
             for channel, calculation in calculations.items():
+                if calculation.get("withheld") is True:
+                    continue
                 entries = calculation.get("sources") or []
                 primary_block = entries[0].get("block_id") if entries else None
                 if primary_block != block_id:
