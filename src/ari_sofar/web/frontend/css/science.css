@@ -119,3 +119,123 @@
 @container (max-width: 460px) {
   .pq-calculations { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Focus Mode responsive visualization geometry (ordinary dashboard unchanged) */
+.workstation[data-focus-panel="history"] .history-panel {
+  grid-template-rows: auto auto auto auto minmax(0, 1fr);
+  height: 100%; min-height: 0; gap: 5px;
+}
+.workstation[data-focus-panel="history"] .history-workspace {
+  grid-template-columns: minmax(0, 1fr) minmax(250px, 320px);
+  align-items: stretch; height: 100%; min-height: 0; min-width: 0;
+}
+.workstation[data-focus-panel="history"] .chart-wrap {
+  align-self: stretch; height: 100%; min-height: 0;
+}
+.workstation[data-focus-panel="history"] #history-plot {
+  width: 100%; height: auto; min-height: 220px; flex: 1 1 0;
+}
+.workstation[data-focus-panel="history"] .sample-inspector {
+  height: 100%; min-height: 0; overflow: auto;
+}
+@container (max-width: 860px) {
+  .workstation[data-focus-panel="history"] .history-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .workstation[data-focus-panel="history"] .sample-inspector {
+    height: auto; overflow: visible; border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+  .workstation[data-focus-panel="history"] .chart-wrap { min-height: 280px; }
+}
+
+.workstation[data-focus-panel="quadrant"] .quadrant-panel {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  height: 100%; min-height: 0; gap: 7px;
+}
+.workstation[data-focus-panel="quadrant"] .quadrant-display {
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 340px);
+  align-items: stretch; height: 100%; min-height: 0;
+}
+.workstation[data-focus-panel="quadrant"] .quadrant-graphic {
+  display: grid; grid-template-rows: minmax(0, 1fr) auto;
+  align-items: stretch; justify-items: center;
+  gap: 4px; height: 100%; min-height: 0;
+}
+.workstation[data-focus-panel="quadrant"] #pq-plot {
+  width: 100%; height: 100%; max-width: none; min-width: 0;
+  min-height: 260px; margin: 0;
+}
+.workstation[data-focus-panel="quadrant"] .pq-calculations {
+  align-content: start; overflow: auto; min-height: 0;
+}
+.workstation[data-focus-panel="quadrant"] .legend { justify-content: flex-start; }
+@container (max-width: 760px) {
+  .workstation[data-focus-panel="quadrant"] .quadrant-display {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .workstation[data-focus-panel="quadrant"] .pq-calculations {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .workstation[data-focus-panel="quadrant"] #pq-plot { min-height: 260px; }
+}
+@container (max-width: 460px) {
+  .workstation[data-focus-panel="quadrant"] .pq-calculations {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Narrow Focus Mode: keep the plot large and let the inspector follow below. */
+@media (max-width: 900px) {
+  .workstation[data-focus-panel="history"] { height: auto; min-height: 100vh; }
+  .workstation[data-focus-panel="history"] > .science-grid { height: auto; }
+  .workstation[data-focus-panel="history"] > .science-grid > [data-focus-active="true"] {
+    height: auto;
+  }
+  .workstation[data-focus-panel="history"] .history-panel { height: auto; }
+  .workstation[data-focus-panel="history"] .history-workspace {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(320px, 55vh) auto;
+    height: auto;
+  }
+  .workstation[data-focus-panel="history"] .chart-wrap {
+    height: 100%; min-height: 0;
+  }
+  .workstation[data-focus-panel="history"] .sample-inspector {
+    height: auto; overflow: visible; border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+}
+
+/* Short desktop viewports: give the plot its own practical height and allow
+   the focused analytical workspace to scroll rather than compressing or
+   clipping the plot and controls. */
+@media (max-height: 820px) {
+  .workstation[data-focus-panel="history"] { height: auto; min-height: 100vh; }
+  .workstation[data-focus-panel="history"] > .science-grid { height: auto; }
+  .workstation[data-focus-panel="history"] > .science-grid > [data-focus-active="true"] {
+    height: auto;
+  }
+  .workstation[data-focus-panel="history"] .history-panel { height: auto; }
+  .workstation[data-focus-panel="history"] .history-workspace { height: auto; }
+  .workstation[data-focus-panel="history"] #history-plot {
+    flex: 0 0 auto;
+    height: clamp(320px, 42vh, 460px);
+  }
+  .workstation[data-focus-panel="history"] .sample-inspector { height: auto; }
+
+  .workstation[data-focus-panel="quadrant"] { height: auto; min-height: 100vh; }
+  .workstation[data-focus-panel="quadrant"] > .science-grid { height: auto; }
+  .workstation[data-focus-panel="quadrant"] > .science-grid > [data-focus-active="true"] {
+    height: auto;
+  }
+  .workstation[data-focus-panel="quadrant"] .quadrant-panel { height: auto; }
+  .workstation[data-focus-panel="quadrant"] .quadrant-display { height: auto; }
+  .workstation[data-focus-panel="quadrant"] .quadrant-graphic {
+    height: auto;
+    grid-template-rows: minmax(520px, 58vh) auto;
+  }
+  .workstation[data-focus-panel="quadrant"] #pq-plot {
+    height: 100%; min-height: 520px;
+  }
+}

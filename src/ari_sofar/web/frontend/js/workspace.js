@@ -14,12 +14,18 @@ const TITLES = Object.freeze({
   battery: "Battery", internal: "Internal measurements",
   quadrant: "Four-quadrant power diagram", history: "Measurement history",
 });
+export const FOCUSABLE_PANELS = Object.freeze(["quadrant", "history"]);
 const STORAGE_KEY = "ari-sofar.workspace.panels.v1";
 const expandHandlers = new Map();
+const focusHandlers = new Set();
 const collapsed = {};
 for (const id of PANEL_IDS) collapsed[id] = false;
 let loaded = false;
 let storageAvailable = true;
+let focusedPanel = null;
+let savedScrollY = 0;
+let workspaceSetup = false;
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 function readPreferences() {
   if (loaded) return;
@@ -52,8 +58,33 @@ export function isPanelCollapsed(id) {
   readPreferences();
   return Boolean(collapsed[id]);
 }
+export function isFocusMode() {
+  return focusedPanel !== null;
+}
+export function focusedPanelId() {
+  return focusedPanel;
+}
+export function isPanelFocused(id) {
+  return focusedPanel === id;
+}
+export function isPanelHiddenByFocus(id) {
+  return focusedPanel !== null && focusedPanel !== id;
+}
+// True when a panel's contents are neither rendered nor visibly expanded.
+// A focused panel is temporarily exposed even when its saved preference is
+// collapsed; that preference is never rewritten by focus mode.
+export function isPanelContentHidden(id) {
+  if (focusedPanel === id) return false;
+  if (focusedPanel !== null) return true;
+  return isPanelCollapsed(id);
+}
 export function onPanelExpanded(id, handler) {
   expandHandlers.set(id, handler);
+}
+export function onFocusChange(handler) {
+  if (typeof handler !== "function") return () => {};
+  focusHandlers.add(handler);
+  return () => focusHandlers.delete(handler);
 }
 function panelElement(id) {
   return document.querySelector(`[data-workspace-panel="${id}"]`);
@@ -61,10 +92,13 @@ function panelElement(id) {
 function buttonFor(id) {
   return document.querySelector(`[data-workspace-toggle="${id}"]`);
 }
+function focusButtonFor(id) {
+  return document.querySelector(`[data-focus-toggle="${id}"]`);
+}
 function applyPanel(id) {
   const panel = panelElement(id);
   if (!panel) return false;
-  const value = isPanelCollapsed(id);
+  const value = focusedPanel === id ? false : isPanelCollapsed(id);
   panel.dataset.collapsed = String(value);
   if (!panel.id) panel.id = `workspace-panel-${id}`;
   const button = buttonFor(id);
@@ -131,8 +165,114 @@ export function attachPanel(panel, id, {header} = {}) {
     button.append(chevron);
     host.append(button);
   }
+  if (FOCUSABLE_PANELS.includes(id) && !host.querySelector(`[data-focus-toggle="${id}"]`)) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "panel-focus";
+    button.dataset.focusToggle = id;
+    button.setAttribute("aria-pressed", "false");
+    const collapse = host.querySelector(`[data-workspace-toggle="${id}"]`);
+    if (collapse) host.insertBefore(button, collapse);
+    else host.append(button);
+    updateFocusButton(button, id);
+  }
   applyPanel(id);
   updateLayout();
+}
+
+function focusIcon(focused) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "panel-focus-icon");
+  svg.setAttribute("viewBox", "0 0 12 12");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  const add = (tag, attributes) => {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [name, value] of Object.entries(attributes)) el.setAttribute(name, value);
+    svg.append(el);
+  };
+  if (focused) {
+    // Minimize/restore: diagonal corners facing inward.
+    add("path", {d: "M2.2 7H5v2.8"});
+    add("path", {d: "M9.8 5H7V2.2"});
+    add("path", {d: "M5 7l3.8-3.8"});
+    add("path", {d: "M7 5L3.2 8.8"});
+  } else {
+    // Maximize: diagonal outward-facing corners.
+    add("path", {d: "M7.5 1.5h3v3"});
+    add("path", {d: "M4.5 10.5h-3v-3"});
+    add("path", {d: "M10.5 1.5L7 5"});
+    add("path", {d: "M1.5 10.5L5 7"});
+  }
+  return svg;
+}
+function updateFocusButton(button, id) {
+  if (!button) return;
+  const focused = focusedPanel === id;
+  button.replaceChildren(focusIcon(focused));
+  button.dataset.focusState = focused ? "focused" : "normal";
+  button.setAttribute("aria-pressed", String(focused));
+  button.title = focused ? "Exit focus mode (Esc)" : "Enter focus mode";
+  button.setAttribute("aria-label", focused
+    ? `Exit focus mode (Esc) for ${TITLES[id] || id}`
+    : `Enter focus mode for ${TITLES[id] || id}`);
+}
+function notifyFocusChange(previous) {
+  for (const handler of [...focusHandlers]) {
+    try {
+      handler({panel: focusedPanel, previous});
+    } catch (error) {
+      console.error("focus change handler", error);
+    }
+  }
+}
+function applyFocusLayout() {
+  const main = document.querySelector(".workstation");
+  if (main) {
+    if (focusedPanel) main.dataset.focusPanel = focusedPanel;
+    else delete main.dataset.focusPanel;
+  }
+  for (const id of PANEL_IDS) {
+    const panel = panelElement(id);
+    if (!panel) continue;
+    if (focusedPanel === id) panel.dataset.focusActive = "true";
+    else delete panel.dataset.focusActive;
+  }
+  for (const id of PANEL_IDS) applyPanel(id);
+  for (const id of FOCUSABLE_PANELS) updateFocusButton(focusButtonFor(id), id);
+  updateLayout();
+}
+export function enterFocusMode(id) {
+  if (!FOCUSABLE_PANELS.includes(id) || focusedPanel === id) return false;
+  const previous = focusedPanel;
+  if (!previous) savedScrollY = window.scrollY || window.pageYOffset || 0;
+  focusedPanel = id;
+  applyFocusLayout();
+  notifyFocusChange(previous);
+  // The focused analytical workspace starts at the top; the ordinary scroll
+  // position is kept in memory and restored when focus mode exits.
+  try { window.scrollTo(0, 0); } catch (error) { /* layout still works */ }
+  return true;
+}
+export function exitFocusMode({restoreFocus = true} = {}) {
+  if (!focusedPanel) return false;
+  const previous = focusedPanel;
+  focusedPanel = null;
+  applyFocusLayout();
+  notifyFocusChange(previous);
+  const restoreY = savedScrollY;
+  try { window.scrollTo(0, restoreY); } catch (error) { /* practical restore */ }
+  if (restoreFocus) {
+    const button = focusButtonFor(previous);
+    if (button) {
+      try { button.focus({preventScroll: true}); } catch (error) { button.focus(); }
+    }
+  }
+  return true;
+}
+export function toggleFocusMode(id) {
+  if (focusedPanel === id) return exitFocusMode();
+  return enterFocusMode(id);
 }
 function setupContextHelp() {
   for (const button of document.querySelectorAll(".context-help[aria-describedby]")) {
@@ -152,20 +292,47 @@ function setupContextHelp() {
     button.addEventListener("focus", show);
     button.addEventListener("blur", hide);
     button.addEventListener("keydown", event => {
-      if (event.key === "Escape") { hide(); button.blur(); }
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        hide();
+        button.blur();
+      }
     });
   }
 }
 export function setupWorkspace() {
+  if (workspaceSetup) return;
+  workspaceSetup = true;
   readPreferences();
   setupContextHelp();
   for (const id of PANEL_IDS) attachPanel(panelElement(id), id);
   document.addEventListener("click", event => {
+    const focusButton = event.target.closest?.("[data-focus-toggle]");
+    if (focusButton) {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleFocusMode(focusButton.dataset.focusToggle);
+      return;
+    }
     const button = event.target.closest?.("[data-workspace-toggle]");
     if (!button) return;
     event.preventDefault();
     const id = button.dataset.workspaceToggle;
+    // Folding the focused panel is not part of focus mode; the separate
+    // maximize/restore control owns that workspace state.
+    if (focusedPanel === id) return;
     setPanelCollapsed(id, !isPanelCollapsed(id));
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || !focusedPanel || event.defaultPrevented) return;
+    // Drawers, dialogs, context popovers and any other active dismissal get
+    // their normal Escape behaviour before focus mode exits.
+    if (document.querySelector(
+        ".drawer:not([hidden]), dialog[open], .context-popover:not([hidden])")) return;
+    const active = document.activeElement;
+    if (active?.matches?.("input[type=search]:not([disabled])") &&
+        active.getAttribute("aria-expanded") === "true") return;
+    exitFocusMode();
   });
   const expand = document.getElementById("workspace-expand");
   const collapse = document.getElementById("workspace-collapse");
@@ -248,32 +415,37 @@ function setPanelSummaryParts(id, parts) {
 export function updateSummaries({snapshot, status, quadrant} = {}) {
   const inverterPower = find(snapshot, "inverter_active_power_total");
   const frequency = find(snapshot, "ac_frequency");
-  setPanelSummaryParts("ac-inverter", [
-    valuePart(inverterPower, "inverter_active_power_total"), " · ",
-    valuePart(frequency, "ac_frequency"),
-    statusText(inverterPower || frequency, status)]);
+  if (!isPanelHiddenByFocus("ac-inverter"))
+    setPanelSummaryParts("ac-inverter", [
+      valuePart(inverterPower, "inverter_active_power_total"), " · ",
+      valuePart(frequency, "ac_frequency"),
+      statusText(inverterPower || frequency, status)]);
   const pccPower = find(snapshot, "pcc_active_power_total");
-  setPanelSummaryParts("ac-pcc", [
-    valuePart(pccPower, "pcc_active_power_total"), statusText(pccPower, status)]);
+  if (!isPanelHiddenByFocus("ac-pcc"))
+    setPanelSummaryParts("ac-pcc", [
+      valuePart(pccPower, "pcc_active_power_total"), statusText(pccPower, status)]);
   const combined = snapshot?.derived?.pv_interface_combined_power;
-  setPanelSummaryParts("dc-input", combined ? [{
-    text: `${formatValue(combined.value, "pv_interface_combined_power", combined.unit)} ` +
-      `${combined.unit} *`,
-    className: signClass(combined, "pv_interface_combined_power"),
-  }] : ["not available"]);
+  if (!isPanelHiddenByFocus("dc-input"))
+    setPanelSummaryParts("dc-input", combined ? [{
+      text: `${formatValue(combined.value, "pv_interface_combined_power", combined.unit)} ` +
+        `${combined.unit} *`,
+      className: signClass(combined, "pv_interface_combined_power"),
+    }] : ["not available"]);
   const soc = find(snapshot, "battery1_soc");
   const power = find(snapshot, "battery1_power");
-  setPanelSummaryParts("battery", [
-    "SOC ", valuePart(soc, "battery1_soc"), " · ",
-    valuePart(power, "battery1_power"), statusText(power || soc, status)]);
+  if (!isPanelHiddenByFocus("battery"))
+    setPanelSummaryParts("battery", [
+      "SOC ", valuePart(soc, "battery1_soc"), " · ",
+      valuePart(power, "battery1_power"), statusText(power || soc, status)]);
   const bus = snapshot?.internal?.dc_bus;
   const state = snapshot?.internal?.state;
   const stateText = state?.measurement ?
     (humanState(state.interpretation) ||
       `code ${formatValue(state.measurement.value, "inverter_operating_state",
         state.measurement.unit)}`) : "state not observed";
-  setPanelSummary("internal", `DC bus ${internalText(bus)} · ${stateText}`);
-  if (quadrant) {
+  if (!isPanelHiddenByFocus("internal"))
+    setPanelSummary("internal", `DC bus ${internalText(bus)} · ${stateText}`);
+  if (quadrant && !isPanelHiddenByFocus("quadrant")) {
     const location = quadrant.location === "pcc" ? "Grid (PCC)" : "Inverter AC";
     const phase = quadrant.phase === "total" ? "Total" : quadrant.phase.toUpperCase();
     const p = quadrant.p ? `${formatValue(quadrant.p.value,

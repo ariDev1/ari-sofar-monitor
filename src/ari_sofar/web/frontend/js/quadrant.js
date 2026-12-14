@@ -3,6 +3,7 @@
 import {byName, signed} from "./measurements.js";
 import {COLORS} from "./history-config.js";
 import {powerSignClass} from "./color-semantics.js";
+import {isPanelFocused, isPanelContentHidden} from "./workspace.js";
 
 const SVG = "http://www.w3.org/2000/svg";
 const shape = (tag, attrs, text) => {
@@ -38,6 +39,54 @@ function axisLimit(peak, key, complete) {
   return previousLimit;
 }
 const tick = value => Number(value.toPrecision(4)).toString();
+let latestSnapshot = null;
+let quadrantSetup = false;
+let quadrantObserver = null;
+let quadrantResizeFrame = null;
+let lastQuadrantKey = "";
+function quadrantGeometry(svg) {
+  const focused = isPanelFocused("quadrant");
+  if (!focused) {
+    return {focused, width: 470, height: 430, cx: 215, cy: 195,
+      radius: 145, viewBox: "0 0 470 430"};
+  }
+  const box = svg.getBoundingClientRect?.();
+  const width = Math.max(320, box?.width || svg.clientWidth || 470);
+  const height = Math.max(280, box?.height || svg.clientHeight || 430);
+  const padLeft = 68, padRight = 28, padTop = 38, padBottom = 38;
+  const availableWidth = Math.max(180, width - padLeft - padRight);
+  const availableHeight = Math.max(180, height - padTop - padBottom);
+  const radius = Math.max(90, Math.min(availableWidth, availableHeight) / 2);
+  const cx = padLeft + availableWidth / 2;
+  const cy = padTop + availableHeight / 2;
+  return {focused, width, height, cx, cy, radius,
+    viewBox: `0 0 ${width} ${height}`};
+}
+function scheduleQuadrantResize() {
+  if (quadrantResizeFrame !== null) return;
+  quadrantResizeFrame = requestAnimationFrame(() => {
+    quadrantResizeFrame = null;
+    const svg = document.getElementById("pq-plot");
+    if (!svg || isPanelContentHidden("quadrant")) return;
+    const focused = isPanelFocused("quadrant");
+    const width = Math.round(svg.clientWidth), height = Math.round(svg.clientHeight);
+    if (!width || !height) return;
+    const key = focused ? `focused:${width}x${height}` : "normal";
+    if (key === lastQuadrantKey) return;
+    lastQuadrantKey = key;
+    renderQuadrant(latestSnapshot);
+  });
+}
+export function setupQuadrantResize() {
+  if (quadrantSetup) return;
+  quadrantSetup = true;
+  const svg = document.getElementById("pq-plot");
+  if (typeof ResizeObserver !== "undefined" && !quadrantObserver) {
+    quadrantObserver = new ResizeObserver(scheduleQuadrantResize);
+    quadrantObserver.observe(svg);
+  }
+  window.addEventListener("resize", scheduleQuadrantResize);
+}
 
 // Selected quadrant point, phase and P/Q, using the same stored channels and
 // capability rules as the plot. Used for the collapsed panel summary.
@@ -56,8 +105,18 @@ export function quadrantSummary(snapshot) {
 }
 
 export function renderQuadrant(snapshot) {
+  latestSnapshot = snapshot;
   const svg = document.getElementById("pq-plot");
   svg.replaceChildren();
+  const geometry = quadrantGeometry(svg);
+  lastQuadrantKey = geometry.focused
+    ? `focused:${Math.round(geometry.width)}x${Math.round(geometry.height)}` : "normal";
+  svg.setAttribute("viewBox", geometry.viewBox);
+  svg.dataset.plotWidth = (geometry.radius * 2).toFixed(2);
+  svg.dataset.plotHeight = (geometry.radius * 2).toFixed(2);
+  svg.dataset.originX = geometry.cx.toFixed(2);
+  svg.dataset.originY = geometry.cy.toFixed(2);
+  svg.dataset.radius = geometry.radius.toFixed(2);
   const location = document.getElementById("pq-location").value;
   const phase = ["l1", "l2", "l3", "total"].find(p =>
     document.getElementById(`show-${p}`).checked) || "total";
@@ -85,7 +144,7 @@ export function renderQuadrant(snapshot) {
   const limit = requested > 0 && Number.isFinite(requested) ?
     requested : axisLimit(peak, `${snapshot?.device_id || ""}/${location}/${phase}`,
       Boolean(p && validQ));
-  const cx = 215, cy = 195, radius = 145;
+  const {cx, cy, radius} = geometry;
   const line = (x1, y1, x2, y2, klass) =>
     svg.append(shape("line", {x1, y1, x2, y2, class: klass}));
   const text = (x, y, value, klass = "plot-label", anchor = "start") =>
@@ -100,10 +159,14 @@ export function renderQuadrant(snapshot) {
   line(cx - radius, cy, cx + radius, cy, "plot-axis");
   line(cx, cy - radius, cx, cy + radius, "plot-axis");
   text(cx, cy + radius + 19, "0", "plot-tick", "middle");
-  text(410, cy - 9, "P (W)", "plot-label", "end");
-  text(cx + 9, 29, "Q (var)");
-  for (const [x, y, label] of [[290, 118, "Q1"], [125, 118, "Q2"],
-    [125, 283, "Q3"], [290, 283, "Q4"]]) text(x, y, label, "plot-quadrant");
+  text(geometry.focused ? cx + radius : 410, cy - 9, "P (W)", "plot-label", "end");
+  text(cx + 9, geometry.focused ? cy - radius - 12 : 29, "Q (var)");
+  for (const [x, y, label] of [
+    [cx + radius * 0.517, cy - radius * 0.531, "Q1"],
+    [cx - radius * 0.621, cy - radius * 0.531, "Q2"],
+    [cx - radius * 0.621, cy + radius * 0.607, "Q3"],
+    [cx + radius * 0.517, cy + radius * 0.607, "Q4"],
+  ]) text(x, y, label, "plot-quadrant");
 
   const legend = document.getElementById("pq-legend");
   legend.replaceChildren();
@@ -125,9 +188,13 @@ export function renderQuadrant(snapshot) {
     svg.lastChild.setAttribute("stroke", COLORS[phase]);
     svg.append(shape("circle", {cx: x, cy: y, r: 6, fill: COLORS[phase],
       class: validQ ? "vector-endpoint" : "active-endpoint"}));
-    if (!validQ) text(Math.max(55, Math.min(338, x + 8)), cy - 9, "P only", "plot-label");
+    if (!validQ)
+      text(Math.max(cx - radius + 4, Math.min(cx + radius - 44, x + 8)),
+        cy - 9, "P only", "plot-label");
     if (Math.abs(p.value) > limit || validQ && Math.abs(q.value) > limit)
-      text(12, 38, "Outside axis range · values unchanged", "plot-label");
+      text(geometry.focused ? Math.max(8, cx - radius) : 12,
+        geometry.focused ? Math.max(12, cy - radius - 12) : 38,
+        "Outside axis range · values unchanged", "plot-label");
   }
 
   const info = document.getElementById("pq-calculations");

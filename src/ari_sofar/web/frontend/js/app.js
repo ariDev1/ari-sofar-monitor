@@ -1,14 +1,14 @@
 import {version, registry, latest, diagnostic, catalogue,
   acquisitionState, setAcquisition} from "./api.js";
-import {renderMeasurements, setAcBarsPaused} from "./measurements.js";
-import {renderQuadrant, quadrantSummary} from "./quadrant.js";
+import {renderMeasurements, setAcBarsPaused, setAcWorkspaceSuppressed} from "./measurements.js";
+import {renderQuadrant, quadrantSummary, setupQuadrantResize} from "./quadrant.js";
 import {refreshHistory, resetHistory, setupHistory, state as historyState} from "./history.js";
 import {setupDrawers, updateContext, setDeviceNames} from "./drawers.js";
 import {setupStorage} from "./storage.js";
 import {refreshMeterSummary} from "./meter.js";
 import {renderInternal, setupInternal} from "./internal.js";
-import {setupWorkspace, updateSummaries, isPanelCollapsed,
-  onPanelExpanded} from "./workspace.js";
+import {setupWorkspace, updateSummaries, isPanelContentHidden, isFocusMode,
+  onPanelExpanded, onFocusChange} from "./workspace.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
 let selected = null, generation = 0, socket = null, snapshot = null;
@@ -193,12 +193,16 @@ async function refresh(id = selected, token = generation, options = {}) {
     if (snapshot?.cycle?.started_at && data.cycle?.started_at &&
         data.cycle.started_at < snapshot.cycle.started_at) return;
     snapshot = data;
-    renderMeasurements(data, devices.get(id), status);
-    renderInternal(data);
+    // Focus mode hides the measurement workspace; do not redraw hidden tables
+    // or animated bars while focused. Leaving focus re-renders this same data.
+    if (!isFocusMode()) {
+      renderMeasurements(data, devices.get(id), status);
+      renderInternal(data);
+    }
     lastStatus = status;
-    // A collapsed chart does no drawing work; expanding re-renders from the
-    // latest evidence. Header summaries always update from stored measurements.
-    if (!isPanelCollapsed("quadrant")) renderQuadrant(data);
+    // A collapsed or focus-hidden chart does no drawing work; revealing
+    // re-renders from the latest stored evidence.
+    if (!isPanelContentHidden("quadrant")) renderQuadrant(data);
     updateSummaries({snapshot: data, status, quadrant: quadrantSummary(data)});
     const device = devices.get(id), cycle = data.cycle;
     text("device-name", device?.name || id);
@@ -256,7 +260,7 @@ async function refresh(id = selected, token = generation, options = {}) {
     updateContext(device, cycle?.cycle_id);
     refreshMeterSummary(id).catch(() => {});
     if (!historyState.paused && historyState.follow &&
-        !isPanelCollapsed("history") && document.visibilityState === "visible" &&
+        !isPanelContentHidden("history") && document.visibilityState === "visible" &&
         (acquisition?.actual !== "paused" && acquisition?.actual !== "pausing" ||
          !historyState.samples?.length))
       await refreshHistory();
@@ -278,8 +282,8 @@ async function select(id) {
   for (const chip of document.querySelectorAll(".device-chips button"))
     chip.classList.toggle("active", chip.dataset.id === id);
   snapshot = null;
-  renderMeasurements(null);
-  renderQuadrant(null);
+  if (!isFocusMode()) renderMeasurements(null);
+  if (!isPanelContentHidden("quadrant")) renderQuadrant(null);
   updateContext(devices.get(id), null);
   resetHistory(id);
   let response;
@@ -329,9 +333,39 @@ async function init() {
   setupStorage();
   setupHistory();
   setupInternal();
+  setupQuadrantResize();
   onPanelExpanded("quadrant", () => {
     renderQuadrant(snapshot);
     updateSummaries({snapshot, status: lastStatus, quadrant: quadrantSummary(snapshot)});
+  });
+  onFocusChange(({panel}) => {
+    if (panel) {
+      // Hidden measurement-bar rendering is suspended without pausing devices.
+      setAcWorkspaceSuppressed(true);
+    } else {
+      // Return to the ordinary dashboard using the latest accepted snapshot;
+      // no new device request is made to restore hidden panels.
+      if (snapshot) {
+        renderMeasurements(snapshot, devices.get(selected), lastStatus);
+        renderInternal(snapshot);
+        updateSummaries({snapshot, status: lastStatus,
+          quadrant: quadrantSummary(snapshot)});
+        if (!acquisitionPending && acquisition) renderAcquisition(acquisition);
+      }
+      setAcWorkspaceSuppressed(false);
+    }
+    requestAnimationFrame(() => {
+      const focused = panel;
+      if (!focused && snapshot && !isPanelContentHidden("quadrant")) {
+        renderQuadrant(snapshot);
+        updateSummaries({snapshot, status: lastStatus,
+          quadrant: quadrantSummary(snapshot)});
+      } else if (focused === "quadrant" && !isPanelContentHidden("quadrant")) {
+        renderQuadrant(snapshot);
+        updateSummaries({snapshot, status: lastStatus,
+          quadrant: quadrantSummary(snapshot)});
+      }
+    });
   });
   const consistency = document.getElementById("ac-consistency-toggle");
   consistency.addEventListener("click", () => {
@@ -349,7 +383,7 @@ async function init() {
   }
   for (const name of ["pq-location", "show-l1", "show-l2", "show-l3", "show-total", "pq-scale"])
     document.getElementById(name).addEventListener("change", () => {
-      if (!isPanelCollapsed("quadrant")) renderQuadrant(snapshot);
+      if (!isPanelContentHidden("quadrant")) renderQuadrant(snapshot);
       updateSummaries({snapshot, status: lastStatus,
         quadrant: quadrantSummary(snapshot)});
     });

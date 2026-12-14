@@ -602,6 +602,7 @@ function applyAcViews(views) {
   }
 }
 let acPaused = false;
+let acSuppressed = false;
 export function setAcBarsPaused(paused) {
   acPaused = Boolean(paused);
   if (acPaused) {
@@ -616,8 +617,23 @@ export function setAcBarsPaused(paused) {
   }
   scheduleAcAnimation();
 }
+// Focus mode hides the measurement workspace without pausing acquisition.
+// Suppress hidden bar animation independently from acquisition pause state.
+export function setAcWorkspaceSuppressed(suppressed) {
+  const next = Boolean(suppressed);
+  if (next === acSuppressed) return;
+  acSuppressed = next;
+  if (acSuppressed) {
+    if (acAnimationFrame !== null) {
+      cancelAnimationFrame(acAnimationFrame);
+      acAnimationFrame = null;
+    }
+    return;
+  }
+  scheduleAcAnimation();
+}
 function scheduleAcAnimation() {
-  if (acPaused || acAnimationFrame !== null ||
+  if (acPaused || acSuppressed || acAnimationFrame !== null ||
       document.visibilityState === "hidden" || !acVisible) return;
   acAnimationFrame = requestAnimationFrame(stepAcAnimation);
 }
@@ -643,7 +659,7 @@ function bindAcVisibility() {
   if ("IntersectionObserver" in window && !acObserver) {
     acObserver = new IntersectionObserver(entries => {
       acVisible = entries.some(entry => entry.isIntersecting);
-      if (!acVisible) {
+      if (!acVisible || acSuppressed) {
         if (acAnimationFrame !== null) {
           cancelAnimationFrame(acAnimationFrame);
           acAnimationFrame = null;
@@ -665,7 +681,7 @@ function bindAcVisibility() {
     const now = performance.now();
     acPersistence.settle(now);
     applyAcViews(acPersistence.views());
-    if (!acPaused) scheduleAcAnimation();
+    if (!acPaused && !acSuppressed) scheduleAcAnimation();
   });
 }
 function renderAcWorkspace(snapshot, map, deviceId, stale = false, pccSource = null) {

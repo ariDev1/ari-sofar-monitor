@@ -218,3 +218,40 @@
 .workspace-controls button { padding: 1px 5px; font: .54rem var(--mono); color: var(--muted); background: var(--inset); border: 1px solid var(--border); cursor: pointer; }
 .workspace-controls button:hover { color: var(--text); }
 .workspace-controls button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Focus Mode panel header controls (presentation only) */
+.panel-header .panel-focus { margin-left: auto; }
+.panel-header .panel-focus + .panel-collapse { margin-left: -3px; }
+.panel-focus { flex: 0 0 auto; width: 18px; height: 18px; padding: 0; display: inline-flex; align-items: center; justify-content: center; background: var(--inset); border: 1px solid var(--border); color: var(--muted); cursor: pointer; }
+.panel-focus:hover { color: var(--text); border-color: var(--border-strong); }
+.panel-focus:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.panel-focus-icon { display: block; width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: square; stroke-linejoin: miter; pointer-events: none; }
+
+/* Focus Mode is a temporary native workspace state, never persisted. */
+.workstation[data-focus-panel] {
+  width: 100%; max-width: none;
+  height: 100vh; min-height: 0;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  align-content: stretch;
+}
+.workstation[data-focus-panel] > .ac-section,
+.workstation[data-focus-panel] > .dc-grid,
+.workstation[data-focus-panel] > .internal-strip { display: none !important; }
+.workstation[data-focus-panel] > .science-grid {
+  display: block; height: 100%; min-height: 0; min-width: 0;
+}
+.workstation[data-focus-panel] > .science-grid > [data-workspace-panel] {
+  display: none !important;
+}
+.workstation[data-focus-panel] > .science-grid > [data-focus-active="true"] {
+  display: grid !important; height: 100%; min-height: 0;
+}
+@media (max-height: 620px), (max-width: 600px) {
+  .workstation[data-focus-panel] { height: auto; min-height: 100vh; }
+  .workstation[data-focus-panel] > .science-grid {
+    height: auto; min-height: 0;
+  }
+  .workstation[data-focus-panel] > .science-grid > [data-focus-active="true"] {
+    height: auto;
+  }
+}

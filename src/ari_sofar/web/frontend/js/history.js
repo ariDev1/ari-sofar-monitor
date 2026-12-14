@@ -5,7 +5,8 @@ import {formatValue} from "./formatting.js";
 import {powerSignClass} from "./color-semantics.js";
 import {COLORS, FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
   isCounterGroup, diagnosticField, seriesColor} from "./history-config.js";
-import {isPanelCollapsed, onPanelExpanded, setPanelSummary} from "./workspace.js";
+import {isPanelCollapsed, isPanelContentHidden, isPanelFocused,
+  isPanelHiddenByFocus, onPanelExpanded, onFocusChange, setPanelSummary} from "./workspace.js";
 import {rollingTrend, stepPath, linePath, monotonePath,
   counterIncrements} from "./trend.js";
 
@@ -98,6 +99,11 @@ function renderEnergy(results) {
   }
   target.append(table);
 }
+let historySetup = false;
+let plotObserver = null;
+let plotResizeFrame = null;
+let lastPlotDimensions = {width: 0, height: 0};
+let plotModel = {points: [], geometry: null};
 export const state = {
   deviceId: null, group: "ac", location: "inverter", field: "P",
   available: new Set(), series: [], samples: [], pages: new Map(), failures: new Map(),
@@ -181,7 +187,7 @@ export function resetHistory(deviceId, definitions = []) {
   element("energy-summary").textContent = "Select P(t)";
   updateControls();
   renderPlot();
-  loadDiagnosticAvailability();
+  if (!isPanelHiddenByFocus("history")) loadDiagnosticAvailability();
 }
 async function loadDiagnosticAvailability() {
   const deviceId = state.deviceId, generation = state.generation;
@@ -380,7 +386,7 @@ async function loadChannel(series, start, end, incremental, signal) {
 }
 export async function refreshHistory(force = false) {
   if (!state.deviceId || (state.paused && !force) || !state.series.length) return;
-  if (!force && (state.controller || isPanelCollapsed("history") ||
+  if (!force && (state.controller || isPanelContentHidden("history") ||
                  document.visibilityState === "hidden" ||
                  Date.now() - state.lastRefreshAt < 10000)) return;
   invalidate();
@@ -528,13 +534,58 @@ function groupTitle() {
       state.group === "pv" ? "DC input" :
       state.group === "internal" ? "Internal" : "Battery"}`;
 }
+function plotDimensions(svg) {
+  const focused = isPanelFocused("history");
+  const fallbackWidth = svg.parentElement?.clientWidth || 760;
+  const fallbackHeight = svg.parentElement?.clientHeight || 310;
+  const width = Math.max(240, Math.round(svg.clientWidth || fallbackWidth || 760));
+  const height = Math.max(200, Math.round(svg.clientHeight || fallbackHeight || 310));
+  const plotLeft = focused ? (width < 420 ? 48 : 64) : (width < 420 ? 46 : 62);
+  const right = focused ? (width < 420 ? 12 : 20) : (width < 420 ? 12 : 18);
+  const plotRight = Math.max(plotLeft + 80, width - right);
+  const plotTop = focused ? (height < 300 ? 22 : 26)
+    : Math.max(20, Math.min(49, height * 0.16));
+  const bottomMargin = focused ? (height < 300 ? 28 : 34)
+    : Math.max(26, Math.min(86, height * 0.28));
+  const plotBottom = Math.max(plotTop + 60, height - bottomMargin);
+  return {
+    focused, width, height, plotLeft, plotTop, plotRight, plotBottom,
+    plotWidth: plotRight - plotLeft, plotHeight: plotBottom - plotTop,
+  };
+}
+function niceTickValues(minimum, maximum, target) {
+  const span = maximum - minimum;
+  if (!(span > 0) || !Number.isFinite(span)) return [minimum, maximum];
+  const rough = span / Math.max(1, target - 1);
+  const magnitude = 10 ** Math.floor(Math.log10(rough));
+  const step = ([1, 2, 2.5, 5, 10].find(m => m * magnitude >= rough) || 10) * magnitude;
+  const values = [];
+  const start = Math.ceil(minimum / step - 1e-9) * step;
+  for (let value = start; value <= maximum + step * 1e-9 && values.length < 40;
+       value += step) {
+    const rounded = Number(value.toPrecision(12));
+    if (rounded >= minimum - 1e-9 && rounded <= maximum + 1e-9) values.push(rounded);
+  }
+  if (!values.length) return [minimum, maximum];
+  return [...new Set(values)];
+}
 export function renderPlot() {
   mode();
-  // Collapsed history keeps its data and selections but does no plot work;
-  // expanding re-renders from the latest stored evidence.
-  if (isPanelCollapsed("history")) return;
+  // Collapsed or focus-hidden history keeps its data and selections but does
+  // no plot work; revealing re-renders from the latest stored evidence.
+  if (isPanelContentHidden("history")) return;
   const svg = element("history-plot");
   svg.replaceChildren();
+  const dims = plotDimensions(svg);
+  lastPlotDimensions = {width: dims.width, height: dims.height};
+  plotModel = {points: [], geometry: dims};
+  svg.setAttribute("viewBox", `0 0 ${dims.width} ${dims.height}`);
+  svg.dataset.plotLeft = dims.plotLeft.toFixed(2);
+  svg.dataset.plotTop = dims.plotTop.toFixed(2);
+  svg.dataset.plotWidth = dims.plotWidth.toFixed(2);
+  svg.dataset.plotHeight = dims.plotHeight.toFixed(2);
+  svg.dataset.viewWidth = String(dims.width);
+  svg.dataset.viewHeight = String(dims.height);
   const diagnostic = isDiagnosticGroup(state.group);
   const counter = isCounterGroup(state.group);
   const kind = measurementKind();
@@ -573,27 +624,49 @@ export function renderPlot() {
   if (manualMin !== "") minimum = Number(manualMin);
   if (manualMax !== "") maximum = Number(manualMax);
   if (!Number.isFinite(minimum) || !Number.isFinite(maximum) || minimum >= maximum) {
-    label(svg, 90, 130, "Invalid Y-axis range · minimum must be less than maximum");
+    label(svg, dims.plotLeft + dims.plotWidth / 2,
+      dims.plotTop + dims.plotHeight / 2,
+      "Invalid Y-axis range · minimum must be less than maximum", "middle");
     return;
   }
   const end = state.end ? Date.parse(state.end) : Date.now();
   const start = end - Number(element("history-window").value) * 1000;
-  const x = t => 62 + Math.max(0, Math.min(1, (t - start) / Math.max(1, end - start))) * 680;
-  const y = v => 224 - (v - minimum) / (maximum - minimum) * 175;
-  const clamp = v => Math.max(49, Math.min(222, v));
-  for (const fraction of [0, .25, .5, .75, 1]) {
-    const gx = 62 + fraction * 680;
-    svg.append(node("line", {x1: gx, x2: gx, y1: 47, y2: 224, class: "chart-grid"}));
+  const x = t => dims.plotLeft + Math.max(0, Math.min(1,
+    (t - start) / Math.max(1, end - start))) * dims.plotWidth;
+  const y = v => dims.plotBottom -
+    (v - minimum) / (maximum - minimum) * dims.plotHeight;
+  const clamp = v => Math.max(dims.plotTop,
+    Math.min(dims.plotBottom - 2, v));
+  const xTickCount = dims.focused ?
+    (dims.plotWidth < 460 ? 2 : dims.plotWidth < 900 ? 3 :
+      dims.plotWidth < 1500 ? 5 : dims.plotWidth < 2600 ? 7 : 9) : 2;
+  const xGridIntervals = dims.focused ? Math.max(4, xTickCount - 1) : 4;
+  for (let index = 0; index <= xGridIntervals; index++) {
+    const gx = dims.plotLeft + (index / xGridIntervals) * dims.plotWidth;
+    svg.append(node("line", {x1: gx, x2: gx, y1: dims.plotTop,
+      y2: dims.plotBottom, class: "chart-grid"}));
   }
-  for (const v of [minimum, 0, maximum]) {
+  const horizontalTicks = dims.focused ?
+    niceTickValues(minimum, maximum,
+      dims.plotHeight < 280 ? 3 : dims.plotHeight < 440 ? 5 :
+        dims.plotHeight < 700 ? 7 : 9) : [minimum, 0, maximum];
+  for (const v of horizontalTicks) {
     if (v < minimum || v > maximum) continue;
-    svg.append(node("line", {x1: 62, x2: 742, y1: y(v), y2: y(v),
-      class: v === 0 ? "chart-zero" : "chart-grid"}));
-    label(svg, 55, y(v) - 3, formatValue(v, state.series[0]?.channel, unit), "end");
+    svg.append(node("line", {x1: dims.plotLeft, x2: dims.plotRight,
+      y1: y(v), y2: y(v), class: v === 0 ? "chart-zero" : "chart-grid"}));
+    label(svg, dims.plotLeft - 7, y(v) - 3,
+      formatValue(v, state.series[0]?.channel, unit), "end");
   }
-  if (minimum > 0 || maximum < 0) label(svg, 66, 39, "Zero outside visible range");
-  label(svg, 62, 250, new Date(start).toISOString().slice(11, 19) + " UTC");
-  label(svg, 742, 250, new Date(end).toISOString().slice(11, 19) + " UTC", "end");
+  if (minimum > 0 || maximum < 0)
+    label(svg, dims.plotLeft + 4, dims.plotTop - 10, "Zero outside visible range");
+  for (let index = 0; index < xTickCount; index++) {
+    const fraction = xTickCount === 1 ? 0 : index / (xTickCount - 1);
+    const at = start + (end - start) * fraction;
+    const text = new Date(at).toISOString().slice(11, 19) + " UTC";
+    const anchor = index === 0 ? "start" : index === xTickCount - 1 ? "end" : "middle";
+    label(svg, dims.plotLeft + fraction * dims.plotWidth,
+      dims.plotBottom + (dims.focused ? 20 : 26), text, anchor);
+  }
   element("chart-title").textContent = groupTitle() + (incrementMode ? " · derived increment" : "");
   const diagnosticPower = state.group === "ac" && state.field === "P" &&
     state.samples.some(s => s.capability_status === "unsupported");
@@ -631,7 +704,8 @@ export function renderPlot() {
     if (!diagnostic) {
       for (const failure of state.failures.get(s.channel)?.markers || []) {
         const fx = x(Date.parse(failure.at));
-        const mark = node("line", {x1: fx, x2: fx, y1: 46, y2: 223, class: "history-gap"});
+        const mark = node("line", {x1: fx, x2: fx, y1: dims.plotTop - 3,
+          y2: dims.plotBottom - 1, class: "history-gap"});
         mark.setAttribute("aria-label", `${s.phase} failed request ${failure.at} ${failure.reason}`);
         svg.append(mark);
       }
@@ -667,7 +741,8 @@ export function renderPlot() {
       for (const entry of increments) {
         if (entry.state === "increment") continue;
         const ex = x(entry.time);
-        const mark = node("line", {x1: ex, x2: ex, y1: 46, y2: 223,
+        const mark = node("line", {x1: ex, x2: ex, y1: dims.plotTop - 3,
+          y2: dims.plotBottom - 1,
           class: entry.state === "gap" ? "history-gap" : "history-reset"});
         mark.setAttribute("aria-label", `${s.phase} counter ${entry.state.replaceAll("_", " ")} ` +
           `at ${new Date(entry.time).toISOString()}`);
@@ -677,7 +752,8 @@ export function renderPlot() {
       for (let index = 1; index < storedPoints.length; index++) {
         if (storedPoints[index].time - storedPoints[index - 1].time > gapSeconds * 1000) {
           const gap = node("line", {x1: x(storedPoints[index - 1].time),
-            x2: x(storedPoints[index].time), y1: 229, y2: 229, class: "history-gap"});
+            x2: x(storedPoints[index].time), y1: dims.plotBottom + 5,
+            y2: dims.plotBottom + 5, class: "history-gap"});
           gap.setAttribute("aria-label", `${s.phase} ` +
             `${diagnostic ? "missing diagnostic interval" : "missing interval"}`);
           svg.append(gap);
@@ -701,7 +777,7 @@ export function renderPlot() {
           `over ${state.trendWindow} s; not a measurement`);
         svg.append(path);
       } else {
-        label(svg, 90, 40,
+        label(svg, dims.plotLeft + 28, Math.max(14, dims.plotTop - 9),
           `Trend needs at least 3 stored samples within ${state.trendWindow} s`, "start",
           "history-trend-note");
       }
@@ -729,18 +805,74 @@ export function renderPlot() {
           `${sample ? sample.value : point.value} ${unit}${sample?.source === "diagnostic" ?
             " · stored diagnostic evidence" : ""}${counter && incrementMode ?
             " · derived increment" : ""}${actualY !== py ? " outside vertical range" : ""}`);
-        if (sample) circle.addEventListener("click", () =>
-          select({...sample, phase: s.phase, series_id: s.channel}));
+        if (sample) {
+          const target = {...sample, phase: s.phase, series_id: s.channel};
+          plotModel.points.push({x: px, y: py, target});
+          circle.addEventListener("click", () => select(target));
+        }
         svg.append(circle);
       }
     }
   }
   if (diagnostic && state.diagnosticError && !visible.length)
-    label(svg, 90, 130, `Stored diagnostic history unavailable · ${state.diagnosticError}`,
-      "start", "history-unavailable");
+    label(svg, dims.plotLeft + dims.plotWidth / 2,
+      dims.plotTop + dims.plotHeight / 2,
+      `Stored diagnostic history unavailable · ${state.diagnosticError}`,
+      "middle", "history-unavailable");
   else if (!visible.length && !counter)
-    label(svg, 90, 130, "No stored samples in selected time range");
-  if (counter && !counterData.length) label(svg, 90, 130, "No stored counter observations in selected time range");
+    label(svg, dims.plotLeft + dims.plotWidth / 2,
+      dims.plotTop + dims.plotHeight / 2,
+      "No stored samples in selected time range", "middle");
+  if (counter && !counterData.length)
+    label(svg, dims.plotLeft + dims.plotWidth / 2,
+      dims.plotTop + dims.plotHeight / 2,
+      "No stored counter observations in selected time range", "middle");
+}
+function eventPlotPoint(svg, event) {
+  const ctm = svg.getScreenCTM?.();
+  if (ctm && svg.createSVGPoint) {
+    const point = svg.createSVGPoint();
+    point.x = event.clientX;
+    point.y = event.clientY;
+    const local = point.matrixTransform(ctm.inverse());
+    return {x: local.x, y: local.y};
+  }
+  const rect = svg.getBoundingClientRect();
+  const view = svg.viewBox.baseVal;
+  return {
+    x: view && rect.width ? (event.clientX - rect.left) / rect.width * view.width : 0,
+    y: view && rect.height ? (event.clientY - rect.top) / rect.height * view.height : 0,
+  };
+}
+function nearestPlottedPoint(svg, event) {
+  if (!plotModel.points.length) return null;
+  const location = eventPlotPoint(svg, event);
+  let best = null, bestDistance = Infinity;
+  for (const point of plotModel.points) {
+    const distance = Math.hypot(point.x - location.x, point.y - location.y);
+    if (distance < bestDistance) { best = point; bestDistance = distance; }
+  }
+  return bestDistance <= 16 ? best : null;
+}
+function scheduleHistoryResize() {
+  if (plotResizeFrame !== null) return;
+  plotResizeFrame = requestAnimationFrame(() => {
+    plotResizeFrame = null;
+    const svg = element("history-plot");
+    if (!svg || !state.deviceId || isPanelContentHidden("history")) return;
+    const width = Math.round(svg.clientWidth), height = Math.round(svg.clientHeight);
+    if (!width || !height) return;
+    if (width === lastPlotDimensions.width && height === lastPlotDimensions.height) return;
+    renderPlot();
+  });
+}
+function setupHistoryResize() {
+  const svg = element("history-plot");
+  if (typeof ResizeObserver !== "undefined" && !plotObserver) {
+    plotObserver = new ResizeObserver(scheduleHistoryResize);
+    plotObserver.observe(svg);
+  }
+  window.addEventListener("resize", scheduleHistoryResize);
 }
 export async function select(item, pin = true) {
   if (!item) return;
@@ -910,6 +1042,8 @@ function setLayer(name, value) {
   if (measurementKind() === "counter") renderCounterSummary();
 }
 export function setupHistory() {
+  if (historySetup) return;
+  historySetup = true;
   element("history-group").addEventListener("change", event =>
     changeContext(() => { state.group = event.target.value; }));
   element("history-location").addEventListener("change", event =>
@@ -922,6 +1056,11 @@ export function setupHistory() {
     const next = index < 0 ? (event.key === "ArrowRight" ? 0 : points.length - 1) :
       Math.max(0, Math.min(points.length - 1, index + (event.key === "ArrowRight" ? 1 : -1)));
     select(points[next]).catch(console.error);
+  });
+  element("history-plot").addEventListener("click", event => {
+    if (event.target.closest?.("circle")) return;
+    const nearest = nearestPlottedPoint(element("history-plot"), event);
+    if (nearest) select(nearest.target).catch(console.error);
   });
   element("history-pause").addEventListener("click", () => {
     state.paused = !state.paused;
@@ -994,13 +1133,36 @@ export function setupHistory() {
     renderPlot();
     refreshHistory(true).catch(console.error);
   });
+  onFocusChange(({panel}) => {
+    if (isPanelContentHidden("history")) {
+      // A focused Four-Quadrant view suppresses hidden history work entirely.
+      if (state.controller) {
+        state.controller.abort();
+        state.controller = null;
+      }
+      return;
+    }
+    requestAnimationFrame(() => {
+      if (isPanelContentHidden("history")) return;
+      renderPlot();
+      if (state.deviceId && state.diagnosticFields === null)
+        loadDiagnosticAvailability();
+      if (!state.paused && state.follow) {
+        if (panel === "history" && isPanelCollapsed("history"))
+          refreshHistory(true).catch(console.error);
+        else
+          refreshHistory().catch(console.error);
+      }
+    });
+  });
+  setupHistoryResize();
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       if (state.controller) state.controller.abort();
       state.controller = null;
       return;
     }
-    if (!state.paused && state.follow && !isPanelCollapsed("history"))
+    if (!state.paused && state.follow && !isPanelContentHidden("history"))
       refreshHistory(true).catch(console.error);
   });
 }
