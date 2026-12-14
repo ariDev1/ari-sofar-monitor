@@ -380,7 +380,9 @@ async function loadChannel(series, start, end, incremental, signal) {
 }
 export async function refreshHistory(force = false) {
   if (!state.deviceId || (state.paused && !force) || !state.series.length) return;
-  if (!force && (state.controller || Date.now() - state.lastRefreshAt < 4000)) return;
+  if (!force && (state.controller || isPanelCollapsed("history") ||
+                 document.visibilityState === "hidden" ||
+                 Date.now() - state.lastRefreshAt < 10000)) return;
   invalidate();
   const generation = state.generation, deviceId = state.deviceId, controller = new AbortController();
   state.controller = controller;
@@ -409,14 +411,18 @@ export async function refreshHistory(force = false) {
     const last = state.samples.at(-1);
     element("history-last").textContent = utcLabel(last && timestamp(last));
     element("history-last").title = (last && timestamp(last)) || "—";
+    const autoSelectDue = Date.now() - (state.lastAutoSelectAt || 0) >= 10000;
     if (!state.pinned && state.follow && !state.paused && visible.length &&
+        autoSelectDue &&
         (!state.selected || identity(visible.at(-1)) !== identity(state.selected) ||
-         !state.selectedEvidence))
+         !state.selectedEvidence)) {
+      state.lastAutoSelectAt = Date.now();
       select(visible.at(-1), false).catch(console.error);
+    }
     renderPlot();
     if (measurementKind() === "counter") renderCounterSummary();
     else if (measurementKind() === "instantaneous" && state.field === "P" &&
-             (!state.energyAt || Date.now() - state.energyAt > 20000))
+             (!state.energyAt || Date.now() - state.energyAt > 60000))
       refreshEnergy().catch(console.error);
   } catch (error) {
     if (error.name !== "AbortError") throw error;
@@ -986,6 +992,15 @@ export function setupHistory() {
   });
   onPanelExpanded("history", () => {
     renderPlot();
-    refreshEnergy(true).catch(console.error);
+    refreshHistory(true).catch(console.error);
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      if (state.controller) state.controller.abort();
+      state.controller = null;
+      return;
+    }
+    if (!state.paused && state.follow && !isPanelCollapsed("history"))
+      refreshHistory(true).catch(console.error);
   });
 }

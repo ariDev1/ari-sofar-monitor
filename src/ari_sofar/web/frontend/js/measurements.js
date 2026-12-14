@@ -158,6 +158,7 @@ function setValue(element, m, channel) {
       "Declared unsupported by this response's capability mask; the original word remains stored" :
     channel.includes("power_factor_") && channel.endsWith("_candidate") ?
       "Candidate inverter power-factor definition; validation pending" : "";
+  element._titleBase = number.title;
   element.classList.toggle("unexpected", Boolean(m?.outside_expected_range));
   element.classList.toggle("diagnostic", diagnostic);
   element.classList.toggle("provisional", Boolean(m && (
@@ -511,61 +512,85 @@ function buildAcWorkspace() {
 // across L1-L3 only, so phases are comparable; the reported total never sets
 // the scale. Signed rows grow from the cell centre, unsigned from the left.
 // A missing/unsupported value draws no bar; a measured zero draws a tick.
+function meterParts(meter) {
+  const part = selector => meter.querySelector(selector);
+  return {
+    track: part(".meter-track"),
+    levelPos: part(".meter-level.pos"), levelNeg: part(".meter-level.neg"),
+    trailPos: part(".meter-trail.pos"), trailNeg: part(".meter-trail.neg"),
+    peakPos: part(".meter-peak.pos"), peakNeg: part(".meter-peak.neg"),
+    instant: part(".meter-instant"),
+  };
+}
+function setMeasure(part, property, value) {
+  if (!part) return;
+  const key = `_sofar${property}`;
+  if (part[key] === value) return;
+  part[key] = value;
+  part.style[property] = value;
+}
+function setScale(part, percent, base) {
+  if (!part) return;
+  const value = `scaleX(${Math.max(0, Math.min(1, percent / base)).toFixed(4)})`;
+  const key = "_sofarScale";
+  if (part[key] === value) return;
+  part[key] = value;
+  part.style.transform = value;
+}
 function applyMeter(item, view) {
   const cell = item.cell;
-  const meter = cell.querySelector(".cell-meter");
+  const meter = item.meterElement || (item.meterElement = cell.querySelector(".cell-meter"));
   if (!meter) return;
+  if (!item.parts) item.parts = meterParts(meter);
+  const parts = item.parts;
   if (!view || !view.valid) {
-    meter.hidden = true;
-    cell.dataset.meterState = "na";
-    delete cell.dataset.overRange;
+    if (!meter.hidden) meter.hidden = true;
+    if (cell.dataset.meterState !== "na") cell.dataset.meterState = "na";
+    if ("overRange" in cell.dataset) delete cell.dataset.overRange;
     return;
   }
-  meter.hidden = false;
-  cell.dataset.meterState = view.value === 0 ? "zero" : "set";
+  if (meter.hidden) meter.hidden = false;
+  const state = view.value === 0 ? "zero" : "set";
+  if (cell.dataset.meterState !== state) cell.dataset.meterState = state;
   if (cell.dataset.quantity === "active") {
     const klass = powerSignClass(view.value);
-    if (klass) cell.dataset.sign = klass.replace("power-", "");
-    else delete cell.dataset.sign;
-  }
-  const setWidth = (selector, percent) => {
-    const part = meter.querySelector(selector);
-    if (part) part.style.width = `${percent.toFixed(2)}%`;
-  };
-  setWidth(".meter-level.pos", view.pctPos);
-  setWidth(".meter-level.neg", view.pctNeg);
-  setWidth(".meter-trail.pos", view.trailPctPos);
-  setWidth(".meter-trail.neg", view.trailPctNeg);
-  const setMarker = (selector, percent) => {
-    const part = meter.querySelector(selector);
-    if (part) part.style.left = `${percent.toFixed(2)}%`;
-  };
-  if (item.config.signed) {
-    setMarker(".meter-peak.pos", 50 + view.peakPctPos);
-    setMarker(".meter-peak.neg", 50 - view.peakPctNeg);
-  } else {
-    setMarker(".meter-peak.pos", view.peakPctPos);
-  }
-  const instant = meter.querySelector(".meter-instant");
-  if (instant) {
-    if (item.config.signed) {
-      instant.style.left = view.value < 0 ?
-        `calc(50% - ${view.instPct.toFixed(2)}%)` :
-        `calc(50% + ${view.instPct.toFixed(2)}%)`;
-    } else {
-      instant.style.left = `${view.instPct.toFixed(2)}%`;
+    const sign = klass ? klass.replace("power-", "") : null;
+    if (cell.dataset.sign !== (sign || undefined)) {
+      if (sign) cell.dataset.sign = sign;
+      else delete cell.dataset.sign;
     }
   }
-  cell.dataset.overRange = view.overRange ? "true" : "false";
-  const strong = cell.querySelector("strong");
+  const base = item.config.signed ? 50 : 100;
+  setScale(parts.levelPos, view.pctPos, base);
+  setScale(parts.levelNeg, view.pctNeg, base);
+  setScale(parts.trailPos, view.trailPctPos, base);
+  setScale(parts.trailNeg, view.trailPctNeg, base);
+  if (item.config.signed) {
+    setMeasure(parts.peakPos, "left", `${(50 + view.peakPctPos).toFixed(2)}%`);
+    setMeasure(parts.peakNeg, "left", `${(50 - view.peakPctNeg).toFixed(2)}%`);
+  } else {
+    setMeasure(parts.peakPos, "left", `${view.peakPctPos.toFixed(2)}%`);
+  }
+  if (parts.instant) {
+    const left = item.config.signed ?
+      (view.value < 0 ? `calc(50% - ${view.instPct.toFixed(2)}%)` :
+        `calc(50% + ${view.instPct.toFixed(2)}%)`) :
+      `${view.instPct.toFixed(2)}%`;
+    setMeasure(parts.instant, "left", left);
+  }
+  const over = view.overRange ? "true" : "false";
+  if (cell.dataset.overRange !== over) cell.dataset.overRange = over;
+  const strong = item.strong || (item.strong = cell.querySelector("strong"));
   const unit = item.config.unit;
   if (view.scale != null && strong) {
     const scaleText = item.config.pf ? view.scale.toFixed(2) :
       formatValue(view.scale, item.channel, unit).replace(/^[+-]/, "");
     const marker = "; graphical bar scale ";
-    const base = strong.title.split(marker)[0];
-    strong.title = `${base}${marker}${
+    if (item.scaleText !== scaleText) item.scaleText = scaleText;
+    const base = cell._titleBase ?? strong.title.split(marker)[0];
+    const desired = `${base}${marker}${
       item.config.signed ? "±" : "0–"}${scaleText}${unit ? ` ${unit}` : ""}`;
+    if (strong.title !== desired) strong.title = desired;
   }
 }
 function applyAcViews(views) {
@@ -581,8 +606,15 @@ function scheduleAcAnimation() {
       !acVisible) return;
   acAnimationFrame = requestAnimationFrame(stepAcAnimation);
 }
+const AC_FRAME_MS = 1000 / 15;
+let lastAcFrame = 0;
 function stepAcAnimation(timestamp) {
   acAnimationFrame = null;
+  if (timestamp - lastAcFrame < AC_FRAME_MS - 1) {
+    scheduleAcAnimation();
+    return;
+  }
+  lastAcFrame = timestamp;
   const views = acPersistence.step(timestamp);
   applyAcViews(views);
   if (!acPersistence.settled(timestamp)) scheduleAcAnimation();

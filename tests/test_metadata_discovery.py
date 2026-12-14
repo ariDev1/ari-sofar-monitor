@@ -351,7 +351,7 @@ def test_v6_to_v7_migration_preserves_auxiliary_raw_words(tmp_path):
     store.close()
     migrated = Store(database)
     try:
-        assert migrated.db.execute("SELECT version FROM schema_info").fetchone()[0] == 7
+        assert migrated.db.execute("SELECT version FROM schema_info").fetchone()[0] == 8
         assert migrated.db.execute(
             "SELECT discovery_status FROM auxiliary_snapshots WHERE snapshot_id='old'"
         ).fetchone()[0] == "legacy_unknown"

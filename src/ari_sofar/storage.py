@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from .measurements import BlockResult, DecodedMeasurement, iso
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 class Store:
@@ -74,6 +74,9 @@ class Store:
         if current[0] == 6:
             self._migrate_v6_to_v7()
             current = (7,)
+        if current[0] == 7:
+            self._migrate_v7_to_v8()
+            current = (8,)
         if current[0] != SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported database schema version {current[0]}")
 
@@ -304,6 +307,23 @@ class Store:
             self.db.execute("""ALTER TABLE auxiliary_snapshots ADD COLUMN
                 discovery_status TEXT NOT NULL DEFAULT 'legacy_unknown'""")
             self.db.execute("UPDATE schema_info SET version=7")
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def _migrate_v7_to_v8(self):
+        """Additive index for bounded failure-marker queries.
+
+        Measured on the 3.4 GB operational snapshot, ``series_failures`` took
+        about 195 ms per history channel because the name index could not
+        constrain the time range. No stored row is rewritten.
+        """
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute("""CREATE INDEX IF NOT EXISTS blocks_device_name_time
+              ON blocks(device_id,name,request_started_at)""")
+            self.db.execute("UPDATE schema_info SET version=8")
             self.db.commit()
         except Exception:
             self.db.rollback()

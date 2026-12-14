@@ -11,6 +11,7 @@ let currentDevice = null, currentCycle = null, lastRaw = null;
 let drawerRender = 0;
 let comparisonMode = false, comparisonData = null, lastSettings = null;
 let deviceNames = new Map();
+let lastDrawerContextAt = 0, lastDrawerContextCycle = null;
 function superseded(token, deviceId) {
   return token !== drawerRender || currentDevice?.id !== deviceId;
 }
@@ -775,6 +776,10 @@ async function loadAuxiliary(name, deviceId, token) {
   });
 }
 async function loadDrawer(name, deviceId, cycleId) {
+  if (!["settings", "energy-counters", "device", "export"].includes(name)) {
+    lastDrawerContextAt = Date.now();
+    lastDrawerContextCycle = cycleId;
+  }
   // Only a newer drawer render or a device change supersedes this render.
   const token = ++drawerRender;
   if (name === "meter") {
@@ -1210,9 +1215,12 @@ export function updateContext(device, cycleId) {
       installation_description: device?.installation_description,
     }));
   const open = document.querySelector(".drawer:not([hidden])");
-  if (open && currentDevice && open.dataset.drawer !== "export")
-    if (changedDevice || !["settings", "energy-counters", "device"].includes(open.dataset.drawer))
-      loadDrawer(open.dataset.drawer, currentDevice.id, currentCycle).catch(showError);
+  if (!open || !currentDevice || open.dataset.drawer === "export") return;
+  const refreshable = !["settings", "energy-counters", "device"].includes(open.dataset.drawer);
+  const due = cycleId !== lastDrawerContextCycle &&
+    Date.now() - lastDrawerContextAt >= 10000;
+  if (changedDevice || (refreshable && due))
+    loadDrawer(open.dataset.drawer, currentDevice.id, currentCycle).catch(showError);
 }
 function showError(error) {
   console.error("drawer error", error);

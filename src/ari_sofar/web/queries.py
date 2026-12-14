@@ -951,32 +951,57 @@ class EvidenceQueries:
         }
         return comparison
 
+    def _latest_internal_mask(self, db, device_id):
+        row = db.execute("""
+            SELECT * FROM blocks WHERE device_id=? AND name='internal_mask'
+              AND outcome='success' AND raw_words_json IS NOT NULL
+            ORDER BY block_id DESC LIMIT 1
+        """, (device_id,)).fetchone()
+        return _block(row) if row is not None else None
+
+    def _latest_measurement(self, db, device_id, name):
+        row = db.execute(f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
+            LEFT JOIN blocks b ON b.block_id=m.block_id
+            JOIN cycles c ON c.cycle_id=m.cycle_id
+            WHERE m.device_id=? AND m.name=?
+            ORDER BY m.measurement_id DESC LIMIT 1""",
+            (device_id, name)).fetchone()
+        return _measurement(row) if row is not None else None
+
+    def _latest_block(self, db, device_id, name):
+        row = db.execute("""SELECT * FROM blocks WHERE device_id=? AND name=?
+            ORDER BY block_id DESC LIMIT 1""", (device_id, name)).fetchone()
+        return _block(row) if row is not None else None
+
     def latest_internal_mask(self, device_id):
         with self.connect() as db:
-            row = db.execute("""
-                SELECT * FROM blocks WHERE device_id=? AND name='internal_mask'
-                  AND outcome='success' AND raw_words_json IS NOT NULL
-                ORDER BY block_id DESC LIMIT 1
-            """, (device_id,)).fetchone()
-            return _block(row) if row is not None else None
+            return self._latest_internal_mask(db, device_id)
 
     def latest_measurement(self, device_id, name):
         """Latest successful persisted observation, independent of the cycle."""
         with self.connect() as db:
-            row = db.execute(f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
-                LEFT JOIN blocks b ON b.block_id=m.block_id
-                JOIN cycles c ON c.cycle_id=m.cycle_id
-                WHERE m.device_id=? AND m.name=?
-                ORDER BY m.measurement_id DESC LIMIT 1""",
-                (device_id, name)).fetchone()
-            return _measurement(row) if row is not None else None
+            return self._latest_measurement(db, device_id, name)
 
     def latest_block(self, device_id, name):
         """Latest request outcome for one internal block, including failures."""
         with self.connect() as db:
-            row = db.execute("""SELECT * FROM blocks WHERE device_id=? AND name=?
-                ORDER BY block_id DESC LIMIT 1""", (device_id, name)).fetchone()
-            return _block(row) if row is not None else None
+            return self._latest_block(db, device_id, name)
+
+    def latest_internal(self, device_id):
+        """One read-only connection for the four infrequent internal lookups.
+
+        These values are presented with their original timestamps; combining
+        the lookups changes only connection/dispatch overhead.
+        """
+        with self.connect() as db:
+            return {
+                "mask": self._latest_internal_mask(db, device_id),
+                "state": self._latest_measurement(db, device_id,
+                                                  "inverter_operating_state"),
+                "bus": self._latest_measurement(db, device_id, "dc_bus_voltage"),
+                "state_block": self._latest_block(db, device_id, "state"),
+                "bus_block": self._latest_block(db, device_id, "dc_bus_voltage"),
+            }
 
     def latest(self, device_id):
         with self.connect() as db:
@@ -1047,7 +1072,8 @@ class EvidenceQueries:
             if block_name is None:
                 row = db.execute("""SELECT b.name FROM measurements m
                     JOIN blocks b ON b.block_id=m.block_id WHERE m.device_id=?
-                    AND m.name=? ORDER BY m.measurement_id DESC LIMIT 1""",
+                    AND m.name=?
+                    ORDER BY m.response_received_at DESC,m.measurement_id DESC LIMIT 1""",
                     (device_id, name)).fetchone()
                 block_name = row[0] if row else None
             blocks = db.execute("""SELECT request_started_at,outcome,decode_outcome,

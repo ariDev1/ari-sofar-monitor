@@ -78,8 +78,55 @@ def test_v1_database_migrates_without_changing_original_measurement_evidence(tmp
     original_raw = db.execute("select raw_words_json from blocks").fetchone()[0]
     db.close()
     store = Store(path)
-    assert store.db.execute("select version from schema_info").fetchone()[0] == 7
+    assert store.db.execute("select version from schema_info").fetchone()[0] == 8
     assert store.db.execute("select m.device_id,c.started_at,m.raw_words_json,m.value from measurements m join cycles c using(cycle_id)").fetchone() == original
     assert store.db.execute("select raw_words_json from blocks").fetchone()[0] == original_raw
     assert store.db.execute("select block_id from measurements").fetchone()[0] is not None
     store.close()
+
+
+def test_v7_failure_marker_index_migration_preserves_evidence_and_rolls_back(tmp_path):
+    path = tmp_path / "v7.sqlite"
+    store = Store(path)
+    db = store.db
+    db.execute("""INSERT INTO cycles(cycle_id,device_id,started_at,completed_at,
+      catalogue_id,catalogue_version,decoder_version) VALUES(?,?,?,?,?,?,?)""",
+      ("c1", "dev", "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:01+00:00",
+       "cat", "1", "dec"))
+    db.execute("""INSERT INTO blocks(cycle_id,device_id,name,start_address,
+      register_count,request_started_at,response_received_at,outcome,raw_words_json)
+      VALUES(?,?,?,?,?,?,?,?,?)""",
+      ("c1", "dev", "ac", 0, 10, "2026-01-01T00:00:00+00:00",
+       "2026-01-01T00:00:01+00:00", "success", "[1]"))
+    db.execute("""INSERT INTO measurements(cycle_id,device_id,name,raw_address,
+      raw_words_json,value,unit,decoder_version,semantic_status,catalogue_version)
+      VALUES(?,?,?,?,?,?,?,?,?,?)""",
+      ("c1", "dev", "inverter_active_power_l1", 0, "[1]", 1.0, "W", "dec",
+       "provisional", "1"))
+    db.commit()
+    evidence = db.execute("SELECT cycle_id,device_id,name,raw_words_json,value "
+                          "FROM measurements").fetchall()
+    db.execute("DROP INDEX blocks_device_name_time")
+    db.execute("UPDATE schema_info SET version=7")
+    db.commit(); store.close()
+
+    migrated = Store(path)
+    assert migrated.db.execute("SELECT version FROM schema_info").fetchone()[0] == 8
+    assert migrated.db.execute("SELECT cycle_id,device_id,name,raw_words_json,value "
+                               "FROM measurements").fetchall() == evidence
+    plan = migrated.db.execute("""EXPLAIN QUERY PLAN SELECT request_started_at
+      FROM blocks WHERE device_id='dev' AND name='ac'
+      AND request_started_at>='2026-01-01T00:00:00+00:00'""").fetchall()
+    assert any("blocks_device_name_time" in row[3] for row in plan)
+    assert migrated.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+    # Index-only rollback remains readable and loses no evidence; reopening
+    # re-applies the additive migration.
+    migrated.db.execute("DROP INDEX blocks_device_name_time")
+    migrated.db.execute("UPDATE schema_info SET version=7")
+    migrated.db.commit(); migrated.close()
+    reopened = Store(path)
+    assert reopened.db.execute("SELECT version FROM schema_info").fetchone()[0] == 8
+    assert reopened.db.execute("SELECT cycle_id,device_id,name,raw_words_json,value "
+                               "FROM measurements").fetchall() == evidence
+    reopened.close()

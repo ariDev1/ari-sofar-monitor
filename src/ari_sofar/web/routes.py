@@ -338,14 +338,11 @@ async def latest(request):
     mask_block = next((block for block in snapshot["blocks"]
                        if block["name"] == "internal_mask"
                        and block["outcome"] == "success"), None)
+    internal = await _query(request, "latest_internal", device.id)
     if mask_block is None:
-        mask_block = await _query(request, "latest_internal_mask", device.id)
-    latest_state, latest_bus, state_block, bus_block = await asyncio.gather(
-        _query(request, "latest_measurement", device.id,
-               "inverter_operating_state"),
-        _query(request, "latest_measurement", device.id, "dc_bus_voltage"),
-        _query(request, "latest_block", device.id, "state"),
-        _query(request, "latest_block", device.id, "dc_bus_voltage"))
+        mask_block = internal["mask"]
+    latest_state, latest_bus = internal["state"], internal["bus"]
+    state_block, bus_block = internal["state_block"], internal["bus_block"]
     state_target = (device.state_interval_s
                     if device.state_interval_s is not None else
                     1.0 if device.state_policy in ("adaptive", "catalogue",

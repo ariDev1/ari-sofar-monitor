@@ -52,7 +52,7 @@ export async function refreshMeterSummary(deviceId) {
   const element = summary();
   if (!element) return;
   const now = Date.now();
-  if (summaryCache.deviceId === deviceId && now - summaryCache.at < 5000) return;
+  if (summaryCache.deviceId === deviceId && now - summaryCache.at < 30000) return;
   summaryCache = {deviceId, at: now};
   try {
     const listing = await meters();

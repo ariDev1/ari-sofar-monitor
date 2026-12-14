@@ -37,8 +37,12 @@
 .cell-meter > span { position: absolute; bottom: 0; display: block; }
 .meter-track { left: 0; right: 0; height: 1px; background: var(--row-divider); }
 .ac-table td[data-meter=signed] .cell-meter::before { content: ""; position: absolute; left: 50%; bottom: 0; width: 1px; height: 4px; background: var(--border-strong); opacity: .55; }
-.meter-level { height: 2px; }
-.meter-trail { height: 2px; opacity: .28; }
+.meter-level { height: 2px; width: 100%; }
+.meter-trail { height: 2px; width: 100%; opacity: .28; }
+.ac-table td[data-meter=signed] :is(.meter-level, .meter-trail),
+.measurement-row[data-meter=signed] :is(.meter-level, .meter-trail) { width: 50%; }
+.meter-level.pos, .meter-trail.pos { transform-origin: left center; }
+.meter-level.neg, .meter-trail.neg { transform-origin: right center; }
 .meter-peak { width: 1px; height: 3px; opacity: .6; transform: translateX(-50%); }
 .meter-instant { width: 1px; height: 4px; transform: translateX(-50%); }
 .meter-level.pos, .meter-trail.pos { left: 50%; }
