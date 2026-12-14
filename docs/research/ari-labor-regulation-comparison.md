@@ -1446,3 +1446,439 @@ non-simultaneity. Calculate and label:
     settings are unacquired/mask-unsupported. The deliverable is this research
     documentation only; v0.8.3.1 release tag and existing functionality are
     preserved.
+
+---
+
+# Targeted regulation-register investigation follow-up (2026-12-14)
+
+This follow-up was requested after commit `e741a51`. It authorizes a narrowly
+bounded FC03-only read-only investigation of the documented regulation
+registers below. **No physical request was executed because the operational
+service is the sole local owner of both logger channels and has no safe
+in-service research-request interface.** The authorized scope, blocker,
+resulting instrumented probe mechanism and updated assessment are recorded
+here. No register value in this section is invented; unavailable values remain
+`—`.
+
+## T1. Authorized scope and verified baseline
+
+* Software baseline: v0.8.3.1; release commit
+  `54b7b8465219dd0c0ba9c6caa06483238e2acda9`; main merge
+  `e889e3f3e28f9de2fe15e2480311783e38066bbd`; prior research commit
+  `e741a51411caf3ad473c4fd262c00f52f0074e7c`; regression baseline
+  **537 passed, 6 skipped**; schema **8**; retention **6 h**.
+* Installation identities verified from existing configuration and stored
+  evidence: `inverter_home` (ARI) HYD 10KTL-3PH, `V120005`, protocol `01.36`,
+  `0x1060=1` stored 2026-12-12; `inverter_lab` (Labor) HYD 8KTL-3PH,
+  `V112351`, protocol `01.08`, `0x1060=0` stored 2026-12-12. Both have
+  operator-confirmed CHINT DTSU666 meters.
+* Authorized read-only FC03 scope:
+  1. `0x1069/1` I16 ×1 W PCC power deviation (documented range −300…+300 W);
+     `0x106A/1` U16 purchase-control enable 0/1; `0x106B/1` U16 ×100 W purchase
+     power limit. One contiguous `0x1069/3` FC03 first; only on an illegal-
+     address/similar exception, one bounded individual read per documented
+     address (`0x1069/1`, `0x106A/1`, `0x106B/1`). Explicit research-only mask
+     exception authorized for these three addresses despite clear mask bits.
+  2. `0x1060/1` PCC sample mode (existing reviewed mask exception) and
+     `0x1062/1` CT ratio.
+  3. `0x1029/1` EPS control.
+  4. `0x1011/1`, `0x1012/1`, `0x1013/1`, `0x1014/1` input-channel
+     configuration. ARI current mask supports all four (contiguous 4-word read
+     permitted); Labor mask supports only `0x1011/0x1013/0x1014` and declares
+     `0x1012` unsupported; no new Labor exception authorized.
+  5. `0x2000/4` core capability mask; followed by `0x2004/1` country code and
+     `0x2005/1` safety version only if the mask is valid and declares them
+     supported.
+  6. Optional bounded refresh of previously validated settings:
+     `0x1023, 0x1024, 0x1035, 0x1038, 0x1046, 0x104B, 0x104C, 0x104D,
+     0x104E, 0x1105, 0x1106, 0x1107, 0x1108, 0x1109, 0x1110`.
+* No writes, selector writes, firmware/configuration changes, scans, new
+  exceptions beyond `0x1060`/`0x1069–0x106B`, new meter master, duplicate
+  acquisition service or operational service restart were authorized or used.
+
+## T2. Acquisition architecture inspection and operational blocker
+
+Read-only inspection of the running process (`pid 79507`, command
+`... python -m ari_sofar.cli --config .../config.toml serve`) and source code
+showed:
+
+* The service holds local `ServiceOwnership` locks for both physical channels
+  for its entire lifetime and runs one authoritative worker per device.
+* The HTTP API exposes GET evidence endpoints and only `PUT .../acquisition`
+  pause/resume plus retention setting; **no endpoint can submit a research
+  read**, and browser/WebSocket paths never contact a logger.
+* Existing scheduled auxiliary jobs cover only:
+  * `MetadataDiscovery` assigned candidate4 (identity/BMS/battery config,
+    including `0x104B/0x104C`, every 3600 s; latest stored snapshots ARI
+    2026-12-14 16:38:36 UTC, Labor 2026-12-14 15:54:11 UTC);
+  * `DiagnosticsJob` assigned candidate6 (`fault_status`, `internal`, `energy`,
+    `bms`, `system`, `battery_limits`, `battery_protocol`, `pcc_source`).
+  * `pcc_source` runs every 3600 s; it re-reads `0x1062` successfully
+    (latest ARI 16:39:35 UTC `[40]`, Labor 15:57:30 UTC `[40]`) but records
+    `0x1060` as `mask_exception_not_authorized` because
+    `diagnostics_pcc_mode_exception` is false in the running configuration.
+  * None of `0x1069–0x106B`, `0x1029`, `0x1011–0x1014`, `0x2000/0x2004/0x2005`
+    or the non-40 s/40 m Priority-6 settings is in a current scheduled plan.
+* The service process cannot load a new interface without restarting, and
+  restarting/stopping it is explicitly prohibited without separate
+  authorization. Opening a separate socket would violate exclusive ownership.
+  Therefore **the only safe conclusion is an operational blocker for physical
+  execution in this run**.
+
+A safe command attempting to use the new probe under exclusive ownership was
+run only to verify the blocker; it exited before opening any socket or database
+row:
+
+> `Regulation research probe: cannot start. inverter_home: local acquisition
+> service or CLI already owns this channel (possible local owner: pid 79507:
+> ... serve). No physical request was issued and no database row was written.
+> The running acquisition service remains the sole owner.` (exit 2)
+
+The operational service was not paused, stopped, restarted or modified.
+
+## T3. Narrowly scoped research mechanism implemented and synthetic-tested
+
+Because the existing running service cannot accept the authorized bounded
+requests, the necessary mechanism was implemented offline on dedicated branch
+`feature/regulation-register-research`:
+
+* **Catalogue** `registers/sofar_g3_aux_122_candidate7.toml`
+  (`sofar_g3_aux_122_research@0.6.0-candidate7`, extends immutable
+  candidate6) adds only ten documented definitions:
+  `eps_control 0x1029`, `input_type_channel0..3_config 0x1011–0x1014`,
+  `pcc_input_power_control 0x106A`, `pcc_input_limit_power 0x106B`,
+  `core1_capability_mask 0x2000`, `country_code 0x2004`, `safety_version
+  0x2005`. All use FC03 and preserve definition sources/applicability.
+* **Module** `src/ari_sofar/regulation_research.py` is not imported by the
+  service worker, application or any scheduled job. It implements:
+  * fixed, reviewed address/count plans only (`ProbeAllowlistTransport`
+    exposes only `read_holding_registers` and `disconnect`; no write method);
+  * original masks are read only from stored evidence or the freshly acquired
+    `0x2000` mask and preserved alongside every result; no mask bit is changed;
+  * explicit run-time nonpersistent exceptions only for `0x1060` and
+    `0x1069–0x106B`, recorded as `exception_authorized`/`exception_applied`
+    beside the unchanged original mask words/status;
+  * raw words persisted before decoding in existing
+    `auxiliary_snapshots`/`auxiliary_blocks`/`auxiliary_values` tables under
+    kind `targeted_regulation_research`, decoder
+    `ari-sofar-targeted-research/0.1.0`;
+  * one initial attempt, maximum one retry for a non-Modbus transient
+    communication failure, no retry of a Modbus exception, and one bounded
+    individual fallback per documented address only after an exception on the
+    grouped `0x1069/3` read;
+  * ledger fields per attempt: device ID, function code, start address, word
+    count, request/response timestamps, duration, raw response words, error,
+    Modbus exception/code candidate, preserved mask evidence/status,
+    documentation reference, decoded candidate, semantic qualification and
+    acquisition outcome;
+  * status `partial` whenever any skip/failure occurs; `interrupted` on an
+    unhandled interruption.
+* **Tool** `tools/regulation_probe.py` requires explicit
+  `--confirm-exclusive-ownership`, acquires `ServiceOwnership` before opening
+  any transport or database, runs only the fixed plan, and exits cleanly with
+  no request/DB write when another local owner exists. It is not a recurring
+  schedule.
+
+Exact command prepared for a future operator-authorized execution **after**
+exclusive ownership is available without violating the current service:
+
+```sh
+.venv/bin/python tools/regulation_probe.py \
+    --config config.toml --confirm-exclusive-ownership \
+    --plans all --ledger /tmp/opencode/regulation-ledger.json
+```
+
+Synthetic tests in `tests/test_regulation_probe.py` pass (11 tests): catalogue
+extension/immutability, strict address/word allowlist, no write methods,
+raw-first storage and signed/enum decoding, grouped success without fallback,
+grouped illegal-address exception with one fallback per address and no retry,
+transient retry limited to one, ARI contiguous input read vs Labor mask-gated
+individual reads without `0x1012`, `0x1060` exception/`0x1062` mask gate,
+country mask validity/bit gating, Priority-6 refresh with missing-mask skips,
+and ownership blocker prevention of any transport call/database file creation.
+Full offline regression, including the existing browser suites, passed:
+**548 passed, 6 skipped** (537 existing + 11 new synthetic probe tests;
+the prior baseline was 537 passed, 6 skipped). No viewer/browser code was
+changed.
+
+## T4. Executed request ledger (this investigation)
+
+**Physically executed requests: 0. Successful responses: 0. Unsuccessful
+responses: 0. Exceptions: 0. Raw response words newly acquired: none.**
+Existing stored evidence was re-read read-only; no new database snapshot was
+created by this run.
+
+| Priority | Address / count | ARI | Labor | Outcome |
+|---|---|---|---|---|
+| 1 | `0x1069/1`, `0x106A/1`, `0x106B/1` (group `0x1069/3` planned) | — | — | Not executed (ownership blocker); masks still declare unsupported |
+| 2 | `0x1060/1` | Stored 2026-12-12 `[1]`; latest 2026-12-14 diagnostic skipped `mask_exception_not_authorized` | Stored 2026-12-12 `[0]`; latest skipped likewise | No new physical read; prior stored difference remains |
+| 2 | `0x1062/1` | Stored latest 2026-12-14 16:39:35 UTC `[40]` | Stored latest 2026-12-14 15:57:30 UTC `[40]` | Recent stored confirmation; identical |
+| 3 | `0x1029/1` | — | — | Not executed (ownership blocker) |
+| 4 | `0x1011–0x1014` | — | — | Not executed; ARI mask supports all4, Labor mask supports 1011/1013/1014 only |
+| 5 | `0x2000/4`, `0x2004/1`, `0x2005/1` | — | — | Not executed (ownership blocker) |
+| 6 | `0x1023/1024/1035/1038/1046/104B/104C/104D/104E/1105–1110` | Existing snapshots from 2026-12-11/12 and recent metadata/diagnostics | Existing snapshots from 2026-12-11/12 and recent metadata/diagnostics | No new physical read; stored values unchanged as reported in section 8 |
+
+## T5. Recent stored confirmations and documentation verification
+
+* Official protocol definitions were re-verified against V1.22 sheet 3 rows
+  503, 506/507, 512, 524, 527, 538, 543–546, 560, 562, 569–571, 611–620,
+  725–727 and the 2021 PDF:
+  * `0x1069` `PCCPowerDeviation` I16 ×1 W, range −300…300, total PCC power
+    deviation calibration;
+  * `0x106A` `PCCInputPowerControl` U16 0/1 total purchase-power limit enable;
+  * `0x106B` `PCCInputLimitPower` U16 ×100 W total purchase-power limit;
+  * `0x1029` `EPS_Control` U16 0 off, 1 on/disable cold start, 2 on/enable cold
+    start;
+  * `0x1011–0x1014` `InputType_Channel0..3_Config` U16 raw 0 unused, 1–127 PV
+    input, 128–255 battery input, equal nonzero values parallel; installer RW;
+  * `0x2000–0x2003` `AddressMask_Config_Core1` U64; `0x2004` `Country_Code`
+    U16 RW; `0x2005` `Safety_Version` U16 RW; no inspected document maps
+    country-code values to a country/standard, so any future raw word must
+    remain raw/unresolved unless a manufacturer code table is obtained.
+* Recent stored Priority-6 evidence (unchanged):
+  * `0x1046`/`0x104B`/`0x104C` refreshed in adapter metadata/diagnostics:
+    ARI 2026-12-14 16:38–16:39 UTC: BMS protocol `[11]`, max charge/discharge
+    `[3500]/[3500]` = 35.0/35.0 A; Labor 2026-12-14 15:54–15:57 UTC:
+    `[11]`, `[1400]/[1400]` = 14.0/14.0 A.
+  * `0x1038`, `0x1023`, `0x1024`, `0x1035`, `0x104D`, `0x104E`, `0x1105–0x1110`
+    remain at their stored 2026-12-11 16:57 UTC values (enabled both /
+    disabled both / self-use both / remote inactive both as reported in section
+    8); no newer physical read occurred in this run.
+  * `0x1062` CT ratio is the only targeted register recently re-acquired:
+    `[40]` on both (timestamps above); `0x1060` remains the older 2026-12-12
+    successful exception observation because the running service's `pcc_source`
+    exception is disabled.
+
+## T6. Updated targeted register matrix (new observations vs stored evidence)
+
+| Parameter | Address | ARI raw / decoded | Labor raw / decoded | Mask status | Qualification | Difference |
+|---|---:|---|---|---|---|---|
+| PCC power bias | `0x1069` | — / — (not executed; old mask clear on both) | — / — (not executed; old mask clear on both) | Config-battery mask `0x0000000407FFFFFF` declares unsupported both; original mask preserved | Documented V1.22 row 569 I16 ×1 W −300…300; read-only exception authorized in this milestone but blocked; no value inferred | Unknown / unavailable |
+| PCC purchase control enable | `0x106A` | — / — | — / — | Mask unsupported both | Documented row 570 U16 0/1; exception authorized, blocked | Unknown / unavailable |
+| PCC purchase power limit | `0x106B` | — / — | — / — | Mask unsupported both | Documented row 571 U16 ×100 W; exception authorized, blocked | Unknown / unavailable |
+| PCC sample mode | `0x1060` | `[1]` → 1 (stored 2026-12-12 16:50:41 UTC; no new read) | `[0]` → 0 (same date) | Mask bit clear both; existing reviewed exception | Confirmed stored configuration difference; latest 2026-12-14 scheduled attempts skipped as exception disabled; not proof of meter presence/health | **Confirmed difference**; current re-confirmation blocked |
+| CT ratio | `0x1062` | `[40]` → 40 (re-acquired 2026-12-14 16:39:35 UTC) | `[40]` → 40 (re-acquired 2026-12-14 15:57:30 UTC) | Mask-supported both | Recent stored confirmation; inverter setting only, not physical CT proof | **Confirmed identical** |
+| EPS control | `0x1029` | — / — | — / — | Config-basic mask supports both; not acquired | Documented row 512 enum 0/1/2; blocked | Unknown / unavailable |
+| Input channel 0–3 | `0x1011–0x1014` | — / — | — / — | ARI basic mask supports all four (`[16895,25598,30,65535]`); Labor supports `0x1011/1013/1014`, `0x1012` clear (`[16895,25598,26,65535]`) | Documented row 503; blocked; no Labor exception introduced | Capability difference at `0x1012`; values unknown |
+| Core capability mask | `0x2000` | — / — | — / — | Not yet acquired | Documented row 725 / 2021 PDF; blocked | Unknown |
+| Country code | `0x2004` | — / — | — / — | Requires valid `0x2000` mask; not acquired | Documented row 726; raw code mapping unresolved; blocked | Unknown |
+| Safety/grid profile version | `0x2005` | — / — | — / — | Requires valid `0x2000` mask; not acquired | Documented row 727; encoding unresolved; blocked | Unknown |
+| Feed-in mode / export limit | `0x1023/0x1024` | `[0]` / `[0]` (stored 2026-12-11) | `[0]` / `[0]` (stored 2026-12-11) | Supported both | Existing stored evidence; no newer refresh | Identical disabled/0 W |
+| Unbalanced Support / Parallel | `0x1038` / `0x1035` | `[1]` / `[0]` | `[1]` / `[0]` | Supported both | Existing stored evidence; no newer refresh | Identical |
+| BMS protocol / max currents | `0x1046/104B/104C` | `[11]` / `[3500]` / `[3500]` → BTS 5K / 35 A / 35 A | `[11]` / `[1400]` / `[1400]` → BTS 5K / 14 A / 14 A | Mask-supported (config-battery) | Recently refreshed 2026-12-14 metadata/diagnostics | Protocol same; current limits differ |
+| DOD / EOD | `0x104D/104E` | `[80]` / `[80]` | `[90]` / `[90]` | Mask-supported both | Stored 2026-12-11; no newer refresh | Confirmed stored difference |
+| Remote power and setpoints | `0x1105–0x1110` | `[0]`, `[1000]`, `[1000]`, `[0]`, `[100]`, `[0]` | same | Mask-supported both | Stored 2026-12-11; no newer refresh | Identical; remote inactive, self-use both |
+
+New physical differences: **none newly readable** in this run because execution
+was blocked. Confirmed similarities from recent stored evidence: CT ratio 40
+both; BMS protocol 11 both; unchanged disabled/identical control settings from
+2026-12-11. Confirmed stored difference remains PCC sample mode (`1` vs `0`),
+plus previously documented firmware/protocol, battery config/BMS/state and
+capability-mask differences. Capability-mask contradictions preserved:
+`0x1060/0x1069–0x106B` remain declared unsupported in original masks while
+`0x1060` has a prior readable value under explicit exception; no mask bits were
+rewritten and no successful future exception read will be promoted to validated
+semantics automatically.
+
+## T7. Updated hypothesis assessment (ordered by current priority)
+
+1. **PCC sample mode (`0x1060`)**
+   * Supporting: confirmed stored difference ARI 1 (meter) vs Labor 0 (not
+     used); manual connects Unbalanced Support/feed-in limitation to the
+     supplied three-phase smart meter/phase correlation; Labor PCC registers
+     remain nonzero under mode 0, leaving source provenance unresolved.
+   * Contradicting: mode 0 is not meter absence; both have operator-confirmed
+     CHINT meters; stored `0x1060` is from 2026-12-12, not freshly reacquired
+     (running exception disabled); no communication fault observed.
+   * Uncertainty: whether mode 0 disables meter sampling or changes internal
+     regulation source/phase compensation on these firmware builds; current
+     value confirmation needed.
+   * Relationship: plausible source/feedback difference for active-power and
+     per-phase regulation.
+   * Verification: future bounded probe of `0x1060/0x1062` when ownership
+     available; passive CHINT capture/Emonio comparison; only with separate
+     authorization, controlled Labor mode 0 vs 1 test under identical
+     electrical conditions.
+
+2. **PCC power bias (`0x1069`)**
+   * Supporting: documented total-power calibration ±300 W; a bias of ~100 W
+     is the same order as the observed Emonio/SOFAR active-power discrepancy;
+     masks declare unsupported but mask clear bits have been contradicted
+     before (`0x1060`), and this milestone explicitly authorizes an exception.
+   * Contradicting: value never read; no evidence bias is nonzero or active;
+     default likely zero; feed-in limitation/remote control inactive.
+   * Uncertainty: actual word; whether calibration/offset affects regulation
+     when feed-in limitation is disabled; whether unsupported addresses answer
+     meaningfully.
+   * Relationship: could shift total PCC target/interpretation by up to
+     ±300 W if nonzero and active, but semantics are unconfirmed.
+   * Verification: execute `0x1069/3` grouped read under exclusive ownership;
+     fallback individual only on Modbus exception; compare candidate bias with
+     Emonio/SOFAR phase/total P and PV/battery balances; never auto-subtract.
+
+3. **PCC purchase control (`0x106A/0x106B`)**
+   * Supporting: documented total purchase-power limit enable/value; could
+     restrict grid import/battery charging or alter active compensation under
+     certain targets; authorized exception.
+   * Contradicting: both values/addresses never read; masks unsupported both;
+     converter experiment is near-zero net PCC exchange rather than a purchase
+     limit scenario; self-use mode and feed-in limitation disabled.
+   * Uncertainty: enable state/limit value; actual effect when disabled or
+     with total power target; firmware applicability.
+   * Relationship: if enabled with a limit near observed exchange, could alter
+     battery charging/active response; no evidence yet.
+   * Verification: same grouped/fallback read; cross-check with manual V13.2
+     §7.4.3 item 12 and documented total-power semantics; no writes.
+
+4. **Input channel configuration (`0x1011–0x1014`)**
+   * Supporting: ARI mask supports all four, Labor mask supports only
+     `0x1011/1013/1014`; experimental converter feeds PV input instead of
+     solar panels, so channel type/parallel configuration could affect
+     MPPT/DC routing/derating and thus active compensation.
+   * Contradicting: no values acquired; config_basic mask difference alone is
+     not proof of differing active channel values; existing live PV1/PV2
+     registers show ARI PV1 active (~331 V/~161 W) and Labor PV inputs at
+     ~41 V/~100 V with zero power, already a major operating difference.
+   * Uncertainty: actual channel-type words (0/1–127/128–255, parallel groups);
+     whether channel configuration affects converter operating point or
+     regulation; no documented MPPT algorithm details.
+   * Relationship: plausible via DC input configuration/MPPT behavior, not
+     established as per-phase AC compensation cause.
+   * Verification: ARI `0x1011/4`; Labor `0x1011/1`, `0x1013/1`, `0x1014/1`
+     only (never `0x1012`); document converter connection/input topology and
+     correlated PV/MPPT behavior; do not infer algorithms from registers alone.
+
+5. **Country/grid profile (`0x2004/0x2005`)**
+   * Supporting: manual says safety parameter selects country/grid code and
+     affects grid monitoring; V1.22 documents `0x2000` mask, `0x2004`
+     country code, `0x2005` safety version; Austrian TOR Erzeuger profile
+     applicability is unverified; profiles can differ per site.
+   * Contradicting: no acquired profile data; both grid-connected state code 2
+     with zero stored fault words; no evidence active compensation differs
+     because of grid protection.
+   * Uncertainty: mask support; raw codes; mapping of raw code to country/
+     standard; Q(V)/PF profile implications.
+   * Relationship: possible grid-support/reactive behavior influence, but
+     currently speculative; do not invent country-code interpretations.
+   * Verification: execute `0x2000/4` mask; only if valid and supported read
+     `0x2004/1` and `0x2005/1`; report raw identifiers as raw until a
+     manufacturer mapping table is obtained; compare LCD country code if safe.
+
+6. **EPS configuration (`0x1029`)**
+   * Supporting: documented enum 0/1/2; EPS interplay with Unbalanced Support
+     is documented; ARI operator reported EPS disabled during earlier isolation
+     test, Labor unknown; mask supports both.
+   * Contradicting: all stored operating states are grid-connected code 2;
+     EPS function should not by itself imply off-grid operation, and no
+     off-grid/EPS transition was stored.
+   * Uncertainty: actual `0x1029` words on both; whether EPS enable affects
+     grid-tied per-phase behavior beyond state transition.
+   * Relationship: possible mode/prerequisite difference; distinguish
+     configuration from actual state (never infer off-grid from enabled flag).
+   * Verification: bounded `0x1029/1` read; compare with same-cycle `0x0404`
+     state observations and LCD status; no configuration writes.
+
+7. **Effective Unbalanced Support**
+   * Supporting: manual describes independent per-phase current response with
+     supplied three-phase meter and correct phase wiring; ARI shows strong
+     phase active-power imbalance (+28/−13/+61 W mean) under active converter;
+     manual requires meter; ARI `0x1060=1` vs Labor `0x1060=0`.
+   * Contradicting: stored `0x1038=1` on both; same 0/1 semantics; parallel
+     control disabled both; no raw difference; unequal phase powers alone are
+     not proof of the setting being active; no new read possible this run.
+   * Uncertainty: effective firmware implementation, prerequisite error/app
+     FAIL, interaction with PCC source mode and country profile; Labor lacks
+     active converter excitation in retained data.
+   * Relationship: plausible effective-control difference even with equal raw
+     register value, especially combined with `0x1060`/firmware/prerequisite.
+   * Verification: first match PCC mode/meter path and converter excitation;
+     compare per-phase inverter P/I response; only under separate
+     authorization test `0x1038` enable/disable state and inspect LCD/app
+     status (never infer activation from unequal phase powers alone).
+
+8. **Firmware/protocol differences**
+   * Supporting: confirmed ARI `V120005`/`01.36` vs Labor `V112351`/`01.08`;
+     AC/basic/battery masks differ; BMS firmware differs; V120005 changelog
+     adds features/protections; capability implementation could differ.
+   * Contradicting: no release note attributes phase/meter compensation changes
+     to these versions; identical core register settings; no matched electrical
+     condition evidence; version register identity anomaly persists.
+   * Uncertainty: firmware-specific control algorithm/meter filtering/PCC
+     source behavior; applicability of V120005/V112351 to inspected protocol
+     documents.
+   * Relationship: plausible background factor, not established cause.
+   * Verification: matched converter/capacitor/battery steady-state runs on
+     both; retain firmware/protocol per cycle; do not update/downgrade firmware.
+
+9. **Meter/CT measurement behaviour**
+   * Supporting: Emonio vs SOFAR ARI overlap differs ~1.21× in estimated S /
+     current with non-uniform phase ratios (1.153/1.146/1.316); active-power
+     difference ~116.7 W equivalent to ~1.07° at −6244 var; physical CT/PT/
+     wiring/meter config unobserved; `0x1062=40` only configured ratio.
+   * Contradicting: same CHINT DTSU666 model operator-confirmed both and same
+     configured ratio 40; no active fault bits; differences could be different
+     measurement boundaries rather than meter error.
+   * Uncertainty: physical CT ratio/PT ratio/wiring mode/phase mapping/meter
+     firmware/calibration/CT phase displacement; Emonio vs CHINT path identity.
+   * Relationship: high sensitivity under Q~6.2 kvar and low PF; possible
+     feedback/scaling error could shift active compensation.
+   * Verification: physical boundary/phase audit; passive receive-only CHINT
+     capture with authorization for `0x0003/0x0006/0x0007` and phase values;
+     synchronized same-point comparison; never apply unvalidated correction.
+
+10. **Battery regulation constraints**
+    * Supporting: confirmed differences in config current 35 vs 14 A, DOD/EOD
+      80/80 vs 90/90, diagnostic pack charge limit 2.66 vs 13.33 A, SOC
+      32–33 % vs 87–88 %, temp 4 °C vs 22 °C, BMS version/cycles/alarm; low
+      temperature protection feature documented in V120005.
+    * Contradicting: ARI already charged ~78 W (92.8 % positive samples) while
+      active; actual currents ~0.2 A far below limits; Labor no converter
+      excitation; both SOCs above discharge thresholds; protection words zero;
+      dynamic BMS authority unverified.
+    * Uncertainty: dynamic BMS limits over time, temperature/SOC derating at
+      higher converter power, matched SOC/temperature comparison.
+    * Relationship: likely secondary at ~160 W, potentially relevant at high
+      power/low temperature or battery full; SOC/temp state already confounds
+      retained comparison.
+    * Verification: log battery/BMS limits, SOC/temp, charge power during
+      matched converter power steps; compare at similar conditions if safe;
+      no battery setting changes.
+
+## T8. Remaining uncertainties / limitations after this follow-up
+
+* Physical acquisition of all Priority-1 through Priority-5 registers and the
+  optional Priority-6 refresh remains **unexecuted** because the operational
+  service holds exclusive ownership. No raw words from `0x1069–0x106B`,
+  `0x1029`, `0x1011–0x1014`, `0x2000/0x2004/0x2005` were obtained in this run.
+* `0x1060` remains a stored difference from 2026-12-12; it was not re-confirmed
+  on 2026-12-14 because the running service's exception flag is disabled.
+* `0x1062` was recently re-confirmed 40 on both (ARI 16:39:35 UTC, Labor
+  15:57:30 UTC).
+* The source of Labor's nonzero PCC registers under mode 0, effective
+  Unbalanced Support implementation, physical CT/meter path and phase-angle
+  scaling, country/grid profile, EPS configuration, input-channel config and
+  battery/BMS constraints remain open.
+* The retained electrical window still lacks comparable active converter
+  excitation at Labor, so the primary regulation question remains unresolved
+  until matched conditions or independent control-system evidence are obtained.
+
+## T9. Recommended next experimental step
+
+1. Obtain separate operator authorization to make exclusive ownership available
+   for the bounded probe (for example, a planned service stop/restart with the
+   new probe, or an approved in-service request-queue mechanism; no such
+   restart or service change was performed here). Then run the exact bounded
+   command in T3 and archive the private ledger.
+2. Interpret results per the distinction rules in the prompt: documented
+   semantics vs raw words vs decoded candidate vs mask status vs firmware
+   applicability vs semantic qualification; keep any mask-unsupported success
+   explicitly labelled and never automatically promote it to validated truth.
+3. If `0x1069` is nonzero/different, compare candidate bias against stored
+   mean PCC/Emonio/inverter/PV/battery powers and phase powers as research
+   evidence only; do not subtract or calibrate any stored measurement.
+4. If `0x106A/0x106B` indicate purchase control disabled/enabled/limit, map to
+   manual §7.4.3 item 12 and assess whether the observed near-zero PCC target
+   could be affected; do not change the setting.
+5. Establish physical meter/CT boundaries and passive CHINT evidence, then run
+   the matched converter/capacitor/battery steady-state comparison procedure
+   from section 16 on both installations.
