@@ -1,7 +1,7 @@
 # CHINT DTSU666 measurement-source integration (v0.6.0)
 
 v0.6.0 adds an independent CHINT meter evidence path without changing inverter
-acquisition, device identities, schema v7 or existing eligibility policy. The
+acquisition, device identities, schema v8 or existing eligibility policy. The
 path is passive by construction and is exercised offline with synthetic fixtures
 until a physical receive-only capture is authorized and available.
 
@@ -11,7 +11,7 @@ until a physical receive-only capture is authorized and available.
 |---|---|---|
 | Transport | SOLARMAN V5 / FC03 to the inverter slave | Passive observation of existing RTU traffic; no requests |
 | Catalogue | `sofar_hyd_g3*` | `registers/chint_dtsu666_research.toml` (`0.1.0-candidate2`, research-only) |
-| Storage | operational schema v7 `ari-sofar.sqlite` | separate meter schema v1 SQLite file |
+| Storage | operational schema v8 `ari-sofar.sqlite` | separate meter schema v1 SQLite file |
 | Identity | `[[devices]]` + logger serial | explicit `[[meter]]` registry with `installation_id` |
 | Source labels | device/cycle provenance | meter/session provenance; synthetic vs passive capture |
 | Eligibility | existing policy | `not_calculation_eligible`, `unvalidated` |
@@ -102,7 +102,7 @@ All calculated values remain backend calculations and `not_calculation_eligible`
 
 ## Storage schema v1 (separate file)
 
-The operational schema v7 database is not migrated. The meter database contains:
+The operational schema v8 database is not migrated. The meter database contains:
 
 * `meter_schema_info(version)`
 * `meter_sources` — meter identity, installation association, catalogue, model,

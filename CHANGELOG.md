@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.7.7 — Performance and resource optimization
+- Profile the synthetic two-device service and the 3.4 GB operational database;
+  identify the failure-marker history query as the dominant backend cost.
+- Add additive schema v8 index `blocks_device_name_time
+  (device_id,name,request_started_at)` and use the indexed latest-block lookup.
+  Measured `series_failures` dropped from 195–298 ms to about 1 ms; no evidence
+  is rewritten and a rollback test preserves data.
+- Combine the four infrequent internal lookups into one read-only query
+  dispatch.
+- Coalesce WebSocket refreshes, remove duplicate refresh sources, throttle
+  status/diagnostics/meter/drawer reads, and stop history/energy work when the
+  panel is collapsed or the tab is hidden.
+- Preserve one-second live measurements while limiting history refresh to 10 s
+  and energy refresh to 60 s; keep pinned samples and auto-follow semantics.
+- Cache animated-bar parts/titles, use transform scaling, and bound animation to
+  15 fps while preserving the accepted signed bars.
+- Measured synthetic improvements: backend normal viewer 5.7%→2.4%, History
+  collapsed 5.7%→1.9%, two clients 16.4%→4.6%, browser renderer ~11.8%→5.4–5.7%,
+  requests ~118→~34 per 20 s.
+- No acquisition, Modbus, precision, sign, calculation, energy, retention,
+  catalogue or visual-language change.
+
 ## 0.7.6 — Rolling measurement storage
 - Add rolling retention for measurement evidence in the acquisition service:
   6/12/24/48 hours, 7 days, or unlimited; new installations default to 24 hours

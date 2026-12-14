@@ -34,7 +34,7 @@ passively observed Modbus RTU bytes only; there is no transmit method, no
 second master and no browser-triggered meter acquisition. A separate meter
 schema v1 SQLite database stores raw frames/exchanges before decoding and keeps
 secondary values, unvalidated primary candidates and calculated RMS S/PF/N in
-distinct layers. The operational inverter schema v7 is unchanged. Synthetic
+distinct layers. The operational inverter schema v8 is unchanged. Synthetic
 fixtures exercise F32 decoding, scaling once, CT/PT authority, signed P/Q, PF,
 frequency, energy counters, CRC/framing failures, exceptions, duplicates,
 timeouts and missing data. A read-only API and the existing drawer pattern

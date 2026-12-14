@@ -1,6 +1,11 @@
 # ARI SOFAR Monitor
 
-Version 0.7.6 adds rolling measurement retention: a 24-hour window by default
+Version 0.7.7 is a measured performance release: it removes a 195–298 ms
+failure-marker query from the large-database history path, coalesces browser
+refreshes, avoids history work for collapsed/hidden views, and reduces animated
+bar rendering cost. The accepted visual language and all measurement semantics
+are unchanged. Rolling measurement retention remains available, with a 24-hour
+window by default
 for new installations, selectable from 6 hours to 7 days, or unlimited. Expired
 measurement evidence is removed automatically in bounded background batches
 while the latest device knowledge and the full measurement resolution inside the
@@ -11,6 +16,14 @@ function-code-03 acquisition of SOFAR HYD inverters through their SOLARMAN
 loggers, versioned SQLite evidence with rolling retention, and a browser that only reads persisted
 data. Closing a tab does not stop independent inverter workers. No cloud
 integration, external assets or Node build is required.
+
+The **v0.7.7 release** is the performance and resource optimization milestone.
+Its dominant fix is an additive schema-v8 index for failure-marker history,
+which reduced a measured 195–298 ms query to about 1 ms. Browser cycle events
+are coalesced, duplicate polling is removed, collapsed/hidden history is not
+fetched, and animated bars use cached transformed segments at a bounded frame
+rate. See
+[performance optimization](docs/v0.7.7-performance-optimization.md).
 
 The **v0.7.6 release** introduces rolling measurement retention in the
 acquisition service. The Settings drawer shows database size, available disk
@@ -101,6 +114,7 @@ the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the
 [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the
 [v0.7.5 measurement colour language](docs/v0.7.5-measurement-color-language.md),
 the [v0.7.6 rolling measurement retention](docs/v0.7.6-rolling-retention.md),
+the [v0.7.7 performance optimization](docs/v0.7.7-performance-optimization.md),
 the [physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and
 the [re-usable acceptance procedure](docs/v0.6.4-physical-acceptance.md).
 
@@ -110,7 +124,7 @@ stores raw frames before decoding in a separate meter SQLite database, exposes
 read-only status/history/raw-frame views and performs an explicitly asynchronous
 comparison with inverter-reported PCC values. No physical CHINT capture has been
 performed; all shipped CHINT observations are clearly labelled synthetic
-fixtures. The operational inverter schema v7, existing device identities,
+fixtures. The operational inverter schema v8, existing device identities,
 acquisition architecture and calculation-eligibility policy are unchanged. See
 [CHINT integration](docs/chint-integration.md) and the
 [physical integration procedure](docs/chint-physical-integration.md).
@@ -208,11 +222,11 @@ ari-sofar export --device inverter_lab --raw --format jsonl
 
 Acquisition is read-only, uses only function code 03, and requests the three tested blocks serially per cycle. `--once` and `--cycles N` are bounded attempts and terminate even when connection establishment fails. `--raw` with `acquire` includes response words in terminal output. Each device resolves and validates its own catalogue; equal values on separate devices are not assumed to have equal semantics.
 
-The database schema is versioned. Schema v7 additively adds auxiliary discovery/lifecycle state; schema v6 added auxiliary snapshots and raw blocks without rewriting schema-v5 electrical measurements. Earlier migrations preserve original words, signs and timestamps. Back up valuable databases before upgrades. See [configuration evidence](docs/configuration-evidence.md) and [architecture](docs/architecture.md).
+The database schema is versioned. Schema v8 adds only the failure-marker block index; schema v7 additively adds auxiliary discovery/lifecycle state; schema v6 added auxiliary snapshots and raw blocks without rewriting schema-v5 electrical measurements. Earlier migrations preserve original words, signs and timestamps. Back up valuable databases before upgrades. See [configuration evidence](docs/configuration-evidence.md) and [architecture](docs/architecture.md).
 
 The tracked laboratory fixture is a sanitized public test copy: its logger serial is replaced, while electrical register words and timestamps are retained. The unmodified original remains local under the ignored `.private-evidence/` directory. The original fixture was included in the already-published v0.1.0 commit; removing it from the current tree does not erase the old public Git object. Repository owners should treat that serial as previously exposed and rotate/assess it as appropriate. Git history is not rewritten automatically.
 
 ## Integrity and uncertainty
 
 See [AGENTS.md](AGENTS.md), [measurement integrity](docs/measurement-integrity.md), [architecture](docs/architecture.md), [register validation](docs/register-validation.md), [hardware evidence](docs/hardware-evidence.md), the [measurement-source architecture](docs/measurement-source-architecture.md), the [reactive power investigation](docs/reactive-power-investigation.md), [battery and BMS coverage](docs/battery-bms-coverage.md), [capability-mask semantics](docs/capability-mask-semantics.md), the [bounded acquisition plan](docs/acquisition-plan.md), the [CHINT communication research](docs/chint-communication-research.md), the [CHINT integration](docs/chint-integration.md), the [CHINT physical integration procedure](docs/chint-physical-integration.md), the [v0.6.0 offline acceptance record](docs/v0.6.0-offline-acceptance.md), the [v0.6.1 measurement-visibility acceptance record](docs/v0.6.1-ui-acceptance.md), the [v0.6.2 diagnostic phase-power policy](docs/v0.6.2-diagnostic-phase-power.md), the [v0.6.3 visual upgrade](docs/v0.6.3-visual-upgrade.md), the [v0.6.4 diagnostics acquisition design](docs/diagnostics-acquisition.md), the [v0.6.5 diagnostic integrity findings](docs/v0.6.5-diagnostic-integrity.md), the [v0.7.0 history and trend design](docs/v0.7.0-history-trends.md), the [v0.7.1 visualization and integrity findings](docs/v0.7.1-history-integrity.md),
-the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the [v0.7.5 measurement colour language](docs/v0.7.5-measurement-color-language.md), the [v0.7.6 rolling measurement retention](docs/v0.7.6-rolling-retention.md), the [v0.6.4 physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and [procedure](docs/v0.6.4-physical-acceptance.md), the [operating-state acquisition investigation](docs/operating-state-acquisition.md), the [operational activation procedure](docs/operational-state-activation.md), the [adaptive scheduling design](docs/adaptive-acquisition-scheduling.md), the [internal DC bus research](docs/internal-dc-bus-research.md), the [DC bus integration design](docs/dc-bus-integration-design.md), the [measurement availability inventory](docs/measurement-availability-inventory.md), the [v0.5.0 acceptance procedure](docs/v0.5.0-acceptance.md), the [v0.5.0 browser acceptance](docs/v0.5.0-browser-acceptance.md), the [offline electrical consistency analysis](docs/electrical-consistency-analysis.md) and the optional, development-only [Emonio validation procedure](docs/emonia-validation.md). Register definitions marked candidate or provisional are not validated merely because reads succeeded.
+the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the [v0.7.5 measurement colour language](docs/v0.7.5-measurement-color-language.md), the [v0.7.6 rolling measurement retention](docs/v0.7.6-rolling-retention.md), the [v0.7.7 performance optimization](docs/v0.7.7-performance-optimization.md), the [v0.6.4 physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and [procedure](docs/v0.6.4-physical-acceptance.md), the [operating-state acquisition investigation](docs/operating-state-acquisition.md), the [operational activation procedure](docs/operational-state-activation.md), the [adaptive scheduling design](docs/adaptive-acquisition-scheduling.md), the [internal DC bus research](docs/internal-dc-bus-research.md), the [DC bus integration design](docs/dc-bus-integration-design.md), the [measurement availability inventory](docs/measurement-availability-inventory.md), the [v0.5.0 acceptance procedure](docs/v0.5.0-acceptance.md), the [v0.5.0 browser acceptance](docs/v0.5.0-browser-acceptance.md), the [offline electrical consistency analysis](docs/electrical-consistency-analysis.md) and the optional, development-only [Emonio validation procedure](docs/emonia-validation.md). Register definitions marked candidate or provisional are not validated merely because reads succeeded.
