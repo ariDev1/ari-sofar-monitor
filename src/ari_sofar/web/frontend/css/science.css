@@ -120,14 +120,24 @@
   .pq-calculations { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* Focus Mode responsive visualization geometry (ordinary dashboard unchanged) */
+/* Focus Mode responsive visualization geometry (ordinary dashboard unchanged).
+   The focused history panel is a flex column: every visible header, meta,
+   control row and applicable energy summary takes only its actual height, and
+   the plot workspace always receives the remaining available height. Hidden
+   elements are removed from layout rather than leaving an empty grid track. */
 .workstation[data-focus-panel="history"] .history-panel {
-  grid-template-rows: auto auto auto auto minmax(0, 1fr);
+  display: flex !important;
+  flex-direction: column;
   height: 100%; min-height: 0; gap: 5px;
 }
+.workstation[data-focus-panel="history"] .history-panel > :not(.history-workspace) {
+  flex: 0 0 auto;
+}
 .workstation[data-focus-panel="history"] .history-workspace {
+  flex: 1 1 0;
   grid-template-columns: minmax(0, 1fr) minmax(250px, 320px);
-  align-items: stretch; height: 100%; min-height: 0; min-width: 0;
+  grid-template-rows: minmax(0, 1fr);
+  align-items: stretch; height: auto; min-height: 0; min-width: 0;
 }
 .workstation[data-focus-panel="history"] .chart-wrap {
   align-self: stretch; height: 100%; min-height: 0;
@@ -138,15 +148,15 @@
 .workstation[data-focus-panel="history"] .sample-inspector {
   height: 100%; min-height: 0; overflow: auto;
 }
-@container (max-width: 860px) {
-  .workstation[data-focus-panel="history"] .history-workspace {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .workstation[data-focus-panel="history"] .sample-inspector {
-    height: auto; overflow: visible; border-left: 0;
-    border-top: 1px solid var(--border);
-  }
-  .workstation[data-focus-panel="history"] .chart-wrap { min-height: 280px; }
+/* On wide focused displays the inspector keeps its bounded side column even
+   when raw sample details expand; its own content scrolls, so the plot keeps
+   the full workspace height. */
+.workstation[data-focus-panel="history"] .history-workspace:has(#sample-evidence[open]) {
+  grid-template-columns: minmax(0, 1fr) minmax(250px, 320px);
+  grid-template-rows: minmax(0, 1fr);
+}
+.workstation[data-focus-panel="history"] .history-workspace:has(#sample-evidence[open]) .sample-inspector {
+  border-left: 1px solid var(--border); border-top: 0;
 }
 
 .workstation[data-focus-panel="quadrant"] .quadrant-panel {
@@ -185,44 +195,21 @@
   }
 }
 
-/* Narrow Focus Mode: keep the plot large and let the inspector follow below. */
-@media (max-width: 900px) {
-  .workstation[data-focus-panel="history"] { height: auto; min-height: 100vh; }
-  .workstation[data-focus-panel="history"] > .science-grid { height: auto; }
-  .workstation[data-focus-panel="history"] > .science-grid > [data-focus-active="true"] {
-    height: auto;
-  }
-  .workstation[data-focus-panel="history"] .history-panel { height: auto; }
-  .workstation[data-focus-panel="history"] .history-workspace {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(320px, 55vh) auto;
-    height: auto;
-  }
-  .workstation[data-focus-panel="history"] .chart-wrap {
-    height: 100%; min-height: 0;
-  }
-  .workstation[data-focus-panel="history"] .sample-inspector {
-    height: auto; overflow: visible; border-left: 0;
-    border-top: 1px solid var(--border);
-  }
-}
-
-/* Short desktop viewports: give the plot its own practical height and allow
-   the focused analytical workspace to scroll rather than compressing or
-   clipping the plot and controls. */
+/* Short desktop viewports: let the focused panel keep a practical viewport
+   proportion and scroll the page when needed; visible controls and energy
+   information still take only their actual height. */
 @media (max-height: 820px) {
   .workstation[data-focus-panel="history"] { height: auto; min-height: 100vh; }
   .workstation[data-focus-panel="history"] > .science-grid { height: auto; }
   .workstation[data-focus-panel="history"] > .science-grid > [data-focus-active="true"] {
     height: auto;
   }
-  .workstation[data-focus-panel="history"] .history-panel { height: auto; }
-  .workstation[data-focus-panel="history"] .history-workspace { height: auto; }
-  .workstation[data-focus-panel="history"] #history-plot {
-    flex: 0 0 auto;
-    height: clamp(320px, 42vh, 460px);
+  .workstation[data-focus-panel="history"] .history-panel {
+    height: auto; min-height: 80dvh;
   }
-  .workstation[data-focus-panel="history"] .sample-inspector { height: auto; }
+  .workstation[data-focus-panel="history"] .history-workspace {
+    flex: 1 1 0; height: auto; min-height: 0;
+  }
 
   .workstation[data-focus-panel="quadrant"] { height: auto; min-height: 100vh; }
   .workstation[data-focus-panel="quadrant"] > .science-grid { height: auto; }
@@ -237,5 +224,33 @@
   }
   .workstation[data-focus-panel="quadrant"] #pq-plot {
     height: 100%; min-height: 520px;
+  }
+}
+
+/* Narrow Focus Mode: keep a large plot and put the inspector below it. The
+   focused panel fills the viewport, with page scrolling when content grows. */
+@media (max-width: 900px) {
+  .workstation[data-focus-panel="history"] { height: auto; min-height: 100vh; }
+  .workstation[data-focus-panel="history"] > .science-grid { height: auto; }
+  .workstation[data-focus-panel="history"] > .science-grid > [data-focus-active="true"] {
+    height: auto;
+  }
+  .workstation[data-focus-panel="history"] .history-panel {
+    height: auto; min-height: 100dvh;
+  }
+  .workstation[data-focus-panel="history"] .history-workspace,
+  .workstation[data-focus-panel="history"] .history-workspace:has(#sample-evidence[open]) {
+    flex: 1 1 0;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(55vh, 1fr) auto;
+    height: auto; min-height: min-content;
+  }
+  .workstation[data-focus-panel="history"] .chart-wrap {
+    height: 100%; min-height: 0;
+  }
+  .workstation[data-focus-panel="history"] .sample-inspector,
+  .workstation[data-focus-panel="history"] .history-workspace:has(#sample-evidence[open]) .sample-inspector {
+    height: auto; overflow: visible; border-left: 0;
+    border-top: 1px solid var(--border);
   }
 }

@@ -240,10 +240,10 @@
 .workstation[data-focus-panel] > .science-grid {
   display: block; height: 100%; min-height: 0; min-width: 0;
 }
-.workstation[data-focus-panel] > .science-grid > [data-workspace-panel] {
+.workstation[data-focus-panel] > .science-grid > [data-workspace-panel]:not([data-focus-active="true"]) {
   display: none !important;
 }
-.workstation[data-focus-panel] > .science-grid > [data-focus-active="true"] {
+.workstation[data-focus-panel="quadrant"] > .science-grid > [data-focus-active="true"] {
   display: grid !important; height: 100%; min-height: 0;
 }
 @media (max-height: 620px), (max-width: 600px) {
