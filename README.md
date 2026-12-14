@@ -1,13 +1,19 @@
 # ARI SOFAR Monitor
 
-Version 0.7.8.1 is a targeted correction to the v0.7.8 acquisition control UI:
-stale measurement responses can no longer overwrite a newly confirmed Paused or
-Resumed state. Version 0.7.8 adds independent Pause and Resume controls for each configured
+Version 0.8.0 adds **Measurement Focus Mode** for the Measurement history and
+Four-quadrant power diagram panels. Each header has a maximize control directly
+beside the fold arrow; one click expands the existing panel instance to the
+available workspace, and one click on restore or Escape returns to the previous
+layout. Focus Mode is temporary, presentation-only and never persisted across a
+full browser reload. Acquisition, electrical calculations, measurement evidence,
+schema, retention and the accepted visual language are unchanged. Version
+0.7.8.1 remains the previous validated stable release, including individual
+device Pause/Resume and its acquisition-state UI correction. Version 0.7.8 adds
+independent Pause and Resume controls for each configured
 acquisition device. A paused device makes zero new communication requests,
 keeps its last stored measurements and history, and does not block other
 devices. The requested state is persisted across browser and service restarts.
-Measurement semantics, rolling retention and the accepted visual language are
-unchanged. Rolling measurement retention remains available, with a 24-hour
+Rolling measurement retention remains available, with a 24-hour
 window by default
 for new installations, selectable from 6 hours to 7 days, or unlimited. Expired
 measurement evidence is removed automatically in bounded background batches
@@ -19,6 +25,17 @@ function-code-03 acquisition of SOFAR HYD inverters through their SOLARMAN
 loggers, versioned SQLite evidence with rolling retention, and a browser that only reads persisted
 data. Closing a tab does not stop independent inverter workers. No cloud
 integration, external assets or Node build is required.
+
+The **v0.8.0 release** introduces analytical Focus Mode. Measurement History
+recalculates its actual SVG plotting geometry (width, height, margins, grid and
+tick density, pointer mapping) from the available workspace instead of scaling a
+fixed chart. The Four-Quadrant Diagram uses equal pixel-per-unit P and Q scaling
+with a larger proportional square plot and preserves every vector angle,
+quadrant and magnitude. Focus mode keeps the application header, device
+selection and acquisition controls visible, survives device switching, preserves
+folded states and pinned samples, and suppresses hidden-panel rendering,
+hidden-bar animation and hidden-history requests. See
+[Focus Mode](docs/v0.8.0-focus-mode.md).
 
 The **v0.7.8.1 release** corrects acquisition-state synchronization. A delayed
 `/latest` response can no longer replace the authoritative Paused/Resuming state
@@ -134,6 +151,7 @@ the [v0.7.6 rolling measurement retention](docs/v0.7.6-rolling-retention.md),
 the [v0.7.7 performance optimization](docs/v0.7.7-performance-optimization.md),
 the [v0.7.8 device acquisition control](docs/v0.7.8-device-acquisition-control.md),
 the [v0.7.8.1 acquisition-state UI correction](docs/v0.7.8.1-acquisition-state-ui-correction.md),
+the [v0.8.0 Focus Mode](docs/v0.8.0-focus-mode.md),
 the [physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and
 the [re-usable acceptance procedure](docs/v0.6.4-physical-acceptance.md).
 
@@ -177,6 +195,59 @@ For private-network access, set `ARI_SOFAR_WEB_TOKEN` to a strong local secret a
 The interface uses the same user-specified ARI dark instrumentation tokens as Emonio Viewer, with independently implemented SOFAR-specific measurement panels and drawers. The reference has a **source-available license restricting company use**; no reference source code is copied. See [visual compatibility](docs/design-compatibility.md), [API](docs/web-api.md), and [architecture](docs/architecture.md).
 
 The history workspace plots available L1/L2/L3 and independently reported TOTAL channels together. Choose AC, PV INTERFACE or BATTERY; AC offers P/Q/U/I/S/PF/f and INVERTER AC/PCC location controls. Unavailable combinations (such as PCC voltage or total current) are disabled, not fabricated. Phase visibility, windows from 30 seconds to 60 minutes, manual Y bounds, keyboard sample navigation, pause, live return and a compact inspector with expandable complete provenance are independent of acquisition. A clicked sample remains pinned until explicitly changed or the measurement/device context changes. Identity colors describe phases; green/yellow signed number colors describe **arithmetic signs only**. Displays round to engineering precision, while original values and exports remain unchanged. The energy panel reports signed E+/E−/net **per visible measured power series** and coverage against the complete requested time interval; it never extrapolates beyond observed samples.
+
+### Focus Mode
+
+Measurement History and the Four-Quadrant Diagram each have a subtle maximize
+button immediately to the left of the folding arrow (`[title] … [Maximize]
+[Fold]`). Maximize enters a temporary native workspace view that hides the other
+workspace panels while keeping the application header, device selector,
+communication/acquisition controls and footer accessible. The existing panel
+instance and its chart instance are resized and re-rendered in place; no modal,
+new window/tab, duplicated visualization, browser fullscreen API or new control
+set is used. The maximize button tooltip reads `Enter focus mode`. The restore
+button replaces it and reads `Exit focus mode (Esc)`.
+
+- **Entering** preserves the ordinary workspace layout, all panel folding
+  states, the previous scroll position, selected device, visualization
+  settings and pinned samples. A previously collapsed panel is temporarily
+  exposed without changing its saved folded preference or persistent layout.
+- **Exiting** with the restore button or `Escape` restores the previous layout,
+  folding states and previous scroll position where practical, recalculates the
+  ordinary panel dimensions and returns keyboard focus to that panel's focus
+  control. `Escape` first dismisses an open drawer, dialog or context popover;
+  a second `Escape` leaves Focus Mode.
+- **Device interaction** stays focused when switching configured devices and
+  continues through the existing generation/device authority safeguards.
+  Paused, offline, empty-history and expired-history devices keep their explicit
+  state; Focus Mode never resumes acquisition or fabricates values.
+- **Measurement History** recalculates the plot's viewBox, plot width/height,
+  margins, grid spacing, tick-label density and pointer-to-sample mapping from
+  the available width and height. All existing measurement, channel, time-range,
+  layer, trend, rolling-window, counter, energy and sample-inspection controls
+  remain authoritative. The sample inspector sits beside the plot on wide
+  displays and below it on narrow layouts.
+- **Four-Quadrant Diagram** preserves the existing electrical values, phase
+  identification, sign conventions, quadrant interpretation and scale
+  behaviour. P and Q use identical pixel-per-unit scaling, so a P = Q vector
+  remains at 45° and quadrant geometry is never stretched. The proportional
+  square plot expands into the available workspace; wide screens keep the
+  numerical readout beside it.
+- **Responsive geometry** recalculates on entering/leaving focus, browser resize,
+  orientation change, device/layout change and short or narrow viewports through
+  a coalesced `ResizeObserver`. Desktop viewports maximize the useful plot area;
+  narrow or short viewports allow practical page scrolling rather than clipping
+  controls or the restore button. There is no horizontal page overflow.
+- **Performance** preserves v0.7.7 coalescing and scheduling. Hidden workspace
+  panels are not redrawn, hidden measurement-bar animation is suspended without
+  pausing acquisition, and while Four-Quadrant focus hides Measurement History
+  its periodic history requests are suppressed and any in-flight history request
+  is aborted. Backend acquisition and diagnostic scheduling are untouched.
+- **Persistence** is intentionally temporary: Focus Mode is in memory only and
+  is not restored after a full browser reload. Existing folded-panel preferences
+  and scroll restoration remain intact.
+
+See the [v0.8.0 Focus Mode design and acceptance](docs/v0.8.0-focus-mode.md).
 
 The new SETTINGS and ENERGY utility drawers inspect **stored read-only auxiliary snapshots** and daily counters, with exact original words in expandable evidence. Browser “refresh stored evidence” requeries SQLite; it **does not acquire settings from an inverter**. Comparison marks raw-word differences separately from confirmed comparable differences; firmware applicability and physical semantics remain provisional. The DEVICE drawer labels locally configured reference separately from physically acquired inverter values.
 
@@ -248,4 +319,4 @@ The tracked laboratory fixture is a sanitized public test copy: its logger seria
 ## Integrity and uncertainty
 
 See [AGENTS.md](AGENTS.md), [measurement integrity](docs/measurement-integrity.md), [architecture](docs/architecture.md), [register validation](docs/register-validation.md), [hardware evidence](docs/hardware-evidence.md), the [measurement-source architecture](docs/measurement-source-architecture.md), the [reactive power investigation](docs/reactive-power-investigation.md), [battery and BMS coverage](docs/battery-bms-coverage.md), [capability-mask semantics](docs/capability-mask-semantics.md), the [bounded acquisition plan](docs/acquisition-plan.md), the [CHINT communication research](docs/chint-communication-research.md), the [CHINT integration](docs/chint-integration.md), the [CHINT physical integration procedure](docs/chint-physical-integration.md), the [v0.6.0 offline acceptance record](docs/v0.6.0-offline-acceptance.md), the [v0.6.1 measurement-visibility acceptance record](docs/v0.6.1-ui-acceptance.md), the [v0.6.2 diagnostic phase-power policy](docs/v0.6.2-diagnostic-phase-power.md), the [v0.6.3 visual upgrade](docs/v0.6.3-visual-upgrade.md), the [v0.6.4 diagnostics acquisition design](docs/diagnostics-acquisition.md), the [v0.6.5 diagnostic integrity findings](docs/v0.6.5-diagnostic-integrity.md), the [v0.7.0 history and trend design](docs/v0.7.0-history-trends.md), the [v0.7.1 visualization and integrity findings](docs/v0.7.1-history-integrity.md),
-the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the [v0.7.5 measurement colour language](docs/v0.7.5-measurement-color-language.md), the [v0.7.6 rolling measurement retention](docs/v0.7.6-rolling-retention.md), the [v0.7.7 performance optimization](docs/v0.7.7-performance-optimization.md), the [v0.7.8 device acquisition control](docs/v0.7.8-device-acquisition-control.md), the [v0.7.8.1 acquisition-state UI correction](docs/v0.7.8.1-acquisition-state-ui-correction.md), the [v0.6.4 physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and [procedure](docs/v0.6.4-physical-acceptance.md), the [operating-state acquisition investigation](docs/operating-state-acquisition.md), the [operational activation procedure](docs/operational-state-activation.md), the [adaptive scheduling design](docs/adaptive-acquisition-scheduling.md), the [internal DC bus research](docs/internal-dc-bus-research.md), the [DC bus integration design](docs/dc-bus-integration-design.md), the [measurement availability inventory](docs/measurement-availability-inventory.md), the [v0.5.0 acceptance procedure](docs/v0.5.0-acceptance.md), the [v0.5.0 browser acceptance](docs/v0.5.0-browser-acceptance.md), the [offline electrical consistency analysis](docs/electrical-consistency-analysis.md) and the optional, development-only [Emonio validation procedure](docs/emonia-validation.md). Register definitions marked candidate or provisional are not validated merely because reads succeeded.
+the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the [v0.7.5 measurement colour language](docs/v0.7.5-measurement-color-language.md), the [v0.7.6 rolling measurement retention](docs/v0.7.6-rolling-retention.md), the [v0.7.7 performance optimization](docs/v0.7.7-performance-optimization.md), the [v0.7.8 device acquisition control](docs/v0.7.8-device-acquisition-control.md), the [v0.7.8.1 acquisition-state UI correction](docs/v0.7.8.1-acquisition-state-ui-correction.md), the [v0.8.0 Focus Mode](docs/v0.8.0-focus-mode.md), the [v0.6.4 physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and [procedure](docs/v0.6.4-physical-acceptance.md), the [operating-state acquisition investigation](docs/operating-state-acquisition.md), the [operational activation procedure](docs/operational-state-activation.md), the [adaptive scheduling design](docs/adaptive-acquisition-scheduling.md), the [internal DC bus research](docs/internal-dc-bus-research.md), the [DC bus integration design](docs/dc-bus-integration-design.md), the [measurement availability inventory](docs/measurement-availability-inventory.md), the [v0.5.0 acceptance procedure](docs/v0.5.0-acceptance.md), the [v0.5.0 browser acceptance](docs/v0.5.0-browser-acceptance.md), the [offline electrical consistency analysis](docs/electrical-consistency-analysis.md) and the optional, development-only [Emonio validation procedure](docs/emonia-validation.md). Register definitions marked candidate or provisional are not validated merely because reads succeeded.

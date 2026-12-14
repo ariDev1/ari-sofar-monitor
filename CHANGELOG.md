@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.8.0 — Measurement Focus Mode
+- Add temporary native Focus Mode for Measurement History and the Four-Quadrant
+  Diagram. Both supported panel headers now place a subtle maximize/restore
+  control directly beside the existing fold arrow (`[title] … [Maximize] [Fold]`)
+  with the existing muted colour, hover contrast, keyboard focus ring, accessible
+  names, inline SVG diagonal-corner icon and exact tooltips `Enter focus mode`
+  and `Exit focus mode (Esc)`.
+- Focus Mode is an in-memory workspace state, never persisted across a full
+  reload. It reuses the existing panel and chart instances, keeps the application
+  header, device selector, acquisition-state controls and footer accessible,
+  hides the other workspace panels, and restores the ordinary workspace in one
+  click or with Escape.
+- Preserve the previous layout, every panel folding state, scroll position where
+  practical, selected device, visualization controls, layers, trend settings,
+  counters, energy information and pinned sample. A collapsed panel can enter
+  Focus Mode with its contents temporarily exposed without changing its saved
+  folded preference. Escape dismisses an open drawer, dialog or context popover
+  first.
+- Measurement History recalculates actual SVG plot width, height, margins, grid
+  spacing, tick-label density and pointer-to-sample mapping from the available
+  area. No CSS scale transform is used. The sample inspector stays beside the
+  plot on wide displays and follows below on narrow layouts. Responsive
+  geometry is coalesced through ResizeObserver and does not replace a pinned
+  sample.
+- Four-Quadrant Diagram renders the largest practical proportional square plot
+  inside the available space using identical pixel-per-unit scaling on both P
+  and Q axes. A P = Q vector remains at 45°, and vector angles, relative
+  magnitudes, origin, quadrants, sign conventions, phase identification,
+  readouts, scale behaviour and measurement evidence are unchanged.
+- Device switching remains inside the active Focus Mode through the existing
+  data pipeline and stale-response/generation safeguards. Paused, offline,
+  partially available, empty-history and expired-history devices keep their
+  explicit state; no acquisition is resumed and no value is fabricated.
+- Preserve v0.7.7/v0.7.8 performance and acquisition behavior: hidden workspace
+  panels are not redrawn, hidden measurement-bar animation is suspended without
+  pausing devices, hidden history requests are suppressed while the
+  Four-Quadrant view is focused (with in-flight history aborted), and no new
+  refresh timer, duplicate observer, duplicate listener, duplicate chart or
+  duplicate backend request is introduced. A coalesced ResizeObserver handles
+  resizing without feedback loops.
+- No schema migration, retention change, register acquisition, catalogue,
+  calculation, timestamp, gap, energy, counter or sign-semantic change. No new
+  visual accent colour, overlay, modal or icon library.
+
 ## 0.7.8.1 — Acquisition-state UI correction
 - Fix the reported defect where a Pause on the selected device appeared to do
   nothing until another inverter was selected.
