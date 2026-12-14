@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.8.1 — Acquisition-state UI correction
+- Fix the reported defect where a Pause on the selected device appeared to do
+  nothing until another inverter was selected.
+- Root cause: an in-flight `/latest` response carrying older cached diagnostic
+  acquisition state could complete after the pause poll and overwrite the
+  Paused button, note, header and chip.
+- Apply device and backend-timestamp authority to acquisition-state rendering;
+  stale or cross-device snapshots are ignored. Track pending Pause/Resume
+  requests separately from measurement refreshes.
+- Show immediate `Requesting pause…`/`Requesting resume…` acknowledgement,
+  disable the control while pending, then show only backend-confirmed
+  Pausing/Paused/Resuming/Online/Offline. Failed requests restore the prior
+  confirmed state and show the error.
+- Update the selected-device chip from the accepted acquisition snapshot rather
+  than from stale measurement status.
+- Add reproduction/regression tests for delayed stale `/latest`, all devices
+  paused, Resuming while all devices are paused, immediate acknowledgement and
+  failed requests.
+- No acquisition, measurement, retention, schema or v0.7.7 performance change.
+
 ## 0.7.8 — Individual device acquisition control
 - Add per-device Pause/Resume with an atomic scheduling/request gate. A paused
   device receives zero new essential, metadata, diagnostic, BMS, capability,

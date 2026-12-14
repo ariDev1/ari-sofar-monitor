@@ -1,6 +1,8 @@
 # ARI SOFAR Monitor
 
-Version 0.7.8 adds independent Pause and Resume controls for each configured
+Version 0.7.8.1 is a targeted correction to the v0.7.8 acquisition control UI:
+stale measurement responses can no longer overwrite a newly confirmed Paused or
+Resumed state. Version 0.7.8 adds independent Pause and Resume controls for each configured
 acquisition device. A paused device makes zero new communication requests,
 keeps its last stored measurements and history, and does not block other
 devices. The requested state is persisted across browser and service restarts.
@@ -17,6 +19,12 @@ function-code-03 acquisition of SOFAR HYD inverters through their SOLARMAN
 loggers, versioned SQLite evidence with rolling retention, and a browser that only reads persisted
 data. Closing a tab does not stop independent inverter workers. No cloud
 integration, external assets or Node build is required.
+
+The **v0.7.8.1 release** corrects acquisition-state synchronization. A delayed
+`/latest` response can no longer replace the authoritative Paused/Resuming state
+with cached online information. Acquisition-state rendering now has device/timestamp
+authority, pending-request gating and independent transition polling. See
+[acquisition-state UI correction](docs/v0.7.8.1-acquisition-state-ui-correction.md).
 
 The **v0.7.8 release** adds per-device local acquisition control. Pause closes
 an atomic request gate, lets the outstanding transaction finish, releases the
@@ -125,6 +133,7 @@ the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the
 the [v0.7.6 rolling measurement retention](docs/v0.7.6-rolling-retention.md),
 the [v0.7.7 performance optimization](docs/v0.7.7-performance-optimization.md),
 the [v0.7.8 device acquisition control](docs/v0.7.8-device-acquisition-control.md),
+the [v0.7.8.1 acquisition-state UI correction](docs/v0.7.8.1-acquisition-state-ui-correction.md),
 the [physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and
 the [re-usable acceptance procedure](docs/v0.6.4-physical-acceptance.md).
 
@@ -239,4 +248,4 @@ The tracked laboratory fixture is a sanitized public test copy: its logger seria
 ## Integrity and uncertainty
 
 See [AGENTS.md](AGENTS.md), [measurement integrity](docs/measurement-integrity.md), [architecture](docs/architecture.md), [register validation](docs/register-validation.md), [hardware evidence](docs/hardware-evidence.md), the [measurement-source architecture](docs/measurement-source-architecture.md), the [reactive power investigation](docs/reactive-power-investigation.md), [battery and BMS coverage](docs/battery-bms-coverage.md), [capability-mask semantics](docs/capability-mask-semantics.md), the [bounded acquisition plan](docs/acquisition-plan.md), the [CHINT communication research](docs/chint-communication-research.md), the [CHINT integration](docs/chint-integration.md), the [CHINT physical integration procedure](docs/chint-physical-integration.md), the [v0.6.0 offline acceptance record](docs/v0.6.0-offline-acceptance.md), the [v0.6.1 measurement-visibility acceptance record](docs/v0.6.1-ui-acceptance.md), the [v0.6.2 diagnostic phase-power policy](docs/v0.6.2-diagnostic-phase-power.md), the [v0.6.3 visual upgrade](docs/v0.6.3-visual-upgrade.md), the [v0.6.4 diagnostics acquisition design](docs/diagnostics-acquisition.md), the [v0.6.5 diagnostic integrity findings](docs/v0.6.5-diagnostic-integrity.md), the [v0.7.0 history and trend design](docs/v0.7.0-history-trends.md), the [v0.7.1 visualization and integrity findings](docs/v0.7.1-history-integrity.md),
-the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the [v0.7.5 measurement colour language](docs/v0.7.5-measurement-color-language.md), the [v0.7.6 rolling measurement retention](docs/v0.7.6-rolling-retention.md), the [v0.7.7 performance optimization](docs/v0.7.7-performance-optimization.md), the [v0.7.8 device acquisition control](docs/v0.7.8-device-acquisition-control.md), the [v0.6.4 physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and [procedure](docs/v0.6.4-physical-acceptance.md), the [operating-state acquisition investigation](docs/operating-state-acquisition.md), the [operational activation procedure](docs/operational-state-activation.md), the [adaptive scheduling design](docs/adaptive-acquisition-scheduling.md), the [internal DC bus research](docs/internal-dc-bus-research.md), the [DC bus integration design](docs/dc-bus-integration-design.md), the [measurement availability inventory](docs/measurement-availability-inventory.md), the [v0.5.0 acceptance procedure](docs/v0.5.0-acceptance.md), the [v0.5.0 browser acceptance](docs/v0.5.0-browser-acceptance.md), the [offline electrical consistency analysis](docs/electrical-consistency-analysis.md) and the optional, development-only [Emonio validation procedure](docs/emonia-validation.md). Register definitions marked candidate or provisional are not validated merely because reads succeeded.
+the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the [v0.7.5 measurement colour language](docs/v0.7.5-measurement-color-language.md), the [v0.7.6 rolling measurement retention](docs/v0.7.6-rolling-retention.md), the [v0.7.7 performance optimization](docs/v0.7.7-performance-optimization.md), the [v0.7.8 device acquisition control](docs/v0.7.8-device-acquisition-control.md), the [v0.7.8.1 acquisition-state UI correction](docs/v0.7.8.1-acquisition-state-ui-correction.md), the [v0.6.4 physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and [procedure](docs/v0.6.4-physical-acceptance.md), the [operating-state acquisition investigation](docs/operating-state-acquisition.md), the [operational activation procedure](docs/operational-state-activation.md), the [adaptive scheduling design](docs/adaptive-acquisition-scheduling.md), the [internal DC bus research](docs/internal-dc-bus-research.md), the [DC bus integration design](docs/dc-bus-integration-design.md), the [measurement availability inventory](docs/measurement-availability-inventory.md), the [v0.5.0 acceptance procedure](docs/v0.5.0-acceptance.md), the [v0.5.0 browser acceptance](docs/v0.5.0-browser-acceptance.md), the [offline electrical consistency analysis](docs/electrical-consistency-analysis.md) and the optional, development-only [Emonio validation procedure](docs/emonia-validation.md). Register definitions marked candidate or provisional are not validated merely because reads succeeded.
