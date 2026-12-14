@@ -1,0 +1,145 @@
+# Additive targeted-regulation definitions over candidate6.
+# A catalogue is not a request list: tools/regulation_probe.py contains the
+# fixed reviewed bounded request plan. No entry here authorizes any write or
+# production polling. Sources: SOFAR G3 Modbus Protocol English V1.22 only 3PH
+# and the SOFAR HYD-3PH / SOFAR-G3 Modbus Protocol 2021-10-14.
+catalogue_id = "sofar_g3_aux_122_research"
+version = "0.6.0-candidate7"
+extends = "sofar_g3_aux_122_candidate6.toml"
+
+[[register]]
+id = "eps_control"
+category = "configuration"
+address = 0x1029
+count = 1
+data_type = "U16"
+scale = 1
+unit = "mode"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 512, EPS_Control; 2021 PDF Basic Configuration 0x1029"
+applicability = "documented installer/end-user configuration; read-only FC03 here; firmware applicability to 1.08/1.36 unverified"
+[register.enum]
+0 = "emergency_power_supply_disabled"
+1 = "emergency_power_supply_enabled_no_cold_start"
+2 = "emergency_power_supply_enabled_cold_start"
+
+[[register]]
+id = "input_type_channel0_config"
+category = "input_configuration"
+address = 0x1011
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 503, InputType_Channel0_Config; 2021 PDF Basic Configuration 0x1011-0x1020"
+applicability = "documented input channel type selection: 0 unused, 1-127 PV input, 128-255 battery input, equal nonzero values indicate parallel inputs; installer RW; read-only here; firmware applicability unverified"
+
+[[register]]
+id = "input_type_channel1_config"
+category = "input_configuration"
+address = 0x1012
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 503, InputType_Channel1_Config; 2021 PDF Basic Configuration 0x1011-0x1020"
+applicability = "documented input channel type selection: 0 unused, 1-127 PV input, 128-255 battery input, equal nonzero values indicate parallel inputs; installer RW; read-only here; ARI mask supports, Labor mask declares unsupported; firmware applicability unverified"
+
+[[register]]
+id = "input_type_channel2_config"
+category = "input_configuration"
+address = 0x1013
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 503, InputType_Channel2_Config; 2021 PDF Basic Configuration 0x1011-0x1020"
+applicability = "documented input channel type selection: 0 unused, 1-127 PV input, 128-255 battery input, equal nonzero values indicate parallel inputs; installer RW; read-only here; firmware applicability unverified"
+
+[[register]]
+id = "input_type_channel3_config"
+category = "input_configuration"
+address = 0x1014
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 503, InputType_Channel3_Config; 2021 PDF Basic Configuration 0x1011-0x1020"
+applicability = "documented input channel type selection: 0 unused, 1-127 PV input, 128-255 battery input, equal nonzero values indicate parallel inputs; installer RW; read-only here; firmware applicability unverified"
+
+[[register]]
+id = "pcc_input_power_control"
+category = "measurement_system"
+address = 0x106A
+count = 1
+data_type = "U16"
+scale = 1
+unit = "mode"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 570, PCCInputPowerControl (total purchase-power limit enable)"
+applicability = "documented configuration value; both current devices declare the address unsupported; read-only research exception only when explicitly authorized"
+[register.enum]
+0 = "purchase_power_limit_disabled"
+1 = "purchase_power_limit_enabled"
+
+[[register]]
+id = "pcc_input_limit_power"
+category = "measurement_system"
+address = 0x106B
+count = 1
+data_type = "U16"
+scale = 100
+unit = "W"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 571, PCCInputLimitPower (total purchase power limit)"
+applicability = "documented configuration value; both current devices declare the address unsupported; read-only research exception only when explicitly authorized"
+
+[[register]]
+id = "core1_capability_mask"
+category = "protocol_capabilities"
+address = 0x2000
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 725, AddressMask_Config_Core1 (0x2000-0x2003); 2021 PDF core area"
+applicability = "mask area; read-only capability evidence; no measurement request implied"
+
+[[register]]
+id = "country_code"
+category = "grid_profile"
+address = 0x2004
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 726, Country_Code; 2021 PDF 0x2004"
+applicability = "raw country identifier; no country-code mapping established in inspected documents; read-only here; no modification authorized"
+
+[[register]]
+id = "safety_version"
+category = "grid_profile"
+address = 0x2005
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet 3 row 727, Safety_Version; 2021 PDF 0x2005"
+applicability = "raw safety/grid profile version identifier; encoding and mapping unresolved; read-only here; no modification authorized"
