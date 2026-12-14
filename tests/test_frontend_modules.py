@@ -35,24 +35,34 @@ def test_history_location_mapping_and_availability():
 import assert from "node:assert/strict";
 const channels = new Set([
   "ac_voltage_l1", "inverter_current_l1", "inverter_active_power_l1",
-  "pcc_active_power_l1", "pcc_apparent_power_total_reported",
-  "pcc_power_factor_l1", "pv1_power", "pv2_power"
+  "pcc_current_l1", "pcc_active_power_l1", "pcc_active_power_total_reported",
+  "pcc_apparent_power_total_reported", "pcc_power_factor_l1",
+  "inverter_operating_state", "pv1_power", "pv2_power"
 ]);
 assert.equal(channelFor("ac", "pcc", "S", "total"), "pcc_apparent_power_total_reported");
 for (const phase of ["l1", "l2", "l3"]) {{
-  assert.equal(channelFor("ac", "pcc", "S", phase), null);
-  assert.equal(channelFor("ac", "pcc", "N", phase), null);
-  assert.equal(channelFor("ac", "pcc", "PF", phase), `pcc_power_factor_${{phase}}`);
+  assert.equal(channelFor("ac", "pcc", "S", phase), `pcc_apparent_power_${{phase}}`);
+  assert.equal(channelFor("ac", "pcc", "N", phase), `pcc_non_active_power_${{phase}}`);
+  assert.equal(channelFor("ac", "pcc", "U", phase), `pcc_voltage_estimated_${{phase}}`);
+  assert.equal(channelFor("ac", "pcc", "PF", phase), `pcc_calculated_pf_${{phase}}`);
+  assert.equal(channelFor("ac", "pcc", "Q_EST", phase),
+    `pcc_estimated_reactive_power_${{phase}}`);
 }}
 assert.deepEqual(seriesFor("ac", "pcc", "S", channels),
-  [{{phase: "total", channel: "pcc_apparent_power_total_reported"}}]);
+  [{{phase: "l1", channel: "pcc_apparent_power_l1"}},
+   {{phase: "total", channel: "pcc_apparent_power_total_reported"}}]);
 assert.deepEqual(seriesFor("ac", "pcc", "PF", channels),
-  [{{phase: "l1", channel: "pcc_power_factor_l1"}}]);
+  [{{phase: "l1", channel: "pcc_calculated_pf_l1"}}]);
 assert.deepEqual(seriesFor("ac", "pcc", "PF", new Set(["pcc_active_power_l1"])), []);
 assert.deepEqual(seriesFor("ac", "inverter", "N", channels),
   [{{phase: "l1", channel: "inverter_non_active_power_l1"}}]);
+assert.deepEqual(seriesFor("ac", "inverter", "Q_EST", new Set([
+    "ac_voltage_l1", "inverter_current_l1", "inverter_active_power_l1"])),
+  [{{phase: "l1", channel: "inverter_estimated_reactive_power_l1"}}]);
 assert.deepEqual(seriesFor("pv", "inverter", "P", channels).map(s => s.channel),
   ["pv1_power", "pv2_power", "pv_interface_combined_power"]);
+assert.equal(isCalculatedHistoryChannel("pcc_voltage_estimated_l1"), true);
+assert.equal(isEstimatedHistoryChannel("inverter_estimated_reactive_power_l1"), true);
 """
     result = run_module(script)
     assert result.returncode == 0, result.stderr

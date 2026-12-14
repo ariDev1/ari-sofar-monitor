@@ -368,7 +368,9 @@ def test_browser_scientific_controls_formatting_and_stable_selection(browser_ser
         page.locator("#history-max").fill("")
         page.locator("#history-max").dispatch_event("change")
         page.locator("#history-location").select_option("pcc")
-        assert page.locator("#history-fields button[data-field=U]").is_disabled()
+        # Experimental PCC voltage history is available as a calculated
+        # estimate channel (withheld unless stored state applicability exists).
+        assert page.locator("#history-fields button[data-field=U]").is_enabled()
         page.locator("#history-plot circle[data-series=pcc_active_power_total]").first.wait_for()
         page.locator("#history-group").select_option("pv")
         page.locator("#history-plot circle[data-series=pv1_power]").first.wait_for()
@@ -735,12 +737,13 @@ def test_browser_ac_matrices_and_responsive_rows(browser_service):
             ".ac-matrix[data-location=inverter] tbody tr th").all_inner_texts() == [
                 "Voltage", "Current", "Active power", "Reactive power",
                 "Power factor", "Reported S", "Apparent S",
-                "Nonactive N", "Calculated PF"]
+                "Nonactive N", "Estimated |Q|", "Calculated PF"]
         assert page.locator(
             ".ac-matrix[data-location=pcc] tbody tr th").all_inner_texts() == [
-                "Current", "Active power", "Reactive power", "Power factor",
-                "Reported S"]
-        assert page.locator(".ac-matrix[data-location=inverter] tr.calc").count() == 3
+                "Voltage (est.)", "Current", "Active power", "Reactive power",
+                "Estimated |Q|", "Power factor", "Calculated PF", "Reported S",
+                "Apparent S (est.)", "Nonactive N (est.)"]
+        assert page.locator(".ac-matrix[data-location=inverter] tr.calc").count() == 4
         for channel in ("inverter_active_power_l1", "pcc_active_power_total",
                         "inverter_apparent_power_total_reported",
                         "pcc_power_factor_l1", "ac_voltage_l1"):
@@ -750,11 +753,14 @@ def test_browser_ac_matrices_and_responsive_rows(browser_service):
         expected |= {f"inverter_{kind}_{phase}" for kind, suffix in (
             ("current", ""), ("active_power", ""), ("reactive_power", ""),
             ("apparent_power", ""), ("non_active_power", ""),
+            ("estimated_reactive_power", ""),
             ("calculated_pf", "")) for phase in ("l1", "l2", "l3")}
         expected |= {f"inverter_power_factor_{phase}_candidate"
                      for phase in ("l1", "l2", "l3")}
         expected |= {f"pcc_{kind}_{phase}" for kind in
-                     ("current", "active_power", "reactive_power", "power_factor")
+                     ("current", "active_power", "reactive_power", "power_factor",
+                      "voltage_estimated", "estimated_reactive_power",
+                      "calculated_pf", "apparent_power", "non_active_power")
                      for phase in ("l1", "l2", "l3")}
         expected |= {"inverter_active_power_total", "inverter_reactive_power_total",
                      "inverter_apparent_power_total_reported",
@@ -876,7 +882,12 @@ def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
         }""")
         allowed = set(definitions) | {
             f"inverter_{kind}_{phase}" for kind in
-            ("apparent_power", "non_active_power", "calculated_pf")
+            ("apparent_power", "non_active_power", "calculated_pf",
+             "estimated_reactive_power")
+            for phase in ("l1", "l2", "l3")} | {
+            f"pcc_{kind}_{phase}" for kind in
+            ("voltage_estimated", "estimated_reactive_power", "calculated_pf",
+             "apparent_power", "non_active_power")
             for phase in ("l1", "l2", "l3")}
         for phase in ("l1", "l2", "l3"):
             ids = page.locator(
@@ -929,12 +940,15 @@ def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
             if field not in ("N", "PF"):
                 page.locator("#history-plot circle").first.wait_for()
         page.locator("#history-location").select_option("pcc")
-        for field in ("P", "Q", "S", "PF"):
+        for field in ("P", "Q", "S"):
             button = page.locator(f"#history-fields button[data-field={field}]")
             assert button.is_enabled()
             button.click()
             page.locator("#history-plot circle").first.wait_for()
-        assert page.locator("#history-fields button[data-field=N]").is_disabled()
+        for field in ("PF", "N", "Q_EST", "U"):
+            button = page.locator(f"#history-fields button[data-field={field}]")
+            assert button.is_enabled(), field
+            button.click()
         assert page.locator("#history-phases label[data-series=l1] input").is_enabled()
         page.locator("[data-open=settings]").click()
         page.locator("#settings-body").get_by_text("Stored snapshot status · no device request").wait_for()

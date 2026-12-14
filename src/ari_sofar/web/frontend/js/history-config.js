@@ -48,8 +48,14 @@ export const GROUPS = Object.freeze({
   diag_system: "System diagnostics",
   counters: "Device energy counters",
 });
+export const FIELD_LABELS = Object.freeze({
+  Q_EST: "|Q|est",
+});
+export function fieldLabel(field) {
+  return FIELD_LABELS[field] || field;
+}
 export const FIELDS = Object.freeze({
-  ac: ["P", "Q", "U", "I", "S", "N", "PF", "f"],
+  ac: ["P", "Q", "Q_EST", "U", "I", "S", "N", "PF", "f"],
   pv: ["P", "U", "I"],
   battery: ["P", "U", "I", "SOC", "SOH", "TEMP"],
   internal: ["STATE", "BUS"],
@@ -172,19 +178,26 @@ export function channelFor(group, location, field, phase) {
   if (group === "ac") {
     if (field === "f") return location === "inverter" && phase === "total" ? "ac_frequency" : null;
     if (location === "pcc") {
-      if (field === "U") return null;
-      if (field === "S") return phase === "total" ? "pcc_apparent_power_total_reported" : null;
+      if (field === "U") return phase === "total" ? null : `pcc_voltage_estimated_${phase}`;
+      if (field === "S") return phase === "total" ?
+        "pcc_apparent_power_total_reported" : `pcc_apparent_power_${phase}`;
       if (field === "I") return phase === "total" ? null : `${location}_current_${phase}`;
       if (field === "P") return phase === "total" ? "pcc_active_power_total" : `${location}_active_power_${phase}`;
       if (field === "Q") return phase === "total" ? "pcc_reactive_power_total" : `${location}_reactive_power_${phase}`;
-      if (field === "N") return null;
-      if (field === "PF") return phase === "total" ? null : `pcc_power_factor_${phase}`;
+      if (field === "Q_EST") return phase === "total" ? null :
+        `pcc_estimated_reactive_power_${phase}`;
+      if (field === "N") return phase === "total" ? null :
+        `pcc_non_active_power_${phase}`;
+      if (field === "PF") return phase === "total" ? null :
+        `pcc_calculated_pf_${phase}`;
     }
     if (field === "U") return phase === "total" ? null : `ac_voltage_${phase}`;
     if (field === "I") return phase === "total" ? null : `${location}_current_${phase}`;
     if (field === "S") return phase === "total" ? "inverter_apparent_power_total_reported" : `inverter_apparent_power_${phase}`;
     if (field === "N") return location === "inverter" && phase !== "total" ?
       `inverter_non_active_power_${phase}` : null;
+    if (field === "Q_EST") return location === "inverter" && phase !== "total" ?
+      `inverter_estimated_reactive_power_${phase}` : null;
     if (field === "PF") {
       if (phase === "total") return location === "inverter" ? "power_factor_total_reported" : null;
       return `inverter_calculated_pf_${phase}`;
@@ -214,10 +227,27 @@ const CALCULATED_CHANNELS = new Set([
     `inverter_apparent_power_${phase}`,
     `inverter_non_active_power_${phase}`,
     `inverter_calculated_pf_${phase}`,
+    `inverter_estimated_reactive_power_${phase}`,
+    `pcc_voltage_estimated_${phase}`,
+    `pcc_apparent_power_${phase}`,
+    `pcc_calculated_pf_${phase}`,
+    `pcc_non_active_power_${phase}`,
+    `pcc_estimated_reactive_power_${phase}`,
   ]),
 ]);
+const ESTIMATED_CHANNELS = new Set(["l1", "l2", "l3"].flatMap(phase => [
+  `inverter_estimated_reactive_power_${phase}`,
+  `pcc_voltage_estimated_${phase}`,
+  `pcc_apparent_power_${phase}`,
+  `pcc_calculated_pf_${phase}`,
+  `pcc_non_active_power_${phase}`,
+  `pcc_estimated_reactive_power_${phase}`,
+]));
 export function isCalculatedHistoryChannel(channel) {
   return CALCULATED_CHANNELS.has(channel);
+}
+export function isEstimatedHistoryChannel(channel) {
+  return ESTIMATED_CHANNELS.has(channel);
 }
 export function seriesFor(group, location, field, available) {
   if (isDiagnosticGroup(group)) {
@@ -227,10 +257,15 @@ export function seriesFor(group, location, field, available) {
       field, kind: spec.kind, spec}];
   }
   return PHASES
-    .map(phase => ({
-      phase,
-      channel: channelFor(group, location, field, phase)
-    }))
+    .map(phase => {
+      let channel = channelFor(group, location, field, phase);
+      // A direct reported PCC phase voltage takes precedence over the
+      // experimental proxy whenever that measured channel exists.
+      if (group === "ac" && location === "pcc" && field === "U" &&
+          phase !== "total" && available.has(`pcc_voltage_${phase}`))
+        channel = `pcc_voltage_${phase}`;
+      return {phase, channel};
+    })
     .filter(({ phase, channel }) => {
       if (!channel) return false;
       if (available.has(channel)) return true;
@@ -238,15 +273,30 @@ export function seriesFor(group, location, field, available) {
       const hasU = available.has(`ac_voltage_${phase}`);
       const hasI = available.has(`inverter_current_${phase}`);
       const hasP = available.has(`inverter_active_power_${phase}`);
+      const hasPccI = available.has(`pcc_current_${phase}`);
+      const hasPccP = available.has(`pcc_active_power_${phase}`);
+      const hasDirectPccU = available.has(`pcc_voltage_${phase}`);
+      const hasState = available.has("inverter_operating_state");
+      const pccVoltageApplicable = hasDirectPccU || (hasU && hasState);
 
       if (channel === `inverter_apparent_power_${phase}`)
         return hasU && hasI;
 
-      if (channel === `inverter_calculated_pf_${phase}`)
+      if (channel === `inverter_calculated_pf_${phase}` ||
+          channel === `inverter_non_active_power_${phase}` ||
+          channel === `inverter_estimated_reactive_power_${phase}`)
         return hasU && hasI && hasP;
 
-      if (channel === `inverter_non_active_power_${phase}`)
-        return hasU && hasI && hasP;
+      if (channel === `pcc_voltage_estimated_${phase}`)
+        return hasU && hasState;
+
+      if (channel === `pcc_apparent_power_${phase}`)
+        return pccVoltageApplicable && hasPccI;
+
+      if (channel === `pcc_calculated_pf_${phase}` ||
+          channel === `pcc_non_active_power_${phase}` ||
+          channel === `pcc_estimated_reactive_power_${phase}`)
+        return pccVoltageApplicable && hasPccI && hasPccP;
 
       if (channel === "pv_interface_combined_power")
         return available.has("pv1_power") &&

@@ -378,11 +378,8 @@ async def series(request):
     device = _device(request)
     channel = request.query.get("channel")
     catalogue = _runtime(request).catalogues.get(device.id)
-    calculated = (channel and
-                  (channel in {"pv_interface_combined_power"} or
-                   channel in {f"inverter_{kind}_{phase}" for kind in
-                               ("apparent_power", "calculated_pf", "non_active_power")
-                               for phase in ("l1", "l2", "l3")}))
+    from ari_sofar.web.queries import is_calculated_channel
+    calculated = is_calculated_channel(channel)
     if not catalogue or (channel not in {d.id for d in catalogue.definitions} and not calculated):
         raise web.HTTPBadRequest(text="Unknown measurement channel")
     start, end = _range(request)
@@ -405,8 +402,11 @@ async def series(request):
     # Historical definitions are not reconstructed from the current catalogue.
     for measurement in result["samples"]:
         if calculated:
-            measurement["location"] = ("PV interface" if channel.startswith("pv_")
-                                        else "inverter AC")
+            derived = measurement.get("derivation") or {}
+            measurement["location"] = derived.get("location") or (
+                "PV interface" if channel.startswith("pv_") else
+                "PCC (experimental estimate)" if channel.startswith("pcc_") else
+                "inverter AC")
             measurement["definition_status"] = "calculated_from_stored_sources"
             continue
         if (measurement["catalogue_id"], measurement["catalogue_version"]) == (
@@ -851,8 +851,8 @@ async def export(request):
     device = _device(request)
     format_ = request.query.get("format", "csv")
     layer = request.query.get("layer", "decoded")
-    if layer not in ("decoded", "raw") or format_ not in ("csv", "jsonl") or (
-            layer == "decoded" and format_ != "csv"):
+    if layer not in ("decoded", "raw", "calculated") or format_ not in ("csv", "jsonl") or (
+            layer in ("decoded",) and format_ != "csv"):
         raise web.HTTPBadRequest(text="Unsupported export layer/format")
     start, end = _range(request)
     from ari_sofar.evidence_export import export_lines

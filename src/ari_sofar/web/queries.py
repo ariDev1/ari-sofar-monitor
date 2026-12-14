@@ -9,19 +9,73 @@ import sqlite3
 from ari_sofar.diagnostics import (BLOCK_INTERPRETATIONS, MASK_DEFINITIONS,
                                    PLAN_BY_NAME, interpret_battery_total_power,
                                    supported_block_runs)
-from ari_sofar.calculations import (FORMULA_APPARENT_POWER,
+from ari_sofar.calculations import (CALCULATION_VERSION,
+                                    ESTIMATED_REACTIVE_POWER_ASSUMPTION,
+                                    EXPERIMENTAL_CALCULATION_ELIGIBILITY,
+                                    EXPERIMENTAL_ELIGIBILITY,
+                                    FORMULA_APPARENT_POWER,
+                                    FORMULA_ESTIMATED_REACTIVE_POWER,
                                     FORMULA_NON_ACTIVE_POWER,
+                                    FORMULA_PCC_APPARENT_POWER,
+                                    FORMULA_PCC_APPARENT_POWER_DIRECT,
+                                    FORMULA_PCC_ESTIMATED_REACTIVE_POWER,
+                                    FORMULA_PCC_NON_ACTIVE,
+                                    FORMULA_PCC_NON_ACTIVE_DIRECT,
+                                    FORMULA_PCC_POWER_FACTOR,
+                                    FORMULA_PCC_POWER_FACTOR_DIRECT,
+                                    FORMULA_PCC_VOLTAGE_ESTIMATE,
                                     FORMULA_POWER_FACTOR,
-                                    apparent_power_va, non_active_power_var,
-                                    phase_power_sum, pq_vector_magnitude,
-                                    pv_interface_total_power,
+                                    PCC_VOLTAGE_ESTIMATE_ASSUMPTION,
+                                    apparent_power_va,
+                                    estimated_reactive_power_var,
+                                    experimental_pcc_voltage_estimate,
+                                    is_finite_number,
+                                    non_active_power_var,
+                                    phase_power_sum, positive_rms_values,
+                                    pq_vector_magnitude, pv_interface_total_power,
                                     signed_power_factor, integrate_signed_energy,
-                                    total_power_difference)
+                                    total_power_difference, valid_rms_values)
 
 PHASE_ACTIVE_POWER_NAMES = {
     "inverter_active_power_l1", "inverter_active_power_l2",
     "inverter_active_power_l3",
 }
+PHASES = ("l1", "l2", "l3")
+UNVALIDATED_SOURCE_STATUSES = {
+    "candidate", "documented_unverified", "unvalidated", "unverified",
+    "legacy_unknown", "documented_candidate",
+}
+NON_AC_MASK_NAMES = {
+    "inverter_operating_state",
+}
+DIRECT_PCC_VOLTAGE_PATTERNS = (
+    "pcc_voltage_{phase}",
+    "pcc_voltage_{phase}_reported",
+    "pcc_voltage_reported_{phase}",
+    "pcc_phase_voltage_{phase}",
+)
+CALCULATED_HISTORY_PREFIXES = (
+    "inverter_apparent_power_",
+    "inverter_calculated_pf_",
+    "inverter_non_active_power_",
+    "inverter_estimated_reactive_power_",
+    "pcc_voltage_estimated_",
+    "pcc_apparent_power_",
+    "pcc_calculated_pf_",
+    "pcc_non_active_power_",
+    "pcc_estimated_reactive_power_",
+)
+
+
+def is_calculated_channel(name):
+    """True only for allowlisted authoritative backend calculation channels."""
+    if not name:
+        return False
+    if name == "pv_interface_combined_power":
+        return True
+    return (name.startswith(CALCULATED_HISTORY_PREFIXES) and
+            name.rsplit("_", 1)[-1] in PHASES)
+
 
 MEASUREMENT_COLUMNS = """m.measurement_id,m.device_id,m.cycle_id,m.block_id,m.name,
  m.raw_address,m.raw_words_json,m.value,m.unit,m.decoder_version,m.semantic_status,
@@ -56,20 +110,21 @@ def _annotate_ac_support(db, items, all_ac=False):
 
     ac_items = [m for m in items if m["block_id"] is not None and
                 ("_reactive_power_" in m["name"] or all_ac and (
-                    m["name"].startswith(("ac_", "inverter_", "pcc_")) or
+                    m["name"].startswith(("ac_", "inverter_", "pcc_")) and
+                    m["name"] not in NON_AC_MASK_NAMES or
                     m["name"] == "power_factor_total_reported"))]
     ids = list({m["block_id"] for m in ac_items})
     if not ids:
         return
-    blocks = {r["block_id"]: r for r in db.execute(
+    blocks = {r[0]: {"start_address": r[1], "raw_words": r[2]} for r in db.execute(
         f"SELECT block_id,start_address,raw_words_json FROM blocks "
         f"WHERE block_id IN ({','.join('?' for _ in ids)})", ids)}
     for item in ac_items:
         block = blocks.get(item["block_id"])
         item["capability_status"] = "unknown"
-        if not block or block["raw_words_json"] is None:
+        if not block or block["raw_words"] is None:
             continue
-        words = json.loads(block["raw_words_json"])
+        words = json.loads(block["raw_words"])
         start = block["start_address"]
         offset = AC_MASK_ADDRESS - start
         if offset < 0 or offset + AC_MASK_WORDS > len(words):
@@ -97,127 +152,602 @@ def calculation_inputs(db, measurements):
     return inputs
 
 
+def _source_qualification(item):
+    if not item:
+        return None
+    if (item.get("source") == "diagnostic" or
+            item.get("diagnostic_kind") == "diagnostic" or
+            item.get("diagnostic_display") is True or
+            item.get("diagnostic_only") is True):
+        return "diagnostic"
+    if item.get("not_calculation_eligible") is True:
+        return "not_calculation_eligible"
+    if item.get("capability_status") == "unknown":
+        return "capability_unknown"
+    for key in ("semantic_status", "validation_status"):
+        status = item.get(key)
+        if isinstance(status, str) and status in UNVALIDATED_SOURCE_STATUSES:
+            return "unvalidated"
+    return None
+
+
+def _source_entry(item):
+    qualification = _source_qualification(item)
+    return {
+        "measurement_id": item.get("measurement_id"),
+        "block_id": item.get("block_id"),
+        "cycle_id": item.get("cycle_id"),
+        "name": item["name"],
+        "channel": item["name"],
+        "raw_address": item.get("raw_address"),
+        "register_address": item.get("raw_address"),
+        "value": item.get("value"),
+        "unit": item.get("unit"),
+        "response_received_at": item.get("response_received_at"),
+        "sign_status": item.get("sign_status"),
+        "capability_status": item.get("capability_status"),
+        "semantic_status": item.get("semantic_status"),
+        "validation_status": item.get("validation_status"),
+        "source_qualification": qualification,
+        "qualified": qualification is not None,
+    }
+
+
+def _qualification_summary(source_entries):
+    summary = []
+    for source in source_entries:
+        summary.append({
+            "name": source.get("name"),
+            "channel": source.get("channel", source.get("name")),
+            "measurement_id": source.get("measurement_id"),
+            "block_id": source.get("block_id"),
+            "raw_address": source.get("raw_address"),
+            "value": source.get("value"),
+            "unit": source.get("unit"),
+            "response_received_at": source.get("response_received_at"),
+            "qualified": bool(source.get("qualified")),
+            "qualification": source.get("source_qualification"),
+            "capability_status": source.get("capability_status"),
+            "semantic_status": source.get("semantic_status"),
+            "validation_status": source.get("validation_status"),
+        })
+    return summary
+
+
+def _same_recorded_sources(items):
+    """Require exact same recorded block/cycle/device/timestamp when present."""
+    if not items or any(item is None for item in items):
+        return False
+    block_ids = {item.get("block_id") for item in items}
+    if None in block_ids or len(block_ids) != 1:
+        return False
+    for field in ("device_id", "cycle_id", "response_received_at"):
+        values = [item.get(field) for item in items]
+        present = [value for value in values if value is not None]
+        if present and (len(present) != len(values) or len(set(present)) != 1):
+            return False
+    return True
+
+
+def _usable_source(item):
+    return (item is not None and
+            item.get("capability_status") != "unsupported" and
+            is_finite_number(item.get("value")))
+
+
+def _same_identity_with_cycle(items):
+    """Check device/cycle consistency without requiring a shared block time."""
+    if not items or any(item is None for item in items):
+        return False
+    for field in ("device_id", "cycle_id"):
+        values = [item.get(field) for item in items]
+        present = [value for value in values if value is not None]
+        if present and (len(present) != len(values) or len(set(present)) != 1):
+            return False
+    return True
+
+
+def pcc_topology_applicability(state, electrical_sources):
+    """Conservative grid-connected applicability for experimental PCC estimates.
+
+    Requires a same-cycle, same-device stored operating-state observation with
+    the documented grid-connected code 2. EPS/off-grid, unknown, unsupported or
+    absent state evidence withholds the estimate rather than assuming topology.
+    """
+    if state is None:
+        return {"applicable": False, "reason": "operating_state_not_present"}
+    if state.get("capability_status") == "unsupported":
+        return {"applicable": False, "reason": "operating_state_mask_unsupported"}
+    if (state.get("source") == "diagnostic" or
+            state.get("diagnostic_only") is True):
+        return {"applicable": False, "reason": "operating_state_diagnostic_only"}
+    value = state.get("value")
+    if not is_finite_number(value):
+        return {"applicable": False, "reason": "operating_state_invalid"}
+    if value != 2:
+        return {"applicable": False, "reason": "not_documented_grid_connected_state",
+                "operating_state": value}
+    if not _same_identity_with_cycle(list(electrical_sources) + [state]):
+        return {"applicable": False, "reason": "device_or_cycle_mismatch"}
+    return {
+        "applicable": True,
+        "reason": "same_cycle_inverter_operating_state_grid_connected",
+        "operating_state": 2,
+        "measurement_id": state.get("measurement_id"),
+        "block_id": state.get("block_id"),
+        "response_received_at": state.get("response_received_at"),
+        "note": "Operating state is a separate timestamped block in the same "
+                "recorded cycle; it is not an atomic sample with the AC block.",
+    }
+
+
+def _calculation_entry(*, value, unit, origin, quantity, formula, location,
+                       source_location, assumption, source_entries, eligibility,
+                       calculated=True, estimated=False, estimate_status=None,
+                       extra=None):
+    qualifications = _qualification_summary(source_entries)
+    entry = {
+        "value": value,
+        "unit": unit,
+        "origin": origin,
+        "quantity": quantity,
+        "formula": formula,
+        "location": location,
+        "source_location": source_location,
+        "assumption": assumption,
+        "sources": source_entries,
+        "source_qualifications": qualifications,
+        "source_qualified": any(item["qualified"] for item in qualifications),
+        "calculation_eligibility": eligibility,
+        "calculation_version": CALCULATION_VERSION,
+        "calculation_origin": "calculated" if calculated else "estimated",
+        "calculated": bool(calculated),
+        "estimated": bool(estimated),
+        "estimated_quantity": bool(estimated),
+        "estimate_status": estimate_status or (
+            "experimental_estimate" if estimated else "not_estimated"),
+        "semantic_status": "calculated" if calculated else "estimated",
+        "validation_status": "estimated" if estimated else "calculated",
+    }
+    if extra:
+        entry.update(extra)
+    return entry
+
+
+def _pcc_direct_voltage_name(evidence, phase):
+    for pattern in DIRECT_PCC_VOLTAGE_PATTERNS:
+        name = pattern.format(phase=phase)
+        if name in evidence:
+            return name
+    return None
+
+
 def derived(measurements):
     """Only calculate explicitly co-located quantities; never reconcile measured totals."""
     # Preserve unsupported decoded rows as evidence, but do not use them as
     # physical inputs to derived quantities (including phase sums).
     by_name = {m["name"]: m["value"] for m in measurements
-               if m.get("capability_status") != "unsupported"}
+               if m.get("capability_status") != "unsupported" and
+               is_finite_number(m.get("value"))}
     evidence = {m["name"]: m for m in measurements}
+
     def sources(*names):
-        return [{"measurement_id": evidence[name]["measurement_id"],
-                 "block_id": evidence[name]["block_id"],
-                 "name": name,
-                 "raw_address": evidence[name].get("raw_address"),
-                 "value": evidence[name].get("value"),
-                 "unit": evidence[name].get("unit"),
-                 "response_received_at": evidence[name]["response_received_at"]}
-                for name in names]
+        return [_source_entry(evidence[name]) for name in names]
+
+    def source_entry(name, role=None):
+        value = dict(_source_entry(evidence[name]))
+        if role:
+            value["role"] = role
+        return value
+
     out = {}
-    for location in ("inverter", "pcc"):
-        for phase in ("l1", "l2", "l3"):
-            p = by_name.get(f"{location}_active_power_{phase}")
-            voltage = by_name.get(f"ac_voltage_{phase}")
-            current = by_name.get(f"{location}_current_{phase}")
-            # AC voltage is inverter-side; no PCC voltage has been identified.
-            if (location == "inverter" and voltage is not None and current is not None and
-                    evidence[f"ac_voltage_{phase}"]["block_id"] is not None and
-                    evidence[f"ac_voltage_{phase}"]["block_id"] ==
-                    evidence[f"inverter_current_{phase}"]["block_id"]):
-                s = apparent_power_va(voltage, current,
-                                      voltage_location=f"inverter {phase}",
-                                      current_location=f"inverter {phase}")
-                out[f"inverter_apparent_power_{phase}"] = {"value": s, "unit": "VA",
-                    "formula": FORMULA_APPARENT_POWER,
-                    "source_location": f"inverter AC {phase} (co-located U/I)",
-                    "calculation_eligibility": "calculation_eligible",
-                    "assumption": "Inverter AC voltage and inverter current are co-located",
-                    "sources": sources(f"ac_voltage_{phase}", f"inverter_current_{phase}")}
-                diagnostic = evidence.get(f"inverter_active_power_{phase}")
-                if (diagnostic and diagnostic.get("diagnostic_display") and
-                        diagnostic["block_id"] ==
-                        evidence[f"ac_voltage_{phase}"]["block_id"]):
-                    diagnostic_p = diagnostic["value"]
-                    diagnostic_pf = signed_power_factor(diagnostic_p, s)
-                    out[f"inverter_diagnostic_pf_{phase}"] = {
-                        "value": diagnostic_pf, "unit": "1",
-                        "outside_expected_range": (diagnostic_pf is not None and
-                                                   abs(diagnostic_pf) > 1),
-                        "diagnostic_only": True,
-                        "not_calculation_eligible": True,
-                        "capability_status": "unsupported",
-                        "basis": "diagnostic_mask_unsupported_phase_active_power",
+    for phase in PHASES:
+        upper = phase.upper()
+        # ---- inverter AC phase quantities ---------------------------------
+        uv = evidence.get(f"ac_voltage_{phase}")
+        iv = evidence.get(f"inverter_current_{phase}")
+        pv = evidence.get(f"inverter_active_power_{phase}")
+        voltage = by_name.get(f"ac_voltage_{phase}")
+        current = by_name.get(f"inverter_current_{phase}")
+        p = by_name.get(f"inverter_active_power_{phase}")
+        rms_ok = (valid_rms_values(voltage, current) and
+                  _same_recorded_sources([uv, iv]))
+        if rms_ok:
+            s = apparent_power_va(voltage, current,
+                                  voltage_location=f"inverter {phase}",
+                                  current_location=f"inverter {phase}")
+            out[f"inverter_apparent_power_{phase}"] = {
+                "value": s, "unit": "VA",
+                "formula": FORMULA_APPARENT_POWER,
+                "source_location": f"inverter AC {phase} (co-located U/I)",
+                "calculation_eligibility": "calculation_eligible",
+                "assumption": "Inverter AC voltage and inverter current are co-located",
+                "sources": sources(f"ac_voltage_{phase}",
+                                   f"inverter_current_{phase}")}
+            diagnostic = evidence.get(f"inverter_active_power_{phase}")
+            if (diagnostic and diagnostic.get("diagnostic_display") and
+                    is_finite_number(diagnostic.get("value")) and
+                    _same_recorded_sources([diagnostic, uv, iv])):
+                diagnostic_p = diagnostic["value"]
+                diagnostic_pf = signed_power_factor(diagnostic_p, s)
+                out[f"inverter_diagnostic_pf_{phase}"] = {
+                    "value": diagnostic_pf, "unit": "1",
+                    "outside_expected_range": (diagnostic_pf is not None and
+                                               abs(diagnostic_pf) > 1),
+                    "diagnostic_only": True,
+                    "not_calculation_eligible": True,
+                    "capability_status": "unsupported",
+                    "basis": "diagnostic_mask_unsupported_phase_active_power",
+                    "formula": FORMULA_POWER_FACTOR,
+                    "source_location": f"inverter AC {phase} (co-located U/I/P)",
+                    "calculation_eligibility": "not_calculation_eligible",
+                    "sources": sources(f"inverter_active_power_{phase}",
+                                       f"ac_voltage_{phase}",
+                                       f"inverter_current_{phase}"),
+                    "assumption": ("Diagnostic P/S from mask-unsupported "
+                                   "phase active power and co-located U/I; "
+                                   "not physically validated"),
+                }
+                diagnostic_n = non_active_power_var(
+                    voltage, current, diagnostic_p,
+                    voltage_location=f"inverter {phase}",
+                    current_location=f"inverter {phase}")
+                out[f"inverter_diagnostic_non_active_power_{phase}"] = {
+                    "value": diagnostic_n.value, "unit": "VA",
+                    "sign": "unresolved",
+                    "p_exceeds_s": diagnostic_n.p_exceeds_s,
+                    "withheld_reason": diagnostic_n.withheld_reason,
+                    "diagnostic_only": True,
+                    "not_calculation_eligible": True,
+                    "capability_status": "unsupported",
+                    "basis": "diagnostic_mask_unsupported_phase_active_power",
+                    "formula": FORMULA_NON_ACTIVE_POWER,
+                    "source_location": f"inverter AC {phase} (co-located U/I/P)",
+                    "calculation_eligibility": "not_calculation_eligible",
+                    "sources": sources(f"inverter_active_power_{phase}",
+                                       f"ac_voltage_{phase}",
+                                       f"inverter_current_{phase}"),
+                    "assumption": diagnostic_n.assumption,
+                }
+                diagnostic_q = estimated_reactive_power_var(
+                    voltage, current, diagnostic_p,
+                    voltage_location=f"inverter {phase}",
+                    current_location=f"inverter {phase}")
+                out[f"inverter_diagnostic_estimated_reactive_power_{phase}"] = (
+                    _calculation_entry(
+                        value=diagnostic_q.value, unit="var",
+                        origin="calculated_estimate",
+                        quantity="estimated_reactive_power_magnitude",
+                        formula=FORMULA_ESTIMATED_REACTIVE_POWER,
+                        location=f"inverter AC {upper}",
+                        source_location=(f"inverter AC {phase} (co-located U/I/P; "
+                                         "diagnostic mask-unsupported phase P)"),
+                        assumption=diagnostic_q.assumption,
+                        source_entries=[
+                            source_entry(f"inverter_active_power_{phase}",
+                                         "diagnostic_active_power"),
+                            source_entry(f"ac_voltage_{phase}"),
+                            source_entry(f"inverter_current_{phase}")],
+                        eligibility="not_calculation_eligible",
+                        calculated=True, estimated=True,
+                        estimate_status="experimental_sinusoidal_magnitude",
+                        extra={
+                            "sign": "unresolved",
+                            "sign_status": "unresolved",
+                            "signed_q_available": False,
+                            "p_exceeds_s": diagnostic_q.p_exceeds_s,
+                            "withheld_reason": diagnostic_q.withheld_reason,
+                            "diagnostic_only": True,
+                            "not_calculation_eligible": True,
+                            "capability_status": "unsupported",
+                            "basis": "diagnostic_mask_unsupported_phase_active_power",
+                        }))
+            if (p is not None and pv and
+                    _same_recorded_sources([pv, uv, iv])):
+                pf = signed_power_factor(p, s)
+                if pf is not None:
+                    out[f"inverter_calculated_pf_{phase}"] = {"value": pf, "unit": "1",
+                        "outside_expected_range": abs(pf) > 1,
                         "formula": FORMULA_POWER_FACTOR,
                         "source_location": f"inverter AC {phase} (co-located U/I/P)",
-                        "calculation_eligibility": "not_calculation_eligible",
+                        "calculation_eligibility": "calculation_eligible",
                         "sources": sources(f"inverter_active_power_{phase}",
-                                           f"ac_voltage_{phase}",
-                                           f"inverter_current_{phase}"),
-                        "assumption": ("Diagnostic P/S from mask-unsupported "
-                                       "phase active power and co-located U/I; "
-                                       "not physically validated"),
-                    }
-                    diagnostic_n = non_active_power_var(
-                        voltage, current, diagnostic_p,
-                        voltage_location=f"inverter {phase}",
-                        current_location=f"inverter {phase}")
-                    out[f"inverter_diagnostic_non_active_power_{phase}"] = {
-                        "value": diagnostic_n.value, "unit": "VA",
-                        "sign": "unresolved",
-                        "p_exceeds_s": diagnostic_n.p_exceeds_s,
-                        "diagnostic_only": True,
-                        "not_calculation_eligible": True,
-                        "capability_status": "unsupported",
-                        "basis": "diagnostic_mask_unsupported_phase_active_power",
-                        "formula": FORMULA_NON_ACTIVE_POWER,
-                        "source_location": f"inverter AC {phase} (co-located U/I/P)",
-                        "calculation_eligibility": "not_calculation_eligible",
-                        "sources": sources(f"inverter_active_power_{phase}",
-                                           f"ac_voltage_{phase}",
-                                           f"inverter_current_{phase}"),
-                        "assumption": diagnostic_n.assumption,
-                    }
-                if (p is not None and evidence[f"inverter_active_power_{phase}"]["block_id"] ==
+                            f"ac_voltage_{phase}", f"inverter_current_{phase}"),
+                        "assumption": "P/S from inverter-side voltage and current"}
+                # Unsigned non-active magnitude, separate from any reported Q.
+                n = non_active_power_var(voltage, current, p,
+                                         voltage_location=f"inverter {phase}",
+                                         current_location=f"inverter {phase}")
+                entry = {"value": n.value, "unit": "VA", "sign": "unresolved",
+                         "p_exceeds_s": n.p_exceeds_s,
+                         "withheld_reason": n.withheld_reason,
+                         "formula": FORMULA_NON_ACTIVE_POWER,
+                         "source_location": f"inverter AC {phase} (co-located U/I/P)",
+                         "calculation_eligibility": "calculation_eligible",
+                         "sources": sources(f"inverter_active_power_{phase}",
+                             f"ac_voltage_{phase}", f"inverter_current_{phase}"),
+                         "assumption": n.assumption}
+                q = by_name.get(f"inverter_reactive_power_{phase}")
+                if (q is not None and
+                        evidence[f"inverter_reactive_power_{phase}"]["block_id"] ==
                         evidence[f"ac_voltage_{phase}"]["block_id"]):
-                    pf = signed_power_factor(p, s)
-                    if pf is not None:
-                        out[f"inverter_calculated_pf_{phase}"] = {"value": pf, "unit": "1",
-                            "outside_expected_range": abs(pf) > 1,
-                            "formula": FORMULA_POWER_FACTOR,
-                            "source_location": f"inverter AC {phase} (co-located U/I/P)",
-                            "calculation_eligibility": "calculation_eligible",
-                            "sources": sources(f"inverter_active_power_{phase}",
-                                f"ac_voltage_{phase}", f"inverter_current_{phase}"),
-                            "assumption": "P/S from inverter-side voltage and current"}
-                    # Unsigned non-active magnitude, separate from any reported Q.
-                    n = non_active_power_var(voltage, current, p,
-                                             voltage_location=f"inverter {phase}",
-                                             current_location=f"inverter {phase}")
-                    entry = {"value": n.value, "unit": "VA", "sign": "unresolved",
-                             "p_exceeds_s": n.p_exceeds_s,
-                             "formula": FORMULA_NON_ACTIVE_POWER,
-                             "source_location": f"inverter AC {phase} (co-located U/I/P)",
-                             "calculation_eligibility": "calculation_eligible",
-                             "sources": sources(f"inverter_active_power_{phase}",
-                                 f"ac_voltage_{phase}", f"inverter_current_{phase}"),
-                             "assumption": n.assumption}
-                    q = by_name.get(f"inverter_reactive_power_{phase}")
-                    if (q is not None and
-                            evidence[f"inverter_reactive_power_{phase}"]["block_id"] ==
-                            evidence[f"ac_voltage_{phase}"]["block_id"]):
-                        entry["reported_q_var"] = q
-                        if n.value is not None:
-                            tolerance = max(1.0, 0.02 * s)
-                            entry["difference_from_abs_q_var"] = n.value - abs(q)
-                            entry["classification"] = (
-                                "reported_zero_with_material_n"
-                                if abs(q) < 0.5 and n.value > tolerance else
-                                "reported_q_exceeds_calculated_n"
-                                if abs(q) > n.value + tolerance else
-                                "within_calculated_magnitude")
-                    out[f"inverter_non_active_power_{phase}"] = entry
+                    entry["reported_q_var"] = q
+                    if n.value is not None:
+                        tolerance = max(1.0, 0.02 * s)
+                        entry["difference_from_abs_q_var"] = n.value - abs(q)
+                        entry["classification"] = (
+                            "reported_zero_with_material_n"
+                            if abs(q) < 0.5 and n.value > tolerance else
+                            "reported_q_exceeds_calculated_n"
+                            if abs(q) > n.value + tolerance else
+                            "within_calculated_magnitude")
+                out[f"inverter_non_active_power_{phase}"] = entry
+                estimated_q = estimated_reactive_power_var(
+                    voltage, current, p,
+                    voltage_location=f"inverter {phase}",
+                    current_location=f"inverter {phase}")
+                out[f"inverter_estimated_reactive_power_{phase}"] = (
+                    _calculation_entry(
+                        value=estimated_q.value, unit="var",
+                        origin="calculated_estimate",
+                        quantity="estimated_reactive_power_magnitude",
+                        formula=FORMULA_ESTIMATED_REACTIVE_POWER,
+                        location=f"inverter AC {upper}",
+                        source_location=(f"inverter AC {phase} (same-block "
+                                         "co-located U/I/P)"),
+                        assumption=estimated_q.assumption,
+                        source_entries=[
+                            source_entry(f"inverter_active_power_{phase}"),
+                            source_entry(f"ac_voltage_{phase}"),
+                            source_entry(f"inverter_current_{phase}")],
+                        eligibility=EXPERIMENTAL_ELIGIBILITY,
+                        calculated=True, estimated=True,
+                        estimate_status="experimental_sinusoidal_magnitude",
+                        extra={
+                            "sign": "unresolved",
+                            "sign_status": "unresolved",
+                            "signed_q_available": False,
+                            "p_exceeds_s": estimated_q.p_exceeds_s,
+                            "withheld_reason": estimated_q.withheld_reason,
+                        }))
+        # ---- experimental PCC phase reconstruction ------------------------
+        direct_name = _pcc_direct_voltage_name(evidence, phase)
+        if direct_name is not None:
+            direct = evidence[direct_name]
+            pcc_i = evidence.get(f"pcc_current_{phase}")
+            pcc_p = evidence.get(f"pcc_active_power_{phase}")
+            # Direct reported PCC voltage strictly takes precedence: if it is
+            # unusable or not co-located, no experimental estimate is substituted.
+            if (_usable_source(direct) and is_finite_number(direct.get("value")) and
+                    direct["value"] > 0 and pcc_i and pcc_p and
+                    _usable_source(pcc_i) and _usable_source(pcc_p) and
+                    _same_recorded_sources([direct, pcc_i, pcc_p]) and
+                    positive_rms_values(direct["value"], pcc_i["value"])):
+                u_value = direct["value"]
+                i_value = pcc_i["value"]
+                p_value = pcc_p["value"]
+                s_value = apparent_power_va(
+                    u_value, i_value, voltage_location=f"PCC {phase}",
+                    current_location=f"PCC {phase}")
+                base_sources = [
+                    source_entry(direct_name, "direct_reported_pcc_voltage"),
+                    source_entry(f"pcc_current_{phase}"),
+                ]
+                extra_base = {
+                    "voltage_basis": "direct_reported_pcc_voltage",
+                    "voltage_source": direct_name,
+                    "signed_q_available": False,
+                }
+                out[f"pcc_apparent_power_{phase}"] = _calculation_entry(
+                    value=s_value, unit="VA", origin="calculated",
+                    quantity="pcc_apparent_power",
+                    formula=FORMULA_PCC_APPARENT_POWER_DIRECT,
+                    location=f"PCC {upper}",
+                    source_location=(f"PCC {phase} (direct reported phase "
+                                     "voltage and PCC current, same AC block)"),
+                    assumption=("Direct reported PCC phase voltage multiplied "
+                                "by co-located reported PCC phase current; PCC "
+                                "measurement semantics remain provisional"),
+                    source_entries=base_sources,
+                    eligibility=EXPERIMENTAL_CALCULATION_ELIGIBILITY,
+                    calculated=True, estimated=False,
+                    extra=dict(extra_base))
+                pf = signed_power_factor(p_value, s_value)
+                if pf is not None:
+                    out[f"pcc_calculated_pf_{phase}"] = _calculation_entry(
+                        value=pf, unit="1", origin="calculated",
+                        quantity="pcc_power_factor", formula=FORMULA_PCC_POWER_FACTOR_DIRECT,
+                        location=f"PCC {upper}",
+                        source_location=(f"PCC {phase} (direct reported phase "
+                                         "voltage, PCC current and PCC active power, same AC block)"),
+                        assumption=("P_PCC / S_PCC from direct reported PCC "
+                                    "voltage, PCC current and signed PCC active "
+                                    "power; unexpected |PF|>1 preserved"),
+                        source_entries=base_sources + [
+                            source_entry(f"pcc_active_power_{phase}")],
+                        eligibility=EXPERIMENTAL_CALCULATION_ELIGIBILITY,
+                        calculated=True, estimated=False,
+                        extra={**extra_base, "outside_expected_range": abs(pf) > 1})
+                n = non_active_power_var(
+                    u_value, i_value, p_value,
+                    voltage_location=f"PCC {phase}",
+                    current_location=f"PCC {phase}")
+                out[f"pcc_non_active_power_{phase}"] = _calculation_entry(
+                    value=n.value, unit="VA", origin="calculated",
+                    quantity="pcc_non_active_power", formula=FORMULA_PCC_NON_ACTIVE_DIRECT,
+                    location=f"PCC {upper}",
+                    source_location=(f"PCC {phase} (direct reported phase "
+                                     "voltage, PCC current and PCC active power, same AC block)"),
+                    assumption=n.assumption,
+                    source_entries=base_sources + [
+                        source_entry(f"pcc_active_power_{phase}")],
+                    eligibility=EXPERIMENTAL_CALCULATION_ELIGIBILITY,
+                    calculated=True, estimated=False,
+                    extra={**extra_base, "sign": "unresolved",
+                           "sign_status": "unresolved",
+                           "p_exceeds_s": n.p_exceeds_s,
+                           "withheld_reason": n.withheld_reason})
+                q_n = estimated_reactive_power_var(
+                    u_value, i_value, p_value,
+                    voltage_location=f"PCC {phase}",
+                    current_location=f"PCC {phase}")
+                out[f"pcc_estimated_reactive_power_{phase}"] = _calculation_entry(
+                    value=q_n.value, unit="var", origin="calculated_estimate",
+                    quantity="estimated_pcc_reactive_power_magnitude",
+                    formula=FORMULA_PCC_ESTIMATED_REACTIVE_POWER,
+                    location=f"PCC {upper}",
+                    source_location=(f"PCC {phase} (direct reported phase "
+                                     "voltage, PCC current and PCC active power, same AC block)"),
+                    assumption=q_n.assumption,
+                    source_entries=base_sources + [
+                        source_entry(f"pcc_active_power_{phase}")],
+                    eligibility=EXPERIMENTAL_ELIGIBILITY,
+                    calculated=True, estimated=True,
+                    estimate_status="experimental_sinusoidal_magnitude",
+                    extra={**extra_base, "sign": "unresolved",
+                           "sign_status": "unresolved",
+                           "p_exceeds_s": q_n.p_exceeds_s,
+                           "withheld_reason": q_n.withheld_reason})
+            continue
+        # No direct PCC voltage: estimate only under valid applicability.
+        uv = evidence.get(f"ac_voltage_{phase}")
+        if not (_usable_source(uv) and
+                positive_rms_values(uv.get("value"), uv.get("value"))):
+            continue
+        pcc_i = evidence.get(f"pcc_current_{phase}")
+        pcc_p = evidence.get(f"pcc_active_power_{phase}")
+        if not (_usable_source(pcc_i) and _usable_source(pcc_p) and
+                positive_rms_values(uv.get("value"), pcc_i.get("value")) and
+                _same_recorded_sources([uv, pcc_i, pcc_p])):
+            continue
+        state = evidence.get("inverter_operating_state")
+        topology = pcc_topology_applicability(state, [uv, pcc_i, pcc_p])
+        if not topology["applicable"]:
+            continue
+        u_value = experimental_pcc_voltage_estimate(uv["value"])
+        if u_value is None:
+            continue
+        voltage_sources = [
+            source_entry(f"ac_voltage_{phase}", "estimated_voltage_proxy"),
+            source_entry(f"pcc_current_{phase}", "pcc_phase_evidence"),
+            source_entry(f"pcc_active_power_{phase}", "pcc_phase_evidence"),
+            source_entry("inverter_operating_state", "topology_applicability"),
+        ]
+        out[f"pcc_voltage_estimated_{phase}"] = _calculation_entry(
+            value=u_value, unit="V", origin="estimated",
+            quantity="pcc_voltage_estimate",
+            formula=FORMULA_PCC_VOLTAGE_ESTIMATE,
+            location=f"PCC {upper}",
+            source_location=(f"PCC {phase} (experimental proxy from inverter "
+                             f"AC {upper} voltage; same-cycle grid-connected state)"),
+            assumption=PCC_VOLTAGE_ESTIMATE_ASSUMPTION,
+            source_entries=voltage_sources,
+            eligibility=EXPERIMENTAL_ELIGIBILITY,
+            calculated=False, estimated=True,
+            estimate_status="experimental_pcc_voltage_estimate",
+            extra={
+                "calculated": False,
+                "calculation_origin": "estimated",
+                "sign_status": "not_applicable",
+                "voltage_basis": "estimated_from_inverter_voltage",
+                "topology_applicability": topology,
+                "sources": voltage_sources,
+            })
+        i_value = pcc_i["value"]
+        topology_s = topology
+        s_sources = [
+            source_entry(f"ac_voltage_{phase}", "estimated_voltage_proxy"),
+            source_entry(f"pcc_current_{phase}"),
+            source_entry(f"pcc_active_power_{phase}", "pcc_phase_evidence"),
+            source_entry("inverter_operating_state", "topology_applicability"),
+        ]
+        s_value = apparent_power_va(
+            u_value, i_value, voltage_location=f"PCC {phase}",
+            current_location=f"PCC {phase}")
+        common_estimated = {
+            "sign_status": "not_applicable",
+            "voltage_basis": "estimated_from_inverter_voltage",
+            "topology_applicability": topology_s,
+            "signed_q_available": False,
+        }
+        out[f"pcc_apparent_power_{phase}"] = _calculation_entry(
+            value=s_value, unit="VA", origin="calculated_estimate",
+            quantity="pcc_apparent_power",
+            formula=FORMULA_PCC_APPARENT_POWER,
+            location=f"PCC {upper}",
+            source_location=(f"PCC {phase} (experimental estimated phase voltage "
+                             "from same-block inverter voltage × reported PCC current)"),
+            assumption=(PCC_VOLTAGE_ESTIMATE_ASSUMPTION +
+                        " S_PCC_est also assumes co-located PCC current and same-block evidence."),
+            source_entries=s_sources,
+            eligibility=EXPERIMENTAL_ELIGIBILITY,
+            calculated=True, estimated=True,
+            estimate_status="experimental_pcc_voltage_estimate",
+            extra=dict(common_estimated))
+        p_value = pcc_p["value"]
+        topology_p = topology
+        p_sources = s_sources
+        common_estimated_p = {
+            **common_estimated,
+            "topology_applicability": topology_p,
+        }
+        pf = signed_power_factor(p_value, s_value)
+        if pf is not None:
+            out[f"pcc_calculated_pf_{phase}"] = _calculation_entry(
+                value=pf, unit="1", origin="calculated_estimate",
+                quantity="pcc_power_factor", formula=FORMULA_PCC_POWER_FACTOR,
+                location=f"PCC {upper}",
+                source_location=(f"PCC {phase} (experimental estimated phase "
+                                 "voltage, reported PCC current and PCC active power)"),
+                assumption=("P_PCC / S_PCC_est from same-block PCC evidence and "
+                            "the experimental PCC voltage estimate; unexpected "
+                            "|PF|>1 preserved, never clamped"),
+                source_entries=p_sources,
+                eligibility=EXPERIMENTAL_ELIGIBILITY,
+                calculated=True, estimated=True,
+                estimate_status="experimental_pcc_voltage_estimate",
+                extra={**common_estimated_p, "outside_expected_range": abs(pf) > 1})
+        n = non_active_power_var(
+            u_value, i_value, p_value,
+            voltage_location=f"PCC {phase}",
+            current_location=f"PCC {phase}")
+        out[f"pcc_non_active_power_{phase}"] = _calculation_entry(
+            value=n.value, unit="VA", origin="calculated_estimate",
+            quantity="pcc_non_active_power", formula=FORMULA_PCC_NON_ACTIVE,
+            location=f"PCC {upper}",
+            source_location=(f"PCC {phase} (experimental estimated phase "
+                             "voltage, reported PCC current and PCC active power)"),
+            assumption=n.assumption + "; depends on experimental PCC voltage estimate",
+            source_entries=p_sources,
+            eligibility=EXPERIMENTAL_ELIGIBILITY,
+            calculated=True, estimated=True,
+            estimate_status="experimental_pcc_voltage_estimate",
+            extra={**common_estimated_p, "sign": "unresolved",
+                   "p_exceeds_s": n.p_exceeds_s,
+                   "withheld_reason": n.withheld_reason})
+        q_n = estimated_reactive_power_var(
+            u_value, i_value, p_value,
+            voltage_location=f"PCC {phase}",
+            current_location=f"PCC {phase}")
+        out[f"pcc_estimated_reactive_power_{phase}"] = _calculation_entry(
+            value=q_n.value, unit="var", origin="calculated_estimate",
+            quantity="estimated_pcc_reactive_power_magnitude",
+            formula=FORMULA_PCC_ESTIMATED_REACTIVE_POWER,
+            location=f"PCC {upper}",
+            source_location=(f"PCC {phase} (experimental estimated phase "
+                             "voltage, reported PCC current and PCC active power)"),
+            assumption=q_n.assumption + "; depends on experimental PCC voltage estimate",
+            source_entries=p_sources,
+            eligibility=EXPERIMENTAL_ELIGIBILITY,
+            calculated=True, estimated=True,
+            estimate_status="experimental_sinusoidal_magnitude",
+            extra={**common_estimated_p, "sign": "unresolved",
+                   "p_exceeds_s": q_n.p_exceeds_s,
+                   "withheld_reason": q_n.withheld_reason})
+    # Inverter/PCC phase sums preserve the existing reported-only rule.
+    for location in ("inverter", "pcc"):
         for quantity in ("active", "reactive"):
-            keys = [f"{location}_{quantity}_power_{phase}" for phase in ("l1", "l2", "l3")]
+            keys = [f"{location}_{quantity}_power_{phase}" for phase in PHASES]
             if (all(key in by_name for key in keys) and
                     len({evidence[key]["block_id"] for key in keys}) == 1 and
                     evidence[keys[0]]["block_id"] is not None):
@@ -291,7 +821,6 @@ def derived(measurements):
             "sources": sources("pv1_power", "pv2_power"),
             "assumption": "Sum of two PV-interface power channels; not solar attribution"}
     return out
-
 
 class EvidenceQueries:
     def __init__(self, path):
@@ -1105,10 +1634,8 @@ class EvidenceQueries:
 
     def series_failures(self, device_id, name, start, end):
         """Bounded explicit missing-evidence markers, never synthetic measurements."""
-        block_name = ("pv" if name == "pv_interface_combined_power" else "ac"
-                      if name.startswith("inverter_apparent_power_") or
-                         name.startswith("inverter_calculated_pf_") or
-                         name.startswith("inverter_non_active_power_") else None)
+        block_name = ("pv" if name == "pv_interface_combined_power" else
+                      "ac" if is_calculated_channel(name) else None)
         with self.connect() as db:
             if block_name is None:
                 row = db.execute("""SELECT b.name FROM measurements m
@@ -1130,7 +1657,12 @@ class EvidenceQueries:
 
     def calculated_series(self, device_id, name, start, end, limit, before=None, after=None,
                           catalogue_id=None, catalogue_version=None):
-        """One calculation per eligible raw block, with exact source measurement IDs."""
+        """One calculation per eligible raw block, with exact same-cycle source evidence.
+
+        Reconstruction uses only the source measurements stored for that exact
+        recorded cycle/block; it never consults the latest cycle, interpolates
+        across gaps or carries a latest-known operating state into another cycle.
+        """
         block_name = "pv" if name == "pv_interface_combined_power" else "ac"
         with self.connect() as db:
             clause = "AND block_id<?" if before is not None else (
@@ -1138,7 +1670,7 @@ class EvidenceQueries:
             args = [device_id, block_name, start, end, catalogue_id, catalogue_version]
             if before is not None or after is not None:
                 args.append(before if before is not None else after)
-            blocks = db.execute(f"""SELECT block_id,response_received_at FROM blocks
+            blocks = db.execute(f"""SELECT block_id,response_received_at,cycle_id FROM blocks
                 WHERE device_id=? AND name=? AND response_received_at>=?
                   AND response_received_at<=? AND catalogue_id=?
                   AND catalogue_version=? AND outcome='success' {clause}
@@ -1148,33 +1680,52 @@ class EvidenceQueries:
                 return {"device_id": device_id, "channel": name, "samples": [],
                         "has_more": False, "oldest_id": None, "newest_id": None}
             identifiers = [b[0] for b in selected]
-            placeholders = ",".join("?" for _ in identifiers)
+            cycle_ids = list({b[2] for b in selected})
+            cycle_placeholders = ",".join("?" for _ in cycle_ids)
             if name == "pv_interface_combined_power":
+                phase = None
                 source_names = ("pv1_power", "pv2_power")
             else:
                 phase = name.rsplit("_", 1)[-1]
-                source_names = (f"ac_voltage_{phase}", f"inverter_current_{phase}",
-                                f"inverter_active_power_{phase}")
+                if name.startswith("pcc_"):
+                    source_names = (f"ac_voltage_{phase}", f"pcc_current_{phase}",
+                                    f"pcc_active_power_{phase}")
+                else:
+                    source_names = (f"ac_voltage_{phase}", f"inverter_current_{phase}",
+                                    f"inverter_active_power_{phase}")
+            extras = ()
+            if phase is not None:
+                extras = tuple(pattern.format(phase=phase)
+                               for pattern in DIRECT_PCC_VOLTAGE_PATTERNS) + (
+                    "inverter_operating_state",)
+            source_names = tuple(dict.fromkeys(source_names + extras))
             names_sql = ",".join("?" for _ in source_names)
             rows = db.execute(f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
                 JOIN cycles c ON c.cycle_id=m.cycle_id
                 JOIN blocks b ON b.block_id=m.block_id
-                WHERE m.device_id=? AND m.block_id IN ({placeholders})
+                WHERE m.device_id=? AND m.cycle_id IN ({cycle_placeholders})
                 AND m.name IN ({names_sql})
-                ORDER BY m.block_id,m.measurement_id""", (device_id, *identifiers, *source_names))
-            groups = {}
+                ORDER BY m.cycle_id,m.block_id,m.measurement_id""",
+                (device_id, *cycle_ids, *source_names))
+            by_cycle = {}
             for row in rows:
                 item = _measurement(row)
                 if (item["catalogue_id"], item["catalogue_version"]) != (
                         catalogue_id, catalogue_version):
                     continue
-                groups.setdefault(item["block_id"], []).append(item)
+                by_cycle.setdefault(item["cycle_id"], []).append(item)
             if block_name == "ac":
-                _annotate_ac_support(db, [item for group in groups.values() for item in group],
-                                     all_ac=True)
+                _annotate_ac_support(
+                    db, [item for group in by_cycle.values() for item in group],
+                    all_ac=True)
             samples = []
-            for block_id, at in selected:
-                measurements = groups.get(block_id, [])
+            for block_id, at, cycle_id in selected:
+                cycle_rows = by_cycle.get(cycle_id, [])
+                measurements = [
+                    item for item in cycle_rows
+                    if item["block_id"] == block_id or
+                    item["name"] == "inverter_operating_state"
+                ]
                 calculation = derived(measurements).get(name)
                 if calculation:
                     source = next(m for m in measurements if m["measurement_id"] ==
@@ -1183,7 +1734,13 @@ class EvidenceQueries:
                         "device_id": device_id, "measurement_id": source["measurement_id"],
                         "series_id": name, "cycle_id": source["cycle_id"], "block_id": block_id,
                         "response_received_at": at, "value": calculation["value"],
-                        "unit": calculation["unit"], "calculated": True,
+                        "unit": calculation["unit"],
+                        "calculated": calculation.get("calculated", True),
+                        "series_calculated": True,
+                        "estimated": bool(calculation.get("estimated")),
+                        "origin": calculation.get("origin", "calculated"),
+                        "estimate_status": calculation.get("estimate_status"),
+                        "calculation_version": calculation.get("calculation_version"),
                         "derivation": calculation, "sources": calculation["sources"],
                         "catalogue_id": source["catalogue_id"],
                         "catalogue_version": source["catalogue_version"]})

@@ -4,8 +4,8 @@ import {series as querySeries, sample as querySample, cycle as queryCycle,
 import {formatValue} from "./formatting.js";
 import {powerSignClass} from "./color-semantics.js";
 import {COLORS, FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
-  isCounterGroup, diagnosticField, seriesColor,
-  isCalculatedHistoryChannel} from "./history-config.js";
+  isCounterGroup, diagnosticField, seriesColor, fieldLabel,
+  isCalculatedHistoryChannel, isEstimatedHistoryChannel} from "./history-config.js";
 import {isPanelCollapsed, isPanelContentHidden, isPanelFocused,
   isPanelHiddenByFocus, onPanelExpanded, onFocusChange, setPanelSummary} from "./workspace.js";
 import {rollingTrend, stepPath, linePath, monotonePath,
@@ -144,7 +144,7 @@ function mode() {
   const group = GROUPS[state.group] || state.group;
   const where = state.group === "ac" ?
     (state.location === "pcc" ? " · PCC" : " · Inverter") : "";
-  const quantity = spec ? spec.label : `${state.field}(t)`;
+  const quantity = spec ? spec.label : `${fieldLabel(state.field)}(t)`;
   const running = state.pinned ? "selected" : state.paused ? "paused" :
     state.follow ? "live" : "historical";
   setPanelSummary("history", `${group}${where} · ${quantity} · ${running}`);
@@ -233,9 +233,9 @@ function updateControls() {
     const spec = diagnostic ? diagnosticField(state.group, field) : null;
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = spec ? spec.label : `${field}(t)`;
+    button.textContent = spec ? spec.label : `${fieldLabel(field)}(t)`;
     button.title = spec ? `${spec.label} · ${spec.kind} · stored diagnostic evidence` :
-      `${field}(t)`;
+      `${fieldLabel(field)}(t)`;
     button.dataset.field = field;
     button.disabled = diagnostic ? !diagnosticAvailable(field) :
       !seriesFor(state.group, state.location, field, state.available).length;
@@ -367,7 +367,8 @@ async function loadChannel(series, start, end, incremental, signal) {
   }
   const previous = state.pages.get(series.channel) || [];
   if (incremental && previous.length) {
-    const cursor = Math.max(...previous.map(s => s.calculated ? s.block_id : s.measurement_id));
+    const cursor = Math.max(...previous.map(s =>
+      (s.calculated || s.series_calculated) ? s.block_id : s.measurement_id));
     const next = await querySeries(state.deviceId, series.channel, start, end, 5000,
       {after: cursor}, signal);
     if (next.has_more) return {samples: previous, partial: true, failures: next.failures};
@@ -532,7 +533,7 @@ function counterGapSeconds() {
 }
 function groupTitle() {
   if (isDiagnosticGroup(state.group)) return specFor()?.label || state.field;
-  return `${state.field}(t) · ${
+  return `${fieldLabel(state.field)}(t) · ${
     state.group === "ac" ? state.location === "pcc" ? "Grid (PCC)" : "Inverter AC" :
       state.group === "pv" ? "DC input" :
       state.group === "internal" ? "Internal" : "Battery"}`;
@@ -701,7 +702,11 @@ export function renderPlot() {
       state.samples.find(item => item.series_id === s.channel) || null;
     const seriesMeta = seriesSample || (diagnostic ?
       {source: "diagnostic", semantic_status: "documented_unverified"} :
-      {calculated: isCalculatedHistoryChannel(s.channel)});
+      {calculated: isCalculatedHistoryChannel(s.channel) &&
+        !s.channel.startsWith("pcc_voltage_estimated_"),
+       calculation_origin: s.channel.startsWith("pcc_voltage_estimated_") ?
+         "estimated" : "calculated",
+       estimated: isEstimatedHistoryChannel(s.channel)});
     const seriesInfo = measurementIndicator(seriesMeta);
     if (seriesInfo.symbols) {
       const seriesIndicator = document.createElement("sup");
@@ -969,7 +974,7 @@ export async function select(item, pin = true) {
   add("Timestamp (UTC)", pinned.response_received_at);
   const phasePrefix = state.group === "battery" || state.group === "internal" ?
     "" : `${phaseName(pinned.phase)} `;
-  add("Measurement", `${domainName} · ${phasePrefix}${state.field}(t) · ${
+  add("Measurement", `${domainName} · ${phasePrefix}${fieldLabel(state.field)}(t) · ${
     formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`,
     undefined, "", pinned, pinnedInfo);
   add("Channel", pinned.series_id);
@@ -978,7 +983,15 @@ export async function select(item, pin = true) {
       if (phaseName(phase) === "—") continue;
       const channel = channelFor(state.group, state.location, state.field, phase);
       const row = byName.get(channel);
-      const value = channel === pinned.series_id && pinned.calculated ? pinned : row;
+      let value = channel === pinned.series_id &&
+        (pinned.calculated || pinned.series_calculated) ? pinned : row;
+      if (!value && related.derived?.[channel]) {
+        const calculation = related.derived[channel];
+        value = {...calculation,
+          calculated: calculation.calculated !== false,
+          semantic_status: calculation.semantic_status ||
+            (calculation.calculated === false ? "estimated" : "calculated")};
+      }
       // Selected active-power values follow the arithmetic-sign convention;
       // other quantities keep their channel identity in the inspector.
       const signClass = state.field === "P" && value ? powerSignClass(value.value) : "";
@@ -991,18 +1004,28 @@ export async function select(item, pin = true) {
     state.group === "internal" ? "Internal (documented candidate)" :
     pinned.location || "Historical definition unavailable";
   const details = element("sample-details"); details.replaceChildren();
+  const qualificationDetail = pinnedInfo.qualified ?
+    qualificationDescription(pinned) || pinnedInfo.qualified :
+    pinnedInfo.estimated ?
+      "Explicitly estimated from an assumption; no diagnostic source qualification" :
+      pinnedInfo.calculated ?
+        "None (calculated quantity without diagnostic source qualification)" :
+        "Directly reported without diagnostic qualification";
   const values = {
     "Measurement point": measurementPoint,
     "Measurement origin": pinnedInfo.originLabel,
-    "Qualification": pinnedInfo.qualified ?
-      qualificationDescription(pinned) || pinnedInfo.qualified :
-      pinnedInfo.calculated ?
-        "None (calculated quantity without diagnostic source qualification)" :
-        "Directly reported without diagnostic qualification",
+    "Qualification": qualificationDetail,
+    "Calculation quantity": pinnedInfo.quantity || "—",
     "Calculation formula": pinnedInfo.formula || "—",
+    "Calculation location": pinnedInfo.location || "—",
     "Source location": pinnedInfo.sourceLocation || "—",
     "Calculation assumptions": pinnedInfo.assumption || "—",
+    "Source qualification": pinnedInfo.sourceQualification || "None",
     "Calculation eligibility": pinnedInfo.eligibilityLabel || "—",
+    "Estimate status": pinnedInfo.estimateStatus || "not_estimated",
+    "Topology applicability": pinnedInfo.topology ?
+      JSON.stringify(pinnedInfo.topology) : "—",
+    "Calculation version": pinnedInfo.version || "—",
     "Measurement ID": exact.measurement_id, Device: exact.device_id, Cycle: exact.cycle_id,
     Capability: exact.capability_status || "unknown",
     "Same-cycle calculations": JSON.stringify(related.derived || {}),
@@ -1011,7 +1034,8 @@ export async function select(item, pin = true) {
     "Original words": JSON.stringify(exact.raw_words),
     "Original stored value": `${exact.value} ${exact.unit}`,
     "Selected value": `${pinned.value} ${pinned.unit}${pinnedInfo.symbols}`,
-    Derivation: pinned.calculated ? JSON.stringify(pinned.derivation) : "Reported decoded measurement",
+    Derivation: (pinned.calculated || pinned.series_calculated) ?
+      JSON.stringify(pinned.derivation) : "Reported decoded measurement",
     "Source measurements": pinnedInfo.sourceText || JSON.stringify(pinned.sources || [exact.measurement_id]),
     "Source measurement evidence": JSON.stringify(pinned.sources || [exact.measurement_id]),
     "Request (UTC)": exact.request_started_at, "Timestamp (UTC)": exact.response_received_at,

@@ -33,6 +33,8 @@ const UNVALIDATED_STATUSES = new Set([
 
 export function isCalculatedMeasurement(measurement) {
   if (!measurement || typeof measurement !== "object") return false;
+  if (measurement.calculated === false ||
+      measurement.calculation_origin === "estimated") return false;
   if (measurement.calculated === true) return true;
   if (measurement.semantic_status === "calculated") return true;
   if (measurement.calculation_origin === "calculated") return true;
@@ -58,6 +60,11 @@ export function qualificationKind(measurement) {
   if (measurement.diagnostic_only === true ||
       measurement.not_calculation_eligible === true) return "diagnostic";
   if (measurement.capability_status === "unknown") return "capability_unknown";
+  if (measurement.source_qualified === true ||
+      measurement.derivation?.source_qualified === true ||
+      sourceQualifications(measurement).some(item =>
+        item && (item.qualified === true || item.qualification)))
+    return "source_qualified";
   if (typeof measurement.semantic_status === "string" &&
       UNVALIDATED_STATUSES.has(measurement.semantic_status)) return "unvalidated";
   if (typeof measurement.validation_status === "string" &&
@@ -74,7 +81,9 @@ export function isEstimatedMeasurement(measurement) {
   return measurement.estimated === true ||
     measurement.estimated_quantity === true ||
     measurement.estimation != null ||
-    measurement.validation_status === "estimated";
+    measurement.validation_status === "estimated" ||
+    measurement.derivation?.estimated === true ||
+    measurement.derivation?.validation_status === "estimated";
 }
 
 export function isUnavailableMeasurement(measurement, {valueText} = {}) {
@@ -149,6 +158,49 @@ export function calculationSourceLocation(measurement) {
     measurement?.derivation?.source_location || null;
 }
 
+export function calculationQuantity(measurement) {
+  return measurement?.quantity || measurement?.derivation?.quantity || null;
+}
+
+export function calculationLocation(measurement) {
+  return measurement?.location || measurement?.derivation?.location || null;
+}
+
+export function calculationVersion(measurement) {
+  return measurement?.calculation_version ||
+    measurement?.derivation?.calculation_version || null;
+}
+
+export function estimateStatus(measurement) {
+  return measurement?.estimate_status ||
+    measurement?.derivation?.estimate_status || null;
+}
+
+export function topologyApplicability(measurement) {
+  return measurement?.topology_applicability ||
+    measurement?.derivation?.topology_applicability || null;
+}
+
+export function sourceQualifications(measurement) {
+  if (!measurement || typeof measurement !== "object") return [];
+  if (Array.isArray(measurement.source_qualifications))
+    return measurement.source_qualifications;
+  if (Array.isArray(measurement.derivation?.source_qualifications))
+    return measurement.derivation.source_qualifications;
+  return [];
+}
+
+export function sourceQualificationText(measurement) {
+  const items = sourceQualifications(measurement)
+    .filter(item => item && (item.qualified === true || item.qualification));
+  if (!items.length) return null;
+  return items.map(item => {
+    const name = item.name || item.channel || item.measurement_id || "source";
+    const label = item.qualification || "qualified";
+    return `${name} (${String(label).replaceAll("_", " ")})`;
+  }).join("; ");
+}
+
 export function calculationEligibility(measurement) {
   if (!measurement || typeof measurement !== "object") return null;
   if (measurement.calculation_eligibility)
@@ -170,6 +222,10 @@ const ELIGIBILITY_TEXT = Object.freeze({
     "comparison/diagnostic only; not interchangeable with RMS apparent power",
   documented_candidate_estimate_not_usable_energy:
     "documented candidate estimate; not usable energy and not a measured register",
+  experimental_not_validated:
+    "experimental estimate or reconstruction; not a directly measured quantity and not independently validated",
+  experimental_calculation_not_validated:
+    "experimental calculation from reported PCC evidence; not independently validated",
 });
 export function eligibilityText(measurement) {
   const eligibility = calculationEligibility(measurement);
@@ -196,6 +252,9 @@ export function qualificationDescription(measurement) {
     return "Diagnostic stored evidence: reported by a separate diagnostic snapshot; " +
       "semantics remain documented/unvalidated and are not calculation-eligible";
   }
+  if (kind === "source_qualified")
+    return "Qualified source: inherits a diagnostic, capability-unknown or " +
+      "unvalidated qualification from one or more source measurements";
   if (kind === "capability_unknown")
     return "Unvalidated source: capability support cannot be established from the stored response mask";
   if (kind === "unvalidated") {
@@ -214,22 +273,32 @@ export function measurementIndicator(measurement, options = {}) {
     `${calculated ? INDICATOR_SYMBOL.calculated : ""}` +
     `${qualified ? INDICATOR_SYMBOL.qualified : ""}` +
     `${estimated ? INDICATOR_SYMBOL.estimated : ""}`;
-  const origin = calculated ? "calculated" :
+  const origin = calculated ? (estimated ? "calculated_estimate" : "calculated") :
+    estimated ? "estimated" :
     qualified && (measurement?.source === "diagnostic" ||
       measurement?.diagnostic_kind === "diagnostic") ? "diagnostic" :
     "reported";
-  const originLabel = calculated ? "Calculated by ARI SOFAR Monitor" :
+  const originLabel = calculated ?
+    (estimated ? "Calculated by ARI SOFAR Monitor with an explicit estimation assumption" :
+      "Calculated by ARI SOFAR Monitor") :
+    estimated && !calculated ? "Estimated from an explicit assumption" :
     origin === "diagnostic" ? "Diagnostic stored observation" :
     "Directly reported measurement";
   const qualification = unavailable ? null : qualificationKind(measurement);
   const qualificationText = unavailable ? "" : qualificationDescription(measurement);
   const sourceLocation = calculationSourceLocation(measurement);
+  const location = calculationLocation(measurement);
+  const quantity = calculationQuantity(measurement);
+  const version = calculationVersion(measurement);
+  const estimationStatus = estimateStatus(measurement);
+  const topology = topologyApplicability(measurement);
   const formula = calculationFormula(measurement);
   const assumption = calculationAssumption(measurement);
   const eligibility = calculationEligibility(measurement);
   const sources = calculationSources(measurement);
   const sourceText = sources.length ?
     sources.map(source => formatSourceMeasurement(source, options.sourceLookup)).join("; ") : "";
+  const sourceQualification = sourceQualificationText(measurement);
   const lines = [];
   if (unavailable) {
     lines.push("Measurement origin: unavailable");
@@ -240,12 +309,26 @@ export function measurementIndicator(measurement, options = {}) {
     if (estimated) lines.push(
       "Qualification: estimated quantity relying on an explicit assumption");
   }
+  if (quantity) lines.push(`Calculation quantity: ${quantity}`);
   if (formula) lines.push(`Calculation formula: ${formula}`);
+  if (location) lines.push(`Calculation location: ${location}`);
   if (sourceLocation) lines.push(`Source location: ${sourceLocation}`);
   if (sourceText) lines.push(`Source measurements: ${sourceText}`);
+  if (sourceQualification) lines.push(`Source qualification: ${sourceQualification}`);
   if (assumption) lines.push(`Assumption: ${assumption}`);
   if (eligibility) lines.push(`Calculation eligibility: ${
     ELIGIBILITY_TEXT[eligibility] || eligibility}`);
+  if (estimationStatus && estimationStatus !== "not_estimated")
+    lines.push(`Estimate status: ${estimationStatus}`);
+  if (topology && typeof topology === "object") {
+    const status = topology.applicable === false ? "not applicable" :
+      (topology.reason || "applicable");
+    lines.push(`Topology applicability: ${status}` +
+      (topology.operating_state != null ?
+        ` (operating state ${topology.operating_state})` : "") +
+      (topology.note ? `; ${topology.note}` : ""));
+  }
+  if (version) lines.push(`Calculation version: ${version}`);
   const eligibilityLabel = eligibility ?
     (ELIGIBILITY_TEXT[eligibility] || eligibility) : null;
   if (measurement?.p_exceeds_s)
@@ -268,8 +351,10 @@ export function measurementIndicator(measurement, options = {}) {
   return {
     calculated, qualified, estimated, unavailable,
     qualification, origin, originLabel, symbols,
-    formula, assumption, sourceLocation, eligibility, eligibilityLabel,
-    sources, sourceText, description, accessibleLabel,
+    formula, assumption, sourceLocation, location, quantity, version,
+    estimateStatus: estimationStatus, sourceQualification, topology,
+    eligibility, eligibilityLabel, sources, sourceText,
+    description, accessibleLabel,
   };
 }
 

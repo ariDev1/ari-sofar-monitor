@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.8.3 — Experimental electrical quantity reconstruction
+- Add additive backend-calculation layers for an explicitly experimental
+  sinusoidal reactive-power magnitude on inverter phases:
+  `|Q|_est ≈ √(S² − P²)` in var (`inverter_estimated_reactive_power_l1/l2/l3`,
+  plus separately diagnostic `inverter_diagnostic_estimated_reactive_power_*`).
+  N remains the non-active magnitude in VA and signed reactive power/direction
+  is never inferred. All new estimate metadata carries `*≈` presentation and
+  `*†≈` when a source qualification is inherited.
+- Add an experimental PCC phase-voltage estimate `U_PCC,Lx_est ≈ U_INV,Lx`
+  (`pcc_voltage_estimated_l1/l2/l3`, symbol `≈` only) requiring same-cycle,
+  same-device stored `inverter_operating_state = 2` (documented grid-connected)
+  plus same-block AC phase evidence. Unknown/EPS/off-grid/mismatched state or
+  block timestamps withhold the estimate. A future directly reported PCC phase
+  voltage strictly takes precedence over the proxy and disables the estimate.
+- Add experimental PCC phase apparent power, PF, nonactive magnitude and
+  estimated reactive magnitude (`pcc_apparent_power_*`,
+  `pcc_calculated_pf_*`, `pcc_non_active_power_*`,
+  `pcc_estimated_reactive_power_*`, `*≈` when based on the voltage proxy) from
+  same-block reported PCC current and active power only. Inverter current/P is
+  never substituted for PCC evidence; phases, devices, cycles and locations are
+  never mixed. No total estimated PCC quantity or unsigned reactive total is
+  fabricated; reported totals and existing signed phase sums are unchanged.
+- Add authoritative additive provenance to every new quantity: origin,
+  quantity, formula, location/source location, source measurement IDs/channels,
+  register addresses, values/units, timestamps, assumptions, inherited source
+  qualifications, eligibility, estimate status and calculation version.
+- Extend live AC/PCC tables, Measurement History (`Q_EST`, PCC U/S/N/PF
+  calculated channels), sample inspector, tooltips, centralized presentation
+  helper, Four-Quadrant numerical readout and calculated-history reconstruction.
+  Reconstruction uses each exact recorded cycle/block and its own state block;
+  it never reads the latest cycle or interpolates across gaps. Four-Quadrant
+  estimated magnitudes are numerical only and never drawn as signed vectors.
+- Extend export architecture compatibly with an opt-in `calculated` layer
+  (CSV/JSONL, CLI `--calculated`, browser export option) retaining full
+  precision and provenance; existing raw/decoded exports remain compatible.
+- Preserve existing calculations/eligibility/sign conventions, animated bars,
+  Instrument theme, v0.8.2 symbol/color language, Focus Mode, history geometry,
+  trend math, energy rules, retention and schema v8. No acquisition, device
+  request, timer, socket, worker or database schema change.
+
+
 ## 0.8.2 — Measurement origin & quality indicators
 - Separate electrical quantity identity, measurement origin and qualification
   into independent presentation authorities. Quantity/sign colors identify the

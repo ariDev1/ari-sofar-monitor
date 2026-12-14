@@ -97,8 +97,12 @@ ownership and operator authorization; no second active master is added. See
   installed. Labor's PCC registers are therefore **not established** as
   meter-derived measurements; their provenance is unresolved, not "no meter".
 * The documented grid/CT voltage and CT-current words are zero on both devices.
-  No PCC phase voltage source is established, so PCC phase S/N/PF remain
-  **unavailable** and inverter voltage is never substituted.
+  No measured PCC phase voltage source is established. PCC phase S/N/PF are
+  not treated as measured; since v0.8.3 experimental `U_PCC_est ≈ U_INV` and
+  estimated PCC S/N/PF/`|Q|_est` are available only under explicit validity,
+  assumptions and provenance rules (direct reported PCC voltage takes
+  precedence; otherwise withheld); see
+  [experimental electrical reconstruction](v0.8.3-experimental-electrical-reconstruction.md).
 * PCC Q/PF per phase and total remain zero and mask-unsupported. No alternative
   local signed-Q region was found.
 * `0x04BD` is documented as total PF in V1.22 but is empty in the 2021 protocol.

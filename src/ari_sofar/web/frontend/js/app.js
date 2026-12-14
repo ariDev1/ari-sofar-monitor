@@ -110,6 +110,13 @@ function renderAcquisition(value) {
   }
   if (selected && lastStatus) setChip(selected, {...lastStatus, acquisition: value});
   if (actual === "pausing" || actual === "resuming") startAcquisitionPoll();
+  // A local service started without workers can report a requested/default
+  // "resuming" control snapshot even though no acquisition process exists.
+  // Keep the status truthful without changing acquisition state or polling.
+  if (actual === "resuming" && lastStatus && lastStatus.worker_running === false) {
+    text("acquisition-state", "Not running");
+    text("device-state", "Not acquiring");
+  }
 }
 function startAcquisitionPoll() {
   if (!selected) return;
