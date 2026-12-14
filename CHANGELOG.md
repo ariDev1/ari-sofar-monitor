@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.8.1 — Dynamic Focus Mode geometry
+- Fix the reported Measurement History Focus Mode defect where switching from a
+  power measurement with an energy summary (e.g. Battery P(t)) to a measurement
+  without one (e.g. Battery I(t)) shrank the plot vertically and left a large
+  unused area below it.
+- Confirmed root cause: the focused history panel used a fixed five-row CSS grid
+  (`auto auto auto auto minmax(0, 1fr)`). Hiding the energy section removed that
+  child, so the plot workspace auto-placed into the fourth `auto` row and the
+  final flexible row remained empty.
+- Replace the focused history grid with a common flex-column mechanism: visible
+  panel header, metadata, control rows and applicable energy summary take only
+  their actual height, while the plot workspace always receives the remaining
+  height. Hidden elements leave no reserved grid track or gap. No
+  measurement-specific geometry rules, fixed plot heights or CSS magnification
+  were introduced.
+- Preserve the accepted v0.8.0 Focus Mode appearance and ordinary dashboard
+  geometry. Recalculation continues through the existing SVG ResizeObserver and
+  rAF coalescing; no new listener, observer, timer, chart instance or request
+  was added.
+- Keep the sample inspector side-by-side with the chart at equal workspace height
+  on wide focused displays even when raw sample evidence expands; on narrow
+  displays the inspector remains below a large plot with practical page scroll.
+- Add regression coverage for Battery P(t)→I(t)→U(t)→SOC(t)→SOH(t)→TEMP(t)→P(t),
+  AC/PV/internal/BMS/internal-system/device-counter groups and fields, visible
+  and hidden energy summaries, counter/increment mode, delayed asynchronous
+  history responses, live refreshes, device switching, browser resizes at
+  1280 × 720 / 1920 × 1080 / 2560 × 1440, narrow viewports, empty/unavailable
+  states, sample-inspector expansion and enter/exit restoration.
+- No acquisition, electrical calculation, sign convention, history integration,
+  trend mathematics, catalogue, schema (v8), retention or device Pause/Resume
+  change. Four-Quadrant Focus Mode is unchanged.
+
 ## 0.8.0 — Measurement Focus Mode
 - Add temporary native Focus Mode for Measurement History and the Four-Quadrant
   Diagram. Both supported panel headers now place a subtle maximize/restore
