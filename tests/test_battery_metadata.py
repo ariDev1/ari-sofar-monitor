@@ -300,6 +300,45 @@ def test_ascii_definition_accepts_trailing_nul_padding_only():
             raise AssertionError("non-printable ASCII must stay unresolved")
 
 
+def test_pcc_source_evidence_reads_structured_targeted_research_payload(tmp_path):
+    store = Store(tmp_path / "pcc-structured.sqlite")
+    try:
+        at = NOW.isoformat()
+        snapshot = "targeted-structured"
+        store.begin_auxiliary(snapshot, DEVICE.id, "targeted_regulation_research",
+                              at, "sofar_g3_aux_122_research",
+                              "0.6.0-candidate7", "ari-sofar-targeted-research/0.1.0")
+        for name, address, candidate, interpretation, raw in (
+            ("pcc_measurement_source_mode", 0x1060, 1, "meter", (1,)),
+            ("ct_ratio", 0x1062, 40, None, (40,)),
+        ):
+            block = store.add_auxiliary_block(snapshot, name, BlockResult(
+                name, address, 1, NOW, NOW, 1, raw, "success"))
+            payload = {
+                "block": name,
+                "fields": {name: {
+                    "parameter_id": name, "raw_words": list(raw),
+                    "decoded_candidate": candidate,
+                    "interpretation": interpretation,
+                    "capability_status": "declared_unsupported",
+                    "semantic_status": "documented_unverified",
+                }},
+                "capability_mask": {"status": "declared_unsupported"},
+            }
+            store.add_auxiliary_value(block, payload, "mixed", None,
+                                      "documented_unverified", "test", "test")
+        store.finish_auxiliary(snapshot, at, status="completed")
+        evidence = EvidenceQueries(store.path).pcc_source_evidence(DEVICE.id)
+        payload = _metadata(DEVICE, discovery(), None, None, evidence)
+        source = payload["pcc_source"]
+        assert source["mode"] == 1 and source["label"] == "power meter"
+        assert source["ct_ratio"] == 40
+        assert source["snapshot_id"] == snapshot
+        assert source["raw_words"] == [1]
+    finally:
+        store.close()
+
+
 def test_pcc_source_evidence_exposes_sample_mode_and_ct_ratio(tmp_path):
     store = Store(tmp_path / "pcc.sqlite")
     try:

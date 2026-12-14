@@ -1882,3 +1882,329 @@ semantics automatically.
 5. Establish physical meter/CT boundaries and passive CHINT evidence, then run
    the matched converter/capacitor/battery steady-state comparison procedure
    from section 16 on both installations.
+
+---
+
+# Executed targeted regulation-register investigation (2026-12-14 17:12–17:14 UTC)
+
+Operator authorization for a controlled temporary stop/restart was granted.
+The previously blocked bounded probe was executed successfully under exclusive
+ownership, the original operational service was restored immediately, and
+normal monitoring is active. The earlier "not executed" entries in T4/T6 are
+superseded by the actual results below; the historical blocker narrative is
+retained to preserve provenance.
+
+## T10. Service interruption, execution and restoration
+
+* Preflight verified one operational service: PID `79507`, cwd
+  `/home/rene1/ari-sofar-monitor`, command
+  `/home/rene1/ari-sofar-monitor/.venv/bin/python -m ari_sofar.cli --config /home/rene1/ari-sofar-monitor/config.toml serve`,
+  configuration hash
+  `ef13aa68a26be2e30918757440bde7dc63ed25b2b7b59e4a465ffc32095926b3`;
+  both devices `requested=true, actual=online`; schema 8; retention 6 h.
+  No other local acquisition process was present; the operator confirmed no
+  other workstation was communicating with either logger.
+* Graceful termination used verified PID `79507` and `SIGTERM` only; no
+  force-kill, lock deletion or unrelated process action. Stop requested
+  `2026-12-14T17:12:21.498613+00:00`, service exit observed
+  `17:12:51.320295+00:00`, exclusive ownership verified
+  `17:12:51.349065+00:00`.
+* Probe executed `17:13:01.307Z`–`17:13:05.632Z` (4.325 s), ledger written to
+  private `/tmp/opencode/regulation-ledger.json` (not committed).
+* Original service relaunched `17:13:05.635Z`; API ready `17:13:06.159Z`.
+  Actual measured gaps between last completed cycle before stop and first
+  completed cycle after restart: **ARI 16.394 s**
+  (`17:12:50.574`→`17:13:06.968`), **Labor 16.854 s**
+  (`17:12:50.534`→`17:13:07.388`).
+* After restart, a real integration defect was discovered: `/api/v1/devices`
+  returned HTTP 500 because the new structured research payload reused
+  `parameter_id=pcc_measurement_source_mode` while the existing reader assumed
+  a scalar `value_json`. This was corrected narrowly in
+  `EvidenceQueries._metadata_value` (unwrap matching structured
+  `fields[parameter_id].decoded_candidate` while preserving raw words and
+  legacy scalar behavior) with a regression test. No calculation, register or
+  mask semantics were changed.
+* Minimal second controlled restart to load the fix: stop requested
+  `17:13:49.232532+00:00`, graceful exit `17:14:21.657985+00:00`, new service
+  PID `138610`, API ready `17:14:22.221434+00:00`. Actual measurement gaps:
+  **ARI 1.023 s**, **Labor 2.083 s**. `/api/v1/devices` now returns HTTP 200
+  with fresh PCC-source values.
+* Final restoration verification: exactly one operational owner (PID `138610`),
+  original command/cwd/config unchanged, both devices online and recording
+  fresh successful cycles, API version/devices/storage endpoints available,
+  DB schema remained 8, retention policy remained 6 h, config hash unchanged,
+  acquisition-state sidecar remained both `true`. No private configuration
+  change was made.
+
+## T11. Actual executed request ledger and response counts
+
+Ledger metadata: `function_code=3`, catalogue
+`sofar_g3_aux_122_research@0.6.0-candidate7`, decoder
+`ari-sofar-targeted-research/0.1.0`.
+
+| Device | Snapshot ID | Kind/status | Executed FC03 requests | Successes | Communication exceptions | Modbus exceptions | Skipped |
+|---|---|---|---:|---:|---:|---:|---:|
+| `inverter_home` | `ad936b1f-1493-480d-93a3-c7d2f76448be` | `targeted_regulation_research` / `completed` | 23 | 23 | 0 | 0 | 0 |
+| `inverter_lab` | `cce1d9cd-a270-44d3-8758-0487b4eabefa` | `targeted_regulation_research` / `partial` | 25 | 25 | 0 | 0 | 1 (`0x1012` unsupported_by_mask) |
+| **Total** | | | **48** | **48** | **0** | **0** | **1** |
+
+No retries and no `0x1069` individual fallbacks were needed: the grouped
+`0x1069/3` request returned success on both devices. Request latencies were
+about 56–117 ms; total probe duration 4.325 s; no communication instability
+observed.
+
+Exact acquisition times (request→response UTC) and raw words for the targeted
+registers:
+
+| Address | Parameter | ARI request→response, raw words, mask/qualification | Labor request→response, raw words, mask/qualification |
+|---:|---|---|---|
+| `0x1069/3` | PCC bias / purchase enable / purchase limit | `17:13:01.428321`→`17:13:01.502368`; raw `[0,0,0]`; fields raw `[0]` I16→`0 W`, `[0]` U16→`0` `purchase_power_limit_disabled`, `[0]` U16×100→`0.0 W`; mask `declared_unsupported`; exception applied; semantic `documented_unverified` | `17:13:03.124335`→`17:13:03.221031`; raw `[0,0,0]`; same decoded candidates `0 W`, `0` `purchase_power_limit_disabled`, `0.0 W`; mask `declared_unsupported`; exception applied; semantic `documented_unverified` |
+| `0x1060/1` | PCC sample mode | `17:13:01.506501`→`17:13:01.572405`; raw `[1]`; decoded `1` `meter`; mask `declared_unsupported`; exception applied | `17:13:03.224870`→`17:13:03.320601`; raw `[0]`; decoded `0` `not used`; mask `declared_unsupported`; exception applied |
+| `0x1062/1` | CT ratio | `17:13:01.576663`→`17:13:01.653729`; raw `[40]`; decoded `40`; mask `declared_supported` | `17:13:03.325340`→`17:13:03.411345`; raw `[40]`; decoded `40`; mask `declared_supported` |
+| `0x1029/1` | EPS control | `17:13:01.658965`→`17:13:01.724096`; raw `[0]`; decoded `0` `emergency_power_supply_disabled`; mask `declared_supported` | `17:13:03.415891`→`17:13:03.501877`; raw `[1]`; decoded `1` `emergency_power_supply_enabled_no_cold_start`; mask `declared_supported` |
+| `0x1011/4` (ARI block) / individual Labor | Input channels 0–3 | `17:13:01.728098`→`17:13:01.807623`; raw `[128,0,1,2]`; channel0 `128` (battery input), channel1 `0` (unused), channel2 `1` (PV input), channel3 `2` (PV input); mask `declared_supported` | ch0 `17:13:03.506039`→`17:13:03.592103` raw `[128]` battery; ch1 `0x1012` **not requested** (`unsupported_by_mask`, raw `—`); ch2 `17:13:03.597700`→`17:13:03.692112` raw `[1]` PV; ch3 `17:13:03.695839`→`17:13:03.781231` raw `[2]` PV; masks `declared_supported` for read channels |
+| `0x2000/4` | Core capability mask | `17:13:01.811694`→`17:13:01.878398`; raw `[57344,0,0,127]` = `0xE00000000000007F`; self-bits valid; supports `0x2004/0x2005`; fresh mask evidence | `17:13:03.784854`→`17:13:03.882017`; raw `[57344,0,0,127]` = `0xE00000000000007F`; identical |
+| `0x2004/1` | Country code | `17:13:01.882528`→`17:13:01.939259`; raw `[3328]` = `0x0D00`; mask `declared_supported`; raw identifier only, mapping unresolved | `17:13:03.885946`→`17:13:03.981830`; raw `[3328]` = `0x0D00`; same |
+| `0x2005/1` | Safety/grid profile version | `17:13:01.943007`→`17:13:02.010223`; raw `[1008]` = `0x03F0`; mask `declared_supported`; encoding unresolved | `17:13:03.985321`→`17:13:04.081520`; raw `[608]` = `0x0260`; mask `declared_supported`; encoding unresolved |
+
+All successful observations remain semantic qualification
+`documented_unverified` / read-only candidate; capability-mask status is
+preserved beside each. Mask-unsupported zeros at `0x1069/0x106A/0x106B` and
+`0x1060` are **readable but mask-unsupported** observations, not rewritten mask
+bits and not automatically confirmed executable settings.
+
+### T11.1 Priority-6 regulation configuration refresh (actual 2026-12-14 readings)
+
+| Address | Parameter | ARI raw → decoded | Labor raw → decoded | Mask | Outcome |
+|---:|---|---|---|---|---|
+| `0x1023` | Feed-in limitation mode | `[0]` → `disabled` | `[0]` → `disabled` | supported | identical |
+| `0x1024` | Export power limit | `[0]` → `0.0 W` | `[0]` → `0.0 W` | supported | identical |
+| `0x1035` | Parallel control | `[0]` → `disabled` | `[0]` → `disabled` | supported | identical |
+| `0x1038` | Unbalanced Support | `[1]` → `enabled` | `[1]` → `enabled` | supported | identical |
+| `0x1046` | BMS protocol | `[11]` → `bts_5k` | `[11]` → `bts_5k` | supported | identical |
+| `0x104B` | Max charge current config | `[3500]` → `35.0 A` | `[1400]` → `14.0 A` | supported | **different** |
+| `0x104C` | Max discharge current config | `[3500]` → `35.0 A` | `[1400]` → `14.0 A` | supported | **different** |
+| `0x104D` | DOD (on-grid) | `[80]` → `80 %` | `[90]` → `90 %` | supported | **different** |
+| `0x104E` | EOD (off-grid) | `[80]` → `80 %` | `[90]` → `90 %` | supported | **different** |
+| `0x1105` | Power control flags | `[0]` → bits all inactive | `[0]` → bits all inactive | supported | identical |
+| `0x1106` | Active export limit | `[1000]` → `100.0 %` | `[1000]` → `100.0 %` | supported | identical |
+| `0x1107` | Active import limit | `[1000]` → `100.0 %` | `[1000]` → `100.0 %` | supported | identical |
+| `0x1108` | Reactive setpoint | `[0]` → `0.0 %` | `[0]` → `0.0 %` | supported | identical |
+| `0x1109` | PF setpoint | `[100]` → `1.00 p.u.` | `[100]` → `1.00 p.u.` | supported | identical |
+| `0x1110` | Energy storage mode | `[0]` → `self consumption` | `[0]` → `self consumption` | supported | identical |
+
+ARI refresh requests ran `17:13:02.014680`–`17:13:03.100269`;
+Labor ran `17:13:04.085249`–`17:13:05.593728`; all 30 refresh requests were
+successful.
+
+## T12. Findings by register / decision relevance
+
+### PCC power bias (`0x1069`)
+
+Both devices returned raw `[0]` (I16 → `0 W`) via the successful grouped
+`0x1069/3` request, with original mask status `declared_unsupported` and the
+explicit research exception recorded. **There is no observed ARI/Labor
+difference at this register.** It is a readable but mask-unsupported zero:
+this could be a genuine value zero, a placeholder, or a mask-unsupported zero;
+it cannot be declared a confirmed calibration value or confirmed active
+setting without further semantic validation. If it were a confirmed zero bias,
+it could not explain a difference between sites; no correction or subtraction
+is applied. If it is a placeholder while the mask bit is misleading, its true
+calibration semantics remain unresolved.
+
+### PCC purchase control (`0x106A/0x106B`)
+
+Both returned raw `[0]`/`[0]` in the grouped read: enable candidate `0`
+(`purchase_power_limit_disabled`), limit candidate `0.0 W` (×100 W), with
+mask `declared_unsupported`. **No observed difference.** As mask-unsupported
+zeros these cannot be treated as confirmed disabled/zero settings; however
+there is no evidence of a purchase-control difference that could explain the
+regulation difference, and no import-limit/battery-charging restriction is
+demonstrated. No setting was changed.
+
+### PCC sample mode (`0x1060`) and CT ratio (`0x1062`)
+
+Freshly re-confirmed at 17:13 UTC: **ARI `[1]` = power meter; Labor `[0]` =
+not used**; both mask-unsupported exception reads preserved with original mask
+`0x0000000407FFFFFF`. `0x1062` freshly returned `[40]` on both under
+mask-supported status. Mode 0 remains not proof of meter absence, and both
+still have operator-confirmed CHINT DTSU666 meters. This remains a confirmed
+configuration difference and a plausible regulation-source/prerequisite
+candidate.
+
+### EPS configuration (`0x1029`)
+
+Freshly acquired and mask-supported: **ARI raw `[0]` = emergency power supply
+disabled; Labor raw `[1]` = enabled without cold start.** This is a newly
+confirmed configuration difference. It is not evidence that Labor is currently
+off-grid: all stored operating states remain grid-connected code 2. Because
+the manual documents interaction between EPS mode and Unbalanced Support
+startup/preconditions, this difference increases the relevance of the EPS /
+effective Unbalanced Support hypothesis, without establishing causality. No
+EPS setting was modified.
+
+### Input channel configuration (`0x1011–0x1014`)
+
+* ARI contiguous read raw `[128, 0, 1, 2]`: channel0 = 128 (battery input),
+  channel1 = 0 (unused), channel2 = 1 (PV input), channel3 = 2 (PV input).
+* Labor: channel0 `[128]` battery input, channel2 `[1]` PV input, channel3
+  `[2]` PV input; channel1 `0x1012` **not requested** because Labor mask
+  declares it unsupported (`unsupported_by_mask`, raw `—`).
+* Among all read channels, the raw values are **identical**. No confirmed
+  input-channel configuration difference was observed; ARI channel1 is unused
+  and Labor channel1 remains unavailable. Raw values do not establish MPPT
+  algorithms; the experimental converter connection/topology remains a
+  separate operating difference.
+
+### Country and safety profile (`0x2000/0x2004/0x2005`)
+
+* Core mask identical on both: raw `[57344,0,0,127]` =
+  `0xE00000000000007F`; self-bits valid; `0x2004` and `0x2005` supported.
+* Country code raw `[3328]` = `0x0D00` on **both** devices; raw identifier is
+  identical. No inspected documentation maps this value to a country/grid
+  standard; mapping remains unresolved and no interpretation is invented.
+* Safety/grid-profile version raw `[1008]` (`0x03F0`) ARI vs `[608]` (`0x0260`)
+  Labor: **newly confirmed raw difference**. Encoding/applicability is
+  unresolved; it may correlate with firmware/safety-package generations and
+  could affect grid-related behavior, but no causal link to active phase
+  compensation is established.
+
+### Refreshed similarities and differences
+
+Refreshed configuration confirms: feed-in limitation still disabled on both;
+export power limit still 0 on both; parallel control disabled on both;
+Unbalanced Support still enabled on both; BMS protocol BTS 5K on both;
+energy storage self-use on both; remote active/reactive controls inactive and
+setpoints default on both. Confirmed persistent differences remain max
+charge/discharge configured current 35 A vs 14 A and DOD/EOD 80/80 vs 90/90.
+No previously observed configuration similarity changed.
+
+## T13. Updated comparative register matrix (new rows)
+
+| Parameter | Address | ARI raw → decoded candidate | Labor raw → decoded candidate | Mask status | Qualification | Difference |
+|---:|---|---|---|---|---|---|
+| PCC power bias | `0x1069` | `[0]` → `0 W` | `[0]` → `0 W` | declared unsupported both; exception applied both | Readable mask-unsupported zero; semantic status `documented_unverified`; not confirmed disabled/calibrated | **No value difference observed**; semantics unresolved |
+| PCC purchase-control enable | `0x106A` | `[0]` → `0` `purchase_power_limit_disabled` | `[0]` → same | declared unsupported both; exception applied both | Readable mask-unsupported zero; not confirmed setting | No value difference observed |
+| PCC purchase power limit | `0x106B` | `[0]` → `0.0 W` | `[0]` → `0.0 W` | declared unsupported both; exception applied both | Readable mask-unsupported zero; not confirmed setting | No value difference observed |
+| PCC sample mode | `0x1060` | `[1]` → `1` meter | `[0]` → `0` not used | declared unsupported both; exception applied both | Freshly acquired 2026-12-14 17:13; documented candidate | **Confirmed difference** |
+| CT ratio | `0x1062` | `[40]` → 40 | `[40]` → 40 | supported both | Freshly acquired 2026-12-14 17:13 | Confirmed identical |
+| EPS control | `0x1029` | `[0]` → disabled | `[1]` → enabled no cold start | supported both | Freshly acquired 2026-12-14 17:13; enum documented; state code still grid-connected | **New confirmed difference** |
+| Input channel 0 | `0x1011` | `[128]` → battery input | `[128]` → battery input | supported both | Fresh 2026-12-14 17:13; raw semantics documented | Identical |
+| Input channel 1 | `0x1012` | `[0]` → unused | — | ARI supported; Labor unsupported | Labor not requested/no raw; ARI fresh | Not comparable |
+| Input channel 2 | `0x1013` | `[1]` → PV input | `[1]` → PV input | supported both | Fresh | Identical |
+| Input channel 3 | `0x1014` | `[2]` → PV input | `[2]` → PV input | supported both | Fresh | Identical |
+| Core capability mask | `0x2000` | `[57344,0,0,127]` = `0xE00000000000007F` | same | fresh mask valid | Fresh | Identical |
+| Country code | `0x2004` | `[3328]` → `0x0D00` raw | `[3328]` → `0x0D00` raw | supported both | Fresh; mapping unresolved | Identical raw |
+| Safety profile version | `0x2005` | `[1008]` → `0x03F0` raw | `[608]` → `0x0260` raw | supported both | Fresh; encoding/applicability unresolved | **New confirmed raw difference** |
+| Priority-6 settings | various | unchanged as T11.1 | unchanged except battery current/DOD/EOD | supported | Fresh refresh 2026-12-14 17:13 | Similarities confirmed; battery config differences persist |
+
+## T14. Newly confirmed differences and similarities
+
+**Newly confirmed differences (fresh physical reads):**
+
+1. `0x1029` EPS configuration: ARI `0`, Labor `1` (enabled no cold start).
+2. `0x2005` safety/grid-profile version raw: ARI `1008`, Labor `608`.
+
+**Previously confirmed differences re-confirmed/active:**
+
+* `0x1060` PCC sample mode `1` vs `0`.
+* `0x104B/0x104C` configured max charge/discharge current `35 A` vs `14 A`.
+* `0x104D/0x104E` DOD/EOD `80/80 %` vs `90/90 %`.
+* Firmware/protocol and capability-mask differences remain from prior
+  sections (not re-read by this bounded plan beyond refreshed settings).
+
+**Newly confirmed similarities (fresh physical reads):**
+
+* `0x1069=0`, `0x106A=0`, `0x106B=0` raw on both (readable mask-unsupported
+  zeros; no observed value difference).
+* `0x1062=40` both; `0x1011=128`, `0x1013=1`, `0x1014=2` both; `0x2000` mask
+  identical; `0x2004=3328` raw both.
+* Refreshed `0x1023/0x1024/0x1035/0x1038/0x1046/0x1105–0x1110` identical as
+  listed in T11.1.
+
+**Capability-mask contradictions preserved, not rewritten:** `0x1060/0x1069/
+0x106A/0x106B` remain declared unsupported in original masks yet returned
+successful responses under the explicitly authorized bounded exceptions.
+`0x1012` remained unsupported on Labor and was skipped without a request.
+Mask-unsupported zeros at `0x1069–0x106B` are not promoted to confirmed
+settings.
+
+## T15. Revised ranked hypotheses
+
+1. **PCC sample mode (`0x1060`)** — freshly confirmed ARI meter vs Labor not
+   used; documented smart-meter/phase prerequisite for Unbalanced Support;
+   plausible regulation-source difference. Still no controlled mode A/B or
+   meter-path proof. Verify with passive CHINT capture/Emonio and authorized
+   A/B only under identical conditions.
+2. **PCC power bias (`0x1069`)** — freshly read `[0]` on both; no value
+   difference; mask-unsupported zero cannot be assumed confirmed zero/active
+   calibration. Thus it does **not** support a site-difference explanation
+   from the observed raw words, though mask semantics remain unresolved. No
+   correction applied.
+3. **PCC purchase control (`0x106A/0x106B`)** — freshly read `[0,0]` on both;
+   no observed difference and no demonstrated import/charging restriction;
+   mask-unsupported zeros remain unconfirmed settings; lower explanatory
+   support.
+4. **Input channel configuration (`0x1011–0x1014`)** — readable channels
+   identical (`128` battery, `1`/`2` PV); ARI `0x1012=0` unused vs Labor
+   unavailable; no confirmed readable-value difference. Converter excitation
+   at ARI vs absent Labor remains an operating-condition difference, not a
+   configured channel-value difference.
+5. **Country/grid profile (`0x2004/0x2005`)** — country raw identical
+   (`3328`); safety profile raw differs (`1008` vs `608`), newly confirmed.
+   Mapping/encoding unresolved; possible firmware/grid-profile relevance but
+   no causal link to per-phase active compensation established.
+6. **EPS configuration (`0x1029`)** — newly confirmed ARI disabled vs Labor
+   enabled/no cold start; manual links EPS and Unbalanced Support startup;
+   all stored state observations remain grid-connected, so this is a
+   configuration difference, not proof of off-grid operation. Increased
+   priority for effective-control testing; no setting changed.
+7. **Effective Unbalanced Support** — `0x1038=1` on both still; same
+   prerequisite uncertainty; newly discovered EPS and PCC-mode differences
+   could affect effective prerequisites/behavior; unequal ARI phase powers
+   remain observational evidence, not proof of activation. Verify with
+   matched conditions/state and authorized state comparison.
+8. **Firmware/protocol differences** — unchanged confirmed `V120005`/`01.36`
+   vs `V112351`/`01.08`; new safety-version difference may correlate with
+   firmware/safety package, but no algorithm causality proven.
+9. **Meter/CT measurement behaviour** — fresh `0x1060/0x1062` confirm mode
+   difference and same configured CT ratio 40; physical CT/PT/wiring and
+   Emonio/SOFAR ~21 % discrepancy remain unresolved; phase-angle sensitivity
+   still material under ~−6.2 kvar.
+10. **Battery regulation constraints** — refreshed differences (35 vs 14 A,
+    DOD/EOD 80 vs90) confirmed; ARI already charged ~78 W at 4 °C/33 % SOC;
+    no evidence this limited the ~160 W experiment; battery state remains a
+    confound for matched tests.
+
+## T16. Actual monitoring interruption and restoration confirmation
+
+* First interruption (probe execution): stop requested 17:12:21.499 UTC;
+  measurement gaps ARI **16.394 s**, Labor **16.854 s**; probe succeeded in
+  4.325 s; original service API restored `17:13:06.159` UTC.
+* Second interruption (required API integration defect correction): stop
+  requested 17:13:49.233 UTC; measurement gaps ARI **1.023 s**, Labor
+  **2.083 s**; fixed service API ready `17:14:22.221` UTC. Total elapsed from
+  first stop request to final restored API was 120.723 s, but actual
+  per-device acquisition gaps were the smaller figures above.
+* Both restarts were graceful; no lock files deleted, no forced kill, no
+  unrelated process touched, no duplicate ownership.
+* Final service: exactly one owner PID `138610`, original command/config/cwd;
+  both devices `requested=true actual=online`; fresh successful cycles
+  recorded (confirmed beyond 17:14:30 UTC); `/api/v1/version`,
+  `/api/v1/devices`, `/api/v1/storage` available (devices now 200 with fresh
+  PCC-source values); schema 8; retention 6 h; config hash unchanged.
+
+## T17. Software/test/git note for executed follow-up
+
+* Actual software defect found during restoration: structured targeted
+  research payloads collided with scalar legacy PCC-source metadata readers,
+  causing `/api/v1/devices` HTTP 500. Corrected narrowly in
+  `EvidenceQueries._metadata_value`; regression test added; no version
+  increment/tag created.
+* No electrical calculations, raw words, masks or settings were modified.
+* Full offline regression including the existing browser suites after the fix:
+  **549 passed, 6 skipped** in 526.89 s (537 baseline + 11 targeted probe tests
+  + 1 structured-payload metadata regression test).
+* The private full ledger remains outside Git at
+  `/tmp/opencode/regulation-ledger.json`; this document contains sanitized
+  technical values and timestamps sufficient to reproduce interpretation.

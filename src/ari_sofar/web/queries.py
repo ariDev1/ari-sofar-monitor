@@ -1385,10 +1385,24 @@ class EvidenceQueries:
 
     @staticmethod
     def _metadata_value(row):
+        value = json.loads(row["value_json"])
+        interpretation = row["interpretation"]
+        # Targeted research snapshots store multi-field/structured payloads while
+        # retaining the documented parameter_id. Expose the matching decoded
+        # candidate to legacy scalar readers without changing raw block words.
+        if isinstance(value, dict) and isinstance(value.get("fields"), dict):
+            keys = row.keys() if hasattr(row, "keys") else ()
+            parameter_id = row["parameter_id"] if "parameter_id" in keys else None
+            field = value["fields"].get(parameter_id)
+            if field is None and len(value["fields"]) == 1:
+                field = next(iter(value["fields"].values()))
+            if isinstance(field, dict) and "decoded_candidate" in field:
+                value = field["decoded_candidate"]
+                interpretation = field.get("interpretation", interpretation)
         return {
-            "value": json.loads(row["value_json"]), "unit": row["unit"],
+            "value": value, "unit": row["unit"],
             "source": "device_reported_provisional",
-            "interpretation": row["interpretation"],
+            "interpretation": interpretation,
             "validation_status": row["semantic_status"],
             "observed_at": row["response_received_at"],
             "register": row["start_address"],
