@@ -1,0 +1,1448 @@
+# ARI / Labor comparative inverter-regulation investigation
+
+Research date: 2026-12-14 (read-only investigation; baseline v0.8.3.1, schema v8,
+retention 6 h). No device was contacted, no register was written, no selector
+was changed, no acquisition worker was started or stopped, and no operational
+configuration or database content was modified. The operational service was
+left running throughout.
+
+This document separates six evidence classes explicitly:
+
+1. **Confirmed acquired evidence** — original words or decoded values stored in
+   the private operational database, with their acquisition timestamps.
+2. **Manufacturer documentation** — inspected official SOFAR/CHINT documents;
+   documented semantics are not automatically validated on these firmware builds.
+3. **Operator observations** — topologies, physical configuration, screenshots
+   and reported experiments supplied by the operator.
+4. **Calculated quantities** — values derived by the monitor from stored
+   evidence (e.g. estimated `|Q|`, phase sums, descriptive statistics).
+5. **Hypotheses** — candidate explanations with explicit supporting, contradicting
+   and missing evidence.
+6. **Unresolved interpretations** — questions the available evidence cannot decide.
+
+Private serial numbers, network settings, credentials, raw Emonio recordings and
+unsanitized private measurement exports are deliberately excluded.
+
+---
+
+## 1. Research objective
+
+Determine why the SOFAR HYD 10KTL-3PH at ARI and the SOFAR HYD 8KTL-3PH at
+Labor exhibit different active-power compensation and regulation behaviour under
+experimental capacitive/converter conditions. The investigation tests whether
+the difference is attributable to:
+
+* per-phase (Unbalanced Support) configuration or effective implementation;
+* feed-in limitation mode / total-versus-per-phase regulation;
+* PCC sample-source mode (`0x1060`);
+* PCC power bias or purchase-control target settings;
+* meter/CT scaling, wiring, phase mapping or phase-angle error;
+* firmware/protocol-dependent control behaviour;
+* battery/BMS operating limits or state;
+* reactive-power/apparent-power priority;
+* country/grid-profile configuration; or
+* actual differences in electrical topology and operating conditions.
+
+No single cause is assumed. A register value difference alone is not treated as
+proof of a causal control difference.
+
+---
+
+## 2. Installation comparison
+
+| Item | ARI (`inverter_home`) | Labor (`inverter_lab`) | Evidence class |
+|---|---|---|---|
+| Model | SOFAR HYD 10KTL-3PH | SOFAR HYD 8KTL-3PH | Operator/model reference; no model identity register exposed |
+| Rated AC power (datasheet) | 10 kW / 11 kVA max apparent | 8 kW / 8.8 kVA max apparent | Manufacturer datasheet |
+| Rated power register `0x06ED` | Mask-declared unsupported; not requested | Mask-declared unsupported; not requested | Confirmed acquired mask |
+| Inverter firmware strings `0x044F/0453/0457` | `V120005` (all three fields identical) | `V112351` (all three fields identical) | Confirmed acquired evidence |
+| Modbus protocol `0x0044` | raw `[310]` → `01.36` | raw `[264]` → `01.08` | Confirmed acquired evidence |
+| Hardware version `0x044D` | raw `[22064, 12337]` → `V001` | raw `[22064, 12337]` → `V001` | Confirmed acquired evidence |
+| External meter | CHINT DTSU666, operator-confirmed; `0x1060=1` (meter selected) | CHINT DTSU666, operator-confirmed; `0x1060=0` (not used) | Operator + confirmed acquired snapshot |
+| PCC CT ratio `0x1062` | raw `[40]` → 40 | raw `[40]` → 40 | Confirmed acquired snapshot |
+| Battery module / layout | BTS 5K, layout `0x0201` | BTS 5K, layout `0x0201` | Confirmed acquired evidence |
+| Battery BMS version | raw `10033`; components stage/major/custom/minor `86.1.0.33` | raw `10012`; components `86.1.0.12` | Confirmed acquired evidence; encoding unresolved |
+| BMS pack cycles `0x060A` / `0x9074` | `0` / `0` | `64` / `64` | Confirmed acquired evidence |
+| BMS alarm words `0x9016-0x9017` | raw `[4096, 0]` (bit 28 set) | raw `[0, 0]` | Confirmed acquired evidence; bit meanings unresolved |
+| Battery SOC over stored window | 32–33 % inverter, 38–39 % BMS | 87–88 % inverter, 92–93 % BMS | Confirmed live / diagnostics |
+| Battery temperature over stored window | 4 °C (inverter and BMS) | 22 °C inverter; BMS raw 22 (2.2 °C under catalogue scale — inconsistent) | Confirmed live / diagnostics; BMS unit unresolved |
+| Converter / PV input state over retained window | PV1 130–190 W, 260–392 V, PV2 0 W | PV1 0 W (41.0–41.7 V), PV2 0 W (~100 V) | Confirmed live evidence |
+| Operating state `0x0404` | code `2` (grid-connected) in every stored state observation | code `2` in every stored state observation | Confirmed acquired evidence |
+| Unbalanced Support `0x1038` | raw `[1]` → enabled (documented enum) | raw `[1]` → enabled | Confirmed snapshot 2026-12-11; effective behaviour unproven |
+| Feed-in limitation `0x1023` | raw `[0]` → disabled | raw `[0]` → disabled | Confirmed snapshot 2026-12-11 |
+| Energy storage mode `0x1110` | raw `[0]` → self-use/self-consumption | raw `[0]` → self-use/self-consumption | Confirmed snapshot 2026-12-11 |
+
+The two devices therefore share the same product family, meter model and core
+regulation settings, but differ in **model/rating**, **firmware/protocol**,
+**PCC sample-source mode**, **AC/basic/battery capability masks**, **battery
+configuration and BMS identity**, **battery operating state**, and **current
+converter excitation**.
+
+---
+
+## 3. Existing electrical observations
+
+### 3.1 Operator-supplied observations (reference context, not local Modbus truth)
+
+The operator reports that the experimental system consists of a three-phase
+grid with neutral, a SOFAR hybrid inverter, CHINT DTSU666 PCC meter, independent
+Emonio P3 measurement, battery, single-phase 1:1 transformer, capacitor/diode
+converter feeding the inverter PV input, and a three-phase delta-connected
+capacitor network described by the operator as 3 × 50 µF. The PV input is not
+supplied by ordinary solar panels. Measurement boundaries between Emonio, CHINT
+and inverter terminals have not been conclusively established from digital
+evidence; they remain explicit unresolved variables.
+
+Operator-supplied ARI observations include:
+
+* capacitive reactive power approximately −6.2 to −6.4 kvar at the Emonio point;
+* very low total power factor;
+* negative active power on individual phases and positive active power on others;
+* relatively low net grid active power;
+* PV input approximately 160–170 W in observed screenshots;
+* battery charging during some observed conditions;
+* persistent negative active power on L2, attributed by the operator to the
+  converter and inverter not compensating that phase to zero.
+
+One operator screenshot reported simultaneously: Emonio total P `+75.3264 W`,
+total Q `−6442.2031 var`, total S `6447.9702 VA`; SOFAR inverter AC P `+110 W`,
+PCC P `+20 W`, PV input P `+160 W`, battery charging P `+30 W`. These exact
+screenshot values are retained as operator reference context; they are not
+independently verified in the retained database window and are not used as
+substitutes for stored measurements.
+
+An earlier operator report gave Emonio averages L1 `−9.94 W`, L2 `−48.64 W`,
+L3 `+161.96 W`, total `+103.38 W`, total Q `−6239.15 var`.
+
+### 3.2 Locally stored Emonio recording (independent instrument evidence)
+
+A locally stored, read-only ARI Emonio Viewer recording is available outside the
+repository (not committed because it is private operational data). Session
+metadata: 2026-12-14 16:19:33–16:21:58 UTC, 144.96 s duration, 5 s recording
+interval, 29 records written, all `VALID`, acquisition interval 2 s, transport
+Modbus/TCP read-only, register map P3-3.0.79-verified. The 29 records span
+16:19:35.7306–16:21:55.7115 UTC.
+
+Descriptive statistics (arithmetic mean / median / range / sample standard
+deviation; 29 samples):
+
+| Quantity | A | B | C | Total |
+|---|---:|---:|---:|---:|
+| U rms (V) | 223.768 / 223.667 (222.798–224.623, sd 0.481) | 222.447 / 222.610 (221.353–223.101, sd 0.500) | 225.376 / 225.324 (224.411–226.222, sd 0.439) | 223.864 / 223.916 (223.129–224.215, sd 0.241) |
+| I rms (A) | 8.662 / 8.534 (8.489–8.976, sd 0.198) | 8.983 / 8.865 (8.822–9.257, sd 0.189) | 10.270 / 10.202 (9.966–10.763, sd 0.213) | 27.915 / 27.561 (27.386–28.901, sd 0.573) |
+| P (W) | −10.207 / −5.391 (−81.604–17.971, sd 20.682) | −48.783 / −46.618 (−133.616–−16.174, sd 22.409) | +161.589 / +162.625 (82.501–199.273, sd 22.382) | +102.598 / +104.020 (−132.719–195.889, sd 63.271) |
+| Q (var) | −1938.096 / −1909.455 (−2014.362–−1894.035, sd 45.900) | −1997.515 / −1973.170 (−2061.005–−1951.504, sd 41.076) | −2308.884 / −2291.300 (−2420.563–−2248.174, sd 47.830) | −6244.495 / −6164.046 (−6467.118–−6128.178, sd 128.882) |
+| S (VA) | 1938.227 | 1998.229 | 2314.641 | 6251.096 |
+| PF | −0.005 | −0.024 | +0.070 | +0.016 |
+
+Total S equals the arithmetic sum of phase S to within floating-point rounding
+(maximum absolute difference `3.66e-4 VA`); this is explicitly the meter's
+phase-arithmetic equality, not an independently calculated RMS apparent power.
+Quadrants observed: A predominantly Q3, B Q3, C Q4, total Q3/Q4. The recording's
+means match the operator's earlier reported averages within rounding
+(L1 −10.21 vs −9.94 W; L2 −48.78 vs −48.64 W; L3 +161.59 vs +161.96 W; total
++102.60 vs +103.38 W; Q −6244.50 vs −6239.15 var), so it is consistent with the
+same operating regime. The exact screenshot values above were not matched to a
+retained record and remain operator reference context.
+
+### 3.3 Confirmed SOFAR live electrical evidence over the retained window
+
+Operational SQLite was opened read-only (`mode=ro`, `PRAGMA query_only=ON`) and
+queried only by device/name/time using existing indexes. At extraction time the
+retained database contained cycles beginning 2026-12-14 14:28:28 UTC; no earlier
+electrical cycles were present despite the 6 h retention setting (the reason for
+the missing older cycles was not investigated and is not inferred). The fixed
+analysis window used below is **2026-12-14 14:28:28–16:33:59 UTC**:
+
+* ARI: 7,330 completed cycles, all successful; 141 overrun flags.
+* Labor: 6,915 completed cycles; 6,914 successful AC blocks and one partial
+  failure; 291 overrun flags.
+* State observations in the window: ARI 5,355, Labor 3,241; every stored value
+  was code `2` (documented grid-connected). State is acquired adaptively and
+  not in every cycle; no state transition or EPS/off-grid state was captured.
+* Latest fault snapshots: 30 fault words all `0` on both devices (115 ARI / 77
+  Labor snapshots in the window). Zero words are not a health claim; the V1.22
+  fault map applicability to 01.08/01.36 is unverified.
+
+Key descriptive statistics over the full retained window (mean / median / range /
+sample standard deviation; n is shown in the text; see section 9 for full
+interpretation):
+
+| Quantity | ARI | Labor |
+|---|---|---|
+| Inverter total active P (W) | 77.56 / 80.0 / [−250, 330] / 50.53 | −0.85 / 0.0 / [−160, 910] / 27.89 |
+| Inverter L1 active P (W) | +28.14 / +30 / [−80, 110] / 17.02 | −8.44 / −10 / [−170, 50] / 7.99 |
+| Inverter L2 active P (W) | −13.31 / −10 / [−130, 70] / 18.87 | +2.58 / 0 / [−50, 730] / 23.90 |
+| Inverter L3 active P (W) | +60.77 / +60 / [−40, 160] / 20.23 | +6.66 / +10 / [−90, 110] / 7.12 |
+| PCC total active P (W) | −0.196 / 0 / [−250, 180] / 38.68 | −0.380 / 0 / [−530, 110] / 12.44 |
+| PCC phase currents L1/L2/L3 (A mean) | 7.560 / 7.959 / 7.713 | 6.866 / 6.643 / 6.783 |
+| Inverter phase currents L1/L2/L3 (A mean) | 1.092 / 1.195 / 1.420 | 0.641 / 0.638 / 0.638 |
+| Inverter AC voltage L1/L2/L3 (V mean) | 225.26 / 222.02 / 224.66 | 227.46 / 228.31 / 229.08 |
+| PV1 power (W) | 161.49 / 160 / [130, 190] / 8.36 | 0.0 constant (all 6,914) |
+| PV1 voltage (V) | 330.88 / 330.6 / [259.9, 391.8] | 41.30 constant (41.0–41.7) |
+| PV2 power (W) | 0 constant | 0 constant |
+| Battery power, charge positive (W) | 77.54 / 60 / [−270, 540] / 70.98 | 12.42 / 20 / [−880, 140] / 28.00 |
+| Battery voltage (V) | 400.75 / 397.8 / [385.0, 431.6] | 405.97 / 405.6 / [391.7, 420.5] |
+| Battery current (A) | 0.200 mean (range −0.71…1.33) | 0.036 mean (range −2.23…0.36) |
+| Battery SOC (%) | 32.82 / 33 / [32, 33] | 87.44 / 87 / [87, 88] |
+| Battery temperature (°C) | 4 constant | 22.00 / 22 / [22, 26] |
+| Internal DC bus `0x06CC` (V) | 671.52 / 671.4 / [657.7, 686.7], n=1248 | 680.73 / 680.8 / [669.4, 692.2], n=626 |
+| Inverter total Q `0x0486` (var) | −0.019 / 0 / [−10, 10]; mask supported | −0.006 / 0 / [−20, 0]; mask-unsupported words still observed |
+| PCC Q total / phase Q | 0 in every sample; mask unsupported | 0 in every sample; mask unsupported |
+| Reported inverter/PCC S total | 0; mask unsupported | 0; mask unsupported |
+| Reported total PF `0x04BD` | constant −1.000; unresolved | constant −0.999; unresolved |
+
+The confirmed live evidence therefore shows **materially different operating
+conditions** during the retained window: ARI had an active converter/PV1 input
+(~161 W at ~331 V) and its battery was charging (~78 W) while the inverter
+delivered ~78 W AC; Labor had zero PV/converter input power (PV1 ~41 V, PV2
+~100 V, zero current) and only small battery/inverter exchange around 88 % SOC.
+Any direct ARI-versus-Labor difference in the retained window is therefore
+confounded by excitation, SOC, temperature and battery-state differences.
+
+---
+
+## 4. Measurement boundaries and topology
+
+The following boundaries must remain explicit in every comparison:
+
+| Instrument / register | Documented or observed location | Local evidence status |
+|---|---|---|
+| SOFAR inverter AC registers `0x0485/048F/049A/04A5` | Inverter AC output per documentation/measurement-source architecture | Read-verified; Labor per-phase P is mask-declared unsupported but words vary |
+| SOFAR PCC registers `0x0488/0493/049E/04A9/0492/049D/04A8` | Inverter's PCC register block; source depends on `0x1060` | Read-verified; source provenance not proven |
+| SOFAR PCC phase voltage `0x04B0/04B5` etc. | Documented grid/CT block | Mask-unsupported and `0x0000` in every stored sample on both; unavailable |
+| CHINT DTSU666 external meter | Dedicated inverter meter RS485 bus; operator-confirmed on both | No local raw meter read exists; passive path only synthetic fixtures |
+| Emonio P3 recording | Independent instrument; exact CT point relative to CHINT/inverter/capacitor/converter not established | Locally stored summary evidence; publication-private |
+| Capacitor network | Operator-described three-phase delta network; electrical point relative to CTs/inverter/converter not digitally verified | Operator reference only; private local configuration text differs from the operator brief on the capacitor value and is not treated as acquired evidence |
+| Converter PV input | SOFAR PV1 registers on ARI; Labor PV registers zero over retained window | Confirmed live ARI, zero Labor |
+
+The v0.8.3 experimental PCC reconstruction explicitly assumes `U_PCC ≈ U_INV`
+under documented grid-connected state and same-block evidence; its per-phase S,
+PF, N and `|Q|` are unsigned estimates with assumptions, not direct PCC Q or
+signed reactive direction. All numbers labelled `|Q|_est` or "estimated PCC S"
+in this report are such calculated estimates.
+
+---
+
+## 5. Firmware and protocol comparison
+
+### 5.1 Confirmed digitally acquired firmware inventory
+
+| Field | Register / source | ARI | Labor | Qualification |
+|---|---|---|---|---|
+| Communication-chip firmware | `0x044F` ×4, `VERSION4` | raw `[12374, 12594, 12336, 12341]` = `V120005` | raw `[12374, 12593, 12851, 13617]` = `V112351` | Read-verified; identical string to master/slave on each device; not proven to be independent ARM identity |
+| DSP/master firmware | `0x0453` ×4 | `V120005` | `V112351` | Read-verified |
+| DSP/slave firmware | `0x0457` ×4 | `V120005` | `V112351` | Read-verified |
+| Hardware version | `0x044D` ×2 ASCII | `V001` | `V001` | Read-verified; semantics limited |
+| Modbus protocol version | `0x0044` BCD16 | raw `[310]` = `01.36` | raw `[264]` = `01.08` | Read-verified BCD; compatibility to inspected documents not proven |
+| ARM/controller firmware | — | Not separately identifiable; same string anomaly | Same | Unresolved |
+| Safety firmware/version | — | Not readable/acquired | Not readable/acquired | Unavailable |
+| BMS firmware | `0x900B`; components `0x9018–0x901B` | raw `10033`; `86.1.0.33` | raw `10012`; `86.1.0.12` | Read-verified; encoding/format unresolved |
+| Rated power | `0x06ED` | Mask-declared unsupported; not requested | Mask-declared unsupported; not requested | Unavailable digitally; datasheet 10 kW vs 8 kW |
+| Model/family | No local identity register proven | HYD 10KTL-3PH | HYD 8KTL-3PH | Operator/model reference |
+| Logger/communication board firmware | Not exposed by inverter registers | Locally configured reference only | Locally configured reference only | Not local Modbus evidence |
+
+All three version fields (`0x044F`, `0x0453`, `0x0457`) return the same string
+on each device. This is a known anomaly in the stored evidence (also documented
+in earlier releases); it does not prove that the three processing domains share
+one firmware identity, nor does it identify ARM/safety firmware.
+
+### 5.2 Capability-mask differences (confirmed)
+
+| Mask | Register | ARI raw words / 64-bit value | Labor raw words / 64-bit value | Differing supported addresses |
+|---|---|---|---|---|
+| Basic configuration | `0x1000` ×4 | `[16895,25598,30,65535]` = `0x41FF63FE001EFFFF` | `[16895,25598,26,65535]` = `0x41FF63FE001AFFFF` | bit 18 → `0x1012` (`InputType_Channel1_Config`) ARI only |
+| AC block | `0x0480` ×4 | `0x0000C338670CE17F` (latest stored) | `0x0000C318630C613F` (latest stored) | bits 6,15,26,37 → `0x0486` (inverter Q total), `0x048F/0x049A/0x04A5` (inverter phase active P) ARI only; Labor still returns varying phase P words despite clear bits |
+| Battery block | `0x0600` ×4 | `[0,0,3,65535]` = `0x000000000003FFFF` | `[0,0,0,2047]` = `0x00000000000007FF` | bits 11–17 → `0x060B–0x0611` (Battery2 voltage/current/power/temp/SOC/SOH/cycles) ARI only; not acquired |
+| Battery configuration | `0x1040` ×4 | `0x0000000407FFFFFF` | `0x0000000407FFFFFF` | None; `0x1060`, `0x1069–0x106B` clear on both; `0x1062` set on both |
+| General / system info / remote / energy / internal / BMS / totals | `0x0040`, `0x0440`, `0x1100`, `0x0680`, `0x06C0`, `0x9000`, `0x0640`, `0x9040` | Identical between devices as documented in earlier evidence | Identical | None observed |
+
+The `0x1012` mask difference is a genuinely new configuration-capability
+difference found in the stored evidence. V1.22/2021 documents `0x1011–0x1020`
+as `InputType_Channel0..15_Config`: `0` unused, `1–127` PV input, `128–255`
+battery input, equal nonzero values indicate parallel inputs. Both masks also
+declare `0x1011`, `0x1013`, `0x1014` and `0x1029` (`EPS_Control`) supported;
+none of these configuration values has been acquired yet. The battery-block
+mask difference means ARI declares second-battery fields supported while Labor
+does not; this is not proof of an installed second battery.
+
+### 5.3 Manufacturer firmware documentation
+
+* The official **HYD 5-20KTL-3PH Changelog V120005**, dated 2025-04-16
+  (5 pages), lists for V120005: battery status/SOC display on LCD; **Feed-in
+  priority mode** (PV excess prioritised to grid); SOC automatic calibration
+  once every 30 days on by default; battery over-temperature and low-temperature
+  protection prompts (IDs 186/187/188/190); Time-of-use and Timing mode
+  optimizations; battery upgrade/BTS fixes. It names Chint meter (Only) under
+  related compatibility and lists LSW-3 logger 1.10 or above. It does **not**
+  mention a change to Unbalanced Support, per-phase compensation or PCC sample
+  mode specifically.
+* No official release notes for Labor's reported `V112351` / protocol `01.08`
+  build were located in the inspected sources. The inspected 2021 G3 PDF and
+  V1.22 workbook are protocol documents, not firmware release notes; their
+  applicability to 1.08/1.36 and the Austrian profile is unproven.
+* Community evidence (secondary only) reports V120005 added a storage mode
+  "Feed-in Priority" (ha-solarman issue #673), consistent with the official
+  changelog; community reports are not manufacturer validation of control
+  algorithms.
+
+Therefore a firmware-dependent control-algorithm difference is **possible and
+plausible**, but no inspected document establishes that V120005 versus V112351
+changes phase balancing, zero-export regulation, meter interpretation or active
+compensation in the observed way.
+
+---
+
+## 6. Digitally acquired configuration comparison (narrative)
+
+### 6.1 Phase regulation and feed-in limitation
+
+* **Unbalanced Support `0x1038`** is read-verified as raw `[1]` on **both**
+  devices in the stored 2026-12-11 16:57 UTC snapshot. Both capability masks
+  declare `0x1038` supported. The documented 0/1 enum (0 disabled, 1 enabled)
+  therefore says enabled on both. No difference exists in the stored register
+  value. The operator-reported application FAIL when attempting to enable it at
+  ARI remains unexplained and is not proof that it is disabled; equally, raw 1
+  does not prove effective per-phase control on either firmware/profile.
+  Unequal measured phase powers are not proof of the setting being enabled
+  (and are observed on both devices).
+* **Parallel Control `0x1035`** raw `[0]` on both, satisfying the newer manual's
+  prerequisite "setting only allowed if parallel is disabled". No difference.
+* **Feed-in limitation mode `0x1023`** raw `[0]` on both → disabled under both
+  the 2021 and V1.22 documents. No anti-backflow/zero-export/feed-in limitation
+  mode is enabled on either installation. The 2021/V1.22 mode enum differs
+  (2021: 0 off, 1 default anti-backflow, 2 average-power anti-backflow;
+  V1.22 row 506 adds 3 "phase power mode" while stating range 0–2); the exact
+  mapping of app labels "Three phase limit"/"Feed-in Limit" to register values
+  1/2/3 is not established by the documents. Because both raw values are 0,
+  this ambiguity cannot explain a difference between the two installations.
+* **Anti-reflex/export power limit `0x1024`** raw `[0]` → decoded `0 W`
+  (V1.22 scale ×100 W) on both. **Remote power-control flags `0x1105`** raw
+  `[0]` on both → active enable bit0 = 0, reactive enable bit1 = 0, reactive
+  mode bit2 = 0, SVG bits3–4 = 0 under V1.22; remote active/reactive control is
+  not enabled. **Active export/import limits `0x1106/0x1107`** raw `[1000]` →
+  `100.0 %` on both, but inactive while bit0 = 0. **Reactive setpoint
+  `0x1108`** raw `[0]` → `0.0 %`; **PF setpoint `0x1109`** raw `[100]` →
+  `1.00 p.u.` on both, inactive while bit1 = 0.
+* **PCC power bias / purchase control**: `0x1069` (`PCCPowerDeviation`, I16
+  ×1 W, range −300…300, RW), `0x106A` (`PCCInputPowerControl`, U16 0/1 total
+  purchase-limit enable) and `0x106B` (`PCCInputLimitPower`, U16 ×100 W, total
+  purchase limit) are documented in V1.22 rows 569–571. Both devices declare
+  these bits **unsupported** in the identical battery-configuration mask
+  `0x0000000407FFFFFF`; they have **never been read**, so their values are
+  `—` (not 0). No PCC correction is applied by this project.
+
+### 6.2 PCC sample mode and CT ratio
+
+* `0x1060` **PCCSampleMode**: ARI raw `[1]` → power meter selected; Labor raw
+  `[0]` → not used, confirmed in the 2026-12-12 16:50:41 UTC snapshot with
+  operator authorization. The battery-configuration mask declares bit 32
+  (`0x1060`) clear on both; the read is a preserved reviewed exception, not a
+  mask-supported register. V1.22 row 560 documents `0` not used, `1` power
+  meter, `2` CT, `3` ARPC, `4` collector (2021 PDF lists 0–3; its written range
+  0–2 is inconsistent and treated cautiously).
+* `0x1062` **CT ratio**: raw `[40]` → `40` on both; mask-supported and
+  identical. This is an inverter configuration value, not proof of the physical
+  CT ratio, phase assignment, wiring or communication health.
+* Both installations physically have an operator-confirmed CHINT DTSU666. Mode
+  0 at Labor must not be interpreted as "no meter" or as a communication-health
+  fault. Conversely, mode 1 at ARI does not prove the meter is communicating or
+  that PCC registers are direct meter pass-through values. Laboratory's
+  non-zero PCC currents/P values while mode is 0 leave the provenance of its PCC
+  registers unresolved.
+* No inverter register exposes meter manufacturer, model, address, firmware or
+  positive communication status in the inspected protocols. Fault IDs 45
+  (`CTDisconnect`) and 105 (`MeterCommFault`) exist in the V1.22 fault map; all
+  30 stored fault words are zero in the current window, which is not proof of
+  meter health or fault-map applicability.
+
+### 6.3 Energy storage, battery and BMS settings
+
+* Both `0x1110` **Energy Storage Mode** raw `[0]` → documented self-use/self-
+  consumption. The mode is identical; Time-of-use/Timed enable `0x1112` and
+  schedule selector `0x1111` were not acquired (selector read/write excluded).
+* Inverter-held battery configuration (read-verified snapshot):
+  * `0x1046` BMS protocol raw `[11]` = BTS 5K on both.
+  * `0x1048` charging voltage raw `[0]` = 0.0 V (unset) both.
+  * `0x1049` undervoltage protection raw `[0]` = 0.0 V (unset) both.
+  * `0x104A` minimum discharge voltage raw `[420]` = 42.0 V both (low-voltage
+    profile inconsistent with the ~400 V measured battery DC link; unresolved).
+  * `0x104B` max charge current raw `[3500]` = 35.0 A ARI vs raw `[1400]` =
+    14.0 A Labor.
+  * `0x104C` max discharge current raw `[3500]` = 35.0 A ARI vs `[1400]` =
+    14.0 A Labor.
+  * `0x104D` Depth of Discharge (on-grid) raw `[80]` = 80 % ARI vs `[90]` =
+    90 % Labor; `0x104E` End of Discharge (off-grid) raw `[80]` = 80 % ARI vs
+    `[90]` = 90 % Labor.
+  * `0x104F` configured capacity raw `[200]` = 200 Ah both; `0x1050` rated
+    voltage raw `[4500]` = 450.0 V both; `0x1051` cell type raw `[0]` = 0
+    (V1.22 enumerates 0 as lead-acid/custom, which conflicts with the
+    operator-confirmed BTS 5K LiFePO4 modules); `0x1052` off-grid recovery
+    buffer raw `[5]` = 5 % both. This inverter-held profile is unresolved and
+    not used as battery capacity or BMS truth.
+* Live BMS-origin diagnostics (2026-12-14 snapshots):
+  * `0x0644` battery charge current limit: raw `[266]` = 2.66 A ARI vs raw
+    `[1333]` = 13.33 A Labor; `0x0645` discharge limit raw `[1333]` = 13.33 A
+    both. Dynamic BMS authority is unverified; these are single-interval
+    snapshots, not continuously logged.
+  * `0x060A` / `0x9074` cycle count 0 ARI vs 64 Labor. `0x0668` device metadata
+    total capacity 33 % vs 87 % at the 15:54 snapshot; live inverter SOC
+    32–33 % vs 87–88 %; BMS SOC `0x9012` 38–39 % vs 92–93 % (persistent offset
+    differs; not used to decide which is correct).
+  * BMS alarm `0x9016` raw `[4096,0]` (bit 28) ARI vs `[0,0]` Labor;
+    `0x9014/0x9015` protection words both 0; meanings unresolved.
+  * `0x0640` totals mask identical `0x0000038000000FFF`; `0x0667` raw `[0]`
+    both; `0x0669` SOH 100 % both; served-pack remaining/full Ah ARI 51.5 /
+    103.8 Ah (consistent), Labor 253.3 / 107.9 Ah (remaining > full, unresolved).
+  * `EPS_Control 0x1029` is documented (0 off, 1 EPS on no cold start, 2 EPS on
+    with cold start) and mask-supported on both, but was **not acquired**. The
+    operator reports ARI EPS disabled during an earlier isolation experiment;
+    Labor EPS status is unknown digitally.
+* Datasheet/manual context: HYD 10KTL has two battery inputs (25 A + 25 A max
+  per manual V13.2 §4.10) and HYD 5…8KTL has one battery input (25 A max);
+  configured current limits 35 A vs 14 A are far above actual observed currents
+  (~0.2 A mean ARI, ~0.04 A mean Labor) and do not currently limit the ~80 W
+  battery exchange. ARI at 33 % SOC/4 °C was charging ~78 W during the window
+  (positive battery power 92.8 % of samples), despite low-temperature protection
+  features in V120005 and the 2.66 A charge-limit snapshot; no active fault or
+  protection bits were stored.
+
+### 6.4 Reactive-power / grid-profile settings
+
+* Remote reactive/active control flags `0x1105=0` on both; setpoints
+  `0x1108=0.0 %`, `0x1109=1.00 p.u.` default and inactive; active export/import
+  limits `100 %` default and inactive. `0x110A` active limit speed and `0x110B`
+  reactive response time are documented but not acquired.
+* No acquired register identifies Q(V), cosφ(P), fixed cosφ/Q grid-support
+  curves, reactive-priority or apparent-power-limit settings on these devices.
+  The V13.2 menu (`System Information` Inverter Info (5)) documents PF time
+  setting and QV time setting, but no applicable Modbus mapping was acquired;
+  these cannot be compared from stored evidence.
+* Country/grid profile: V1.22 rows 726–727 document `0x2004` `Country_Code`
+  (U16 RW) and `0x2005` `Safety_Version` (U16 RW) in the `0x2000–0x2003` core
+  mask region; neither mask nor value was acquired. The V13.2 manual §7.4.2
+  says the safety parameter sets country and grid code and that country code
+  affects grid monitoring; no mapping of code values or TOR Erzeuger profile is
+  present in the inspected documents. Country/profile difference is therefore
+  **unavailable**, not equal and not ruled out.
+* Inverter total Q `0x0486`: ARI mask-supported, stored values −10…+10 var
+  (mean −0.019 var); Labor mask-unsupported, stored words include occasional
+  −10/−20 var despite the clear mask bit (preserved unresolved exception). PCC
+  total Q `0x0489` and all phase Q/PF registers are mask-unsupported zero on
+  both; reported total PF `0x04BD` is constant −1.000/−0.999 and unresolved.
+  No signed PCC or phase Q is available; the reactive power of the external
+  capacitor network (Emonio −6244 var in the local recording) is not visible in
+  SOFAR signed-Q registers.
+
+---
+
+## 7. Manufacturer documentation findings
+
+### 7.1 Documents inspected
+
+| Document | Version / date | Relevant locations | Use / caveat |
+|---|---|---|---|
+| SOFAR G3 Modbus Protocol 2021-10-14_INTERNAL PDF | 2021-10-14 | Basic Configuration (`0x1023/1024`, `0x1035/1038`, `0x1060`), Remote Control (`0x1100–0x1112`), internal/battery areas | Documented candidate; firmware applicability to 01.08/1.36 unproven |
+| SOFAR G3 Modbus Protocol English V1.22 only 3PH workbook | V1.22 (published in firmware package 2024) | Sheet 3 Address Description rows cited below; sheet 11 read example; sheet Fault Bit Field Description | Manufacturer workbook; no version-specific validation for both installed builds |
+| SOFAR HYD 5–20KTL-3PH User Manual | Issue 13 01/07/2025, English, 129 pages, published 2025-11-13 | §3.5.7 Unbalanced load; §5.4 Smart Meter/CT; §5.10.8 CT interface; §5.11 Feed-in limit function (p. 80/129); §7.3.1–7.3.8 Energy storage modes (pp. 90–95/129); §7.4.2–7.4.5 menus (pp. 96–105/129) | Authoritative family manual; exact app-to-register mapping not always stated |
+| SOFAR HYD 5–20KTL-3PH datasheet | V5.1 2023-07-31 and later public datasheets | Electrical specifications | Model ratings/PF range; not control-algorithm proof |
+| SOFAR HYD 5–20KTL-3PH Changelog V120005 | 2025-04-16, 5 pages | §2 Version V120005 features/resolved issues/compatibility | Applicable to ARI firmware family; no V112351 release note located |
+| CHINT DTSU666/DSSU666 user manuals | ZTY0.464.1002 (2019/2020) and ZTW0.464.0104 V1 (2024-07-05) | §3 accuracy tables 2–4; §4.3 register table | Meter-side accuracy/ratio/scaling; no local physical meter capture |
+| Secondary open-source mappings (ha-solarman, sofar-modbus, community YAML) | Public repositories | Cross-checks only | Not manufacturer confirmation; no code copied |
+
+### 7.2 Key documented semantics
+
+**Unbalanced Support (manual V13.2 §7.4.3 item 11, p. 103/129; §3.5.7;
+V1.22 row 527; 2021 PDF §Basic Configuration):**
+
+* Register `0x1038` `UnbalancedSupport_Control`, U16, RW, 0 = disable
+  (default), 1 = enable; "3-phase 4-wire mode grid unbalanced support control".
+* Manual: default disabled. In situations where the customer only wants to
+  support local loads or has a zero-export limit across all three phases, when
+  used with the supplied three-phase smart meter and enabled, **the per-phase
+  output current of the inverter responds independently**.
+* Important condition: the phase on the smart meter must correlate with the
+  corresponding phase wired to the inverter.
+* Newer manual: "(Setting is only allowed if parallel is disabled.)" Older
+  manual adds "(After version V120002 it is possible to use this function in
+  parallel.)"; EPS mode interaction is also documented. Both stored devices
+  have `Parallel_Control 0x1035=0`.
+* The documentation describes per-phase output **current** response, not a
+  signed active-power target formula; it does not specify whether regulation
+  uses the sum of phases, most-exporting phase, or another target, nor a
+  readable internal algorithm/mode register beyond `0x1038`.
+
+**Feed-in limitation (manual V13.2 §5.11 p. 80/129 and §7.4.3 item 3 p.
+100/129; V1.22 rows 506–507; 2021 PDF):**
+
+* Requires a power measurement device (CT or smart meter, System A/B/C).
+* Mode "Disable": function not used.
+* Mode "Feed-in Limit": the sum of the feeding-in phases must not exceed the
+  set power limitation; phases drawing power from the grid are disregarded.
+* Mode "Three phase limit": the sum of feed-in power of all three phases must
+  not exceed the set limit; suitable for balancing metering as in Germany;
+  current sensors must be correctly assigned to L1/L2/L3.
+* If communication with the smart meter is interrupted, the inverter limits
+  output power to the set power limit.
+* `0x1023` `AntiReflux_Control` U16 RW: 2021 PDF 0 disabled, 1 default
+  anti-backflow, 2 average-power anti-backflow; V1.22 row 506 likewise plus 3
+  "phase power mode", while stating range 0–2. `0x1024` `AntiReflux_Power`
+  U16 ×100 W. The exact correspondence between the three manual/app modes and
+  register enum values is not completely specified in the inspected documents.
+* `0x1106/1107` active export/import limits are remote-control percentages
+  (×0.1 %, 0–1000) and are inactive when `Power_Control 0x1105` bit0 is clear;
+  they are not the same setting as `0x1023/0x1024`.
+* No documented Modbus register for export-control deadband, meter averaging/
+  filtering or inverter regulation delay was found in the inspected sources.
+  The self-use battery deadband "ΔP < 100 W" in §7.3.1 is a battery charge/
+  discharge rule, not an export-control deadband.
+
+**PCC purchase control and PCC power bias (manual V13.2 §7.4.3 items 12–13 p.
+103/129; V1.22 rows 569–571):**
+
+* `0x1069` `PCCPowerDeviation` I16 ×1 W, range −300…300, RW: "PCC acquisition
+  power deviation calibration (total power)". Manual example: if target is 0 W
+  but the customer's meter shows 100 W feed-in, setting bias −100 W makes PCC
+  power reach 0 W.
+* `0x106A` `PCCInputPowerControl` U16 0/1: purchase-power-limit enable (total
+  power); `0x106B` `PCCInputLimitPower` U16 ×100 W: purchase power limit
+  (total power). Manual item 12 describes PCC Buy Control and maximum purchase
+  power.
+* These are total-power settings, not per-phase registers; values unavailable
+  on both devices because masks declare them unsupported and they are not read.
+
+**Self-use energy storage (manual V13.2 §7.3.1 p. 90/129):**
+
+* Self-use charges battery from PV (unless forced charge is triggered); if PV
+  ≈ load (ΔP < 100 W) the inverter does not charge/discharge the battery; if PV
+  exceeds load, surplus goes to battery, then export if battery full/max charge;
+  if PV is insufficient, battery discharges, then grid imports. Priority:
+  supply PV → Battery → Grid; consumption Loads → Battery → Grid.
+* If export is not allowed, smart meter/CT and "feed-in limit" must be enabled.
+* Time-of-use, Timing, Passive, Peak Shaving, Off-grid and Feed-in Priority
+  modes are documented in §7.3.2–7.3.8. Passive mode is externally controlled
+  via Modbus; feed-in priority is a V120005 change per changelog.
+* Battery settings (manual §7.4.3 items 1.1.5–1.1.9): max charge/discharge
+  current, on-grid DOD (standard 80 %, BTS 5K/RBS5000 max 90 %), off-grid EOD,
+  EPS safety buffer (standard 5 %, ≤ EOD), forced charge. The manual's battery
+  parameter profile is for the inverter-held configuration; BMS-origin data are
+  separate.
+
+**Meter/CT installation (manual V13.2 §5.4 pp. 64–67/129 and §5.10.8 pp.
+69–71/129):**
+
+* Three measurement systems: A direct CTs (3000:1 standard CT kit, secondary
+  <100 mA); B smart meter + CTs (200 A/5 A default, CT accuracy class 1, load
+  rating 1, arrows point to grid); C directly connected smart meter (default).
+* The supplied smart meter is preconfigured Modbus address 1, baud 9600,
+  **current ratio 40:1**; CHINT DTSU666 is named in the manual and V120005
+  compatibility note. The manual's meter sign description says meter displays
+  positive when power is output to grid and negative when purchased.
+* CT calibration function corrects direction and phase assignment for CTs
+  directly connected to the inverter; it requires battery+grid connection and
+  load preferably off. No Modbus register/algorithm details for CT phase
+  compensation are published in the inspected sources.
+* The manual does not give CT phase displacement, meter phase-angle accuracy,
+  low-power-factor accuracy at PF ≈ 0 or internal inverter compensation
+  algorithms. CHINT accuracy tables specify active/reactive error classes only
+  at standard power-factor test points (e.g. PF 1, 0.5L, 0.8C); they do not
+  specify accuracy at the near-zero PF (`≈0.016`) observed here. CHINT manual
+  also documents secondary-side register values and separate CT/PT ratio
+  registers (`0x0006`/`0x0007`), wiring mode `0x0003` (0 = 3P4W, 1 = 3P3W),
+  and PF sign (positive inductive, negative capacitive).
+
+**Firmware/protocol:** The inspected 2021 PDF and V1.22 workbook both document
+the same core `0x048x` AC/PCC block, but `0x1069–0x106B` appear only in V1.22
+(2021 PDF leaves them blank), and V1.22 adds phase-power mode 3 and SVG bits
+3–4 to `0x1105`; AC/basic/battery masks differ between the two devices as
+listed above. This confirms that equal addresses should not be treated as
+automatically identical across protocol 01.08 and 01.36 without checking the
+specific document row and local words.
+
+---
+
+## 8. Comparative register matrix
+
+Legend:
+
+* **Acq** = confirmed acquired raw words/decoded values in stored SQLite evidence.
+* **Live** = confirmed stored live measurement summary (not a setting).
+* **Doc-not-acq** = documented but not acquired; `—` is missing evidence, never 0.
+* **Mask-unsup** = published response mask declares address unsupported; never
+  requested unless explicitly noted (the `0x1060` reviewed exception is marked).
+* **Unresolved** = semantics, applicability or mask contradiction unresolved.
+
+Static-setting snapshots: `0x1023/1024/1035/1038/1105–1109/1110` acquired
+2026-12-11 16:57 UTC (bounded_research candidate3); `0x1060/1062` acquired
+2026-12-12 16:50 UTC (candidate5); metadata/firmware acquired repeatedly on
+2026-12-14 (identical across snapshots); diagnostics/BMS on 2026-12-14.
+
+### 8.1 Firmware, identity and capabilities
+
+| Parameter | Register | ARI raw | ARI decoded | Labor raw | Labor decoded | Qualification | Difference | Research relevance |
+|---|---|---|---|---|---|---|---|---|
+| Protocol version | `0x0044` | `[310]` | `01.36` | `[264]` | `01.08` | Acq; BCD | Confirmed | Firmware/protocol generation |
+| Hardware version | `0x044D` ×2 | `[22064,12337]` | `V001` | `[22064,12337]` | `V001` | Acq; ASCII | Identical | Hardware identity not distinguishing |
+| Communication chip firmware | `0x044F` ×4 | `[12374,12594,12336,12341]` | `V120005` | `[12374,12593,12851,13617]` | `V112351` | Acq; identity anomaly | Confirmed | Firmware difference |
+| DSP master firmware | `0x0453` ×4 | same | `V120005` | same | `V112351` | Acq; identity anomaly | Confirmed | Firmware difference |
+| DSP slave firmware | `0x0457` ×4 | same | `V120005` | same | `V112351` | Acq; identity anomaly | Confirmed | Firmware difference |
+| ARM/safety firmware | — | — | — | — | — | Unresolved/unavailable | Unknown | Not readable in acquired map |
+| Model rated power | `0x06ED` | — | — | — | — | Mask-unsup both; not requested | Operator 10 vs 8 kW | Model/rater difference |
+| AC capability mask | `0x0480` ×4 | `[0,49976,26380,57727]` | `0x0000C338670CE17F` (latest) | `[0,49944,25356,24895]` | `0x0000C318630C613F` (latest) | Acq; static per device | ARI extra Q total + 3 phase active P bits | Reporting/capability difference |
+| Basic config mask | `0x1000` ×4 | `[16895,25598,30,65535]` | `0x41FF63FE001EFFFF` | `[16895,25598,26,65535]` | `0x41FF63FE001AFFFF` | Acq | ARI extra `0x1012` support | Input-channel capability difference |
+| Battery block mask | `0x0600` ×4 | `[0,0,3,65535]` | `0x000000000003FFFF` | `[0,0,0,2047]` | `0x00000000000007FF` | Acq | ARI extra `0x060B–0x0611` (Battery2) support | Multi-battery fields, not installed-module proof |
+| Config battery mask | `0x1040` ×4 | `[0,4,2047,65535]` | `0x0000000407FFFFFF` | same | same | Acq | Identical; `0x1060/1069/106A/106B` clear | Mask/behaviour contradictions |
+| BMS/system/remote/internal/energy/totals masks | multiple | — | identical | — | identical | Acq | No difference observed | Capability baseline |
+| BMS version | `0x900B`; `0x9018–0x901B` | `[10033]`; `[86,1,0,33]` | raw / `86.1.0.33` | `[10012]`; `[86,1,0,12]` | raw / `86.1.0.12` | Acq; format unresolved | Confirmed | Battery firmware difference |
+| BMS manufacturer/layout | `0x9007`; `0x900D` | ASCII `BTS 5K`; `[513]` | BTS 5K; `0x0201` | same | same | Acq | Identical | Same module family/layout |
+| Pack cycle count | `0x060A`; `0x9074` | `[0]`; `[0]` | 0; 0 | `[64]`; `[64]` | 64; 64 | Acq | Confirmed | Battery age/history difference |
+| BMS alarm words | `0x9016` ×2 | `[4096,0]` | bit 28 set | `[0,0]` | 0 | Acq; bit meanings unresolved | Confirmed | Meaning unresolved; not proof of fault |
+| BMS protections | `0x9014/0x9015` | `[0]`/`[0]` | 0 | `[0]`/`[0]` | 0 | Acq; meanings unresolved | Identical zero | Not alarm-free proof |
+| BMS realtime capacity | `0x900E` | `[38]` | raw 38 (unit unresolved) | `[921]` | raw 921 (unit unresolved) | Acq; unit inconsistent | Confirmed | Firmware/scale anomaly |
+| BMS voltage/current/temp | `0x900F`, `0x9010`, `0x9011` | `[531]`, varies (latest `[65534]`), `[40]` | 53.1 V, −0.2 A, 4.0 °C | `[525]`, varies (latest `[65476]`), `[22]` | 52.5 V, −6.0 A, 2.2 °C | Acq; scale/sign/scope unresolved | Confirmed raw; interpretation unresolved | Independent BMS source |
+| BMS SOC/SOH | `0x9012/0x9013` | 38–39 / 100 | 38–39 % / 100 % | 92–93 / 100 | 92–93 % / 100 % | Acq | Offsets vs inverter SOC | Battery state difference |
+
+### 8.2 Regulation, feed-in, PCC, reactive and meter settings
+
+| Parameter | Register | ARI raw | ARI decoded | Labor raw | Labor decoded | Qualification | Difference | Research relevance |
+|---|---|---|---|---|---|---|---|---|
+| Unbalanced Support | `0x1038` | `[1]` | enabled (0/1 enum) | `[1]` | enabled | Acq; mask-supported; effective behaviour unproven | No stored difference | Primary hypothesis; no configuration difference found |
+| Parallel Control | `0x1035` | `[0]` | disabled | `[0]` | disabled | Acq | Identical | Unbalanced Support prerequisite satisfied on both |
+| Feed-in limitation mode | `0x1023` | `[0]` | disabled | `[0]` | disabled | Acq; mode enum revision-dependent | No stored difference | Zero-export/per-phase limit not enabled on either |
+| Anti-reflux/export power limit | `0x1024` | `[0]` | 0 W (×100 W) | `[0]` | 0 W | Acq; mapping to app label unverified | Identical | Limit set to zero raw while disabled |
+| Power control flags | `0x1105` | `[0]` | bits all 0 (remote inactive) | `[0]` | bits all 0 | Acq | Identical | Remote active/reactive control inactive on both |
+| Active export limit | `0x1106` | `[1000]` | 100.0 % | `[1000]` | 100.0 % | Acq; inactive while bit0=0 | Identical | Not active |
+| Active import limit | `0x1107` | `[1000]` | 100.0 % | `[1000]` | 100.0 % | Acq; inactive while bit0=0 | Identical | Not active |
+| Reactive power setpoint | `0x1108` | `[0]` | 0.0 % | `[0]` | 0.0 % | Acq; inactive while bit1=0 | Identical | Reactive control default/inactive |
+| PF setpoint | `0x1109` | `[100]` | 1.00 p.u. | `[100]` | 1.00 p.u. | Acq; inactive while bit1=0 | Identical | Reactive/PF control default/inactive |
+| Active limit speed / reactive response | `0x110A/110B` | — | — | — | — | Doc-not-acq; mask-supported | Unknown | Linked to inactive remote control |
+| PCC power bias | `0x1069` | — | — | — | — | Doc-not-acq; mask-unsup both | Unknown | Could shift total PCC target by ±300 W; high-value missing evidence |
+| PCC purchase control enable/limit | `0x106A/106B` | — | — | — | — | Doc-not-acq; mask-unsup both | Unknown | Total purchase-power target; missing |
+| PCC sample mode | `0x1060` | `[1]` | power meter | `[0]` | not used | Acq via reviewed mask exception 2026-12-12 | Confirmed | Source provenance / regulation path hypothesis |
+| CT ratio | `0x1062` | `[40]` | 40 | `[40]` | 40 | Acq; mask-supported | Identical | Configured ratio, not physical CT proof |
+| EPS Control | `0x1029` | — | — | — | — | Doc-not-acq; mask-supported both | Unknown | EPS mode could affect grid/compensation |
+| Input channel types | `0x1011–0x1014` | — | — | — | — | Doc-not-acq; mask-supported except `0x1012` ARI-only | Unknown; capability difference at `0x1012` | PV/battery channel configuration could affect routing/limits |
+| Country code / safety version | `0x2004/0x2005` | — | — | — | — | Doc-not-acq; core mask not acquired | Unknown | Grid-profile/reactive-response hypothesis |
+| Q(V)/PF settings | menu documented; register mapping not acquired | — | — | — | — | Unavailable | Unknown | Grid-support/reactive response |
+| CHINT meter configuration | CHINT `0x0003/0x0006/0x0007` | — | — | — | — | No physical meter capture; passive path only | Unknown | CT/PT ratio, wiring mode and phase validation |
+| Inverter total Q | `0x0486` | range `[−10…10]` var | mean −0.019 var | mask-unsup; occasional −10/−20 var words | mean −0.006 var | Acq live; Labor mask contradiction | Signed Q unavailable for PCC/phase; ARI only total near zero | Inverter reactive/output relation unresolved |
+| PCC/phase Q and PF registers | `0x0489/0490/0491/0494/0495/049B/049C/049F/04A0/04A6/04A7/04AA/04AB` | `0x0000` | 0 (mask unsupported) | `0x0000` | 0 (mask unsupported) | Acq live; unavailable as signed measurement | No difference; unavailable | Cannot compare PCC/phase signed Q or PF |
+| Reported total PF | `0x04BD` | `[64536]` | −1.000 | `[64537]` | −0.999 | Acq; constant, unresolved | Constant difference | Not used as measurement |
+| Reported inverter/PCC S total | `0x0487/0x048A` | `0x0000` | 0 (mask unsupported) | `0x0000` | 0 (mask unsupported) | Acq; unavailable | Unavailable | Apparent power must be calculated/estimated separately |
+
+### 8.3 Energy storage / battery configuration and live conditions
+
+| Parameter | Register / source | ARI raw | ARI decoded | Labor raw | Labor decoded | Qualification | Difference | Research relevance |
+|---|---|---|---|---|---|---|---|---|
+| Energy storage mode | `0x1110` | `[0]` | self-use/self-consumption | `[0]` | self-use/self-consumption | Acq; mode semantics common 0 | Identical | Storage mode not different |
+| Timed charge/discharge enable | `0x1112` | — | — | — | — | Doc-not-acq; selector `0x1111` excluded | Unknown | Schedule not active evidence |
+| BMS communication protocol | `0x1046` | `[11]` | BTS 5K | `[11]` | BTS 5K | Acq; mask-supported | Identical | Same BMS protocol selection |
+| Max charge current config | `0x104B` | `[3500]` | 35.0 A | `[1400]` | 14.0 A | Acq; inverter-held config | Confirmed | Model/config difference; current actual far below |
+| Max discharge current config | `0x104C` | `[3500]` | 35.0 A | `[1400]` | 14.0 A | Acq | Confirmed | Model/config difference |
+| DOD on-grid / EOD off-grid | `0x104D/104E` | `[80]/[80]` | 80 %/80 % | `[90]/[90]` | 90 %/90 % | Acq | Confirmed | Both SOCs far above discharge cut-off |
+| Charging voltage / undervoltage | `0x1048/1049` | `[0]/[0]` | 0.0 V/0.0 V | `[0]/[0]` | 0.0 V/0.0 V | Acq; unset profile | Identical | Not a limit proof |
+| Min discharge voltage | `0x104A` | `[420]` | 42.0 V | `[420]` | 42.0 V | Acq; profile contradicts tower | Identical | Inverter-held profile unreliable |
+| Configured capacity / rated voltage | `0x104F/1050` | `[200]/[4500]` | 200 Ah/450.0 V | same | 200 Ah/450.0 V | Acq; contradicts 2×BTS5K | Identical | Not used for energy |
+| Cell type / EPS buffer | `0x1051/1052` | `[0]/[5]` | 0 (V1.22 lead-acid/custom)/5 % | same | same | Acq; profile unresolved | Identical | Identity/profile inconsistency |
+| Pack charge/discharge current limits | `0x0644/0645` | `[266]/[1333]` | 2.66 A/13.33 A | `[1333]/[1333]` | 13.33 A/13.33 A | Acq diagnostic snapshot; dynamic authority unverified | Charge limit differs | Possible restriction but > observed current |
+| Battery totals / served pack | `0x0667`, `0x0668`, `0x0669`; `0x9072–0x9074` | `[0]`, SOC total 33 %, SOH 100; 51.5/103.8 Ah, cycles 0 | raw 0; 33 %; 100 %; consistent pack | `[0]`, SOC total 87 %, SOH 100; 253.3/107.9 Ah, cycles 64 | raw 0; 87 %; 100 %; remaining>full unresolved | Acq | SOC/cycles differ | Operating-state difference |
+| Battery live U/I/P/SOC/SOH/T | `0x0604–0x0609` | mean 400.75 V, 0.20 A, +77.54 W, 32.82 %, 100 %, 4 °C | ranges as section 3 | mean 405.97 V, 0.036 A, +12.42 W, 87.44 %, 100 %, 22 °C | ranges as section 3 | Live aggregate | Charge power/SOC/temp differ | Strong operating-condition confound |
+| PV1/PV2 live input | `0x0584–0x0589` | PV1 mean 161.49 W, 330.88 V, 0.499 A; PV2 0 | converter active | PV1 0 W, 41.30 V; PV2 0 W, ~99.9 V | no converter/PV power | Live aggregate | Confirmed excitation difference | Prevents direct causal comparison in retained window |
+| Internal DC bus | `0x06CC` | mean 671.52 V, n=1248 | provisional | mean 680.73 V, n=626 | provisional | Live; semantics provisional | Present difference ~9 V | Operating-point difference; not control proof |
+| Operating state | `0x0404` | code `[2]` in all stored | grid-connected | code `[2]` in all stored | grid-connected | Acq; provisional | Identical state captured | No EPS/off-grid state captured |
+
+---
+
+## 9. Stored electrical evidence analysis
+
+### 9.1 Method and limitations
+
+* Source: operational SQLite opened read-only with `mode=ro` and
+  `PRAGMA query_only=ON`; bounded per-device/per-name queries using the
+  `measurements_history` index and exact UTC bounds. No VACUUM, schema change,
+  deletion, service operation or configuration change.
+* Completed-cycle measurement rows were grouped by `cycle_id`; sequential
+  blocks within one cycle are **not simultaneous** (AC, PV and battery requests
+  are serialized ~0.1–0.4 s apart). Descriptive correlations are included only
+  as exploratory same-cycle associations, not causal or control-loop evidence.
+* Quantization: active power registers 10 W increments; current 0.01 A;
+  voltage 0.1 V; battery power 10 W. Many PCC phase values are 0/±10/±20 W, so
+  sign fractions and correlations are strongly quantized.
+* Labor per-phase active power registers are mask-unsupported but stored; all
+  Labor per-phase P statistics are diagnostic/unqualified as documented in
+  `capability-mask-semantics.md` and are never promoted to calculation/energy
+  eligibility here.
+* The retained window is limited to 2026-12-14 14:28:28–16:33:59 UTC; older
+  electrical history was not present. Auxiliary configuration snapshots from
+  2026-12-11/12 are older than the electrical window and are not assumed to
+  prove a setting did not change since.
+
+### 9.2 Phase power, imbalance and PCC target
+
+| Descriptor | ARI | Labor |
+|---|---|---|
+| Inverter phase sum mean / median (W) | 75.60 / 80.0 | 0.80 / 0.0 |
+| Inverter reported total − phase sum mean / range (W) | +1.96 / [−20, +20], median 0 | −1.65 / [−20, +20], median 0 |
+| Inverter phase max−min range mean / median (W) | 74.49 / 70.0 | 22.09 / 20.0 (spikes inflate; p95 60) |
+| Inverter phase mean absolute deviation mean (W) | 26.84 | 8.53 |
+| Inverter mixed-sign cycles | 4,503 / 7,330 = 61.4 % | 3,061 / 6,914 = 44.3 % |
+| Inverter phase negative / zero / positive sample counts | L1 172/443/6715; L2 4554/2200/576; L3 24/46/7260 | L1 4568/2324/22; L2 2661/3241/1012; L3 27/2905/3982 |
+| PCC phase sum vs reported total | Exactly equal in every cycle (max difference 0) | Exactly equal in every cycle (max difference 0) |
+| PCC phase max−min range mean / median (W) | 6.52 / 10.0 | 1.62 / 0.0 (p95 10; rare spikes) |
+| PCC mixed-sign cycles | 11 / 7,330 = 0.15 % | 7 / 6,914 = 0.10 % |
+| PCC total mean / median / range (W) | −0.196 / 0.0 / [−250, 180] | −0.380 / 0.0 / [−530, 110] |
+| PCC total \|P\| ≤ 10 W / ≤ 20 W / ≤ 50 W | 50.5 % / 63.5 % / 89.2 % | 95.9 % / 98.5 % / 99.5 % |
+| PCC total zero / negative / positive fraction | 31.3 % / 30.8 % / 37.9 % | 85.2 % / 8.4 % / 6.3 % |
+
+Interpretation:
+
+* **ARI inverter phase powers are strongly unequal** with persistent negative L2
+  (62.1 % of samples negative; 30.0 % zero) and predominantly positive L1/L3.
+  Mixed-sign cycles are the majority. This is real stored evidence of
+  unbalanced phase output under the active converter/battery condition. It does
+  **not** identify whether Unbalanced Support caused it, because the same
+  register is 1 on both devices and unequal phase output is also documented for
+  normal operation; it is an observed control result, not a setting proof.
+* **ARI PCC total active power remains near zero** (median 0 W; |P|≤20 W in
+  63.5 %), while individual PCC phase registers are mostly within one or two
+  10 W quanta and equal the total exactly because they are the same block's
+  derived values. This is consistent with total-level cancellation of the
+  converter/battery/inverter active exchange near a zero target; no signed
+  per-phase compensation target can be read from the available PCC Q/PF
+  registers. The PCC total has occasional 100–250 W swings; without faster
+  synchronized reference and meter-boundary proof these cannot be attributed to
+  a specific control loop.
+* **Labor inverter total active power is near zero** (−0.85 W mean, median 0)
+  with phase powers oscillating around small quantization increments and no
+  active PV/converter input. Its PCC total is zero in 85.2 % of samples and
+  within ±10 W in 95.9 %, while its PCC currents remain large (~6.7–6.9 A),
+  consistent with a predominantly non-active/capacitive current at that point
+  and no comparable active-power compensation task. This state cannot be used
+  to infer Labor's compensation behaviour under converter excitation.
+* **Battery/DC energy relation at ARI:** mean PV1 161.49 W, inverter AC 77.56 W,
+  battery 77.54 W (charge positive). PV ≈ inverter AC + battery to within
+  ~6.4 W of cycle-mean closure (sequential 0.1–0.4 s blocks; includes
+  conversion losses/measurement error). The operator's caution is respected:
+  this is not proof of extra generation; it is consistent with converter DC
+  input supplying both AC output and battery charging. The screenshot example
+  (+160 PV, +110 inverter, +30 battery, +20 PCC) has the same qualitative
+  ordering but its exact data are not in the retained window.
+* **Labor battery** has small positive mean +12.4 W with zero PV and near-zero
+  PCC/inverter power; quantization/offset/measurement-scope causes are
+  unresolved. It is not evidence of converter input power.
+
+### 9.3 Estimated PCC apparent/nonactive quantities (unsigned only)
+
+Using the accepted v0.8.3 experimental estimate `S_est = U_INV_phase ×
+I_PCC_phase` and `|Q|_est ≈ √(S_est² − P_PCC²)` from the same AC block (grid
+state code 2 within freshness; unsigned magnitude; **not** signed Q and no
+signed Q derived):
+
+| Quantity | ARI (7,330 cycles) | Labor (6,914 cycles) |
+|---|---:|---:|
+| Estimated phase S (VA) mean / median / range | 1734.38 / 1735.39 / [1581.2, 1895.7] | 1544.16 / 1551.42 / [1403.7, 1739.6] |
+| Estimated phase-sum S (VA) mean / median / range | 5203.14 / 5199.94 / [5002.6, 5425.7] | 4632.48 / 4653.39 / [4423.2, 4843.3] |
+| Estimated phase-sum `|Q|_est` (var) mean / median | 5202.98 / 5199.76 | 4632.45 / 4653.38 |
+| Phase `|Q|_est` max−min mean (var) | 71.82 | 46.63 |
+
+This is an explicit calculation from inverter voltage and PCC current under the
+assumption `U_PCC ≈ U_INV`; it is not a measurement of signed PCC reactive
+power and is not used to derive a quadrant/vector.
+
+### 9.4 Exploratory time-aligned correlations (not causality)
+
+Same-cycle (sequential-block) Pearson correlations, n = 7,330 ARI / 6,914 Labor
+except where noted:
+
+| Pair | ARI r | Labor r | Caveat |
+|---|---:|---:|---|
+| Inverter total vs phase sum | +0.991 | +0.972 | Same block, arithmetic identity |
+| PCC total vs inverter total | +0.158 | +0.098 | Sequential blocks, quantization, control dynamics |
+| PV1 power vs battery power | −0.008 | undefined (PV constant 0) | ARI PV only 130–190 W quantized changes |
+| PV1 power vs inverter total | +0.001 | undefined | Same |
+| Battery power vs inverter total | +0.305 | −0.417 | Sequential blocks, control response, quantization |
+| DC bus vs PV power | +0.009 (n=1248) | undefined (PV constant) | 5 s adaptive DC-bus subset |
+| PCC L1 vs L2 active P | +0.872 | +0.475 | Quantized, shared total regulation |
+| Inverter L1 vs L2 active P | +0.634 | −0.036 | Labor per-phase P diagnostic only |
+
+No closed-loop bandwidth, response time or causal direction is inferred. The
+1 s cadence (with 0.1–0.4 s sequential block offsets), 10 W quantization and
+different excitation conditions are insufficient for loop identification.
+
+### 9.5 Emonio local recording versus SOFAR in the overlap window
+
+Nearest-SOFAR AC sample to each of the 29 Emonio records (offsets mean
++0.047 s, median +0.066 s, range −0.637…+0.750 s; not simultaneous; Emonio
+5 s recording of 2 s acquisition):
+
+| Quantity (mean over 29 records) | Emonio local recording | ARI SOFAR aligned | Labor SOFAR aligned |
+|---|---:|---:|---:|
+| Total active P (W) | +102.6 | PCC −14.1; inverter +65.5 | PCC 0.0; inverter −9.0 |
+| Total Q (var) | −6244.5 | inverter register 0 (PCC unavailable) | inverter register 0 (PCC unavailable) |
+| PV1 power (W) | — | 169.0 | 0.0 |
+| Battery power (W, charge +) | — | 74.8 | 18.3 |
+| Battery SOC (%) | — | 33 | 88 |
+| Phase P A/L1, B/L2, C/L3 (W) | −10.2 / −48.8 / +161.6 | PCC −4.8 / −3.8 / −5.5; inverter +23.4 / −26.2 / +66.9 | PCC 0 / 0 / 0; inverter −4.5 / −6.2 / +6.9 |
+| Phase current A/L1, B/L2, C/L3 (A) | 8.662 / 8.983 / 10.270 | PCC 7.513 / 7.841 / 7.804 | PCC 6.874 / 6.723 / 6.785 |
+| Reported total S / phase-sum S (VA) | 6251.1 (meter total S, equals phase arithmetic sum) | `S_est` 5180.9 (calculated estimate) | not compared |
+| Estimated `|Q|` phase sum (var) | — | 5180.7 (unsigned estimate) | — |
+
+Observed differences in this overlap:
+
+* SOFAR ARI estimated phase-sum S is **~1.21× lower** than the Emonio total S
+  (5181 vs 6251 VA); SOFAR PCC current sum (~23.16 A) vs Emonio phase current
+  sum (27.92 A) has the same ~1.21 ratio. The per-phase current ratios are
+  1.153 (L1/A), 1.146 (L2/B), 1.316 (L3/C) — **not uniform across phases**.
+* Emonio active P is strongly phase-unbalanced (−10, −49, +162 W) while SOFAR
+  ARI PCC phase P is near zero in all three phases and its inverter phase P is
+  unbalanced in a different pattern (+23, −26, +67 W). The total Emonio P
+  differs from SOFAR PCC total by ~116.7 W (mean), equivalent to a ~1.07°
+  phase-angle difference if the entire difference were a phase error at
+  −6244 var; phase-wise equivalent angles are 0.16° (A), 1.29° (B), 4.15° (C)
+  at the respective Emonio Q. These equivalent angles are **hypothesis
+  scale checks, not measured phase errors**; different measurement boundaries,
+  CT scaling, phase-angle error, load/converter current paths and RMS algorithms
+  all remain possible.
+* Pearson correlation between Emonio total P and SOFAR ARI PCC total P is only
+  +0.464 over 29 non-simultaneous samples; Emonio total P vs SOFAR inverter
+  total is +0.045; no signed Q correlation is possible because SOFAR inverter Q
+  is constant 0 in the interval. These low correlations are descriptive only.
+
+---
+
+## 10. Phase-compensation analysis
+
+### 10.1 What is established
+
+1. **Both inverters implement (or at least report) an enabled Unbalanced
+   Support register (`0x1038=1`)** under the same documented 0/1 semantics; no
+   stored raw difference exists. Both have Parallel Control disabled (`0x1035=0`).
+2. **Neither has feed-in limitation / anti-backflow enabled (`0x1023=0`,
+   `0x1024=0`)**. Thus the stored evidence does not support a difference in
+   configured zero-export or total-versus-per-phase feed-in limit mode.
+3. **ARI exhibits independent, strongly unequal inverter phase active powers**
+   with persistent negative L2 under active converter/battery conditions; PCC
+   total remains near zero. This is consistent with active per-phase behavior
+   and total PCC cancellation at ARI, but unequal phase powers alone do not
+   prove the Unbalanced Support setting is the cause.
+4. **Labor's retained data has no converter excitation** (PV1/PV2 power zero,
+   inverter total near zero, battery ~88 % SOC, grid-connected state 2), while
+   PCC currents are large (~6.8 A) and PCC total is near zero. It therefore
+   cannot demonstrate how Labor's inverter compensates a converter under matched
+   conditions.
+5. **Manual documentation links Unbalanced Support to the supplied three-phase
+   smart meter** and phase correlation. ARI has `0x1060=1` (meter selected);
+   Labor has `0x1060=0` (not used). This makes effective per-phase support on
+   Labor questionable despite `0x1038=1`, because the documented prerequisite
+   (meter selected/phase-correct) is not evidenced at Labor. Conversely, mode 0
+   does not prove meter absence or prove that all per-phase functions are
+   disabled; its exact firmware behaviour is unresolved.
+6. **Total versus per-phase PCC target logic cannot be read directly**: the PCC
+   target/bias registers (`0x1069`, `0x106A/B`) and any internal compensation
+   algorithm are unavailable; no register documents a "compensate most exporting
+   phase" vs "compensate phase sum" choice. Feed-in limitation register `0x1023`
+   has phase-power mode 3 in V1.22 but is 0 on both.
+
+### 10.2 Phase-angle sensitivity calculation
+
+For small phase deviations, `|ΔP| ≈ |Q| × |Δφ|`. At Emonio's observed total
+Q ≈ −6244 var (mean of local recording; operator values −6239…−6442):
+
+| Phase-angle deviation | Approximate active-power deviation |
+|---:|---:|
+| 0.1° | 10.9 W |
+| 0.25° | 27.2 W |
+| 0.5° | 54.5 W |
+| 1.0° | 108.9 W |
+| 2.0° | 217.8 W |
+
+This matches the task's sensitivity table and shows why an active-power
+difference of ~100 W can coexist with <1° of effective phase disagreement at
+6.2 kvar, and why low-power-factor accuracy/CT phase displacement is a
+first-order issue here. The CHINT accuracy tables inspected do not specify
+phase-angle error or active error at PF ≈ 0.016; they specify active percentage
+error limits at PF 1 and 0.5L/0.8C (and reactive limits), so extrapolation to
+the observed near-zero PF is not supported by documentation. No numerical
+correction factor is applied to any stored or displayed value.
+
+---
+
+## 11. Meter and CT considerations
+
+* Both installations are operator-confirmed to use CHINT DTSU666 meters; SOFAR
+  exposes no meter identity/status registers. `0x1062=40` on both matches the
+  manual's preconfigured smart-meter current ratio 40:1, but is only an inverter
+  setting, not proof of the physical CT ratio, CT class, phase assignment,
+  CT/PT ratio registers, wiring mode or meter firmware.
+* Manual V13.2 §5.4 documents System C (direct smart meter) as default, System B
+  meter+CTs (200 A/5 A default, accuracy class/load rating 1, CTs point to
+  grid), and System A direct CTs (3000:1 standard, <100 mA secondary). It states
+  smart meter default current ratio 40:1 and that CT calibration corrects
+  direction/phase assignment. The inspected documents do not specify CT phase
+  displacement versus current/load, nor inverter internal compensation/filter
+  algorithms.
+* The local Emonio recording at ARI shows ~1.15–1.32× larger phase currents and
+  ~1.21× larger phase-sum S than SOFAR's estimated PCC quantities, with a
+  non-uniform L3/C discrepancy; this is direct evidence that the instruments
+  cannot be assumed to measure identical current paths/scaling. Possible
+  explanations include different CT/measurement boundaries, actual CT ratio/PT
+  wiring differences, phase-angle/CT burden differences, meter RMS/algorithm
+  differences, and mode-0 Labor source provenance. None is confirmed.
+* CHINT meter registers for wiring mode `0x0003`, CT ratio `0x0006`, PT ratio
+  `0x0007`, firmware `0x0000`, currents/powers/Q/PF are documented in
+  `registers/chint_dtsu666_research.toml`; no physical meter-side capture
+  exists in this project (all shipped meter evidence is synthetic). The
+  receive-only passive tap procedure in `docs/chint-physical-integration.md`
+  requires a hardware-isolated listen-only interface, exclusive bus ownership
+  and separate operator authorization; no second active master may be added.
+* Fault bits `CTDisconnect` (ID45) and `MeterCommFault` (ID105) are documented
+  in V1.22; all 30 stored fault words are zero. This neither proves meter health
+  nor excludes a wiring/phase/calibration issue; the V1.22 map is not validated
+  for 01.08/01.36.
+
+---
+
+## 12. Ranked hypotheses
+
+Confidence is a research judgement based on stored evidence, not a statistical
+probability. Hypotheses are ranked by plausible relationship to the observed
+behaviour and strength of evidence, **not** merely because a setting differs.
+
+### Rank 1 — Different actual electrical excitation / topology / measurement boundaries
+
+* **Supporting evidence:** Retained window shows ARI converter/PV1 ~161 W at
+  ~331 V, battery charging ~78 W, inverter AC ~78 W; Labor PV0 W, inverter
+  ~−0.85 W, battery SOC 87–88 %, no converter active. Local Emonio currents/S
+  differ from SOFAR ARI PCC estimates by ~1.21× overall and 1.15/1.15/1.32× per
+  phase. Operator topology/boundaries are partly unverified.
+* **Contradicting evidence:** Operator reports earlier "comparable" experiments
+  and a consistent ARI pattern; current retained data cannot rule out that a
+  matched experiment was performed outside retention.
+* **Missing evidence:** Synchronized matched converter/capacitor runs on both
+  installations; documented CT/measurement point and phase mapping for Emonio,
+  CHINT and inverter; passive CHINT capture; topology confirmation.
+* **Current confidence:** High that retained-window differences are confounded
+  by this; medium that it fully explains the operator's earlier comparative
+  observation.
+* **Practical verification:** Run the section 16 matched steady-state matrix
+  (converter off/capacitor only/converter active) on both installations with
+  synchronized Emonio + SOFAR + optional passive CHINT capture, documenting
+  boundaries before comparing.
+
+### Rank 2 — PCC sample-mode difference (`0x1060`: ARI 1 meter vs Labor 0 not used)
+
+* **Supporting evidence:** Only confirmed regulatory/measurement-source setting
+  difference among the high-priority settings; manual explicitly links
+  Unbalanced Support and feed-in limitation to the supplied three-phase smart
+  meter/meter phase correlation; ARI mode1 selects meter, Labor mode0 does not;
+  Labor PCC registers are still nonzero (~6.8 A) despite mode0, so provenance is
+  unresolved and could affect regulation source/filtering.
+* **Contradicting evidence:** Mode0 does not mean physical meter absence; both
+  physically have CHINT; Labor still reports plausible PCC currents and near-zero
+  P; `0x1060` mask bit clear on both and only one observation (2026-12-12);
+  no evidence of meter communication fault.
+* **Missing evidence:** Whether mode0 actually disables meter sampling on this
+  firmware; re-read/confirmation of current value; controlled A/B with explicit
+  authorization; meter-side evidence; whether Labor's PCC words come from an
+  internal estimate/CT or cached meter data.
+* **Current confidence:** Medium-high that it is a real configuration difference
+  with plausible control relevance; low-medium that it is the sole cause.
+* **Practical verification:** Document both `0x1060` values; under separate
+  operator authorization and backup, compare same-condition Labor run with its
+  existing mode versus mode1 (no autonomous write), or at minimum compare
+  Labor's PCC registers against independent Emonio/CHINT passive readings to
+  prove provenance. ARI can serve as an observational reference without change.
+
+### Rank 3 — Firmware / protocol / capability implementation differences
+
+* **Supporting evidence:** Confirmed `V120005` / protocol `01.36` vs `V112351`
+  / `01.08`; AC mask differs in 4 bits; basic mask differs at `0x1012`; battery
+  block mask differs at `0x060B–0611`; BMS firmware differs
+  `86.1.0.33` vs `86.1.0.12`; BMS capacity/temperature scale anomalies; V120005
+  release note adds modes/protections; identified firmware-dependent behavior
+  is plausible.
+* **Contradicting evidence:** No inspected release note attributes phase
+  compensation/Unbalanced Support/PCC filtering changes to these versions; both
+  implement identical `0x1038=1`, `0x1023=0`, `0x1110=0`; masks are capability
+  declarations and do not by themselves establish algorithm differences;
+  version strings for communication/master/slave are identical per device
+  (identity anomaly), and protocol 1.08/1.36 applicability to V1.22 is
+  unproven.
+* **Missing evidence:** Firmware-specific register documentation/release notes
+  for V112351; source-level algorithm descriptions; matched-state behavioral
+  comparison; country/grid profile.
+* **Current confidence:** Medium for firmware/protocol being a real axis of
+  difference; low without matched experiments for causing the specific
+  compensation difference.
+* **Practical verification:** Same matched electrical conditions on both; compare
+  inverter phase P/current response, PCC sample behavior, and battery/DC flow at
+  multiple converter power levels; retain firmware/protocol identifiers per
+  cycle; do not update/downgrade firmware.
+
+### Rank 4 — Meter / CT / wiring / phase-angle/scaling differences
+
+* **Supporting evidence:** Emonio vs SOFAR ARI currents/S differ by ~1.21× with
+  non-uniform phase ratio; active-power difference ~117 W is equivalent to
+  ~1.07° at −6.2 kvar; CHINT/SOFAR docs lack low-PF/phase-angle specs and
+  physical CT/PT/meter configuration is unobserved; unbalanced-support manual
+  stresses meter phase correlation; Labor mode0 provenance unresolved.
+* **Contradicting evidence:** Both use operator-confirmed CHINT DTSU666 and
+  configured `0x1062=40`; no active fault bits; both PCC current patterns are
+  plausible for capacitive current; differences could be due to distinct CT
+  points/boundaries rather than meter error.
+* **Missing evidence:** Physical CT ratio/PT ratio/phase wiring and orientation;
+  CHINT wiring mode/CT/PT registers; meter firmware/calibration; independent
+  same-point comparison; CT phase-displacement data.
+* **Current confidence:** Medium-high that meter/CT/measurement boundary differs
+  or contributes; medium-low that a meter error specifically explains the
+  inverter regulation difference.
+* **Practical verification:** Establish same-point CT paths and phase mapping;
+  passive receive-only CHINT capture (with authorization) or panel inspection of
+  wiring mode/CT/PT ratios; compare Emonio and CHINT phase U/I/P/Q at matched
+  timestamps; check differences scale with Q.
+
+### Rank 5 — PCC power bias / purchase-control target difference (unavailable)
+
+* **Supporting evidence:** Manual/V1.22 document a total-power PCC bias
+  ±300 W (`0x1069`) and purchase limit (`0x106A/B`); a bias of ~100 W is the
+  same order as the observed active-power discrepancy; exact values were never
+  read because masks declare them unsupported. Mask clear bits are not a proof
+  of absence (`0x1060` precedent).
+* **Contradicting evidence:** No stored value suggests a bias exists; both
+  devices have identical mask declaration for this region; default likely 0
+  (document defaults not observed); feed-in limitation and remote control are
+  disabled; `0x1069` is described as calibration, not normal operating mode.
+* **Missing evidence:** Actual words at `0x1069/0x106A/0x106B`; whether masks
+  are accurate for these addresses; whether the setting affects self-use/
+  compensation with feed-in disabled.
+* **Current confidence:** Low (evidence absent), but high research value; should
+  be checked before attributing cause elsewhere.
+* **Practical verification:** Explicitly reviewed, operator-authorized bounded
+  FC03 read of `0x1069` (and `0x106A/106B`) per section 15; no writes; preserve
+  words even if zero/exception; confirm significance against manual.
+
+### Rank 6 — Unbalanced Support effective operation / prerequisite difference
+
+* **Supporting evidence:** Manual documents per-phase current response under
+  Unbalanced Support with smart meter phase correlation; ARI `0x1060=1` and
+  shows strong per-phase asymmetry under converter load; operator reported app
+  enable FAIL at ARI and earlier unbalanced currents appeared on transition to
+  On Grid even with Unbalanced Support enabled/EPS disabled and external circuit
+  disconnected (operator observation).
+* **Contradicting evidence:** Stored `0x1038=1` on **both** devices; no raw
+  register difference; equal phase powers are not proof of activation; Labor
+  also shows mixed-sign per-phase words (though small/no excitation); manual
+  says after V120002 parallel use possible and both have parallel disabled;
+  no firmware-specific implementation evidence.
+* **Missing evidence:** Effective internal status/prerequisite error code;
+  whether Labor's mode0 prevents effective function; controlled enable/disable
+  comparison (requires explicit authorization/operator safety review, not done
+  here); matched converter load on Labor.
+* **Current confidence:** Low that stored `0x1038` value difference explains
+  behavior (it does not differ); medium that effective implementation/source
+  prerequisite differs in combination with `0x1060`/firmware/profile. Do not
+  infer activation solely from unequal phase powers.
+* **Practical verification:** First match `0x1060`/meter source and electrical
+  conditions; compare per-phase inverter P/I response on both; only with
+  separate authorization, test `0x1038` state effect and inspect app/LCD status
+  at both sites (no autonomous writes).
+
+### Rank 7 — Feed-in limitation / total-versus-per-phase regulation mode
+
+* **Supporting evidence:** Manual distinguishes Feed-in Limit (feeding phases
+  only) vs Three phase limit (sum all phases, German balancing); V1.22 adds
+  phase-power mode 3 to `0x1023`; such per-phase vs total logic is directly
+  relevant to phase compensation.
+* **Contradicting evidence:** Both devices read `0x1023=0` (disabled) and
+  `0x1024=0`; remote active control flags `0x1105=0`; ARI already shows
+  mixed-sign phase behavior and PCC near zero while feed-in limitation disabled;
+  the operator physically inspected ARI Feed-In Limit disabled.
+* **Missing evidence:** Mapping of nonzero enum values/app modes; possible
+  hidden/firmware-specific mode; whether self-use/per-phase logic can operate
+  without feed-in limitation enabled.
+* **Current confidence:** Low for a stored configuration difference; the mode
+  is simply disabled on both. Keep as a verified negative finding rather than a
+  leading cause.
+* **Practical verification:** Revalidate `0x1023/0x1024` if needed (already
+  acquired raw0); document app LCD values on both during future matched tests;
+  no change without authorization.
+
+### Rank 8 — Battery/BMS operating limits and state
+
+* **Supporting evidence:** Confirmed differences: config limits 35 A vs 14 A;
+  DOD/EOD 80/80 vs 90/90; charge current-limit snapshot 2.66 A vs 13.33 A; SOC
+  32–33 % vs 87–88 %; temp 4 °C vs 22 °C; BMS version/cycle/alarm difference;
+  V120005 release note adds low-temperature protection; battery SOC/temperature
+  can affect available charging power.
+* **Contradicting evidence:** ARI was already charging ~78 W (92.8 % positive
+  samples) at 4 °C/33 %; actual battery current ~0.2 A is far below the 2.66 A
+  diagnostic limit and 35 A config; Labor has no converter/PV excitation and its
+  88 % SOC is below full; both inverter SOCs far above discharge thresholds;
+  protection words zero; BMS dynamic authority unresolved.
+* **Missing evidence:** Dynamic BMS limits over time; whether temperature/SOC
+  derates charging at higher converter power; matched SOC/temperature tests;
+  BMS current/temperature scale validation.
+* **Current confidence:** Low-medium that battery limits caused the observed
+  comparison at ~160 W; medium that they become relevant at higher power or at
+  low temperature; high that SOC/temp/state differences confound retained-data
+  comparisons.
+* **Practical verification:** Record BMS/inverter battery limits, SOC, temp,
+  charge current/power during matched converter power steps; compare at similar
+  SOC/temp if operator safely permits; do not modify battery settings.
+
+### Rank 9 — Reactive-power / apparent-power priority
+
+* **Supporting evidence:** Strong external capacitive Q ~−6.2 kvar; low PF;
+  available inverter Q total reads near 0 while inverter phase currents are
+  nonzero; datasheet PF range 0.8 lag–0.8 lead; active compensation could in
+  principle interact with apparent-power/current limits.
+* **Contradicting evidence:** Both remote reactive/PF flags are 0 with default
+  inactive setpoints; no acquired Q(V)/cosφ(P) setting difference; apparent
+  power ~0.8 kVA (inverter estimate) is far below 11/8.8 kVA rating; no signed
+  PCC/phase Q is available to show reactive priority action.
+* **Missing evidence:** Signed PCC/phase Q; grid-support/Q(V)/cosφ(P) settings;
+  inverter mode/priority register; matched high-Q tests with independent
+  signed metering.
+* **Current confidence:** Low as a direct cause; medium as an unresolved
+  measurement/context factor (external Q dominates phase-angle sensitivity).
+* **Practical verification:** Passive CHINT capture gives signed phase Q/PF;
+  inspect Q(V)/PF settings if documented register found; compare active
+  regulation at varied capacitor bank states while keeping voltage/load safe;
+  no correction factors applied.
+
+### Rank 10 — Country / grid-profile difference
+
+* **Supporting evidence:** Manual says country code selects grid compliance
+  limits and menu has Safety Param/PF/QV time settings; V1.22 documents
+  `0x2004 Country_Code`/`0x2005 Safety_Version`; both installations may be in
+  different regulatory profiles (operator mentions Austrian TOR Erzeuger as
+  unverified).
+* **Contradicting evidence:** No acquired country code data; neither fault nor
+  state difference observed; both grid-connected code2; active compensation is
+  not obviously a grid-protection requirement.
+* **Missing evidence:** `0x2000` mask and `0x2004/2005` values; firmware menu
+  country display; country-code value table; Q(V)/PF profile.
+* **Current confidence:** Unknown/low; cannot rank higher without data.
+* **Practical verification:** Bounded mask-gated read in section 15 and
+  documentation of LCD country/profile on both (read-only).
+
+---
+
+## 13. Confirmed findings
+
+1. **Software baseline:** Release commit
+   `54b7b8465219dd0c0ba9c6caa06483238e2acda9`, main merge
+   `e889e3f3e28f9de2fe15e2480311783e38066bbd`, tag `v0.8.3.1`, schema 8,
+   retention 6 h; existing functionality preserved.
+2. **Firmware/protocol differs:** ARI `V120005` / protocol `01.36`; Labor
+   `V112351` / protocol `01.08`. All three version registers return the same
+   string on each device (identity anomaly); hardware version `V001` is
+   identical; BMS firmware differs `86.1.0.33` vs `86.1.0.12`.
+3. **Unbalanced Support is not a stored register difference:** `0x1038` raw
+   `[1]` on both (documented enabled); `0x1035` parallel control raw `[0]` on
+   both. Effective behaviour and ARI app FAIL remain unproven.
+4. **Feed-in limitation is disabled on both:** `0x1023` raw `[0]` and `0x1024`
+   raw `[0]` on both; remote active/reactive flags `0x1105=0`, setpoints default
+   and inactive. No stored difference in enabled export limit mode.
+5. **PCC sample mode differs:** `0x1060` raw `[1]` (power meter) ARI vs `[0]`
+   (not used) Labor; `0x1062` CT ratio raw `[40]` on both. Mode 0 is not meter
+   absence or communication health. Labor PCC words remain nonzero, so their
+   provenance is unresolved.
+6. **PCC power bias / purchase control values are unavailable:** `0x1069`,
+   `0x106A/106B` are documented but mask-declared unsupported on both and never
+   read; cannot be compared (`—`, not 0).
+7. **Battery/energy configuration differs:** storage mode identically `0x1110=0`
+   self-use; config current limits 35 A vs 14 A; DOD/EOD 80/80 vs 90/90;
+   diagnostic pack charge limit 2.66 A vs 13.33 A; BMS version/cycles/alarms;
+   SOC 32–33 % vs 87–88 %; temp 4 °C vs 22 °C; ARI charging ~78 W during active
+   converter input while Labor has zero PV/converter input.
+8. **Capability-mask differences confirmed:** AC mask extra ARI bits for
+   `0x0486` and `0x048F/049A/04A5`; basic mask extra `0x1012` ARI; battery
+   block mask extra Battery2 fields `0x060B–0x0611` ARI. Labor phase-P words and
+   occasional Q words contradict its clear mask bits as already documented;
+   mask bits are preserved unchanged.
+9. **Local Emonio evidence confirms the ARI capacitive/unbalanced regime:** 29
+   valid samples, total P mean +102.6 W, Q mean −6244.5 var, phase P −10.2 /
+   −48.8 / +161.6 W, phase Q −1938 / −1998 / −2309 var, total S 6251.1 VA,
+   low PF; matches operator-reported averages within rounding.
+10. **SOFAR ARI shows active unbalanced phase compensation under load:** mean
+    inverter P L1/L2/L3 = +28.1 / −13.3 / +60.8 W, total ~77.6 W, phase
+    imbalance mean max−min ~74.5 W, L2 negative in 62.1 % of cycles; PCC total
+    median 0 W (|P|≤20 W in 63.5 %). PV1 ~161.5 W ≈ inverter ~77.6 W + battery
+    ~77.5 W within cycle-mean closure; no extra energy generation is inferred.
+11. **SOFAR ARI estimated PCC S is ~21 % below Emonio S at the overlap** (5181 vs
+    6251 VA) and current ratios are non-uniform across phases; Emonio active
+    power differs by ~117 W despite similar total near-zero grid active power.
+    Measurement boundary/scaling/phase-angle causes are unresolved.
+12. **All stored electrical state observations are grid-connected code 2**; no
+    EPS/off-grid state transition is stored; all 30 fault words zero (not a
+    health proof); BMS protection words zero; alarm bit 28 set only on ARI
+    (meaning unresolved).
+13. **CHINT meter configuration is not digitally captured:** no physical meter
+    traffic/registers exist locally; all CHINT observations in repository tests
+    are synthetic. No second master or forwarding path is assumed.
+14. **No software change is justified for this milestone:** existing Settings
+    comparison, Device Details PCC/meter and firmware sections already present
+    all acquired evidence with qualifications; missing items are unacquired/
+    mask-unsupported and must not be replaced by speculative UI or values.
+
+---
+
+## 14. Unresolved questions
+
+* Why does the ARI application report FAIL when enabling Unbalanced Support
+  while stored `0x1038` raw is `1`? Is `0x1038` effective on both firmwares, or
+  does a profile/read-modify/parallel/app prerequisite differ?
+* What is the actual PCC measurement source at Labor when `0x1060=0` but PCC
+  currents/P are nonzero? Is mode 0 "not used" truly disabling meter sampling,
+  or does another source/path feed those registers?
+* What are `0x1069` PCC power bias and `0x106A/0x106B` purchase-control values?
+  Are the clear mask bits accurate for them?
+* What are the country/grid-profile (`0x2004/0x2005`), EPS (`0x1029`), input
+  channel (`0x1011–0x1014`, especially `0x1012`) and Q(V)/PF settings on both
+  devices?
+* Are the Emonio, CHINT and inverter PCC CTs on the same current path, same
+  phase orientation and same scaling? What physical CT/PT ratios, wiring mode
+  and meter firmware are installed? (CHINT `0x0003/0x0006/0x0007`.)
+* Why are SOFAR PCC currents/S ~21 % lower than Emonio with non-uniform phase
+  ratios? Is it measurement point, CT ratio/PT scaling, RMS/phase algorithm,
+  phase-angle error, or genuine current path difference?
+* Does the inverter control algorithm use total PCC active power, most-exporting
+  phase, sum of phases, or another criterion? No readable register documents the
+  internal per-phase target logic.
+* Why is the inverter total Q register on ARI near 0 var while inverter phase
+  currents imply substantial non-active current magnitude (~0.8–0.9 kVA from
+  U×I)? Signed/phase Q is unavailable; harmonic/distortion, signed phase
+  cancellation, or register semantics could be involved.
+* Does the V120005 versus V112351 firmware difference alter phase balancing,
+  meter interpretation, filtering or compensation? No firmware-specific
+  documentation was found.
+* Does the battery/BMS low temperature/high SOC/dynamic limit state affect
+  charging or compensation at higher converter power? ARI already charges at
+  78 W; dynamic BMS authority is unverified.
+* Why does Labor report a small positive battery power with zero PV and
+  near-zero inverter/PCC power? Quantization/offset/scope unresolved.
+* Why do stored electrical cycles begin only at 14:28:28 despite 6 h retention?
+  Reason not investigated; no historical data fabricated.
+
+---
+
+## 15. Proposed bounded register acquisition plan (not executed)
+
+All proposals are **read-only FC03 only**, one request after a completed
+electrical cycle on the existing authoritative worker/serial bus, electrical
+priority preserved, original words stored before decoding, capability-mask-gated
+where applicable. **No request is authorized or executed by this research
+task.** No selector writes, no configuration writes, no broad scans, no
+firmware changes, no second Modbus master.
+
+| Priority | Parameter | Address / words / FC | Model applicability | Expected type / meaning | Mask status now | Risk / uncertainty | Why needed | Grouping / overhead |
+|---:|---|---|---|---|---|---|---|---|
+| 1 | EPS Control | `0x1029`, 1 word, FC03 | Both | U16 mode: 0 off, 1 EPS on no cold start, 2 EPS on with cold start (V1.22 row 512; 2021 PDF) | Config-basic mask supports on both (not acquired) | Low; documented RW read-only; no write | EPS configuration could affect grid/backup switching and Unbalanced Support interaction; ARI reported disabled, Labor unknown | One request per bounded session/device; not in current diagnostics plans; overhead ~1 request latency ~0.1–0.2 s |
+| 2 | Input channel type config | `0x1011`, `0x1013`, `0x1014` each 1 word FC03 both; `0x1012` 1 word FC03 ARI only (Labor mask unsupported) | Both; `0x1012` ARI mask only | U16 raw: 0 unused, 1–127 PV channel, 128–255 battery, equal nonzero = parallel; installer RW, read-only here | `0x1011/1013/1014` supported both; `0x1012` ARI supported, Labor unsupported | Medium: installer configuration, read-only safe; do not write; Labor mask skip must be preserved | Explains `0x1012` mask difference and documents PV/battery channel assignment routing | ARI can group `0x1011/4` (all supported); Labor separate `0x1011/1`, `0x1013/1`, `0x1014/1`; 1 request ARI / 3 Labor per bounded session |
+| 3 | PCC power bias / purchase control | `0x1069` 1 word I16 ×1 W (−300…300); `0x106A` 1 word U16 0/1; `0x106B` 1 word U16 ×100 W | Both | PCC total power deviation calibration; purchase-limit enable/value (V1.22 rows 569–571) | Config-battery mask declares all three unsupported on both; never read | **High uncertainty**: mask unsupported; values may be zero/exception/undefined; requires explicit new reviewed exception and operator authorization; no write | Directly could shift PCC total target by ±300 W, same order as observed active discrepancy | One bounded FC03 block `0x1069/3` per device (or separate `0x1069/1` + `0x106A/2` after review); 1 request/device; never continuous polling; preserve original words/errors |
+| 4 | Country/grid safety profile | First `0x2000`, 4 words FC03 (AddressMask_Config_Core1); only if valid and bits for `0x2004/0x2005` set, `0x2004`, 2 words FC03 | Both | U16 `Country_Code`, U16 `Safety_Version` (V1.22 rows 725–727); code table not in inspected docs | Core mask not acquired; values not acquired | Medium-low: documented core configuration; mask must be read first; do not request if mask invalid/unsupported; do not read safety-name ASCII (V1.22 says unused/meaningless) | Tests country/grid-profile hypothesis and Q(V)/PF/grid support differences | 1 mask request/device + optional 1 value request/device; one-time bounded session; overhead ~2 requests/device |
+| 5 | Optional remote response settings | `0x110A` 1 word U16 (×1 % active limit change rate), `0x110B` 1 word U16 (×0.1 s reactive response time), FC03 | Both | Documented values (V1.22 rows 616–617); tied to `0x1105` flags | Remote mask supports; flags currently 0; not acquired | Low; currently inactive because remote control flags 0; low immediate research value | Complete remote control response parameters for inventory; only useful if remote mode is later used | 2 requests/device; low priority; not needed for current matched test |
+| 6 | Battery2 fields | `0x060B–0x0611` 7 words FC03 | ARI mask supports; Labor mask unsupported | Battery2 voltage/current/power/temp/SOC/SOH/cycles (2021/V1.22 battery block) | ARI supported; Labor unsupported; not acquired | Low read-only but only relevant if second battery input is physically populated; do not assume installation from mask | Confirms whether ARI has second battery data/mask difference that could affect battery limits | One request ARI only; low priority after battery topology check |
+| 7 | Config revalidation | Existing reviewed `0x1038/1023/1024/1035/1110/1105–1109/104B/104C/104D/104E/1060/1062` | Both | Re-read only if operator wants current confirmation (values dated 12-11/12-12) | Existing reviewed allowlist; `0x1060` exception disabled by default | Low for reviewed mask-supported items; `0x1060` requires existing exception authorization; no change to mask semantics | Confirms settings unchanged since stored snapshots; no new information unless changed | Use existing metadata/diagnostics bounded session; no continuous increase; prefer stored evidence per policy |
+
+**Explicitly not proposed:** broad scans; selector writes (`0x1030–0x1033`,
+`0x1044`, `0x1111`, `0x9020`); writes to any configuration or battery setting;
+firmware update/downgrade; reading undocumented/reset-on-read registers;
+requesting `0x1010` without a reviewed exception (mask unsupported both);
+requesting `0x1060` routine polling without authorization; connecting a second
+master to meter/inverter bus; cloud access.
+
+**Passive CHINT meter-side evidence (separate authorization path):** the
+documented passive receive-only RS485 tap procedure in
+`docs/chint-physical-integration.md` could capture existing inverter-meter
+traffic without transmitting: meter firmware `0x0000`, wiring mode `0x0003`,
+CT ratio `0x0006`, PT ratio `0x0007`, voltages/currents/P/Q/PF and ratio
+registers, resolving meter configuration/phase-angle/path questions. It requires
+an isolated listen-only hardware tap, exclusive ownership, unknown serial
+parameters determined only from observed traffic, and operator approval; no
+physical capture is performed here.
+
+---
+
+## 16. Experimental verification procedure (operator-authorized future work)
+
+**Safety/prerequisites:** Any physical switching, configuration change,
+capacitor change, converter adjustment, inverter setting change or meter-bus
+tap requires separate operator authorization and electrical safety arrangements.
+Do not execute autonomously. Keep existing operational service/workers running
+unchanged; do not connect a second Modbus master; do not stop/restart service
+during this research milestone.
+
+### 16.1 Establish measurement truth and boundaries first
+
+1. Draw and sign off the electrical topology: grid → PCC/CHINT CTs → capacitor
+   network/converter/inverter/battery; mark where Emonio CTs are connected and
+   where each SOFAR register's documented measurement point lies. Record CT
+   orientation, phase labels A/B/C vs L1/L2/L3, turns ratio, PT ratio, meter
+   wiring mode and meter address/baud **by physical inspection and/or passive
+   listen-only capture** (no active polling from a new master).
+2. Synchronize clocks (SOFAR host, inverter clock, Emonio host, CHINT/meter if
+   applicable); record offsets. Use exact timestamps; no interpolation.
+3. Verify phase mapping and signs with a safe known resistive/single-phase
+   reference load before the experimental capacitor/converter run; document
+   SOFAR vs Emonio phase assignment and any sign differences (do not silently
+   invert stored data).
+4. Document each installation's firmware/protocol strings and stored settings
+   from the existing monitor; record battery SOC/temperature and BMS/inverter
+   limits at the start/end of each run.
+
+### 16.2 Matched steady-state test matrix (both installations, comparable order)
+
+For each installation, record at least 3–5 minutes per steady state (longer if
+the meter/register update cadence requires; record sample counts and cadence):
+
+1. **Reference / converter isolated, capacitor network disconnected** (if
+   switching can be done safely): baseline zero-exchange/battery state; confirm
+   near-zero P/Q and phase currents.
+2. **Capacitive network only, converter disconnected/off**: measure external
+   Q/S/PF/phase currents with Emonio and SOFAR PCC/inverter; note any phase
+   imbalance and compare SOFAR PCC current vs Emonio current per phase to test
+   CT ratio/path/phase-angle differences.
+3. **Capacitor network + converter active at several steady converter power
+   levels** (e.g. low/medium/high within safe limits), with battery charging:
+   record all quantities below; repeat at least two levels to see response
+   scaling and deadband. Keep the same capacitor configuration and battery SOC
+   range documented.
+4. **Same converter/capacitor condition with a known single-phase or resistive
+   load** (if safe) to verify per-phase versus total compensation and phase
+   assignment.
+5. **A/B source-mode test only under separate authorization**: if operator
+   authorizes temporary controlled `0x1060` change (backup configuration first;
+   no autonomous write), compare Labor mode 0 vs mode 1 under identical
+   electrical conditions; otherwise compare as-is and rely on passive CHINT
+   capture/Emonio to resolve source provenance. Never change without explicit
+   authorization and restoration plan.
+
+### 16.3 Quantities to record
+
+For every steady state, record both devices with exact timestamps/IDs:
+
+* **Emonio P3:** phase A/B/C and total U, I, P, Q, S, PF, frequency, energy
+  counters; quality/age; recording interval.
+* **SOFAR PCC:** phase I and P (`0x0492/0493`, `0x049D/049E`, `0x04A8/04A9`),
+  total P (`0x0488`), phase/total Q/PF/S registers (with capability status and
+  original words; expect unavailable/zero), estimated PCC U/S/N/PF/`|Q|_est`
+  from v0.8.3 with assumptions and state freshness.
+* **SOFAR inverter:** phase U/I/P, total P, total Q (`0x0486`), reported S/PF
+  (with unresolved limits), currents.
+* **PV input:** PV1/PV2 voltage, current, power; converter DC conditions where
+  safe to measure independently.
+* **Battery:** voltage, current, power (charge-positive documented), SOC, SOH,
+  temperature; BMS-origin SOC/SOH/voltage/current/temperature/protection and
+  available pack charge/discharge limits; note scale/sign unresolved.
+* **State/configuration:** `0x0404` operating state (code 2 grid-connected),
+  firmware/protocol per cycle, battery mode/DOD/EOD/config limits, fault words
+  (all 30, with map caveat), DC bus voltage; configuration words re-checked
+  read-only if authorized.
+* **CHINT meter (optional authorized passive capture):** secondary currents,
+  voltages, phase P/Q/S (if available), PF, frequency; wiring mode/CT/PT ratios
+  and firmware; raw frames/timestamps preserved separately, never mixed with
+  inverter registers.
+
+### 16.4 Analysis and comparisons
+
+Use window statistics over steady intervals (mean, median, min, max, sample
+standard deviation, sample count); explicitly report sample cadence and
+non-simultaneity. Calculate and label:
+
+* phase active powers, phase sum, reported-total minus phase sum, phase
+  max−min range and mean absolute deviation;
+* PCC total active power distribution and fractions within explicit bands
+  (±10/±20/±50 W), sign fractions per phase;
+* per-phase inverter response versus total load/converter power; whether one
+  phase remains uncompensated (e.g. negative L2), whether positive/negative PCC
+  signs show different behavior;
+* estimated PCC S/N/`|Q|_est` only with assumptions, never signed Q; Emonio
+  signed Q/S/PF remains separate;
+* battery charging/discharging power and energy exchange; energy balance
+  `PV + battery/(AC+losses)` only as a descriptive residual, not proof of
+  generation;
+* apparent-power arithmetic sum separately from reported total (which is
+  unavailable); phase-angle sensitivity `ΔP ≈ |Q|Δφ` applied only as a
+  diagnostic comparison, never as a numerical correction;
+* descriptive response timing only within cadence limits: do not claim
+  bandwidth, causal direction or control delay shorter than the 1 s SOFAR /
+  5 s Emonio cadence and block offsets; recommend synchronized faster recording
+  only if explicitly authorized.
+
+### 16.5 Interpretation matrix (what would discriminate hypotheses)
+
+| Observation in matched test | Favors |
+|---|---|
+| Differences persist under identical converter/capacitor/battery/temp conditions with same meter path and scaling | Firmware/algorithm or effective PCC source/configuration |
+| Labor PCC values match neither CHINT/Emonio nor expected Q scaling while ARI matches better | PCC sample mode `0x1060` / source provenance |
+| Active-power differences scale approximately with `|Q|×sin Δφ` and vary with Q but not with converter mode | Meter/CT phase-angle or scaling difference |
+| Changing `0x1060` (only if authorized) changes Labor compensation/PCC source without electrical change | PCC sample mode causal contribution |
+| Battery/BMS limits clamp charge current or show temperature/SOC restriction as converter power rises | Battery/BMS operating limitation |
+| Both sites behave similarly under matched excitation despite firmware difference | Firmware difference not causal for this behavior; prior observations were topology/condition-dependent |
+| Toggling Unbalanced Support state (only if authorized) changes per-phase response on one/both while `0x1038` semantics verified | Unbalanced Support effective control (not merely register value) |
+
+---
+
+## 17. Conclusions
+
+1. **No confirmed single cause** explains the ARI/Labor regulation difference
+   from currently stored evidence. The two installations differ in several
+   digitally confirmed ways, while their obvious regulation switches are
+   identical for `0x1038` (enabled both) and `0x1023/0x1024` (disabled both).
+2. The **strongest confirmed distinguishing settings** are PCC sample mode
+   `0x1060` (`1` meter ARI vs `0` not used Labor), firmware/protocol
+   (`V120005`/`01.36` vs `V112351`/`01.08`), capability masks, and battery
+   configuration/BMS/state. The **strongest confirmed evidence-level confound**
+   is that the retained electrical window has active converter/PV excitation
+   and low-SOC/cold battery at ARI but zero PV/converter power and high-SOC/warm
+   battery at Labor; therefore retained data cannot compare active compensation
+   under matched conditions.
+3. **Unbalanced Support configuration itself is not different:** raw `0x1038=1`
+   on both. Unequal phase powers observed at ARI are a real control result but
+   are not proof that Unbalanced Support caused them or that the setting differs.
+   Effective operation may still depend on firmware/profile/meter source and
+   cannot be decided from the register alone; the ARI app FAIL remains open.
+4. **Feed-in limitation mode/target is disabled on both** (`0x1023=0`,
+   `0x1024=0`; remote limits inactive). It cannot explain a stored configuration
+   difference in the enabled mode, though the enum mapping and internal
+   total/per-phase logic remain undocumented.
+5. **PCC sample mode `0x1060` is a confirmed difference with a plausible
+   mechanism:** the manual requires the supplied three-phase smart meter and
+   correct phase correlation for Unbalanced Support, and mode 0 is not meter
+   absence. Labor's nonzero PCC words under mode 0 leave source provenance
+   unresolved and require passive meter-side evidence or an explicitly
+   authorized controlled comparison.
+6. **PCC power bias `0x1069` and purchase control `0x106A/B` remain unread and
+   mask-declared unsupported on both**; they could shift total PCC target by up
+   to ±300 W, so they are high-value bounded read-only checks, but no value is
+   fabricated and no correction is applied.
+7. **Meter/CT and measurement-boundary differences are material:** Emonio and
+   SOFAR ARI differ by ~21 % in estimated phase-sum S/current with non-uniform
+   phase ratios, and a 1° phase error at −6.2 kvar produces ~109 W active-power
+   error. No numerical correction is justified without independent same-point
+   validation. CHINT physical registers/ratios/wiring remain unobserved; all
+   CHINT repository evidence remains synthetic.
+8. **Stored ARI behavior is clear descriptively:** inverter phase active power
+   is strongly unbalanced (+28/−13/+61 W mean; negative L2 62 % of cycles),
+   PCC total median 0 W with 63.5 % within ±20 W, PV1 ~161.5 W split roughly
+   between inverter AC ~77.6 W and battery charging ~77.5 W; this is consistent
+   with local active compensation/energy routing under converter excitation,
+   not proof of extra generation or of a specific control algorithm.
+9. **Recommended next steps (operator-authorized only):** (a) execute the
+   bounded read-only register checks for `0x1029`, `0x1011–0x1014` (mask-gated,
+   including ARI-only `0x1012`), `0x1069–0x106B` under a new reviewed exception,
+   and `0x2000/0x2004/0x2005`; (b) establish physical CT/measurement boundaries
+   and passive CHINT evidence; (c) run the matched converter/capacitor/battery
+   steady-state matrix on both installations with synchronized recording; and
+   (d) only under separate authorization evaluate controlled source-mode/
+   Unbalanced Support A/B tests and firmware-specific documentation. Do not
+   change firmware, battery settings, inverter configuration or operational
+   service.
+10. **Software/version decision:** No viewer or calculation change is justified
+    by this milestone; existing Settings comparison, Device Details and stored
+    evidence already expose the acquired words and qualifications, and missing
+    settings are unacquired/mask-unsupported. The deliverable is this research
+    documentation only; v0.8.3.1 release tag and existing functionality are
+    preserved.
