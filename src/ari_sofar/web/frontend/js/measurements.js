@@ -63,7 +63,7 @@ const AC_MATRICES = [
   },
   {
     location: "pcc", title: "Grid (PCC)",
-    note: "Experimental voltage/PCC estimates only with valid same-cycle grid-connected state evidence",
+    note: "Experimental voltage/PCC estimates require same-block evidence and a fresh grid-connected operating state at or before the cycle",
     rows: [
       {label: "Voltage (est.)", channel: p => p === "total" ? null :
         `pcc_voltage_estimated_${p}`, calc: true},
@@ -741,7 +741,7 @@ function renderAcWorkspace(snapshot, map, deviceId, stale = false, pccSource = n
         pccSource.mode} · 0x${pccSource.register.toString(16).toUpperCase()} · ${
         pccSource.observed_at} · CT ratio ${pccSource.ct_ratio ?? "not acquired"} · ${
         pccSource.note}` :
-      "No stored PCC sample-mode observation; physical meter and measured PCC voltage remain unidentified (experimental voltage estimate requires valid same-cycle grid-connected state)";
+      "No stored PCC sample-mode observation; physical meter and measured PCC voltage remain unidentified (experimental voltage estimate requires same-block evidence and a fresh grid-connected operating state at or before the cycle)";
   }
   if (!snapshot) {
     acPersistence.reset();
@@ -1009,7 +1009,7 @@ function createGroup(heading, definitions, calculated = false) {
   const title = document.createElement("h3");
   title.textContent = heading;
   if (heading === "Grid (PCC)")
-    title.title = "Experimental PCC phase estimates require valid same-cycle grid-connected state evidence; unavailable otherwise";
+    title.title = "Experimental PCC phase estimates require same-block evidence and a fresh grid-connected operating state at or before the cycle; unavailable otherwise with the reason shown in the value tooltip";
   group.append(title);
   for (const [label, channel] of definitions) {
     const row = createRow(label, channel);

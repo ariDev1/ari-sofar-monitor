@@ -7,7 +7,9 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
+import sqlite3
 import threading
+from contextlib import contextmanager
 
 from aiohttp import web
 import pytest
@@ -88,6 +90,73 @@ def _build_database(path):
                 "WHERE cycle_id=?", (at.isoformat(), at.isoformat(), cycle_id))
     store.close()
     return device, catalogue
+
+
+def _build_scheduled_database(path, schedule):
+    catalogue = load_catalogue(CATALOGUE_PATH)
+    base = get_device(load_settings(ROOT / "config.example.toml"), "inverter_lab")
+    device = replace(base, id="reconstructed_freshness",
+                     name="RECONSTRUCTED SYNTHETIC",
+                     catalogue="sofar_hyd_g3_v03", address="SET_LOCALLY",
+                     enabled=True)
+    store = Store(path)
+    now = datetime.now(timezone.utc)
+    max_offset = max(offset for offset, _ in schedule)
+    start = now - timedelta(seconds=max_offset + 20)
+    for offset, state in schedule:
+        transport = ReconstructionTransport(
+            catalogue, p_word=30, state=2 if state is None else state)
+        kwargs = {"optional_schedulers": []} if state is None else {}
+        cycle_id, _, _ = acquire_cycle(
+            device, transport, catalogue, store, **kwargs)
+        at = (start + timedelta(seconds=offset)).isoformat()
+        with store.db:
+            store.db.execute(
+                "UPDATE cycles SET started_at=?,completed_at=? WHERE cycle_id=?",
+                (at, at, cycle_id))
+            store.db.execute(
+                "UPDATE blocks SET request_started_at=?,response_received_at=? "
+                "WHERE cycle_id=?", (at, at, cycle_id))
+            store.db.execute(
+                "UPDATE measurements SET request_started_at=?,response_received_at=? "
+                "WHERE cycle_id=?", (at, at, cycle_id))
+    store.close()
+    return device, catalogue, start
+
+
+@contextmanager
+def _running_service(database, device, catalogue):
+    app = create_app(Settings(str(database), "", (device,)),
+                     {device.id: catalogue}, database, start_workers=False)
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    result = {}
+
+    def run():
+        asyncio.set_event_loop(loop)
+
+        async def start():
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            result.update(runner=runner,
+                          port=site._server.sockets[0].getsockname()[1])
+
+        loop.run_until_complete(start())
+        ready.set()
+        loop.run_forever()
+        loop.run_until_complete(result["runner"].cleanup())
+        loop.close()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert ready.wait(10)
+    try:
+        yield f"http://127.0.0.1:{result['port']}/", device.id
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
 
 
 @pytest.fixture
@@ -173,7 +242,7 @@ def test_live_reconstruction_tables_symbols_provenance_and_no_signed_q(
         for phrase in ("|Q|_est ≈ √(S² − P²)", "Sinusoidal approximation",
                        "direction is unresolved", "Source measurements",
                        "Estimate status: experimental_sinusoidal_magnitude",
-                       "Calculation version: ari-sofar-calculations/0.8.3",
+                       "Calculation version: ari-sofar-calculations/0.8.3.1",
                        "Calculation eligibility:", "Source location:"):
             assert phrase in estimated["title"], phrase
         assert "Indicator *≈" in estimated["markerAria"]
@@ -190,7 +259,7 @@ def test_live_reconstruction_tables_symbols_provenance_and_no_signed_q(
         assert voltage["origin"] == "estimated"
         assert voltage["value"] == "230.0"
         for phrase in ("U_PCC_est ≈ U_INV", "Experimental approximation",
-                       "same-cycle grid-connected state",
+                       "grid-connected observation at or before this measurement cycle",
                        "Operating state is a separate timestamped block",
                        "Source measurements:", "ac_voltage_l1",
                        "inverter_operating_state", "Estimate status:",
@@ -243,9 +312,13 @@ def test_diagnostic_estimated_source_uses_dagger_and_estimate_symbols(
         assert "Source qualification:" in cell["title"]
         assert "inverter_active_power_l1 (diagnostic)" in cell["title"]
         assert "|Q|_est ≈ √(S² − P²)" in cell["title"]
-        # PCC estimates remain withheld without same-cycle grid-connected state.
+        # PCC estimates remain withheld without grid-connected state, and the
+        # actual reason is accessible through the cell tooltip.
         pcc = _read_cell(page, "pcc_estimated_reactive_power_l1")
         assert pcc["value"] == "—" and pcc["symbol"] == ""
+        assert "Withheld reason:" in pcc["title"]
+        assert "invalid or non-finite source evidence" in pcc["title"]
+        assert "invalid_or_nonpositive_rms_input" in pcc["title"]
         page.close()
         browser.close()
 
@@ -286,7 +359,7 @@ def test_history_reconstructed_series_legend_inspector_and_focus(
                        "Calculation location", "PCC L1",
                        "Source location", "Source qualification",
                        "Estimate status", "experimental_pcc_voltage_estimate",
-                       "Calculation version", "ari-sofar-calculations/0.8.3",
+                       "Calculation version", "ari-sofar-calculations/0.8.3.1",
                        "topology_applicability", "inverter_operating_state"):
             assert phrase in details, phrase
         # Estimated PCC nonactive magnitude series reconstructs each exact
@@ -468,3 +541,136 @@ def test_v083_acceptance_screenshots(reconstruction_service):
             path=str(out / "v083-04-quadrant-unsigned-magnitude-no-vector.png"))
         page.close()
         browser.close()
+
+
+def test_v0831_prior_state_continuity_history_inspector_and_incompatible_live(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    database = tmp_path / "freshness-browser.sqlite"
+    device, catalogue, start = _build_scheduled_database(database, [
+        (0, 2), (10, None), (20, None), (70, 8), (80, None)])
+    with _running_service(database, device, catalogue) as service:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1920, "height": 1080})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            _open(page, service)
+            # Latest cycle reuses the latest state (code 8): known incompatible.
+            cell = _read_cell(page, "pcc_estimated_reactive_power_l1")
+            assert cell["value"] == "—" and cell["symbol"] == ""
+            for phrase in ("Withheld reason:", "topology applicability restriction",
+                           "not_documented_grid_connected_state",
+                           "Operating state 8.0 is not the documented grid-connected state 2"):
+                assert phrase in cell["title"], phrase
+            # History reconstructs only the valid operations before the code 8 state.
+            page.locator("#history-location").select_option("pcc")
+            page.wait_for_timeout(300)
+            page.locator("#history-fields button[data-field=U]").click()
+            page.locator(
+                "#history-plot circle[data-series=pcc_voltage_estimated_l1]"
+            ).first.wait_for(timeout=10000)
+            page.wait_for_timeout(300)
+            circles = page.locator(
+                "#history-plot circle[data-series=pcc_voltage_estimated_l1]")
+            assert circles.count() == 3
+            assert "≈" in page.locator("#history-legend").inner_text()
+            # Second point (offset 10 s) reused the prior state observation.
+            circles.nth(1).click(force=True)
+            page.locator("#inspector-state").get_by_text("Selected sample").wait_for()
+            page.wait_for_timeout(300)
+            details = page.locator("#sample-details").text_content()
+            for phrase in ("Measurement origin", "U_PCC_est ≈ U_INV",
+                           "prior_observation", '"state_age_seconds":10',
+                           "inverter_operating_state",
+                           (start + timedelta(seconds=0)).isoformat()):
+                assert phrase in details, phrase
+            # Focus Mode retains the same reconstructed history geometry/points.
+            page.locator("[data-focus-toggle=history]").click()
+            page.wait_for_timeout(600)
+            assert page.locator(".workstation").get_attribute(
+                "data-focus-panel") == "history"
+            assert page.locator(
+                "#history-plot circle[data-series=pcc_voltage_estimated_l1]").count() == 3
+            page.locator("[data-focus-toggle=history]").click()
+            page.wait_for_timeout(300)
+            assert not errors, errors
+            page.close()
+            browser.close()
+
+
+def test_v0831_stale_state_and_missing_input_tooltips(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    stale_database = tmp_path / "stale-browser.sqlite"
+    device, catalogue, _ = _build_scheduled_database(stale_database, [
+        (0, 2), (15, None), (75, None)])
+    with _running_service(stale_database, device, catalogue) as service:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1920, "height": 1080})
+            _open(page, service)
+            cell = _read_cell(page, "pcc_estimated_reactive_power_l1")
+            assert cell["value"] == "—" and cell["symbol"] == ""
+            for phrase in ("Withheld reason:", "stale operating-state information",
+                           "operating_state_stale", "state age 75.000 s",
+                           "max age 60 s"):
+                assert phrase in cell["title"], phrase
+            page.close()
+
+            # Missing electrical input is disclosed distinctly from topology.
+            missing_database = tmp_path / "missing-browser.sqlite"
+            device2, catalogue2, _ = _build_scheduled_database(missing_database, [
+                (0, 2), (10, None)])
+            with sqlite3.connect(missing_database) as db:
+                latest_cycle = db.execute(
+                    "SELECT cycle_id FROM cycles ORDER BY started_at DESC LIMIT 1"
+                ).fetchone()[0]
+                db.execute(
+                    "DELETE FROM measurements WHERE cycle_id=? AND name='pcc_current_l1'",
+                    (latest_cycle,))
+            with _running_service(missing_database, device2,
+                                  catalogue2) as service2:
+                page = browser.new_page(viewport={"width": 1920, "height": 1080})
+                _open(page, service2)
+                cell = _read_cell(page, "pcc_estimated_reactive_power_l1")
+                assert cell["value"] == "—" and cell["symbol"] == ""
+                for phrase in ("Withheld reason:", "missing required input data",
+                               "missing_required_input", "pcc_current_l1"):
+                    assert phrase in cell["title"], phrase
+                # Ordinary unavailable presentation, not a warning/orange bar.
+                unavailable = page.locator(
+                    "td[data-channel=pcc_estimated_reactive_power_l1]")
+                assert unavailable.get_attribute("class") == "unavailable"
+                assert "warning" not in (unavailable.get_attribute("class") or "")
+                page.close()
+            browser.close()
+
+
+def test_v0831_acceptance_screenshots(tmp_path):
+    out = Path("/tmp/opencode")
+    out.mkdir(parents=True, exist_ok=True)
+    playwright = pytest.importorskip("playwright.sync_api")
+    database = tmp_path / "freshness-screenshots.sqlite"
+    device, catalogue, _ = _build_scheduled_database(database, [
+        (0, 2), (10, None), (20, None)])
+    with _running_service(database, device, catalogue) as service:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1920, "height": 1080})
+            _open(page, service)
+            page.locator(".ac-matrix[data-location=pcc]").screenshot(
+                path=str(out / "v0831-01-live-pcc-prior-state-estimates.png"))
+            page.locator("#history-location").select_option("pcc")
+            page.wait_for_timeout(250)
+            page.locator("#history-fields button[data-field=U]").click()
+            page.locator(
+                "#history-plot circle[data-series=pcc_voltage_estimated_l1]"
+            ).first.wait_for(timeout=10000)
+            page.wait_for_timeout(300)
+            page.locator("#history-plot circle[data-series=pcc_voltage_estimated_l1]"
+                         ).nth(1).click(force=True)
+            page.wait_for_timeout(300)
+            page.locator(".history-panel").screenshot(
+                path=str(out / "v0831-02-history-prior-state-provenance.png"))
+            page.close()
+            browser.close()

@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.8.3.1 — PCC reconstruction availability correction
+- Correct the experimental PCC phase reconstruction gate. v0.8.3 required
+  `inverter_operating_state` in the same recorded cycle as the AC block, which
+  rejected cycles where separately scheduled adaptive state acquisition was
+  deferred despite a recent valid grid-connected observation. Reconstruction
+  now evaluates the most recent valid operating-state observation at or before
+  the relevant measurement cycle within the explicit 60 s research freshness
+  bound (`PCC_OPERATING_STATE_MAX_AGE_SECONDS`).
+- Preserve historical causality: each historical cycle uses only state evidence
+  available at or before its own completion boundary; later/live state is never
+  substituted backwards. Known incompatible states (including EPS/off-grid),
+  unsupported/diagnostic/invalid state, mistimed state and stale state older
+  than 60 s withhold.
+- Preserve all v0.8.3 formulas, qualification symbols, unknown reactive-power
+  direction, direct reported PCC voltage precedence, energy eligibility,
+  retention, acquisition plans/cadence and schema v8. Calculation version is
+  `ari-sofar-calculations/0.8.3.1`; no device-specific exception is added.
+- Extend topology provenance with state source measurement/block/cycle IDs,
+  exact observation timestamp, `state_relation` (`same_cycle` or
+  `prior_observation`), `state_age_seconds` and `max_state_age_seconds`.
+- Expose actual withholding reasons for unavailable reconstructed PCC channels
+  as structured `withheld_reason`/`withheld_category`/`withheld_detail`,
+  missing/unsupported/invalid source lists and topology applicability, shown in
+  live tooltips and technical disclosures. Categories distinguish missing
+  inputs, unsupported/invalid/mismatched sources, topology restrictions and
+  stale state; unavailable values keep ordinary `—` presentation with no
+  dominant warnings or orange diagnostic bars.
+- Verify both installation profiles, continuous reconstruction between valid
+  state observations, stale/incompatible/future-state withholding, historical
+  provenance, live tables, Measurement History, Focus Mode, sample inspector
+  and calculated exports.
+
+
 ## 0.8.3 — Experimental electrical quantity reconstruction
 - Add additive backend-calculation layers for an explicitly experimental
   sinusoidal reactive-power magnitude on inverter phases:

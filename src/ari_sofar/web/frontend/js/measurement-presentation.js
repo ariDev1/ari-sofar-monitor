@@ -201,6 +201,30 @@ export function sourceQualificationText(measurement) {
   }).join("; ");
 }
 
+const WITHHELD_CATEGORY_TEXT = Object.freeze({
+  missing_input: "missing required input data",
+  unsupported_source: "unsupported source evidence",
+  invalid_source: "invalid or non-finite source evidence",
+  source_mismatch: "source measurements are not co-located in one recorded block",
+  direct_voltage_precedence: "direct PCC voltage precedence",
+  topology_restriction: "topology applicability restriction",
+  stale_state: "stale operating-state information",
+});
+
+export function withheldReasonText(measurement) {
+  if (!measurement || typeof measurement !== "object") return null;
+  const reason = measurement.withheld_reason || measurement.derivation?.withheld_reason;
+  const detail = measurement.withheld_detail || measurement.derivation?.withheld_detail;
+  const category = measurement.withheld_category || measurement.derivation?.withheld_category;
+  if (!reason && !detail && !category) return null;
+  const label = category ? (WITHHELD_CATEGORY_TEXT[category] || category) : null;
+  return [
+    label,
+    detail || reason,
+    reason && detail && reason !== detail ? `reason ${reason}` : null,
+  ].filter(Boolean).join(" · ");
+}
+
 export function calculationEligibility(measurement) {
   if (!measurement || typeof measurement !== "object") return null;
   if (measurement.calculation_eligibility)
@@ -309,6 +333,8 @@ export function measurementIndicator(measurement, options = {}) {
     if (estimated) lines.push(
       "Qualification: estimated quantity relying on an explicit assumption");
   }
+  const withheld = withheldReasonText(measurement);
+  if (withheld) lines.push(`Withheld reason: ${withheld}`);
   if (quantity) lines.push(`Calculation quantity: ${quantity}`);
   if (formula) lines.push(`Calculation formula: ${formula}`);
   if (location) lines.push(`Calculation location: ${location}`);
@@ -321,12 +347,22 @@ export function measurementIndicator(measurement, options = {}) {
   if (estimationStatus && estimationStatus !== "not_estimated")
     lines.push(`Estimate status: ${estimationStatus}`);
   if (topology && typeof topology === "object") {
-    const status = topology.applicable === false ? "not applicable" :
-      (topology.reason || "applicable");
-    lines.push(`Topology applicability: ${status}` +
-      (topology.operating_state != null ?
-        ` (operating state ${topology.operating_state})` : "") +
-      (topology.note ? `; ${topology.note}` : ""));
+    const status = topology.applicable === false ?
+      `not applicable (${topology.reason || "restricted"})` :
+      `applicable (${topology.reason || "applicable"})`;
+    const topologyDetails = [
+      status,
+      topology.operating_state != null ? `operating state ${topology.operating_state}` : null,
+      (topology.state_observed_at || topology.response_received_at) ?
+        `state observed ${topology.state_observed_at || topology.response_received_at}` : null,
+      topology.state_age_seconds != null ?
+        `state age ${Number(topology.state_age_seconds).toFixed(3)} s` : null,
+      topology.max_state_age_seconds != null ?
+        `max age ${topology.max_state_age_seconds} s` : null,
+      topology.state_relation ? `relation ${topology.state_relation}` : null,
+      topology.note ? topology.note : null,
+    ].filter(Boolean);
+    lines.push(`Topology applicability: ${topologyDetails.join("; ")}`);
   }
   if (version) lines.push(`Calculation version: ${version}`);
   const eligibilityLabel = eligibility ?
@@ -353,7 +389,7 @@ export function measurementIndicator(measurement, options = {}) {
     qualification, origin, originLabel, symbols,
     formula, assumption, sourceLocation, location, quantity, version,
     estimateStatus: estimationStatus, sourceQualification, topology,
-    eligibility, eligibilityLabel, sources, sourceText,
+    eligibility, eligibilityLabel, sources, sourceText, withheld,
     description, accessibleLabel,
   };
 }
