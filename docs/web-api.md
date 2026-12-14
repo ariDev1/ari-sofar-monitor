@@ -21,7 +21,8 @@ The aiohttp service listens on `127.0.0.1:8788` by default. All response evidenc
 | `/api/v1/devices/{device_id}/cycles/{cycle_id}` | One device's cycle, blocks, decoded rows and the same mask-annotated derived quantities as `latest` |
 | `/api/v1/devices/{device_id}/raw?cycle_id=...&block=all\|ac\|pv\|battery` | All original received words (including unmapped and malformed-length responses); by default latest completed cycle |
 | `/api/v1/devices/{device_id}/catalogue` | Assigned compatible versioned register definitions, read-only |
-| `/api/v1/devices/{device_id}/diagnostics` | Latest cycle, last success and failure independently; recent 120-block diagnostics window |
+| `/api/v1/devices/{device_id}/diagnostics` | Latest cycle, last success and failure independently; recent 120-block diagnostics window; authoritative acquisition requested/actual state |
+| `/api/v1/devices/{device_id}/acquisition` | GET requested/actual acquisition state, transition error and in-flight count; PUT JSON `{"action":"pause"\|"resume"}` for local monitoring only |
 | `/api/v1/devices/{device_id}/extended-diagnostics` | Latest persisted snapshot for each opt-in diagnostic plan: raw words, block outcomes, per-field offsets/scales/units/source, fault map version/active/unknown bits, staleness, and a separate versioned 0x0667 signed battery-power candidate. Read-only; no request |
 | `/api/v1/devices/{device_id}/derived` | Separate backend-calculated quantities from latest completed cycle |
 | `/api/v1/devices/{device_id}/energy?channel=...&start=...&end=...` | One reported active-power channel: signed E+/E−/net, requested start/end, first/last sample, covered/requested seconds, excluded leading/trailing/internal/failure intervals; zero coverage returns null energies |

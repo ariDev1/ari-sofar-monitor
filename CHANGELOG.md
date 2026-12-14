@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.7.8 — Individual device acquisition control
+- Add per-device Pause/Resume with an atomic scheduling/request gate. A paused
+  device receives zero new essential, metadata, diagnostic, BMS, capability,
+  fault or reconnection requests, releases its socket and waits on an event.
+- Preserve outstanding transactions to completion, commit completed evidence,
+  finish interrupted auxiliary snapshots, and report Paused only when quiescent.
+- Add an authoritative requested/actual state model (`online`, `pausing`,
+  `paused`, `resuming`, `offline`) and a compact device-header control with
+  transition states, pause note, frozen bars and last-measurement presentation.
+- Persist requested state per stable device ID in an atomic
+  `config.toml.acquisition-state.json` sidecar, separate from retention
+  settings; missing devices default to enabled. Failed writes are reported and
+  malformed state prevents silent resumption.
+- Add GET/PUT acquisition endpoints with existing origin/authentication
+  protections; no register writes, control actions, shell or SQL.
+- Preserve genuine recording gaps, existing history/trend/energy gap semantics,
+  retention for paused devices and the v0.7.7 performance safeguards.
+- Add backend and browser tests for request silence, startup pause, in-flight
+  completion, independent devices, persistence, idempotency, recording gaps,
+  second-client consistency and invalid operations.
+
 ## 0.7.7 — Performance and resource optimization
 - Profile the synthetic two-device service and the 3.4 GB operational database;
   identify the failure-marker history query as the dominant backend cost.
