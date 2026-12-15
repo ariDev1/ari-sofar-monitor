@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.9.0 — ARI Emonio Viewer theme system
+- Transfer the complete ARI Emonio Viewer v0.4.32 (testing) theme system:
+  Dark, Light and Instrument themes with exact reference token values for
+  surfaces, borders, text, semantic states, plots, phases, tones, trace/density
+  and panel aliases in `css/base.css`.
+- Add the half-filled-circle theme toggle in the status header. It cycles
+  Dark → Light → Instrument with the reference accessible label/tooltip
+  experience and immediate updates without reload.
+- Persist the selected theme locally under `ari-sofar-viewer-theme`; restore it
+  on reopen and fall back to Dark for missing, corrupt, invalid or unavailable
+  storage.
+- Prevent theme flashing with the synchronous external
+  `/static/js/theme-init.js` loaded before stylesheets; no inline script is
+  introduced, preserving the existing CSP.
+- Keep SOFAR's established electrical colour authorities in every theme:
+  quantity identity, active-power arithmetic sign, phase/channel identity and
+  operational status. Instrument preserves the accepted palette; Dark and Light
+  provide reference-matched equivalents with contrast checks. No SOFAR
+  component uses the reference `--phase-a/b/c/t` tokens; no pink phase
+  presentation is introduced.
+- Resolve inline SVG history/quadrant colours from the active tokens and redraw
+  immediately on theme change; shell, drawers, tooltips, diagnostics, raw
+  tables, buttons, measurement bars and charts inherit active CSS variables.
+- Consolidate overlay shadows and warning-soft backgrounds into tokens; remove
+  conflicting hardcoded presentation colours.
+- Presentation only: no change to acquisition, SOLARMAN/Modbus communication,
+  calculations, sign conventions, measurement interpretation, configuration,
+  historical acquisition, polling, diagnostics, schema or physical requests.
+- Add theme browser acceptance for exact reference palettes, availability,
+  cycling, persistence, no-flash initialization, component adaptation, contrast
+  and responsive layouts. Existing Instrument visual baselines explicitly
+  select Instrument. See [theme system](docs/v0.9.0-theme-system.md).
+
 ## 0.8.3.1 — PCC reconstruction availability correction
 - Correct the experimental PCC phase reconstruction gate. v0.8.3 required
   `inverter_operating_state` in the same recorded cycle as the AC block, which

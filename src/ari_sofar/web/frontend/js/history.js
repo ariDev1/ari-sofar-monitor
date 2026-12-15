@@ -3,7 +3,7 @@ import {series as querySeries, sample as querySample, cycle as queryCycle,
   extendedDiagnostics as queryExtendedDiagnostics} from "./api.js";
 import {formatValue} from "./formatting.js";
 import {powerSignClass} from "./color-semantics.js";
-import {COLORS, FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
+import {FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
   isCounterGroup, diagnosticField, seriesColor, fieldLabel,
   isCalculatedHistoryChannel, isEstimatedHistoryChannel} from "./history-config.js";
 import {isPanelCollapsed, isPanelContentHidden, isPanelFocused,
@@ -80,7 +80,7 @@ function renderEnergy(results) {
     const tr = document.createElement("tr");
     const name = document.createElement("td");
     name.className = "energy-phase";
-    name.style.color = COLORS[phase];
+    name.style.color = `var(--phase-${phase})`;
     name.textContent = state.group === "pv" ? {l1: "PV1", l2: "PV2", total: "Total"}[phase] :
       state.group === "battery" ? "Battery" :
       state.group === "internal" ? "Internal" :
@@ -996,7 +996,7 @@ export async function select(item, pin = true) {
       // other quantities keep their channel identity in the inspector.
       const signClass = state.field === "P" && value ? powerSignClass(value.value) : "";
       add(phaseName(phase), value ? `${formatValue(value.value, channel, value.unit)} ${value.unit}` : "—",
-        signClass ? undefined : COLORS[phase], signClass, value);
+        signClass ? undefined : `var(--phase-${phase})`, signClass, value);
     }
   }
   const measurementPoint = state.group === "battery" ? "Battery (inverter-reported)" :

@@ -54,6 +54,8 @@ def read_cell(page, channel):
 
 
 def open_history(page, service):
+    page.add_init_script(
+        "try{localStorage.setItem('ari-sofar-viewer-theme', 'instrument')}catch(e){}")
     page.goto(service["url"])
     page.locator("#device-select option").first.wait_for(state="attached",
                                                          timeout=20000)
@@ -227,6 +229,8 @@ def test_diagnostic_color_restoration_and_warning_independence(diagnostic_servic
     with playwright.sync_playwright() as tool:
         browser = tool.chromium.launch()
         page = browser.new_page(viewport={"width": 1920, "height": 1080})
+        page.add_init_script(
+            "try{localStorage.setItem('ari-sofar-viewer-theme', 'instrument')}catch(e){}")
         page.goto(url)
         page.locator("#device-select").select_option(device_id)
         page.locator("#footer-cycle").get_by_text("SYNTHETIC LABOR").wait_for(timeout=8000)

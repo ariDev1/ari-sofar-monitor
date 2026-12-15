@@ -1059,6 +1059,8 @@ def test_history_l3_negative_visible_without_changing_evidence(browser_service):
     with playwright.sync_playwright() as tool:
         browser = tool.chromium.launch()
         page = browser.new_page(viewport={"width": 1366, "height": 768})
+        page.add_init_script(
+            "try{localStorage.setItem('ari-sofar-viewer-theme', 'instrument')}catch(e){}")
         page.goto(browser_service)
         page.locator("#history-count").get_by_text("8", exact=True).wait_for()
         values = page.evaluate("""async () => {

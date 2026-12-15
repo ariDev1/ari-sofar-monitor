@@ -2,7 +2,8 @@ import {version, registry, latest, diagnostic, catalogue,
   acquisitionState, setAcquisition} from "./api.js";
 import {renderMeasurements, setAcBarsPaused, setAcWorkspaceSuppressed} from "./measurements.js";
 import {renderQuadrant, quadrantSummary, setupQuadrantResize} from "./quadrant.js";
-import {refreshHistory, resetHistory, setupHistory, state as historyState} from "./history.js";
+import {renderPlot, refreshHistory, resetHistory, setupHistory, state as historyState} from "./history.js";
+import {initializeThemeToggle, onThemeChange} from "./theme.js";
 import {setupDrawers, updateContext, setDeviceNames} from "./drawers.js";
 import {setupStorage} from "./storage.js";
 import {refreshMeterSummary} from "./meter.js";
@@ -336,6 +337,7 @@ function showError(error) {
   console.error(error);
 }
 async function init() {
+  initializeThemeToggle();
   setupMeasurementPresentation();
   setupWorkspace();
   setupDrawers();
@@ -343,6 +345,14 @@ async function init() {
   setupHistory();
   setupInternal();
   setupQuadrantResize();
+  // SVG presentation attributes are resolved from the theme tokens at draw
+  // time, so redraw charts immediately on a theme change without any fetch.
+  onThemeChange(() => {
+    if (!isPanelContentHidden("quadrant")) renderQuadrant(snapshot);
+    if (snapshot) updateSummaries({snapshot, status: lastStatus,
+      quadrant: quadrantSummary(snapshot)});
+    if (historyState.deviceId) renderPlot();
+  });
   onPanelExpanded("quadrant", () => {
     renderQuadrant(snapshot);
     updateSummaries({snapshot, status: lastStatus, quadrant: quadrantSummary(snapshot)});

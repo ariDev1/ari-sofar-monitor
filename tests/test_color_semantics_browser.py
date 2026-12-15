@@ -153,14 +153,18 @@ def test_quantity_bar_colours_are_identical_across_measurement_locations(
         assert tokens["--power-negative"] == "#2bff88"
         for phase, value in PHASE.items():
             assert tokens[f"--phase-{phase}"] == value
-        for removed in ("--phase-a", "--phase-b", "--phase-c", "--phase-t"):
-            assert tokens[removed] == "", (removed, tokens[removed])
-        stylesheet_text = page.evaluate("""() => [...document.styleSheets]
-          .flatMap(sheet => { try { return [...sheet.cssRules]
-            .map(rule => rule.cssText); } catch (error) { return []; } })
-          .join(' ').toLowerCase()""")
-        for pink in ("ff8bd1", "255, 139, 209", "255,139,209"):
-            assert pink not in stylesheet_text, pink
+        # Emonio's reference --phase-a/b/c/t tokens are present for the full
+        # transferred theme system, but SOFAR components use --phase-l1/l2/l3/
+        # total exclusively; no SOFAR phase rendering uses pink.
+        assert tokens["--phase-t"] == "#7cff6b"
+        pink = {"rgb(255, 139, 209)", "rgb(255, 79, 216)"}
+        rendered = page.evaluate("""() => [
+          ...document.querySelectorAll('.ac-table thead th[data-phase]'),
+          ...document.querySelectorAll('.history-legend span'),
+          ...document.querySelectorAll('#pq-plot .vector-endpoint'),
+        ].map(node => getComputedStyle(node).color + '|' +
+          getComputedStyle(node).fill)""")
+        assert all(not any(p in value for p in pink) for value in rendered), rendered
         page.close()
         browser.close()
 

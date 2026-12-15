@@ -1,7 +1,171 @@
 :root {
   color-scheme: dark;
-  /* Palette and type scale aligned with ARI Emonio Viewer v0.4.31
-     (Instrument theme). SOFAR keeps its own phase identity colours. */
+  /* ARI Emonio Viewer v0.4.32 theme tokens · Dark (default). */
+  --bg: #0c1014;
+  --surface: #121820;
+  --surface-2: #171f29;
+  --border: #2b3745;
+  --border-strong: #44566a;
+  --text: #edf3f8;
+  --muted: #92a2b2;
+  --accent: #70d7ff;
+  --good: #76e2a0;
+  --warning: #ffd166;
+  --danger: #ff7d7d;
+  --inset: #0e141b;
+  --plot-grid: #2a3744;
+  --plot-grid-minor: #1a2a35;
+  --plot-axis: #60758a;
+  --plot-zero: #7b91a5;
+  --phase-a: #70d7ff;
+  --phase-b: #76e2a0;
+  --phase-c: #ffd166;
+  --phase-t: #ff8bd1;
+  --plot-p: #ffb454;
+  --plot-q: #4fd1c5;
+  --plot-angle: #c6a0ff;
+  --accent-soft: rgba(112, 215, 255, 0.08);
+  --accent-soft-2: rgba(80, 183, 219, 0.1);
+  --danger-soft: rgba(174, 70, 70, 0.08);
+  --row-divider: rgba(68, 86, 106, 0.28);
+  --grid-gap: rgba(43, 55, 69, 0.6);
+  --legend-bg: rgba(8, 16, 23, 0.9);
+  --legend-border: rgba(96, 117, 138, 0.55);
+  --plot-frame: rgba(113, 151, 180, 0.04);
+  --density-cell-stroke: rgba(237, 243, 248, 0.28);
+  --trace-u-label: #9dcde2;
+  --trace-i-label: #c7b783;
+  --scope-ok-border: #4cbf8a;
+  --scope-ok-text: #79e5ad;
+  --scope-hold-border: #b99a45;
+  --scope-hold-text: #e2c361;
+  --scope-connect-border: #4f9fcb;
+  --warn-tone-border: #d6a950;
+  --warn-tone-text: #edc778;
+  --warn-tone-bg: rgba(214, 169, 80, 0.09);
+  --drawer-shadow: -8px 0 24px rgba(0, 0, 0, 0.35);
+  --line: #313845;
+  --panel: #11151b;
+  --panel-raised: #171c24;
+  --input: #0d1117;
+  --ok: #86d98b;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+
+  /* SOFAR semantic extensions · Dark. Same electrical meaning across themes. */
+  --warn-soft: var(--warn-tone-bg);
+  --overlay-shadow: 0 8px 20px rgba(0, 0, 0, 0.6);
+  --quantity-voltage: #55c7f3;
+  --quantity-current: #42d6b0;
+  --quantity-reactive: #9d94e8;
+  --quantity-apparent: #8ba5c5;
+  --quantity-nonactive: #829b9a;
+  --quantity-pf: #b2c7b9;
+  --quantity-frequency: #c8d9e5;
+  --quantity-soc: #42b8a0;
+  --quantity-zero: var(--muted);
+  --power-positive: var(--danger);
+  --power-negative: var(--good);
+  --phase-l1: #70d7ff;
+  --phase-l2: #76e2a0;
+  --phase-l3: #ffd166;
+  --phase-total: #edf3f8;
+
+  /* SOFAR typography scale and geometry. */
+  --text-app: 1rem;
+  --text-title: 0.82rem;
+  --text-value: 0.82rem;
+  --text-label: 0.58rem;
+  --text-unit: 0.56rem;
+  --text-status-label: 0.54rem;
+  --text-status: 0.68rem;
+  --text-control: 0.62rem;
+  --text-meta: 0.56rem;
+  --letter-label: 0.08em;
+  --weight-value: 700;
+  --weight-title: 700;
+  --radius-panel: 3px;
+  --radius-control: 2px;
+  --panel-header-height: 29px;
+  --row-height: 20px;
+  --panel-gap: 6px;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  /* ARI Emonio Viewer v0.4.32 theme tokens · Light. */
+  --bg: #e9edf1;
+  --surface: #ffffff;
+  --surface-2: #f1f5f8;
+  --border: #c9d4de;
+  --border-strong: #93a7b9;
+  --text: #16202a;
+  --muted: #4f6174;
+  --accent: #0069a8;
+  --good: #1c7a44;
+  --warning: #8a5a00;
+  --danger: #bc3030;
+  --inset: #e6ebf0;
+  --plot-grid: #c2ced8;
+  --plot-grid-minor: #d3dce2;
+  --plot-axis: #75889b;
+  --plot-zero: #4c6072;
+  --phase-a: #0069a8;
+  --phase-b: #1c7a44;
+  --phase-c: #8f6600;
+  --phase-t: #ad1f76;
+  --plot-p: #a85a00;
+  --plot-q: #00776a;
+  --plot-angle: #673ab0;
+  --accent-soft: rgba(0, 105, 168, 0.1);
+  --accent-soft-2: rgba(0, 105, 168, 0.12);
+  --danger-soft: rgba(188, 48, 48, 0.08);
+  --row-divider: rgba(90, 112, 132, 0.4);
+  --grid-gap: rgba(140, 162, 180, 0.65);
+  --legend-bg: rgba(255, 255, 255, 0.93);
+  --legend-border: rgba(110, 132, 152, 0.6);
+  --plot-frame: rgba(60, 90, 110, 0.08);
+  --density-cell-stroke: rgba(22, 32, 42, 0.4);
+  --trace-u-label: #0069a8;
+  --trace-i-label: #7a5f00;
+  --scope-ok-border: #1c7a44;
+  --scope-ok-text: #1c7a44;
+  --scope-hold-border: #8f6600;
+  --scope-hold-text: #7a5200;
+  --scope-connect-border: #0069a8;
+  --warn-tone-border: #a37c14;
+  --warn-tone-text: #6f4c00;
+  --warn-tone-bg: rgba(163, 124, 20, 0.12);
+  --drawer-shadow: -8px 0 24px rgba(40, 60, 80, 0.22);
+  --line: #c9d4de;
+  --panel: #ffffff;
+  --panel-raised: #f1f5f8;
+  --input: #ffffff;
+  --ok: #1c7a44;
+
+  /* SOFAR semantic extensions · Light (contrast-preserving equivalents). */
+  --warn-soft: var(--warn-tone-bg);
+  --overlay-shadow: 0 8px 18px rgba(40, 60, 80, 0.22);
+  --quantity-voltage: #0069a8;
+  --quantity-current: #00776a;
+  --quantity-reactive: #673ab0;
+  --quantity-apparent: #4c6072;
+  --quantity-nonactive: #4f6174;
+  --quantity-pf: #3f604f;
+  --quantity-frequency: #3f5568;
+  --quantity-soc: #1c7a44;
+  --quantity-zero: var(--muted);
+  --power-positive: var(--danger);
+  --power-negative: var(--good);
+  --phase-l1: #0069a8;
+  --phase-l2: #1c7a44;
+  --phase-l3: #8f6600;
+  --phase-total: #16202a;
+}
+
+:root[data-theme="instrument"] {
+  color-scheme: dark;
+  /* ARI Emonio Viewer v0.4.32 theme tokens · Instrument. */
   --bg: #05080a;
   --surface: #090e12;
   --surface-2: #0d1319;
@@ -18,17 +182,42 @@
   --plot-grid-minor: #0d241d;
   --plot-axis: #2e6b57;
   --plot-zero: #4da37f;
+  --phase-a: #ffe600;
+  --phase-b: #00d5ff;
+  --phase-c: #ff4fd8;
+  --phase-t: #7cff6b;
+  --plot-p: #ffb000;
+  --plot-q: #00d5ff;
+  --plot-angle: #c792ff;
+  --accent-soft: rgba(53, 224, 255, 0.1);
+  --accent-soft-2: rgba(53, 224, 255, 0.14);
+  --danger-soft: rgba(255, 83, 72, 0.1);
   --row-divider: rgba(63, 107, 88, 0.35);
   --grid-gap: rgba(46, 90, 72, 0.6);
   --legend-bg: rgba(4, 8, 7, 0.92);
   --legend-border: rgba(63, 107, 88, 0.6);
   --plot-frame: rgba(43, 255, 136, 0.06);
-  --accent-soft: rgba(53, 224, 255, 0.1);
-  --accent-soft-2: rgba(53, 224, 255, 0.14);
-  --danger-soft: rgba(255, 83, 72, 0.1);
-  --warn-soft: rgba(255, 176, 0, 0.1);
+  --density-cell-stroke: rgba(217, 255, 230, 0.3);
+  --trace-u-label: #8fe6ff;
+  --trace-i-label: #ffd97a;
+  --scope-ok-border: #2bff88;
+  --scope-ok-text: #2bff88;
+  --scope-hold-border: #ffb000;
+  --scope-hold-text: #ffb000;
+  --scope-connect-border: #35e0ff;
+  --warn-tone-border: #b98a1e;
+  --warn-tone-text: #ffb000;
+  --warn-tone-bg: rgba(255, 176, 0, 0.1);
   --drawer-shadow: -8px 0 24px rgba(0, 0, 0, 0.6);
-  /* Electrical quantity identity (bar primary colour). */
+  --line: #234034;
+  --panel: #090e12;
+  --panel-raised: #0d1319;
+  --input: #060b0e;
+  --ok: #2bff88;
+
+  /* SOFAR semantic extensions · Instrument (established approved palette). */
+  --warn-soft: var(--warn-tone-bg);
+  --overlay-shadow: 0 8px 20px rgba(0, 0, 0, 0.6);
   --quantity-voltage: #55c7f3;
   --quantity-current: #42d6b0;
   --quantity-reactive: #9d94e8;
@@ -37,37 +226,15 @@
   --quantity-pf: #b2c7b9;
   --quantity-frequency: #c8d9e5;
   --quantity-soc: #42b8a0;
-  --quantity-zero: #6b8a7a;
-  /* Active-power arithmetic sign (presentation only). */
-  --power-positive: #ff5348;
-  --power-negative: #2bff88;
-  /* Phase/channel identity (headings, selectors, history series). */
+  --quantity-zero: var(--muted);
+  --power-positive: var(--danger);
+  --power-negative: var(--good);
   --phase-l1: #35e0ff;
   --phase-l2: #6dd69c;
   --phase-l3: #ebc65b;
   --phase-total: #e2e8f0;
-  /* Typography scale measured from the Emonio reference. */
-  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-  --sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --text-app: 1rem;
-  --text-title: 0.82rem;
-  --text-value: 0.82rem;
-  --text-label: 0.58rem;
-  --text-unit: 0.56rem;
-  --text-status-label: 0.54rem;
-  --text-status: 0.68rem;
-  --text-control: 0.62rem;
-  --text-meta: 0.56rem;
-  --letter-label: 0.08em;
-  --weight-value: 700;
-  --weight-title: 700;
-  /* Geometry aligned with the same reference. */
-  --radius-panel: 3px;
-  --radius-control: 2px;
-  --panel-header-height: 29px;
-  --row-height: 20px;
-  --panel-gap: 6px;
 }
+
 * { box-sizing: border-box; }
 html { min-width: 320px; background: var(--bg); }
 body { margin: 0; color: var(--text); background: var(--bg); font-family: var(--sans); font-size: 16px; line-height: normal; }

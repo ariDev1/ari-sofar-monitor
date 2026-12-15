@@ -87,7 +87,13 @@ def workspace_service(tmp_path):
     loop.close()
 
 
-def open_viewer(page, service):
+def open_viewer(page, service, theme="instrument"):
+    # Existing visual acceptance baselines assert the established Instrument
+    # palette; theme acceptance passes an explicit theme (None = default).
+    if theme is not None:
+        page.add_init_script(
+            "try{localStorage.setItem('ari-sofar-viewer-theme', %s)}catch(e){}"
+            % json.dumps(theme))
     page.goto(service["url"])
     page.locator("#device-select option").nth(1).wait_for(state="attached", timeout=20000)
     page.locator("#footer-cycle").get_by_text("Received", exact=False).wait_for(

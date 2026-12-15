@@ -239,7 +239,7 @@
   border-radius: var(--radius-panel);
   background: var(--surface-2);
   color: var(--text);
-  box-shadow: 0 8px 18px #0009;
+  box-shadow: var(--overlay-shadow);
   font: .58rem/1.5 var(--mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;

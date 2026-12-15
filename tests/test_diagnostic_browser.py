@@ -105,6 +105,8 @@ def test_browser_diagnostic_labor_phase_power(diagnostic_service):
     with playwright.sync_playwright() as tool:
         browser = tool.chromium.launch()
         page = browser.new_page(viewport={"width": 1920, "height": 1080})
+        page.add_init_script(
+            "try{localStorage.setItem('ari-sofar-viewer-theme', 'instrument')}catch(e){}")
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(url)

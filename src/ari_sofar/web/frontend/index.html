@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ARI SOFAR Monitor · Electrical monitoring</title>
   <link rel="icon" href="data:,">
+  <script src="/static/js/theme-init.js"></script>
   <link rel="stylesheet" href="/static/css/base.css">
   <link rel="stylesheet" href="/static/css/layout.css">
   <link rel="stylesheet" href="/static/css/measurements.css">
@@ -39,6 +40,12 @@
       <button type="button" class="utility-button" data-open="settings" title="Measurement storage and stored settings snapshots; opening this view does not read the device"><small>Settings</small><strong id="settings-summary">Storage &amp; snapshots</strong></button>
       <button type="button" class="utility-button" data-open="energy-counters" title="Stored counter readings, not power integration"><small>Energy counters</small><strong>Stored readings</strong></button>
       <button type="button" class="utility-button" data-open="meter" title="Independent CHINT DTSU666 passive observations; no meter interface is opened by the browser or service"><small>CHINT meter</small><strong id="meter-summary">Checking…</strong></button>
+      <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Theme: DARK. Switch to LIGHT" title="Theme: DARK · Next: LIGHT">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" aria-hidden="true" focusable="false">
+          <circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.7"/>
+          <path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor"/>
+        </svg>
+      </button>
     </nav>
   </header>
   <section class="device-strip">
