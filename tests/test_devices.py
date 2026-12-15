@@ -28,6 +28,8 @@ def test_invalid_state_schedule_configuration_is_rejected(tmp_path, extra):
     source = (Path(__file__).parents[1] / "config.example.toml").read_text()
     source = source.replace("poll_interval = 1.0",
                             "poll_interval = 1.0\n" + extra)
+    source = source.replace(
+        'database = "ari-sofar.sqlite"', f'database = "{tmp_path / "evidence.sqlite"}"')
     config = tmp_path / "invalid-state.toml"
     config.write_text(source)
     settings = load_settings(config)
@@ -40,6 +42,8 @@ def test_valid_state_schedule_configuration_is_accepted(tmp_path):
     source = source.replace(
         "poll_interval = 1.0",
         "poll_interval = 1.0\nstate_policy = \"fixed_interval\"\nstate_interval_s = 2.0")
+    source = source.replace(
+        'database = "ari-sofar.sqlite"', f'database = "{tmp_path / "evidence.sqlite"}"')
     config = tmp_path / "valid-state.toml"
     config.write_text(source)
     settings = load_settings(config)
@@ -53,6 +57,8 @@ def test_duplicate_configured_endpoint_is_rejected(tmp_path):
     # Give both configured entries a real endpoint rather than the placeholder.
     source = source.replace('address = "SET_LOCALLY"', 'address = "192.0.2.10"').replace(
         'enabled = false', 'enabled = true')
+    source = source.replace(
+        'database = "ari-sofar.sqlite"', f'database = "{tmp_path / "evidence.sqlite"}"')
     config = tmp_path / "duplicate.toml"
     config.write_text(source)
     settings = load_settings(config)

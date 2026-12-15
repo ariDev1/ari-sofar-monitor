@@ -843,17 +843,26 @@ export function renderMeasurements(snapshot, device = null, status = null) {
   for (const [name, measurement] of map) {
     const sameBlock = support?.available && support.block_id === measurement.block_id;
     const declared = sameBlock ? support.registers?.find(r => r.measurement_id === name) : null;
-    if (declared || name.includes("_reactive_power_") ||
-        name.includes("apparent_power_total_reported") || name.includes("power_factor")) {
-      const diagnostic = Boolean(declared && !declared.supported &&
-        /^inverter_active_power_l[123]$/.test(name));
-      map.set(name, {...measurement, capability_status: declared ?
-        (declared.supported ? "supported" : "unsupported") : "unknown",
-        capability_word: declared?.raw_word ?? null,
-        diagnostic_display: diagnostic,
-        diagnostic_reason: diagnostic ?
-          "mask_unsupported_phase_active_power; diagnostic arithmetic only" : null});
-    }
+    const backendStatus = measurement.capability_status;
+    // Backend annotations are authoritative. Keep the current response's
+    // own mask overlay (and the legacy fallback for older payloads) aligned so
+    // the same stored row is never interpreted differently in presentation.
+    if (!declared && backendStatus === undefined &&
+        !name.includes("_reactive_power_") &&
+        !name.includes("apparent_power_total_reported") &&
+        !name.includes("power_factor")) continue;
+    const status = declared
+      ? (declared.supported ? "supported" : "unsupported")
+      : (backendStatus ?? "unknown");
+    const legacyDiagnostic = Boolean(declared && !declared.supported &&
+      /^inverter_active_power_l[123]$/.test(name));
+    map.set(name, {...measurement,
+      capability_status: status,
+      capability_word: declared?.raw_word ?? measurement.capability_word ?? null,
+      diagnostic_display: legacyDiagnostic || Boolean(measurement.diagnostic_display),
+      diagnostic_reason: legacyDiagnostic ?
+        "mask_unsupported_phase_active_power; diagnostic arithmetic only" :
+        (measurement.diagnostic_reason ?? null)});
   }
   const deviceId = device?.id || snapshot?.device_id || null;
   const stale = Boolean(status && status.fresh === false) ||

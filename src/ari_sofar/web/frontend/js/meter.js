@@ -97,7 +97,7 @@ function statusSection(meter, latest) {
     data_bits: meter.data_bits,
     stop_bits: meter.stop_bits,
     interface: meter.interface,
-    note: meter.note,
+    notes: meter.notes ?? meter.note ?? "",
   });
   const communication = card("Passive communication diagnostics", {
     sessions_stored: data.sessions ?? diagnostics.sessions,

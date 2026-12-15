@@ -107,11 +107,11 @@ def test_pause_selected_device_is_silent_and_other_device_continues(
         first = acquisition_service["first"].id
         second = acquisition_service["second"].id
         assert wait_for(page, lambda: acquisition_service["counts"].get(first, 0) > 0)
-        assert selected_toggle(page).inner_text().strip() == "Ⅱ Pause"
+        assert selected_toggle(page).inner_text().strip() == "Pause acquisition"
         selected_toggle(page).click()
         assert selected_toggle(page).inner_text().strip() in (
-            "Requesting pause…", "Pausing…", "▶ Resume")
-        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "▶ Resume")
+            "Requesting pause…", "Pausing…", "Resume acquisition")
+        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "Resume acquisition")
         assert page.locator("#acquisition-note").is_visible()
         assert "Acquisition paused. Showing last recorded measurements." in             page.locator("#acquisition-note").inner_text()
         assert page.locator("#acquisition-state").inner_text() == "Paused"
@@ -132,7 +132,7 @@ def test_pause_selected_device_is_silent_and_other_device_continues(
         assert acquisition_service["counts"].get(second, 0) > second_before
         # Resume restores requests without a duplicate worker.
         selected_toggle(page).click()
-        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "Ⅱ Pause")
+        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "Pause acquisition")
         assert wait_for(page, lambda: acquisition_service["counts"].get(first, 0) > paused)
         assert page.locator("#acquisition-note").is_hidden()
         assert page.locator("#acquisition-state").inner_text() == "Online"
@@ -148,13 +148,13 @@ def test_pause_persists_across_reload_and_is_seen_by_a_second_client(
         page = browser.new_page(viewport={"width": 1665, "height": 895})
         open_viewer(page, acquisition_service)
         selected_toggle(page).click()
-        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "▶ Resume")
+        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "Resume acquisition")
         first = acquisition_service["first"].id
         paused = acquisition_service["counts"].get(first, 0)
         page.reload()
         open_viewer(page, acquisition_service)
         assert wait_for(page, lambda: page.locator("#acquisition-note").is_visible())
-        assert selected_toggle(page).inner_text().strip() == "▶ Resume"
+        assert selected_toggle(page).inner_text().strip() == "Resume acquisition"
         assert page.locator("#acquisition-state").inner_text() == "Paused"
         second_page = browser.new_page(viewport={"width": 1366, "height": 900})
         open_viewer(second_page, acquisition_service)
@@ -164,7 +164,7 @@ def test_pause_persists_across_reload_and_is_seen_by_a_second_client(
         assert acquisition_service["counts"].get(first, 0) == paused
         # Resume from one client is observed by the other.
         selected_toggle(page).click()
-        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "Ⅱ Pause")
+        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "Pause acquisition")
         assert wait_for(second_page, lambda: second_page.locator(
             "#acquisition-note").is_hidden(), timeout=10000)
         page.close(); second_page.close(); browser.close()
@@ -230,10 +230,10 @@ def test_pause_stays_visible_when_a_stale_measurement_refresh_finishes(
         assert wait_for(page, lambda: page.evaluate("window.__latestStarted > 0"))
         selected_toggle(page).click()
         # Polling should already show Paused; wait past the stale latest reply.
-        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "▶ Resume")
+        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "Resume acquisition")
         assert page.locator("#acquisition-note").is_visible()
         page.wait_for_timeout(3000)
-        assert selected_toggle(page).inner_text().strip() == "▶ Resume"
+        assert selected_toggle(page).inner_text().strip() == "Resume acquisition"
         assert page.locator("#acquisition-note").is_visible()
         assert page.locator("#acquisition-state").inner_text() == "Paused"
         page.close(); browser.close()
@@ -248,16 +248,16 @@ def test_pause_and_resume_work_when_all_devices_are_paused(acquisition_service):
         first = acquisition_service["first"].id
         second = acquisition_service["second"].id
         selected_toggle(page).click()
-        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "▶ Resume")
+        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "Resume acquisition")
         page.select_option("#device-select", second)
         assert wait_for(page, lambda: page.locator("#acquisition-state").inner_text() == "Online")
         selected_toggle(page).click()
-        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "▶ Resume")
+        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "Resume acquisition")
         page.select_option("#device-select", first)
         assert wait_for(page, lambda: page.locator("#acquisition-state").inner_text() == "Paused")
         # Both devices are paused; Resume the selected one without switching.
         selected_toggle(page).click()
-        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "Ⅱ Pause")
+        assert wait_for(page, lambda: selected_toggle(page).inner_text().strip() == "Pause acquisition")
         assert wait_for(page, lambda: acquisition_service["counts"].get(first, 0) > 0)
         assert page.locator("#acquisition-state").inner_text() == "Online"
         chips = page.locator(".device-chips button").all_inner_texts()
@@ -281,7 +281,7 @@ def test_failed_pause_request_does_not_claim_paused(acquisition_service):
         selected_toggle(page).click()
         page.locator("#strip-state").get_by_text(
             "Acquisition control failed", exact=False).wait_for(timeout=5000)
-        assert selected_toggle(page).inner_text().strip() == "Ⅱ Pause"
+        assert selected_toggle(page).inner_text().strip() == "Pause acquisition"
         assert page.locator("#acquisition-note").is_hidden()
         assert page.locator("#acquisition-state").inner_text() == "Online"
         page.close(); browser.close()

@@ -482,6 +482,8 @@ def test_extended_diagnostics_query_and_api_preserve_plan_provenance(tmp_path):
 
 def test_configuration_requires_a_catalogue_when_diagnostics_are_enabled(tmp_path):
     source = (ROOT / "config.example.toml").read_text()
+    source = source.replace(
+        'database = "ari-sofar.sqlite"', f'database = "{tmp_path / "evidence.sqlite"}"')
     source = source.replace('id = "inverter_home"',
                             'id = "inverter_home"').replace(
         "enabled = false", "enabled = false\ndiagnostics_policy = \"adaptive\"", 1)

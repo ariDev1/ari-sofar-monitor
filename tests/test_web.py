@@ -434,11 +434,14 @@ def test_oversized_history_window_pages_without_silent_sample_loss(tmp_path):
 
 def test_export_streams_original_words_and_signed_values(tmp_path):
     settings, database = fixture(tmp_path)
+    now = datetime.now(timezone.utc)
+    export_start = (now - timedelta(minutes=5)).isoformat()
+    export_end = (now + timedelta(minutes=5)).isoformat()
     async def check():
         async with TestClient(TestServer(create_app(settings, {DEVICE.id: CAT, OTHER.id: CAT},
                                                database, start_workers=False))) as client:
-            params = {"device": DEVICE.id, "start": "2020-01-01T00:00:00Z",
-                      "end": "2040-01-01T00:00:00Z", "layer": "raw", "format": "jsonl"}
+            params = {"device": DEVICE.id, "start": export_start,
+                      "end": export_end, "layer": "raw", "format": "jsonl"}
             response = await client.get("/api/v1/export", params=params)
             blocks = [json.loads(line) for line in (await response.text()).splitlines()]
             assert len(blocks) == 6 and blocks[0]["raw_words"][5] == 65534
@@ -481,11 +484,14 @@ def test_web_export_keeps_malformed_received_words_and_failed_request_metadata(t
     store = Store(database)
     acquire_cycle(DEVICE, Malformed(), CAT, store)
     store.close()
+    now = datetime.now(timezone.utc)
+    export_start = (now - timedelta(minutes=5)).isoformat()
+    export_end = (now + timedelta(minutes=5)).isoformat()
     async def check():
         async with TestClient(TestServer(create_app(settings, {DEVICE.id: CAT}, database,
                                                start_workers=False))) as client:
-            params = {"device": DEVICE.id, "start": "2020-01-01T00:00:00Z",
-                      "end": "2040-01-01T00:00:00Z", "layer": "raw", "format": "jsonl"}
+            params = {"device": DEVICE.id, "start": export_start,
+                      "end": export_end, "layer": "raw", "format": "jsonl"}
             exported = [json.loads(line) for line in (await (
                 await client.get("/api/v1/export", params=params)).text()).splitlines()]
             ac = next(r for r in exported if r["block_name"] == "ac" and

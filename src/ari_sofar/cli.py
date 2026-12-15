@@ -11,13 +11,14 @@ from . import __version__
 from .acquisition import run_worker, diagnostic_session
 from .catalogue import load_catalogue
 from .decoder import decode_block
-from .devices import get_device, load_settings
+from .devices import (SUPPORTED_TRANSPORTS, get_device, load_settings,
+                      resolve_config_path)
 from .storage import Store
 from .transport.solarman_v5 import SolarmanV5Transport
 
 
 def _transport(device, socket_timeout=5):
-    if device.transport != "solarman_v5":
+    if device.transport not in SUPPORTED_TRANSPORTS:
         raise ValueError(f"Unsupported transport: {device.transport}")
     if device.address == "SET_LOCALLY":
         raise ValueError(f"Set a reachable logger address for {device.id} in your local config.toml")
@@ -26,12 +27,15 @@ def _transport(device, socket_timeout=5):
 
 
 def _load_device_catalogue(settings, device, config_path):
+    # Prefer the configuration directory for both ID-named and explicitly
+    # configured catalogue paths. The current-directory fallback preserves
+    # repository/installed-catalogue lookup without making CWD authoritative.
     candidates = [
-        Path(config_path).parent / "registers" / f"{device.catalogue}.toml",
+        resolve_config_path(config_path, Path("registers") / f"{device.catalogue}.toml"),
         Path("registers") / f"{device.catalogue}.toml",
     ]
     if settings.catalogue_path:
-        candidates.extend((Path(config_path).parent / settings.catalogue_path,
+        candidates.extend((resolve_config_path(config_path, settings.catalogue_path),
                            Path(settings.catalogue_path)))
     catalogue = None
     for path in dict.fromkeys(candidates):
@@ -150,16 +154,33 @@ def _print_cycle(device, catalogue, cycle_id, blocks, overrun, raw=False, **erro
 
 
 def _resolve_config_path(config_path, value):
-    path = Path(value)
-    return path if path.is_absolute() else Path(config_path).parent / path
+    """Resolve a configuration-owned path against the config file directory."""
+    return resolve_config_path(config_path, value)
+
+
+def _meter_registry_path(settings, args):
+    # Explicit CLI/env overrides are preserved as given (relative to CWD);
+    # configuration-owned paths are already resolved by load_settings().
+    if getattr(args, "registry", None):
+        return Path(args.registry)
+    if os.environ.get("ARI_SOFAR_METERS"):
+        return Path(os.environ["ARI_SOFAR_METERS"])
+    return Path(settings.meter_registry) if settings.meter_registry else None
+
+
+def _meter_database_path(settings, args):
+    if getattr(args, "database", None):
+        return Path(args.database)
+    if os.environ.get("ARI_SOFAR_METER_DB"):
+        return Path(os.environ["ARI_SOFAR_METER_DB"])
+    if settings.meter_database:
+        return Path(settings.meter_database)
+    return resolve_config_path(args.config, "ari-sofar-meters.sqlite")
 
 
 def _meter_registry(settings, args):
     from .chint.registry import load_meter_registry
-    configured = (getattr(args, "registry", None) or os.environ.get("ARI_SOFAR_METERS") or
-                  settings.meter_registry)
-    return load_meter_registry(_resolve_config_path(args.config, configured)
-                               if configured else None)
+    return load_meter_registry(_meter_registry_path(settings, args))
 
 
 def _meter_context(settings, args):
@@ -169,7 +190,7 @@ def _meter_context(settings, args):
     if meter is None:
         raise ValueError(f"Unknown meter {args.meter!r}")
     candidates = [
-        _resolve_config_path(args.config, f"registers/{meter.catalogue}.toml"),
+        resolve_config_path(args.config, f"registers/{meter.catalogue}.toml"),
         Path("registers") / f"{meter.catalogue}.toml",
     ]
     catalogue = None
@@ -181,9 +202,7 @@ def _meter_context(settings, args):
                 break
     if catalogue is None:
         raise ValueError(f"Meter catalogue {meter.catalogue!r} is missing")
-    database = (getattr(args, "database", None) or os.environ.get("ARI_SOFAR_METER_DB") or
-                settings.meter_database or "ari-sofar-meters.sqlite")
-    return meter, catalogue, _resolve_config_path(args.config, database)
+    return meter, catalogue, _meter_database_path(settings, args)
 
 
 def _meters_command(settings, args):
@@ -201,11 +220,7 @@ def _meters_command(settings, args):
             print("No passive CHINT meter sources configured.")
         return 0
     if args.meters_command == "status":
-        queries = MeterReadQueries(getattr(args, "database", None) or
-                                   os.environ.get("ARI_SOFAR_METER_DB") or
-                                   settings.meter_database or
-                                   _resolve_config_path(args.config,
-                                                        "ari-sofar-meters.sqlite"))
+        queries = MeterReadQueries(_meter_database_path(settings, args))
         for item in registry.meters:
             status = queries.status(item.meter_id)
             print(f"{item.meter_id}: {status['sessions']} session(s), "

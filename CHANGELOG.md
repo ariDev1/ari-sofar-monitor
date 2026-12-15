@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.9.1 — Verified Quality and Reliability Improvements
+- Resolve configuration-owned relative paths (`database`, `catalogue`,
+  `meter_database`, `meter_registry` and per-device metadata/diagnostics
+  catalogues) against the config file directory, preserve absolute/explicit
+  overrides, and diagnose legacy working-directory database conflicts without
+  moving or deleting evidence.
+- Validate device configuration conservatively at load time: supported
+  transport identifiers, strict booleans/integers/finite numbers and clear
+  per-device field errors while isolated invalid devices are skipped.
+- Centralize AC capability/diagnostic annotation on each measurement's own
+  stored response block across `latest`, `cycles`, `samples`, `history`,
+  `history/series`, derived/calculated sources and calculated exports; missing
+  or invalid mask words produce `capability_status: "unknown"`.
+- Bound HTTP export to 24 hours, validate ranges before database work, support
+  lightweight `HEAD` validation, stream through a producer thread with a
+  bounded queue/backpressure, own the read-only SQLite connection in that
+  thread, clean up on client disconnect, and cap concurrent HTTP exports at
+  four per process (429 for excess). CLI export remains unrestricted and
+  serialization remains byte-compatible.
+- Fix Raw Internal filtering (`state`, `internal_mask`, `dc_bus_voltage`),
+  stale hidden Raw content/loading/cache invalidation on device switch, and
+  meter registry `notes` mapping.
+- Clarify browser controls and statuses: separate **Pause acquisition/Resume
+  acquisition** from **Pause chart/Resume chart**, disable redundant **Return
+  to live**, preserve pinned selection when resuming the chart, stop polling
+  when no acquisition worker is running, remove duplicate initial
+  extended-diagnostics requests, add Copy/Earlier disabled states and feedback,
+  validate export form inline with server/network feedback, close obstructing
+  drawers for internal-history navigation, and clarify status/quality
+  terminology. Live chart follow is explicitly labelled as refreshing at most
+  every 10 s.
+- Document the intentional zero-RMS `non_active_power_var` contract without
+  changing calculations, signs, units, phase identities, provenance,
+  historical causality, energy integration, acquisition cadence, schema v8 or
+  register catalogues.
+- Add 28 regression tests (18 backend, 10 browser) including three-theme and
+  five-viewport coverage; final verification: 584 passed, 6 skipped, 0 failed
+  (browser subset 176 passed, 6 skipped, 0 failed). Quantitative export
+  benchmark, configuration-upgrade compatibility and documented limitations
+  are in [v0.9.1 quality and reliability](docs/v0.9.1-quality-reliability.md).
+  No new mandatory runtime dependencies.
+
 ## 0.9.0 — ARI Emonio Viewer theme system
 - Transfer the complete ARI Emonio Viewer v0.4.32 (testing) theme system:
   Dark, Light and Instrument themes with exact reference token values for

@@ -1,3 +1,9 @@
+# Configuration-owned relative paths (database, catalogue, meter files and
+# per-device metadata/diagnostics catalogues) resolve against the directory
+# containing this TOML file, not the process working directory. Absolute paths
+# are preserved as written. If a legacy working-directory-relative evidence
+# database exists at a different location, startup stops with a diagnostic and
+# never moves or copies evidence automatically.
 database = "ari-sofar.sqlite"
 catalogue = "registers/sofar_hyd_g3.toml"
 # Rolling measurement retention for new installations: 24 hours.

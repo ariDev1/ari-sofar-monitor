@@ -123,7 +123,9 @@ def non_active_power_var(voltage_v: float, current_a: float, active_power_w: flo
     No sign is assigned. The magnitude includes distortion and therefore is not
     interchangeable with a fundamental reactive-power reading. If |P| exceeds
     U*I the triangle is inconsistent; the value is withheld, not clamped.
-    Zero, missing, negative or non-finite RMS/power inputs are withheld.
+    Zero RMS is a legitimate measured zero (S=0/N=0 when P=0); negative or
+    non-finite RMS/power inputs are withheld. Strictly positive RMS is instead
+    required by ``estimated_reactive_power_var``.
     """
     if not voltage_location or voltage_location != current_location:
         raise ValueError("Voltage and current must refer to the same measurement location")

@@ -6,12 +6,91 @@ highest 16-address group (V1.22 sheet 11 ordering).
 """
 from ari_sofar.auxiliary import (mask_self_bits_set, mask_supports)
 from datetime import datetime, timezone
+import json
 
 AC_MASK_ADDRESS = 0x0480
 INTERNAL_MASK_ADDRESS = 0x06C0
 DC_BUS_ADDRESS = 0x06CC
 AC_MASK_WORDS = 4
 AC_MASK_SPAN = 64
+DIAGNOSTIC_PHASE_ACTIVE_POWER_NAMES = frozenset({
+    "inverter_active_power_l1", "inverter_active_power_l2",
+    "inverter_active_power_l3",
+})
+
+
+def _valid_mask_words(words) -> bool:
+    return (isinstance(words, (list, tuple)) and len(words) == AC_MASK_WORDS
+            and all(isinstance(word, int) and not isinstance(word, bool)
+                    and 0 <= word <= 0xFFFF for word in words))
+
+
+def ac_mask_applicable(item) -> bool:
+    """True when a measurement's register address lies in the AC mask span."""
+    address = item.get("raw_address")
+    return (isinstance(address, int) and not isinstance(address, bool)
+            and AC_MASK_ADDRESS <= address < AC_MASK_ADDRESS + AC_MASK_SPAN)
+
+
+def annotate_ac_measurements(db, items):
+    """One authoritative capability/diagnostic annotation for stored rows.
+
+    The mask always comes from the measurement's own recorded response block,
+    never from the latest cycle, another cycle or another device. Missing,
+    malformed or out-of-range mask words yield capability_status ``unknown``;
+    valid mask words yield ``supported`` or ``unsupported`` by the existing
+    address/bit rule. Only mask-unsupported phase active power retains its
+    documented diagnostic-display flag. Items are annotated in place and
+    returned for convenience.
+    """
+    applicable = [item for item in items if ac_mask_applicable(item)]
+    if not applicable:
+        return items
+    block_ids = sorted({item.get("block_id") for item in applicable
+                        if item.get("block_id") is not None})
+    blocks = {}
+    if block_ids:
+        placeholders = ",".join("?" for _ in block_ids)
+        for row in db.execute(
+                f"""SELECT block_id,start_address,raw_words_json FROM blocks
+                    WHERE block_id IN ({placeholders})""", block_ids):
+            blocks[row[0]] = {"start_address": row[1], "raw_words": row[2]}
+    for item in applicable:
+        name = item.get("name")
+        item["capability_status"] = "unknown"
+        item.pop("diagnostic_display", None)
+        item.pop("diagnostic_reason", None)
+        block = blocks.get(item.get("block_id"))
+        if not block or block["raw_words"] is None:
+            continue
+        try:
+            words = json.loads(block["raw_words"]) if isinstance(
+                block["raw_words"], str) else block["raw_words"]
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(words, list):
+            continue
+        offset = AC_MASK_ADDRESS - block["start_address"]
+        if offset < 0 or offset + AC_MASK_WORDS > len(words):
+            continue
+        mask_words = words[offset:offset + AC_MASK_WORDS]
+        if not _valid_mask_words(mask_words):
+            continue
+        try:
+            supported = mask_supports(tuple(mask_words), AC_MASK_ADDRESS,
+                                      item.get("raw_address"))
+        except (TypeError, ValueError):
+            continue
+        item["capability_status"] = "supported" if supported else "unsupported"
+        if not supported and name in DIAGNOSTIC_PHASE_ACTIVE_POWER_NAMES:
+            # Diagnostic presentation is limited to phase active power. The
+            # original mask bit remains unsupported; no reactive-power register
+            # is promoted by this path.
+            item["diagnostic_display"] = True
+            item["diagnostic_reason"] = (
+                "mask_unsupported_phase_active_power; "
+                "diagnostic arithmetic only, not independently validated")
+    return items
 
 STATE_INTERPRETATIONS = {
     2: "grid-connected (documented for the applicable G3 register map)",
@@ -43,7 +122,16 @@ def ac_capability(block, definitions):
         return {"available": False, "reason": "mask_words_not_in_block",
                 "block_start": base, "block_count": len(raw)}
     offset = AC_MASK_ADDRESS - base
-    words = tuple(raw[offset:offset + AC_MASK_WORDS])
+    mask_words = raw[offset:offset + AC_MASK_WORDS]
+    if not _valid_mask_words(mask_words):
+        return {"available": False, "reason": "invalid_mask_words",
+                "mask_address": AC_MASK_ADDRESS,
+                "raw_words": list(mask_words),
+                "block_id": block.get("block_id"),
+                "response_received_at": block.get("response_received_at"),
+                "catalogue_id": block.get("catalogue_id"),
+                "catalogue_version": block.get("catalogue_version")}
+    words = tuple(mask_words)
     registers = []
     for definition in definitions:
         if AC_MASK_ADDRESS <= definition.address < AC_MASK_ADDRESS + AC_MASK_SPAN:

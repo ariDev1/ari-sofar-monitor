@@ -124,6 +124,15 @@ function notifyExpanded(id) {
     try { handler(); } catch (error) { console.error("panel expand handler", error); }
   }
 }
+export function revealPanel(id) {
+  if (!PANEL_IDS.includes(id)) return;
+  if (focusedPanel) {
+    if (focusedPanel !== id) enterFocusMode(id);
+    return;
+  }
+  if (isPanelCollapsed(id))
+    setPanelCollapsed(id, false, {persist: true, notify: true});
+}
 export function setPanelCollapsed(id, value, {persist = true, notify = true} = {}) {
   if (!PANEL_IDS.includes(id)) return;
   readPreferences();

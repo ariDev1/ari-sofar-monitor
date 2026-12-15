@@ -258,3 +258,12 @@
     height: auto;
   }
 }
+.action-feedback { color: var(--muted); font: .56rem/1.4 var(--mono); }
+.action-feedback:empty { display: none; }
+.export-status { min-height: 1.2em; margin: 0; color: var(--muted); font: .60rem/1.45 var(--mono); }
+.export-status:empty { min-height: 0; }
+.export-status[data-tone="error"] { color: var(--danger); }
+.export-status[data-tone="ok"] { color: var(--good); }
+.export-status[data-tone="pending"] { color: var(--warning); }
+.export-status[data-tone="info"] { color: var(--accent); }
+.history-navigation button:disabled { opacity: .48; cursor: default; }

@@ -718,7 +718,7 @@ def test_focus_paused_device_and_service_controls(acquisition_service):
         toggle_button = page.locator("#acquisition-toggle")
         toggle_button.click()
         page.wait_for_function(
-            "() => document.querySelector('#acquisition-toggle').textContent.trim() === '▶ Resume'")
+            "() => document.querySelector('#acquisition-toggle').textContent.trim() === 'Resume acquisition'")
         assert focused_panel(page) == "history"
         assert page.locator("#acquisition-note").is_visible()
         assert page.locator("#acquisition-state").inner_text() == "Paused"
@@ -739,7 +739,7 @@ def test_focus_paused_device_and_service_controls(acquisition_service):
         # Resume through the existing global control while focused.
         toggle_button.click()
         page.wait_for_function(
-            "() => document.querySelector('#acquisition-toggle').textContent.trim() === 'Ⅱ Pause'")
+            "() => document.querySelector('#acquisition-toggle').textContent.trim() === 'Pause acquisition'")
         assert focused_panel(page) == "quadrant"
         assert page.locator("#acquisition-note").is_hidden()
         assert acquisition_service["counts"].get(first, 0) > paused_count
@@ -1064,7 +1064,7 @@ def test_focus_mode_paused_device_screenshot(acquisition_service):
         page.wait_for_timeout(500)
         page.locator("#acquisition-toggle").click()
         page.wait_for_function(
-            "() => document.querySelector('#acquisition-toggle').textContent.trim() === '▶ Resume'")
+            "() => document.querySelector('#acquisition-toggle').textContent.trim() === 'Resume acquisition'")
         page.wait_for_timeout(300)
         page.screenshot(path=str(out / "focus-08-paused-device.png"))
         page.close()

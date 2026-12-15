@@ -811,8 +811,8 @@ def test_export_calculated_layer_full_precision_and_old_layers_unchanged(tmp_pat
                          start_workers=False)
         async with TestClient(TestServer(app)) as client:
             params = {"device": device.id,
-                      "start": "2020-01-01T00:00:00Z",
-                      "end": "2040-01-01T00:00:00Z",
+                      "start": (start - timedelta(minutes=1)).isoformat(),
+                      "end": (now + timedelta(minutes=1)).isoformat(),
                       "layer": "calculated", "format": "jsonl"}
             response = await client.get("/api/v1/export", params=params)
             assert response.status == 200

@@ -116,6 +116,7 @@ export const state = {
   layerSamples: true, layerTrace: true, layerTrend: false,
   trendWindow: 15, trendMethod: "mean", counterMode: "cumulative",
   diagnosticFields: null, diagnosticIntervals: new Map(), diagnosticError: null,
+  availabilityController: null,
 };
 function layersText() {
   const counter = isCounterGroup(state.group);
@@ -131,15 +132,46 @@ function layersText() {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 function mode() {
-  const value = state.pinned ? `Selected sample${state.paused ? " · Paused" : ""}` :
-    state.paused ? "Paused" : state.follow ? "Live" : "Historical";
-  element("history-mode").textContent = value;
+  const liveLabel = "Live · chart refreshes ≤10 s";
+  const value = state.pinned ? `Selected sample${state.paused ? " · Chart paused" : ""}` :
+    state.paused ? "Paused · chart" : state.follow ? liveLabel : "Historical";
+  const modeNode = element("history-mode");
+  modeNode.textContent = value;
+  modeNode.title = state.follow && !state.paused
+    ? "Live follow refreshes the browser chart at most every 10 s from persisted evidence; acquisition cadence is independent"
+    : state.paused
+      ? "Chart refresh is paused in this browser only; device acquisition continues unless separately paused"
+      : "Historical window; use Return to live to follow the latest persisted chart samples";
   const displayMode = element("history-display-mode");
   if (displayMode) displayMode.textContent = layersText();
   element("inspector-state").textContent = state.pinned &&
     !state.samples.some(s => identity(s) === identity(state.selected)) ?
     "Selected · outside time range" : value;
-  element("history-pause").textContent = state.paused ? "Resume live" : "Pause";
+  const pause = element("history-pause");
+  pause.textContent = state.paused ? "Resume chart" : "Pause chart";
+  pause.title = state.paused
+    ? "Resume chart refresh in this browser only; stored acquisition is not controlled here"
+    : "Pause chart refresh in this browser only; device acquisition is controlled by the acquisition button";
+  pause.setAttribute("aria-label", state.paused
+    ? "Resume chart refresh in this browser" : "Pause chart refresh in this browser (not acquisition)");
+  const live = element("history-live");
+  const canReturnLive = state.paused || !state.follow || state.pinned;
+  live.disabled = !canReturnLive;
+  live.title = canReturnLive
+    ? "Clear the pinned selection, resume chart refresh if paused and return to the latest live range"
+    : "Already live with no pinned selection; nothing to return to";
+  live.setAttribute("aria-label", canReturnLive
+    ? "Return to live chart and clear selection" : "Already on live chart");
+  const older = element("history-older");
+  older.disabled = !state.end;
+  older.title = state.end
+    ? "Show the previous time range"
+    : "No loaded history window yet; Earlier is available after chart data loads";
+  const copy = element("copy-sample");
+  copy.disabled = !state.selectedEvidence;
+  copy.title = state.selectedEvidence
+    ? "Copy exact stored provenance JSON to the clipboard"
+    : "Select a stored sample to enable copying";
   const spec = specFor();
   const group = GROUPS[state.group] || state.group;
   const where = state.group === "ac" ?
@@ -148,6 +180,22 @@ function mode() {
   const running = state.pinned ? "selected" : state.paused ? "paused" :
     state.follow ? "live" : "historical";
   setPanelSummary("history", `${group}${where} · ${quantity} · ${running}`);
+}
+function clearCopyFeedback() {
+  const feedback = element("copy-sample-feedback");
+  if (feedback) feedback.textContent = "";
+}
+async function copySample() {
+  const feedback = element("copy-sample-feedback");
+  if (!state.selectedEvidence) return;
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
+    await navigator.clipboard.writeText(JSON.stringify(state.selectedEvidence, null, 2));
+    if (feedback) feedback.textContent = "Sample provenance copied";
+  } catch (error) {
+    if (feedback) feedback.textContent =
+      `Copy failed: ${error?.message || "clipboard unavailable"}`;
+  }
 }
 function invalidate() {
   state.generation++;
@@ -168,8 +216,12 @@ export function showInternalHistory(field = "BUS") {
   });
 }
 
-export function resetHistory(deviceId, definitions = []) {
+export function resetHistory(deviceId, definitions = [], loadAvailability = true) {
   invalidate();
+  if (state.availabilityController) {
+    state.availabilityController.abort();
+    state.availabilityController = null;
+  }
   state.deviceId = deviceId;
   state.available = new Set(definitions.map(d => d.id));
   state.pages = new Map();
@@ -188,15 +240,20 @@ export function resetHistory(deviceId, definitions = []) {
   element("sample-summary").textContent = "Select a stored point";
   element("sample-details").replaceChildren();
   element("energy-summary").textContent = "Select P(t)";
+  clearCopyFeedback();
   updateControls();
   renderPlot();
-  if (!isPanelHiddenByFocus("history")) loadDiagnosticAvailability();
+  if (loadAvailability && !isPanelHiddenByFocus("history")) loadDiagnosticAvailability();
 }
 async function loadDiagnosticAvailability() {
   const deviceId = state.deviceId, generation = state.generation;
+  state.availabilityController?.abort();
+  const controller = new AbortController();
+  state.availabilityController = controller;
   try {
-    const payload = await queryExtendedDiagnostics(deviceId);
-    if (generation !== state.generation || deviceId !== state.deviceId) return;
+    const payload = await queryExtendedDiagnostics(deviceId, controller.signal);
+    if (controller.signal.aborted || generation !== state.generation ||
+        deviceId !== state.deviceId) return;
     const available = new Set();
     for (const [plan, value] of Object.entries(payload.plans || {})) {
       const kind = `diagnostics_${plan}`;
@@ -212,11 +269,15 @@ async function loadDiagnosticAvailability() {
     state.diagnosticFields = available;
     updateControls();
   } catch (error) {
+    if (error?.name === "AbortError" || controller.signal.aborted) return;
     // Availability is a convenience; a reviewed field stays selectable and
     // simply reports "no stored samples" when the request is unavailable.
-    if (generation !== state.generation) return;
+    if (generation !== state.generation || deviceId !== state.deviceId) return;
     state.diagnosticFields = null;
     updateControls();
+  } finally {
+    if (state.availabilityController === controller)
+      state.availabilityController = null;
   }
 }
 function diagnosticAvailable(field) {
@@ -905,6 +966,7 @@ export async function select(item, pin = true) {
   const pinned = {...item};
   state.selected = pinned;
   state.pinned = pin;
+  clearCopyFeedback();
   mode();
   renderPlot();
   if (pinned.source === "diagnostic") {
@@ -1153,15 +1215,21 @@ export function setupHistory() {
   element("history-pause").addEventListener("click", () => {
     state.paused = !state.paused;
     if (state.paused) { invalidate(); state.follow = false; }
-    else { state.follow = true; state.end = null; refreshHistory(true).catch(console.error); }
+    else {
+      // Resuming browser refresh never clears the selected or pinned sample.
+      state.follow = true; state.end = null;
+      refreshHistory(true).catch(console.error);
+    }
     mode();
   });
   element("history-live").addEventListener("click", () => {
+    if (!state.paused && state.follow && !state.pinned) return;
     invalidate();
     state.selected = state.selectedEvidence = null;
     state.pinned = false;
     state.paused = false; state.follow = true; state.end = null;
     state.pages = new Map(); state.energyAt = 0;
+    clearCopyFeedback();
     refreshHistory(true).catch(console.error);
     mode();
   });
@@ -1213,10 +1281,7 @@ export function setupHistory() {
     });
   for (const name of ["history-min", "history-max"])
     element(name).addEventListener("change", renderPlot);
-  element("copy-sample").addEventListener("click", async () => {
-    if (state.selectedEvidence)
-      await navigator.clipboard.writeText(JSON.stringify(state.selectedEvidence, null, 2));
-  });
+  element("copy-sample").addEventListener("click", copySample);
   onPanelExpanded("history", () => {
     renderPlot();
     refreshHistory(true).catch(console.error);

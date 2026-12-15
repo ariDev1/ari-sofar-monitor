@@ -35,9 +35,9 @@ function current(id, token) { return selected === id && generation === token; }
 function workerLabel(device, status) {
   if (!device?.enabled) return "Disabled";
   const actual = status?.acquisition?.actual;
+  if (!status?.worker_running) return "Worker not running";
   if (actual === "paused") return "Paused";
   if (actual === "pausing") return "Pausing…";
-  if (!status?.worker_running) return "Not acquiring";
   if (actual === "resuming") return "Resuming…";
   if (actual === "offline") return "Offline";
   if (status.last_communication_failure?.request_started_at > (status.last_success_at || ""))
@@ -84,17 +84,39 @@ function renderAcquisition(value) {
   const button = document.getElementById("acquisition-toggle");
   const note = document.getElementById("acquisition-note");
   if (!button) return;
+  const workerState = document.getElementById("acquisition-state");
+  if (workerState) workerState.title =
+    "Actual local acquisition worker state. Requested vs actual state and transition errors are shown in Diagnostics.";
+  const deviceState = document.getElementById("device-state");
+  if (deviceState) deviceState.title =
+    "Communication/freshness state of completed cycles; distinct from inverter operating-state code and browser stream connection.";
+  if (lastStatus && lastStatus.worker_running === false) {
+    // No local worker exists to perform a transition. Do not start a
+    // transition poll and do not offer a control that cannot take effect.
+    button.dataset.state = "offline";
+    button.disabled = true;
+    button.textContent = "Worker not running";
+    button.setAttribute("aria-label", "Acquisition worker not running");
+    button.title = "No local acquisition worker is running. This browser cannot change acquisition; see Diagnostics for the worker error.";
+    if (note) note.hidden = actual !== "paused";
+    text("acquisition-state", "Not running");
+    text("device-state", "Not acquiring");
+    setAcBarsPaused(actual === "paused" || actual === "pausing");
+    if (selected) setChip(selected, {...lastStatus, acquisition: value});
+    clearAcquisitionPoll();
+    return;
+  }
   button.dataset.state = actual;
   button.disabled = actual === "pausing" || actual === "resuming";
-  button.textContent = actual === "paused" ? "▶ Resume" :
+  button.textContent = actual === "paused" ? "Resume acquisition" :
     actual === "pausing" ? "Pausing…" :
-    actual === "resuming" ? "Resuming…" : "Ⅱ Pause";
+    actual === "resuming" ? "Resuming…" : "Pause acquisition";
   button.setAttribute("aria-label",
     actual === "paused" ? "Resume acquisition for the selected device" :
     "Pause acquisition for the selected device");
   button.title = actual === "paused"
-    ? "Resume read-only acquisition for the selected device; no inverter setting is changed"
-    : "Pause read-only acquisition for the selected device; no inverter setting is changed";
+    ? "Resume read-only acquisition for the selected device; no inverter setting is changed. This is independent of Pause chart."
+    : "Pause read-only acquisition for the selected device; no inverter setting is changed. This is independent of Pause chart.";
   if (note) note.hidden = actual !== "paused";
   text("acquisition-state", acquisitionLabel(actual));
   if (actual === "paused" || actual === "pausing") {
@@ -111,20 +133,17 @@ function renderAcquisition(value) {
   }
   if (selected && lastStatus) setChip(selected, {...lastStatus, acquisition: value});
   if (actual === "pausing" || actual === "resuming") startAcquisitionPoll();
-  // A local service started without workers can report a requested/default
-  // "resuming" control snapshot even though no acquisition process exists.
-  // Keep the status truthful without changing acquisition state or polling.
-  if (actual === "resuming" && lastStatus && lastStatus.worker_running === false) {
-    text("acquisition-state", "Not running");
-    text("device-state", "Not acquiring");
-  }
+  else clearAcquisitionPoll();
 }
 function startAcquisitionPoll() {
   if (!selected) return;
+  if (lastStatus && lastStatus.worker_running === false) return;
   if (acquisitionPollTimer !== null) return;
   acquisitionPollUntil = Date.now() + 30000;
   acquisitionPollTimer = setInterval(async () => {
-    if (!selected) { clearAcquisitionPoll(); return; }
+    if (!selected || (lastStatus && lastStatus.worker_running === false)) {
+      clearAcquisitionPoll(); return;
+    }
     try {
       const state = await acquisitionState(selected);
       renderAcquisition(state);
@@ -226,7 +245,9 @@ async function refresh(id = selected, token = generation, options = {}) {
       status.last_communication_failure?.request_started_at > (status.last_success_at || "")
         ? "Communication error" : freshNow ? "Online" :
         status.has_history ? "No fresh response" : "No history");
-    document.getElementById("device-state").title = workerLabel(device, status) +
+    document.getElementById("device-state").title =
+      "Completed-cycle communication/freshness state (not inverter operating-state code): " +
+      workerLabel(device, status) +
       ` · ${status.last_communication_failure?.error || "no recorded failure"}`;
     if (!acquisitionPending)
       renderAcquisition(status.acquisition || {
@@ -246,8 +267,11 @@ async function refresh(id = selected, token = generation, options = {}) {
         ? "Provisional" : "Validated";
     text("quality-state", qualityLabel);
     document.getElementById("quality-state").title = cycle ?
+      `Evidence semantics/qualification (not communication validity or freshness): ` +
       `${cycle.communication_outcome === "success" ? "Received" : cycle.communication_outcome}` +
       ` · ${qualityLabel.toLowerCase()} measurement semantics` : "No acquisition sample";
+    document.getElementById("sample-age").title =
+      "Age of the latest completed persisted cycle response; not browser stream age or acquisition request age";
     text("sample-age", sampleAge == null ? "—" : `${sampleAge.toFixed(2)} s`);
     text("poll-interval", `${device?.poll_interval ?? "—"} s`);
     const controller = device?.discovery?.values?.dsp_master_firmware;
@@ -294,12 +318,12 @@ async function select(id) {
   if (!isFocusMode()) renderMeasurements(null);
   if (!isPanelContentHidden("quadrant")) renderQuadrant(null);
   updateContext(devices.get(id), null);
-  resetHistory(id);
+  resetHistory(id, [], false);
   let response;
   try { response = await catalogue(id); }
   catch (error) { if (devices.get(id)?.enabled) throw error; response = {definitions: []}; }
   if (!current(id, token)) return;
-  resetHistory(id, response.definitions);
+  resetHistory(id, response.definitions, true);
   historyState.pollInterval = devices.get(id)?.poll_interval || 1;
   statusCache = {id: null, at: 0, value: null};
   chipStatusAt.delete(id);

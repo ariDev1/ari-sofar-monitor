@@ -35,18 +35,12 @@ from ari_sofar.calculations import (CALCULATION_VERSION,
                                     pq_vector_magnitude, pv_interface_total_power,
                                     signed_power_factor, integrate_signed_energy,
                                     total_power_difference, valid_rms_values)
+from .capability import annotate_ac_measurements
 
-PHASE_ACTIVE_POWER_NAMES = {
-    "inverter_active_power_l1", "inverter_active_power_l2",
-    "inverter_active_power_l3",
-}
 PHASES = ("l1", "l2", "l3")
 UNVALIDATED_SOURCE_STATUSES = {
     "candidate", "documented_unverified", "unvalidated", "unverified",
     "legacy_unknown", "documented_candidate",
-}
-NON_AC_MASK_NAMES = {
-    "inverter_operating_state",
 }
 DIRECT_PCC_VOLTAGE_PATTERNS = (
     "pcc_voltage_{phase}",
@@ -107,52 +101,10 @@ def _block(row):
     return item
 
 
-def _annotate_ac_support(db, items, all_ac=False):
-    """Use only the original response block's mask, never the current mask."""
-    from .capability import AC_MASK_ADDRESS, AC_MASK_WORDS
-    from ari_sofar.auxiliary import mask_supports
-
-    ac_items = [m for m in items if m["block_id"] is not None and
-                ("_reactive_power_" in m["name"] or all_ac and (
-                    m["name"].startswith(("ac_", "inverter_", "pcc_")) and
-                    m["name"] not in NON_AC_MASK_NAMES or
-                    m["name"] == "power_factor_total_reported"))]
-    ids = list({m["block_id"] for m in ac_items})
-    if not ids:
-        return
-    blocks = {r[0]: {"start_address": r[1], "raw_words": r[2]} for r in db.execute(
-        f"SELECT block_id,start_address,raw_words_json FROM blocks "
-        f"WHERE block_id IN ({','.join('?' for _ in ids)})", ids)}
-    for item in ac_items:
-        block = blocks.get(item["block_id"])
-        item["capability_status"] = "unknown"
-        if not block or block["raw_words"] is None:
-            continue
-        words = json.loads(block["raw_words"])
-        start = block["start_address"]
-        offset = AC_MASK_ADDRESS - start
-        if offset < 0 or offset + AC_MASK_WORDS > len(words):
-            continue
-        try:
-            supported = mask_supports(tuple(words[offset:offset + AC_MASK_WORDS]),
-                                      AC_MASK_ADDRESS, item["raw_address"])
-        except ValueError:
-            continue
-        item["capability_status"] = "supported" if supported else "unsupported"
-        if not supported and item["name"] in PHASE_ACTIVE_POWER_NAMES:
-            # Diagnostic presentation is limited to phase active power. The
-            # original mask bit remains unsupported; no reactive-power register
-            # is promoted by this path.
-            item["diagnostic_display"] = True
-            item["diagnostic_reason"] = (
-                "mask_unsupported_phase_active_power; "
-                "diagnostic arithmetic only, not independently validated")
-
-
 def calculation_inputs(db, measurements):
     """Copy rows and annotate their own response mask before any derivation."""
     inputs = [dict(m) for m in measurements]
-    _annotate_ac_support(db, inputs, all_ac=True)
+    annotate_ac_measurements(db, inputs)
     return inputs
 
 
@@ -2082,6 +2034,7 @@ class EvidenceQueries:
                     JOIN cycles c ON c.cycle_id=m.cycle_id
                     WHERE m.device_id=? AND m.cycle_id=? ORDER BY m.measurement_id""",
                 (device_id, cycle["cycle_id"]))]
+            annotate_ac_measurements(db, measurements)
             blocks = [_block(r) for r in db.execute(
                 "SELECT * FROM blocks WHERE device_id=? AND cycle_id=? ORDER BY block_id",
                 (device_id, cycle["cycle_id"]))]
@@ -2107,6 +2060,7 @@ class EvidenceQueries:
               ORDER BY m.measurement_id LIMIT ?""",
               (device_id, name, start, end, cursor, limit + 1)).fetchall()
             page = [_measurement(r) for r in rows[:limit]]
+            annotate_ac_measurements(db, page)
             return {"device_id": device_id, "channel": name, "samples": page,
                     "next_cursor": page[-1]["measurement_id"] if len(rows) > limit else None,
                     "limit": limit}
@@ -2127,8 +2081,7 @@ class EvidenceQueries:
                 ORDER BY m.measurement_id DESC LIMIT ?""",
                 (*args, limit + 1)).fetchall()
             items = [_measurement(r) for r in rows[:limit]]
-            _annotate_ac_support(db, items,
-                                 all_ac=name in PHASE_ACTIVE_POWER_NAMES)
+            annotate_ac_measurements(db, items)
             items.sort(key=lambda m: (m["response_received_at"], m["measurement_id"]))
             return {"device_id": device_id, "channel": name, "samples": items,
                     "has_more": len(rows) > limit, "limit": limit,
@@ -2221,10 +2174,8 @@ class EvidenceQueries:
                         catalogue_id, catalogue_version):
                     continue
                 by_cycle.setdefault(item["cycle_id"], []).append(item)
-            if block_name == "ac":
-                _annotate_ac_support(
-                    db, [item for group in by_cycle.values() for item in group],
-                    all_ac=True)
+            annotate_ac_measurements(
+                db, [item for group in by_cycle.values() for item in group])
             references = [row[3] or row[4] or row[1] for row in selected]
             timeline = operating_state_timeline(
                 db, device_id, min(references), max(references))
@@ -2273,7 +2224,7 @@ class EvidenceQueries:
                 (device_id, measurement_id)).fetchone()
             if row:
                 item = _measurement(row)
-                _annotate_ac_support(db, [item])
+                annotate_ac_measurements(db, [item])
                 return item
             return None
 
@@ -2292,6 +2243,7 @@ class EvidenceQueries:
                 LEFT JOIN blocks b ON b.block_id=m.block_id
                 WHERE m.device_id=? AND m.cycle_id=? ORDER BY m.measurement_id""",
                 (device_id, cycle_id))]
+            annotate_ac_measurements(db, measurements)
             reference_time = cycle["completed_at"] or cycle["started_at"]
             state = _operating_state_at_or_before(db, device_id, reference_time)
             calculation_rows = list(measurements)

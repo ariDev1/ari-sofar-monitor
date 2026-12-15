@@ -20,7 +20,7 @@ from ari_sofar.chint.catalogue import load_meter_catalogue
 from ari_sofar.chint.read import MeterReadQueries
 from ari_sofar.chint.registry import load_meter_registry
 from ari_sofar.cli import _load_device_catalogue, _transport
-from ari_sofar.devices import load_settings
+from ari_sofar.devices import load_settings, resolve_config_path
 from ari_sofar.auxiliary import load_auxiliary
 from ari_sofar.diagnostics import DiagnosticsJob, load_diagnostic_catalogue
 from ari_sofar.metadata_discovery import MetadataDiscovery
@@ -97,6 +97,7 @@ class MonitorRuntime:
                                            thread_name_prefix="sofar-worker")
         self.retention = RetentionManager(database, config_path,
                                           settings.retention_hours)
+        self.active_exports = 0
         self.start_retention = start_retention
         self.acquisition_store = (AcquisitionStateStore(config_path)
                                   if config_path is not None else None)
@@ -291,7 +292,13 @@ def main(argv=None):
     token = os.environ.get("ARI_SOFAR_WEB_TOKEN")
     if args.host not in local_hosts and not token:
         parser.error("private-network binding requires ARI_SOFAR_WEB_TOKEN (HTTP Basic password)")
-    settings = load_settings(args.config)
+    config_path = Path(args.config).expanduser().resolve()
+    try:
+        settings = load_settings(config_path)
+    except (OSError, ValueError) as exc:
+        print("ARI SOFAR Monitor: cannot start.", file=sys.stderr)
+        print(f"  {exc}", file=sys.stderr)
+        return 2
     store = Store(settings.database)
     store.close()
     catalogues = {}
@@ -300,15 +307,15 @@ def main(argv=None):
     for device in settings.devices:
         if device.enabled and device.address and device.address != "SET_LOCALLY":
             try:
-                catalogues[device.id] = _load_device_catalogue(settings, device, args.config)
+                catalogues[device.id] = _load_device_catalogue(settings, device, config_path)
                 if device.metadata_catalogue:
-                    path = Path(args.config).parent / device.metadata_catalogue
+                    path = resolve_config_path(config_path, device.metadata_catalogue)
                     candidate = load_auxiliary(path)
                     MetadataDiscovery(candidate, device.metadata_interval_s,
                                       include_bms=device.bms_discovery)
                     metadata_catalogues[device.id] = candidate
                 if device.diagnostics_policy != "disabled":
-                    path = Path(args.config).parent / device.diagnostics_catalogue
+                    path = resolve_config_path(config_path, device.diagnostics_catalogue)
                     candidate = load_diagnostic_catalogue(path)
                     DiagnosticsJob(
                         candidate,
@@ -320,11 +327,15 @@ def main(argv=None):
         parser.error("no valid enabled and configured devices")
 
     def resolved(value):
-        path = Path(value)
-        return path if path.is_absolute() else Path(args.config).parent / path
+        return resolve_config_path(config_path, value)
 
-    meter_registry_path = os.environ.get("ARI_SOFAR_METERS") or settings.meter_registry
-    meter_registry = (load_meter_registry(resolved(meter_registry_path))
+    if os.environ.get("ARI_SOFAR_METERS"):
+        meter_registry_path = Path(os.environ["ARI_SOFAR_METERS"])
+    elif settings.meter_registry:
+        meter_registry_path = Path(settings.meter_registry)
+    else:
+        meter_registry_path = None
+    meter_registry = (load_meter_registry(meter_registry_path)
                       if meter_registry_path else load_meter_registry(None))
     meter_catalogues = {}
     for label, reason in meter_registry.invalid_meters:
@@ -347,8 +358,13 @@ def main(argv=None):
         else:
             print(f"{meter.meter_id}: meter catalogue {meter.catalogue!r} is missing",
                   flush=True)
-    meter_database = os.environ.get("ARI_SOFAR_METER_DB") or settings.meter_database
-    meter_queries = (MeterReadQueries(resolved(meter_database))
+    if os.environ.get("ARI_SOFAR_METER_DB"):
+        meter_database = Path(os.environ["ARI_SOFAR_METER_DB"])
+    elif settings.meter_database:
+        meter_database = Path(settings.meter_database)
+    else:
+        meter_database = None
+    meter_queries = (MeterReadQueries(meter_database)
                      if meter_database and meter_catalogues else None)
 
     def announce(_aiohttp_banner):
@@ -365,7 +381,7 @@ def main(argv=None):
                                meters=meter_registry.meters,
                                meter_catalogues=meter_catalogues,
                                meter_queries=meter_queries,
-                               config_path=args.config),
+                               config_path=str(config_path)),
                     host=args.host, port=args.port, print=announce,
                     handle_signals=True)
     except ServiceOwnershipError as exc:

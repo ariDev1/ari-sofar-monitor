@@ -2,6 +2,8 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import queue
+import threading
 
 from aiohttp import web
 from ari_sofar import __version__
@@ -19,6 +21,15 @@ from .keys import RUNTIME
 # comparison then reports only stored definitions rather than inventing one.
 AUXILIARY_COMPARISON_CATALOGUE = (
     "registers/sofar_g3_aux_122_candidate3.toml")
+# Bounded HTTP export policy. Ordinary interactive exports default to ten
+# minutes; 24 hours covers a full day of evidence while limiting a single
+# browser/API stream. Longer research archives use the existing CLI export.
+HTTP_EXPORT_MAX_HOURS = 24
+HTTP_EXPORT_MAX_DURATION = timedelta(hours=HTTP_EXPORT_MAX_HOURS)
+EXPORT_CHUNK_BYTES = 64 * 1024
+EXPORT_QUEUE_CHUNKS = 4
+HTTP_EXPORT_MAX_CONCURRENT = 4
+_EXPORT_DONE = object()
 
 
 def _runtime(request):
@@ -438,15 +449,27 @@ async def cycle(request):
     return web.json_response(result)
 
 
+INTERNAL_RAW_BLOCK_NAMES = frozenset({"state", "internal_mask", "dc_bus_voltage"})
+RAW_BLOCK_NAMES = frozenset({
+    "all", "ac", "pv", "battery", "connection", "internal",
+    *INTERNAL_RAW_BLOCK_NAMES,
+})
+
+
 async def raw(request):
     device = _device(request)
     result = await _query(request, "raw", device.id, request.query.get("cycle_id"))
     if result is None:
         raise web.HTTPNotFound()
     block_name = request.query.get("block", "all")
-    if block_name not in ("all", "ac", "pv", "battery", "connection"):
+    if block_name not in RAW_BLOCK_NAMES:
         raise web.HTTPBadRequest(text="Unknown block")
-    if block_name != "all":
+    if block_name == "internal":
+        # Internal evidence is stored under the actual reviewed block names;
+        # preserve those block identities and raw words unchanged.
+        result["blocks"] = [b for b in result["blocks"]
+                            if b["name"] in INTERNAL_RAW_BLOCK_NAMES]
+    elif block_name != "all":
         result["blocks"] = [b for b in result["blocks"] if b["name"] == block_name]
     decoded_cycle = (await _query(request, "cycle", device.id, result["cycle_id"])
                      if result["cycle_id"] else None)
@@ -847,6 +870,25 @@ async def meter_comparison(request):
     return web.json_response(result)
 
 
+def _export_filename(device_id, layer, format_):
+    return f"ari-sofar-{device_id}-{layer}.{format_}"
+
+
+def _export_content_type(format_):
+    return ("application/x-ndjson; charset=utf-8" if format_ == "jsonl"
+            else "text/csv; charset=utf-8")
+
+
+def _export_too_long_message():
+    return (f"HTTP export is limited to {HTTP_EXPORT_MAX_HOURS} hours per request. "
+            "Use the CLI export command (ari-sofar export ...) for longer intervals.")
+
+
+def _export_too_many_message():
+    return (f"Too many concurrent HTTP exports (maximum {HTTP_EXPORT_MAX_CONCURRENT}). "
+            "Wait for an export to finish or use the CLI export command.")
+
+
 async def export(request):
     device = _device(request)
     format_ = request.query.get("format", "csv")
@@ -855,17 +897,98 @@ async def export(request):
             layer in ("decoded",) and format_ != "csv"):
         raise web.HTTPBadRequest(text="Unsupported export layer/format")
     start, end = _range(request)
+    if datetime.fromisoformat(end) - datetime.fromisoformat(start) > HTTP_EXPORT_MAX_DURATION:
+        raise web.HTTPBadRequest(text=_export_too_long_message())
+    runtime = _runtime(request)
+    if runtime.active_exports >= HTTP_EXPORT_MAX_CONCURRENT:
+        raise web.HTTPTooManyRequests(text=_export_too_many_message())
+    headers = {"Content-Type": _export_content_type(format_),
+               "Content-Disposition":
+               f'attachment; filename="{_export_filename(device.id, layer, format_)}"'}
+    if request.method == "HEAD":
+        # Lightweight validation preflight for the browser; performs no DB read.
+        return web.Response(status=204, headers=headers)
     from ari_sofar.evidence_export import export_lines
-    response = web.StreamResponse(headers={"Content-Type":
-        "application/x-ndjson; charset=utf-8" if format_ == "jsonl"
-        else "text/csv; charset=utf-8", "Content-Disposition":
-        f'attachment; filename="ari-sofar-{device.id}-{layer}.{format_}"'})
-    await response.prepare(request)
-    with _runtime(request).queries.connect() as db:
-        for line in export_lines(db, device.id, layer, format_, start, end):
-            await response.write(line.encode())
-    await response.write_eof()
-    return response
+    queries = runtime.queries
+    response = web.StreamResponse(headers=headers)
+    loop = asyncio.get_running_loop()
+    out_queue = queue.Queue(maxsize=EXPORT_QUEUE_CHUNKS)
+    wake = asyncio.Event()
+    stop = threading.Event()
+    errors = []
+
+    def put_chunk(chunk):
+        while not stop.is_set():
+            try:
+                out_queue.put(chunk, timeout=0.05)
+                loop.call_soon_threadsafe(wake.set)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def produce():
+        # The read-only SQLite connection is created, used and closed entirely
+        # on this producer thread. Chunks are bounded; backpressure from the
+        # response writer blocks this thread rather than accumulating memory.
+        try:
+            with queries.connect() as db:
+                buffer = []
+                size = 0
+                for line in export_lines(db, device.id, layer, format_, start, end):
+                    if stop.is_set():
+                        break
+                    data = line.encode("utf-8")
+                    buffer.append(data)
+                    size += len(data)
+                    if size >= EXPORT_CHUNK_BYTES:
+                        if not put_chunk(b"".join(buffer)):
+                            return
+                        buffer = []
+                        size = 0
+                if buffer and not stop.is_set():
+                    put_chunk(b"".join(buffer))
+        except BaseException as exc:  # surfaced to the consumer/request
+            errors.append(exc)
+        finally:
+            if not stop.is_set():
+                while not stop.is_set():
+                    try:
+                        out_queue.put(_EXPORT_DONE, timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+                loop.call_soon_threadsafe(wake.set)
+
+    thread = threading.Thread(target=produce, name="sofar-export", daemon=True)
+    runtime.active_exports += 1
+    try:
+        await response.prepare(request)
+        thread.start()
+        while True:
+            while out_queue.empty():
+                wake.clear()
+                if not out_queue.empty():
+                    continue
+                await wake.wait()
+            item = out_queue.get_nowait()
+            if item is _EXPORT_DONE:
+                break
+            await response.write(item)
+        if errors:
+            raise errors[0]
+        await response.write_eof()
+        return response
+    finally:
+        stop.set()
+        loop.call_soon_threadsafe(wake.set)
+        # Yield to the event loop while the producer observes stop and closes
+        # its connection; never block the loop or create an executor worker
+        # solely to join this thread.
+        deadline = loop.time() + 5.0
+        while thread.is_alive() and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+        runtime.active_exports = max(0, runtime.active_exports - 1)
 
 
 async def storage(request):

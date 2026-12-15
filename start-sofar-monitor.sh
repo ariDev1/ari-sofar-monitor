@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# Configuration-owned paths also resolve against config.toml's directory;
+# changing to ROOT is a secondary defensive measure for operator convenience.
+cd "$ROOT"
 if [[ ! -f "$ROOT/config.toml" ]]; then
     echo "Missing private config.toml. Copy config.example.toml and configure locally." >&2
     exit 2

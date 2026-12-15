@@ -1,6 +1,8 @@
 // Compact internal-measurement presentation. All values come from persisted
 // observations; latest-cycle presence and independent last-success are distinct.
 import {showInternalHistory} from "./history.js";
+import {closeDrawers} from "./drawers.js";
+import {revealPanel} from "./workspace.js";
 
 const text = (id, value) => {
   const node = document.getElementById(id);
@@ -130,8 +132,17 @@ export function setupInternal() {
     }
     const button = event.target.closest("[data-internal-history]");
     if (!button) return;
+    // Device Details and the main internal strip share this navigation:
+    // close any obstructing drawer and reveal history without changing its
+    // selected context or violating the workspace panel/focus semantics.
+    closeDrawers();
     showInternalHistory(button.dataset.internalHistory);
+    revealPanel("history");
     document.querySelector(".history-panel")?.scrollIntoView(
       {behavior: "smooth", block: "start"});
+    const plot = document.getElementById("history-plot");
+    if (plot) {
+      try { plot.focus({preventScroll: true}); } catch (error) { plot.focus(); }
+    }
   });
 }

@@ -12,8 +12,39 @@ let drawerRender = 0;
 let comparisonMode = false, comparisonData = null, lastSettings = null;
 let deviceNames = new Map();
 let lastDrawerContextAt = 0, lastDrawerContextCycle = null;
+let returnFocus = null;
 function superseded(token, deviceId) {
   return token !== drawerRender || currentDevice?.id !== deviceId;
+}
+function setActionFeedback(id, message) {
+  const node = document.getElementById(id);
+  if (node) node.textContent = message || "";
+}
+function updateRawCopy() {
+  const button = document.getElementById("copy-raw");
+  if (!button) return;
+  button.disabled = !lastRaw;
+  button.title = lastRaw
+    ? "Copy the displayed stored raw evidence JSON to the clipboard"
+    : "Load stored raw evidence for the selected device to enable copying";
+}
+function updateSettingsActions() {
+  for (const id of ["settings-copy", "settings-export"]) {
+    const button = document.getElementById(id);
+    if (!button) continue;
+    button.disabled = !lastSettings;
+    button.title = lastSettings ? "Use the loaded stored snapshot only; no device request"
+      : "Load stored snapshots to enable this action";
+  }
+}
+async function copyJsonWithFeedback(value, feedbackId, label) {
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
+    await navigator.clipboard.writeText(JSON.stringify(value, null, 2));
+    setActionFeedback(feedbackId, `${label} copied`);
+  } catch (error) {
+    setActionFeedback(feedbackId, `Copy failed: ${error?.message || "clipboard unavailable"}`);
+  }
 }
 export function setDeviceNames(devices) {
   deviceNames = new Map(devices.map(device => [device.id, device.name]));
@@ -633,6 +664,9 @@ function renderDiagnosticSections(panels, result) {
   }));
 }
 async function loadAuxiliary(name, deviceId, token) {
+  lastSettings = null;
+  updateSettingsActions();
+  setActionFeedback("settings-action-feedback", "");
   const listing = await auxiliarySnapshots(deviceId);
   if (superseded(token, deviceId)) return;
   const snapshots = listing.snapshots.filter(snapshot =>
@@ -640,6 +674,7 @@ async function loadAuxiliary(name, deviceId, token) {
   const latest = snapshots[0] ? await auxiliarySnapshot(deviceId, snapshots[0].snapshot_id) : null;
   if (superseded(token, deviceId)) return;
   lastSettings = latest;
+  updateSettingsActions();
   const target = body(name);
   target.replaceChildren(card("Stored snapshot status · no device request", {
     device_id: deviceId, last_snapshot: latest?.snapshot.completed_at,
@@ -664,6 +699,7 @@ async function loadAuxiliary(name, deviceId, token) {
     comparisonData = await auxiliaryComparison();
     if (superseded(token, deviceId)) return;
     lastSettings = comparisonData;
+    updateSettingsActions();
     const filter = document.getElementById("settings-filter").value;
     const table = document.createElement("table");
     table.className = "raw-table comparison-table";
@@ -1104,9 +1140,14 @@ async function loadDrawer(name, deviceId, cycleId) {
       }
     };
     rawFilter.addEventListener("input", applyRawFilter);
+    rawTarget.replaceChildren(card("Loading stored raw blocks", {
+      device_id: deviceId, cycle_id: cycleId || "latest completed cycle",
+      note: "Reading local persisted raw words only; no device request is made.",
+    }));
     try {
       const payload = await raw(deviceId, cycleId, "all");
       if (superseded(token, deviceId)) return;
+      rawTarget.replaceChildren();
       if (!payload.blocks.length) {
         rawTarget.append(card("No stored raw blocks", {device_id: deviceId}));
       }
@@ -1150,6 +1191,12 @@ async function loadDrawer(name, deviceId, cycleId) {
     if (superseded(token, deviceId)) return;
     body(name).replaceChildren(card("Current acquisition", {
       device_id: deviceId, worker_running: payload.worker_running,
+      worker_status: payload.worker_running ? "Local worker running" : "Local worker not running",
+      requested_acquisition: payload.acquisition
+        ? (payload.acquisition.requested ? "Requested running" : "Requested paused") : "Unavailable",
+      actual_acquisition: payload.acquisition?.actual || "Unavailable",
+      acquisition_updated_at: payload.acquisition?.updated_at,
+      acquisition_error: payload.acquisition?.last_error || payload.acquisition?.error,
       display_selection: "Display selection does not start or stop acquisition; local channels acquire independently",
       has_history: payload.has_history, last_success_at: payload.last_success_at,
       age_seconds: payload.age_seconds, poll_interval_s: payload.poll_interval,
@@ -1169,10 +1216,20 @@ async function loadDrawer(name, deviceId, cycleId) {
     }));
     for (const block of payload.blocks) body(name).append(card(`Block ${block.name.toUpperCase()}`, block));
   } else if (name === "raw") {
-    const payload = await raw(deviceId, cycleId, document.getElementById("raw-block").value);
+    const blockFilter = document.getElementById("raw-block").value;
+    const rawHost = body(name);
+    lastRaw = null;
+    updateRawCopy();
+    setActionFeedback("copy-raw-feedback", "");
+    rawHost.replaceChildren(card("Loading stored raw blocks", {
+      device_id: deviceId, cycle_id: cycleId || "latest completed cycle", filter: blockFilter,
+      note: "Reading persisted words from local SQLite only; no device request is made.",
+    }));
+    const payload = await raw(deviceId, cycleId, blockFilter);
     if (superseded(token, deviceId)) return;
     lastRaw = payload;
-    body(name).replaceChildren();
+    updateRawCopy();
+    rawHost.replaceChildren();
     for (const block of payload.blocks) {
       const section = card(`${block.name.toUpperCase()} · block ${block.block_id}`, {
         cycle_id: block.cycle_id, register_start: `0x${block.start_address.toString(16).toUpperCase()}`,
@@ -1182,9 +1239,20 @@ async function loadDrawer(name, deviceId, cycleId) {
          current_mapping_matches_evidence: block.current_catalogue_mapping_matches_evidence,
       });
       if (block.registers?.length) section.append(rawTable(block.registers));
-      body(name).append(section);
+      rawHost.append(section);
     }
-    if (!payload.blocks.length) body(name).append(card("No raw blocks", {device_id: deviceId}));
+    if (!payload.blocks.length) {
+      const internalFilter = blockFilter === "internal";
+      rawHost.append(card(internalFilter
+        ? "No stored internal blocks in this cycle" : "No stored raw blocks", {
+        device_id: deviceId,
+        cycle_id: payload.cycle_id || "No completed cycle",
+        filter: blockFilter,
+        note: internalFilter
+          ? "The Internal filter reads the stored state, internal_mask and dc_bus_voltage blocks. Internal observations are independent latest-success evidence and may be in another cycle; see Device details → Internal measurements."
+          : "No persisted raw block matches this filter for the selected cycle.",
+      }));
+    }
   } else if (name === "catalogue") {
     const payload = await catalogue(deviceId);
     if (superseded(token, deviceId)) return;
@@ -1203,6 +1271,20 @@ export function updateContext(device, cycleId) {
   const changedDevice = currentDevice?.id !== device?.id;
   currentDevice = device;
   currentCycle = cycleId;
+  if (changedDevice) {
+    // Hidden drawers and caches belong to the previous device. Invalidate
+    // them before any asynchronous drawer load so stale evidence cannot flash.
+    lastRaw = null;
+    lastSettings = null;
+    updateRawCopy();
+    updateSettingsActions();
+    setActionFeedback("copy-raw-feedback", "");
+    setActionFeedback("settings-action-feedback", "");
+    body("raw").replaceChildren(card("No raw evidence loaded for selected device", {
+      device_id: device?.id,
+      note: "Open Raw registers or choose a block to load stored words for this device.",
+    }));
+  }
   // This is a background context update, not a drawer render. It must not
   // invalidate a drawer that is currently being rendered: an interrupted
   // render would silently leave later tabs empty without any console error.
@@ -1227,14 +1309,18 @@ function showError(error) {
   const open = document.querySelector(".drawer:not([hidden])");
   if (open) open.querySelector(".drawer-body").replaceChildren(card("Data request failed", {detail: error.message}));
 }
+function close() {
+  const wasOpen = Boolean(document.querySelector(".drawer:not([hidden])"));
+  for (const drawer of document.querySelectorAll(".drawer")) drawer.hidden = true;
+  for (const button of document.querySelectorAll("[data-open]")) button.setAttribute("aria-expanded", "false");
+  if (wasOpen && returnFocus?.isConnected) returnFocus.focus();
+}
+export function closeDrawers() {
+  close();
+}
 export function setupDrawers() {
-  let returnFocus = null;
-  function close() {
-    const wasOpen = Boolean(document.querySelector(".drawer:not([hidden])"));
-    for (const drawer of document.querySelectorAll(".drawer")) drawer.hidden = true;
-    for (const button of document.querySelectorAll("[data-open]")) button.setAttribute("aria-expanded", "false");
-    if (wasOpen && returnFocus?.isConnected) returnFocus.focus();
-  }
+  updateRawCopy();
+  updateSettingsActions();
   for (const button of document.querySelectorAll("[data-open]")) {
     button.setAttribute("aria-expanded", "false");
     button.addEventListener("click", () => {
@@ -1263,16 +1349,25 @@ export function setupDrawers() {
     if (currentDevice) loadDrawer("settings", currentDevice.id, currentCycle).catch(showError);
   });
   document.getElementById("settings-copy").addEventListener("click", async () => {
-    if (lastSettings) await navigator.clipboard.writeText(JSON.stringify(lastSettings, null, 2));
+    if (!lastSettings) {
+      setActionFeedback("settings-action-feedback", "No loaded snapshot to copy");
+      return;
+    }
+    await copyJsonWithFeedback(lastSettings, "settings-action-feedback", "Snapshot JSON");
   });
   document.getElementById("settings-export").addEventListener("click", () => {
-    if (!lastSettings || !currentDevice) return;
+    if (!lastSettings || !currentDevice) {
+      setActionFeedback("settings-action-feedback", "No loaded snapshot to export");
+      return;
+    }
     const url = URL.createObjectURL(new Blob([JSON.stringify(lastSettings, null, 2)],
       {type: "application/json"}));
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = `ari-sofar-${currentDevice.id}-${comparisonMode ? "comparison" : "snapshot"}.json`;
     anchor.click();
+    setActionFeedback("settings-action-feedback",
+      `Snapshot JSON export started · ${anchor.download}`);
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
   document.getElementById("energy-refresh").addEventListener("click", () => {
@@ -1283,23 +1378,112 @@ export function setupDrawers() {
     if (currentDevice) loadDrawer("raw", currentDevice.id, currentCycle).catch(showError);
   });
   document.getElementById("copy-raw").addEventListener("click", async () => {
-    if (lastRaw) await navigator.clipboard.writeText(JSON.stringify(lastRaw, null, 2));
+    if (!lastRaw) {
+      setActionFeedback("copy-raw-feedback", "No loaded raw evidence to copy");
+      return;
+    }
+    await copyJsonWithFeedback(lastRaw, "copy-raw-feedback", "Raw evidence JSON");
   });
-  document.getElementById("export-form").addEventListener("submit", event => {
+  const exportForm = document.getElementById("export-form");
+  const exportStatus = document.getElementById("export-status");
+  const exportSubmit = exportForm.querySelector('button[type=submit]');
+  const setExportStatus = (message, tone = "") => {
+    if (!exportStatus) return;
+    exportStatus.textContent = message || "";
+    exportStatus.dataset.tone = tone;
+  };
+  const syncExportFormat = () => {
+    const layer = exportForm.elements.layer.value;
+    const format = exportForm.elements.format;
+    const jsonl = format.querySelector('option[value=jsonl]');
+    const invalid = layer === "decoded";
+    if (jsonl) {
+      jsonl.disabled = invalid;
+      jsonl.title = invalid ? "Decoded measurements export as CSV only" : "";
+    }
+    if (invalid && format.value !== "csv") {
+      format.value = "csv";
+      setExportStatus("Decoded measurements support CSV only; format switched to CSV.", "info");
+    }
+  };
+  exportForm.elements.layer.addEventListener("change", () => {
+    setExportStatus("");
+    syncExportFormat();
+  });
+  exportForm.elements.format.addEventListener("change", () => setExportStatus(""));
+  syncExportFormat();
+  exportForm.addEventListener("submit", async event => {
     event.preventDefault();
-    if (!currentDevice) return;
-    const fields = new FormData(event.currentTarget);
+    if (!currentDevice) {
+      setExportStatus("No device selected for export.", "error");
+      return;
+    }
+    const fields = new FormData(exportForm);
     const layer = fields.get("layer"), format = fields.get("format");
-    if (layer === "decoded" && format === "jsonl") { showError(new Error("JSONL requires raw or calculated layer")); return; }
-    const start = new Date(`${fields.get("start")}Z`), end = new Date(`${fields.get("end")}Z`);
-    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || start > end) {
-      showError(new Error("Invalid UTC interval")); return;
+    if (!["decoded", "raw", "calculated"].includes(layer)) {
+      setExportStatus("Select a supported data layer (decoded, raw or calculated).", "error");
+      return;
+    }
+    if (layer === "decoded" && format !== "csv") {
+      setExportStatus("Decoded measurements can only be exported as CSV. JSONL requires the raw or calculated layer.", "error");
+      return;
+    }
+    if (!["csv", "jsonl"].includes(format)) {
+      setExportStatus("Select CSV or JSONL export format.", "error");
+      return;
+    }
+    const startValue = fields.get("start");
+    const endValue = fields.get("end");
+    if (!startValue || !endValue) {
+      setExportStatus("Enter both a From and To UTC timestamp.", "error");
+      return;
+    }
+    const start = new Date(`${startValue}Z`), end = new Date(`${endValue}Z`);
+    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) {
+      setExportStatus("Invalid UTC date/time. Use valid From and To values in UTC.", "error");
+      return;
+    }
+    if (end <= start) {
+      setExportStatus("Invalid UTC range: To must be later than From.", "error");
+      return;
+    }
+    const maxMilliseconds = 24 * 60 * 60 * 1000;
+    if (end.getTime() - start.getTime() > maxMilliseconds) {
+      setExportStatus("HTTP export is limited to 24 hours per request. Use the CLI export command (ari-sofar export ...) for longer intervals.", "error");
+      return;
     }
     const query = new URLSearchParams({device: currentDevice.id, layer, format,
       start: start.toISOString(), end: end.toISOString()});
-    const anchor = document.createElement("a");
-    anchor.href = `/api/v1/export?${query}`;
-    anchor.click();
+    setExportStatus("Validating export request against the local service…", "pending");
+    if (exportSubmit) exportSubmit.disabled = true;
+    try {
+      let response;
+      try {
+        response = await fetch(`/api/v1/export?${query}`, {
+          method: "HEAD", credentials: "same-origin", cache: "no-store",
+        });
+      } catch (error) {
+        throw new Error(`Local service unreachable (${error?.message || "network error"})`);
+      }
+      if (!response.ok) {
+        const detail = (await response.text().catch(() => "")).trim();
+        const reason = detail || (response.status === 400
+          ? "request rejected; check UTC range, layer/format combination and the 24-hour HTTP limit"
+          : `HTTP ${response.status}`);
+        throw new Error(reason);
+      }
+      const anchor = document.createElement("a");
+      anchor.href = `/api/v1/export?${query}`;
+      anchor.download = `ari-sofar-${currentDevice.id}-${layer}.${format}`;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      setExportStatus(`Download started · ari-sofar-${currentDevice.id}-${layer}.${format} (≤24 h HTTP export)`, "ok");
+    } catch (error) {
+      setExportStatus(`Export failed: ${error?.message || "unknown error"}`, "error");
+    } finally {
+      if (exportSubmit) exportSubmit.disabled = false;
+    }
   });
   const now = new Date();
   const localUtc = date => date.toISOString().slice(0, 16);

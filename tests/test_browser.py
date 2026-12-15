@@ -262,7 +262,7 @@ def test_browser_signed_samples_drawers_device_isolation_and_pause(browser_servi
         page.locator("[data-drawer=raw] .raw-table").first.wait_for()
         assert page.locator("[data-drawer=raw] .raw-table").first.get_by_text("Unmapped").count() > 0
         page.keyboard.press("Escape")
-        assert page.locator("#history-pause").inner_text() == "Resume live"
+        assert page.locator("#history-pause").inner_text() == "Resume chart"
         page.locator("#device-select").select_option("synthetic_b")
         page.locator("td[data-channel=inverter_active_power_l1] strong").get_by_text("+20").wait_for()
         assert "SYNTHETIC B" in page.locator("#footer-cycle").inner_text()
@@ -384,7 +384,9 @@ def test_browser_scientific_controls_formatting_and_stable_selection(browser_ser
         page.locator("#history-plot circle[data-series=battery1_power]").last.click(force=True)
         page.locator("#sample-summary").get_by_text("Battery", exact=False).first.wait_for()
         assert "TOTAL" not in page.locator("#sample-summary").inner_text()
-        page.locator("#history-live").click()
+        # Already live with no pinned sample: Return to live is intentionally
+        # disabled rather than performing a redundant reset.
+        assert page.locator("#history-live").is_disabled()
         page.locator("#history-mode").get_by_text("Live").wait_for()
         page.locator("#history-pause").click()
         page.locator("#history-mode").get_by_text("Paused").wait_for()
