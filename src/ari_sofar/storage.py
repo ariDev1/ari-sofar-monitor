@@ -422,7 +422,7 @@ class Store:
         """Additive, measured query indexes for fixed-window/scaling queries.
 
         No evidence row is rewritten. Each index targets a verified query plan
-        documented in docs/v0.9.2-database-migration.md.
+        documented in docs/database-migration.md.
         """
         self.db.execute("""CREATE INDEX IF NOT EXISTS measurements_latest
           ON measurements(device_id,name,measurement_id DESC)""")

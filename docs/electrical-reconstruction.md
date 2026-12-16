@@ -1,11 +1,11 @@
-# v0.8.3 Experimental electrical quantity reconstruction
+# Experimental electrical quantity reconstruction
 
 > **Amended in v0.8.3.1:** the same-cycle operating-state gate described below
 > was corrected to accept the most recent valid grid-connected state observation
 > at or before each measurement cycle within an explicit 60 s freshness bound.
 > Formula values, symbols, direct-voltage precedence, direction rules, energy
 > eligibility, retention and schema are unchanged. See
-> [v0.8.3.1 PCC reconstruction availability correction](v0.8.3.1-pcc-reconstruction-availability.md).
+> [v0.8.3.1 PCC reconstruction availability correction](pcc-reconstruction-availability.md).
 
 Built on stable v0.8.2 (`1fc9e53742c4f0e14efb47baab3c88b8912bf296`). This
 milestone adds explicitly **estimated** electrical magnitudes and provenance; it

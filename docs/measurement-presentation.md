@@ -1,4 +1,4 @@
-# v0.8.2 Measurement origin and quality indicators
+# Measurement origin and presentation semantics
 
 Targeted presentation and transparency refinement on stable v0.8.1
 (`245338fe5d493e2377771f9fab863edfebb6edea`). Acquisition, electrical

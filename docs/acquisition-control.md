@@ -1,4 +1,4 @@
-# v0.7.8 individual device acquisition control
+# Device acquisition control
 
 This release adds independent Pause/Resume control for every configured
 acquisition device. It changes only local monitoring communication. No inverter

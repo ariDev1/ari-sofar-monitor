@@ -83,7 +83,7 @@ Open `http://127.0.0.1:8788/`. The startup script does not overwrite your config
 
 For private-network access, set `ARI_SOFAR_WEB_TOKEN` to a strong local secret and pass `--host` with a private interface address. HTTP Basic authentication on plain HTTP does **not** encrypt credentials; use a trusted network or a secure tunnel. Never expose the server or logger ports to the public internet. Default loopback binding requires no token. No endpoint performs Modbus writes or scanning.
 
-The interface provides the complete ARI Emonio Viewer v0.4.32 Dark, Light and Instrument theme system with independently implemented SOFAR-specific measurement panels and drawers. The reference has a **source-available license restricting company use**; no reference source code is copied. See [theme system](docs/v0.9.0-theme-system.md), [visual compatibility](docs/design-compatibility.md), [API](docs/web-api.md), and [architecture](docs/architecture.md).
+The interface provides the complete ARI Emonio Viewer v0.4.32 Dark, Light and Instrument theme system with independently implemented SOFAR-specific measurement panels and drawers. The reference has a **source-available license restricting company use**; no reference source code is copied. See [theme system](docs/theme-system.md), [visual compatibility](docs/design-compatibility.md), [API](docs/web-api.md), and [architecture](docs/architecture.md).
 
 The history workspace plots available L1/L2/L3 and independently reported TOTAL channels together. Choose AC, PV INTERFACE or BATTERY; AC offers P/Q/|Q|est/U/I/S/N/PF/f and INVERTER AC/PCC location controls, including experimental estimated channels whose stored applicability is resolved per recorded cycle. Unavailable combinations (such as total current or estimated totals) are disabled, not fabricated. Phase visibility, windows from 30 seconds to 60 minutes, manual Y bounds, keyboard sample navigation, **Pause chart / Resume chart** and a compact inspector with expandable complete provenance are independent of acquisition. Live-follow chart refresh is explicitly labelled as at most every 4 s (`Live · chart refreshes ≤4 s`) and uses incremental tails after the initial window; it does not change the acquisition cadence. **Return to live** is disabled when already live with no pinned selection, and resuming the chart preserves the selected/pinned sample. **Pause acquisition / Resume acquisition** in the device strip is the separate acquisition worker control. A clicked sample remains pinned until explicitly changed or the measurement/device context changes. Identity colors describe phases; green/yellow signed number colors describe **arithmetic signs only**. Displays round to engineering precision, while original values and exports remain unchanged. The energy panel reports signed E+/E−/net **per visible measured power series** and coverage against the complete requested time interval; it never extrapolates beyond observed samples.
 
@@ -154,9 +154,9 @@ themes are used. Historical schema v9 rows do not carry per-sample transport
 provenance, so current transport configuration is never used to relabel old
 SOLARMAN evidence; see [Modbus RTU transport](docs/modbus-rtu.md).
 
-See [measurement origin and quality indicators](docs/v0.8.2-measurement-origin-quality.md),
-[experimental electrical reconstruction](docs/v0.8.3-experimental-electrical-reconstruction.md),
-and the [PCC reconstruction availability correction](docs/v0.8.3.1-pcc-reconstruction-availability.md).
+See [measurement origin and quality indicators](docs/measurement-presentation.md),
+[experimental electrical reconstruction](docs/electrical-reconstruction.md),
+and the [PCC reconstruction availability correction](docs/pcc-reconstruction-availability.md).
 
 The new SETTINGS and ENERGY utility drawers inspect **stored read-only auxiliary snapshots** and daily counters, with exact original words in expandable evidence. Browser “refresh stored evidence” requeries SQLite; it **does not acquire settings from an inverter**. Comparison marks raw-word differences separately from confirmed comparable differences; firmware applicability and physical semantics remain provisional. The DEVICE drawer labels locally configured reference separately from physically acquired inverter values.
 
@@ -245,13 +245,13 @@ ari-sofar --config config.toml backup --output /new/path/evidence-backup.sqlite 
 ari-sofar restore --source /new/path/evidence-backup.sqlite --destination /new/path/restored.sqlite
 ```
 
-See [backup and recovery](docs/v0.9.2-backup-recovery.md) for sidecar, verification-cost and offline restore/replacement procedures.
+See [backup and recovery](docs/backup-recovery.md) for sidecar, verification-cost and offline restore/replacement procedures.
 
 Relative paths in `config.toml` (`database`, `catalogue`, `meter_database`, `meter_registry` and per-device metadata/diagnostics catalogues) resolve against the configuration file's directory, not the process working directory. Absolute paths are preserved. If a legacy working-directory-relative database exists at a different path, startup refuses to switch silently and reports the conflict without moving or copying files. Explicit `ARI_SOFAR_METERS` / `ARI_SOFAR_METER_DB` and CLI meter path overrides keep their documented explicit meaning.
 
 Acquisition is read-only, uses only function code 03, and requests the three tested blocks serially per cycle. `--once` and `--cycles N` are bounded attempts and terminate even when connection establishment fails. `--raw` with `acquire` includes response words in terminal output. Each device resolves and validates its own catalogue; equal values on separate devices are not assumed to have equal semantics.
 
-The database schema is versioned. The published v0.9.2 operational schema is **v9** (additive query indexes only; no evidence row rewrite) with serialized migration ownership and version re-check; v0.9.1 used schema v8 (failure-marker block index), and earlier migrations added discovery/lifecycle state, auxiliary snapshots/raw blocks and provenance metadata without rewriting original evidence. Existing production deployments remain schema v8 until a separately authorized migration; older v0.9.1 binaries refuse schema v9 rather than downgrade, so migration requires a verified schema-v8 backup for rollback. Back up valuable databases first (`ari-sofar backup`, `ari-sofar check-db`, `ari-sofar restore`) and see [configuration evidence](docs/configuration-evidence.md), [architecture](docs/architecture.md) and [v0.9.2 database migration](docs/v0.9.2-database-migration.md). Production migration duration and storage requirements depend on the actual database/disk/WAL characteristics.
+The database schema is versioned. The published v0.9.2 operational schema is **v9** (additive query indexes only; no evidence row rewrite) with serialized migration ownership and version re-check; v0.9.1 used schema v8 (failure-marker block index), and earlier migrations added discovery/lifecycle state, auxiliary snapshots/raw blocks and provenance metadata without rewriting original evidence. Existing production deployments remain schema v8 until a separately authorized migration; older v0.9.1 binaries refuse schema v9 rather than downgrade, so migration requires a verified schema-v8 backup for rollback. Back up valuable databases first (`ari-sofar backup`, `ari-sofar check-db`, `ari-sofar restore`) and see [configuration evidence](docs/configuration-evidence.md), [architecture](docs/architecture.md) and [v0.9.2 database migration](docs/database-migration.md). Production migration duration and storage requirements depend on the actual database/disk/WAL characteristics.
 
 The tracked laboratory fixture is a sanitized public test copy: its logger serial is replaced, while electrical register words and timestamps are retained. The unmodified original remains local under the ignored `.private-evidence/` directory. The original fixture was included in the already-published v0.1.0 commit; removing it from the current tree does not erase the old public Git object. Repository owners should treat that serial as previously exposed and rotate/assess it as appropriate. Git history is not rewritten automatically.
 
@@ -264,8 +264,8 @@ See [AGENTS.md](AGENTS.md), [measurement integrity](docs/measurement-integrity.m
 [register validation](docs/register-validation.md),
 [hardware evidence](docs/hardware-evidence.md),
 [reactive power investigation](docs/reactive-power-investigation.md),
-[experimental electrical reconstruction](docs/v0.8.3-experimental-electrical-reconstruction.md),
-[PCC reconstruction availability](docs/v0.8.3.1-pcc-reconstruction-availability.md),
+[experimental electrical reconstruction](docs/electrical-reconstruction.md),
+[PCC reconstruction availability](docs/pcc-reconstruction-availability.md),
 and the [documentation index](docs/README.md) for registers, acquisition,
 CHINT, diagnostics, retention, migration, backup, benchmarks and research.
 Register definitions marked candidate or provisional are not validated merely

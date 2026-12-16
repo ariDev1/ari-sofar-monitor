@@ -1,4 +1,4 @@
-# v0.6.4 physical acceptance record (2026-12-13)
+# Diagnostic physical evidence record
 
 This record documents the bounded physical acceptance of the extended
 diagnostic plans on the two configured installations and the subsequent
@@ -94,7 +94,7 @@ expected `partial` `pcc_source` snapshot.
 
 *Follow-up: v0.6.5 confirmed with per-block timestamps that `0x0426` is
 minutes since local midnight and kept the `0x900E` unit unresolved; see
-[v0.6.5 diagnostic integrity](v0.6.5-diagnostic-integrity.md).*
+[v0.6.5 diagnostic integrity](diagnostic-integrity.md).*
 
 Physical responses do not validate semantics. The following observations are
 recorded as `documented_unverified` and remain open research topics:

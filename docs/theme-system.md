@@ -1,4 +1,4 @@
-# v0.9.0 — ARI Emonio Viewer theme system
+# Theme system (Dark, Light, Instrument)
 
 This is a presentation-layer release. Acquisition, SOLARMAN/Modbus
 communication, calculations, sign conventions, measurement interpretation,

@@ -8,6 +8,7 @@ their gateway endpoint and gateway-configured serial channel identity.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 
 
@@ -22,6 +23,17 @@ def canonical_serial_path(address: str) -> str:
         return ""
     expanded = os.path.expanduser(address.strip())
     return os.path.normpath(os.path.realpath(expanded))
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True for localhost / loopback IP literals (no DNS lookup)."""
+    normalized = host.strip().strip("[]").lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
 
 
 def interface_channel_key(interface) -> tuple | None:

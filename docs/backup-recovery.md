@@ -1,4 +1,4 @@
-# v0.9.2 backup, integrity verification and recovery
+# Backup, integrity verification and recovery
 
 **Baseline:** v0.9.1 (`bc5c263`), schema v8. **v0.9.2 release:** schema v9, application version 0.9.2. Existing schema-v8 deployments remain on v8 until a separately authorized migration.
 **Implementation:** `src/ari_sofar/backup.py`, CLI commands in `src/ari_sofar/cli.py`.

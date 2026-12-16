@@ -8,23 +8,20 @@ from __future__ import annotations
 
 from collections import deque
 import http.client
-import ipaddress
 import json
-import os
 from pathlib import Path
 import socket
 import ssl
-import stat
 import threading
 import time
 import uuid
 
 from .base import RegisterTransport
+from .channel import is_loopback_host
 from .errors import (
     TransportAuthenticationError,
     TransportCancelledError,
     TransportConfigurationError,
-    TransportConnectionError,
     TransportConnectionLostError,
     TransportDeviceUnavailableError,
     TransportError,
@@ -49,51 +46,16 @@ from ..gateway.protocol import (
     READ_ENDPOINT,
     STATUS_ENDPOINT,
 )
-
-_LOOPBACK_NAMES = {"localhost"}
-
-
-def _is_loopback_host(host: str) -> bool:
-    normalized = host.strip().strip("[]").lower()
-    if normalized in _LOOPBACK_NAMES:
-        return True
-    try:
-        return ipaddress.ip_address(normalized).is_loopback
-    except ValueError:
-        return False
+from ..gateway.security import TokenFileError, load_owner_only_token
 
 
 def load_token_file(path: str | Path) -> str:
-    if not isinstance(path, (str, Path)) or not str(path).strip():
-        raise TransportConfigurationError(
-            "token_file is required for remote_rtu authentication")
-    token_path = Path(path)
     try:
-        info = token_path.stat()
-    except FileNotFoundError as exc:
-        raise TransportConfigurationError(
-            f"Gateway credential file does not exist: {token_path}") from exc
-    except PermissionError as exc:
-        raise TransportSerialPermissionError(
-            f"Permission denied reading gateway credential file: {token_path}") from exc
-    except OSError as exc:
-        raise TransportConfigurationError(
-            f"Cannot inspect gateway credential file: {exc}") from exc
-    if info.st_mode & 0o077:
-        raise TransportConfigurationError(
-            "Gateway credential file permissions are too open; restrict to owner "
-            "only (for example chmod 600)")
-    try:
-        token = token_path.read_text(encoding="utf-8").strip()
-    except PermissionError as exc:
-        raise TransportSerialPermissionError(
-            f"Permission denied reading gateway credential file: {token_path}") from exc
-    except OSError as exc:
-        raise TransportConfigurationError(
-            f"Cannot read gateway credential file: {exc}") from exc
-    if not token:
-        raise TransportConfigurationError("Gateway credential file is empty")
-    return token
+        return load_owner_only_token(path)
+    except TokenFileError as exc:
+        if exc.permission_error:
+            raise TransportSerialPermissionError(str(exc)) from exc
+        raise TransportConfigurationError(str(exc)) from exc
 
 
 _STREAM_ERROR_TO_EXCEPTION = {
@@ -139,7 +101,7 @@ class RemoteRtuTransport(RegisterTransport):
             raise TransportConfigurationError("slave_id must be 1..247")
         if not isinstance(use_tls, bool):
             raise TransportConfigurationError("use_tls must be a boolean")
-        if not use_tls and not _is_loopback_host(address):
+        if not use_tls and not is_loopback_host(address):
             raise TransportConfigurationError(
                 "Plaintext HTTP remote_rtu is only permitted on a loopback gateway "
                 "address for SSH tunnel mode; use TLS for non-loopback endpoints")

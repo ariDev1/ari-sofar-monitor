@@ -1,4 +1,4 @@
-# v0.7.6 rolling measurement retention
+# Rolling measurement retention
 
 This release adds a rolling measurement recording window to the local
 acquisition service. Measurement resolution is unchanged: every stored original

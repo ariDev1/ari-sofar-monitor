@@ -18,7 +18,7 @@ from .acquisition_control import AcquisitionPaused
 from .decoder import DECODER_VERSION, decode_block
 from .devices import (active_communication_interface,
                       configured_interfaces, device_has_active_interface)
-from .identity import (IDENTITY_REVIEWED_BLOCKS, IdentityVerificationError,
+from .identity import (IdentityVerificationError,
                        configured_inverter_serial_reference,
                        stored_inverter_serial, verify_inverter_identity)
 from .measurements import BlockResult

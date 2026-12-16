@@ -8,7 +8,7 @@ scans an address.
 
 The plans are opt-in and disabled by default. Bounded physical acceptance was
 completed on 2026-12-13; see the
-[physical acceptance record](v0.6.4-physical-acceptance-record.md).
+[physical acceptance record](diagnostics-physical-evidence.md).
 
 ## Catalogue and request authority
 
@@ -149,7 +149,7 @@ abandon an in-flight drawer render.
 
 Bounded physical acceptance of the mask gating and of every reviewed plan was
 performed on both installations on 2026-12-13 and is recorded in the
-[physical acceptance record](v0.6.4-physical-acceptance-record.md). The plans
+[physical acceptance record](diagnostics-physical-evidence.md). The plans
 are activated with `diagnostics_policy = "adaptive"`; the `0x1060` mask
 exception remains disabled. Acceptance does not validate semantics: every new
 value stays `documented_unverified` until independent validation.

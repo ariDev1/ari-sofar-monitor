@@ -1,4 +1,4 @@
-# v0.9.2 database schema v9 migration and index design
+# Database schema v9 migration and index design
 
 **Baseline:** v0.9.1 (`bc5c263b3a91534f2742aed698495fd107c04d1c`), schema v8.
 **Release:** v0.9.2 — Database Performance and Architectural Hardening (branch `feature/v0.9.2-performance-architecture`, tagged `v0.9.2`).
@@ -77,7 +77,7 @@ Migration uses WAL only (`-journal` remained 0); temporary storage peaks at roug
 
 ## Upgrade and rollback procedure
 
-1. Take a verified backup with `ari-sofar backup` (see `docs/v0.9.2-backup-recovery.md`) and record schema version/row/evidence hashes; copy private configuration/sidecars.
+1. Take a verified backup with `ari-sofar backup` (see `docs/backup-recovery.md`) and record schema version/row/evidence hashes; copy private configuration/sidecars.
 2. Stop the acquisition service/CLI workers for the database (operator authorization).
 3. Run the new application against the database only after backup verification. Startup runs the additive v8→v9 migration under migration ownership; confirm `check-db` report / schema v9 and required indexes.
 4. Start normal service and verify latest/history/energy/export behavior. Production deployment requires separate explicit authorization and a verified schema-v8 backup; the GitHub release publication does not migrate or deploy production.
@@ -87,7 +87,8 @@ Migration uses WAL only (`-journal` remained 0); temporary storage peaks at roug
 
 ## CLI upgrade, verification and rollback commands (isolated paths)
 
-The exact isolated test-path command sequence (backup v8 → check v8 → authorized migration via `status` → check v9 → restore v8 to a new path for rollback) is documented in [v0.9.2 acceptance review §3.5](v0.9.2-acceptance-review.md). Key points:
+The isolated test-path command sequence is: backup v8 → check v8 → authorized
+migration via `status` → check v9 → restore v8 to a new path for rollback. Key points:
 
 - `ari-sofar --config <isolated>/config.toml backup --output <isolated>/backups/pre-v9-schema8.sqlite --full-check` creates the verified v8 backup without migrating.
 - `ari-sofar --config <isolated>/config.toml check-db --full` is read-only and accepts v8 or v9 required indexes.

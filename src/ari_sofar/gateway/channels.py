@@ -10,8 +10,7 @@ import threading
 import time
 
 from ..transport.errors import TransportCancelledError, TransportError
-from ..transport.modbus_rtu import (ModbusRtuTransport, RECOVERY_WINDOW_S,
-                                    reset_channel_timing_for_tests)
+from ..transport.modbus_rtu import ModbusRtuTransport, RECOVERY_WINDOW_S
 from ..transport.errors import classify_transport_exception
 from .config import GatewayChannelConfig
 

@@ -1,4 +1,4 @@
-# v0.8.3.1 PCC reconstruction availability correction
+# PCC reconstruction availability
 
 Built on v0.8.3 (`8521dec`). This correction changes only the topology
 availability rule and withholding disclosure for the experimental PCC phase

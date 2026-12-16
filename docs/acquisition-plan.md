@@ -163,7 +163,8 @@ definition to the base catalogue. The adaptive scheduler can acquire it after
 the essential electrical and operating-state sequence only when
 `dc_bus_policy = "adaptive"` (default five-second `dc_bus_interval_s`) and the cached `0x06C0/4` mask bit 12 is set. The
 policy is disabled by default and no bus request is included in the current
-operational configuration. See [v0.5.0 acceptance](v0.5.0-acceptance.md).
+operational configuration; historical v0.5.0 acceptance is available from the
+`v0.5.0` Git tag.
 
 ## Extended diagnostics (opt-in, disabled by default)
 
@@ -175,6 +176,7 @@ intervals are 60 s for fault/internal, 300 s for energy/BMS/system and 3600 s
 for configuration. `0x1060` remains behind a disabled explicit mask exception;
 `0x1069` is documented but mask-unsupported and not requested. This plan does
 not change operational configuration; bounded physical acceptance is recorded
-in the [physical acceptance record](v0.6.4-physical-acceptance-record.md). See
+in the [physical acceptance evidence](diagnostics-physical-evidence.md). See
 [diagnostics acquisition](diagnostics-acquisition.md) and
-[physical acceptance procedure](v0.6.4-physical-acceptance.md).
+[physical acceptance evidence](diagnostics-physical-evidence.md); detailed
+procedure remains in Git history at tag `v0.6.4`.

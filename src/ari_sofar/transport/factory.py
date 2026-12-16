@@ -7,11 +7,11 @@ authenticated ARI remote RTU gateway protocol.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import ipaddress
 import math
 from typing import Any, Callable
 
 from .base import RegisterTransport
+from .channel import is_loopback_host
 from .errors import TransportConfigurationError, UnsupportedTransportError
 
 SUPPORTED_TRANSPORT_IDS: tuple[str, ...] = (
@@ -69,10 +69,7 @@ def _validate_rtu_fields(device: Any, *, require_endpoint: bool = True) -> None:
             "logger_serial is a SOLARMAN-only field and must be 0 or omitted "
             "for modbus_rtu")
     port = getattr(device, "port", None)
-    if isinstance(port, int) and not isinstance(port, bool) and port not in (8899,):
-        if getattr(device, "transport", None) == "modbus_rtu" and hasattr(device, "gateway_channel"):
-            raise TransportConfigurationError(
-                "port is a SOLARMAN-only TCP field and is not used by modbus_rtu")
+    if isinstance(port, int) and not isinstance(port, bool) and port != 8899:
         raise TransportConfigurationError(
             "port is a SOLARMAN-only TCP field and is not used by modbus_rtu")
     validate_rtu_parameters(
@@ -92,16 +89,6 @@ def _validate_rtu_fields(device: Any, *, require_endpoint: bool = True) -> None:
 
 def _validate_rtu(device: Any) -> None:
     _validate_rtu_fields(device, require_endpoint=True)
-
-
-def _is_loopback_host(host: str) -> bool:
-    normalized = host.strip().strip("[]").lower()
-    if normalized in ("localhost",):
-        return True
-    try:
-        return ipaddress.ip_address(normalized).is_loopback
-    except ValueError:
-        return False
 
 
 def _validate_remote_fields(device: Any, *, require_endpoint: bool = True) -> None:
@@ -135,7 +122,7 @@ def _validate_remote_fields(device: Any, *, require_endpoint: bool = True) -> No
     use_tls = getattr(device, "use_tls", True)
     if not isinstance(use_tls, bool):
         raise TransportConfigurationError("use_tls must be a boolean")
-    if not use_tls and address.strip() and not _is_loopback_host(address):
+    if not use_tls and address.strip() and not is_loopback_host(address):
         raise TransportConfigurationError(
             "Plaintext HTTP remote_rtu is only permitted on a loopback gateway "
             "address for SSH tunnel mode; use TLS for non-loopback endpoints")

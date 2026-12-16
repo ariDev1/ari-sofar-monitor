@@ -11,6 +11,7 @@ import math
 from pathlib import Path
 import tomllib
 
+from ..transport.channel import is_loopback_host
 from ..transport.errors import TransportConfigurationError
 from ..transport.modbus_rtu import (RECOVERY_WINDOW_S,
                                     validate_rtu_parameters)
@@ -110,16 +111,6 @@ class GatewayServerConfig:
 class GatewayConfig:
     server: GatewayServerConfig
     channels: dict[str, GatewayChannelConfig]
-
-
-def is_loopback_host(host: str) -> bool:
-    normalized = host.strip().strip("[]").lower()
-    if normalized == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(normalized).is_loopback
-    except ValueError:
-        return False
 
 
 def _path(config_path: Path, value):

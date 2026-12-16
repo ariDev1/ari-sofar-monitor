@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 
 PROTOCOL_VERSION = "ari-rtu-gateway/1"
 READ_ENDPOINT = "/v1/read-holding-registers"
@@ -21,9 +20,6 @@ MAX_RESPONSE_BYTES_DEFAULT = 65536
 #   + effective gap (20 ms) + recovery window (100 ms) + processing margin (0.5 s)
 #   = 3.62 s, rounded up to 4.0 s.
 DERIVED_NETWORK_TIMEOUT_S = 4.0
-
-_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]+$")
-
 
 class GatewayProtocolError(Exception):
     category = "protocol_error"
@@ -133,7 +129,6 @@ ERROR_RESPONSE_STATUS = {
     "invalid_json": 400,
     "forbidden_client": 403,
     "not_found": 404,
-    "method_not_allowed": 405,
     "gateway_internal_error": 500,
 }
 

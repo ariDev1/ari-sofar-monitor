@@ -1,25 +1,33 @@
-# Mandatory engineering principles
+# AGENTS.md
 
-Measurement first. Interpretation second. Never the other way around.
+Local-first read-only SOFAR HYD monitor: Python 3.12/aiohttp, SQLite schema v9, vanilla JS UI; transports `solarman_v5`, local `modbus_rtu`, `remote_rtu` via authenticated ARI gateway. Version is in `pyproject.toml`.
 
-- Preserve original Modbus register words, their signs after decoding, timestamps, timing, repeated values, unusual values, and missingness. Never adjust, invert, replace, clip, smooth, filter, or normalize evidence.
-- Keep raw registers, decoded quantities, and calculated quantities in separate data layers. Every decoded quantity must identify its raw evidence and decoder version.
-- Communication validity is distinct from physical measurement accuracy. Documented definitions are distinct from experimentally validated definitions.
-- Visualization must never be authoritative for measurement truth.
-- Treat unexpected electrical behaviour as a research observation, not automatically an error.
-- This project is read-only: Modbus function code 03 only. Never write configuration, control devices, modify firmware, scan registers without authorization, or alter logger configuration.
-- No cloud service is required. Do not expose logger ports to the public internet.
-- An unavailable device must not interrupt another device's acquisition; never fabricate data during failures.
-- Keep device-specific/private configuration and operational databases out of tracked example files.
-- Persist successful raw response blocks before decoding. A local decode/storage failure is not a physical communication failure.
-- Use only catalogues explicitly assigned to each device; retain catalogue and decoder identities with evidence.
-- Database schema changes require versioned additive migrations and evidence-preservation tests.
-- Public fixtures must not contain device/logger serials or private network configuration.
-- The graphical service owns acquisition once per configured local physical channel; browsers only query persisted evidence and must never start workers or invoke Modbus.
-- Browser/WebSocket notifications are not measurement truth. Latest displayed snapshots must come from completed persisted cycles; historical points must resolve to exact stored measurements.
-- Original raw words, decoded rows and backend-calculated quantities remain separate even when rendered together. Plot geometry may scale axes but must not alter evidence values.
-- Cross-workstation logger ownership is operational, not guaranteed by local locks; do not claim distributed serialization.
-- Keep reference Emonio source separate: its source-available license restricts company use. Do not copy reference code without appropriate licensing permission.
-- Auxiliary/configuration research must gate optional multiword reads on documented per-device capability masks and a reviewed FC03 allowlist; a catalogue entry is not physical-read authorization. Never read reset-on-read/undocumented registers or write page/schedule selectors.
-- A user-reported app value or physical experiment is reference context, not locally acquired Modbus evidence. The first observed state change is not the physical change instant. Preserve distinct source labels and unknown firmware applicability.
-- Configuration snapshots, inverter serials and experimental results are private operational data. Do not commit raw snapshots, private reports or live screenshots.
+## Invariants
+
+- Measurement first; preserve raw words, decoded signs/timestamps/timing/repeats/unusual values/missingness without adjustment or fabrication. Separate raw, decoded and calculated/estimated layers with catalogue/decoder provenance; persist raw before decode; decode/storage failure is not communication failure.
+- FC03 read-only only: no writes, broadcasts, scans, unapproved registers, selector writes or device/logger configuration changes. Only reviewed allowlists + capability masks authorize optional reads; a catalogue entry is not authorization.
+- Preserve historical causality, physical device/catalogue identities, formulas/signs/units, durability, provenance, retention, backup/restore, API contracts, themes and independent workers. Communication validity, freshness and qualification are distinct; failures never fabricate values and one device failure never stops another.
+- Schema v9; migrations must be additive/versioned with evidence-preservation tests (`storage.py`, `backup.py`, `migration_lock.py`). Service owns acquisition once per local channel; browser/WebSocket is query/display only.
+- Preserve RS485 20 ms gap, channel/gateway ownership, auth/allowlist, bounded timeouts, quarantine/late-response safeguards and no automatic retries. Inactive interfaces are never polled; no fallback/runtime switching.
+- Never commit config/credentials/databases/backups/serials/private network/reports/screenshots; never expose logger/gateway/serial ports publicly; do not copy license-restricted Emonio source.
+
+## Authoritative locations
+
+- `docs/README.md`: topic → source/test map. `docs/architecture.md`: ownership/runtime flow. Topic contracts live in `docs/`.
+- Modules: `devices.py` config/interfaces; `runtime.py`+`transport/` reads/construction/ownership/errors; `gateway/` standalone RS485 service; `acquisition*.py`+`scheduling.py`+`identity.py` workers; `catalogue.py`/`decoder.py`/`auxiliary*.py`/`metadata_discovery.py`/`diagnostics.py` domain; `calculations.py`/`derived.py`/`counters.py`/`capability.py`/`evidence*.py` math/views; `storage.py`/`backup.py`/`retention.py` persistence; `web/` API + `web/frontend/` UI; `cli.py`/`chint/` CLI/passive meter.
+- Tests in `tests/` are named by subsystem (`test_modbus_rtu*`, `test_remote_rtu*`, `test_flexible_communication*`, `test_acquisition*`, `test_v092_*`, `test_*_browser.py`). Preserve assertions; add focused synthetic coverage.
+
+## Commands
+
+```bash
+.venv/bin/python -m pip install -e '.[test,solarman,rtu]'
+.venv/bin/python -m pytest -q                         # full suite
+.venv/bin/python -m pytest -q tests/test_modbus_rtu.py tests/test_remote_rtu.py
+.venv/bin/python -m compileall -q src tests tools scripts && git diff --check
+```
+
+Use isolated temp databases and fake serial/loopback gateway fixtures. Never touch production config/databases/services, real serial ports, inverters/loggers or Omarchy; never restart production services.
+
+## Workflow and publication
+
+Inspect `git status`; edit the smallest authoritative module(s); update focused tests and one authoritative doc when a contract changes; run targeted tests then full regression when practical; preserve compatibility wrappers/legacy config. Local commits only when requested; no merge/push/tag/re-tag/deployment without owner authorization; never rewrite history/published tags. Historical release reports stay in Git history/tags, not the active tree.

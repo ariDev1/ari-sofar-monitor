@@ -174,7 +174,7 @@ catalogue semantics are `provisional` (Q, PCC PF, reported S) or `candidate`
   reconstructed only under valid same-cycle grid-connected state and
   same-block PCC evidence, with explicit assumptions/provenance and direct
   reported voltage precedence; see
-  [experimental electrical reconstruction](v0.8.3-experimental-electrical-reconstruction.md).
+  [experimental electrical reconstruction](electrical-reconstruction.md).
 * Total apparent power is not substituted: `0x0487`/`0x048A` are reported
   unsupported zeros. A same-block `hypot(P, Q)` value is calculated only when
   the corresponding Q is itself declared supported (device_1 total).

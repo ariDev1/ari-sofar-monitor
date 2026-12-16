@@ -17,6 +17,7 @@ from aiohttp import web
 
 from .channels import GatewayChannelManager, GatewayChannelManagerClosed
 from .config import GatewayConfig, GatewayConfigurationError
+from .security import TokenFileError, load_owner_only_token
 from .protocol import (
     ERROR_RESPONSE_STATUS,
     PROTOCOL_VERSION,
@@ -33,27 +34,10 @@ _LOGGER = logging.getLogger("ari_sofar.gateway")
 
 
 def load_gateway_token(token_file: str | Path) -> str:
-    path = Path(token_file)
     try:
-        info = path.stat()
-    except FileNotFoundError as exc:
-        raise GatewayConfigurationError(
-            f"Gateway token file does not exist: {path}") from exc
-    except OSError as exc:
-        raise GatewayConfigurationError(
-            f"Cannot inspect gateway token file: {exc}") from exc
-    if info.st_mode & 0o077:
-        raise GatewayConfigurationError(
-            "Gateway token file permissions are too open; restrict to owner only "
-            "(for example chmod 600)")
-    try:
-        token = path.read_text(encoding="utf-8").strip()
-    except OSError as exc:
-        raise GatewayConfigurationError(
-            f"Cannot read gateway token file: {exc}") from exc
-    if not token:
-        raise GatewayConfigurationError("Gateway token file is empty")
-    return token
+        return load_owner_only_token(token_file)
+    except TokenFileError as exc:
+        raise GatewayConfigurationError(str(exc)) from exc
 
 
 class RequestRegistry:
@@ -446,11 +430,6 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                      "responsiveness"),
         }
         return web.json_response(envelope, status=200)
-
-    async def method_not_allowed(request: web.Request):
-        return failure_response(
-            request_id=None, category="method_not_allowed",
-            message="Only the documented gateway endpoints and methods are supported")
 
     app.router.add_post(READ_ENDPOINT, read_holding_registers)
     app.router.add_get(STATUS_ENDPOINT, status)

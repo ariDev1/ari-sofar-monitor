@@ -33,5 +33,5 @@ used.
   summary across all artifacts.
 
 Reproduce with `tools/benchmarks/` scripts and methodology in
-`docs/v0.9.2-benchmark-methodology.md`. Results describe this workstation,
+`docs/benchmark-methodology.md`. Results describe this workstation,
 isolated synthetic data and warm-cache repeats; see documented limitations.

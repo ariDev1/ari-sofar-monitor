@@ -10,8 +10,7 @@ from ari_sofar.battery import (configured_capacity_estimate,
                                decode_served_pack,
                                inferred_nominal_capacity)
 from ari_sofar.acquisition_control import AcquisitionControlError
-from ari_sofar.devices import (LEGACY_INTERFACE_ID, NO_ACTIVE_INTERFACE,
-                                RETENTION_HOURS,
+from ari_sofar.devices import (RETENTION_HOURS,
                                 active_communication_interface,
                                 configured_interfaces)
 from ari_sofar.diagnostics import HISTORY_FIELDS
@@ -334,16 +333,8 @@ def _transport_parameters(device):
             "port": None,
             "provenance_scope": "current_configuration_only",
         }
-    parameters = {
-        "transport": active.transport,
-        "address": active.address,
-        "slave_id": active.slave_id,
-        "provenance_scope": "current_configuration_only",
-    }
-    parameters.update(_interface_parameters(active))
+    parameters = _interface_parameters(active)
     parameters["transport"] = active.transport
-    parameters["address"] = active.address
-    parameters["slave_id"] = active.slave_id
     parameters["provenance_scope"] = "current_configuration_only"
     return parameters
 

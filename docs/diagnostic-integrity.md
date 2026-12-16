@@ -1,4 +1,4 @@
-# v0.6.5 diagnostic integrity and semantic investigation
+# Diagnostic integrity and semantic investigation
 
 This record separates **confirmed findings** from **open hypotheses**. No
 device was contacted for this milestone: all numbers come from stored evidence
