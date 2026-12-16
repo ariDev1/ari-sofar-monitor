@@ -1,10 +1,12 @@
 # Independent ARI EMS architecture and safety design (research/design only)
 
-Status: design and read-only foundation, 2026-12-16. **No write-capable EMS
-component, gateway write endpoint, inverter write path, Passive Mode activation
-or browser control is implemented.** The production monitor remains a local,
-single-owner, read-only FC03 acquisition/query service with schema v9 and
-unchanged configuration/UI contracts. Related evidence is in
+Status: Phase 2 read-only EMS foundation implemented, 2026-12-16. **No
+write-capable EMS component, gateway write endpoint, inverter write path,
+Passive Mode activation or browser control is implemented.** The production
+monitor remains a local, single-owner, read-only FC03 acquisition/query service
+with schema v9 and unchanged configuration/UI contracts. The implemented
+shadow/replay/simulator/research-DB/workspace details and commands are in
+[ems.md](ems.md); related evidence is in
 [external-energy-management](research/external-energy-management.md) and
 [passive-mode-registers](research/passive-mode-registers.md).
 
@@ -20,6 +22,7 @@ Current runtime ownership and read-only invariants stay intact:
 | CHINT passive meter path | `chint/` + separate schema-v1 meter DB | Receive-only passive frames/exchanges/observations; synthetic fixtures only until physical capture authorized; never polls meter |
 | Browser/API | `web/application.py`, `routes.py`, `frontend/` | Query/display only; cannot contact logger/inverter or write configuration |
 | Research diagnostic | `ems_research.py`, `tools/ems_diagnostic.py` | Not imported by production; fixed FC03-only external-control read plan; exclusive ownership; separate evidence DB; no write method |
+| EMS research runtime | `ems/*`, `config.ems.example.toml`, viewer EMS workspace | Separate disabled-by-default shadow/replay/simulation engine consuming existing measurements; separate research DB; GET-only API/workspace; no transport/write path |
 
 A future independent EMS controller must be a **separate process/service** with
 its own explicit authorization, audit, failure handling and write-capable
@@ -94,6 +97,15 @@ Design principles:
   and independent workers. New EMS research artefacts are additive/separate.
 
 ## 3. Read-only diagnostic foundation (implemented)
+
+Phase 2 additionally implements the transport-free `ems/` subsystem: normalized
+measurement frames and sign conversions, validation, five deterministic
+strategies, centralized operational constraints, I32 simulator, separate
+research SQLite persistence, read-only historical replay, shadow-mode runner
+consuming persisted cycles, comparative/event reporting, GET-only API and a
+hidden-by-default viewer workspace. See [ems.md](ems.md) for exact contracts,
+configuration, database schema and practical commands. None of these modules
+import transports/acquisition; no physical write method exists.
 
 `registers/sofar_hyd_g3_ems_research.toml` is separate and disabled by default
 (`research_only=true`, `enabled_by_default=false`,
@@ -228,10 +240,11 @@ defense in depth; none of these may be deferred to UI-only checks:
 
 | Stage | Content | Status / gate |
 |---|---|---|
-| 0 | Read-only research docs, provenance catalogue, fixed FC03 diagnostic tool, synthetic regression tests, live read-only baseline on ARI + Labor | **Completed on this branch**; no writes |
+| 0 | Read-only research docs, provenance catalogue, fixed FC03 diagnostic tool, synthetic regression tests, live read-only baseline on ARI + Labor | **Completed**; no writes |
+| 0b | Read-only EMS core: normalized model/signs, validation, strategies A–E, phase analysis, constraints, simulator, separate research DB, historical replay, shadow runner (disabled default), comparative reporting, GET API and hidden-by-default workspace | **Completed on this branch**; no writes |
 | 1 | Operator-authorized periodic read-only monitoring of EMS-relevant readbacks (if needed) and matched observations with independent meters; resolve ARI `0x1060`/EPS/safety-profile hypotheses | Separate authorization; never expand production polling or gateway allowlist without review |
 | 2 | CHINT passive physical capture with isolated receive-only tap and offline comparison | Blocked by hardware/serial-parameter/ownership/authorization prerequisites |
-| 3 | Offline/online shadow mode using read-only evidence; metrics/decision audit; no command transmission | Design only; requires representative data and acceptance metrics |
+| 3 | Offline/online shadow mode using read-only evidence; metrics/decision audit; no command transmission | **Implementation foundation completed (disabled by default)**; future deployment needs operator-approved `--ems-config` shadow activation and representative data |
 | 4 | Write-capable EMS prototype on isolated bench/simulated gateway; sign/scale/safety/fallback validation | Separate design/authorization; not part of current read-only gateway/protocol |
 | 5 | Supervised low-power controlled physical test with backup, rollback, independent watchdogs and evidence checklist | Requires explicit written operator authorization and all evidence gates |
 | 6 | Optional production EMS operation | Only after proven safety, reliability, wear and operational ownership model; monitor remains independent/read-only |

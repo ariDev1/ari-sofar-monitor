@@ -184,6 +184,10 @@ firmware update caused the Labor communication problem is not established (the
 observed communication issue was caused by a monitoring backend retaining the
 SOLARMAN TCP connection; communication is now available).
 
+Phase 2 subsequently implemented the read-only EMS core/shadow/replay/
+simulation research subsystem and hidden-by-default viewer workspace documented
+in [ems.md](../ems.md); it remains physically read-only and disabled by default.
+
 ## 2. What was built in this branch (read-only foundation)
 
 | Artifact | Purpose | Safety boundary |
