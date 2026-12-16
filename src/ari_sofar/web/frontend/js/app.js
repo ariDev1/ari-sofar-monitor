@@ -238,7 +238,8 @@ async function refresh(id = selected, token = generation, options = {}) {
     document.getElementById("device-name").title = device?.name || id;
     text("target-address", device?.address);
     text("target-address-label", device?.transport === "modbus_rtu"
-      ? "Serial path" : "Device IP");
+      ? "Serial path" : device?.transport === "remote_rtu"
+      ? "Gateway" : "Device IP");
     document.getElementById("target-address").title = device?.transport === "modbus_rtu"
       ? "Configured persistent serial device path; not proof of current physical link"
       : "Configured logger address; not proof of current physical link";

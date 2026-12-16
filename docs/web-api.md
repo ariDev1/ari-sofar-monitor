@@ -64,14 +64,20 @@ Historical query connections use SQLite `mode=ro`; the service initializes/migra
 CHINT meter evidence uses a **separate meter SQLite database** with its own schema version 1. The v0.9.2 operational inverter schema is **v9** (additive indexes only; existing schema-v8 deployments remain on v8 until separately authorized migration). Meter endpoints are read-only and never start acquisition or open a serial interface. A missing meter database returns no observations, not zeros; synthetic sessions remain labelled `synthetic_fixture` in every response.
 
 
-## Native Modbus RTU additive fields
+## Native Modbus RTU, flexible interfaces and remote RTU additive fields
 
-For a `modbus_rtu` device, `/api/v1/devices` and diagnostics include additive
-`transport_parameters` (serial path, slave ID, baud/framing, timeout, configured
-minimum gap, no flow control) and `transport_provenance` explaining that this is
-current configuration only (schema v9 does not persist per-sample transport
-provenance). RTU device metadata reports `port: null` instead of a meaningless
-TCP port; SOLARMAN metadata/port behavior is unchanged. RTU diagnostics also
-report host-observed configured timing (`transport_timing`), not electrical wire
-timing. Browser routes remain query-only and never start acquisition or perform
-Modbus requests.
+`/api/v1/devices` and diagnostics include an additive `communication` object and
+top-level `interfaces`, `active_interface`, `communication_state`,
+`identity_verification`, `transport_diagnostics` and `transport_provenance`.
+Each interface reports stable id/name/transport/enabled/selected/status and
+transport-specific safe parameters. Inactive alternatives use
+`not_selected_not_polled` / `Not selected — not polled`. SECRET token files and
+historical transport provenance are never exposed; SOLARMAN logger serial
+values remain withheld (`logger_serial: null`, configured flag only). Remote RTU
+includes gateway endpoint/channel/TLS mode and reported serial latency/parameters,
+network RTT and gateway reachability/failure distinction. Current interface
+metadata is explicitly `current_configuration_only`; schema v9 does not persist
+per-history transport provenance. Diagnostics report host-observed gateway/local
+timing separately from client network RTT; electrical wire timing is not
+claimed. Browser routes remain query-only, never start acquisition, and provide
+no runtime interface-switch or Modbus-write control.

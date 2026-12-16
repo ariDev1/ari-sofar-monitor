@@ -40,6 +40,22 @@ class TransportDeviceUnavailableError(TransportConnectionError):
     category = "device_unavailable"
 
 
+class TransportGatewayUnavailableError(TransportConnectionError):
+    category = "gateway_unavailable"
+
+
+class TransportTlsError(TransportConfigurationError):
+    category = "tls_error"
+
+
+class TransportAuthenticationError(TransportError):
+    category = "authentication_error"
+
+
+class TransportGatewayBusyError(TransportError):
+    category = "gateway_busy"
+
+
 class TransportSerialPermissionError(TransportError):
     category = "permission_error"
 
@@ -50,6 +66,14 @@ class TransportConnectionLostError(TransportConnectionError):
 
 class TransportTimeoutError(TransportConnectionError):
     category = "timeout"
+
+
+class TransportGatewayTimeoutError(TransportTimeoutError):
+    category = "gateway_timeout"
+
+
+class TransportNetworkTimeoutError(TransportTimeoutError):
+    category = "network_timeout"
 
 
 class TransportCancelledError(TransportError):
@@ -75,14 +99,6 @@ class TransportInvalidResponseError(TransportError):
 
 
 def classify_transport_exception(exc: BaseException) -> str:
-    """Return an explicit category for a transport exception.
-
-    Known transport error classes use their declared category; built-in
-    timeout/connection error classes are mapped from their actual Python
-    hierarchy; other OSError subclasses are classified as connection errors
-    (matching the established socket behavior); everything else remains
-    configuration/unknown unless explicitly wrapped by a transport.
-    """
     if isinstance(exc, TransportError):
         return exc.category
     if isinstance(exc, TimeoutError):
@@ -95,15 +111,10 @@ def classify_transport_exception(exc: BaseException) -> str:
 
 
 def startup_failure_outcome(exc: BaseException) -> str:
-    """Map connection-establishment failure to the persisted cycle outcome.
-
-    Only confirmed connection/timeout/unavailable failures become
-    ``connection_error``; configuration, ownership, permission and unknown
-    errors are not misclassified as network failure.
-    """
     category = classify_transport_exception(exc)
     if category in ("connection_error", "connection_lost", "timeout",
-                    "device_unavailable"):
+                    "device_unavailable", "gateway_unavailable",
+                    "network_timeout"):
         return "connection_error"
     return "configuration_error"
 

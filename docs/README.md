@@ -10,6 +10,7 @@ their original Git release tags below and in Git history.
 - [README](../README.md) — installation, startup, workstation, CLI and security.
 - [Architecture](architecture.md) — service architecture, evidence layers and release architecture.
 - [Native Modbus RTU transport](modbus-rtu.md) — verified SOFAR parameters, optional `[rtu]` installation, configuration, timing, ownership, late-response recovery, provenance limits and deployment prerequisites.
+- [Remote RS485 gateway and flexible interfaces](remote-rs485-gateway.md) — multiple configured interfaces per inverter, explicit active selection, legacy compatibility, `remote_rtu` client, dedicated gateway protocol/security/allowlist/timeouts, identity verification, viewer communication info and deployment prerequisites.
 - [Web API](web-api.md) — `/api/v1` and WebSocket contracts, compact/full modes and export policy.
 - [Configuration evidence](configuration-evidence.md) — auxiliary/schema-v6/v7 evidence and migration history.
 - [Rolling measurement retention](v0.7.6-rolling-retention.md) — retention policy, deletion order and operational semantics.

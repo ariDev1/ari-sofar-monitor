@@ -99,6 +99,14 @@ class AcquisitionControl:
         self._error = None
         self._updated_at = _now()
         self._in_flight = 0
+        self._error_category = None
+        self._identity_verification = {
+            "state": "unverified",
+            "verified": False,
+            "blocked": False,
+            "detail": "Identity verification has not run yet",
+        }
+        self._transport_diagnostics = {}
 
     @property
     def requested(self):
@@ -114,6 +122,9 @@ class AcquisitionControl:
                 "error": self._error,
                 "updated_at": self._updated_at,
                 "in_flight": self._in_flight,
+                "error_category": self._error_category,
+                "identity_verification": dict(self._identity_verification),
+                "transport_diagnostics": dict(self._transport_diagnostics),
             }
 
     def request_pause(self):
@@ -153,14 +164,16 @@ class AcquisitionControl:
             if self._requested:
                 self._actual = "online"
                 self._error = None
+                self._error_category = None
                 self._updated_at = _now()
                 self._condition.notify_all()
 
-    def mark_offline(self, error):
+    def mark_offline(self, error, category=None):
         with self._condition:
             if self._requested:
                 self._actual = "offline"
                 self._error = str(error) if error else "communication unsuccessful"
+                self._error_category = category
                 self._updated_at = _now()
                 self._condition.notify_all()
 
@@ -169,8 +182,19 @@ class AcquisitionControl:
             if not self._requested:
                 self._actual = "paused"
                 self._error = str(error) if error else None
+                self._error_category = None
                 self._updated_at = _now()
                 self._condition.notify_all()
+
+    def set_identity_status(self, status):
+        with self._condition:
+            self._identity_verification = dict(status)
+            self._updated_at = _now()
+            self._condition.notify_all()
+
+    def set_transport_diagnostics(self, diagnostics):
+        if isinstance(diagnostics, dict):
+            self._transport_diagnostics = dict(diagnostics)
 
     def begin_request(self):
         with self._condition:
@@ -223,3 +247,13 @@ class GatedTransport:
 
     def disconnect(self):
         return self.transport.disconnect()
+
+    def diagnostics(self):
+        diagnostics = getattr(self.transport, "diagnostics", None)
+        return diagnostics() if callable(diagnostics) else {}
+
+    def cancel(self):
+        cancel = getattr(self.transport, "cancel", None)
+        if callable(cancel):
+            return cancel()
+        return None

@@ -20,6 +20,63 @@ function setActionFeedback(id, message) {
   const node = document.getElementById(id);
   if (node) node.textContent = message || "";
 }
+function communicationSummaryValues(communication, device) {
+  const comm = communication || device?.communication || {};
+  const values = {
+    "Selected interface": comm.active_interface && comm.active_interface !== "none"
+      ? `${comm.active_interface} · ${comm.transport || "—"}`
+      : "none (no active interface)",
+    "Communication state": comm.state || "configured",
+    "Last successful acquisition": comm.last_success_at || "No recorded success",
+    "Last communication failure": comm.last_communication_failure
+      ? `${comm.last_communication_failure.outcome}: ${comm.last_communication_failure.error || ""}`
+      : "None",
+    "Identity verification": comm.identity_verification
+      ? `${comm.identity_verification.state || "unverified"}${comm.identity_verification.detail ? ` · ${comm.identity_verification.detail}` : ""}`
+      : "unverified",
+    "Active interface selection": comm.interface_change_note ||
+      "Changing the active interface requires configuration selection and controlled service restart",
+    "Historical transport provenance": comm.historical_provenance ||
+      "Current configuration only; schema v9 does not persist per-interface per-cycle provenance",
+  };
+  const diagnostics = comm.transport_diagnostics || {};
+  const reported = diagnostics.gateway_serial_parameters;
+  for (const iface of comm.interfaces || []) {
+    const parameters = iface.parameters || {};
+    let endpoint = iface.endpoint || "—";
+    if (iface.transport === "solarman_v5") {
+      endpoint += `:${parameters.port ?? "—"} · slave ${parameters.slave_id ?? "—"} · logger serial ${
+        parameters.logger_serial_configured ? "configured (withheld)" : "not set"}`;
+    } else if (iface.transport === "modbus_rtu") {
+      endpoint += ` · ${parameters.serial_baud ?? "—"} baud · ${parameters.serial_bytesize ?? "—"}${parameters.serial_parity ?? "—"}${parameters.serial_stopbits ?? "—"} · slave ${parameters.slave_id ?? "—"} · min gap ${parameters.serial_min_gap_ms ?? "—"} ms · timeout ${parameters.serial_timeout_s ?? "—"} s · flow control ${parameters.flow_control || "none"}`;
+    } else if (iface.transport === "remote_rtu") {
+      endpoint += `:${parameters.port ?? "—"}${parameters.use_tls === false ? " (loopback HTTP/SSH tunnel)" : " (HTTPS)"} · gateway channel ${parameters.gateway_channel ?? "—"} · slave ${parameters.slave_id ?? "—"} · network timeout ${parameters.network_timeout_s ?? "—"} s`;
+      if (iface.selected && reported) {
+        endpoint += ` · reported serial ${reported.serial_baud ?? "—"} baud ${reported.serial_bytesize ?? "—"}${reported.serial_parity ?? "—"}${reported.serial_stopbits ?? "—"} · min gap ${reported.serial_min_gap_ms ?? "—"} ms`;
+        if (diagnostics.last_network_rtt_ms != null) endpoint += ` · network RTT ${diagnostics.last_network_rtt_ms} ms`;
+        if (diagnostics.last_serial_latency_ms != null) endpoint += ` · gateway serial ${diagnostics.last_serial_latency_ms} ms`;
+        if (diagnostics.gateway_state === "unreachable" || diagnostics.gateway_state === "gateway_unavailable") {
+          endpoint += " · gateway unavailable";
+        } else if (diagnostics.last_gateway_reachable) {
+          endpoint += " · gateway reachable";
+          if (comm.state === "device_unavailable" || comm.state === "inverter_timeout" ||
+              comm.state === "connection_lost") endpoint += "; inverter/serial unavailable";
+        }
+      }
+    }
+    const stateLabel = iface.selected ? (iface.status_label || iface.status || "selected")
+      : "Not selected — not polled";
+    values[`Interface ${iface.id.replaceAll("_", " ")} · ${iface.name || iface.id}`] =
+      `id ${iface.id} · ${iface.transport} · ${stateLabel} · ${endpoint}`;
+  }
+  return values;
+}
+function communicationCard(communication, device) {
+  return card("Communication interfaces · current configuration", {
+    ...communicationSummaryValues(communication, device),
+    note: "Inactive alternatives are not polled and never raise communication alarms. Browser actions cannot switch interfaces or issue Modbus requests.",
+  });
+}
 function transportSummary(device) {
   const parameters = device?.transport_parameters || {};
   const summary = {
@@ -907,6 +964,7 @@ async function loadDrawer(name, deviceId, cycleId) {
       installation_description: currentDevice?.installation_description,
       note: "Engineering summary first; detailed raw evidence is in the Raw evidence tab.",
     }));
+    panels.overview.append(communicationCard(currentDevice?.communication, currentDevice));
     let snapshot = null;
     try {
       snapshot = await latestSnapshot(deviceId);
@@ -1255,6 +1313,9 @@ async function loadDrawer(name, deviceId, cycleId) {
       overrun: payload.latest_cycle?.overrun, catalogue: payload.catalogue,
       ...transportFields,
     }));
+    if (payload.communication || payload.transport_parameters) {
+      body(name).append(communicationCard(payload.communication, currentDevice));
+    }
     for (const block of payload.blocks) body(name).append(card(`Block ${block.name.toUpperCase()}`, block));
   } else if (name === "raw") {
     const blockFilter = document.getElementById("raw-block").value;
@@ -1330,13 +1391,15 @@ export function updateContext(device, cycleId) {
   // invalidate a drawer that is currently being rendered: an interrupted
   // render would silently leave later tabs empty without any console error.
   if (changedDevice || !body("device").childElementCount)
-    body("device").replaceChildren(card("Configured device · not acquired", {
-      id: device?.id, name: device?.name, model: device?.model, firmware: device?.firmware,
-      ...transportSummary(device), poll_interval: device?.poll_interval,
-      configured_battery_capacity_kwh: device?.battery_capacity_kwh,
-      battery_capacity_source: device?.battery_capacity_source,
-      installation_description: device?.installation_description,
-    }));
+    body("device").replaceChildren(
+      card("Configured device · not acquired", {
+        id: device?.id, name: device?.name, model: device?.model, firmware: device?.firmware,
+        ...transportSummary(device), poll_interval: device?.poll_interval,
+        configured_battery_capacity_kwh: device?.battery_capacity_kwh,
+        battery_capacity_source: device?.battery_capacity_source,
+        installation_description: device?.installation_description,
+      }),
+      communicationCard(device?.communication, device));
   const open = document.querySelector(".drawer:not([hidden])");
   if (!open || !currentDevice || open.dataset.drawer === "export") return;
   const refreshable = !["settings", "energy-counters", "device"].includes(open.dataset.drawer);

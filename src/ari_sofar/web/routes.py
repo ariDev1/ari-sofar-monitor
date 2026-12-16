@@ -10,7 +10,10 @@ from ari_sofar.battery import (configured_capacity_estimate,
                                decode_served_pack,
                                inferred_nominal_capacity)
 from ari_sofar.acquisition_control import AcquisitionControlError
-from ari_sofar.devices import RETENTION_HOURS
+from ari_sofar.devices import (LEGACY_INTERFACE_ID, NO_ACTIVE_INTERFACE,
+                                RETENTION_HOURS,
+                                active_communication_interface,
+                                configured_interfaces)
 from ari_sofar.diagnostics import HISTORY_FIELDS
 from ari_sofar.retention import (RetentionConfirmationRequired,
                                  RetentionError)
@@ -282,32 +285,188 @@ def _pcc_source(evidence):
     }
 
 
-def _transport_parameters(device):
-    """Configuration view; never historical per-sample transport provenance."""
+def _interface_parameters(interface):
     parameters = {
-        "transport": device.transport,
-        "address": device.address,
-        "slave_id": device.slave_id,
-        "provenance_scope": "current_configuration_only",
+        "address": interface.address,
+        "slave_id": interface.slave_id,
     }
-    if device.transport == "modbus_rtu":
+    if interface.transport == "solarman_v5":
+        parameters.update({
+            "port": interface.port,
+            "logger_serial_configured": bool(interface.logger_serial),
+            "logger_serial": None,
+        })
+    elif interface.transport == "modbus_rtu":
         parameters.update({
             "port": None,
-            "serial_baud": device.serial_baud,
-            "serial_bytesize": device.serial_bytesize,
-            "serial_parity": device.serial_parity,
-            "serial_stopbits": device.serial_stopbits,
-            "serial_timeout_s": device.serial_timeout_s,
-            "serial_min_gap_ms": device.serial_min_gap_ms,
+            "serial_baud": interface.serial_baud,
+            "serial_bytesize": interface.serial_bytesize,
+            "serial_parity": interface.serial_parity,
+            "serial_stopbits": interface.serial_stopbits,
+            "serial_timeout_s": interface.serial_timeout_s,
+            "serial_min_gap_ms": interface.serial_min_gap_ms,
             "flow_control": "none",
         })
-    else:
-        parameters["port"] = device.port
+    elif interface.transport == "remote_rtu":
+        parameters.update({
+            "port": interface.port,
+            "gateway_channel": interface.gateway_channel,
+            "use_tls": interface.use_tls,
+            "ca_file_configured": bool(interface.ca_file),
+            "token_file_configured": bool(interface.token_file),
+            "network_timeout_s": interface.network_timeout_s,
+            "flow_control": None,
+            "reported_by_gateway_only": ["serial_baud", "serial_bytesize",
+                                         "serial_parity", "serial_stopbits",
+                                         "serial_min_gap_ms", "serial_timeout_s"],
+        })
     return parameters
 
 
+def _transport_parameters(device):
+    """Configuration view; never historical per-sample transport provenance."""
+    active = active_communication_interface(device)
+    if active is None:
+        return {
+            "transport": None,
+            "address": None,
+            "slave_id": None,
+            "port": None,
+            "provenance_scope": "current_configuration_only",
+        }
+    parameters = {
+        "transport": active.transport,
+        "address": active.address,
+        "slave_id": active.slave_id,
+        "provenance_scope": "current_configuration_only",
+    }
+    parameters.update(_interface_parameters(active))
+    parameters["transport"] = active.transport
+    parameters["address"] = active.address
+    parameters["slave_id"] = active.slave_id
+    parameters["provenance_scope"] = "current_configuration_only"
+    return parameters
+
+
+_COMMUNICATION_STATE_BY_CATEGORY = {
+    "timeout": "inverter_timeout",
+    "gateway_timeout": "gateway_timeout",
+    "network_timeout": "network_timeout",
+    "connection_lost": "connection_lost",
+    "gateway_unavailable": "gateway_unavailable",
+    "authentication_error": "authentication_failure",
+    "tls_error": "tls_error",
+    "ownership_conflict": "serial_ownership_conflict",
+    "device_unavailable": "device_unavailable",
+    "permission_error": "serial_permission_error",
+    "protocol_error": "protocol_error",
+    "modbus_exception": "modbus_exception",
+    "invalid_response": "invalid_serial_response",
+    "gateway_busy": "gateway_busy",
+    "identity_mismatch": "identity_mismatch",
+    "identity_unverified": "identity_unverified",
+    "configuration_error": "configuration_error",
+    "cancelled": "cancelled",
+    "missing_dependency": "configuration_error",
+}
+
+
+def _communication_state(device, acquisition, diagnostics_payload,
+                         worker_running=None):
+    if not device.enabled:
+        return "disabled"
+    active = active_communication_interface(device)
+    if active is None:
+        return "no_active_interface"
+    if acquisition is None:
+        return "configured"
+    actual = acquisition.get("actual")
+    if worker_running is False and actual in ("resuming", "pausing"):
+        return "configured"
+    if actual == "paused":
+        return "paused"
+    if actual == "pausing":
+        return "pausing"
+    if actual == "resuming":
+        return "connecting"
+    if actual == "online":
+        return "successful_acquisition"
+    if actual == "offline":
+        category = acquisition.get("error_category")
+        if not category and diagnostics_payload:
+            failure = diagnostics_payload.get("last_communication_failure") or {}
+            error_text = str(failure.get("error") or "").lower()
+            if "networktimeout" in error_text:
+                category = "network_timeout"
+            elif "gateway" in error_text:
+                category = "gateway_unavailable"
+            elif "identity" in error_text:
+                category = "identity_mismatch"
+        return _COMMUNICATION_STATE_BY_CATEGORY.get(category, "device_unavailable")
+    return "configured"
+
+
+def _communication_payload(device, acquisition=None, diagnostics_payload=None, *,
+                           worker_running=None):
+    active = active_communication_interface(device)
+    active_id = active.id if active is not None else None
+    state = _communication_state(device, acquisition, diagnostics_payload,
+                                 worker_running=worker_running)
+    interfaces = []
+    for interface in configured_interfaces(device):
+        selected = active_id == interface.id
+        if not selected:
+            interface_state = "not_selected_not_polled"
+        elif state == "disabled":
+            interface_state = "disabled"
+        elif state in ("configured",) and device.enabled:
+            interface_state = "configured"
+        else:
+            interface_state = state
+        interfaces.append({
+            "id": interface.id,
+            "name": interface.name,
+            "transport": interface.transport,
+            "enabled": interface.enabled,
+            "selected": selected,
+            "active": selected and device.enabled and state not in (
+                "paused", "no_active_interface", "configuration_error",
+                "identity_mismatch", "identity_unverified", "disabled"),
+            "status": interface_state,
+            "status_label": ("Not selected — not polled" if not selected
+                             else interface_state),
+            "endpoint": interface.address,
+            "parameters": _interface_parameters(interface),
+        })
+    acquisition = acquisition or {}
+    communication = {
+        "active_interface": active_id,
+        "selected_interface": active_id,
+        "transport": active.transport if active is not None else None,
+        "state": state,
+        "last_success_at": (diagnostics_payload or {}).get("last_success_at"),
+        "last_communication_failure": (diagnostics_payload or {}).get(
+            "last_communication_failure"),
+        "identity_verification": acquisition.get("identity_verification", {
+            "state": "unverified", "verified": False, "blocked": False,
+            "detail": "No acquisition worker status available"}),
+        "transport_diagnostics": acquisition.get("transport_diagnostics", {}),
+        "interfaces": interfaces,
+        "provenance_scope": "current_configuration_only",
+        "historical_provenance": (
+            "not persisted in schema v9; operational logs are not authoritative "
+            "per-cycle historical transport provenance"),
+        "interface_change_note": (
+            "Changing the active interface currently requires configuration "
+            "selection and a controlled service restart; no automatic fallback "
+            "or runtime switching is implemented"),
+    }
+    return communication
+
+
 def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None,
-              pcc_evidence=None):
+              pcc_evidence=None, acquisition=None, diagnostics_payload=None,
+              worker_running=None):
     # Do not expose logger or inverter serials in the browser or exported fixtures.
     discovery = discovery or {"values": {}, "last_attempt_at": None,
                               "attempt": None,
@@ -322,10 +481,16 @@ def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None
         "completed" if attempt and attempt.get("discovery_status") == "completed"
         else "interrupted" if attempt else "not_attempted")
     transport_parameters = _transport_parameters(device)
+    active = active_communication_interface(device)
+    communication = _communication_payload(device, acquisition,
+                                            diagnostics_payload,
+                                            worker_running=worker_running)
     payload = {"id": device.id, "name": device.name, "model": device.model,
-            "firmware": device.firmware, "transport": device.transport,
-            "address": device.address,
-            "port": (None if device.transport == "modbus_rtu" else device.port),
+            "firmware": device.firmware,
+            "transport": active.transport if active is not None else None,
+            "address": active.address if active is not None else None,
+            "port": (None if active is None or active.transport == "modbus_rtu"
+                     else active.port),
             "poll_interval": device.poll_interval,
             "enabled": device.enabled, "catalogue": device.catalogue,
             "battery_capacity_kwh": device.battery_capacity_kwh,
@@ -339,6 +504,12 @@ def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None
             "discovery": discovery,
             "metadata_interval_s": device.metadata_interval_s,
             "transport_parameters": transport_parameters,
+            "interfaces": communication["interfaces"],
+            "active_interface": communication["active_interface"],
+            "communication_state": communication["state"],
+            "identity_verification": communication["identity_verification"],
+            "transport_diagnostics": communication["transport_diagnostics"],
+            "communication": communication,
             "transport_provenance": (
                 "current_configuration_only; schema v9 does not persist "
                 "per-sample transport provenance"),
@@ -361,13 +532,21 @@ async def devices(request):
         evidence = await _query(request, "battery_capacity_evidence", device.id)
         pack = await _query(request, "battery_pack_evidence", device.id)
         pcc = await _query(request, "pcc_source_evidence", device.id)
-        return discovery, evidence, pack, pcc
+        diagnostic_payload = await _query(request, "diagnostics", device.id)
+        return discovery, evidence, pack, pcc, diagnostic_payload
 
     collected = await asyncio.gather(*(collect(d) for d in devices))
     payload = []
-    for device, (discovery, evidence, pack, pcc) in zip(devices, collected):
-        item = _metadata(device, discovery, evidence, pack, pcc)
-        item["acquisition"] = runtime.acquisition_status(device.id)
+    for device, (discovery, evidence, pack, pcc, diagnostic_payload) in zip(
+            devices, collected):
+        acquisition = runtime.acquisition_status(device.id)
+        worker = runtime.workers.get(device.id)
+        worker_running = worker is not None and not worker.done()
+        item = _metadata(device, discovery, evidence, pack, pcc,
+                         acquisition=acquisition,
+                         diagnostics_payload=diagnostic_payload,
+                         worker_running=worker_running)
+        item["acquisition"] = acquisition
         payload.append(item)
     return web.json_response({"devices": payload,
                               "invalid_devices": list(runtime.settings.invalid_devices),
@@ -603,6 +782,14 @@ async def diagnostics(request):
     details["last_worker_error"] = _runtime(request).last_errors.get(device.id)
     details["acquisition"] = _runtime(request).acquisition_status(device.id)
     details["transport_parameters"] = _transport_parameters(device)
+    acquisition = _runtime(request).acquisition_status(device.id)
+    details["communication"] = _communication_payload(
+        device, acquisition, details,
+        worker_running=details.get("worker_running"))
+    details["identity_verification"] = details["communication"][
+        "identity_verification"]
+    details["transport_diagnostics"] = details["communication"][
+        "transport_diagnostics"]
     if device.transport == "modbus_rtu":
         details["transport_timing"] = {
             "configured_min_gap_ms": device.serial_min_gap_ms,
@@ -610,6 +797,15 @@ async def diagnostics(request):
             "basis": "host_observed_monotonic",
             "note": ("Enforced at the transport boundary; host-observed "
                      "timing is not electrical wire timing"),
+        }
+    elif device.transport == "remote_rtu":
+        details["transport_timing"] = {
+            "configured_min_gap_ms": None,
+            "network_timeout_s": device.network_timeout_s,
+            "basis": "client_network_rtt_plus_gateway_reported_serial_timing",
+            "note": ("Gateway reports host-observed serial timing; client "
+                     "measures network round trip separately. These are not "
+                     "electrical wire timing measurements."),
         }
     return web.json_response(details)
 

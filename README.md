@@ -1,12 +1,16 @@
 # ARI SOFAR Monitor
 
 **Version 0.9.2 — Database Performance and Architectural Hardening** is the
-published release. The `feature/v0.9.2.1-modbus-rtu` candidate adds a native
-read-only Modbus RTU (FC03) transport alongside existing SOLARMAN v5 support;
-Modbus TCP remains explicitly unsupported. Application version remains 0.9.2
-and schema remains **v9**. Current features include local-first read-only SOFAR HYD
-acquisition through SOLARMAN v5 loggers and native Modbus RTU,
-raw-before-decode SQLite evidence storage with schema **v9**,
+published release. The `feature/v0.9.2.1-modbus-rtu` candidate adds flexible
+per-inverter communication interfaces supporting existing SOLARMAN v5, native
+local Modbus RTU (FC03), and the authenticated `remote_rtu` transport via a
+dedicated lightweight ARI RS485 gateway. Multiple alternatives may be configured
+per physical inverter with explicit active-interface selection (currently via
+configuration and controlled service restart; no automatic fallback and no
+runtime switch button). Modbus TCP/raw serial forwarding remain explicitly
+unsupported. Application version remains 0.9.2 and schema remains **v9**.
+Current features include local-first read-only SOFAR HYD acquisition, raw-before-
+decode SQLite evidence storage with schema **v9**,
 bounded indexed history/calculated queries, compact/full API projections,
 versioned backup/check/restore tooling, catalogue-aware historical
 reconstruction, backend-authoritative counter interpretation, structured
@@ -40,21 +44,29 @@ python -m venv .venv
 . .venv/bin/activate
 # SOLARMAN-only installation (pyserial is not required):
 python -m pip install -e '.[test,solarman]'
-# Add native Modbus RTU (optional pyserial==3.5 extra):
-python -m pip install -e '.[test,solarman,rtu]'
+# Add native Modbus RTU and/or remote gateway client (optional pyserial==3.5 extra):
+python -m pip install -e '.[test,solarman,rtu,gateway]'
+# On a remote RS485 host running only the dedicated gateway:
+python -m pip install -e '.[gateway]'
 cp config.example.toml config.toml
 # Edit config.toml with locally reachable logger addresses/serials or a local
 # persistent serial device path for modbus_rtu. Keep private paths out of Git.
 ```
 
-Each inverter independently selects `transport = "solarman_v5"` or
-`transport = "modbus_rtu"`; mixed configurations are supported. Native RTU uses
-9600 8N1, slave 1, FC03 only, a 20 ms minimum inter-request gap and a 1 s
-response timeout with retries disabled. Configuration validation never opens a
-serial device, and a disabled RTU device needs no adapter. See
-[Modbus RTU transport](docs/modbus-rtu.md) for prerequisites, verified
-parameters, ownership, timing, timeout/late-response recovery, error taxonomy,
-historical-provenance limits and deployment guidance.
+Legacy single-transport configuration remains valid unchanged. New configurations
+may define multiple `[[devices.interfaces]]` per physical inverter with an
+explicit `active_interface` (or `"none"`). Only the selected interface connects,
+owns a channel, polls or raises alarms; inactive alternatives display
+`Not selected — not polled`. No automatic failover, simultaneous polling or
+duplicate workers are introduced. Native RTU uses 9600 8N1, slave 1, FC03 only,
+a 20 ms minimum inter-request gap and a 1 s response timeout with retries
+disabled. Configuration validation never opens serial/network hardware, and
+disabled devices/inactive interfaces need no hardware. See
+[Modbus RTU transport](docs/modbus-rtu.md) and
+[remote RS485 gateway and flexible interfaces](docs/remote-rs485-gateway.md) for
+prerequisites, verified parameters, gateway installation/security modes,
+allowlist, ownership, timing, timeout/late-response recovery, error taxonomy,
+identity verification, historical-provenance limits and deployment guidance.
 
 Set `ARI_SOFAR_CONFIG` or pass `--config PATH` to use another configuration. The database path is configurable in TOML.
 
@@ -66,7 +78,7 @@ Set `ARI_SOFAR_CONFIG` or pass `--config PATH` to use another configuration. The
 ari-sofar --config config.toml serve --host 127.0.0.1 --port 8788
 ```
 
-Open `http://127.0.0.1:8788/`. The startup script does not overwrite your configuration or database. It installs the pinned runtime and transport dependencies in `.venv` if necessary (including the optional RTU extra; SOLARMAN-only installations remain usable without pyserial). Stop with Ctrl+C. **One application service per configured logger per workstation** is enforced locally; do not run the CLI acquisition concurrently with the service. Local locks cannot coordinate another computer accessing the same inverter. Assign one authoritative acquisition workstation at a time.
+Open `http://127.0.0.1:8788/`. The startup script does not overwrite your configuration or database. It installs the pinned runtime and transport dependencies in `.venv` if necessary (including the optional RTU extra; SOLARMAN-only installations remain usable without pyserial). The dedicated gateway entry point can be installed independently with the `gateway` extra and does not start a viewer or database. Stop with Ctrl+C. **One application service per configured logger per workstation** is enforced locally; do not run the CLI acquisition concurrently with the service. Local locks cannot coordinate another computer accessing the same inverter. Assign one authoritative acquisition workstation at a time.
 
 For private-network access, set `ARI_SOFAR_WEB_TOKEN` to a strong local secret and pass `--host` with a private interface address. HTTP Basic authentication on plain HTTP does **not** encrypt credentials; use a trusted network or a secure tunnel. Never expose the server or logger ports to the public internet. Default loopback binding requires no token. No endpoint performs Modbus writes or scanning.
 
@@ -155,6 +167,21 @@ Only with explicit operator confirmation of sole cross-workstation logger owners
 python tools/auxiliary_acceptance.py --config config.toml --confirm-exclusive-ownership
 python tools/state_transition_acceptance.py --config config.toml --confirm-exclusive-ownership --cycles 20
 ```
+
+### Remote RS485 gateway
+
+When the USB/RS485 adapter is attached to another host, run the independent
+lightweight gateway there (`ari-sofar-gateway --config gateway.toml`) and select
+a `remote_rtu` interface on the main workstation. The gateway executes only
+authenticated, explicitly allowlisted FC03 reads using the same native RTU
+timing/CRC/frame/ownership implementation; it has no viewer, measurement
+database, autonomous polling, decoder or calculations. Use private-LAN HTTPS
+with certificate verification and restricted `allowed_clients`, or bind the
+gateway to loopback and use authenticated SSH tunnelling. Credentials/certificates
+stay in local owner-only files outside Git; never expose the gateway or serial
+ports to the public Internet. A sanitized configuration example is
+`config.gateway.example.toml`, and a sanitized systemd example is
+`docs/ari-sofar-gateway.service.example` (do not install it in development).
 
 Both tools use local ownership locks, function code 03 only, raw-first evidence storage and two independent device threads; they are **not** unrestricted register scanners. The first uses a reviewed capability-gated allowlist with at most one auxiliary read after each electrical cycle. Neither tool is invoked by a browser. Do not start them while another workstation owns either logger or while the local service is running. See [protocol definitions](docs/inverter-configuration-registers.md), [firmware compatibility](docs/firmware-compatibility.md), [auxiliary scheduling](docs/auxiliary-acquisition.md), [transition research](docs/on-grid-transition-research.md) and [unresolved definitions](docs/unresolved-register-definitions.md).
 

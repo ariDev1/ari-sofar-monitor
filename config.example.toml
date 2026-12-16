@@ -17,6 +17,61 @@ retention_hours = 24
 # meter_registry = "meters.toml"
 
 # Copy to config.toml and fill in site-specific addresses. config.toml is ignored by git.
+# Legacy flat single-transport devices below remain valid unchanged. Flexible
+# multi-interface configuration is also supported using [[devices.interfaces]]
+# and an explicit active_interface (or "none" for no active interface):
+#
+# [[devices]]
+# id = "inverter_flexible"
+# name = "Flexible example (commented)"
+# model = "HYD 10KTL-3PH"
+# catalogue = "sofar_hyd_g3"
+# enabled = true
+# active_interface = "remote_rs485"   # config selection + controlled restart
+#
+# [[devices.interfaces]]
+# id = "logger"
+# name = "SOLARMAN alternative"
+# transport = "solarman_v5"
+# enabled = true
+# address = "LOGGER_HOST"
+# port = 8899
+# logger_serial = 0
+# slave_id = 1
+#
+# [[devices.interfaces]]
+# id = "local_rs485"
+# name = "Local RS485 alternative"
+# transport = "modbus_rtu"
+# enabled = true
+# address = "/dev/serial/by-id/usb-FTDI_PLACEHOLDER-if00-port0"
+# slave_id = 1
+# serial_baud = 9600
+# serial_bytesize = 8
+# serial_parity = "N"
+# serial_stopbits = 1
+# serial_timeout_s = 1.0
+# serial_min_gap_ms = 20.0
+#
+# [[devices.interfaces]]
+# id = "remote_rs485"
+# name = "Remote RS485 via ARI gateway"
+# transport = "remote_rtu"
+# enabled = true
+# address = "GATEWAY_HOST"
+# port = 8443
+# gateway_channel = "inverter_1"
+# slave_id = 1
+# use_tls = true
+# ca_file = "/etc/ari-sofar-monitor/gateway-ca.pem"
+# token_file = "/etc/ari-sofar-monitor/gateway.token"
+# network_timeout_s = 4.0
+#
+# Only the selected interface is opened/polled; inactive alternatives are
+# `Not selected — not polled` and need not be reachable. Changing active
+# interface currently requires configuration selection and controlled service
+# restart. Gateway host uses the separate sanitized config.gateway.example.toml.
+
 # Each device selects its own transport. Native Modbus RTU additionally requires
 # the optional dependency: pip install -e ".[rtu]" (pyserial 3.5).
 # A mixed installation may keep solarman_v5 here and configure another device
@@ -35,7 +90,6 @@ retention_hours = 24
 # serial_stopbits = 1
 # serial_timeout_s = 1.0
 # serial_min_gap_ms = 20.0
-# poll_interval = 1.0
 # catalogue = "sofar_hyd_g3"
 # (Set enabled true locally only after review; disabled RTU devices require no adapter.)
 #

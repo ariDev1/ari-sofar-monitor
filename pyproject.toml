@@ -13,11 +13,13 @@ dependencies = ["aiohttp==3.14.3"]
 [project.optional-dependencies]
 solarman = ["pysolarmanv5==3.0.6"]
 rtu = ["pyserial==3.5"]
+gateway = ["pyserial==3.5"]
 test = ["pytest>=8"]
 browser = ["playwright==1.66.0"]
 
 [project.scripts]
 ari-sofar = "ari_sofar.cli:main"
+ari-sofar-gateway = "ari_sofar.gateway.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

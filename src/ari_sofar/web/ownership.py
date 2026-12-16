@@ -14,6 +14,9 @@ class ServiceOwnershipError(RuntimeError):
 
 def _lock_path(device):
     channel = device_channel_key(device)
+    if channel is None:
+        raise ServiceOwnershipError(
+            f"{getattr(device, 'id', 'device')}: no active communication interface")
     name = hashlib.sha256(repr(channel).encode()).hexdigest()
     directory = Path(tempfile.gettempdir()) / "ari-sofar-monitor-service"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -32,7 +35,10 @@ def owning_process(device):
     host only, is not cross-workstation ownership, and never terminates or
     unlocks anything.
     """
-    target = str(_lock_path(device))
+    try:
+        target = str(_lock_path(device))
+    except ServiceOwnershipError:
+        return None
     try:
         entries = list(Path("/proc").iterdir())
     except OSError:
@@ -60,6 +66,8 @@ def owning_process(device):
 
 
 def service_active(device):
+    if device_channel_key(device) is None:
+        return False
     fd = _lock_file(device)
     try:
         try:
@@ -77,6 +85,8 @@ class ServiceOwnership:
         self.fds = []
         try:
             for device in devices:
+                if device_channel_key(device) is None:
+                    continue
                 fd = _lock_file(device)
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -150,3 +150,53 @@ is labelled `current_configuration_only` and historical evidence is never
 relabelled. A future additive migration proposal is documented in
 [Modbus RTU transport](modbus-rtu.md) for separate owner approval; no schema v10
 is introduced.
+
+
+## v0.9.2.1 flexible communication and remote RS485 gateway
+
+The candidate extends the v0.9.2.1 work with a physical-inverter /
+communication-interface separation. `Device` remains the stable measurement
+and history identity; additive `[[devices.interfaces]]` configuration defines
+one or more interfaces (`solarman_v5`, local `modbus_rtu`, remote `remote_rtu`).
+Legacy flat single-transport rows remain valid and synthesize one `legacy`
+interface. `active_interface` explicitly selects one active interface (or
+`"none"`); only it is owned, opened, polled and able to produce live errors.
+Inactive alternatives are never polled/alarmed (`Not selected — not polled`),
+and no automatic failover, simultaneous polling or duplicate workers exist.
+Changing active interface currently requires configuration selection and a
+controlled service restart; runtime switching is deliberately deferred.
+
+The dedicated gateway lives in `ari_sofar.gateway` with an independent
+`ari-sofar-gateway` entry point and `[gateway]` optional extra (pyserial only on
+top of the base aiohttp dependency). It reuses `ModbusRtuTransport` directly for
+FC03 framing/CRC, local 20 ms timing, strict validation, ownership and
+quarantine/no-retry behavior; it imports no viewer, SQLite storage, acquisition
+worker, decoder, calculations or frontend. Its versioned JSON HTTPS protocol
+(`ari-rtu-gateway/1`) enforces strict request schema, authorization, explicit
+FC03 register allowlist, bounded body/concurrency/rate limits, bounded duplicate
+suppression, explicit failure envelopes with raw failure evidence, and
+health/status without physical inverter reads. Loopback-bound HTTP is supported
+only for authenticated SSH-tunnel deployment; non-loopback requires TLS with
+certificate verification and Bearer-token authentication from owner-only files.
+Shutdown waits for or safely cancels bounded in-flight serial operations before
+releasing ownership.
+
+`ari_sofar.transport.remote_rtu` implements the shared read-only client contract
+with no pyserial dependency, validates the complete gateway envelope
+(protocol/request ID/session/channel/slave/address/quantity/words), preserves
+raw failure bytes and distinguishes network RTT/timeout/gateway availability/
+authentication/serial failures. Worker reconnect/backoff and capability-mask
+invalidation remain unchanged. Identity verification uses a fixed reviewed
+bundle of existing identity definitions when expected identity/strict policy/
+multiple interfaces require it: known mismatch or strict unverified identity
+blocks measurements (`identity_mismatch`/`identity_unverified`), provisional
+unavailable status is explicit, and existing history is never appended with
+another inverter's measurements. Viewer Device details adds a Communication
+interfaces card/carded diagnostics using existing themes; credentials/serials
+remain withheld and no runtime switching button exists. Schema v9 is preserved;
+current interface metadata is labelled current-configuration-only, historical
+rows are not relabelled, and the proposed future additive acquisition-session
+provenance migration remains for separate approval. Pyserial ownership
+documentation is corrected: `exclusive=True` uses advisory `flock`, not the
+`TIOCEXCL` ioctl; explicit Linux `TIOCEXCL` best-effort is also applied and
+tested on a pseudo-terminal.

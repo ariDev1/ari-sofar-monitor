@@ -1,0 +1,24 @@
+# Sanitized example only. Do not install in the development assignment.
+[Unit]
+Description=ARI SOFAR RS485 Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ari-gateway
+Group=ari-gateway
+# Grant serial device access via local group/udev policy; adjust to site policy.
+SupplementaryGroups=dialout
+ExecStart=/opt/ari-sofar/.venv/bin/ari-sofar-gateway --config /etc/ari-sofar-gateway/gateway.toml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+# No persistent measurement database is required or written by this service.
+
+[Install]
+WantedBy=multi-user.target

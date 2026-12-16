@@ -1,10 +1,11 @@
 # Changelog
 
-## 0.9.2.1 — Native Modbus RTU transport (candidate; not released)
+## 0.9.2.1 — Native Modbus RTU, flexible interfaces and remote RS485 gateway (candidate; not released)
 - Add native read-only Modbus RTU transport (`ari_sofar.transport.modbus_rtu`)
-  through the existing transport registry alongside `solarman_v5`; application
-  version remains 0.9.2 and database schema remains v9 with no schema change.
-  `modbus_tcp` and other transports remain explicitly unsupported.
+  and authenticated `remote_rtu` transport through the existing transport
+  registry alongside `solarman_v5`; application version remains 0.9.2 and
+  database schema remains v9 with no schema change. `modbus_tcp` and raw serial
+  forwarders remain explicitly unsupported.
 - Implement FC03-only request/response framing with CRC-16 Modbus, strict
   address/slave/quantity/length/CRC/exception validation, preserved unsigned
   original register words and preserved available raw response bytes on failure;
@@ -23,8 +24,10 @@
   receive and shutdown operations, quarantine failed/ambiguous sessions,
   preserve/reject pending late bytes without silent flush, enforce conservative
   recovery timing, and never retry automatically.
-- Integrate canonical-path in-process/cross-process serial ownership (`flock`,
-  pyserial `exclusive=True`/`TIOCEXCL`) with worker/service serialization,
+- Integrate canonical-path in-process/cross-process serial ownership (`flock`
+  plus pyserial `exclusive=True`, which uses advisory flock on the serial fd;
+  explicit Linux `TIOCEXCL` best-effort is also applied and tested) with
+  worker/service serialization,
   reconnect by persistent path, capability-mask invalidation after reconnect,
   cancellation and idempotent disconnect; map serial errors to distinct existing
   taxonomy extensions.
@@ -33,13 +36,50 @@
   and timing) while preserving SOLARMAN metadata and all themes. Document schema
   v9 per-sample transport provenance limitation and additive v10 proposal for
   separate owner review in `docs/modbus-rtu.md`.
-- Offline verification: **695 passed, 6 skipped, 0 failed** (browser acceptance
-  **179 passed, 6 skipped**; 78 new tests) including fake serial, pseudo-terminal,
-  ownership, configuration, timing, measurement equivalence and mixed-transport
-  acceptance; no physical serial, inverter, RS485, SOLARMAN or production
-  database/config/service access occurred. Installed-wheel checks verified base
-  package without pyserial and `[rtu]` extra. Physical acceptance on Omarchy and
-  production deployment remain separately authorized.
+- Add flexible per-inverter communication interfaces (`[[devices.interfaces]]`):
+  multiple configured alternatives with stable interface IDs, explicit
+  `active_interface` (or `"none"`), legacy flat configuration synthesis and
+  compatibility, transport-specific static validation without hardware/network
+  access, inactive alternatives `Not selected — not polled`, no automatic
+  fallback/simultaneous polling/duplicate workers, and configuration-selection +
+  controlled-service-restart interface changes (runtime switching deferred).
+- Add dedicated lightweight ARI RS485 gateway (`ari_sofar.gateway`,
+  `ari-sofar-gateway` entry point, optional `[gateway]` pyserial extra) reusing
+  `ModbusRtuTransport` directly; gateway has no viewer/SQLite/acquisition/
+  decoder/calculation imports, enforces strict FC03 request allowlists, no
+  broadcasts/writes/scans, bounded request/concurrency/rate limits, bounded
+  request-ID duplicate suppression, explicit failure/raw-evidence envelopes,
+  loopback HTTP/SSH-tunnel or private-LAN HTTPS with certificate verification and
+  owner-only Bearer token, structured redacted logs, systemd example and graceful
+  serial-ownership release.
+- Add `remote_rtu` client (no pyserial dependency) validating complete
+  protocol/request/session/channel/slave/address/quantity/raw-word envelopes,
+  preserving raw failure evidence, separating network RTT/timeouts from
+  gateway-reported serial timing/errors, deriving the 4.0 s default network
+  deadline from the bounded worst-case gateway path, and never retrying
+  automatically.
+- Add reviewed fixed-bundle inverter identity verification (`identity_policy`
+  provisional/strict; configured or stored expected serial reference): known
+  mismatch or strict unverified blocks measurement persistence
+  (`identity_mismatch`/`identity_unverified`), unavailable verification is
+  explicit provisional, and historical rows are preserved.
+- Add Communication interfaces viewer information (existing Device details
+  Overview/Diagnostics cards, themes preserved) with selected/inactive status,
+  transport-specific parameters, gateway/serial timing and failure distinction,
+  credentials/logger serial withholding, no runtime switch control, and explicit
+  current-configuration-only/historical schema-v9 provenance limitation.
+- Offline verification: **734 passed, 6 skipped, 0 failed** (browser acceptance
+  **180 passed, 6 skipped**; 39 new tests over the 695/179 baseline) including
+  fake serial, pseudo-terminal, ownership, flexible configuration, identity,
+  protocol/security/TLS/allowlist/duplicate/timeout tests, actual gateway+client
+  end-to-end simulated service/viewer equivalence across all three transports,
+  performance/resource checks; no physical serial, inverter, RS485, SOLARMAN or
+  production database/config/service operation occurred. Installed-wheel checks
+  verified base package dependency isolation, `[rtu]` extra, `[gateway]` extra
+  (pyserial only above base aiohttp, no pysolarmanv5), gateway entry point and
+  gateway/remote client pseudo-terminal operation outside the source checkout.
+  Physical acceptance on the remote RS485 host/main workstation and production
+  deployment remain separately authorized.
 
 ## 0.9.2 — Database Performance and Architectural Hardening
 - Add five measured additive schema-v9 indexes only (no evidence row rewrite):

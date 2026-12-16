@@ -376,7 +376,11 @@ def test_pseudo_terminal_fc03_transaction_without_physical_hardware():
     try:
         assert transport.read_holding_registers(0x0404, 1) == [2]
         assert request_seen[0] == bytes.fromhex("01 03 04 04 00 01 C4 FB")
-        assert transport.diagnostics()["successful_transactions"] == 1
+        diagnostics = transport.diagnostics()
+        assert diagnostics["successful_transactions"] == 1
+        assert diagnostics["tioclex_applied"] is True
+        with pytest.raises(OSError):
+            os.close(os.open(slave_path, os.O_RDWR | os.O_NOCTTY))
     finally:
         transport.disconnect()
         thread.join(2)

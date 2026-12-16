@@ -3,7 +3,8 @@
 SOLARMAN ownership keeps its historical (address, port, serial) key.  Native
 Modbus RTU is point-to-point and owns a serial device path: persistent by-id
 paths and volatile /dev/ttyUSB* aliases that resolve to the same device must
-map to the same canonical channel identity.
+map to the same canonical channel identity.  Remote RTU channels are keyed by
+their gateway endpoint and gateway-configured serial channel identity.
 """
 from __future__ import annotations
 
@@ -23,9 +24,31 @@ def canonical_serial_path(address: str) -> str:
     return os.path.normpath(os.path.realpath(expanded))
 
 
-def device_channel_key(device) -> tuple:
-    if getattr(device, "transport", None) == "modbus_rtu":
+def interface_channel_key(interface) -> tuple | None:
+    transport = getattr(interface, "transport", None)
+    if transport == "modbus_rtu":
         return ("modbus_rtu", canonical_serial_path(
-            getattr(device, "address", "")))
-    return (getattr(device, "address", None), getattr(device, "port", None),
-            getattr(device, "logger_serial", None))
+            getattr(interface, "address", "")))
+    if transport == "remote_rtu":
+        address = str(getattr(interface, "address", "")).strip().lower()
+        port = getattr(interface, "port", None)
+        channel = str(getattr(interface, "gateway_channel", "")).strip()
+        return ("remote_rtu", address, port, channel)
+    return (getattr(interface, "address", None), getattr(interface, "port", None),
+            getattr(interface, "logger_serial", None))
+
+
+def device_channel_key(device) -> tuple | None:
+    """Canonical channel key for the selected active interface, if any."""
+    interfaces = getattr(device, "interfaces", ())
+    if interfaces:
+        active = getattr(device, "active_interface", None)
+        if active in (None, "none"):
+            return None
+        selected = next((item for item in interfaces if item.id == active), None)
+        if selected is None:
+            return None
+        return interface_channel_key(selected)
+    if getattr(device, "active_interface", None) == "none":
+        return None
+    return interface_channel_key(device)

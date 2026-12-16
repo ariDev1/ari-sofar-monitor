@@ -102,7 +102,7 @@ def test_cli_and_web_application_module_imports_are_acyclic_and_both_orders_work
 
 def test_transport_registry_is_authoritative_and_unsupported_remains_unavailable(
         monkeypatch):
-    assert supported_transport_ids() == ("solarman_v5", "modbus_rtu")
+    assert supported_transport_ids() == ("solarman_v5", "modbus_rtu", "remote_rtu")
     fake = SimpleNamespace(
         id="synthetic", transport="modbus_rtu_rs485", address="SET_LOCALLY",
         port=8899, logger_serial=0, slave_id=1)

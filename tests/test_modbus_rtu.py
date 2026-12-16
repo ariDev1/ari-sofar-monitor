@@ -723,7 +723,7 @@ def _solarman_block(**overrides):
 
 
 def test_supported_transports_include_native_rtu_and_keep_tcp_unavailable():
-    assert supported_transport_ids() == ("solarman_v5", "modbus_rtu")
+    assert supported_transport_ids() == ("solarman_v5", "modbus_rtu", "remote_rtu")
     from types import SimpleNamespace
     fake_tcp = SimpleNamespace(
         id="tcp", transport="modbus_tcp", address="192.0.2.1",

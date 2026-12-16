@@ -1,4 +1,9 @@
-"""TOML device registry. The registry is authoritative for device identities."""
+"""TOML device registry. The registry is authoritative for device identities.
+
+A physical inverter (Device) owns stable identity/history and one or more
+configured CommunicationInterface alternatives. Legacy flat single-transport
+rows remain valid and are represented internally with one synthesized interface.
+"""
 from dataclasses import dataclass, replace
 from pathlib import Path
 import math
@@ -8,20 +13,39 @@ import tempfile
 import tomllib
 
 from .transport.channel import canonical_serial_path
-from .transport.factory import supported_transport_ids, validate_transport_fields
+from .transport.factory import (SUPPORTED_TRANSPORT_IDS, validate_interface_fields,
+                                validate_transport_fields)
 
 RETENTION_HOURS = (6, 12, 24, 48, 168)
 UNLIMITED_RETENTION_VALUES = (None, 0, "unlimited", "off", "disabled")
-SUPPORTED_TRANSPORTS = supported_transport_ids()
+SUPPORTED_TRANSPORTS = SUPPORTED_TRANSPORT_IDS
+LEGACY_INTERFACE_ID = "legacy"
+NO_ACTIVE_INTERFACE = "none"
+
+# Transport-specific keys accepted in one [[devices.interfaces]] table.
+INTERFACE_COMMON_FIELDS = frozenset({"id", "name", "transport", "enabled"})
+INTERFACE_TRANSPORT_FIELDS = {
+    "solarman_v5": frozenset({
+        "address", "port", "logger_serial", "slave_id"}),
+    "modbus_rtu": frozenset({
+        "address", "slave_id", "serial_baud", "serial_bytesize",
+        "serial_parity", "serial_stopbits", "serial_timeout_s",
+        "serial_min_gap_ms", "serial_xonxoff", "serial_rtscts",
+        "serial_dsrdtr"}),
+    "remote_rtu": frozenset({
+        "address", "port", "gateway_channel", "slave_id", "use_tls",
+        "ca_file", "token_file", "network_timeout_s"}),
+}
+LEGACY_TRANSPORT_FIELDS = frozenset({
+    "transport", "address", "port", "logger_serial", "slave_id",
+    "serial_baud", "serial_bytesize", "serial_parity", "serial_stopbits",
+    "serial_timeout_s", "serial_min_gap_ms", "serial_xonxoff",
+    "serial_rtscts", "serial_dsrdtr", "gateway_channel", "use_tls",
+    "ca_file", "token_file", "network_timeout_s"})
 
 
 def resolve_config_path(config_path: str | Path, value: str | Path) -> Path:
-    """Resolve one configuration-owned path against the config file directory.
-
-    Explicit absolute paths are preserved. Relative paths are relative to the
-    resolved parent directory of the configuration file, never the process
-    working directory.
-    """
+    """Resolve one configuration-owned path against the config file directory."""
     path = Path(value)
     if path.is_absolute():
         return path
@@ -39,14 +63,6 @@ def _same_file(left: Path, right: Path) -> bool:
 
 def _reject_legacy_working_directory_database(
         config_path: Path, field: str, configured: str, resolved: Path) -> None:
-    """Refuse to silently switch away from a legacy CWD-relative evidence DB.
-
-    Existing installations may have been started from a different directory
-    under the old policy, leaving their database at the legacy relative path.
-    The new policy resolves relative paths beside the configuration file. If a
-    legacy database exists at a different path, the operator must resolve it
-    explicitly; nothing is moved, copied or deleted automatically.
-    """
     raw = Path(configured)
     if raw.is_absolute():
         return
@@ -58,8 +74,7 @@ def _reject_legacy_working_directory_database(
         f"configuration-relative path resolves to {resolved}. Refusing to switch "
         f"evidence stores automatically. No files were moved, copied or deleted. "
         f"Intentionally move/rename the existing evidence store, or set an absolute "
-        f"'{field}' path in {config_path}."
-    )
+        f"'{field}' path in {config_path}.")
 
 
 def _finite_number(value, field: str) -> float:
@@ -86,25 +101,165 @@ def _nonempty_string(value, field: str) -> str:
     return value
 
 
-def _validate_device(device: "Device") -> None:
+@dataclass(frozen=True)
+class CommunicationInterface:
+    """One configured communication path belonging to a physical inverter."""
+
+    id: str
+    name: str = ""
+    transport: str = ""
+    enabled: bool = True
+    address: str = ""
+    port: int | None = None
+    logger_serial: int = 0
+    slave_id: int = 1
+    serial_baud: int = 9600
+    serial_bytesize: int = 8
+    serial_parity: str = "N"
+    serial_stopbits: int | float = 1
+    serial_timeout_s: float = 1.0
+    serial_min_gap_ms: float = 20.0
+    serial_xonxoff: bool = False
+    serial_rtscts: bool = False
+    serial_dsrdtr: bool = False
+    gateway_channel: str = ""
+    use_tls: bool = True
+    ca_file: str | None = None
+    token_file: str | None = None
+    network_timeout_s: float = 4.0
+
+
+@dataclass(frozen=True)
+class Device:
+    id: str
+    name: str
+    transport: str = ""
+    address: str = ""
+    poll_interval: float = 1.0
+    enabled: bool = True
+    catalogue: str = "sofar_hyd_g3"
+    logger_serial: int = 0
+    port: int = 8899
+    slave_id: int = 1
+    serial_baud: int = 9600
+    serial_bytesize: int = 8
+    serial_parity: str = "N"
+    serial_stopbits: int | float = 1
+    serial_timeout_s: float = 1.0
+    serial_min_gap_ms: float = 20.0
+    serial_xonxoff: bool = False
+    serial_rtscts: bool = False
+    serial_dsrdtr: bool = False
+    gateway_channel: str = ""
+    use_tls: bool = True
+    ca_file: str | None = None
+    token_file: str | None = None
+    network_timeout_s: float = 4.0
+    interfaces: tuple[CommunicationInterface, ...] = ()
+    active_interface: str | None = None
+    identity_policy: str = "provisional"
+    model: str = ""
+    firmware: str = ""
+    inverter_serial: str = ""
+    logger_firmware: str = ""
+    experimental_configuration: str = ""
+    installation_description: str = ""
+    battery_capacity_kwh: float | None = None
+    metadata_catalogue: str | None = None
+    metadata_interval_s: float = 3600.0
+    bms_discovery: bool = False
+    state_policy: str = "catalogue"
+    state_interval_s: float | None = None
+    state_margin_s: float = 0.05
+    state_latency_factor: float = 2.0
+    state_max_deferrals: int = 5
+    dc_bus_policy: str = "disabled"
+    dc_bus_interval_s: float = 5.0
+    dc_bus_margin_s: float = 0.15
+    dc_bus_latency_factor: float = 2.0
+    dc_bus_max_deferrals: int = 5
+    diagnostics_policy: str = "disabled"
+    diagnostics_catalogue: str | None = None
+    diagnostics_margin_s: float = 0.15
+    diagnostics_latency_factor: float = 2.0
+    diagnostics_max_deferrals: int = 5
+    diagnostics_pcc_mode_exception: bool = False
+
+
+@dataclass(frozen=True)
+class Settings:
+    database: str
+    catalogue_path: str
+    devices: tuple[Device, ...]
+    invalid_devices: tuple[tuple[str, str], ...] = ()
+    meter_database: str | None = None
+    meter_registry: str | None = None
+    retention_hours: int | None = None
+
+
+def configured_interfaces(device: Device) -> tuple[CommunicationInterface, ...]:
+    """Return configured interfaces, synthesizing the legacy interface."""
+    if device.interfaces:
+        return device.interfaces
+    return (CommunicationInterface(
+        id=LEGACY_INTERFACE_ID,
+        name="Legacy interface",
+        transport=device.transport,
+        enabled=True,
+        address=device.address,
+        port=device.port,
+        logger_serial=device.logger_serial,
+        slave_id=device.slave_id,
+        serial_baud=device.serial_baud,
+        serial_bytesize=device.serial_bytesize,
+        serial_parity=device.serial_parity,
+        serial_stopbits=device.serial_stopbits,
+        serial_timeout_s=device.serial_timeout_s,
+        serial_min_gap_ms=device.serial_min_gap_ms,
+        serial_xonxoff=device.serial_xonxoff,
+        serial_rtscts=device.serial_rtscts,
+        serial_dsrdtr=device.serial_dsrdtr,
+        gateway_channel=device.gateway_channel,
+        use_tls=device.use_tls,
+        ca_file=device.ca_file,
+        token_file=device.token_file,
+        network_timeout_s=device.network_timeout_s,
+    ),)
+
+
+def active_communication_interface(device: Device) -> CommunicationInterface | None:
+    if device.interfaces:
+        if device.active_interface in (None, NO_ACTIVE_INTERFACE):
+            return None
+        return next((item for item in device.interfaces
+                     if item.id == device.active_interface), None)
+    if device.active_interface == NO_ACTIVE_INTERFACE:
+        return None
+    return configured_interfaces(device)[0]
+
+
+def device_has_active_interface(device: Device) -> bool:
+    return active_communication_interface(device) is not None
+
+
+def _validate_interface(interface: CommunicationInterface, *, device_enabled: bool) -> None:
+    _nonempty_string(interface.id, "interface id")
+    if interface.id == NO_ACTIVE_INTERFACE:
+        raise ValueError(f"interface id {NO_ACTIVE_INTERFACE!r} is reserved for no active interface")
+    _nonempty_string(interface.name, "interface name")
+    if not isinstance(interface.transport, str) or \
+            interface.transport not in SUPPORTED_TRANSPORTS:
+        raise ValueError(
+            f"unsupported transport {interface.transport!r}; supported: "
+            + ", ".join(SUPPORTED_TRANSPORTS))
+    _boolean(interface.enabled, "interface enabled")
+    require_endpoint = device_enabled and interface.enabled
+    validate_interface_fields(interface, require_endpoint=require_endpoint)
+
+
+def _validate_device(device: Device) -> None:
     _nonempty_string(device.id, "id")
     _nonempty_string(device.name, "name")
-    _integer(device.logger_serial, "logger_serial")
-    if device.logger_serial < 0:
-        raise ValueError("logger_serial must not be negative")
-    if not isinstance(device.transport, str) or device.transport not in SUPPORTED_TRANSPORTS:
-        raise ValueError(
-            f"unsupported transport {device.transport!r}; supported: "
-            + ", ".join(SUPPORTED_TRANSPORTS))
-    if not isinstance(device.address, str):
-        raise ValueError("address must be a string")
-    _integer(device.port, "port")
-    if not 1 <= device.port <= 65535:
-        raise ValueError("port must be 1..65535")
-    _integer(device.slave_id, "slave_id")
-    if not 1 <= device.slave_id <= 247:
-        raise ValueError("slave_id must be 1..247")
-    validate_transport_fields(device)
     _finite_number(device.poll_interval, "poll_interval")
     if device.poll_interval <= 0:
         raise ValueError("poll_interval must be greater than zero")
@@ -114,6 +269,8 @@ def _validate_device(device: "Device") -> None:
                   "experimental_configuration", "installation_description"):
         if not isinstance(getattr(device, field), str):
             raise ValueError(f"{field} must be a string")
+    if device.identity_policy not in ("provisional", "strict"):
+        raise ValueError("identity_policy must be provisional or strict")
     if device.battery_capacity_kwh is not None:
         _finite_number(device.battery_capacity_kwh, "battery_capacity_kwh")
         if not 0 < device.battery_capacity_kwh < 1000:
@@ -177,14 +334,150 @@ def _validate_device(device: "Device") -> None:
     if not 1 <= device.diagnostics_max_deferrals <= 100:
         raise ValueError("diagnostics_max_deferrals must be 1..100")
     _boolean(device.diagnostics_pcc_mode_exception, "diagnostics_pcc_mode_exception")
+    if device.interfaces:
+        if not isinstance(device.interfaces, tuple) or any(
+                not isinstance(item, CommunicationInterface) for item in device.interfaces):
+            raise ValueError("interfaces must contain CommunicationInterface entries")
+        ids = [item.id for item in device.interfaces]
+        if len(set(ids)) != len(ids):
+            raise ValueError("interface IDs must be unique per device")
+        if device.active_interface is None:
+            raise ValueError(
+                "active_interface is required for multi-interface devices "
+                "(use 'none' for no active interface)")
+        if not isinstance(device.active_interface, str):
+            raise ValueError("active_interface must be a string or 'none'")
+        if device.active_interface != NO_ACTIVE_INTERFACE:
+            selected = next((item for item in device.interfaces
+                             if item.id == device.active_interface), None)
+            if selected is None:
+                raise ValueError(
+                    f"active_interface {device.active_interface!r} is not configured")
+            if not selected.enabled:
+                raise ValueError(
+                    f"active_interface {device.active_interface!r} is disabled")
+        for interface in device.interfaces:
+            _validate_interface(interface, device_enabled=device.enabled)
+    else:
+        if device.active_interface not in (None, NO_ACTIVE_INTERFACE):
+            raise ValueError(
+                f"active_interface {device.active_interface!r} is not configured")
+        _integer(device.logger_serial, "logger_serial")
+        if device.logger_serial < 0:
+            raise ValueError("logger_serial must not be negative")
+        if not isinstance(device.transport, str) or \
+                device.transport not in SUPPORTED_TRANSPORTS:
+            raise ValueError(
+                f"unsupported transport {device.transport!r}; supported: "
+                + ", ".join(SUPPORTED_TRANSPORTS))
+        if not isinstance(device.address, str):
+            raise ValueError("address must be a string")
+        _integer(device.port, "port")
+        if not 1 <= device.port <= 65535:
+            raise ValueError("port must be 1..65535")
+        _integer(device.slave_id, "slave_id")
+        if not 1 <= device.slave_id <= 247:
+            raise ValueError("slave_id must be 1..247")
+        validate_transport_fields(device)
+
+
+def _parse_interface(raw_row, config_path: Path) -> CommunicationInterface:
+    if not isinstance(raw_row, dict):
+        raise ValueError("each interfaces entry must be a table")
+    row = dict(raw_row)
+    for alias, target in (("tls_ca_file", "ca_file"),
+                          ("gateway_token_file", "token_file"),
+                          ("channel", "gateway_channel"),
+                          ("tls", "use_tls")):
+        if alias in row:
+            if target in row:
+                raise ValueError(
+                    f"interface field {target!r} and alias {alias!r} cannot both be set")
+            row[target] = row.pop(alias)
+    transport = row.get("transport")
+    if not isinstance(transport, str) or transport not in SUPPORTED_TRANSPORTS:
+        raise ValueError(
+            f"unsupported transport {transport!r}; supported: "
+            + ", ".join(SUPPORTED_TRANSPORTS))
+    allowed = INTERFACE_COMMON_FIELDS | INTERFACE_TRANSPORT_FIELDS[transport]
+    unknown = sorted(set(row) - allowed)
+    if unknown:
+        raise ValueError(
+            f"unsupported field(s) for transport {transport!r}: "
+            + ", ".join(unknown))
+    if "name" not in row:
+        row["name"] = row.get("id", "")
+    if transport == "solarman_v5":
+        if row.get("port") is None:
+            row["port"] = 8899
+    elif transport == "remote_rtu":
+        if row.get("port") is None:
+            row["port"] = 8443
+    else:
+        row["port"] = None
+    interface = CommunicationInterface(**row)
+    updates = {}
+    for field in ("ca_file", "token_file"):
+        value = getattr(interface, field)
+        if value is not None:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"interface {interface.id}: {field} must be a non-empty path string")
+            updates[field] = str(resolve_config_path(config_path, value))
+    if updates:
+        interface = replace(interface, **updates)
+    return interface
+
+
+def _resolve_device_paths(device: Device, config_path: Path) -> Device:
+    updates = {}
+    if device.metadata_catalogue is not None:
+        updates["metadata_catalogue"] = str(resolve_config_path(
+            config_path, device.metadata_catalogue))
+    if device.diagnostics_catalogue is not None:
+        updates["diagnostics_catalogue"] = str(resolve_config_path(
+            config_path, device.diagnostics_catalogue))
+    for field in ("ca_file", "token_file"):
+        value = getattr(device, field)
+        if value is not None:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{field} must be a non-empty path string")
+            updates[field] = str(resolve_config_path(config_path, value))
+    return replace(device, **updates) if updates else device
+
+
+def _sync_active_interface(device: Device) -> Device:
+    if not device.interfaces:
+        return device
+    selected = active_communication_interface(device)
+    if selected is None:
+        return replace(
+            device, transport="", address="", port=8899, logger_serial=0,
+            slave_id=1, gateway_channel="", token_file=None, ca_file=None)
+    return replace(
+        device,
+        transport=selected.transport,
+        address=selected.address,
+        port=(selected.port if selected.port is not None else 8899),
+        logger_serial=selected.logger_serial,
+        slave_id=selected.slave_id,
+        serial_baud=selected.serial_baud,
+        serial_bytesize=selected.serial_bytesize,
+        serial_parity=selected.serial_parity,
+        serial_stopbits=selected.serial_stopbits,
+        serial_timeout_s=selected.serial_timeout_s,
+        serial_min_gap_ms=selected.serial_min_gap_ms,
+        serial_xonxoff=selected.serial_xonxoff,
+        serial_rtscts=selected.serial_rtscts,
+        serial_dsrdtr=selected.serial_dsrdtr,
+        gateway_channel=selected.gateway_channel,
+        use_tls=selected.use_tls,
+        ca_file=selected.ca_file,
+        token_file=selected.token_file,
+        network_timeout_s=selected.network_timeout_s,
+    )
 
 
 def parse_retention_hours(value) -> int | None:
-    """Return a supported retention duration in hours, or None (unlimited).
-
-    A missing value is deliberately unlimited: an existing database is never
-    made destructive until the operator configures a finite policy.
-    """
     if isinstance(value, bool) or isinstance(value, float):
         raise ValueError("retention_hours must be 6, 12, 24, 48, 168 or 'unlimited'")
     if value in UNLIMITED_RETENTION_VALUES:
@@ -199,12 +492,6 @@ def _toml_retention_value(hours: int | None) -> str:
 
 
 def update_retention_setting(path: str | Path, hours: int | None) -> None:
-    """Update only the top-level ``retention_hours`` key atomically.
-
-    Comments, device tables and every other byte are preserved. The candidate
-    file is parsed and compared with the previous device configuration before it
-    replaces the original; a failed validation leaves the original untouched.
-    """
     hours = parse_retention_hours(hours)
     path = Path(path)
     original = path.read_text(encoding="utf-8")
@@ -247,66 +534,6 @@ def update_retention_setting(path: str | Path, hours: int | None) -> None:
             temporary.unlink()
 
 
-@dataclass(frozen=True)
-class Device:
-    id: str
-    name: str
-    transport: str
-    address: str
-    poll_interval: float
-    enabled: bool
-    catalogue: str
-    logger_serial: int = 0
-    port: int = 8899
-    slave_id: int = 1
-    serial_baud: int = 9600
-    serial_bytesize: int = 8
-    serial_parity: str = "N"
-    serial_stopbits: int | float = 1
-    serial_timeout_s: float = 1.0
-    serial_min_gap_ms: float = 20.0
-    serial_xonxoff: bool = False
-    serial_rtscts: bool = False
-    serial_dsrdtr: bool = False
-    model: str = ""
-    firmware: str = ""
-    inverter_serial: str = ""
-    logger_firmware: str = ""
-    experimental_configuration: str = ""
-    installation_description: str = ""
-    battery_capacity_kwh: float | None = None
-    metadata_catalogue: str | None = None
-    metadata_interval_s: float = 3600.0
-    bms_discovery: bool = False
-    state_policy: str = "catalogue"
-    state_interval_s: float | None = None
-    state_margin_s: float = 0.05
-    state_latency_factor: float = 2.0
-    state_max_deferrals: int = 5
-    dc_bus_policy: str = "disabled"
-    dc_bus_interval_s: float = 5.0
-    dc_bus_margin_s: float = 0.15
-    dc_bus_latency_factor: float = 2.0
-    dc_bus_max_deferrals: int = 5
-    diagnostics_policy: str = "disabled"
-    diagnostics_catalogue: str | None = None
-    diagnostics_margin_s: float = 0.15
-    diagnostics_latency_factor: float = 2.0
-    diagnostics_max_deferrals: int = 5
-    diagnostics_pcc_mode_exception: bool = False
-
-
-@dataclass(frozen=True)
-class Settings:
-    database: str
-    catalogue_path: str
-    devices: tuple[Device, ...]
-    invalid_devices: tuple[tuple[str, str], ...] = ()
-    meter_database: str | None = None
-    meter_registry: str | None = None
-    retention_hours: int | None = None
-
-
 def load_settings(path: str | Path) -> Settings:
     config_path = Path(path).expanduser().resolve()
     with config_path.open("rb") as stream:
@@ -336,18 +563,29 @@ def load_settings(path: str | Path) -> Settings:
     for row in data.get("devices", []):
         label = str(row.get("id", "<missing>")) if isinstance(row, dict) else "<missing>"
         try:
-            device = Device(**row)
+            if not isinstance(row, dict):
+                raise TypeError("device entry must be a table")
+            raw = dict(row)
+            raw_interfaces = raw.pop("interfaces", None)
+            if raw_interfaces is not None:
+                if not isinstance(raw_interfaces, list) or not raw_interfaces:
+                    raise ValueError("interfaces must be a non-empty array of tables")
+                ambiguous = sorted(set(raw) & LEGACY_TRANSPORT_FIELDS)
+                if ambiguous:
+                    raise ValueError(
+                        "Ambiguous configuration: legacy transport field(s) "
+                        + ", ".join(ambiguous)
+                        + " cannot be combined with interfaces")
+                interfaces = tuple(_parse_interface(item, config_path)
+                                   for item in raw_interfaces)
+                device = Device(**raw, interfaces=interfaces)
+            else:
+                if raw.get("transport") == "remote_rtu" and "port" not in raw:
+                    raw["port"] = 8443
+                device = Device(**raw)
             _validate_device(device)
-            if device.metadata_catalogue is not None:
-                device = replace(
-                    device,
-                    metadata_catalogue=str(resolve_config_path(
-                        config_path, device.metadata_catalogue)))
-            if device.diagnostics_catalogue is not None:
-                device = replace(
-                    device,
-                    diagnostics_catalogue=str(resolve_config_path(
-                        config_path, device.diagnostics_catalogue)))
+            device = _resolve_device_paths(device, config_path)
+            device = _sync_active_interface(device)
             devices.append(device)
         except (TypeError, ValueError) as exc:
             invalid.append((label, f"Invalid device fields: {exc}"))
@@ -358,24 +596,40 @@ def load_settings(path: str | Path) -> Settings:
     channels = {}
     serials = {}
     rtu_channels = {}
+    remote_channels = {}
     for device in devices:
-        if not device.enabled or not device.address or device.address == "SET_LOCALLY":
+        if not device.enabled:
             continue
-        if device.transport == "modbus_rtu":
-            key = canonical_serial_path(device.address)
-            if key in rtu_channels:
-                invalid.extend(((device.id, "Duplicate physical communication channel"),
-                                (rtu_channels[key], "Duplicate physical communication channel")))
-            else:
-                rtu_channels[key] = device.id
-            continue
-        channel = (device.address, device.port)
-        for index, seen in ((channels, channel), (serials, device.logger_serial)):
-            if seen in index:
-                invalid.extend(((device.id, "Duplicate physical communication channel"),
-                                (index[seen], "Duplicate physical communication channel")))
-            else:
-                index[seen] = device.id
+        for interface in configured_interfaces(device):
+            if not interface.enabled:
+                continue
+            if not interface.address or interface.address == "SET_LOCALLY":
+                continue
+            if interface.transport == "modbus_rtu":
+                key = (device.id, canonical_serial_path(interface.address))
+                if key[1] in rtu_channels:
+                    invalid.extend(((device.id, "Duplicate physical communication channel"),
+                                    (rtu_channels[key[1]], "Duplicate physical communication channel")))
+                else:
+                    rtu_channels[key[1]] = device.id
+                continue
+            if interface.transport == "remote_rtu":
+                key = (str(interface.address).strip().lower(),
+                       interface.port, interface.gateway_channel)
+                if key in remote_channels:
+                    invalid.extend(((device.id, "Duplicate physical communication channel"),
+                                    (remote_channels[key], "Duplicate physical communication channel")))
+                else:
+                    remote_channels[key] = device.id
+                continue
+            channel = (interface.address, interface.port)
+            for index, seen in ((channels, channel),
+                                (serials, interface.logger_serial)):
+                if seen in index:
+                    invalid.extend(((device.id, "Duplicate physical communication channel"),
+                                    (index[seen], "Duplicate physical communication channel")))
+                else:
+                    index[seen] = device.id
     unsafe = {name for name, _ in invalid}
     retention_hours = parse_retention_hours(data.get("retention_hours"))
     return Settings(str(resolved_database),

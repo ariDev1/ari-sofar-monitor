@@ -100,12 +100,16 @@ def validate_rtu_parameters(*, address: str, slave_id: int, serial_baud: int,
                             serial_min_gap_ms: float,
                             serial_xonxoff: bool = False,
                             serial_rtscts: bool = False,
-                            serial_dsrdtr: bool = False) -> None:
+                            serial_dsrdtr: bool = False,
+                            require_address: bool = True) -> None:
     """Validate static RTU configuration without touching a serial device."""
-    if not isinstance(address, str) or not address.strip():
-        raise TransportConfigurationError(
-            "address must be a non-empty serial device path")
-    if (address == "SET_LOCALLY" or not address.startswith("/")
+    if not isinstance(address, str):
+        raise TransportConfigurationError("address must be a string")
+    if not address.strip():
+        if require_address:
+            raise TransportConfigurationError(
+                "address must be a non-empty serial device path")
+    elif (address == "SET_LOCALLY" or not address.startswith("/")
             or "://" in address):
         raise TransportConfigurationError(
             "modbus_rtu address must be an absolute serial device path "
@@ -531,6 +535,32 @@ class ModbusRtuTransport(RegisterTransport):
         self._serial = serial_port
         self._connected = True
         self._disconnected = False
+        self._tioclex_applied = self._apply_tioclex(serial_port)
+
+    @staticmethod
+    def _apply_tioclex(serial_port) -> bool:
+        """Best-effort explicit Linux kernel TIOCEXCL in addition to flock.
+
+        pyserial exclusive=True itself uses advisory flock on the serial fd;
+        it does not issue the TIOCEXCL ioctl. This explicit ioctl is best-effort
+        and skipped for fakes/non-Linux/non-tty handles.
+        """
+        if os.name != "posix":
+            return False
+        try:
+            import fcntl
+            import termios
+            tioclex = getattr(termios, "TIOCEXCL", None)
+            fileno = getattr(serial_port, "fileno", None)
+            if tioclex is None or not callable(fileno):
+                return False
+            fd = fileno()
+            if not isinstance(fd, int) or fd < 0:
+                return False
+            fcntl.ioctl(fd, tioclex)
+            return True
+        except (ImportError, OSError, ValueError, TypeError, AttributeError):
+            return False
 
     def _close_serial_quietly(self) -> None:
         serial_port, self._serial = self._serial, None
@@ -996,6 +1026,8 @@ class ModbusRtuTransport(RegisterTransport):
             "quarantine_reason": self._quarantine_reason,
             "connected": self._connected,
             "disconnected": self._disconnected,
+            "tioclex_applied": getattr(self, "_tioclex_applied", False),
+            "pyserial_exclusive_flag_uses_flock": True,
             "pyserial_optional_dependency": True,
         }
 

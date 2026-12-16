@@ -105,7 +105,14 @@ command; dependencies are never installed automatically at runtime.
 
 ## Configuration reference
 
-Native RTU fields (device transport is independent per configured inverter):
+Flexible configuration supports multiple communication interfaces per physical
+inverter using `[[devices.interfaces]]` and an explicit `active_interface`.
+Legacy flat single-transport configuration remains valid and is synthesized as
+one `legacy` interface. Active interface selection currently requires a
+controlled service restart; no automatic failover or runtime switch control is
+implemented. See [remote RS485 gateway and flexible interfaces](remote-rs485-gateway.md) for the full interface model, `remote_rtu` transport, gateway protocol and mixed examples.
+
+Native RTU fields (flat legacy example; nested interface fields follow the same names):
 
 ```toml
 [[devices]]
@@ -234,9 +241,12 @@ One authoritative serial-channel owner per canonical serial device:
 - The RTU transport session holds an in-process non-reentrant lock plus a
   cross-process POSIX `flock` lock keyed by the canonical serial path for the
   session lifetime, failing closed with `ownership_conflict`.
-- pyserial is opened with `exclusive=True`, which applies POSIX `TIOCEXCL`
-  kernel exclusive access on supported platforms. This is distinct from advisory
-  `flock`/file locks. Neither mechanism provides universal protection against
+- The serial handle is opened with pyserial `exclusive=True`, which in pyserial
+  3.5 acquires an advisory `flock` on the serial device descriptor. It does
+  **not** itself invoke the kernel `TIOCEXCL` ioctl. The transport additionally
+  applies explicit Linux `TIOCEXCL` best-effort (`diagnostics.tioclex_applied`)
+  in addition to the canonical-path cross-process lock file. These mechanisms
+  are distinct and complementary; none provides universal protection against
   privileged, non-cooperating processes or another physical bus master.
 - Ownership is released only during idempotent `disconnect()`, after the serial
   handle has been closed best-effort within a bounded shutdown window; failed
@@ -342,29 +352,42 @@ existing provenance links stay untouched.
   quarantine, preflight pending-byte rejection and conservative recovery).
 - Local ownership locks do not coordinate distinct workstations or privileged
   non-cooperating processes; hardware single-master discipline is required.
-- pyserial `exclusive=True`/`TIOCEXCL` and `flock` protections are platform
-  mechanisms, not universal guarantees.
+- pyserial `exclusive=True` (`flock` on the serial fd), explicit Linux
+  `TIOCEXCL` best-effort, and canonical-path lock files are cooperative
+  platform mechanisms, not universal guarantees.
 - Simulated serial timing is not physical performance evidence.
-- No remote serial tunneling, USBIP, ser2net, Modbus TCP gateway, distributed
-  SQLite writes or database synchronization is implemented.
+- Remote access is provided only through the dedicated authenticated
+  `remote_rtu` gateway protocol documented in
+  [remote-rs485-gateway.md](remote-rs485-gateway.md). USBIP, ser2net/raw serial
+  forwarding, generic Modbus TCP gateways, distributed SQLite writes and
+  database synchronization are not implemented.
 
 ## Deployment prerequisites
 
-Recommended architecture for the verified hardware:
+Recommended architecture where the adapter is on a remote host:
 
-- One ARI SOFAR Monitor acquisition service on the Omarchy laptop that hosts
-  the USB/RS485 adapter.
-- ARI through local native `modbus_rtu` using the persistent by-id path; Labor
-  through existing `solarman_v5`.
-- One local SQLite database on Omarchy (schema v9), with local or authenticated
-  remote browser access only. Never expose serial/logger ports to the internet.
-- Install the optional RTU dependency in that service environment, keep private
-  paths/config out of Git, and ensure sole acquisition ownership.
+- One ARI SOFAR Monitor acquisition service on the main workstation (viewer,
+  scheduler, decoder, calculations, SQLite schema v9, history, exports,
+  backup/recovery).
+- A dedicated lightweight `ari-sofar-gateway` service on the remote RS485 host
+  providing only serial ownership, native RTU communication, timing/CRC/frame
+  validation, authorized FC03 allowlist and authenticated network forwarding.
+- Configure the inverter's active interface as `remote_rtu`; keep local
+  `modbus_rtu` when the adapter is attached directly to the acquisition host,
+  and existing `solarman_v5` for logger-only installations or inactive
+  alternatives. One local SQLite database remains on the main workstation with
+  local or authenticated private access only.
+- Install `.[gateway]` on the gateway host and `.[solarman,rtu]` on the main
+  host as needed. Keep private paths/config/credentials out of Git and ensure
+  sole acquisition ownership. Never expose the gateway or serial/logger ports to
+  the public Internet.
 
 Alternatives requiring separate operational authorization:
 
-- Physically relocate the adapter to the permanent acquisition host.
-- A future authenticated distributed acquisition agent (not implemented).
+- Physically relocate the adapter to the main acquisition host and use local
+  `modbus_rtu`.
+- Use authenticated SSH tunnelling to a loopback-bound gateway (supported) or
+  private-LAN HTTPS with certificate verification and restricted clients.
 
 Database relocation, backup, production migration, ownership transfer,
 physical acceptance and deployment are separate authorization steps. During

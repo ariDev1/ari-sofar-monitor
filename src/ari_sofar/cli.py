@@ -10,7 +10,8 @@ import threading
 from . import __version__
 from .acquisition import run_worker, diagnostic_session
 from .decoder import decode_block
-from .devices import get_device, load_settings, resolve_config_path
+from .devices import (device_has_active_interface, get_device, load_settings,
+                      resolve_config_path)
 from .observability import configure_logging, get_logger
 from .runtime import (load_device_catalogue as _runtime_load_catalogue,
                       transport_for_device as _runtime_transport)
@@ -354,6 +355,8 @@ def main(argv=None):
             device = get_device(settings, args.device)
             if not device.enabled:
                 raise ValueError(f"{device.id} is disabled")
+            if not device_has_active_interface(device):
+                raise ValueError(f"{device.id} has no active communication interface")
             catalogue = _load_device_catalogue(settings, device, args.config)
             from .web.ownership import ServiceOwnership
             with ServiceOwnership([device]):
@@ -425,10 +428,16 @@ def main(argv=None):
                 raise ValueError("Choose --once or --cycles, not both")
             if args.device and not get_device(settings, args.device).enabled:
                 raise ValueError(f"{args.device} is disabled")
+            if args.device and not device_has_active_interface(
+                    get_device(settings, args.device)):
+                raise ValueError(f"{args.device} has no active communication interface")
             selected = ([get_device(settings, args.device)] if args.device else
-                        [d for d in settings.devices if d.enabled] if args.all or not args.device else [])
+                        [d for d in settings.devices
+                         if d.enabled and device_has_active_interface(d)]
+                        if args.all or not args.device else [])
             if not selected:
-                raise ValueError("Select --device or --all; --all uses enabled devices only")
+                raise ValueError("Select --device or --all; --all uses enabled devices "
+                                 "with an active communication interface")
             count = 1 if args.once else args.cycles
             prepared = []
             errors = []

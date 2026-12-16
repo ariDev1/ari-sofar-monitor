@@ -1,0 +1,420 @@
+"""Static configuration validation for the dedicated ARI RS485 gateway.
+
+Loading this module or validating a gateway configuration never opens a serial
+port or a network listening socket.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import ipaddress
+import math
+from pathlib import Path
+import tomllib
+
+from ..transport.errors import TransportConfigurationError
+from ..transport.modbus_rtu import (RECOVERY_WINDOW_S,
+                                    validate_rtu_parameters)
+from .protocol import (MAX_QUANTITY, MAX_REGISTER_ADDRESS,
+                       MAX_REQUEST_BYTES_DEFAULT, PROTOCOL_VERSION,
+                       derive_network_timeout_s)
+
+
+class GatewayConfigurationError(TransportConfigurationError):
+    category = "configuration_error"
+
+
+@dataclass(frozen=True)
+class GatewayAllowInterval:
+    slave_id: int
+    address: int
+    quantity: int
+
+    @property
+    def end_exclusive(self) -> int:
+        return self.address + self.quantity
+
+
+@dataclass(frozen=True)
+class GatewayChannelConfig:
+    id: str
+    serial_path: str
+    slave_ids: tuple[int, ...]
+    allowlist: tuple[GatewayAllowInterval, ...]
+    serial_baud: int = 9600
+    serial_bytesize: int = 8
+    serial_parity: str = "N"
+    serial_stopbits: int | float = 1
+    serial_timeout_s: float = 1.0
+    serial_min_gap_ms: float = 20.0
+    serial_xonxoff: bool = False
+    serial_rtscts: bool = False
+    serial_dsrdtr: bool = False
+    recovery_window_s: float = RECOVERY_WINDOW_S
+
+    @property
+    def slave_id(self) -> int:
+        return self.slave_ids[0]
+
+    @property
+    def effective_min_gap_s(self) -> float:
+        parity_bits = 0 if self.serial_parity == "N" else 1
+        bits = 1 + self.serial_bytesize + parity_bits + float(self.serial_stopbits)
+        required = max(3.5 * bits / float(self.serial_baud), 0.00175)
+        return max(self.serial_min_gap_ms / 1000.0, required)
+
+    def allows_slave(self, slave_id: int) -> bool:
+        return slave_id in self.slave_ids
+
+    def allows_register_read(self, slave_id: int, address: int,
+                             quantity: int) -> bool:
+        if not self.allows_slave(slave_id):
+            return False
+        return any(interval.slave_id == slave_id and
+                   address >= interval.address and
+                   address + quantity <= interval.end_exclusive
+                   for interval in self.allowlist)
+
+    def serial_parameters(self) -> dict:
+        return {
+            "serial_baud": self.serial_baud,
+            "serial_bytesize": self.serial_bytesize,
+            "serial_parity": self.serial_parity,
+            "serial_stopbits": self.serial_stopbits,
+            "serial_timeout_s": self.serial_timeout_s,
+            "serial_min_gap_ms": self.serial_min_gap_ms,
+            "effective_min_gap_ms": round(self.effective_min_gap_s * 1000.0, 3),
+            "flow_control": "none",
+        }
+
+
+@dataclass(frozen=True)
+class GatewayServerConfig:
+    bind_address: str
+    port: int
+    protocol_version: str
+    token_file: str
+    allowed_clients: tuple[str, ...]
+    tls_cert_file: str | None = None
+    tls_key_file: str | None = None
+    max_request_bytes: int = MAX_REQUEST_BYTES_DEFAULT
+    max_concurrent_requests: int = 8
+    rate_limit_per_second: float = 50.0
+    rate_limit_burst: int = 100
+    channel_wait_timeout_s: float = 0.0
+    request_timeout_s: float = 4.0
+    duplicate_cache_ttl_s: float = 60.0
+    duplicate_cache_max_entries: int = 256
+
+
+@dataclass(frozen=True)
+class GatewayConfig:
+    server: GatewayServerConfig
+    channels: dict[str, GatewayChannelConfig]
+
+
+def is_loopback_host(host: str) -> bool:
+    normalized = host.strip().strip("[]").lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _path(config_path: Path, value):
+    path = Path(value)
+    if path.is_absolute():
+        return str(path)
+    return str(Path(config_path).expanduser().resolve().parent / path)
+
+
+def _positive_finite(value, name: str, *, maximum: float | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or \
+            not math.isfinite(value) or value <= 0:
+        raise GatewayConfigurationError(f"{name} must be a positive finite number")
+    if maximum is not None and value > maximum:
+        raise GatewayConfigurationError(f"{name} must not exceed {maximum:g}")
+    return float(value)
+
+
+def _positive_int(value, name: str, *, minimum: int = 1, maximum: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise GatewayConfigurationError(f"{name} must be an integer >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise GatewayConfigurationError(f"{name} must not exceed {maximum}")
+    return value
+
+
+def _parse_allowlist(raw, channel_id: str) -> tuple[GatewayAllowInterval, ...]:
+    if not isinstance(raw, list) or not raw:
+        raise GatewayConfigurationError(
+            f"channel {channel_id}: allowlist must be a non-empty array of read intervals")
+    intervals = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise GatewayConfigurationError(
+                f"channel {channel_id}: allowlist entry {index} must be a table")
+        unknown = sorted(set(item) - {"slave_id", "address", "quantity"})
+        if unknown:
+            raise GatewayConfigurationError(
+                f"channel {channel_id}: allowlist entry {index} has unsupported field(s): "
+                + ", ".join(unknown))
+        slave_id = _positive_int(item.get("slave_id"), "allowlist slave_id",
+                                 minimum=1, maximum=247)
+        address = item.get("address")
+        quantity = item.get("quantity")
+        if isinstance(address, bool) or not isinstance(address, int) or \
+                not 0 <= address <= MAX_REGISTER_ADDRESS:
+            raise GatewayConfigurationError(
+                f"channel {channel_id}: allowlist address must be 0..65535")
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or \
+                not 1 <= quantity <= MAX_QUANTITY:
+            raise GatewayConfigurationError(
+                f"channel {channel_id}: allowlist quantity must be 1..125")
+        if address + quantity > MAX_REGISTER_ADDRESS + 1:
+            raise GatewayConfigurationError(
+                f"channel {channel_id}: allowlist interval exceeds register space")
+        intervals.append(GatewayAllowInterval(slave_id, address, quantity))
+    return tuple(intervals)
+
+
+def _parse_channel(channel_id, raw, config_path: Path) -> GatewayChannelConfig:
+    if not isinstance(channel_id, str) or not channel_id.strip() or \
+            len(channel_id) > 128:
+        raise GatewayConfigurationError("channel id must be a bounded non-empty string")
+    if not isinstance(raw, dict):
+        raise GatewayConfigurationError(f"channel {channel_id} must be a table")
+    allowed = {
+        "serial_path", "slave_id", "slave_ids", "allowlist", "serial_baud",
+        "serial_bytesize", "serial_parity", "serial_stopbits",
+        "serial_timeout_s", "serial_min_gap_ms", "serial_xonxoff",
+        "serial_rtscts", "serial_dsrdtr", "recovery_window_s",
+    }
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise GatewayConfigurationError(
+            f"channel {channel_id}: unsupported field(s): " + ", ".join(unknown))
+    serial_path = raw.get("serial_path")
+    if not isinstance(serial_path, str) or not serial_path.strip():
+        raise GatewayConfigurationError(
+            f"channel {channel_id}: serial_path must be a persistent serial device path")
+    if "slave_id" in raw and "slave_ids" in raw:
+        raise GatewayConfigurationError(
+            f"channel {channel_id}: configure slave_id or slave_ids, not both")
+    if "slave_ids" in raw:
+        raw_slaves = raw["slave_ids"]
+        if not isinstance(raw_slaves, list) or not raw_slaves:
+            raise GatewayConfigurationError(
+                f"channel {channel_id}: slave_ids must be a non-empty array")
+        slave_ids = tuple(_positive_int(item, "slave_id", minimum=1, maximum=247)
+                          for item in raw_slaves)
+    else:
+        slave = raw.get("slave_id", 1)
+        slave_ids = (_positive_int(slave, "slave_id", minimum=1, maximum=247),)
+    if len(set(slave_ids)) != len(slave_ids):
+        raise GatewayConfigurationError(
+            f"channel {channel_id}: duplicate permitted slave IDs")
+    if len(slave_ids) != 1:
+        raise GatewayConfigurationError(
+            f"channel {channel_id}: exactly one authorized slave_id is required "
+            "for point-to-point RTU operation in this release")
+    allowlist = _parse_allowlist(raw.get("allowlist"), channel_id)
+    for interval in allowlist:
+        if interval.slave_id not in slave_ids:
+            raise GatewayConfigurationError(
+                f"channel {channel_id}: allowlist slave_id {interval.slave_id} "
+                "is not in permitted slave_ids")
+    parity = raw.get("serial_parity", "N")
+    try:
+        validate_rtu_parameters(
+            address=serial_path,
+            slave_id=slave_ids[0],
+            serial_baud=raw.get("serial_baud", 9600),
+            serial_bytesize=raw.get("serial_bytesize", 8),
+            serial_parity=parity,
+            serial_stopbits=raw.get("serial_stopbits", 1),
+            serial_timeout_s=raw.get("serial_timeout_s", 1.0),
+            serial_min_gap_ms=raw.get("serial_min_gap_ms", 20.0),
+            serial_xonxoff=raw.get("serial_xonxoff", False),
+            serial_rtscts=raw.get("serial_rtscts", False),
+            serial_dsrdtr=raw.get("serial_dsrdtr", False),
+        )
+    except TransportConfigurationError as exc:
+        raise GatewayConfigurationError(f"channel {channel_id}: {exc}") from exc
+    recovery = raw.get("recovery_window_s", RECOVERY_WINDOW_S)
+    recovery = _positive_finite(recovery, "recovery_window_s", maximum=60.0)
+    if recovery < RECOVERY_WINDOW_S:
+        raise GatewayConfigurationError(
+            f"channel {channel_id}: recovery_window_s must be at least "
+            f"{RECOVERY_WINDOW_S:g} s")
+    return GatewayChannelConfig(
+        id=channel_id,
+        serial_path=serial_path,
+        slave_ids=slave_ids,
+        allowlist=allowlist,
+        serial_baud=raw.get("serial_baud", 9600),
+        serial_bytesize=raw.get("serial_bytesize", 8),
+        serial_parity=parity,
+        serial_stopbits=raw.get("serial_stopbits", 1),
+        serial_timeout_s=float(raw.get("serial_timeout_s", 1.0)),
+        serial_min_gap_ms=float(raw.get("serial_min_gap_ms", 20.0)),
+        serial_xonxoff=raw.get("serial_xonxoff", False),
+        serial_rtscts=raw.get("serial_rtscts", False),
+        serial_dsrdtr=raw.get("serial_dsrdtr", False),
+        recovery_window_s=recovery,
+    )
+
+
+def load_gateway_config(path: str | Path) -> GatewayConfig:
+    config_path = Path(path).expanduser().resolve()
+    with config_path.open("rb") as stream:
+        data = tomllib.load(stream)
+    unknown_top = sorted(set(data) - {"server", "channels"})
+    if unknown_top:
+        raise GatewayConfigurationError(
+            "Unsupported top-level gateway config field(s): " + ", ".join(unknown_top))
+    server_raw = data.get("server")
+    if not isinstance(server_raw, dict):
+        raise GatewayConfigurationError("gateway config requires a [server] table")
+    server_allowed = {
+        "bind_address", "port", "protocol", "token_file", "allowed_clients",
+        "tls_cert_file", "tls_key_file", "max_request_bytes",
+        "max_concurrent_requests", "rate_limit_per_second", "rate_limit_burst",
+        "channel_wait_timeout_s", "request_timeout_s", "duplicate_cache_ttl_s",
+        "duplicate_cache_max_entries",
+    }
+    unknown_server = sorted(set(server_raw) - server_allowed)
+    if unknown_server:
+        raise GatewayConfigurationError(
+            "Unsupported [server] field(s): " + ", ".join(unknown_server))
+    bind_address = server_raw.get("bind_address", "127.0.0.1")
+    if not isinstance(bind_address, str) or not bind_address.strip():
+        raise GatewayConfigurationError("server.bind_address must be explicit")
+    bind_address = bind_address.strip()
+    _positive_int(server_raw.get("port"), "server.port", maximum=65535) \
+        if "port" in server_raw else None
+    port = server_raw.get("port", 8080 if is_loopback_host(bind_address) else 8443)
+    port = _positive_int(port, "server.port", maximum=65535)
+    protocol = server_raw.get("protocol", PROTOCOL_VERSION)
+    if protocol != PROTOCOL_VERSION:
+        raise GatewayConfigurationError(
+            f"Unsupported gateway protocol version {protocol!r}")
+    token_file = server_raw.get("token_file")
+    if not isinstance(token_file, str) or not token_file.strip():
+        raise GatewayConfigurationError(
+            "server.token_file is required (credentials must be outside tracked config)")
+    token_file = _path(config_path, token_file)
+    cert = server_raw.get("tls_cert_file")
+    key = server_raw.get("tls_key_file")
+    if (cert is None) != (key is None):
+        raise GatewayConfigurationError(
+            "tls_cert_file and tls_key_file must be configured together")
+    if cert is not None:
+        if not isinstance(cert, str) or not cert.strip() or \
+                not isinstance(key, str) or not key.strip():
+            raise GatewayConfigurationError(
+                "TLS certificate and key paths must be non-empty strings")
+        cert = _path(config_path, cert)
+        key = _path(config_path, key)
+    loopback_bind = is_loopback_host(bind_address)
+    if not loopback_bind and cert is None:
+        raise GatewayConfigurationError(
+            "Non-loopback gateway binding requires TLS (tls_cert_file/tls_key_file); "
+            "plaintext HTTP is only permitted on loopback for SSH tunnel mode")
+    raw_allowed = server_raw.get("allowed_clients")
+    if raw_allowed is None:
+        if not loopback_bind:
+            raise GatewayConfigurationError(
+                "server.allowed_clients is required for non-loopback binding")
+        raw_allowed = ["127.0.0.1/32", "::1/128"]
+    if not isinstance(raw_allowed, list) or not raw_allowed:
+        raise GatewayConfigurationError(
+            "server.allowed_clients must be a non-empty array of IP/CIDR values")
+    allowed_clients = []
+    for value in raw_allowed:
+        if not isinstance(value, str) or not value.strip():
+            raise GatewayConfigurationError(
+                "server.allowed_clients entries must be IP/CIDR strings")
+        try:
+            network = ipaddress.ip_network(value.strip(), strict=False)
+        except ValueError as exc:
+            raise GatewayConfigurationError(
+                f"Invalid allowed_clients entry {value!r}") from exc
+        if network.prefixlen == 0:
+            raise GatewayConfigurationError(
+                "server.allowed_clients must not permit every network address")
+        allowed_clients.append(str(network))
+    max_request_bytes = _positive_int(
+        server_raw.get("max_request_bytes", MAX_REQUEST_BYTES_DEFAULT),
+        "max_request_bytes", minimum=128, maximum=65536)
+    max_concurrent = _positive_int(
+        server_raw.get("max_concurrent_requests", 8),
+        "max_concurrent_requests", maximum=128)
+    rate = _positive_finite(
+        server_raw.get("rate_limit_per_second", 50.0),
+        "rate_limit_per_second", maximum=10000.0)
+    burst = _positive_int(
+        server_raw.get("rate_limit_burst", 100),
+        "rate_limit_burst", maximum=10000)
+    channel_wait = server_raw.get("channel_wait_timeout_s", 0.0)
+    if isinstance(channel_wait, bool) or not isinstance(channel_wait, (int, float)) \
+            or not math.isfinite(channel_wait) or not 0 <= channel_wait <= 5:
+        raise GatewayConfigurationError(
+            "channel_wait_timeout_s must be 0..5 seconds")
+    channel_wait = float(channel_wait)
+    cache_ttl = _positive_finite(
+        server_raw.get("duplicate_cache_ttl_s", 60.0),
+        "duplicate_cache_ttl_s", maximum=3600.0)
+    cache_max = _positive_int(
+        server_raw.get("duplicate_cache_max_entries", 256),
+        "duplicate_cache_max_entries", maximum=100000)
+    raw_channels = data.get("channels")
+    if not isinstance(raw_channels, dict) or not raw_channels:
+        raise GatewayConfigurationError(
+            "gateway config requires at least one [channels.<id>] table")
+    channels = {}
+    canonical_paths = {}
+    for channel_id, raw in raw_channels.items():
+        channel = _parse_channel(channel_id, raw, config_path)
+        canonical = str(Path(channel.serial_path).expanduser().resolve(strict=False))
+        if canonical in canonical_paths:
+            raise GatewayConfigurationError(
+                f"channels {channel_id!r} and {canonical_paths[canonical]!r} "
+                "resolve to the same serial device path")
+        canonical_paths[canonical] = channel_id
+        channels[channel_id] = channel
+    worst_case = max(
+        derive_network_timeout_s(
+            serial_timeout_s=channel.serial_timeout_s,
+            effective_gap_s=channel.effective_min_gap_s,
+            recovery_window_s=channel.recovery_window_s,
+            channel_wait_timeout_s=channel_wait,
+            processing_margin_s=0.5)
+        for channel in channels.values())
+    default_request_timeout = max(4.0, round(worst_case + 0.25, 3))
+    request_timeout = server_raw.get("request_timeout_s", default_request_timeout)
+    request_timeout = _positive_finite(
+        request_timeout, "request_timeout_s", maximum=600.0)
+    if request_timeout < worst_case:
+        raise GatewayConfigurationError(
+            "request_timeout_s must cover the bounded worst-case gateway "
+            f"processing path ({worst_case:.3f} s for configured channels)")
+    server = GatewayServerConfig(
+        bind_address=bind_address,
+        port=port,
+        protocol_version=protocol,
+        token_file=token_file,
+        allowed_clients=tuple(allowed_clients),
+        tls_cert_file=cert,
+        tls_key_file=key,
+        max_request_bytes=max_request_bytes,
+        max_concurrent_requests=max_concurrent,
+        rate_limit_per_second=rate,
+        rate_limit_burst=burst,
+        channel_wait_timeout_s=channel_wait,
+        request_timeout_s=request_timeout,
+        duplicate_cache_ttl_s=cache_ttl,
+        duplicate_cache_max_entries=cache_max,
+    )
+    return GatewayConfig(server=server, channels=channels)

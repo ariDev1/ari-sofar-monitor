@@ -8,13 +8,19 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from .errors import (TransportCancelledError, TransportConfigurationError,
-                     TransportConnectionError, TransportConnectionLostError,
-                     TransportDependencyError, TransportDeviceUnavailableError,
-                     TransportError, TransportInvalidResponseError,
-                     TransportModbusExceptionError, TransportOwnershipError,
+from .errors import (TransportAuthenticationError, TransportCancelledError,
+                     TransportConfigurationError, TransportConnectionError,
+                     TransportConnectionLostError, TransportDependencyError,
+                     TransportDeviceUnavailableError, TransportError,
+                     TransportGatewayBusyError,
+                     TransportGatewayTimeoutError,
+                     TransportGatewayUnavailableError,
+                     TransportInvalidResponseError,
+                     TransportModbusExceptionError,
+                     TransportNetworkTimeoutError, TransportOwnershipError,
                      TransportProtocolError, TransportSerialPermissionError,
-                     TransportTimeoutError, UnsupportedTransportError)
+                     TransportTimeoutError, TransportTlsError,
+                     UnsupportedTransportError)
 
 
 class RegisterTransport(ABC):
@@ -37,4 +43,7 @@ __all__ = [
     "TransportDependencyError", "TransportOwnershipError",
     "TransportDeviceUnavailableError", "TransportSerialPermissionError",
     "TransportCancelledError", "TransportModbusExceptionError",
+    "TransportGatewayUnavailableError", "TransportTlsError",
+    "TransportAuthenticationError", "TransportGatewayBusyError",
+    "TransportGatewayTimeoutError", "TransportNetworkTimeoutError",
 ]

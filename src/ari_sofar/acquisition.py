@@ -16,6 +16,10 @@ import uuid
 
 from .acquisition_control import AcquisitionPaused
 from .decoder import DECODER_VERSION, decode_block
+from .devices import (active_communication_interface,
+                      configured_interfaces, device_has_active_interface)
+from .identity import (IDENTITY_REVIEWED_BLOCKS, IdentityVerificationError,
+                       stored_inverter_serial, verify_inverter_identity)
 from .measurements import BlockResult
 from .scheduling import DcBusScheduler, StateScheduler
 from .transport.channel import device_channel_key
@@ -374,12 +378,50 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
     return cycle_id, tuple(results), overrun
 
 
+def _should_verify_identity(device, store=None) -> bool:
+    if getattr(device, "identity_policy", "provisional") == "strict":
+        return True
+    if (getattr(device, "inverter_serial", "") or "").strip():
+        return True
+    if stored_inverter_serial(store, device.id):
+        return True
+    return len(configured_interfaces(device)) > 1
+
+
+def _verify_session_identity(device, transport, store):
+    interfaces = configured_interfaces(device)
+    active = active_communication_interface(device)
+    interface_id = active.id if active is not None else None
+    if not _should_verify_identity(device, store):
+        return {
+            "state": "provisional",
+            "verified": False,
+            "blocked": False,
+            "expected_reference_present": False,
+            "policy": getattr(device, "identity_policy", "provisional"),
+            "interface_id": interface_id,
+            "detail": ("No expected inverter identity configured for this legacy "
+                       "single-interface device; identity verification not performed"),
+            "observed": {"serial_observed": False, "serial_matches": None},
+        }
+
+    def read_identity_block(address, count):
+        with _serialized_channel(device):
+            return transport.read_holding_registers(address, count)
+
+    return verify_inverter_identity(
+        device, read_identity_block, store=store, interface_id=interface_id)
+
+
 def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_event=None,
                report=None, metadata_job=None, state_scheduler=None,
                diagnostics_job=None, control=None):
     """Run bounded attempts or continuous acquisition with capped reconnect backoff."""
     if cycles is not None and cycles <= 0:
         raise ValueError("cycles must be positive or None")
+    if not device_has_active_interface(device):
+        _LOGGER.info("event=worker_no_active_interface device=%s", device.id)
+        return 0
     scheduler = state_scheduler or StateScheduler(device, catalogue)
     optional_schedulers = [scheduler]
     if device.dc_bus_policy != "disabled":
@@ -436,6 +478,27 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     if control is not None and not control.requested:
                         release()
                         continue
+                    if control is not None and hasattr(transport, "diagnostics"):
+                        try:
+                            control.set_transport_diagnostics(transport.diagnostics())
+                        except Exception:
+                            pass
+                    identity_status = _verify_session_identity(device, transport, store)
+                    if control is not None:
+                        control.set_identity_status(identity_status)
+                    if identity_status.get("blocked"):
+                        state = identity_status.get("state")
+                        outcome = ("identity_mismatch" if state == "mismatch"
+                                   else "identity_unverified")
+                        raise IdentityVerificationError(
+                            identity_status.get("detail")
+                            or "physical inverter identity verification failed",
+                            failure_outcome=outcome, category=outcome)
+                    if control is not None and hasattr(transport, "diagnostics"):
+                        try:
+                            control.set_transport_diagnostics(transport.diagnostics())
+                        except Exception:
+                            pass
                     for optional in optional_schedulers:
                         optional.invalidate_capability()
                     if metadata_job:
@@ -457,23 +520,39 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                 notify(cycle_id, blocks, overrun)
                 electrical_ok = all(block.outcome == "success" for block in blocks)
                 transport_lost = any(
-                    getattr(block, "error_category", None) == "connection_lost"
+                    getattr(block, "error_category", None) in (
+                        "connection_lost", "gateway_unavailable",
+                        "network_timeout")
                     for block in blocks)
+                if control is not None and hasattr(transport, "diagnostics"):
+                    try:
+                        control.set_transport_diagnostics(transport.diagnostics())
+                    except Exception:
+                        pass
+                failure_block = next((block for block in blocks
+                                      if block.outcome != "success"), None)
                 if control is not None and not control.requested:
                     pass
                 elif transport_lost:
                     error = next((block.error for block in blocks if block.error),
                                  "transport connection lost")
+                    category = next((getattr(block, "error_category", None)
+                                     for block in blocks
+                                     if getattr(block, "error_category", None)
+                                     in ("connection_lost", "gateway_unavailable",
+                                         "network_timeout")), None)
                     if control is not None:
-                        control.mark_offline(error)
+                        control.mark_offline(error, category)
                 elif any(block.outcome == "success" for block in blocks):
                     if control is not None:
                         control.mark_online()
                 else:
                     error = next((block.error for block in blocks if block.error),
                                  "communication unsuccessful")
+                    category = getattr(failure_block, "error_category", None) \
+                        if failure_block is not None else None
                     if control is not None:
-                        control.mark_offline(error)
+                        control.mark_offline(error, category)
                 ancillary_ok = electrical_ok
                 active = control is None or control.requested
                 if metadata_job and electrical_ok and active:
@@ -532,6 +611,38 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     # Preserve overrun and wait a full interval after rebasing; never
                     # run an immediate catch-up cycle under sustained overload.
                     deadline = time.monotonic() + device.poll_interval
+            except IdentityVerificationError as exc:
+                if transport is not None:
+                    release()
+                if control is not None:
+                    control.mark_offline(exc, exc.category)
+                now = datetime.now(timezone.utc).isoformat()
+                _LOGGER.warning(
+                    "event=identity_verification_blocked device=%s outcome=%s",
+                    device.id, exc.failure_outcome)
+                try:
+                    store.record_connection_failure(
+                        str(uuid.uuid4()), device.id, now, catalogue.id,
+                        catalogue.version, DECODER_VERSION,
+                        f"{type(exc).__name__}: {exc}",
+                        catalogue.compatibility(device.model, device.firmware)[1],
+                        exc.failure_outcome)
+                    notify(None, (), False, **{exc.failure_outcome: exc})
+                except Exception as storage_exc:
+                    notify(None, (), False, storage_error=storage_exc)
+                    if not report:
+                        raise
+                attempts += 1
+                if cycles is not None and attempts >= cycles:
+                    break
+                wait = min(backoff, 60.0)
+                backoff = min(backoff * 2, 60.0)
+                if control is not None:
+                    control.wait(wait, stop_event)
+                elif stop_event:
+                    stop_event.wait(wait)
+                else:
+                    time.sleep(wait)
             except Exception as exc:
                 # This includes connection establishment and local storage errors,
                 # reported distinctly and recorded when connection establishment failed.

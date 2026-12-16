@@ -16,7 +16,8 @@ from ari_sofar.acquisition import run_worker
 from ari_sofar.chint.catalogue import load_meter_catalogue
 from ari_sofar.chint.read import MeterReadQueries
 from ari_sofar.chint.registry import load_meter_registry
-from ari_sofar.devices import load_settings, resolve_config_path
+from ari_sofar.devices import (device_has_active_interface, load_settings,
+                                resolve_config_path)
 from ari_sofar.observability import configure_logging, get_logger
 from ari_sofar.runtime import (load_device_catalogue,
                                transport_for_device)
@@ -312,7 +313,8 @@ def main(argv=None):
     metadata_catalogues = {}
     diagnostics_catalogues = {}
     for device in settings.devices:
-        if device.enabled and device.address and device.address != "SET_LOCALLY":
+        if device.enabled and device_has_active_interface(device) and \
+                device.address and device.address != "SET_LOCALLY":
             try:
                 catalogues[device.id] = load_device_catalogue(settings, device, config_path)
                 if device.metadata_catalogue:

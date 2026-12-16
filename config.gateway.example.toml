@@ -1,0 +1,78 @@
+# Sanitized example configuration for the dedicated ARI RS485 gateway.
+# Copy to a local ignored file, replace placeholder paths/endpoints, create a
+# token file with owner-only permissions (chmod 600), and keep it out of Git.
+#
+# Mode A (private LAN HTTPS): bind a private interface address, configure TLS
+# certificate/key, and restrict allowed_clients to the main acquisition host.
+# Mode B (SSH tunnel): bind 127.0.0.1 without TLS, forward a local port over an
+# authenticated SSH connection, and retain bearer-token authentication.
+
+[server]
+# Explicit bind address. Default loopback is required for plaintext HTTP.
+bind_address = "127.0.0.1"
+port = 8080
+protocol = "ari-rtu-gateway/1"
+# Required owner-only credential file (never put token values in this file).
+token_file = "/etc/ari-sofar-gateway/token"
+# Loopback-only default for SSH tunnel mode. For private-LAN HTTPS replace with
+# explicit TLS files and restrict this to the main acquisition workstation/IP.
+allowed_clients = ["127.0.0.1/32", "::1/128"]
+# tls_cert_file = "/etc/ari-sofar-gateway/server.crt"
+# tls_key_file = "/etc/ari-sofar-gateway/server.key"
+max_request_bytes = 4096
+max_concurrent_requests = 8
+rate_limit_per_second = 50.0
+rate_limit_burst = 100
+channel_wait_timeout_s = 0.0
+duplicate_cache_ttl_s = 60.0
+duplicate_cache_max_entries = 256
+
+[channels.inverter_1]
+# Local operator-owned persistent serial path (never selected by a network client).
+serial_path = "/dev/serial/by-id/usb-FTDI_PLACEHOLDER-if00-port0"
+# One authorized slave in this point-to-point release.
+slave_id = 1
+serial_baud = 9600
+serial_bytesize = 8
+serial_parity = "N"
+serial_stopbits = 1
+serial_timeout_s = 1.0
+serial_min_gap_ms = 20.0
+serial_xonxoff = false
+serial_rtscts = false
+serial_dsrdtr = false
+recovery_window_s = 0.1
+
+# Explicit reviewed FC03 read intervals only; this is not a register scan list.
+# Add only blocks authorized for this installation (including reviewed metadata
+# or diagnostic blocks if assigned). Requests must fit completely inside one
+# configured interval; writes/broadcasts/arbitrary functions do not exist.
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x0480
+quantity = 62
+
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x0584
+quantity = 6
+
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x0604
+quantity = 6
+
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x0404
+quantity = 1
+
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x06C0
+quantity = 4
+
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x06CC
+quantity = 1
