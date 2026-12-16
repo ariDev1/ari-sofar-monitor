@@ -16,7 +16,9 @@ from typing import Any
 from ari_sofar.calculations import CALCULATION_VERSION, integrate_signed_energy
 from ari_sofar.capability import annotate_ac_measurements
 from ari_sofar.counters import COUNTER_FIELDS, interpret_counter_series
-from ari_sofar.derived import derived, is_calculated_channel
+from ari_sofar.derived import (DIRECT_PCC_VOLTAGE_PATTERNS, derived,
+                               is_calculated_channel,
+                               operating_state_for_reference)
 from ari_sofar.diagnostics import (BLOCK_INTERPRETATIONS, MASK_DEFINITIONS,
                                    PLAN_BY_NAME, interpret_battery_total_power,
                                    supported_block_runs)
