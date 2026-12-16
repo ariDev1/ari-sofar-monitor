@@ -1,0 +1,22 @@
+{
+  "database": "/tmp/opencode/v092-bench-ram/db10k.sqlite",
+  "device": "dev0",
+  "export": {
+    "status": 200,
+    "bytes": 26666796,
+    "seconds": 9.9576,
+    "content_type": "text/csv; charset=utf-8",
+    "disposition": "attachment; filename=\"ari-sofar-dev0-decoded.csv\""
+  },
+  "api": {
+    "samples": 33792,
+    "median_ms": 0.269,
+    "p95_ms": 0.381,
+    "max_ms": 13.526
+  },
+  "websocket": {
+    "messages": 103,
+    "max_gap_ms": 108.565
+  },
+  "peak_rss_kb": 106244
+}

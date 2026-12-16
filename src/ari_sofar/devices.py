@@ -7,9 +7,11 @@ import re
 import tempfile
 import tomllib
 
+from .transport.factory import supported_transport_ids
+
 RETENTION_HOURS = (6, 12, 24, 48, 168)
 UNLIMITED_RETENTION_VALUES = (None, 0, "unlimited", "off", "disabled")
-SUPPORTED_TRANSPORTS = ("solarman_v5",)
+SUPPORTED_TRANSPORTS = supported_transport_ids()
 
 
 def resolve_config_path(config_path: str | Path, value: str | Path) -> Path:

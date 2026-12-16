@@ -216,7 +216,8 @@ async function refresh(id = selected, token = generation, options = {}) {
   lastRefreshStarted = Date.now();
   try {
     const [data, status] = await Promise.all([
-      latest(id), currentStatus(id, Boolean(options.forceStatus))]);
+      latest(id, undefined, {compact: true}),
+      currentStatus(id, Boolean(options.forceStatus))]);
     if (!current(id, token)) return; // stale HTTP data from a previous device never renders.
     if (snapshot?.cycle?.started_at && data.cycle?.started_at &&
         data.cycle.started_at < snapshot.cycle.started_at) return;
@@ -286,7 +287,8 @@ async function refresh(id = selected, token = generation, options = {}) {
       "Sum of communication latencies for the latest stored cycle; not wall-clock cycle duration";
     text("diag-summary", acquisition?.actual === "paused" ? "Paused" :
       freshNow ? "Fresh" : status.has_history ? "Outdated" : "No data");
-    text("raw-summary", `${data.blocks.reduce((n, b) => n + (b.raw_words?.length || 0), 0)} words`);
+    text("raw-summary", `${data.blocks.reduce((n, b) =>
+      n + (b.raw_word_count ?? b.raw_words?.length ?? 0), 0)} words`);
     text("footer-cycle", cycle ? `${device?.name || id} · ${
       cycle.communication_outcome === "success" ? "Received" : cycle.communication_outcome}` :
       "No acquisition history");

@@ -13,43 +13,23 @@ from .catalogue import load_catalogue
 from .decoder import decode_block
 from .devices import (SUPPORTED_TRANSPORTS, get_device, load_settings,
                       resolve_config_path)
+from .observability import configure_logging, get_logger
+from .runtime import (load_device_catalogue as _runtime_load_catalogue,
+                      transport_for_device as _runtime_transport)
 from .storage import Store
-from .transport.solarman_v5 import SolarmanV5Transport
 
 
 def _transport(device, socket_timeout=5):
-    if device.transport not in SUPPORTED_TRANSPORTS:
-        raise ValueError(f"Unsupported transport: {device.transport}")
-    if device.address == "SET_LOCALLY":
-        raise ValueError(f"Set a reachable logger address for {device.id} in your local config.toml")
-    return SolarmanV5Transport(device.address, device.logger_serial, device.port,
-                               device.slave_id, socket_timeout=socket_timeout)
+    """Compatibility wrapper around the authoritative transport registry."""
+    return _runtime_transport(device, socket_timeout)
 
 
 def _load_device_catalogue(settings, device, config_path):
-    # Prefer the configuration directory for both ID-named and explicitly
-    # configured catalogue paths. The current-directory fallback preserves
-    # repository/installed-catalogue lookup without making CWD authoritative.
-    candidates = [
-        resolve_config_path(config_path, Path("registers") / f"{device.catalogue}.toml"),
-        Path("registers") / f"{device.catalogue}.toml",
-    ]
-    if settings.catalogue_path:
-        candidates.extend((resolve_config_path(config_path, settings.catalogue_path),
-                           Path(settings.catalogue_path)))
-    catalogue = None
-    for path in dict.fromkeys(candidates):
-        if path.exists():
-            candidate = load_catalogue(path)
-            if candidate.id == device.catalogue:
-                catalogue = candidate
-                break
-    if catalogue is None:
-        raise ValueError(f"{device.id}: catalogue {device.catalogue!r} is missing or has a different identity")
-    compatible, status = catalogue.compatibility(device.model, device.firmware)
-    if not compatible:
-        raise ValueError(f"{device.id}: {status}")
-    return catalogue
+    """Compatibility wrapper around the neutral runtime catalogue loader."""
+    return _runtime_load_catalogue(settings, device, config_path)
+
+
+_LOGGER = get_logger("ari_sofar.cli")
 
 
 def parser():
@@ -121,6 +101,25 @@ def parser():
     export.add_argument("--calculated", action="store_true",
                         help="Export calculated/estimated quantities with source provenance")
     export.add_argument("--format", choices=("csv", "jsonl"), default="csv")
+    backup_command = commands.add_parser("backup")
+    backup_command.add_argument("--output", required=True,
+                                help="Explicit new backup file path")
+    backup_command.add_argument("--full-check", action="store_true",
+                                help="Run full integrity_check on the backup")
+    check_command = commands.add_parser("check-db")
+    check_command.add_argument("--database",
+                               help="Explicit database path (otherwise config database)")
+    check_command.add_argument("--full", action="store_true",
+                              help="Run full integrity_check instead of quick_check")
+    check_command.add_argument("--skip-foreign-keys", action="store_true",
+                              help="Skip foreign_key_check")
+    restore_command = commands.add_parser("restore")
+    restore_command.add_argument("--source", required=True,
+                                 help="Verified backup file path")
+    restore_command.add_argument("--destination", required=True,
+                                 help="Explicit NEW destination database path")
+    restore_command.add_argument("--quick", action="store_true",
+                                 help="Use quick_check instead of full integrity_check")
     return root
 
 
@@ -296,11 +295,47 @@ def _retention_command(settings, args):
         store.close()
 
 
+def _backup_command(args):
+    import json
+    from .backup import BackupError, check_database, create_backup
+    try:
+        if args.command == "restore":
+            from .backup import restore_backup
+            report = restore_backup(args.source, args.destination,
+                                    full_check=not args.quick)
+            _LOGGER.info("event=restore_verified destination=%s",
+                         args.destination)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 0
+        if getattr(args, "database", None):
+            database = Path(args.database).expanduser()
+        else:
+            database = Path(load_settings(args.config).database)
+        if args.command == "backup":
+            report = create_backup(database, args.output,
+                                   full_check=args.full_check)
+            _LOGGER.info("event=backup_created destination=%s schema=%s",
+                         args.output, report.get("schema_version"))
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 0
+        report = check_database(
+            database, full=args.full,
+            foreign_keys=not args.skip_foreign_keys)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report.get("ok") else 2
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        print(f"ari-sofar: {exc}", file=sys.stderr)
+        return 2
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     if args.command == "serve":
         from .web.application import main as serve_main
         return serve_main(["--config", args.config, "--host", args.host, "--port", str(args.port)])
+    configure_logging()
+    if args.command in ("backup", "check-db", "restore"):
+        return _backup_command(args)
     store = None
     try:
         settings = load_settings(args.config)

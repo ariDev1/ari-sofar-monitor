@@ -2,15 +2,110 @@
 
 Rolling retention deletes expired history through explicit bounded batches; the
 latest device knowledge remains available independently of the recording window.
+Schema migrations are additive and serialized through local migration ownership
+plus SQLite write transactions; the schema version is re-read after ownership.
 """
+from __future__ import annotations
+
+from contextlib import contextmanager
 import json
+import logging
 import sqlite3
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from .measurements import BlockResult, DecodedMeasurement, iso
+from typing import Any
 
-SCHEMA_VERSION = 8
+from .measurements import BlockResult, DecodedMeasurement, iso
+from .migration_lock import MigrationLockError, migration_ownership
+
+SCHEMA_VERSION = 9
+
+_LOGGER = logging.getLogger("ari_sofar.storage")
+
+
+class SchemaVersionError(RuntimeError):
+    """Unsupported or unexpected non-additive database schema state."""
+
+
+SCHEMA_TABLES = (
+    """CREATE TABLE IF NOT EXISTS schema_info(version INTEGER NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS cycles(
+      cycle_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, started_at TEXT NOT NULL,
+      completed_at TEXT, catalogue_id TEXT NOT NULL, catalogue_version TEXT NOT NULL,
+      decoder_version TEXT NOT NULL, overrun INTEGER NOT NULL DEFAULT 0,
+      communication_outcome TEXT NOT NULL DEFAULT 'unknown',
+      catalogue_compatibility_status TEXT NOT NULL DEFAULT 'unverified')""",
+    """CREATE TABLE IF NOT EXISTS blocks(
+      block_id INTEGER PRIMARY KEY, cycle_id TEXT NOT NULL REFERENCES cycles(cycle_id),
+      device_id TEXT NOT NULL, name TEXT NOT NULL, start_address INTEGER NOT NULL,
+      register_count INTEGER NOT NULL, request_started_at TEXT NOT NULL,
+      response_received_at TEXT, latency_ms REAL, outcome TEXT NOT NULL,
+      error TEXT, raw_words_json TEXT, decode_outcome TEXT NOT NULL DEFAULT 'not_attempted',
+      storage_outcome TEXT NOT NULL DEFAULT 'success', catalogue_id TEXT,
+      catalogue_version TEXT, decoder_version TEXT, decode_error TEXT, storage_error TEXT)""",
+    """CREATE TABLE IF NOT EXISTS measurements(
+      measurement_id INTEGER PRIMARY KEY, cycle_id TEXT NOT NULL REFERENCES cycles(cycle_id),
+      device_id TEXT NOT NULL, name TEXT NOT NULL, raw_address INTEGER NOT NULL,
+      raw_words_json TEXT NOT NULL, value REAL NOT NULL, unit TEXT NOT NULL,
+      decoder_version TEXT NOT NULL, semantic_status TEXT NOT NULL,
+      catalogue_version TEXT NOT NULL, block_id INTEGER REFERENCES blocks(block_id),
+      catalogue_id TEXT, request_started_at TEXT, response_received_at TEXT,
+      communication_latency_ms REAL, sign_status TEXT NOT NULL DEFAULT 'unvalidated',
+      validation_status TEXT NOT NULL DEFAULT 'unvalidated')""",
+    """CREATE TABLE IF NOT EXISTS provenance_audit(
+      measurement_id INTEGER PRIMARY KEY, previous_block_id INTEGER,
+      resolved_block_id INTEGER, status TEXT NOT NULL,
+      audited_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS auxiliary_snapshots(
+      snapshot_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, kind TEXT NOT NULL,
+      started_at TEXT NOT NULL, completed_at TEXT,
+      catalogue_id TEXT NOT NULL, catalogue_version TEXT NOT NULL,
+      decoder_version TEXT NOT NULL, compatibility_status TEXT NOT NULL,
+      discovery_status TEXT NOT NULL DEFAULT 'legacy_unknown')""",
+    """CREATE TABLE IF NOT EXISTS auxiliary_blocks(
+      block_id INTEGER PRIMARY KEY,
+      snapshot_id TEXT NOT NULL REFERENCES auxiliary_snapshots(snapshot_id),
+      parameter_id TEXT NOT NULL, start_address INTEGER NOT NULL,
+      register_count INTEGER NOT NULL, request_started_at TEXT NOT NULL,
+      response_received_at TEXT, latency_ms REAL, outcome TEXT NOT NULL,
+      error TEXT, raw_words_json TEXT, decode_outcome TEXT NOT NULL DEFAULT 'not_run',
+      decode_error TEXT, storage_outcome TEXT NOT NULL DEFAULT 'success',
+      storage_error TEXT)""",
+    """CREATE TABLE IF NOT EXISTS auxiliary_values(
+      value_id INTEGER PRIMARY KEY,
+      block_id INTEGER NOT NULL UNIQUE REFERENCES auxiliary_blocks(block_id),
+      value_json TEXT NOT NULL, unit TEXT NOT NULL,
+      interpretation TEXT, semantic_status TEXT NOT NULL,
+      definition_source TEXT NOT NULL, decoder_version TEXT NOT NULL)""",
+)
+
+SCHEMA_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS cycles_device_time ON cycles(device_id, started_at)",
+    "CREATE INDEX IF NOT EXISTS blocks_cycle ON blocks(cycle_id)",
+    "CREATE INDEX IF NOT EXISTS blocks_device_name_latest ON blocks(device_id,name,block_id DESC)",
+    "CREATE INDEX IF NOT EXISTS blocks_device_outcome_latest ON blocks(device_id,outcome,block_id DESC)",
+    "CREATE INDEX IF NOT EXISTS measurements_block_lookup ON measurements(block_id)",
+    """CREATE INDEX IF NOT EXISTS measurements_history
+      ON measurements(device_id,name,response_received_at,measurement_id)""",
+    """CREATE INDEX IF NOT EXISTS measurements_cycle
+      ON measurements(cycle_id,measurement_id)""",
+    """CREATE INDEX IF NOT EXISTS auxiliary_device_history
+      ON auxiliary_snapshots(device_id,kind,started_at,snapshot_id)""",
+    """CREATE INDEX IF NOT EXISTS blocks_device_name_time
+      ON blocks(device_id,name,request_started_at)""",
+    # v9 additive query indexes
+    """CREATE INDEX IF NOT EXISTS measurements_latest
+      ON measurements(device_id,name,measurement_id DESC)""",
+    """CREATE INDEX IF NOT EXISTS blocks_calculated_series
+      ON blocks(device_id,name,outcome,response_received_at,block_id)""",
+    """CREATE INDEX IF NOT EXISTS blocks_device_block_desc
+      ON blocks(device_id,block_id DESC)""",
+    "CREATE INDEX IF NOT EXISTS cycles_started_at ON cycles(started_at)",
+    """CREATE INDEX IF NOT EXISTS auxiliary_blocks_snapshot
+      ON auxiliary_blocks(snapshot_id)""",
+)
 
 
 class Store:
@@ -20,112 +115,193 @@ class Store:
         self.db.execute("PRAGMA busy_timeout=30000")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
+        self._txn_depth = 0
+        self._savepoint_counter = 0
         self._initialize()
 
-    def _initialize(self):
-        self.db.executescript("""
-          CREATE TABLE IF NOT EXISTS schema_info(version INTEGER NOT NULL);
-          CREATE TABLE IF NOT EXISTS cycles(
-            cycle_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, started_at TEXT NOT NULL,
-            completed_at TEXT, catalogue_id TEXT NOT NULL, catalogue_version TEXT NOT NULL,
-            decoder_version TEXT NOT NULL, overrun INTEGER NOT NULL DEFAULT 0,
-            communication_outcome TEXT NOT NULL DEFAULT 'unknown',
-            catalogue_compatibility_status TEXT NOT NULL DEFAULT 'unverified');
-          CREATE INDEX IF NOT EXISTS cycles_device_time ON cycles(device_id, started_at);
-          CREATE TABLE IF NOT EXISTS blocks(
-            block_id INTEGER PRIMARY KEY, cycle_id TEXT NOT NULL REFERENCES cycles(cycle_id),
-            device_id TEXT NOT NULL, name TEXT NOT NULL, start_address INTEGER NOT NULL,
-            register_count INTEGER NOT NULL, request_started_at TEXT NOT NULL,
-            response_received_at TEXT, latency_ms REAL, outcome TEXT NOT NULL,
-            error TEXT, raw_words_json TEXT, decode_outcome TEXT NOT NULL DEFAULT 'not_attempted',
-            storage_outcome TEXT NOT NULL DEFAULT 'success', catalogue_id TEXT,
-            catalogue_version TEXT, decoder_version TEXT, decode_error TEXT, storage_error TEXT);
-          CREATE INDEX IF NOT EXISTS blocks_cycle ON blocks(cycle_id);
-          CREATE TABLE IF NOT EXISTS measurements(
-            measurement_id INTEGER PRIMARY KEY, cycle_id TEXT NOT NULL REFERENCES cycles(cycle_id),
-            device_id TEXT NOT NULL, name TEXT NOT NULL, raw_address INTEGER NOT NULL,
-            raw_words_json TEXT NOT NULL, value REAL NOT NULL, unit TEXT NOT NULL,
-            decoder_version TEXT NOT NULL, semantic_status TEXT NOT NULL,
-            catalogue_version TEXT NOT NULL, block_id INTEGER REFERENCES blocks(block_id),
-            catalogue_id TEXT, request_started_at TEXT, response_received_at TEXT,
-            communication_latency_ms REAL, sign_status TEXT NOT NULL DEFAULT 'unvalidated',
-            validation_status TEXT NOT NULL DEFAULT 'unvalidated');
-        """)
-        current = self.db.execute("SELECT version FROM schema_info LIMIT 1").fetchone()
-        if current is None:
-            self.db.execute("INSERT INTO schema_info VALUES (3)")
+    # ---- transactions -----------------------------------------------------
+    def _commit(self) -> None:
+        """Commit unless a managed outer transaction owns the boundary."""
+        if self._txn_depth == 0:
             self.db.commit()
-            current = (3,)
-        if current[0] == 1:
-            self._migrate_v1_to_v2()
-            current = (2,)
-        if current[0] == 2:
-            self._migrate_v2_to_v3()
-            current = (3,)
-        if current[0] == 3:
-            self._migrate_v3_to_v4()
-            current = (4,)
-        if current[0] == 4:
-            self._migrate_v4_to_v5()
-            current = (5,)
-        if current[0] == 5:
-            self._migrate_v5_to_v6()
-            current = (6,)
-        if current[0] == 6:
-            self._migrate_v6_to_v7()
-            current = (7,)
-        if current[0] == 7:
-            self._migrate_v7_to_v8()
-            current = (8,)
-        if current[0] != SCHEMA_VERSION:
-            raise RuntimeError(f"Unsupported database schema version {current[0]}")
+
+    @contextmanager
+    def transaction(self):
+        """Atomic write transaction with nested savepoint isolation.
+
+        A top-level transaction uses BEGIN IMMEDIATE and commits/rolls back as
+        one unit; nested uses savepoints so an individual storage failure can
+        be isolated without rolling back previously committed raw evidence.
+        """
+        if self._txn_depth:
+            self._savepoint_counter += 1
+            name = f"sofar_sp_{self._savepoint_counter}"
+            self.db.execute(f"SAVEPOINT {name}")
+            self._txn_depth += 1
+            try:
+                yield
+            except BaseException:
+                self.db.execute(f"ROLLBACK TO {name}")
+                self.db.execute(f"RELEASE {name}")
+                self._txn_depth -= 1
+                raise
+            else:
+                self.db.execute(f"RELEASE {name}")
+                self._txn_depth -= 1
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        self._txn_depth = 1
+        try:
+            yield
+        except BaseException:
+            self.db.rollback()
+            self._txn_depth = 0
+            raise
+        else:
+            self.db.commit()
+            self._txn_depth = 0
+
+    # ---- schema initialization / additive migrations ----------------------
+    def _schema_version(self) -> int | None:
+        row = self.db.execute("SELECT version FROM schema_info LIMIT 1").fetchone()
+        return row[0] if row is not None else None
+
+    def _create_fresh_schema(self) -> None:
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in SCHEMA_TABLES:
+                self.db.execute(statement)
+            for statement in SCHEMA_INDEXES:
+                self.db.execute(statement)
+            self.db.execute("DELETE FROM schema_info")
+            self.db.execute("INSERT INTO schema_info VALUES (?)", (SCHEMA_VERSION,))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def _columns(self, table: str) -> set[str]:
+        return {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
+
+    def _run_migration(self, expected: int, target: int, body) -> bool:
+        """Run one additive migration transactionally, re-checking its version."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            current = self._schema_version()
+            if current is None:
+                raise SchemaVersionError(
+                    "Database schema_info is empty while migrating "
+                    f"v{expected} to v{target}")
+            if current >= target:
+                self.db.rollback()
+                return False
+            if current != expected:
+                raise SchemaVersionError(
+                    f"Unexpected database schema version {current} while "
+                    f"migrating v{expected} to v{target}; refusing unsafe change")
+            body()
+            self.db.execute("UPDATE schema_info SET version=?", (target,))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+        return True
+
+    def _initialize(self) -> None:
+        try:
+            with migration_ownership(self.path):
+                has_schema = self.db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='schema_info'").fetchone()
+                if not has_schema:
+                    self._create_fresh_schema()
+                    return
+                current = self._schema_version()
+                if current is None:
+                    # Legacy initialization created an empty version table;
+                    # preserve the historical v3 starting point.
+                    self.db.execute("INSERT INTO schema_info VALUES (3)")
+                    self.db.commit()
+                    current = 3
+                if current > SCHEMA_VERSION:
+                    raise SchemaVersionError(
+                        f"Unsupported database schema version {current} "
+                        f"(newer than supported v{SCHEMA_VERSION}); refusing to "
+                        "downgrade or replace the database. No files were changed.")
+                migrations = (
+                    (1, 2, self._migrate_v1_to_v2),
+                    (2, 3, self._migrate_v2_to_v3),
+                    (3, 4, self._migrate_v3_to_v4),
+                    (4, 5, self._migrate_v4_to_v5),
+                    (5, 6, self._migrate_v5_to_v6),
+                    (6, 7, self._migrate_v6_to_v7),
+                    (7, 8, self._migrate_v7_to_v8),
+                    (8, 9, self._migrate_v8_to_v9),
+                )
+                for expected, target, method in migrations:
+                    if current >= SCHEMA_VERSION:
+                        break
+                    if current != expected:
+                        continue
+                    applied = self._run_migration(expected, target, method)
+                    current = self._schema_version()
+                    if applied:
+                        _LOGGER.info("event=schema_migration applied=v%d->v%d database=%s",
+                                     expected, target, self.path)
+                if current != SCHEMA_VERSION:
+                    raise SchemaVersionError(
+                        f"Unsupported database schema version {current}")
+        except MigrationLockError:
+            _LOGGER.error("event=migration_ownership_failure database=%s", self.path)
+            raise
 
     def _migrate_v1_to_v2(self):
         """Add provenance/status fields; never rewrite original evidence columns."""
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            for name, declaration in (
+        for name, declaration in (
                 ("decode_outcome", "TEXT NOT NULL DEFAULT 'legacy_unknown'"),
                 ("storage_outcome", "TEXT NOT NULL DEFAULT 'legacy_unknown'"),
                 ("catalogue_id", "TEXT"), ("catalogue_version", "TEXT"),
-                ("decoder_version", "TEXT"), ("decode_error", "TEXT"), ("storage_error", "TEXT")):
-                self.db.execute(f"ALTER TABLE blocks ADD COLUMN {name} {declaration}")
-            self.db.execute("ALTER TABLE cycles ADD COLUMN communication_outcome TEXT NOT NULL DEFAULT 'legacy_unknown'")
-            self.db.execute("ALTER TABLE measurements ADD COLUMN block_id INTEGER REFERENCES blocks(block_id)")
-            self.db.execute("ALTER TABLE measurements ADD COLUMN catalogue_id TEXT")
-            self.db.execute("ALTER TABLE measurements ADD COLUMN request_started_at TEXT")
-            self.db.execute("ALTER TABLE measurements ADD COLUMN response_received_at TEXT")
-            self.db.execute("ALTER TABLE measurements ADD COLUMN communication_latency_ms REAL")
-            self.db.execute("ALTER TABLE measurements ADD COLUMN sign_status TEXT NOT NULL DEFAULT 'legacy_unknown'")
-            self.db.execute("ALTER TABLE measurements ADD COLUMN validation_status TEXT NOT NULL DEFAULT 'legacy_unknown'")
-            for mid, cycle, device, address, words in self.db.execute(
-                    "SELECT measurement_id,cycle_id,device_id,raw_address,raw_words_json FROM measurements"):
-                matches = self._matching_blocks(cycle, device, address, words)
-                if len(matches) == 1:
-                    self.db.execute("UPDATE measurements SET block_id=? WHERE measurement_id=?",
-                                    (matches[0], mid))
-            self.db.execute("UPDATE measurements SET catalogue_id=(SELECT catalogue_id FROM cycles WHERE cycles.cycle_id=measurements.cycle_id)")
-            self.db.execute("""UPDATE measurements SET
-              request_started_at=(SELECT request_started_at FROM blocks WHERE block_id=measurements.block_id),
-              response_received_at=(SELECT response_received_at FROM blocks WHERE block_id=measurements.block_id),
-              communication_latency_ms=(SELECT latency_ms FROM blocks WHERE block_id=measurements.block_id)""")
-            self.db.execute("UPDATE schema_info SET version=2")
-            self.db.commit()
-        except Exception:
-            self.db.rollback()
-            raise
+                ("decoder_version", "TEXT"), ("decode_error", "TEXT"),
+                ("storage_error", "TEXT")):
+            self.db.execute(f"ALTER TABLE blocks ADD COLUMN {name} {declaration}")
+        self.db.execute(
+            "ALTER TABLE cycles ADD COLUMN communication_outcome "
+            "TEXT NOT NULL DEFAULT 'legacy_unknown'")
+        self.db.execute(
+            "ALTER TABLE measurements ADD COLUMN block_id INTEGER "
+            "REFERENCES blocks(block_id)")
+        self.db.execute("ALTER TABLE measurements ADD COLUMN catalogue_id TEXT")
+        self.db.execute("ALTER TABLE measurements ADD COLUMN request_started_at TEXT")
+        self.db.execute("ALTER TABLE measurements ADD COLUMN response_received_at TEXT")
+        self.db.execute(
+            "ALTER TABLE measurements ADD COLUMN communication_latency_ms REAL")
+        self.db.execute(
+            "ALTER TABLE measurements ADD COLUMN sign_status "
+            "TEXT NOT NULL DEFAULT 'legacy_unknown'")
+        self.db.execute(
+            "ALTER TABLE measurements ADD COLUMN validation_status "
+            "TEXT NOT NULL DEFAULT 'legacy_unknown'")
+        for mid, cycle, device, address, words in self.db.execute(
+                "SELECT measurement_id,cycle_id,device_id,raw_address,"
+                "raw_words_json FROM measurements"):
+            matches = self._matching_blocks(cycle, device, address, words)
+            if len(matches) == 1:
+                self.db.execute(
+                    "UPDATE measurements SET block_id=? WHERE measurement_id=?",
+                    (matches[0], mid))
+        self.db.execute(
+            "UPDATE measurements SET catalogue_id=(SELECT catalogue_id FROM cycles "
+            "WHERE cycles.cycle_id=measurements.cycle_id)")
+        self.db.execute("""UPDATE measurements SET
+          request_started_at=(SELECT request_started_at FROM blocks WHERE block_id=measurements.block_id),
+          response_received_at=(SELECT response_received_at FROM blocks WHERE block_id=measurements.block_id),
+          communication_latency_ms=(SELECT latency_ms FROM blocks WHERE block_id=measurements.block_id)""")
 
     def _migrate_v2_to_v3(self):
         """Record device-specific catalogue compatibility without altering evidence."""
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            self.db.execute(
-                "ALTER TABLE cycles ADD COLUMN catalogue_compatibility_status TEXT NOT NULL DEFAULT 'legacy_unknown'")
-            self.db.execute("UPDATE schema_info SET version=3")
-            self.db.commit()
-        except Exception:
-            self.db.rollback()
-            raise
+        self.db.execute(
+            "ALTER TABLE cycles ADD COLUMN catalogue_compatibility_status "
+            "TEXT NOT NULL DEFAULT 'legacy_unknown'")
 
     def _matching_blocks(self, cycle, device, address, words):
         try:
@@ -152,42 +328,44 @@ class Store:
 
     def _migrate_v3_to_v4(self):
         """Audit previous linkage; repair only metadata, retaining original links in audit."""
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            self.db.execute("""CREATE TABLE provenance_audit(
-              measurement_id INTEGER PRIMARY KEY, previous_block_id INTEGER,
-              resolved_block_id INTEGER, status TEXT NOT NULL,
-              audited_at TEXT NOT NULL)""")
-            rows = self.db.execute("""SELECT measurement_id,cycle_id,device_id,raw_address,
-                                            raw_words_json,block_id FROM measurements""").fetchall()
-            at = datetime.now(timezone.utc).isoformat()
-            for mid, cycle, device, address, words, old in rows:
-                matches = self._matching_blocks(cycle, device, address, words)
-                resolved = matches[0] if len(matches) == 1 else None
-                status = ("verified" if old == resolved and old is not None else
-                          "ambiguous" if len(matches) > 1 else
-                          "unverified" if not matches else "relinked")
-                if old != resolved:
-                    self.db.execute("UPDATE measurements SET block_id=?,request_started_at=NULL,"
-                                    "response_received_at=NULL,communication_latency_ms=NULL "
-                                    "WHERE measurement_id=?", (resolved, mid))
-                    if resolved is not None:
-                        self.db.execute("""UPDATE measurements SET
-                          request_started_at=(SELECT request_started_at FROM blocks WHERE block_id=?),
-                          response_received_at=(SELECT response_received_at FROM blocks WHERE block_id=?),
-                          communication_latency_ms=(SELECT latency_ms FROM blocks WHERE block_id=?)
-                          WHERE measurement_id=?""", (resolved, resolved, resolved, mid))
-                if status != "verified":
-                    self.db.execute("INSERT INTO provenance_audit VALUES(?,?,?,?,?)",
-                                    (mid, old, resolved, status, at))
-            self.db.execute("CREATE INDEX IF NOT EXISTS blocks_device_name_latest ON blocks(device_id,name,block_id DESC)")
-            self.db.execute("CREATE INDEX IF NOT EXISTS blocks_device_outcome_latest ON blocks(device_id,outcome,block_id DESC)")
-            self.db.execute("CREATE INDEX IF NOT EXISTS measurements_block_lookup ON measurements(block_id)")
-            self.db.execute("UPDATE schema_info SET version=4")
-            self.db.commit()
-        except Exception:
-            self.db.rollback()
-            raise
+        self.db.execute("""CREATE TABLE IF NOT EXISTS provenance_audit(
+          measurement_id INTEGER PRIMARY KEY, previous_block_id INTEGER,
+          resolved_block_id INTEGER, status TEXT NOT NULL,
+          audited_at TEXT NOT NULL)""")
+        rows = self.db.execute("""SELECT measurement_id,cycle_id,device_id,raw_address,
+                                        raw_words_json,block_id FROM measurements""").fetchall()
+        at = datetime.now(timezone.utc).isoformat()
+        for mid, cycle, device, address, words, old in rows:
+            matches = self._matching_blocks(cycle, device, address, words)
+            resolved = matches[0] if len(matches) == 1 else None
+            status = ("verified" if old == resolved and old is not None else
+                      "ambiguous" if len(matches) > 1 else
+                      "unverified" if not matches else "relinked")
+            if old != resolved:
+                self.db.execute(
+                    "UPDATE measurements SET block_id=?,request_started_at=NULL,"
+                    "response_received_at=NULL,communication_latency_ms=NULL "
+                    "WHERE measurement_id=?", (resolved, mid))
+                if resolved is not None:
+                    self.db.execute("""UPDATE measurements SET
+                      request_started_at=(SELECT request_started_at FROM blocks WHERE block_id=?),
+                      response_received_at=(SELECT response_received_at FROM blocks WHERE block_id=?),
+                      communication_latency_ms=(SELECT latency_ms FROM blocks WHERE block_id=?)
+                      WHERE measurement_id=?""",
+                      (resolved, resolved, resolved, mid))
+            if status != "verified":
+                self.db.execute(
+                    "INSERT OR REPLACE INTO provenance_audit VALUES(?,?,?,?,?)",
+                    (mid, old, resolved, status, at))
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS blocks_device_name_latest "
+            "ON blocks(device_id,name,block_id DESC)")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS blocks_device_outcome_latest "
+            "ON blocks(device_id,outcome,block_id DESC)")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS measurements_block_lookup "
+            "ON measurements(block_id)")
 
     def provenance_issues(self):
         """Historical unresolved and repaired links, with original linkage retained."""
@@ -196,50 +374,70 @@ class Store:
 
     def _migrate_v4_to_v5(self):
         """Only add query indexes; all evidence and provenance remain untouched."""
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            self.db.execute("""CREATE INDEX IF NOT EXISTS measurements_history
-              ON measurements(device_id,name,response_received_at,measurement_id)""")
-            self.db.execute("""CREATE INDEX IF NOT EXISTS measurements_cycle
-              ON measurements(cycle_id,measurement_id)""")
-            self.db.execute("UPDATE schema_info SET version=5")
-            self.db.commit()
-        except Exception:
-            self.db.rollback()
-            raise
+        self.db.execute("""CREATE INDEX IF NOT EXISTS measurements_history
+          ON measurements(device_id,name,response_received_at,measurement_id)""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS measurements_cycle
+          ON measurements(cycle_id,measurement_id)""")
 
     def _migrate_v5_to_v6(self):
         """Only additive auxiliary tables; keep every electrical row untouched."""
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            self.db.execute("""CREATE TABLE auxiliary_snapshots(
-              snapshot_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, kind TEXT NOT NULL,
-              started_at TEXT NOT NULL, completed_at TEXT,
-              catalogue_id TEXT NOT NULL, catalogue_version TEXT NOT NULL,
-              decoder_version TEXT NOT NULL, compatibility_status TEXT NOT NULL)""")
-            self.db.execute("""CREATE TABLE auxiliary_blocks(
-              block_id INTEGER PRIMARY KEY,
-              snapshot_id TEXT NOT NULL REFERENCES auxiliary_snapshots(snapshot_id),
-              parameter_id TEXT NOT NULL, start_address INTEGER NOT NULL,
-              register_count INTEGER NOT NULL, request_started_at TEXT NOT NULL,
-              response_received_at TEXT, latency_ms REAL, outcome TEXT NOT NULL,
-              error TEXT, raw_words_json TEXT, decode_outcome TEXT NOT NULL DEFAULT 'not_run',
-              decode_error TEXT, storage_outcome TEXT NOT NULL DEFAULT 'success',
-              storage_error TEXT)""")
-            self.db.execute("""CREATE TABLE auxiliary_values(
-              value_id INTEGER PRIMARY KEY,
-              block_id INTEGER NOT NULL UNIQUE REFERENCES auxiliary_blocks(block_id),
-              value_json TEXT NOT NULL, unit TEXT NOT NULL,
-              interpretation TEXT, semantic_status TEXT NOT NULL,
-              definition_source TEXT NOT NULL, decoder_version TEXT NOT NULL)""")
-            self.db.execute("""CREATE INDEX auxiliary_device_history
-              ON auxiliary_snapshots(device_id,kind,started_at,snapshot_id)""")
-            self.db.execute("UPDATE schema_info SET version=6")
-            self.db.commit()
-        except Exception:
-            self.db.rollback()
-            raise
+        self.db.execute("""CREATE TABLE IF NOT EXISTS auxiliary_snapshots(
+          snapshot_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, kind TEXT NOT NULL,
+          started_at TEXT NOT NULL, completed_at TEXT,
+          catalogue_id TEXT NOT NULL, catalogue_version TEXT NOT NULL,
+          decoder_version TEXT NOT NULL, compatibility_status TEXT NOT NULL)""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS auxiliary_blocks(
+          block_id INTEGER PRIMARY KEY,
+          snapshot_id TEXT NOT NULL REFERENCES auxiliary_snapshots(snapshot_id),
+          parameter_id TEXT NOT NULL, start_address INTEGER NOT NULL,
+          register_count INTEGER NOT NULL, request_started_at TEXT NOT NULL,
+          response_received_at TEXT, latency_ms REAL, outcome TEXT NOT NULL,
+          error TEXT, raw_words_json TEXT, decode_outcome TEXT NOT NULL DEFAULT 'not_run',
+          decode_error TEXT, storage_outcome TEXT NOT NULL DEFAULT 'success',
+          storage_error TEXT)""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS auxiliary_values(
+          value_id INTEGER PRIMARY KEY,
+          block_id INTEGER NOT NULL UNIQUE REFERENCES auxiliary_blocks(block_id),
+          value_json TEXT NOT NULL, unit TEXT NOT NULL,
+          interpretation TEXT, semantic_status TEXT NOT NULL,
+          definition_source TEXT NOT NULL, decoder_version TEXT NOT NULL)""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS auxiliary_device_history
+          ON auxiliary_snapshots(device_id,kind,started_at,snapshot_id)""")
 
+    def _migrate_v6_to_v7(self):
+        """Only add lifecycle state; leave every existing auxiliary word untouched."""
+        if "discovery_status" not in self._columns("auxiliary_snapshots"):
+            self.db.execute("""ALTER TABLE auxiliary_snapshots ADD COLUMN
+                discovery_status TEXT NOT NULL DEFAULT 'legacy_unknown'""")
+
+    def _migrate_v7_to_v8(self):
+        """Additive index for bounded failure-marker queries.
+
+        Measured on the 3.4 GB operational snapshot, ``series_failures`` took
+        about 195 ms per history channel because the name index could not
+        constrain the time range. No stored row is rewritten.
+        """
+        self.db.execute("""CREATE INDEX IF NOT EXISTS blocks_device_name_time
+          ON blocks(device_id,name,request_started_at)""")
+
+    def _migrate_v8_to_v9(self):
+        """Additive, measured query indexes for fixed-window/scaling queries.
+
+        No evidence row is rewritten. Each index targets a verified query plan
+        documented in docs/v0.9.2-database-migration.md.
+        """
+        self.db.execute("""CREATE INDEX IF NOT EXISTS measurements_latest
+          ON measurements(device_id,name,measurement_id DESC)""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS blocks_calculated_series
+          ON blocks(device_id,name,outcome,response_received_at,block_id)""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS blocks_device_block_desc
+          ON blocks(device_id,block_id DESC)""")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS cycles_started_at ON cycles(started_at)")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS auxiliary_blocks_snapshot
+          ON auxiliary_blocks(snapshot_id)""")
+
+    # ---- auxiliary persistence -------------------------------------------
     def begin_auxiliary(self, snapshot_id, device_id, kind, started_at,
                         catalogue_id, catalogue_version, decoder_version,
                         compatibility_status="unknown_firmware_applicability",
@@ -300,35 +498,6 @@ class Store:
                            WHERE block_id=?""", (outcome, error, block_id))
         self.db.commit()
 
-    def _migrate_v6_to_v7(self):
-        """Only add lifecycle state; leave every existing auxiliary word untouched."""
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            self.db.execute("""ALTER TABLE auxiliary_snapshots ADD COLUMN
-                discovery_status TEXT NOT NULL DEFAULT 'legacy_unknown'""")
-            self.db.execute("UPDATE schema_info SET version=7")
-            self.db.commit()
-        except Exception:
-            self.db.rollback()
-            raise
-
-    def _migrate_v7_to_v8(self):
-        """Additive index for bounded failure-marker queries.
-
-        Measured on the 3.4 GB operational snapshot, ``series_failures`` took
-        about 195 ms per history channel because the name index could not
-        constrain the time range. No stored row is rewritten.
-        """
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            self.db.execute("""CREATE INDEX IF NOT EXISTS blocks_device_name_time
-              ON blocks(device_id,name,request_started_at)""")
-            self.db.execute("UPDATE schema_info SET version=8")
-            self.db.commit()
-        except Exception:
-            self.db.rollback()
-            raise
-
     def finish_auxiliary(self, snapshot_id, completed_at, status="legacy_unknown"):
         self.db.execute("""UPDATE auxiliary_snapshots
             SET completed_at=?,discovery_status=? WHERE snapshot_id=?""",
@@ -343,7 +512,7 @@ class Store:
                            VALUES(?,?,?,?,?,?,?)""",
                         (cycle_id, device_id, started_at, catalogue_id, catalogue_version,
                          decoder_version, compatibility_status))
-        self.db.commit()
+        self._commit()
 
     def add_block(self, cycle_id: str, device_id: str, block: BlockResult,
                   catalogue_id: str | None = None, catalogue_version: str | None = None,
@@ -356,32 +525,52 @@ class Store:
            iso(block.request_started_at), iso(block.response_received_at), block.latency_ms,
            block.outcome, block.error, json.dumps(block.raw) if block.raw is not None else None,
            catalogue_id, catalogue_version, decoder_version, "success"))
-        self.db.commit()
+        self._commit()
         return cursor.lastrowid
 
     def set_decode_outcome(self, block_id: int, outcome: str, error: str | None = None):
         self.db.execute("UPDATE blocks SET decode_outcome=?, decode_error=? WHERE block_id=?",
                         (outcome, error, block_id))
-        self.db.commit()
+        self._commit()
 
     def set_storage_outcome(self, block_id: int, outcome: str, error: str | None = None):
         self.db.execute("UPDATE blocks SET storage_outcome=?, storage_error=? WHERE block_id=?",
                         (outcome, error, block_id))
-        self.db.commit()
+        self._commit()
+
     def add_measurements(self, cycle_id: str, device_id: str, catalogue_id: str,
                          catalogue_version: str, block_id: int, block: BlockResult,
                          measurements: tuple[DecodedMeasurement, ...],
                          sign_status: dict[str, str] | None = None) -> None:
-        try:
-            self.db.executemany("""INSERT INTO measurements(cycle_id,device_id,name,raw_address,raw_words_json,
+        rows = [
+            (cycle_id, device_id, m.measurement_id, m.raw_address,
+             json.dumps(m.raw_words), m.value, m.unit, m.decoder_version,
+             m.semantic_status, catalogue_version, block_id, catalogue_id,
+             iso(block.request_started_at), iso(block.response_received_at),
+             block.latency_ms,
+             (sign_status or {}).get(m.measurement_id, "unvalidated"),
+             m.semantic_status)
+            for m in measurements
+        ]
+        statement = """INSERT INTO measurements(cycle_id,device_id,name,raw_address,raw_words_json,
           value,unit,decoder_version,semantic_status,catalogue_version,block_id,catalogue_id,
           request_started_at,response_received_at,communication_latency_ms,sign_status,validation_status)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-              [(cycle_id, device_id, m.measurement_id, m.raw_address, json.dumps(m.raw_words),
-            m.value, m.unit, m.decoder_version, m.semantic_status, catalogue_version, block_id,
-            catalogue_id, iso(block.request_started_at), iso(block.response_received_at),
-               block.latency_ms, (sign_status or {}).get(m.measurement_id, "unvalidated"),
-               m.semantic_status) for m in measurements])
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+        if self._txn_depth:
+            self._savepoint_counter += 1
+            name = f"sofar_measurements_{self._savepoint_counter}"
+            self.db.execute(f"SAVEPOINT {name}")
+            try:
+                self.db.executemany(statement, rows)
+            except BaseException:
+                self.db.execute(f"ROLLBACK TO {name}")
+                self.db.execute(f"RELEASE {name}")
+                raise
+            else:
+                self.db.execute(f"RELEASE {name}")
+            return
+        try:
+            self.db.executemany(statement, rows)
             self.db.commit()
         except Exception:
             self.db.rollback()
@@ -391,20 +580,22 @@ class Store:
                      communication_outcome: str = "success") -> None:
         self.db.execute("UPDATE cycles SET completed_at=?, overrun=?, communication_outcome=? WHERE cycle_id=?",
                         (completed_at, int(overrun), communication_outcome, cycle_id))
-        self.db.commit()
+        self._commit()
 
     def record_connection_failure(self, cycle_id: str, device_id: str, at: str,
                                   catalogue_id: str, catalogue_version: str,
                                   decoder_version: str, error: str,
                                   compatibility_status: str = "unverified",
                                   failure_outcome: str = "connection_error") -> None:
-        self.begin_cycle(cycle_id, device_id, at, catalogue_id, catalogue_version,
-                         decoder_version, compatibility_status)
-        moment = __import__("datetime").datetime.fromisoformat(at)
-        block = BlockResult("connection", 0, 0, moment, None, None, None,
-                            failure_outcome, error)
-        self.add_block(cycle_id, device_id, block, catalogue_id, catalogue_version, decoder_version)
-        self.finish_cycle(cycle_id, at, False, failure_outcome)
+        with self.transaction():
+            self.begin_cycle(cycle_id, device_id, at, catalogue_id, catalogue_version,
+                             decoder_version, compatibility_status)
+            moment = datetime.fromisoformat(at)
+            block = BlockResult("connection", 0, 0, moment, None, None, None,
+                                failure_outcome, error)
+            self.add_block(cycle_id, device_id, block, catalogue_id,
+                           catalogue_version, decoder_version)
+            self.finish_cycle(cycle_id, at, False, failure_outcome)
 
     def status(self) -> list[tuple]:
         return self.db.execute("""SELECT device_id, count(*), max(started_at) FROM cycles
@@ -504,18 +695,57 @@ class Store:
         self.db.execute("DROP TABLE IF EXISTS temp.retention_keep_cycles")
         self.db.execute("CREATE TEMP TABLE retention_keep_cycles("
                         "cycle_id TEXT PRIMARY KEY)")
-        self.db.execute("""INSERT OR IGNORE INTO temp.retention_keep_cycles(cycle_id)
-          SELECT cycle_id FROM (
-            SELECT cycle_id, ROW_NUMBER() OVER (
-              PARTITION BY device_id ORDER BY started_at DESC, cycle_id DESC) AS rn
-            FROM cycles) WHERE rn=1""")
-        self.db.execute("""INSERT OR IGNORE INTO temp.retention_keep_cycles(cycle_id)
-          SELECT cycle_id FROM blocks WHERE block_id IN (
-            SELECT MAX(block_id) FROM blocks GROUP BY device_id, name)""")
-        self.db.execute("""INSERT OR IGNORE INTO temp.retention_keep_cycles(cycle_id)
-          SELECT cycle_id FROM blocks WHERE block_id IN (
-            SELECT MAX(block_id) FROM blocks WHERE outcome='success'
-            GROUP BY device_id, name)""")
+        # Index-ordered bounded lookups instead of full history partitions.
+        last_device = None
+        while True:
+            if last_device is None:
+                row = self.db.execute(
+                    "SELECT device_id FROM cycles ORDER BY device_id LIMIT 1"
+                ).fetchone()
+            else:
+                row = self.db.execute(
+                    "SELECT device_id FROM cycles WHERE device_id>? "
+                    "ORDER BY device_id LIMIT 1", (last_device,)).fetchone()
+            if row is None:
+                break
+            last_device = row[0]
+            latest = self.db.execute(
+                "SELECT cycle_id FROM cycles WHERE device_id=? "
+                "ORDER BY started_at DESC, cycle_id DESC LIMIT 1",
+                (last_device,)).fetchone()
+            if latest is not None:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO temp.retention_keep_cycles(cycle_id) "
+                    "VALUES(?)", (latest[0],))
+        last_pair = None
+        while True:
+            if last_pair is None:
+                row = self.db.execute(
+                    "SELECT device_id,name FROM blocks ORDER BY device_id,name "
+                    "LIMIT 1").fetchone()
+            else:
+                row = self.db.execute(
+                    "SELECT device_id,name FROM blocks "
+                    "WHERE (device_id,name)>(?,?) ORDER BY device_id,name LIMIT 1",
+                    last_pair).fetchone()
+            if row is None:
+                break
+            last_pair = (row[0], row[1])
+            latest = self.db.execute(
+                "SELECT cycle_id FROM blocks WHERE device_id=? AND name=? "
+                "ORDER BY block_id DESC LIMIT 1", last_pair).fetchone()
+            if latest is not None:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO temp.retention_keep_cycles(cycle_id) "
+                    "VALUES(?)", (latest[0],))
+            latest_success = self.db.execute(
+                "SELECT cycle_id FROM blocks WHERE device_id=? AND name=? "
+                "AND outcome='success' ORDER BY block_id DESC LIMIT 1",
+                last_pair).fetchone()
+            if latest_success is not None:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO temp.retention_keep_cycles(cycle_id) "
+                    "VALUES(?)", (latest_success[0],))
         self.db.commit()
 
     def _keep_snapshot_ids(self):

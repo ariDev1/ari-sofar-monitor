@@ -272,11 +272,15 @@ export function renderQuadrant(snapshot) {
     s?.sources ? "Calculated from inverter U and I" : "Reported register when available",
     null, s);
   const angleMeta = p && validQ ? {
-    calculated: true, value: Math.atan2(q.value, p.value) * 180 / Math.PI,
-    formula: "angle = atan2(Q, P)",
+    // Display-only geometric quantity derived in the browser from reported
+    // Q/P; it is not a backend-calculated, exported or energy-eligible
+    // quantity and carries no backend calculation version.
+    display_only: true, calculated: true,
+    value: Math.atan2(q.value, p.value) * 180 / Math.PI,
+    formula: "angle = atan2(Q, P) · display-only geometry",
     source_location: `${location === "pcc" ? "Grid (PCC)" : "Inverter AC"} ${phase.toUpperCase()}`,
-    assumption: "Calculated from reported Q and P; not a measured voltage-current phase angle",
-    calculation_eligibility: "calculation_eligible",
+    assumption: "Display-only geometric angle from reported Q and P; not a measured voltage-current phase angle and not a backend calculation-eligible quantity",
+    calculation_eligibility: "display_only_not_calculation_eligible",
     sources: [pPresentation, qPresentation].filter(Boolean).map(item => ({
       name: item.name, raw_address: item.raw_address,
       response_received_at: item.response_received_at,
@@ -306,7 +310,7 @@ export function renderQuadrant(snapshot) {
   readout("Power vector angle",
     p && validQ && (p.value !== 0 || q.value !== 0) ?
       `${(Math.atan2(q.value, p.value) * 180 / Math.PI).toFixed(1)}°` : "—",
-    "Calculated atan2(reported Q, reported P); not a measured voltage-current phase angle",
+    "Display-only atan2(reported Q, reported P) geometry; not a measured voltage-current phase angle or backend-exported calculation",
     null, angleMeta);
   readout("Operating quadrant", !p || !validQ ? "—" :
     p.value === 0 && q.value === 0 ? "Origin" :

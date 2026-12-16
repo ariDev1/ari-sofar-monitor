@@ -1,0 +1,187 @@
+{
+  "write_benchmark": {
+    "cycles": 500,
+    "elapsed_s": 5.724,
+    "cycles_per_s": 87.3,
+    "cycle_median_ms": 10.65,
+    "cycle_p95_ms": 17.2,
+    "cycle_max_ms": 21.14,
+    "store_init_ms": 25.09,
+    "rss_kb_before": 26616,
+    "rss_kb_after": 28732,
+    "db_bytes": 10915840,
+    "wal_bytes": 4412552,
+    "shm_bytes": 32768,
+    "rows": {
+      "cycles": 501,
+      "blocks": 1503,
+      "measurements": 24549
+    },
+    "trace": {
+      "statement_count": 79,
+      "commits": 11,
+      "inserts": 53,
+      "updates": 4,
+      "begins": 11,
+      "statements_head": [
+        "BEGIN",
+        "INSERT",
+        "COMMIT",
+        "BEGIN",
+        "INSERT",
+        "COMMIT",
+        "BEGIN",
+        "UPDATE",
+        "COMMIT",
+        "BEGIN",
+        "INSERT",
+        "INSERT",
+        "INSERT",
+        "INSERT",
+        "INSERT"
+      ]
+    }
+  },
+  "concurrency": {
+    "duration_s": 10.57,
+    "errors": [],
+    "reader_rounds": {
+      "r2": 115,
+      "r3": 114,
+      "r1": 114,
+      "r0": 116
+    },
+    "reader_latency_ms_median": 85.84,
+    "reader_latency_ms_p95": 144.18,
+    "reader_latency_ms_max": 170.79
+  },
+  "failure_isolation": {
+    "elapsed_s": 3.059,
+    "cycle_outcomes": {
+      "dev_a:success": 3,
+      "dev_b:partial_failure": 3,
+      "dev_b:failed_blocks": 9
+    },
+    "dev_b_measurements_stored": 0,
+    "dev_a_reports": [
+      [
+        true,
+        [
+          "success",
+          "success",
+          "success"
+        ],
+        {}
+      ],
+      [
+        true,
+        [
+          "success",
+          "success",
+          "success"
+        ],
+        {}
+      ],
+      [
+        true,
+        [
+          "success",
+          "success",
+          "success"
+        ],
+        {}
+      ]
+    ],
+    "dev_b_reports": [
+      [
+        true,
+        [
+          "communication_error",
+          "communication_error",
+          "communication_error"
+        ],
+        {}
+      ],
+      [
+        true,
+        [
+          "communication_error",
+          "communication_error",
+          "communication_error"
+        ],
+        {}
+      ],
+      [
+        true,
+        [
+          "communication_error",
+          "communication_error",
+          "communication_error"
+        ],
+        {}
+      ]
+    ],
+    "dev_a_calls": 0
+  },
+  "malformed_response": {
+    "cycle_id_present": true,
+    "blocks": [
+      {
+        "name": "ac",
+        "outcome": "communication_error",
+        "error": "Expected 62 words, received 2",
+        "raw": [
+          1,
+          2
+        ],
+        "decode": "not_run"
+      },
+      {
+        "name": "pv",
+        "outcome": "communication_error",
+        "error": "Expected 6 words, received 2",
+        "raw": [
+          1,
+          2
+        ],
+        "decode": "not_run"
+      },
+      {
+        "name": "battery",
+        "outcome": "communication_error",
+        "error": "Expected 6 words, received 2",
+        "raw": [
+          1,
+          2
+        ],
+        "decode": "not_run"
+      }
+    ],
+    "stored_blocks": [
+      [
+        "communication_error",
+        "Expected 62 words, received 2",
+        "[1, 2]",
+        "not_run"
+      ],
+      [
+        "communication_error",
+        "Expected 6 words, received 2",
+        "[1, 2]",
+        "not_run"
+      ],
+      [
+        "communication_error",
+        "Expected 6 words, received 2",
+        "[1, 2]",
+        "not_run"
+      ]
+    ],
+    "measurements_inserted": 0
+  },
+  "graceful_stop": {
+    "stop_latency_s": 0.009,
+    "thread_alive": false,
+    "cycles_completed_in_1_2s": 25
+  }
+}

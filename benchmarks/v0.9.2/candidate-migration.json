@@ -1,0 +1,134 @@
+{
+  "10k-ram": {
+    "path": "/tmp/opencode/v092-bench-ram/db10k.sqlite",
+    "migration_ms": 555.5,
+    "schema_version": 9,
+    "sizes_before": {
+      "": 175505408,
+      "-wal": 0,
+      "-shm": 32768
+    },
+    "sizes_after": {
+      "": 196612096,
+      "-wal": 0,
+      "-shm": 0
+    },
+    "growth_bytes": 21106688,
+    "indexes": [
+      "auxiliary_blocks_snapshot",
+      "auxiliary_device_history",
+      "blocks_calculated_series",
+      "blocks_cycle",
+      "blocks_device_block_desc",
+      "blocks_device_name_latest",
+      "blocks_device_name_time",
+      "blocks_device_outcome_latest",
+      "cycles_device_time",
+      "cycles_started_at",
+      "measurements_block_lookup",
+      "measurements_cycle",
+      "measurements_history",
+      "measurements_latest"
+    ],
+    "check_ok": true
+  },
+  "10k-ssd": {
+    "path": "/home/rene1/ari-sofar-bench-v092-ssd/db10k.sqlite",
+    "migration_ms": 770.1,
+    "schema_version": 9,
+    "sizes_before": {
+      "": 175505408,
+      "-wal": 0,
+      "-shm": 32768
+    },
+    "sizes_after": {
+      "": 196612096,
+      "-wal": 0,
+      "-shm": 0
+    },
+    "growth_bytes": 21106688,
+    "indexes": [
+      "auxiliary_blocks_snapshot",
+      "auxiliary_device_history",
+      "blocks_calculated_series",
+      "blocks_cycle",
+      "blocks_device_block_desc",
+      "blocks_device_name_latest",
+      "blocks_device_name_time",
+      "blocks_device_outcome_latest",
+      "cycles_device_time",
+      "cycles_started_at",
+      "measurements_block_lookup",
+      "measurements_cycle",
+      "measurements_history",
+      "measurements_latest"
+    ],
+    "check_ok": true
+  },
+  "100k-ssd": {
+    "path": "/home/rene1/ari-sofar-bench-v092-ssd/db100k.sqlite",
+    "migration_ms": 8307.95,
+    "schema_version": 9,
+    "sizes_before": {
+      "": 1775497216,
+      "-wal": 0,
+      "-shm": 32768
+    },
+    "sizes_after": {
+      "": 1988071424,
+      "-wal": 0,
+      "-shm": 0
+    },
+    "growth_bytes": 212574208,
+    "indexes": [
+      "auxiliary_blocks_snapshot",
+      "auxiliary_device_history",
+      "blocks_calculated_series",
+      "blocks_cycle",
+      "blocks_device_block_desc",
+      "blocks_device_name_latest",
+      "blocks_device_name_time",
+      "blocks_device_outcome_latest",
+      "cycles_device_time",
+      "cycles_started_at",
+      "measurements_block_lookup",
+      "measurements_cycle",
+      "measurements_history",
+      "measurements_latest"
+    ],
+    "check_ok": true
+  },
+  "1m-ram": {
+    "path": "/tmp/opencode/v092-bench-ram/db1m.sqlite",
+    "migration_ms": 11886.75,
+    "schema_version": 9,
+    "sizes_before": {
+      "": 3102117888,
+      "-wal": 0,
+      "-shm": 32768
+    },
+    "sizes_after": {
+      "": 3486072832,
+      "-wal": 0,
+      "-shm": 0
+    },
+    "growth_bytes": 383954944,
+    "indexes": [
+      "auxiliary_blocks_snapshot",
+      "auxiliary_device_history",
+      "blocks_calculated_series",
+      "blocks_cycle",
+      "blocks_device_block_desc",
+      "blocks_device_name_latest",
+      "blocks_device_name_time",
+      "blocks_device_outcome_latest",
+      "cycles_device_time",
+      "cycles_started_at",
+      "measurements_block_lookup",
+      "measurements_cycle",
+      "measurements_history",
+      "measurements_latest"
+    ],
+    "check_ok": true
+  }
+}

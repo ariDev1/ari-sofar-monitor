@@ -5,6 +5,7 @@ interval, and stored diagnostic observations for BMS, internal, system and
 device energy counters. No device is contacted.
 """
 import asyncio
+import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import threading
@@ -366,7 +367,9 @@ def test_history_browser_system_and_counter_presentation(history_service):
         assert " H " in trace and " V " in trace
         summary = page.locator("#energy-summary").inner_text()
         assert "Device-reported" in summary
-        assert "Resets" in summary and "Coverage gaps" in summary
+        assert "Unexplained decreases" in summary
+        assert "Daily boundaries (UTC basis)" in summary
+        assert "Coverage gaps" in summary
         # The non-monotonic observation is disclosed, not smoothed away.
         assert page.locator(".history-reset").count() >= 1
         page.locator("[name=history-counter-mode][value=increment]").check()
@@ -449,7 +452,7 @@ def test_history_browser_operator_configuration_keeps_energy_integration(history
         energy = page.locator("#energy-summary").inner_text()
         for header in ("Series", "E+ (Wh)", "E− (Wh)", "Net (Wh)", "Coverage"):
             assert header in energy, (header, energy)
-        assert "Resets" not in energy and "Device-reported" not in energy
+        assert "Unexplained decreases" not in energy and "Device-reported" not in energy
         assert "First / last stored" not in energy
         assert "Energy over selected time range" in page.locator(
             "#energy-meta .energy-heading strong").inner_text()
@@ -458,14 +461,14 @@ def test_history_browser_operator_configuration_keeps_energy_integration(history
         page.locator("#history-layer-trend").check()
         page.wait_for_timeout(800)
         after = page.locator("#energy-summary").inner_text()
-        assert "Series" in after and "Resets" not in after and "Device-reported" not in after
+        assert "Series" in after and "Unexplained decreases" not in after and "Device-reported" not in after
         assert after == before, (before, after)
         # The hidden counter mode must never reinterpret instantaneous samples.
         page.evaluate("""() => document.querySelector(
             '[name=history-counter-mode][value=increment]').click()""")
         page.wait_for_timeout(300)
         guarded = page.locator("#energy-summary").inner_text()
-        assert "Resets" not in guarded and "Device-reported" not in guarded
+        assert "Unexplained decreases" not in guarded and "Device-reported" not in guarded
         assert "Series" in guarded
         assert not errors, errors
         page.close()
@@ -506,13 +509,13 @@ def test_history_browser_context_controls_follow_measurement_kind(history_servic
             heading = page.locator("#energy-meta .energy-heading strong").inner_text()
             if kind == "counter":
                 assert page.locator("#energy-meta").is_visible()
-                assert "Resets" in summary and "Device-reported" in summary
+                assert "Unexplained decreases" in summary and "Device-reported" in summary
                 assert "Device-reported counters" in heading
             elif kind == "instantaneous":
                 assert "Series" in summary or page.locator("#history-location").is_visible()
                 assert "Energy over selected time range" in heading
             else:
-                assert "Resets" not in summary
+                assert "Unexplained decreases" not in summary
         # Repeated counter/instantaneous switching must not leak counter state.
         for _ in range(2):
             page.locator("#history-group").select_option("counters")
@@ -525,7 +528,7 @@ def test_history_browser_context_controls_follow_measurement_kind(history_servic
                 "data-measurement-kind") == "instantaneous"
             assert not page.locator("#history-counter").is_visible()
             energy = page.locator("#energy-summary").inner_text()
-            assert "Resets" not in energy and "Device-reported" not in energy
+            assert "Unexplained decreases" not in energy and "Device-reported" not in energy
         page.close()
         browser.close()
 
@@ -599,5 +602,51 @@ def test_history_browser_controls_are_compact_at_operator_viewport(history_servi
             assert page.locator("#history-plot").is_visible()
             assert page.locator("#history-samples").is_visible()
         page.screenshot(path="/tmp/opencode/v071-history-compact-1665.png", full_page=True)
+        page.close()
+        browser.close()
+
+
+def test_history_counter_summary_renders_backend_interpretation(history_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        open_history(page, history_service)
+        page.locator("#history-window").select_option("1800")
+        select_group(page, "counters")
+        select_field(page, "PV_TODAY")
+        page.locator("#history-plot circle[data-evidence-id]").first.wait_for(timeout=10000)
+
+        def backend_interpretation(route):
+            response = route.fetch()
+            body = response.json()
+            interpretation = body["counter_interpretation"]
+            entries = interpretation["intervals"]
+            if len(entries) >= 3:
+                entries[0]["state"] = "daily_reset_boundary"
+                entries[0]["value"] = None
+                entries[0]["label"] = "Daily boundary (UTC basis)"
+                entries[1]["state"] = "daily_reset_boundary"
+                entries[1]["value"] = None
+                entries[1]["label"] = "Daily boundary (UTC basis)"
+                entries[2]["state"] = "gap"
+                entries[2]["value"] = None
+                entries[2]["label"] = "Missing observations across interval"
+                interpretation["intervals"] = entries[:3]
+            route.fulfill(status=200, content_type="application/json",
+                          body=json.dumps(body))
+
+        page.route("**/diagnostic-history**", backend_interpretation)
+        page.evaluate("""() => {
+          import('/static/js/history.js').then(h => h.refreshHistory(true));
+        }""")
+        page.wait_for_timeout(600)
+        cells = page.locator("#energy-summary tr").nth(1).locator("td").all_inner_texts()
+        # Counter, first/last, net change, daily boundaries, unexplained
+        # decreases, coverage gaps, note.
+        assert cells[3] == "2", cells
+        assert cells[4] == "0", cells
+        assert cells[5] == "1", cells
+        assert page.locator(".history-daily-boundary").count() >= 1
         page.close()
         browser.close()

@@ -250,6 +250,8 @@ const ELIGIBILITY_TEXT = Object.freeze({
     "experimental estimate or reconstruction; not a directly measured quantity and not independently validated",
   experimental_calculation_not_validated:
     "experimental calculation from reported PCC evidence; not independently validated",
+  display_only_not_calculation_eligible:
+    "display-only geometric presentation; not a backend-calculated, exported or energy-eligible quantity",
 });
 export function eligibilityText(measurement) {
   const eligibility = calculationEligibility(measurement);
@@ -297,12 +299,16 @@ export function measurementIndicator(measurement, options = {}) {
     `${calculated ? INDICATOR_SYMBOL.calculated : ""}` +
     `${qualified ? INDICATOR_SYMBOL.qualified : ""}` +
     `${estimated ? INDICATOR_SYMBOL.estimated : ""}`;
-  const origin = calculated ? (estimated ? "calculated_estimate" : "calculated") :
+  const displayOnly = measurement?.display_only === true;
+  const origin = displayOnly ? "display_only" :
+    calculated ? (estimated ? "calculated_estimate" : "calculated") :
     estimated ? "estimated" :
     qualified && (measurement?.source === "diagnostic" ||
       measurement?.diagnostic_kind === "diagnostic") ? "diagnostic" :
     "reported";
-  const originLabel = calculated ?
+  const originLabel = displayOnly ?
+    "Display-only geometric quantity (not backend-calculated evidence)" :
+    calculated ?
     (estimated ? "Calculated by ARI SOFAR Monitor with an explicit estimation assumption" :
       "Calculated by ARI SOFAR Monitor") :
     estimated && !calculated ? "Estimated from an explicit assumption" :

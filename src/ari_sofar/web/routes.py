@@ -367,6 +367,11 @@ async def latest(request):
         state_block=state_block, bus_block=bus_block,
         bus_target_interval_s=device.dc_bus_interval_s,
         state_target_interval_s=state_target)
+    compact = (request.query.get("compact", "").lower() in ("1", "true", "yes")
+               or request.headers.get("X-ARI-SOFAR-View", "").lower() == "compact")
+    if compact:
+        from ari_sofar.web.queries import compact_latest_response
+        snapshot = compact_latest_response(snapshot)
     return web.json_response(snapshot)
 
 
@@ -389,7 +394,7 @@ async def series(request):
     device = _device(request)
     channel = request.query.get("channel")
     catalogue = _runtime(request).catalogues.get(device.id)
-    from ari_sofar.web.queries import is_calculated_channel
+    from ari_sofar.derived import is_calculated_channel
     calculated = is_calculated_channel(channel)
     if not catalogue or (channel not in {d.id for d in catalogue.definitions} and not calculated):
         raise web.HTTPBadRequest(text="Unknown measurement channel")
@@ -402,10 +407,14 @@ async def series(request):
     if before and after:
         raise web.HTTPBadRequest(text="Choose before or after")
     cursor = _bounded_int(before or after, "cursor", 2**63 - 1, 1) if before or after else None
+    compact = request.query.get("compact", "").lower() in ("1", "true", "yes")
     if calculated:
         result = await _query(request, "calculated_series", device.id, channel,
                               start, end, limit, cursor if before else None,
-                              cursor if after else None, catalogue.id, catalogue.version)
+                              cursor if after else None, catalogue.id,
+                              catalogue.version, compact)
+        if compact:
+            result["response_contract"] = "calculated_series_compact_v1"
     else:
         result = await _query(request, "series", device.id, channel, start, end, limit,
                               cursor if before else None, cursor if after else None)
@@ -413,12 +422,19 @@ async def series(request):
     # Historical definitions are not reconstructed from the current catalogue.
     for measurement in result["samples"]:
         if calculated:
-            derived = measurement.get("derivation") or {}
-            measurement["location"] = derived.get("location") or (
+            derivation = measurement.get("derivation") or {}
+            measurement["location"] = (derivation.get("location") or
+                                       measurement.get("location") or (
                 "PV interface" if channel.startswith("pv_") else
                 "PCC (experimental estimate)" if channel.startswith("pcc_") else
-                "inverter AC")
+                "inverter AC"))
             measurement["definition_status"] = "calculated_from_stored_sources"
+            identity_matches = (
+                measurement.get("catalogue_id") == catalogue.id and
+                measurement.get("catalogue_version") == catalogue.version)
+            measurement["catalogue_identity_status"] = (
+                "current_catalogue_identity_matches" if identity_matches
+                else "historical_catalogue_identity_preserved")
             continue
         if (measurement["catalogue_id"], measurement["catalogue_version"]) == (
                 catalogue.id, catalogue.version):
@@ -428,6 +444,31 @@ async def series(request):
         else:
             measurement["location"] = None
             measurement["definition_status"] = "historical_definition_unavailable"
+    return web.json_response(result)
+
+
+async def calculated_sample(request):
+    device = _device(request)
+    channel = request.query.get("channel")
+    from ari_sofar.derived import is_calculated_channel
+    if not is_calculated_channel(channel):
+        raise web.HTTPBadRequest(text="Unknown calculated channel")
+    block_id = _bounded_int(request.match_info["block_id"], "block_id",
+                            2**63 - 1, 1)
+    result = await _query(request, "calculated_sample", device.id, block_id,
+                          channel)
+    if result is None:
+        raise web.HTTPNotFound(text="Calculated sample unavailable or withheld")
+    catalogue = _runtime(request).catalogues.get(device.id)
+    result["location"] = (result.get("derivation", {}).get("location") or
+                          result.get("location"))
+    result["definition_status"] = "calculated_from_stored_sources"
+    if catalogue is not None:
+        result["catalogue_identity_status"] = (
+            "current_catalogue_identity_matches"
+            if (result.get("catalogue_id"), result.get("catalogue_version")) ==
+            (catalogue.id, catalogue.version)
+            else "historical_catalogue_identity_preserved")
     return web.json_response(result)
 
 
@@ -595,24 +636,6 @@ async def energy(request):
                                          ("active_power" in d.id or
                                           d.id in {"pv1_power", "pv2_power", "battery1_power"})}:
         raise web.HTTPBadRequest(text="Select an active-power channel in watts")
-    if channel.startswith("inverter_active_power_"):
-        snapshot = await _query(request, "latest", device.id)
-        ac_block = next((block for block in snapshot["blocks"]
-                         if block["name"] == "ac"), None)
-        support = ac_capability(ac_block, catalogue.definitions)
-        declared = next((row for row in support.get("registers", [])
-                         if row["measurement_id"] == channel), None)
-        if declared is not None and not declared["supported"]:
-            return web.json_response({
-                "device_id": device.id, "channel": channel,
-                "status": "diagnostic_only_not_energy_eligible",
-                "reason": ("capability mask declares this phase active-power "
-                           "channel unsupported; diagnostic presentation only"),
-                "positive_kwh": None, "negative_kwh": None, "net_kwh": None,
-                "coverage_seconds": 0, "total_seconds": None,
-                "coverage_fraction": None,
-                "assumption": "Diagnostic-only values are excluded from production "
-                              "energy integration."})
     start, end = _range(request)
     if start == end:
         raise web.HTTPBadRequest(text="Energy interval must have positive duration")
@@ -1030,6 +1053,8 @@ def register_routes(app):
     app.router.add_get("/api/v1/devices/{device_id}/latest", latest)
     app.router.add_get("/api/v1/devices/{device_id}/history", history)
     app.router.add_get("/api/v1/devices/{device_id}/history/series", series)
+    app.router.add_get("/api/v1/devices/{device_id}/calculated-samples/{block_id}",
+                       calculated_sample)
     app.router.add_get("/api/v1/devices/{device_id}/samples/{measurement_id}", sample)
     app.router.add_get("/api/v1/devices/{device_id}/cycles/{cycle_id}", cycle)
     app.router.add_get("/api/v1/devices/{device_id}/raw", raw)

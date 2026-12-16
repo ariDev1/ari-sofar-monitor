@@ -439,6 +439,8 @@ def test_quadrant_readout_symbols_and_geometry_preserved(workspace_service):
         assert rows["Nonactive power (N)"]["symbol"] == "*"
         assert rows["Power factor (PF)"]["symbol"] == "*"
         assert rows["Power vector angle"]["symbol"] == "*"
+        assert "display-only" in rows["Power vector angle"]["title"].lower()
+        assert "not a backend" in rows["Power vector angle"]["title"].lower()
         assert "S = U_RMS × I_RMS" in rows["Apparent power (S)"]["title"]
         assert "N = √(S² − P²)" in rows["Nonactive power (N)"]["title"]
         assert "PF = P / S" in rows["Power factor (PF)"]["title"]

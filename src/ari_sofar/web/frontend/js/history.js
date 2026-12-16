@@ -1,5 +1,6 @@
 import {series as querySeries, sample as querySample, cycle as queryCycle,
   energy as queryEnergy, diagnosticHistory as queryDiagnosticHistory,
+  calculatedSample as queryCalculatedSample,
   extendedDiagnostics as queryExtendedDiagnostics} from "./api.js";
 import {formatValue} from "./formatting.js";
 import {powerSignClass} from "./color-semantics.js";
@@ -8,8 +9,7 @@ import {FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
   isCalculatedHistoryChannel, isEstimatedHistoryChannel} from "./history-config.js";
 import {isPanelCollapsed, isPanelContentHidden, isPanelFocused,
   isPanelHiddenByFocus, onPanelExpanded, onFocusChange, setPanelSummary} from "./workspace.js";
-import {rollingTrend, stepPath, linePath, monotonePath,
-  counterIncrements} from "./trend.js";
+import {rollingTrend, stepPath, linePath, monotonePath} from "./trend.js";
 import {applyMeasurementIndicator, measurementIndicator,
   qualificationDescription} from "./measurement-presentation.js";
 
@@ -115,7 +115,8 @@ export const state = {
   energyAt: 0, pollInterval: 1, partial: false, lastRefreshAt: 0,
   layerSamples: true, layerTrace: true, layerTrend: false,
   trendWindow: 15, trendMethod: "mean", counterMode: "cumulative",
-  diagnosticFields: null, diagnosticIntervals: new Map(), diagnosticError: null,
+  diagnosticFields: null, diagnosticIntervals: new Map(),
+  counterInterpretations: new Map(), diagnosticError: null,
   availabilityController: null,
 };
 function layersText() {
@@ -132,13 +133,13 @@ function layersText() {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 function mode() {
-  const liveLabel = "Live · chart refreshes ≤10 s";
+  const liveLabel = "Live · chart refreshes ≤4 s";
   const value = state.pinned ? `Selected sample${state.paused ? " · Chart paused" : ""}` :
     state.paused ? "Paused · chart" : state.follow ? liveLabel : "Historical";
   const modeNode = element("history-mode");
   modeNode.textContent = value;
   modeNode.title = state.follow && !state.paused
-    ? "Live follow refreshes the browser chart at most every 10 s from persisted evidence; acquisition cadence is independent"
+    ? "Live follow refreshes the browser chart at most every 4 s from persisted evidence; acquisition cadence is independent"
     : state.paused
       ? "Chart refresh is paused in this browser only; device acquisition continues unless separately paused"
       : "Historical window; use Return to live to follow the latest persisted chart samples";
@@ -234,6 +235,7 @@ export function resetHistory(deviceId, definitions = [], loadAvailability = true
   state.lastRefreshAt = 0;
   state.diagnosticFields = null;
   state.diagnosticIntervals = new Map();
+  state.counterInterpretations = new Map();
   state.diagnosticError = null;
   element("history-group").value = state.group;
   element("history-location").value = state.location;
@@ -377,7 +379,7 @@ function changeContext(change) {
   if (!FIELDS[state.group].includes(state.field) || !usable(state.field))
     state.field = FIELDS[state.group].find(usable) || FIELDS[state.group][0];
   state.pages = new Map(); state.samples = [];
-  state.failures = new Map();
+  state.failures = new Map(); state.counterInterpretations = new Map();
   state.selected = state.selectedEvidence = null; state.pinned = false;
   state.energyAt = 0; state.partial = false;
   state.lastRefreshAt = 0;
@@ -417,6 +419,7 @@ async function loadChannel(series, start, end, incremental, signal) {
       return {
         samples: payload.points.map(point => diagnosticSample(series, point)),
         partial: payload.has_more, failures: null,
+        counterInterpretation: payload.counter_interpretation || null,
       };
     } catch (error) {
       if (error.name === "AbortError") throw error;
@@ -431,19 +434,21 @@ async function loadChannel(series, start, end, incremental, signal) {
     const cursor = Math.max(...previous.map(s =>
       (s.calculated || s.series_calculated) ? s.block_id : s.measurement_id));
     const next = await querySeries(state.deviceId, series.channel, start, end, 5000,
-      {after: cursor}, signal);
+      {after: cursor, ...(isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {})}, signal);
     if (next.has_more) return {samples: previous, partial: true, failures: next.failures};
     const unique = new Map([...previous, ...next.samples].map(s => [identity(s), s]));
     return {samples: [...unique.values()].filter(s =>
       s.response_received_at >= start && s.response_received_at <= end).sort(ordered),
       partial: false, failures: next.failures};
   }
-  let page = await querySeries(state.deviceId, series.channel, start, end, 1200, {}, signal);
+  let page = await querySeries(state.deviceId, series.channel, start, end, 1200,
+    isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {}, signal);
   const all = [...page.samples];
   let pages = 1;
   while (page.has_more && page.oldest_id && pages < 12) {
     page = await querySeries(state.deviceId, series.channel, start, end, 1200,
-      {before: page.oldest_id}, signal);
+      {before: page.oldest_id,
+       ...(isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {})}, signal);
     all.push(...page.samples);
     pages++;
   }
@@ -453,7 +458,7 @@ export async function refreshHistory(force = false) {
   if (!state.deviceId || (state.paused && !force) || !state.series.length) return;
   if (!force && (state.controller || isPanelContentHidden("history") ||
                  document.visibilityState === "hidden" ||
-                 Date.now() - state.lastRefreshAt < 10000)) return;
+                 Date.now() - state.lastRefreshAt < 4000)) return;
   invalidate();
   const generation = state.generation, deviceId = state.deviceId, controller = new AbortController();
   state.controller = controller;
@@ -470,6 +475,10 @@ export async function refreshHistory(force = false) {
     if (generation !== state.generation || deviceId !== state.deviceId) return;
     state.pages = new Map(result.map(r => [r.channel, r.samples]));
     state.failures = new Map(result.map(r => [r.channel, r.failures]));
+    for (const item of result) {
+      if (item.counterInterpretation !== undefined)
+        state.counterInterpretations.set(item.channel, item.counterInterpretation);
+    }
     state.samples = state.series.flatMap(s => (state.pages.get(s.channel) || [])
       .map(item => ({...item, phase: s.phase, series_id: s.channel}))).sort(ordered);
     state.partial = result.some(r => r.partial || r.failures?.truncated);
@@ -482,7 +491,7 @@ export async function refreshHistory(force = false) {
     const last = state.samples.at(-1);
     element("history-last").textContent = utcLabel(last && timestamp(last));
     element("history-last").title = (last && timestamp(last)) || "—";
-    const autoSelectDue = Date.now() - (state.lastAutoSelectAt || 0) >= 10000;
+    const autoSelectDue = Date.now() - (state.lastAutoSelectAt || 0) >= 4000;
     if (!state.pinned && state.follow && !state.paused && visible.length &&
         autoSelectDue &&
         (!state.selected || identity(visible.at(-1)) !== identity(state.selected) ||
@@ -519,6 +528,27 @@ function setEnergyHeading(mode) {
     note.textContent = "Sample-derived · not device counters";
   }
 }
+const COUNTER_INCREMENT_STATE = "observed_increment_semantics_unverified";
+const COUNTER_DAILY_STATE = "daily_reset_boundary";
+const COUNTER_RESET_STATE = "reset_or_rollover_unresolved";
+function counterIntervalEntries() {
+  const series = state.series[0];
+  const interpretation = series ?
+    state.counterInterpretations.get(series.channel) : null;
+  if (!interpretation) return null;
+  return {
+    interpretation,
+    intervals: (interpretation.intervals || []).map(entry => ({
+      time: Date.parse(entry.time),
+      previous: entry.previous ? Date.parse(entry.previous) : null,
+      value: entry.state === COUNTER_INCREMENT_STATE && entry.difference != null ?
+        Number(entry.difference) : null,
+      difference: entry.difference,
+      state: entry.state,
+      label: entry.label || entry.state,
+    })),
+  };
+}
 function renderCounterSummary() {
   if (measurementKind() !== "counter") return;
   setEnergyHeading("counter");
@@ -526,27 +556,42 @@ function renderCounterSummary() {
   target.replaceChildren();
   const points = counterPoints();
   if (!points.length) { target.textContent = "No stored counter observations"; return; }
-  const gaps = counterGapSeconds();
-  const increments = counterIncrements(points, {gapSeconds: gaps});
-  const resets = increments.filter(entry => entry.state === "reset_or_rollover").length;
+  const backend = counterIntervalEntries();
+  if (!backend) {
+    target.textContent = "Backend counter interpretation unavailable for this series";
+    return;
+  }
+  const increments = backend.intervals;
+  const dailyBoundaries = increments.filter(entry =>
+    entry.state === COUNTER_DAILY_STATE).length;
+  const resets = increments.filter(entry =>
+    entry.state === COUNTER_RESET_STATE || entry.state === "invalid_observation").length;
   const missing = increments.filter(entry => entry.state === "gap").length;
   const first = points[0], last = points.at(-1);
   const table = document.createElement("table");
   table.className = "energy-table";
   const header = document.createElement("tr");
-  for (const value of ["Counter", "First / last stored", "Net change", "Resets", "Coverage gaps", "Note"])
-    { const th = document.createElement("th"); th.textContent = value; header.append(th); }
+  for (const value of [
+    "Counter", "First / last stored", "Net change",
+    "Daily boundaries (UTC basis)", "Unexplained decreases",
+    "Coverage gaps", "Note",
+  ]) { const th = document.createElement("th"); th.textContent = value; header.append(th); }
   table.append(header);
   const row = document.createElement("tr");
   const spec = specFor() || {};
+  const qualification = backend.interpretation;
   for (const value of [
     spec.label || state.field,
     `${first.value} → ${last.value} ${spec.unit || ""}`,
     `${Number((last.value - first.value).toPrecision(6))} ${spec.unit || ""}`,
-    String(resets), String(missing),
-    "Device-reported · quantized 0.01/0.1 kWh · not sample-integrated energy",
+    String(dailyBoundaries), String(resets), String(missing),
+    "Device-reported · quantized 0.01/0.1 kWh · not sample-integrated energy · " +
+      "backend interpretation; inverter reset timezone unresolved",
   ]) { const td = document.createElement("td"); td.textContent = value; row.append(td); }
   table.append(row);
+  const note = document.createElement("caption");
+  note.textContent = qualification.reset_timezone_note || "";
+  table.append(note);
   target.append(table);
 }
 async function refreshEnergy(force = false) {
@@ -662,9 +707,9 @@ export function renderPlot() {
   const unit = incrementMode ? `${spec?.unit || "kWh"} increment` :
     (visible[0]?.display_unit || visible[0]?.unit || spec?.unit || "—");
   const counterData = counter ? counterPoints() : [];
-  const incrementData = incrementMode ?
-    counterIncrements(counterData, {gapSeconds: counterGapSeconds()})
-      .filter(entry => entry.value !== null)
+  const backendCounter = counter ? counterIntervalEntries() : null;
+  const incrementData = incrementMode && backendCounter ?
+    backendCounter.intervals.filter(entry => entry.value !== null)
       .map(entry => ({time: entry.time, value: entry.value})) : [];
   const plotted = incrementMode ? incrementData :
     (counter ? counterData : visible.map(s => ({time: Date.parse(timestamp(s)),
@@ -795,7 +840,7 @@ export function renderPlot() {
     const storedPoints = counter ? counterData :
       (state.pages.get(s.channel) || []).sort(ordered)
         .map(point => ({time: Date.parse(timestamp(point)), value: point.value, sample: point}));
-    const increments = counter ? counterIncrements(storedPoints, {gapSeconds: counterGapSeconds()}) : [];
+    const increments = counter && backendCounter ? backendCounter.intervals : [];
     const sampleAt = new Map(counterData.map(point => [point.time, point.sample]));
     const displayPoints = counter && incrementMode ?
       increments.filter(entry => entry.value !== null)
@@ -821,12 +866,15 @@ export function renderPlot() {
     }
     if (counter) {
       for (const entry of increments) {
-        if (entry.state === "increment") continue;
+        if (entry.state === COUNTER_INCREMENT_STATE) continue;
         const ex = x(entry.time);
         const mark = node("line", {x1: ex, x2: ex, y1: dims.plotTop - 3,
           y2: dims.plotBottom - 1,
-          class: entry.state === "gap" ? "history-gap" : "history-reset"});
-        mark.setAttribute("aria-label", `${s.phase} counter ${entry.state.replaceAll("_", " ")} ` +
+          class: entry.state === "gap" ? "history-gap" :
+            entry.state === COUNTER_DAILY_STATE ?
+              "history-reset history-daily-boundary" : "history-reset"});
+        mark.setAttribute("aria-label",
+          `${s.phase} counter ${entry.label || entry.state.replaceAll("_", " ")} ` +
           `at ${new Date(entry.time).toISOString()}`);
         svg.append(mark);
       }
@@ -1003,6 +1051,17 @@ export async function select(item, pin = true) {
     return;
   }
   if (generation !== state.generation || selectedId !== identity(state.selected)) return;
+  if ((pinned.calculated || pinned.series_calculated) && !pinned.derivation &&
+      pinned.block_id != null) {
+    try {
+      const detail = await queryCalculatedSample(pinned.device_id, pinned.block_id,
+                                                pinned.series_id);
+      if (generation !== state.generation || selectedId !== identity(state.selected)) return;
+      if (detail) Object.assign(pinned, detail);
+    } catch (error) {
+      if (!/^404\b/.test(error.message)) throw error;
+    }
+  }
   const sameBlock = related.measurements.filter(m => m.block_id === pinned.block_id);
   const byName = new Map(sameBlock.map(m => [m.name, m]));
   const sourceLookup = new Map(related.measurements.map(m => [m.measurement_id, m]));

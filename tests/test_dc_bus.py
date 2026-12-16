@@ -33,7 +33,12 @@ class MaskTransport:
             return list(self.mask)
         if address == 0x06CC:
             return [self.bus]
-        return [0] * count
+        words = [0] * count
+        if address == 0x0480:
+            # Synthetic AC blocks carry an all-supported capability mask;
+            # internal mask/DC-bus capability gating is tested via 0x06C0.
+            words[:4] = [0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF]
+        return words
 
     def disconnect(self):
         pass

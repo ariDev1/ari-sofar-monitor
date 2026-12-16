@@ -19,8 +19,10 @@ from ari_sofar.acquisition import run_worker
 from ari_sofar.chint.catalogue import load_meter_catalogue
 from ari_sofar.chint.read import MeterReadQueries
 from ari_sofar.chint.registry import load_meter_registry
-from ari_sofar.cli import _load_device_catalogue, _transport
 from ari_sofar.devices import load_settings, resolve_config_path
+from ari_sofar.observability import configure_logging, get_logger
+from ari_sofar.runtime import (load_device_catalogue,
+                               transport_for_device)
 from ari_sofar.auxiliary import load_auxiliary
 from ari_sofar.diagnostics import DiagnosticsJob, load_diagnostic_catalogue
 from ari_sofar.metadata_discovery import MetadataDiscovery
@@ -35,6 +37,7 @@ from .queries import EvidenceQueries
 from .routes import register_routes
 
 FRONTEND = Path(__file__).parent / "frontend"
+_LOGGER = get_logger("ari_sofar.service")
 
 
 @web.middleware
@@ -73,7 +76,7 @@ async def local_security(request, handler):
 
 
 class MonitorRuntime:
-    def __init__(self, settings, catalogues, database, *, transport_factory=_transport,
+    def __init__(self, settings, catalogues, database, *, transport_factory=transport_for_device,
                   cycles=None, metadata_catalogues=None, diagnostics_catalogues=None,
                   meters=(), meter_catalogues=None, meter_queries=None,
                   config_path=None, start_retention=False):
@@ -142,6 +145,10 @@ class MonitorRuntime:
                            latency_factor=device.diagnostics_latency_factor,
                            max_deferrals=device.diagnostics_max_deferrals)
                        if device.id in self.diagnostics_catalogues else None)
+        except Exception as exc:
+            _LOGGER.error("event=worker_failure device=%s error_class=%s",
+                          device.id, type(exc).__name__)
+            raise
         finally:
             store.close()
 
@@ -188,6 +195,8 @@ class MonitorRuntime:
         try:
             for device in devices:
                 self.workers[device.id] = self.loop.run_in_executor(self.executor, self._run, device)
+            _LOGGER.info("event=service_start devices=%d retention=%s",
+                         len(devices), bool(self.start_retention))
         except BaseException:
             await self.close()
             raise
@@ -202,10 +211,11 @@ class MonitorRuntime:
         if self.ownership:
             self.ownership.close()
             self.ownership = None
+        _LOGGER.info("event=service_stop")
 
 
 def create_app(settings, catalogues, database, *, start_workers=True,
-               access_token=None, transport_factory=_transport, cycles=None, bind_host="127.0.0.1",
+               access_token=None, transport_factory=transport_for_device, cycles=None, bind_host="127.0.0.1",
                metadata_catalogues=None, diagnostics_catalogues=None, meters=(),
                meter_catalogues=None, meter_queries=None, config_path=None):
     runtime = MonitorRuntime(settings, catalogues, database,
@@ -280,7 +290,7 @@ def create_app(settings, catalogues, database, *, start_workers=True,
 
 def main(argv=None):
     import argparse
-    from ari_sofar.cli import parser as cli_parser
+    configure_logging()
     parser = argparse.ArgumentParser(prog="ari-sofar serve")
     parser.add_argument("--config", default=os.environ.get("ARI_SOFAR_CONFIG", "config.toml"))
     parser.add_argument("--host", default="127.0.0.1")
@@ -307,7 +317,7 @@ def main(argv=None):
     for device in settings.devices:
         if device.enabled and device.address and device.address != "SET_LOCALLY":
             try:
-                catalogues[device.id] = _load_device_catalogue(settings, device, config_path)
+                catalogues[device.id] = load_device_catalogue(settings, device, config_path)
                 if device.metadata_catalogue:
                     path = resolve_config_path(config_path, device.metadata_catalogue)
                     candidate = load_auxiliary(path)

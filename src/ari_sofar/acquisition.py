@@ -1,9 +1,12 @@
 """One authoritative, serialized, read-only acquisition engine."""
-from datetime import datetime, timezone
-from dataclasses import replace
+from __future__ import annotations
+
 from contextlib import contextmanager
-import hashlib
+from dataclasses import replace
+from datetime import datetime, timezone
 import fcntl
+import hashlib
+import logging
 import os
 from pathlib import Path
 import tempfile
@@ -15,6 +18,10 @@ from .acquisition_control import AcquisitionPaused
 from .decoder import DECODER_VERSION, decode_block
 from .measurements import BlockResult
 from .scheduling import DcBusScheduler, StateScheduler
+from .transport.errors import (classify_transport_exception,
+                               startup_failure_outcome)
+
+_LOGGER = logging.getLogger("ari_sofar.acquisition")
 
 # One documented FC03 request now starts at the grid-output capability mask
 # (0x0480-0x0483) and continues through total power factor (0x04BD). This keeps
@@ -28,7 +35,6 @@ LOCK_TIMEOUT = 5.0
 
 class ChannelLockError(RuntimeError):
     """Local channel-lock failure; never report it as device communication."""
-
 
 
 def acquisition_plan(catalogue):
@@ -114,113 +120,215 @@ def diagnostic_session(device, transport_factory, address=0x0404, count=1):
 
 
 def _disconnect(device, transport):
-    with _serialized_channel(device):
-        transport.disconnect()
+    """Disconnect under the channel lease, with safe best-effort fallback.
+
+    A lock timeout still reports the coordination failure, but the transport
+    instance owned by this worker is closed best-effort outside the lease so a
+    local contention path cannot leak its socket. Closing our own transport
+    instance does not issue a device write or command.
+    """
+    try:
+        with _serialized_channel(device):
+            transport.disconnect()
+    except ChannelLockError:
+        try:
+            transport.disconnect()
+        except Exception as exc:  # pragma: no cover - defensive teardown path
+            _LOGGER.debug("event=disconnect_fallback_failure error_class=%s",
+                          type(exc).__name__)
+        raise
+
+
+def _read_block(device, transport, name, address, count):
+    """Read one reviewed FC03 block, returning BlockResult or None when paused."""
+    try:
+        with _serialized_channel(device):
+            request_at = datetime.now(timezone.utc)
+            monotonic_start = time.monotonic()
+            try:
+                raw = tuple(transport.read_holding_registers(address, count))
+            except AcquisitionPaused:
+                return None
+            except Exception as exc:
+                category = classify_transport_exception(exc)
+                observation_at = datetime.now(timezone.utc)
+                latency = (time.monotonic() - monotonic_start) * 1000
+                return BlockResult(
+                    name, address, count, request_at, observation_at, latency,
+                    None, "communication_error",
+                    f"{type(exc).__name__}: {exc}",
+                    error_category=category)
+            else:
+                response_at = datetime.now(timezone.utc)
+                latency = (time.monotonic() - monotonic_start) * 1000
+                if len(raw) != count:
+                    return BlockResult(
+                        name, address, count, request_at, response_at, latency,
+                        raw, "communication_error",
+                        f"Expected {count} words, received {len(raw)}",
+                        error_category="invalid_response")
+                return BlockResult(
+                    name, address, count, request_at, response_at,
+                    latency, raw, "success")
+    except AcquisitionPaused:
+        return None
+    except ChannelLockError:
+        raise
 
 
 def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
                   optional_schedulers=None, next_deadline=None,
                   metadata_reserve=0.0, control=None):
+    """Acquire one cycle with raw-before-decode batching.
+
+    Essential reads are collected sequentially, then all raw block evidence is
+    committed in one transaction before any decode. Decoding/outcome updates
+    for the batch are then committed in one transaction (per-block savepoints
+    isolate decoded-row storage failures). This preserves the invariant that a
+    successfully committed raw block survives a later decoder/storage failure,
+    while reducing essentials persistence to three commits per cycle: raw
+    batch, decoded/outcome batch and cycle completion.
+    """
     compatible, compatibility_status = catalogue.compatibility(device.model, device.firmware)
     if not compatible:
         raise ValueError(f"{device.id}: {compatibility_status}")
     cycle_id = str(uuid.uuid4())
     started = datetime.now(timezone.utc)
     started_mono = time.monotonic()
-    store.begin_cycle(cycle_id, device.id, _iso(started), catalogue.id,
-                      catalogue.version, DECODER_VERSION, compatibility_status)
-    results = []
-
-    def perform(name, address, count):
-        try:
-            with _serialized_channel(device):
-                request_at = datetime.now(timezone.utc)
-                monotonic_start = time.monotonic()
-                try:
-                    raw = tuple(transport.read_holding_registers(address, count))
-                except AcquisitionPaused:
-                    return None
-                except Exception as exc:
-                    communication = BlockResult(
-                        name, address, count, request_at, datetime.now(timezone.utc),
-                        (time.monotonic() - monotonic_start) * 1000, None,
-                        "communication_error", f"{type(exc).__name__}: {exc}")
-                else:
-                    response_at = datetime.now(timezone.utc)
-                    latency = (time.monotonic() - monotonic_start) * 1000
-                    if len(raw) != count:
-                        communication = BlockResult(
-                            name, address, count, request_at, response_at, latency,
-                            raw, "communication_error",
-                            f"Expected {count} words, received {len(raw)}")
-                    else:
-                        communication = BlockResult(
-                            name, address, count, request_at, response_at,
-                            latency, raw, "success")
-
-        except AcquisitionPaused:
-            return None
-        except ChannelLockError as exc:
-            # A local contention is not a request or a response.
-            store.finish_cycle(cycle_id, _iso(datetime.now(timezone.utc)), False,
-                               "coordination_error")
-            raise
-        # Persist the response before invoking any decoder. A local storage
-        # failure raises as a storage error and is never converted into a
-        # communication error.
-        block_id = store.add_block(cycle_id, device.id, communication, catalogue.id,
-                                   catalogue.version, DECODER_VERSION)
-        if communication.outcome != "success":
-            store.set_decode_outcome(block_id, "not_run")
-            result = communication
-        else:
-            try:
-                decoded = decode_block(catalogue, address, communication.raw or ())
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-                store.set_decode_outcome(block_id, "error", error)
-                result = replace(communication, decoding_outcome="error",
-                                 decoding_error=error, storage_outcome="success")
-            else:
-                store.set_decode_outcome(block_id, "success")
-                try:
-                    signs = {d.id: d.sign_status for d in catalogue.definitions}
-                    store.add_measurements(cycle_id, device.id, catalogue.id,
-                                           catalogue.version, block_id,
-                                           communication, decoded, signs)
-                except Exception as exc:
-                    error = f"{type(exc).__name__}: {exc}"
-                    store.set_storage_outcome(block_id, "decoded_insert_error", error)
-                    result = replace(communication, decoding_outcome="success",
-                                     storage_outcome="error", storage_error=error)
-                else:
-                    result = replace(communication, decoding_outcome="success",
-                                     storage_outcome="success")
-        results.append(result)
-        return result
 
     if optional_schedulers is None and state_scheduler is not None:
         optional_schedulers = [state_scheduler]
-    if optional_schedulers is None:
-        for name, address, count in acquisition_plan(catalogue):
+    plan = acquisition_plan(catalogue) if optional_schedulers is None else BLOCKS
+
+    def persist_cycle_and_raw(entries):
+        with store.transaction():
+            store.begin_cycle(cycle_id, device.id, _iso(started), catalogue.id,
+                              catalogue.version, DECODER_VERSION,
+                              compatibility_status)
+            for entry in entries:
+                block = entry["block"]
+                entry["block_id"] = store.add_block(
+                    cycle_id, device.id, block, catalogue.id,
+                    catalogue.version, DECODER_VERSION)
+
+    def decode_and_persist(entries):
+        if not entries:
+            return
+        prepared = []
+        for entry in entries:
+            communication = entry["block"]
+            if communication.outcome != "success":
+                prepared.append({
+                    **entry, "decoded": None, "decode_outcome": "not_run",
+                    "decode_error": None, "result": communication,
+                })
+                continue
+            try:
+                decoded = decode_block(catalogue, communication.address,
+                                       communication.raw or ())
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                prepared.append({
+                    **entry, "decoded": None, "decode_outcome": "error",
+                    "decode_error": error,
+                    "result": replace(
+                        communication, decoding_outcome="error",
+                        decoding_error=error, storage_outcome="success"),
+                })
+            else:
+                prepared.append({
+                    **entry, "decoded": decoded, "decode_outcome": "success",
+                    "decode_error": None,
+                    "result": replace(
+                        communication, decoding_outcome="success",
+                        storage_outcome="success"),
+                })
+        with store.transaction():
+            for item in prepared:
+                block_id = item["block_id"]
+                block = item["block"]
+                if block.outcome != "success":
+                    store.set_decode_outcome(block_id, "not_run")
+                elif item["decoded"] is None:
+                    store.set_decode_outcome(block_id, "error",
+                                             item["decode_error"])
+                else:
+                    try:
+                        with store.transaction():
+                            store.set_decode_outcome(block_id, "success")
+                            signs = {d.id: d.sign_status
+                                     for d in catalogue.definitions}
+                            store.add_measurements(
+                                cycle_id, device.id, catalogue.id,
+                                catalogue.version, block_id, block,
+                                item["decoded"], signs)
+                    except Exception as exc:
+                        error = f"{type(exc).__name__}: {exc}"
+                        store.set_decode_outcome(block_id, "success")
+                        store.set_storage_outcome(
+                            block_id, "decoded_insert_error", error)
+                        item["result"] = replace(
+                            block, decoding_outcome="success",
+                            storage_outcome="error", storage_error=error)
+                    else:
+                        item["result"] = replace(
+                            block, decoding_outcome="success",
+                            storage_outcome="success")
+        entries[:] = [{"block": item["result"]} for item in prepared]
+
+    pending = []
+    connection_lost = False
+    pause_observed = False
+    try:
+        for name, address, count in plan:
             if control is not None and not control.requested:
                 break
-            if perform(name, address, count) is None:
+            communication = _read_block(device, transport, name, address, count)
+            if communication is None:
+                pause_observed = True
                 break
-    else:
-        # Essential electrical sequence is always attempted first.
-        for name, address, count in BLOCKS:
-            if control is not None and not control.requested:
+            pending.append({"block": communication})
+            if communication.error_category == "connection_lost":
+                connection_lost = True
                 break
-            if perform(name, address, count) is None:
-                break
+    except ChannelLockError:
+        # Preserve any raw blocks already read, then record coordination_failure.
+        try:
+            persist_cycle_and_raw(pending)
+        except Exception as exc:
+            _LOGGER.error("event=cycle_raw_persist_failure device=%s error_class=%s",
+                          device.id, type(exc).__name__)
+        store.finish_cycle(cycle_id, _iso(datetime.now(timezone.utc)), False,
+                           "coordination_error")
+        raise
+
+    # Stage 1 durability boundary: cycle row + raw words committed before decode.
+    persist_cycle_and_raw(pending)
+    # Stage 2: decode outcomes/decoded rows in one transaction with savepoints.
+    decode_and_persist(pending)
+    results = [entry["block"] for entry in pending]
+
+    def perform_optional(name, address, count):
+        communication = _read_block(device, transport, name, address, count)
+        if communication is None:
+            return None
+        block_id = store.add_block(cycle_id, device.id, communication,
+                                   catalogue.id, catalogue.version,
+                                   DECODER_VERSION)
+        entry = [{"block": communication, "block_id": block_id}]
+        decode_and_persist(entry)
+        result = entry[0]["block"]
+        results.append(result)
+        return result
+
+    if optional_schedulers is not None:
         for scheduler in optional_schedulers:
             if control is not None and not control.requested:
                 break
             if not scheduler.enabled:
                 continue
             if scheduler.requires_mask and scheduler.mask_words is None:
-                mask_result = perform("internal_mask", 0x06C0, 4)
+                mask_result = perform_optional("internal_mask", 0x06C0, 4)
                 if mask_result is None:
                     break
                 if (mask_result.outcome == "success"
@@ -236,9 +344,9 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
             if not decision["request"]:
                 continue
             scheduler.record_attempt(now)
-            result = perform(scheduler.measurement.name,
-                             scheduler.measurement.address,
-                             scheduler.measurement.count)
+            result = perform_optional(scheduler.measurement.name,
+                                      scheduler.measurement.address,
+                                      scheduler.measurement.count)
             if result is None:
                 break
             if result.outcome != "success":
@@ -254,8 +362,10 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
     completed = datetime.now(timezone.utc)
     elapsed = time.monotonic() - started_mono
     overrun = elapsed > device.poll_interval
-    if control is not None and not control.requested:
+    if (control is not None and not control.requested) or pause_observed:
         communication_outcome = "paused"
+    elif connection_lost:
+        communication_outcome = "partial_failure"
     else:
         communication_outcome = ("success" if all(b.outcome == "success" for b in results)
                                  else "partial_failure")
@@ -277,6 +387,9 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
     deadline = time.monotonic()
     backoff = 1.0
     transport = None
+    _LOGGER.info("event=worker_start device=%s remaining_cycles=%s",
+                 device.id, cycles)
+
     def notify(cycle, blocks, overrun, **errors):
         if report:
             try:
@@ -284,16 +397,22 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
             except Exception:
                 # Reporting is not an acquisition attempt or a physical failure.
                 pass
+
     def release():
         nonlocal transport
         if transport is not None:
+            owned = transport
             try:
-                _disconnect(device, transport)
+                _disconnect(device, owned)
             except Exception as exc:
-                notify(None, (), False, **({"coordination_error" if isinstance(exc, ChannelLockError)
-                                           else "disconnect_error": exc}))
+                kind = ("coordination_error" if isinstance(exc, ChannelLockError)
+                        else "disconnect_error")
+                _LOGGER.warning("event=disconnect_failure device=%s category=%s",
+                                device.id, kind)
+                notify(None, (), False, **{kind: exc})
             finally:
                 transport = None
+
     try:
         while cycles is None or attempts < cycles:
             if stop_event and stop_event.is_set():
@@ -336,14 +455,24 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                 attempts += 1
                 notify(cycle_id, blocks, overrun)
                 electrical_ok = all(block.outcome == "success" for block in blocks)
+                transport_lost = any(
+                    getattr(block, "error_category", None) == "connection_lost"
+                    for block in blocks)
                 if control is not None and not control.requested:
                     pass
+                elif transport_lost:
+                    error = next((block.error for block in blocks if block.error),
+                                 "transport connection lost")
+                    if control is not None:
+                        control.mark_offline(error)
                 elif any(block.outcome == "success" for block in blocks):
-                    control.mark_online() if control is not None else None
+                    if control is not None:
+                        control.mark_online()
                 else:
                     error = next((block.error for block in blocks if block.error),
                                  "communication unsuccessful")
-                    control.mark_offline(error) if control is not None else None
+                    if control is not None:
+                        control.mark_offline(error)
                 ancillary_ok = electrical_ok
                 active = control is None or control.requested
                 if metadata_job and electrical_ok and active:
@@ -355,6 +484,9 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     except Exception as exc:
                         # Metadata/storage failures are not electrical communication failures.
                         ancillary_ok = False
+                        _LOGGER.warning(
+                            "event=metadata_step_failure device=%s error_class=%s",
+                            device.id, type(exc).__name__)
                         notify(None, (), False, metadata_error=type(exc).__name__)
                 if diagnostics_job and ancillary_ok and active:
                     try:
@@ -368,8 +500,16 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     except Exception as exc:
                         # Diagnostics are optional; never turn their failure into an
                         # electrical or metadata communication outcome.
+                        _LOGGER.warning(
+                            "event=diagnostics_step_failure device=%s error_class=%s",
+                            device.id, type(exc).__name__)
                         notify(None, (), False, diagnostics_error=type(exc).__name__)
-                if any(block.outcome == "success" for block in blocks):
+                wait = 0.0
+                if transport_lost:
+                    release()
+                    wait = min(backoff, 60.0)
+                    backoff = min(backoff * 2, 60.0)
+                elif any(block.outcome == "success" for block in blocks):
                     backoff = 1.0
                 else:
                     release()
@@ -377,7 +517,8 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     backoff = min(backoff * 2, 60.0)
                 deadline = next_deadline
                 delay = deadline - time.monotonic()
-                if not any(block.outcome == "success" for block in blocks):
+                if transport_lost or not any(block.outcome == "success"
+                                             for block in blocks):
                     delay = max(delay, wait)
                 if delay > 0 and (cycles is None or attempts < cycles):
                     if control is not None:
@@ -404,12 +545,17 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     if control is not None:
                         control.mark_offline(exc)
                     now = datetime.now(timezone.utc).isoformat()
-                    failure_outcome = ("connection_error" if isinstance(exc, OSError)
-                                       else "configuration_error")
+                    failure_outcome = startup_failure_outcome(exc)
+                    category = classify_transport_exception(exc)
+                    _LOGGER.warning(
+                        "event=transport_startup_failure device=%s category=%s "
+                        "outcome=%s error_class=%s",
+                        device.id, category, failure_outcome, type(exc).__name__)
                     try:
                         store.record_connection_failure(
-                            str(uuid.uuid4()), device.id, now, catalogue.id, catalogue.version,
-                            DECODER_VERSION, f"{type(exc).__name__}: {exc}",
+                            str(uuid.uuid4()), device.id, now, catalogue.id,
+                            catalogue.version, DECODER_VERSION,
+                            f"{type(exc).__name__}: {exc}",
                             catalogue.compatibility(device.model, device.firmware)[1],
                             failure_outcome)
                         notify(None, (), False, **{failure_outcome: exc})
@@ -418,6 +564,8 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                         if not report:
                             raise
                 else:
+                    _LOGGER.error("event=acquisition_storage_error device=%s error_class=%s",
+                                  device.id, type(exc).__name__)
                     notify(None, (), False, storage_error=exc)
                 attempts += 1
                 if transport is not None:
@@ -439,4 +587,5 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
             diagnostics_job.close(store)
         if transport is not None:
             release()
+        _LOGGER.info("event=worker_stop device=%s attempts=%d", device.id, attempts)
     return attempts

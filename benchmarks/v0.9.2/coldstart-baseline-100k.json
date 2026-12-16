@@ -1,0 +1,25 @@
+{
+  "database": "/home/rene1/ari-sofar-bench-v092-ssd/db100k-v8.sqlite",
+  "device": "dev0",
+  "note": "Fresh process + new read-only connection observation; OS page cache is warm and was not dropped. Not a cold-OS-cache claim.",
+  "latest_internal": {
+    "first_process_query_ms": 1876.0,
+    "warm_median_ms": 74.588,
+    "warm_repeats": 5
+  },
+  "diagnostics": {
+    "first_process_query_ms": 555.087,
+    "warm_median_ms": 79.915,
+    "warm_repeats": 5
+  },
+  "calculated_2min": {
+    "first_process_query_ms": 5398.083,
+    "warm_median_ms": 399.332,
+    "warm_repeats": 5
+  },
+  "energy_60min": {
+    "first_process_query_ms": 144.921,
+    "warm_median_ms": 154.724,
+    "warm_repeats": 5
+  }
+}

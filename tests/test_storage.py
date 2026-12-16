@@ -78,7 +78,7 @@ def test_v1_database_migrates_without_changing_original_measurement_evidence(tmp
     original_raw = db.execute("select raw_words_json from blocks").fetchone()[0]
     db.close()
     store = Store(path)
-    assert store.db.execute("select version from schema_info").fetchone()[0] == 8
+    assert store.db.execute("select version from schema_info").fetchone()[0] == 9
     assert store.db.execute("select m.device_id,c.started_at,m.raw_words_json,m.value from measurements m join cycles c using(cycle_id)").fetchone() == original
     assert store.db.execute("select raw_words_json from blocks").fetchone()[0] == original_raw
     assert store.db.execute("select block_id from measurements").fetchone()[0] is not None
@@ -111,7 +111,7 @@ def test_v7_failure_marker_index_migration_preserves_evidence_and_rolls_back(tmp
     db.commit(); store.close()
 
     migrated = Store(path)
-    assert migrated.db.execute("SELECT version FROM schema_info").fetchone()[0] == 8
+    assert migrated.db.execute("SELECT version FROM schema_info").fetchone()[0] == 9
     assert migrated.db.execute("SELECT cycle_id,device_id,name,raw_words_json,value "
                                "FROM measurements").fetchall() == evidence
     plan = migrated.db.execute("""EXPLAIN QUERY PLAN SELECT request_started_at
@@ -126,7 +126,7 @@ def test_v7_failure_marker_index_migration_preserves_evidence_and_rolls_back(tmp
     migrated.db.execute("UPDATE schema_info SET version=7")
     migrated.db.commit(); migrated.close()
     reopened = Store(path)
-    assert reopened.db.execute("SELECT version FROM schema_info").fetchone()[0] == 8
+    assert reopened.db.execute("SELECT version FROM schema_info").fetchone()[0] == 9
     assert reopened.db.execute("SELECT cycle_id,device_id,name,raw_words_json,value "
                                "FROM measurements").fetchall() == evidence
     reopened.close()

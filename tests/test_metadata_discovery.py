@@ -2,6 +2,7 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 import asyncio
+import json
 from pathlib import Path
 import sqlite3
 
@@ -283,6 +284,11 @@ def test_sanitized_http_identity_and_reference_disagreement(tmp_path):
     store = Store(database)
     try:
         run_steps(MetadataDiscovery(CAT, 3600), store, Fake())
+        with sqlite3.connect(database) as raw_db:
+            serial_value = json.loads(raw_db.execute(
+                """SELECT v.value_json FROM auxiliary_blocks b
+                   JOIN auxiliary_values v ON v.block_id=b.block_id
+                   WHERE b.parameter_id='inverter_serial_14'""").fetchone()[0])
         configured = replace(DEVICE, inverter_serial="DIFFERENT")
         from ari_sofar.devices import Settings
         settings = Settings(str(database), "", (configured,))
@@ -296,7 +302,9 @@ def test_sanitized_http_identity_and_reference_disagreement(tmp_path):
                 assert discovery["serial_observed"]
                 assert discovery["serial_matches_config"] is False
                 assert discovery["values"]["modbus_protocol_version"]["stale"] is False
-                assert "3030" not in str(discovery)
+                rendered = str(discovery)
+                assert "inverter_serial_14" not in rendered
+                assert str(serial_value) not in rendered
                 snapshots = await (await client.get(
                     f"/api/v1/devices/{configured.id}/auxiliary/snapshots")).json()
                 sid = snapshots["snapshots"][0]["snapshot_id"]
@@ -351,7 +359,7 @@ def test_v6_to_v7_migration_preserves_auxiliary_raw_words(tmp_path):
     store.close()
     migrated = Store(database)
     try:
-        assert migrated.db.execute("SELECT version FROM schema_info").fetchone()[0] == 8
+        assert migrated.db.execute("SELECT version FROM schema_info").fetchone()[0] == 9
         assert migrated.db.execute(
             "SELECT discovery_status FROM auxiliary_snapshots WHERE snapshot_id='old'"
         ).fetchone()[0] == "legacy_unknown"

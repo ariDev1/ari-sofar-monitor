@@ -1,0 +1,372 @@
+{
+  "dataset": {
+    "path": "/tmp/opencode/v092-bench-ram/db10k.sqlite",
+    "cycles": 10000,
+    "blocks": 30199,
+    "measurements": 481722,
+    "auxiliary_snapshots": 5,
+    "auxiliary_blocks": 45,
+    "schema_version": 9,
+    "bytes": 196612096,
+    "wal_bytes": 0,
+    "requested_cycles": 10000,
+    "mode": "full",
+    "devices": 2
+  },
+  "environment": {
+    "python": "3.14.4",
+    "sqlite": "3.46.1",
+    "platform": "linux",
+    "benchmark_reference": "2026-12-16T12:00:00+00:00",
+    "peak_rss_kb": 31228,
+    "peak_rss_kb_after": 99544
+  },
+  "queries": {
+    "latest": {
+      "median_ms": 2.233,
+      "min_ms": 2.069,
+      "p95_ms": 3.198,
+      "max_ms": 3.198,
+      "runs": 11,
+      "result_size_estimate": 178029
+    },
+    "latest_internal": {
+      "median_ms": 0.543,
+      "min_ms": 0.524,
+      "p95_ms": 0.676,
+      "max_ms": 0.676,
+      "runs": 11,
+      "result_size_estimate": 2044
+    },
+    "diagnostics": {
+      "median_ms": 2.666,
+      "min_ms": 2.54,
+      "p95_ms": 3.879,
+      "max_ms": 3.879,
+      "runs": 11,
+      "result_size_estimate": 1730
+    },
+    "series_l1_2min": {
+      "median_ms": 1.76,
+      "min_ms": 1.571,
+      "p95_ms": 1.838,
+      "max_ms": 1.838,
+      "runs": 11,
+      "result_size_estimate": 46204,
+      "serialization_median_ms": 0.28
+    },
+    "series_l1_60min": {
+      "median_ms": 38.497,
+      "min_ms": 36.702,
+      "p95_ms": 46.805,
+      "max_ms": 46.805,
+      "runs": 11,
+      "result_size_estimate": 1361414,
+      "serialization_median_ms": 8.472
+    },
+    "history_l1_2min": {
+      "median_ms": 1.506,
+      "min_ms": 1.408,
+      "p95_ms": 1.83,
+      "max_ms": 1.83,
+      "runs": 11,
+      "result_size_estimate": 46164
+    },
+    "series_failures": {
+      "median_ms": 0.404,
+      "min_ms": 0.4,
+      "p95_ms": 0.437,
+      "max_ms": 0.437,
+      "runs": 11,
+      "result_size_estimate": 35
+    },
+    "calculated_pf_l1_2min": {
+      "median_ms": 13.662,
+      "min_ms": 12.745,
+      "p95_ms": 15.564,
+      "max_ms": 15.564,
+      "runs": 11,
+      "result_size_estimate": 265627,
+      "serialization_median_ms": 1.54
+    },
+    "calculated_pf_l1_2min_compact": {
+      "median_ms": 13.687,
+      "min_ms": 12.954,
+      "p95_ms": 14.671,
+      "max_ms": 14.671,
+      "runs": 11,
+      "result_size_estimate": 117289,
+      "serialization_median_ms": 0.65
+    },
+    "calculated_apparent_l1_60min": {
+      "median_ms": 394.16,
+      "min_ms": 384.068,
+      "p95_ms": 409.585,
+      "max_ms": 409.585,
+      "runs": 11,
+      "result_size_estimate": 5700959,
+      "serialization_median_ms": 36.539
+    },
+    "energy_l1_60min": {
+      "median_ms": 28.344,
+      "min_ms": 26.754,
+      "p95_ms": 31.003,
+      "max_ms": 31.003,
+      "runs": 11,
+      "result_size_estimate": 961
+    },
+    "storage_report": {
+      "median_ms": 0.448,
+      "min_ms": 0.441,
+      "p95_ms": 0.602,
+      "max_ms": 0.602,
+      "runs": 11,
+      "result_size_estimate": 936
+    },
+    "retention_plan": {
+      "median_ms": 1.565,
+      "min_ms": 1.527,
+      "p95_ms": 1.692,
+      "max_ms": 1.692,
+      "runs": 11,
+      "result_size_estimate": 309
+    },
+    "exact_sample": {
+      "median_ms": 0.377,
+      "min_ms": 0.374,
+      "p95_ms": 0.41,
+      "max_ms": 0.41,
+      "runs": 11,
+      "result_size_estimate": 762
+    },
+    "raw_block": {
+      "median_ms": 0.368,
+      "min_ms": 0.347,
+      "p95_ms": 0.384,
+      "max_ms": 0.384,
+      "runs": 11,
+      "result_size_estimate": 1877,
+      "serialization_median_ms": 0.023
+    },
+    "auxiliary_snapshots": {
+      "median_ms": 0.296,
+      "min_ms": 0.287,
+      "p95_ms": 0.359,
+      "max_ms": 0.359,
+      "runs": 11,
+      "result_size_estimate": 1191
+    },
+    "auxiliary_snapshot": {
+      "median_ms": 0.477,
+      "min_ms": 0.467,
+      "p95_ms": 0.695,
+      "max_ms": 0.695,
+      "runs": 11,
+      "result_size_estimate": 7626
+    },
+    "extended_diagnostics": {
+      "median_ms": 1.494,
+      "min_ms": 1.445,
+      "p95_ms": 1.698,
+      "max_ms": 1.698,
+      "runs": 11,
+      "result_size_estimate": 17129
+    },
+    "operating_transitions_60min": {
+      "median_ms": 244.255,
+      "min_ms": 232.96,
+      "p95_ms": 326.633,
+      "max_ms": 326.633,
+      "runs": 11,
+      "result_size_estimate": 19270087
+    }
+  },
+  "plans": {
+    "latest_cycle": [
+      [
+        "5",
+        "0",
+        "0",
+        "SEARCH cycles USING INDEX cycles_device_time (device_id=?)"
+      ],
+      [
+        "42",
+        "0",
+        "0",
+        "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"
+      ]
+    ],
+    "latest_measurement": [
+      [
+        "6",
+        "0",
+        "0",
+        "SEARCH m USING INDEX measurements_latest (device_id=? AND name=?)"
+      ],
+      [
+        "15",
+        "0",
+        "0",
+        "SEARCH c USING COVERING INDEX sqlite_autoindex_cycles_1 (cycle_id=?)"
+      ]
+    ],
+    "series": [
+      [
+        "6",
+        "0",
+        "0",
+        "SEARCH m USING INDEX measurements_history (device_id=? AND name=? AND response_received_at>? AND response_received_at<?)"
+      ],
+      [
+        "20",
+        "0",
+        "0",
+        "SEARCH c USING COVERING INDEX sqlite_autoindex_cycles_1 (cycle_id=?)"
+      ],
+      [
+        "34",
+        "0",
+        "0",
+        "USE TEMP B-TREE FOR ORDER BY"
+      ]
+    ],
+    "series_failures": [
+      [
+        "5",
+        "0",
+        "0",
+        "SEARCH blocks USING INDEX blocks_device_name_time (device_id=? AND name=? AND request_started_at>? AND request_started_at<?)"
+      ],
+      [
+        "45",
+        "0",
+        "0",
+        "USE TEMP B-TREE FOR ORDER BY"
+      ]
+    ],
+    "diagnostics_recent": [
+      [
+        "5",
+        "0",
+        "0",
+        "SEARCH blocks USING INDEX blocks_device_block_desc (device_id=?)"
+      ]
+    ],
+    "calculated_blocks": [
+      [
+        "6",
+        "0",
+        "0",
+        "SEARCH b USING INDEX blocks_calculated_series (device_id=? AND name=? AND outcome=? AND response_received_at>? AND response_received_at<?)"
+      ],
+      [
+        "25",
+        "0",
+        "0",
+        "SEARCH c USING COVERING INDEX sqlite_autoindex_cycles_1 (cycle_id=?)"
+      ],
+      [
+        "39",
+        "0",
+        "0",
+        "USE TEMP B-TREE FOR ORDER BY"
+      ]
+    ],
+    "calculated_blocks_catalogue_aware": [
+      [
+        "6",
+        "0",
+        "0",
+        "SEARCH b USING INDEX blocks_calculated_series (device_id=? AND name=? AND outcome=? AND response_received_at>? AND response_received_at<?)"
+      ],
+      [
+        "21",
+        "0",
+        "0",
+        "SEARCH c USING COVERING INDEX sqlite_autoindex_cycles_1 (cycle_id=?)"
+      ],
+      [
+        "35",
+        "0",
+        "0",
+        "USE TEMP B-TREE FOR ORDER BY"
+      ]
+    ],
+    "operating_state_at_or_before": [
+      [
+        "6",
+        "0",
+        "0",
+        "SEARCH m USING INDEX measurements_history (device_id=? AND name=? AND response_received_at>? AND response_received_at<?)"
+      ],
+      [
+        "18",
+        "0",
+        "0",
+        "SEARCH c USING COVERING INDEX sqlite_autoindex_cycles_1 (cycle_id=?)"
+      ]
+    ],
+    "storage_history_range": [
+      [
+        "6",
+        "0",
+        "0",
+        "SCAN cycles USING COVERING INDEX cycles_device_time"
+      ]
+    ],
+    "storage_history_device_range": [
+      [
+        "3",
+        "0",
+        "0",
+        "SEARCH cycles USING COVERING INDEX cycles_device_time (device_id=?)"
+      ]
+    ],
+    "retention_expired_count": [
+      [
+        "3",
+        "0",
+        "0",
+        "SEARCH cycles USING COVERING INDEX cycles_started_at (started_at<?)"
+      ]
+    ],
+    "retention_batch_select": [
+      [
+        "7",
+        "0",
+        "0",
+        "SEARCH cycles USING INDEX cycles_device_time (device_id=? AND started_at<?)"
+      ]
+    ],
+    "latest_measurements_by_cycle": [
+      [
+        "4",
+        "0",
+        "0",
+        "SEARCH m USING INDEX measurements_cycle (cycle_id=?)"
+      ]
+    ],
+    "auxiliary_blocks_snapshot": [
+      [
+        "4",
+        "0",
+        "0",
+        "SEARCH auxiliary_blocks USING INDEX auxiliary_blocks_snapshot (snapshot_id=?)"
+      ]
+    ],
+    "energy_definition": [
+      [
+        "6",
+        "0",
+        "0",
+        "SEARCH m USING INDEX measurements_latest (device_id=? AND name=?)"
+      ],
+      [
+        "15",
+        "0",
+        "0",
+        "SEARCH b USING INTEGER PRIMARY KEY (rowid=?)"
+      ]
+    ]
+  }
+}

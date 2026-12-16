@@ -1,0 +1,38 @@
+{
+  "database": "/tmp/opencode/v092-bench-ram/db10k.sqlite",
+  "device": "dev0",
+  "live_latest_full": {
+    "median_query_ms": 2.349,
+    "median_serialization_ms": 1.101,
+    "payload_bytes": 178029
+  },
+  "live_latest_compact_projection": {
+    "median_query_ms": 2.501,
+    "median_serialization_ms": 0.889,
+    "payload_bytes": 150803,
+    "reduction_percent": 15.29
+  },
+  "calculated_2min_full": {
+    "median_query_ms": 14.068,
+    "median_serialization_ms": 1.542,
+    "payload_bytes": 265627
+  },
+  "calculated_2min_compact": {
+    "median_query_ms": 14.393,
+    "median_serialization_ms": 0.679,
+    "payload_bytes": 117289,
+    "reduction_percent": 55.84
+  },
+  "calculated_60min_full": {
+    "median_query_ms": 405.958,
+    "median_serialization_ms": 35.567,
+    "payload_bytes": 5700959
+  },
+  "calculated_60min_compact": {
+    "median_query_ms": 406.705,
+    "median_serialization_ms": 17.545,
+    "payload_bytes": 3110329,
+    "reduction_percent": 45.44
+  },
+  "live_latest_cycle_keys": 38
+}

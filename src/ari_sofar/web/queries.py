@@ -1,1259 +1,319 @@
-"""Bounded read-only SQLite access. Each query opens an isolated RO connection."""
+"""Bounded read-only SQLite access. Each query opens an isolated RO connection.
+
+Database retrieval lives here; pure electrical derivation, qualification and
+PCC reconstruction live in :mod:`ari_sofar.derived` and stored-row
+interpretation/bounded state retrieval in :mod:`ari_sofar.evidence`.
+"""
+from __future__ import annotations
+
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
 import sqlite3
+from typing import Any
 
+from ari_sofar.calculations import CALCULATION_VERSION, integrate_signed_energy
+from ari_sofar.capability import annotate_ac_measurements
+from ari_sofar.counters import COUNTER_FIELDS, interpret_counter_series
+from ari_sofar.derived import (
+    CALCULATED_HISTORY_PREFIXES, DIRECT_PCC_VOLTAGE_PATTERNS, PHASES,
+    PCC_OPERATING_STATE_MAX_AGE_SECONDS, UNVALIDATED_SOURCE_STATUSES,
+    _as_datetime, _calculation_entry, _pcc_direct_voltage_name,
+    _pcc_topology_withheld_detail, _pcc_withheld_entries,
+    _qualification_summary, _same_identity_with_cycle,
+    _same_recorded_sources, _source_entry, _source_qualification,
+    _usable_source, derived, is_calculated_channel,
+    operating_state_for_reference, pcc_topology_applicability)
 from ari_sofar.diagnostics import (BLOCK_INTERPRETATIONS, MASK_DEFINITIONS,
                                    PLAN_BY_NAME, interpret_battery_total_power,
                                    supported_block_runs)
-from ari_sofar.calculations import (CALCULATION_VERSION,
-                                    ESTIMATED_REACTIVE_POWER_ASSUMPTION,
-                                    EXPERIMENTAL_CALCULATION_ELIGIBILITY,
-                                    EXPERIMENTAL_ELIGIBILITY,
-                                    FORMULA_APPARENT_POWER,
-                                    FORMULA_ESTIMATED_REACTIVE_POWER,
-                                    FORMULA_NON_ACTIVE_POWER,
-                                    FORMULA_PCC_APPARENT_POWER,
-                                    FORMULA_PCC_APPARENT_POWER_DIRECT,
-                                    FORMULA_PCC_ESTIMATED_REACTIVE_POWER,
-                                    FORMULA_PCC_NON_ACTIVE,
-                                    FORMULA_PCC_NON_ACTIVE_DIRECT,
-                                    FORMULA_PCC_POWER_FACTOR,
-                                    FORMULA_PCC_POWER_FACTOR_DIRECT,
-                                    FORMULA_PCC_VOLTAGE_ESTIMATE,
-                                    FORMULA_POWER_FACTOR,
-                                    PCC_VOLTAGE_ESTIMATE_ASSUMPTION,
-                                    apparent_power_va,
-                                    estimated_reactive_power_var,
-                                    experimental_pcc_voltage_estimate,
-                                    is_finite_number,
-                                    non_active_power_var,
-                                    phase_power_sum, positive_rms_values,
-                                    pq_vector_magnitude, pv_interface_total_power,
-                                    signed_power_factor, integrate_signed_energy,
-                                    total_power_difference, valid_rms_values)
-from .capability import annotate_ac_measurements
+from ari_sofar.evidence import (
+    MEASUREMENT_COLUMNS, MEASUREMENT_KEYS, _block, _measurement,
+    _operating_state_at_or_before, calculation_inputs,
+    operating_state_at_or_before, operating_state_timeline)
 
-PHASES = ("l1", "l2", "l3")
-UNVALIDATED_SOURCE_STATUSES = {
-    "candidate", "documented_unverified", "unvalidated", "unverified",
-    "legacy_unknown", "documented_candidate",
-}
-DIRECT_PCC_VOLTAGE_PATTERNS = (
-    "pcc_voltage_{phase}",
-    "pcc_voltage_{phase}_reported",
-    "pcc_voltage_reported_{phase}",
-    "pcc_phase_voltage_{phase}",
-)
-# Explicitly bounded operating-state freshness for experimental PCC topology
-# applicability. This is a research bound (documented in the operating-state
-# acquisition investigation), not a manufacturer threshold.
-PCC_OPERATING_STATE_MAX_AGE_SECONDS = 60.0
-CALCULATED_HISTORY_PREFIXES = (
-    "inverter_apparent_power_",
-    "inverter_calculated_pf_",
-    "inverter_non_active_power_",
-    "inverter_estimated_reactive_power_",
-    "pcc_voltage_estimated_",
-    "pcc_apparent_power_",
-    "pcc_calculated_pf_",
-    "pcc_non_active_power_",
-    "pcc_estimated_reactive_power_",
-)
-
-
-def is_calculated_channel(name):
-    """True only for allowlisted authoritative backend calculation channels."""
-    if not name:
-        return False
+def _calculated_selection(name: str):
+    block_name = "pv" if name == "pv_interface_combined_power" else "ac"
     if name == "pv_interface_combined_power":
-        return True
-    return (name.startswith(CALCULATED_HISTORY_PREFIXES) and
-            name.rsplit("_", 1)[-1] in PHASES)
-
-
-MEASUREMENT_COLUMNS = """m.measurement_id,m.device_id,m.cycle_id,m.block_id,m.name,
- m.raw_address,m.raw_words_json,m.value,m.unit,m.decoder_version,m.semantic_status,
- m.validation_status,m.sign_status,m.catalogue_id,m.catalogue_version,
- m.request_started_at,m.response_received_at,m.communication_latency_ms,
- b.outcome AS communication_outcome,b.decode_outcome,b.storage_outcome,
- c.catalogue_compatibility_status"""
-MEASUREMENT_KEYS = ("measurement_id", "device_id", "cycle_id", "block_id", "name",
-                    "raw_address", "raw_words_json", "value", "unit", "decoder_version",
-                    "semantic_status", "validation_status", "sign_status", "catalogue_id",
-                    "catalogue_version", "request_started_at", "response_received_at",
-                    "communication_latency_ms", "communication_outcome", "decode_outcome",
-                    "storage_outcome", "catalogue_compatibility_status")
-
-
-def _measurement(row):
-    item = dict(zip(MEASUREMENT_KEYS, row))
-    item["raw_words"] = json.loads(item.pop("raw_words_json"))
-    return item
-
-
-def _block(row):
-    item = dict(row)
-    item["raw_words"] = json.loads(item.pop("raw_words_json")) if item["raw_words_json"] is not None else None
-    return item
-
-
-def calculation_inputs(db, measurements):
-    """Copy rows and annotate their own response mask before any derivation."""
-    inputs = [dict(m) for m in measurements]
-    annotate_ac_measurements(db, inputs)
-    return inputs
-
-
-def _source_qualification(item):
-    if not item:
-        return None
-    if (item.get("source") == "diagnostic" or
-            item.get("diagnostic_kind") == "diagnostic" or
-            item.get("diagnostic_display") is True or
-            item.get("diagnostic_only") is True):
-        return "diagnostic"
-    if item.get("not_calculation_eligible") is True:
-        return "not_calculation_eligible"
-    if item.get("capability_status") == "unknown":
-        return "capability_unknown"
-    for key in ("semantic_status", "validation_status"):
-        status = item.get(key)
-        if isinstance(status, str) and status in UNVALIDATED_SOURCE_STATUSES:
-            return "unvalidated"
-    return None
-
-
-def _source_entry(item):
-    qualification = _source_qualification(item)
-    return {
-        "measurement_id": item.get("measurement_id"),
-        "block_id": item.get("block_id"),
-        "cycle_id": item.get("cycle_id"),
-        "name": item["name"],
-        "channel": item["name"],
-        "raw_address": item.get("raw_address"),
-        "register_address": item.get("raw_address"),
-        "value": item.get("value"),
-        "unit": item.get("unit"),
-        "response_received_at": item.get("response_received_at"),
-        "sign_status": item.get("sign_status"),
-        "capability_status": item.get("capability_status"),
-        "semantic_status": item.get("semantic_status"),
-        "validation_status": item.get("validation_status"),
-        "catalogue_id": item.get("catalogue_id"),
-        "catalogue_version": item.get("catalogue_version"),
-        "decoder_version": item.get("decoder_version"),
-        "source_qualification": qualification,
-        "qualified": qualification is not None,
-    }
-
-
-def _qualification_summary(source_entries):
-    summary = []
-    for source in source_entries:
-        summary.append({
-            "name": source.get("name"),
-            "channel": source.get("channel", source.get("name")),
-            "measurement_id": source.get("measurement_id"),
-            "block_id": source.get("block_id"),
-            "raw_address": source.get("raw_address"),
-            "value": source.get("value"),
-            "unit": source.get("unit"),
-            "response_received_at": source.get("response_received_at"),
-            "qualified": bool(source.get("qualified")),
-            "qualification": source.get("source_qualification"),
-            "capability_status": source.get("capability_status"),
-            "semantic_status": source.get("semantic_status"),
-            "validation_status": source.get("validation_status"),
-        })
-    return summary
-
-
-def _same_recorded_sources(items):
-    """Require exact same recorded block/cycle/device/timestamp when present."""
-    if not items or any(item is None for item in items):
-        return False
-    block_ids = {item.get("block_id") for item in items}
-    if None in block_ids or len(block_ids) != 1:
-        return False
-    for field in ("device_id", "cycle_id", "response_received_at"):
-        values = [item.get(field) for item in items]
-        present = [value for value in values if value is not None]
-        if present and (len(present) != len(values) or len(set(present)) != 1):
-            return False
-    return True
-
-
-def _usable_source(item):
-    return (item is not None and
-            item.get("capability_status") != "unsupported" and
-            is_finite_number(item.get("value")))
-
-
-def _same_identity_with_cycle(items):
-    """Check device/cycle consistency without requiring a shared block time."""
-    if not items or any(item is None for item in items):
-        return False
-    for field in ("device_id", "cycle_id"):
-        values = [item.get(field) for item in items]
-        present = [value for value in values if value is not None]
-        if present and (len(present) != len(values) or len(set(present)) != 1):
-            return False
-    return True
-
-
-def _as_datetime(value):
-    if isinstance(value, datetime):
-        parsed = value
-    elif isinstance(value, str):
-        try:
-            parsed = datetime.fromisoformat(value)
-        except ValueError:
-            return None
+        phase = None
+        source_names = ("pv1_power", "pv2_power")
     else:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
-def _operating_state_at_or_before(db, device_id, reference_time):
-    """Latest persisted state observation at or before one cycle boundary."""
-    if reference_time is None:
-        return None
-    row = db.execute(f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
-        JOIN cycles c ON c.cycle_id=m.cycle_id
-        LEFT JOIN blocks b ON b.block_id=m.block_id
-        WHERE m.device_id=? AND m.name='inverter_operating_state'
-          AND m.response_received_at IS NOT NULL
-          AND m.response_received_at<=?
-        ORDER BY m.response_received_at DESC,m.measurement_id DESC LIMIT 1""",
-        (device_id, reference_time)).fetchone()
-    return _measurement(row) if row is not None else None
-
-
-def operating_state_timeline(db, device_id, min_reference, max_reference):
-    """Bounded state observations needed to resolve a batch of cycles.
-
-    Includes the latest observation at or before ``min_reference`` plus every
-    observation up to ``max_reference``; never reads rows after the batch.
-    """
-    items = []
-    seed = _operating_state_at_or_before(db, device_id, min_reference)
-    if seed is not None:
-        items.append(seed)
-    rows = db.execute(f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
-        JOIN cycles c ON c.cycle_id=m.cycle_id
-        LEFT JOIN blocks b ON b.block_id=m.block_id
-        WHERE m.device_id=? AND m.name='inverter_operating_state'
-          AND m.response_received_at IS NOT NULL
-          AND m.response_received_at>? AND m.response_received_at<=?
-        ORDER BY m.response_received_at,m.measurement_id""",
-        (device_id, min_reference, max_reference)).fetchall()
-    items.extend(_measurement(row) for row in rows)
-    timed = []
-    for item in items:
-        observed = _as_datetime(item.get("response_received_at"))
-        if observed is not None:
-            timed.append((observed, item))
-    timed.sort(key=lambda pair: (pair[0], pair[1].get("measurement_id") or 0))
-    return timed
-
-
-def operating_state_for_reference(timeline, reference_time):
-    """Latest state observation at or before a target cycle boundary."""
-    reference = _as_datetime(reference_time)
-    if reference is None or not timeline:
-        return None
-    low, high = 0, len(timeline)
-    while low < high:
-        middle = (low + high) // 2
-        if timeline[middle][0] <= reference:
-            low = middle + 1
+        phase = name.rsplit("_", 1)[-1]
+        if name.startswith("pcc_"):
+            source_names = (f"ac_voltage_{phase}", f"pcc_current_{phase}",
+                            f"pcc_active_power_{phase}")
         else:
-            high = middle
-    return timeline[low - 1][1] if low else None
+            source_names = (f"ac_voltage_{phase}", f"inverter_current_{phase}",
+                            f"inverter_active_power_{phase}")
+    extras = ()
+    if phase is not None:
+        extras = tuple(pattern.format(phase=phase)
+                       for pattern in DIRECT_PCC_VOLTAGE_PATTERNS) + (
+            "inverter_operating_state",)
+    return block_name, phase, tuple(dict.fromkeys(source_names + extras))
 
 
-def pcc_topology_applicability(state, electrical_sources, *, reference_time=None,
-                               max_age_seconds=PCC_OPERATING_STATE_MAX_AGE_SECONDS):
-    """Conservative grid-connected applicability for experimental PCC estimates.
+def _block_identity_map(db, block_ids):
+    identifiers = sorted({int(item) for item in block_ids if item is not None})
+    identities = {}
+    for start in range(0, len(identifiers), 500):
+        chunk = identifiers[start:start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in db.execute(
+                f"""SELECT block_id,catalogue_id,catalogue_version FROM blocks
+                    WHERE block_id IN ({placeholders})""", chunk):
+            identities[row[0]] = (row[1], row[2])
+    return identities
 
-    Accepts the most recent valid stored operating-state observation at or
-    before the relevant measurement cycle, provided it is the documented
-    grid-connected code 2 and no older than ``max_age_seconds``. Same-cycle
-    state remains valid, but a separate state request is not required in every
-    electrical cycle. EPS/off-grid, unknown, unsupported, future or stale state
-    withholds the estimate rather than assuming topology.
-    """
-    base = {"max_state_age_seconds": max_age_seconds}
-    if state is None:
-        return {**base, "applicable": False,
-                "reason": "operating_state_not_present"}
-    if state.get("capability_status") == "unsupported":
-        return {**base, "applicable": False,
-                "reason": "operating_state_mask_unsupported"}
-    if (state.get("source") == "diagnostic" or
-            state.get("diagnostic_only") is True):
-        return {**base, "applicable": False,
-                "reason": "operating_state_diagnostic_only"}
-    value = state.get("value")
-    if not is_finite_number(value):
-        return {**base, "applicable": False,
-                "reason": "operating_state_invalid"}
-    sources = list(electrical_sources)
-    state_device = state.get("device_id")
-    target_devices = {item.get("device_id") for item in sources
-                      if item.get("device_id") is not None}
-    if (state_device is not None and
-            (len(target_devices) != 1 or state_device not in target_devices)):
-        return {**base, "applicable": False, "reason": "device_or_cycle_mismatch",
-                "operating_state": value}
-    reference = _as_datetime(reference_time)
-    if reference is None:
-        source_times = [_as_datetime(item.get("response_received_at"))
-                        for item in sources]
-        source_times = [item for item in source_times if item is not None]
-        if source_times:
-            reference = max(source_times)
-    state_time = _as_datetime(state.get("response_received_at"))
-    if state_time is None:
-        return {**base, "applicable": False, "reason": "operating_state_invalid"}
-    source_cycles = {item.get("cycle_id") for item in sources
-                     if item.get("cycle_id") is not None}
-    state_cycle = state.get("cycle_id")
-    same_cycle = len(source_cycles) == 1 and state_cycle in source_cycles
-    common = {
-        "operating_state": value,
-        "measurement_id": state.get("measurement_id"),
-        "block_id": state.get("block_id"),
-        "cycle_id": state_cycle,
-        "observation_cycle_id": state_cycle,
-        "response_received_at": state.get("response_received_at"),
-        "state_observed_at": state.get("response_received_at"),
-        "state_relation": "same_cycle" if same_cycle else "prior_observation",
-        "measurement_cycle_reference_at": (
-            reference.isoformat() if reference is not None else None),
-    }
-    if not same_cycle and reference is not None and state_time > reference:
-        return {**base, **common, "applicable": False,
-                "reason": "operating_state_after_measurement"}
-    if reference is None:
-        return {**base, **common, "applicable": False,
-                "reason": "operating_state_freshness_unknown"}
-    age = max(0.0, (reference - state_time).total_seconds())
-    common["state_age_seconds"] = age
-    if value != 2:
-        return {**base, **common, "applicable": False,
-                "reason": "not_documented_grid_connected_state"}
-    if age > max_age_seconds:
-        return {**base, **common, "applicable": False,
-                "reason": "operating_state_stale"}
+
+def _source_matches_block_catalogue(item, identities):
+    block_id = item.get("block_id")
+    identity = identities.get(block_id)
+    if block_id is None or identity is None:
+        return False
+    catalogue_id, catalogue_version = identity
+    if not isinstance(catalogue_id, str) or not catalogue_id:
+        return False
+    if not isinstance(catalogue_version, str) or not catalogue_version:
+        return False
+    return (item.get("catalogue_id") == catalogue_id and
+            item.get("catalogue_version") == catalogue_version)
+
+
+def _compact_calculated_sample(sample, device_id, channel):
+    derivation = sample.get("derivation") or {}
+    sources = derivation.get("sources") or sample.get("sources") or []
+    qualification_summary = [{
+        "measurement_id": source.get("measurement_id"),
+        "name": source.get("name"),
+        "capability_status": source.get("capability_status"),
+        "semantic_status": source.get("semantic_status"),
+        "validation_status": source.get("validation_status"),
+        "qualified": bool(source.get("qualified")),
+        "qualification": source.get("source_qualification"),
+    } for source in sources]
+    qualified_sources = [
+        item for item in (derivation.get("source_qualifications") or [])
+        if item and (item.get("qualified") is True or item.get("qualification"))
+    ]
     return {
-        **base,
-        **common,
-        "applicable": True,
-        "reason": "inverter_operating_state_grid_connected_within_freshness",
-        "note": "Operating state is a separate timestamped block observation; "
-                "the latest valid grid-connected observation at or before this "
-                "measurement cycle is used within the explicit freshness bound. "
-                "It is not an atomic sample with the AC block.",
+        "device_id": sample["device_id"],
+        "measurement_id": sample["measurement_id"],
+        "series_id": sample["series_id"],
+        "cycle_id": sample["cycle_id"],
+        "block_id": sample["block_id"],
+        "response_received_at": sample["response_received_at"],
+        "value": sample["value"],
+        "unit": sample["unit"],
+        "calculated": sample["calculated"],
+        "series_calculated": True,
+        "estimated": sample["estimated"],
+        "origin": sample["origin"],
+        "estimate_status": sample.get("estimate_status"),
+        "calculation_version": sample.get("calculation_version"),
+        "quantity": derivation.get("quantity"),
+        "formula": derivation.get("formula"),
+        "assumption": derivation.get("assumption"),
+        "location": derivation.get("location"),
+        "source_location": derivation.get("source_location"),
+        "calculation_eligibility": derivation.get("calculation_eligibility"),
+        "source_qualified": bool(derivation.get("source_qualified")),
+        "source_qualification_summary": qualification_summary,
+        "qualified_sources": qualified_sources,
+        "topology_applicability": derivation.get("topology_applicability"),
+        "available": sample["value"] is not None,
+        "catalogue_id": sample["catalogue_id"],
+        "catalogue_version": sample["catalogue_version"],
+        "block_catalogue_id": sample.get("block_catalogue_id"),
+        "block_catalogue_version": sample.get("block_catalogue_version"),
+        "evidence_ref": {
+            "kind": "calculated_sample",
+            "device_id": device_id,
+            "measurement_id": sample["measurement_id"],
+            "cycle_id": sample["cycle_id"],
+            "block_id": sample["block_id"],
+            "channel": channel,
+            "full_endpoint": (
+                f"/api/v1/devices/{device_id}/calculated-samples/"
+                f"{sample['block_id']}?channel={channel}"),
+            "derivation_available": True,
+        },
+        "detail_included": False,
+        "response_contract": "calculated_series_compact_v1",
     }
 
 
-def _calculation_entry(*, value, unit, origin, quantity, formula, location,
-                       source_location, assumption, source_entries, eligibility,
-                       calculated=True, estimated=False, estimate_status=None,
-                       extra=None):
-    qualifications = _qualification_summary(source_entries)
-    entry = {
-        "value": value,
-        "unit": unit,
-        "origin": origin,
-        "quantity": quantity,
-        "formula": formula,
-        "location": location,
-        "source_location": source_location,
-        "assumption": assumption,
-        "sources": source_entries,
-        "source_qualifications": qualifications,
-        "source_qualified": any(item["qualified"] for item in qualifications),
-        "calculation_eligibility": eligibility,
-        "calculation_version": CALCULATION_VERSION,
-        "calculation_origin": "calculated" if calculated else "estimated",
-        "calculated": bool(calculated),
-        "estimated": bool(estimated),
-        "estimated_quantity": bool(estimated),
-        "estimate_status": estimate_status or (
-            "experimental_estimate" if estimated else "not_estimated"),
-        "semantic_status": "calculated" if calculated else "estimated",
-        "validation_status": "estimated" if estimated else "calculated",
-    }
-    if extra:
-        entry.update(extra)
-    return entry
+def _reconstruct_calculated_blocks(db, device_id, name, selected):
+    """Reconstruct selected blocks using their own stored catalogue evidence.
 
-
-def _pcc_topology_withheld_detail(topology):
-    reason = topology.get("reason")
-    state = topology.get("operating_state")
-    age = topology.get("state_age_seconds")
-    limit = topology.get("max_state_age_seconds")
-    if reason == "operating_state_not_present":
-        return ("No operating-state observation is available at or before "
-                "this measurement cycle")
-    if reason == "operating_state_mask_unsupported":
-        return "The stored operating-state source is mask-declared unsupported"
-    if reason == "operating_state_diagnostic_only":
-        return "Only a diagnostic operating-state observation is available"
-    if reason == "operating_state_invalid":
-        return "The operating-state observation value is invalid or non-finite"
-    if reason == "device_or_cycle_mismatch":
-        return "Operating-state device identity does not match these measurements"
-    if reason == "operating_state_after_measurement":
-        return ("The only selected operating-state observation is after the "
-                "relevant measurement cycle and is not substituted backwards")
-    if reason == "not_documented_grid_connected_state":
-        return (f"Operating state {state} is not the documented grid-connected "
-                "state 2")
-    if reason == "operating_state_stale":
-        return (f"Operating-state observation is stale: age {age:.3f} s "
-                f"exceeds the explicit {limit:g} s freshness bound")
-    return f"Topology applicability not established ({reason})"
-
-
-def _pcc_withheld_entries(phase, *, direct_basis, reason, category, detail,
-                          source_entries, topology=None, missing_sources=None,
-                          unsupported_sources=None, invalid_sources=None,
-                          source_mismatch_sources=None,
-                          direct_name=None):
-    """Unavailable reconstructed PCC entries carrying the actual reason.
-
-    No numeric value is fabricated. Each channel remains separately
-    addressable so live tooltips and technical disclosures can distinguish
-    missing inputs, unsupported/invalid sources, source mismatches, topology
-    restrictions, incompatible states and stale state observations.
+    Every source row must match the catalogue identity stored on its own
+    response block; missing/mismatched metadata is withheld rather than
+    reinterpreted with another catalogue version.
     """
-    upper = phase.upper()
-    withheld_meta = {
-        "withheld": True,
-        "withheld_reason": reason,
-        "withheld_category": category,
-        "withheld_detail": detail,
-        "capability_status": "not_applicable",
-    }
-    if missing_sources:
-        withheld_meta["missing_sources"] = list(missing_sources)
-    if unsupported_sources:
-        withheld_meta["unsupported_sources"] = list(unsupported_sources)
-    if invalid_sources:
-        withheld_meta["invalid_sources"] = list(invalid_sources)
-    if source_mismatch_sources:
-        withheld_meta["source_mismatch_sources"] = list(source_mismatch_sources)
-    if topology is not None:
-        withheld_meta["topology_applicability"] = topology
-    if direct_name:
-        withheld_meta["direct_pcc_voltage_source"] = direct_name
-    entries = {}
-    if direct_basis:
-        voltage_extra = {
-            "voltage_basis": "direct_reported_pcc_voltage",
-            "voltage_source": direct_name,
-            "signed_q_available": False,
-        }
-        entries[f"pcc_apparent_power_{phase}"] = _calculation_entry(
-            value=None, unit="VA", origin="calculated",
-            quantity="pcc_apparent_power",
-            formula=FORMULA_PCC_APPARENT_POWER_DIRECT,
-            location=f"PCC {upper}",
-            source_location=(f"PCC {phase} (direct reported phase voltage "
-                             "and PCC current, same AC block)"),
-            assumption=("Direct reported PCC phase voltage multiplied by "
-                        "co-located reported PCC phase current; PCC "
-                        "measurement semantics remain provisional"),
-            source_entries=source_entries,
-            eligibility=EXPERIMENTAL_CALCULATION_ELIGIBILITY,
-            calculated=True, estimated=False,
-            extra={**voltage_extra, **withheld_meta})
-        entries[f"pcc_calculated_pf_{phase}"] = _calculation_entry(
-            value=None, unit="1", origin="calculated",
-            quantity="pcc_power_factor",
-            formula=FORMULA_PCC_POWER_FACTOR_DIRECT,
-            location=f"PCC {upper}",
-            source_location=(f"PCC {phase} (direct reported phase voltage, "
-                             "PCC current and PCC active power, same AC block)"),
-            assumption=("P_PCC / S_PCC from direct reported PCC voltage, PCC "
-                        "current and signed PCC active power; unexpected |PF|>1 "
-                        "preserved"),
-            source_entries=source_entries,
-            eligibility=EXPERIMENTAL_CALCULATION_ELIGIBILITY,
-            calculated=True, estimated=False,
-            extra={**voltage_extra, **withheld_meta})
-        entries[f"pcc_non_active_power_{phase}"] = _calculation_entry(
-            value=None, unit="VA", origin="calculated",
-            quantity="pcc_non_active_power",
-            formula=FORMULA_PCC_NON_ACTIVE_DIRECT,
-            location=f"PCC {upper}",
-            source_location=(f"PCC {phase} (direct reported phase voltage, "
-                             "PCC current and PCC active power, same AC block)"),
-            assumption=("N = sqrt((U*I)^2 - P^2); same-block co-located U, I "
-                        "and P; magnitude only; sign unresolved; distortion "
-                        "included"),
-            source_entries=source_entries,
-            eligibility=EXPERIMENTAL_CALCULATION_ELIGIBILITY,
-            calculated=True, estimated=False,
-            extra={**voltage_extra, **withheld_meta, "sign": "unresolved",
-                   "sign_status": "unresolved", "signed_q_available": False})
-        entries[f"pcc_estimated_reactive_power_{phase}"] = _calculation_entry(
-            value=None, unit="var", origin="calculated_estimate",
-            quantity="estimated_pcc_reactive_power_magnitude",
-            formula=FORMULA_PCC_ESTIMATED_REACTIVE_POWER,
-            location=f"PCC {upper}",
-            source_location=(f"PCC {phase} (direct reported phase voltage, "
-                             "PCC current and PCC active power, same AC block)"),
-            assumption=ESTIMATED_REACTIVE_POWER_ASSUMPTION,
-            source_entries=source_entries,
-            eligibility=EXPERIMENTAL_ELIGIBILITY,
-            calculated=True, estimated=True,
-            estimate_status="experimental_sinusoidal_magnitude",
-            extra={**voltage_extra, **withheld_meta, "sign": "unresolved",
-                   "sign_status": "unresolved", "signed_q_available": False})
-        return entries
-    common_estimated = {
-        "voltage_basis": "estimated_from_inverter_voltage",
-        "signed_q_available": False,
-    }
-    entries[f"pcc_voltage_estimated_{phase}"] = _calculation_entry(
-        value=None, unit="V", origin="estimated",
-        quantity="pcc_voltage_estimate",
-        formula=FORMULA_PCC_VOLTAGE_ESTIMATE,
-        location=f"PCC {upper}",
-        source_location=(f"PCC {phase} (experimental proxy from inverter AC "
-                         f"{upper} voltage; grid-connected operating state "
-                         "within freshness)"),
-        assumption=PCC_VOLTAGE_ESTIMATE_ASSUMPTION,
-        source_entries=source_entries,
-        eligibility=EXPERIMENTAL_ELIGIBILITY,
-        calculated=False, estimated=True,
-        estimate_status="experimental_pcc_voltage_estimate",
-        extra={**common_estimated, **withheld_meta,
-               "sign_status": "not_applicable"})
-    entries[f"pcc_apparent_power_{phase}"] = _calculation_entry(
-        value=None, unit="VA", origin="calculated_estimate",
-        quantity="pcc_apparent_power",
-        formula=FORMULA_PCC_APPARENT_POWER,
-        location=f"PCC {upper}",
-        source_location=(f"PCC {phase} (experimental estimated phase voltage "
-                         "from same-block inverter voltage × reported PCC current)"),
-        assumption=(PCC_VOLTAGE_ESTIMATE_ASSUMPTION +
-                    " S_PCC_est also assumes co-located PCC current and "
-                    "same-block evidence."),
-        source_entries=source_entries,
-        eligibility=EXPERIMENTAL_ELIGIBILITY,
-        calculated=True, estimated=True,
-        estimate_status="experimental_pcc_voltage_estimate",
-        extra={**common_estimated, **withheld_meta,
-               "sign_status": "not_applicable"})
-    entries[f"pcc_calculated_pf_{phase}"] = _calculation_entry(
-        value=None, unit="1", origin="calculated_estimate",
-        quantity="pcc_power_factor",
-        formula=FORMULA_PCC_POWER_FACTOR,
-        location=f"PCC {upper}",
-        source_location=(f"PCC {phase} (experimental estimated phase voltage, "
-                         "reported PCC current and PCC active power)"),
-        assumption=("P_PCC / S_PCC_est from same-block PCC evidence and the "
-                    "experimental PCC voltage estimate; unexpected |PF|>1 "
-                    "preserved, never clamped"),
-        source_entries=source_entries,
-        eligibility=EXPERIMENTAL_ELIGIBILITY,
-        calculated=True, estimated=True,
-        estimate_status="experimental_pcc_voltage_estimate",
-        extra={**common_estimated, **withheld_meta,
-               "sign_status": "not_applicable"})
-    entries[f"pcc_non_active_power_{phase}"] = _calculation_entry(
-        value=None, unit="VA", origin="calculated_estimate",
-        quantity="pcc_non_active_power",
-        formula=FORMULA_PCC_NON_ACTIVE,
-        location=f"PCC {upper}",
-        source_location=(f"PCC {phase} (experimental estimated phase voltage, "
-                         "reported PCC current and PCC active power)"),
-        assumption=("N = sqrt((U*I)^2 - P^2); same-block co-located U, I and P; "
-                    "magnitude only; sign unresolved; distortion included; "
-                    "depends on experimental PCC voltage estimate"),
-        source_entries=source_entries,
-        eligibility=EXPERIMENTAL_ELIGIBILITY,
-        calculated=True, estimated=True,
-        estimate_status="experimental_pcc_voltage_estimate",
-        extra={**common_estimated, **withheld_meta, "sign": "unresolved",
-               "sign_status": "unresolved"})
-    entries[f"pcc_estimated_reactive_power_{phase}"] = _calculation_entry(
-        value=None, unit="var", origin="calculated_estimate",
-        quantity="estimated_pcc_reactive_power_magnitude",
-        formula=FORMULA_PCC_ESTIMATED_REACTIVE_POWER,
-        location=f"PCC {upper}",
-        source_location=(f"PCC {phase} (experimental estimated phase voltage, "
-                         "reported PCC current and PCC active power)"),
-        assumption=(ESTIMATED_REACTIVE_POWER_ASSUMPTION +
-                    "; depends on experimental PCC voltage estimate"),
-        source_entries=source_entries,
-        eligibility=EXPERIMENTAL_ELIGIBILITY,
-        calculated=True, estimated=True,
-        estimate_status="experimental_sinusoidal_magnitude",
-        extra={**common_estimated, **withheld_meta, "sign": "unresolved",
-               "sign_status": "unresolved"})
-    return entries
-
-
-def _pcc_direct_voltage_name(evidence, phase):
-    for pattern in DIRECT_PCC_VOLTAGE_PATTERNS:
-        name = pattern.format(phase=phase)
-        if name in evidence:
-            return name
-    return None
-
-
-def derived(measurements, *, reference_time=None):
-    """Only calculate explicitly co-located quantities; never reconcile measured totals.
-
-    ``reference_time`` is the relevant measurement-cycle boundary used to bind
-    historical operating-state freshness. It never comes from the live clock or
-    a later cycle.
-    """
-    # Preserve unsupported decoded rows as evidence, but do not use them as
-    # physical inputs to derived quantities (including phase sums).
-    by_name = {m["name"]: m["value"] for m in measurements
-               if m.get("capability_status") != "unsupported" and
-               is_finite_number(m.get("value"))}
-    evidence = {m["name"]: m for m in measurements}
-
-    def sources(*names):
-        return [_source_entry(evidence[name]) for name in names]
-
-    def source_entry(name, role=None):
-        value = dict(_source_entry(evidence[name]))
-        if role:
-            value["role"] = role
-        return value
-
-    out = {}
-    for phase in PHASES:
-        upper = phase.upper()
-        # ---- inverter AC phase quantities ---------------------------------
-        uv = evidence.get(f"ac_voltage_{phase}")
-        iv = evidence.get(f"inverter_current_{phase}")
-        pv = evidence.get(f"inverter_active_power_{phase}")
-        voltage = by_name.get(f"ac_voltage_{phase}")
-        current = by_name.get(f"inverter_current_{phase}")
-        p = by_name.get(f"inverter_active_power_{phase}")
-        rms_ok = (valid_rms_values(voltage, current) and
-                  _same_recorded_sources([uv, iv]))
-        if rms_ok:
-            s = apparent_power_va(voltage, current,
-                                  voltage_location=f"inverter {phase}",
-                                  current_location=f"inverter {phase}")
-            out[f"inverter_apparent_power_{phase}"] = {
-                "value": s, "unit": "VA",
-                "formula": FORMULA_APPARENT_POWER,
-                "source_location": f"inverter AC {phase} (co-located U/I)",
-                "calculation_eligibility": "calculation_eligible",
-                "assumption": "Inverter AC voltage and inverter current are co-located",
-                "sources": sources(f"ac_voltage_{phase}",
-                                   f"inverter_current_{phase}")}
-            diagnostic = evidence.get(f"inverter_active_power_{phase}")
-            if (diagnostic and diagnostic.get("diagnostic_display") and
-                    is_finite_number(diagnostic.get("value")) and
-                    _same_recorded_sources([diagnostic, uv, iv])):
-                diagnostic_p = diagnostic["value"]
-                diagnostic_pf = signed_power_factor(diagnostic_p, s)
-                out[f"inverter_diagnostic_pf_{phase}"] = {
-                    "value": diagnostic_pf, "unit": "1",
-                    "outside_expected_range": (diagnostic_pf is not None and
-                                               abs(diagnostic_pf) > 1),
-                    "diagnostic_only": True,
-                    "not_calculation_eligible": True,
-                    "capability_status": "unsupported",
-                    "basis": "diagnostic_mask_unsupported_phase_active_power",
-                    "formula": FORMULA_POWER_FACTOR,
-                    "source_location": f"inverter AC {phase} (co-located U/I/P)",
-                    "calculation_eligibility": "not_calculation_eligible",
-                    "sources": sources(f"inverter_active_power_{phase}",
-                                       f"ac_voltage_{phase}",
-                                       f"inverter_current_{phase}"),
-                    "assumption": ("Diagnostic P/S from mask-unsupported "
-                                   "phase active power and co-located U/I; "
-                                   "not physically validated"),
-                }
-                diagnostic_n = non_active_power_var(
-                    voltage, current, diagnostic_p,
-                    voltage_location=f"inverter {phase}",
-                    current_location=f"inverter {phase}")
-                out[f"inverter_diagnostic_non_active_power_{phase}"] = {
-                    "value": diagnostic_n.value, "unit": "VA",
-                    "sign": "unresolved",
-                    "p_exceeds_s": diagnostic_n.p_exceeds_s,
-                    "withheld_reason": diagnostic_n.withheld_reason,
-                    "diagnostic_only": True,
-                    "not_calculation_eligible": True,
-                    "capability_status": "unsupported",
-                    "basis": "diagnostic_mask_unsupported_phase_active_power",
-                    "formula": FORMULA_NON_ACTIVE_POWER,
-                    "source_location": f"inverter AC {phase} (co-located U/I/P)",
-                    "calculation_eligibility": "not_calculation_eligible",
-                    "sources": sources(f"inverter_active_power_{phase}",
-                                       f"ac_voltage_{phase}",
-                                       f"inverter_current_{phase}"),
-                    "assumption": diagnostic_n.assumption,
-                }
-                diagnostic_q = estimated_reactive_power_var(
-                    voltage, current, diagnostic_p,
-                    voltage_location=f"inverter {phase}",
-                    current_location=f"inverter {phase}")
-                out[f"inverter_diagnostic_estimated_reactive_power_{phase}"] = (
-                    _calculation_entry(
-                        value=diagnostic_q.value, unit="var",
-                        origin="calculated_estimate",
-                        quantity="estimated_reactive_power_magnitude",
-                        formula=FORMULA_ESTIMATED_REACTIVE_POWER,
-                        location=f"inverter AC {upper}",
-                        source_location=(f"inverter AC {phase} (co-located U/I/P; "
-                                         "diagnostic mask-unsupported phase P)"),
-                        assumption=diagnostic_q.assumption,
-                        source_entries=[
-                            source_entry(f"inverter_active_power_{phase}",
-                                         "diagnostic_active_power"),
-                            source_entry(f"ac_voltage_{phase}"),
-                            source_entry(f"inverter_current_{phase}")],
-                        eligibility="not_calculation_eligible",
-                        calculated=True, estimated=True,
-                        estimate_status="experimental_sinusoidal_magnitude",
-                        extra={
-                            "sign": "unresolved",
-                            "sign_status": "unresolved",
-                            "signed_q_available": False,
-                            "p_exceeds_s": diagnostic_q.p_exceeds_s,
-                            "withheld_reason": diagnostic_q.withheld_reason,
-                            "diagnostic_only": True,
-                            "not_calculation_eligible": True,
-                            "capability_status": "unsupported",
-                            "basis": "diagnostic_mask_unsupported_phase_active_power",
-                        }))
-            if (p is not None and pv and
-                    _same_recorded_sources([pv, uv, iv])):
-                pf = signed_power_factor(p, s)
-                if pf is not None:
-                    out[f"inverter_calculated_pf_{phase}"] = {"value": pf, "unit": "1",
-                        "outside_expected_range": abs(pf) > 1,
-                        "formula": FORMULA_POWER_FACTOR,
-                        "source_location": f"inverter AC {phase} (co-located U/I/P)",
-                        "calculation_eligibility": "calculation_eligible",
-                        "sources": sources(f"inverter_active_power_{phase}",
-                            f"ac_voltage_{phase}", f"inverter_current_{phase}"),
-                        "assumption": "P/S from inverter-side voltage and current"}
-                # Unsigned non-active magnitude, separate from any reported Q.
-                n = non_active_power_var(voltage, current, p,
-                                         voltage_location=f"inverter {phase}",
-                                         current_location=f"inverter {phase}")
-                entry = {"value": n.value, "unit": "VA", "sign": "unresolved",
-                         "p_exceeds_s": n.p_exceeds_s,
-                         "withheld_reason": n.withheld_reason,
-                         "formula": FORMULA_NON_ACTIVE_POWER,
-                         "source_location": f"inverter AC {phase} (co-located U/I/P)",
-                         "calculation_eligibility": "calculation_eligible",
-                         "sources": sources(f"inverter_active_power_{phase}",
-                             f"ac_voltage_{phase}", f"inverter_current_{phase}"),
-                         "assumption": n.assumption}
-                q = by_name.get(f"inverter_reactive_power_{phase}")
-                if (q is not None and
-                        evidence[f"inverter_reactive_power_{phase}"]["block_id"] ==
-                        evidence[f"ac_voltage_{phase}"]["block_id"]):
-                    entry["reported_q_var"] = q
-                    if n.value is not None:
-                        tolerance = max(1.0, 0.02 * s)
-                        entry["difference_from_abs_q_var"] = n.value - abs(q)
-                        entry["classification"] = (
-                            "reported_zero_with_material_n"
-                            if abs(q) < 0.5 and n.value > tolerance else
-                            "reported_q_exceeds_calculated_n"
-                            if abs(q) > n.value + tolerance else
-                            "within_calculated_magnitude")
-                out[f"inverter_non_active_power_{phase}"] = entry
-                estimated_q = estimated_reactive_power_var(
-                    voltage, current, p,
-                    voltage_location=f"inverter {phase}",
-                    current_location=f"inverter {phase}")
-                out[f"inverter_estimated_reactive_power_{phase}"] = (
-                    _calculation_entry(
-                        value=estimated_q.value, unit="var",
-                        origin="calculated_estimate",
-                        quantity="estimated_reactive_power_magnitude",
-                        formula=FORMULA_ESTIMATED_REACTIVE_POWER,
-                        location=f"inverter AC {upper}",
-                        source_location=(f"inverter AC {phase} (same-block "
-                                         "co-located U/I/P)"),
-                        assumption=estimated_q.assumption,
-                        source_entries=[
-                            source_entry(f"inverter_active_power_{phase}"),
-                            source_entry(f"ac_voltage_{phase}"),
-                            source_entry(f"inverter_current_{phase}")],
-                        eligibility=EXPERIMENTAL_ELIGIBILITY,
-                        calculated=True, estimated=True,
-                        estimate_status="experimental_sinusoidal_magnitude",
-                        extra={
-                            "sign": "unresolved",
-                            "sign_status": "unresolved",
-                            "signed_q_available": False,
-                            "p_exceeds_s": estimated_q.p_exceeds_s,
-                            "withheld_reason": estimated_q.withheld_reason,
-                        }))
-        # ---- experimental PCC phase reconstruction ------------------------
-        direct_name = _pcc_direct_voltage_name(evidence, phase)
-        pcc_i = evidence.get(f"pcc_current_{phase}")
-        pcc_p = evidence.get(f"pcc_active_power_{phase}")
-        state = evidence.get("inverter_operating_state")
-
-        def pcc_sources(*names, include_state=False):
-            entries = [source_entry(name) for name in names if name in evidence]
-            if include_state and state is not None:
-                entries.append(source_entry("inverter_operating_state",
-                                            "topology_applicability"))
-            return entries
-
-        if direct_name is not None:
-            direct = evidence[direct_name]
-            direct_sources = pcc_sources(
-                direct_name, f"pcc_current_{phase}",
-                f"pcc_active_power_{phase}")
-            # Direct reported PCC voltage strictly takes precedence: if it is
-            # unusable or not co-located, no experimental estimate is substituted.
-            if (_usable_source(direct) and is_finite_number(direct.get("value")) and
-                    direct["value"] > 0 and pcc_i and pcc_p and
-                    _usable_source(pcc_i) and _usable_source(pcc_p) and
-                    _same_recorded_sources([direct, pcc_i, pcc_p]) and
-                    positive_rms_values(direct["value"], pcc_i["value"])):
-                u_value = direct["value"]
-                i_value = pcc_i["value"]
-                p_value = pcc_p["value"]
-                s_value = apparent_power_va(
-                    u_value, i_value, voltage_location=f"PCC {phase}",
-                    current_location=f"PCC {phase}")
-                base_sources = [
-                    source_entry(direct_name, "direct_reported_pcc_voltage"),
-                    source_entry(f"pcc_current_{phase}"),
-                ]
-                extra_base = {
-                    "voltage_basis": "direct_reported_pcc_voltage",
-                    "voltage_source": direct_name,
-                    "signed_q_available": False,
-                }
-                out[f"pcc_apparent_power_{phase}"] = _calculation_entry(
-                    value=s_value, unit="VA", origin="calculated",
-                    quantity="pcc_apparent_power",
-                    formula=FORMULA_PCC_APPARENT_POWER_DIRECT,
-                    location=f"PCC {upper}",
-                    source_location=(f"PCC {phase} (direct reported phase "
-                                     "voltage and PCC current, same AC block)"),
-                    assumption=("Direct reported PCC phase voltage multiplied "
-                                "by co-located reported PCC phase current; PCC "
-                                "measurement semantics remain provisional"),
-                    source_entries=base_sources,
-                    eligibility=EXPERIMENTAL_CALCULATION_ELIGIBILITY,
-                    calculated=True, estimated=False,
-                    extra=dict(extra_base))
-                pf = signed_power_factor(p_value, s_value)
-                if pf is not None:
-                    out[f"pcc_calculated_pf_{phase}"] = _calculation_entry(
-                        value=pf, unit="1", origin="calculated",
-                        quantity="pcc_power_factor", formula=FORMULA_PCC_POWER_FACTOR_DIRECT,
-                        location=f"PCC {upper}",
-                        source_location=(f"PCC {phase} (direct reported phase "
-                                         "voltage, PCC current and PCC active power, same AC block)"),
-                        assumption=("P_PCC / S_PCC from direct reported PCC "
-                                    "voltage, PCC current and signed PCC active "
-                                    "power; unexpected |PF|>1 preserved"),
-                        source_entries=base_sources + [
-                            source_entry(f"pcc_active_power_{phase}")],
-                        eligibility=EXPERIMENTAL_CALCULATION_ELIGIBILITY,
-                        calculated=True, estimated=False,
-                        extra={**extra_base, "outside_expected_range": abs(pf) > 1})
-                n = non_active_power_var(
-                    u_value, i_value, p_value,
-                    voltage_location=f"PCC {phase}",
-                    current_location=f"PCC {phase}")
-                out[f"pcc_non_active_power_{phase}"] = _calculation_entry(
-                    value=n.value, unit="VA", origin="calculated",
-                    quantity="pcc_non_active_power", formula=FORMULA_PCC_NON_ACTIVE_DIRECT,
-                    location=f"PCC {upper}",
-                    source_location=(f"PCC {phase} (direct reported phase "
-                                     "voltage, PCC current and PCC active power, same AC block)"),
-                    assumption=n.assumption,
-                    source_entries=base_sources + [
-                        source_entry(f"pcc_active_power_{phase}")],
-                    eligibility=EXPERIMENTAL_CALCULATION_ELIGIBILITY,
-                    calculated=True, estimated=False,
-                    extra={**extra_base, "sign": "unresolved",
-                           "sign_status": "unresolved",
-                           "p_exceeds_s": n.p_exceeds_s,
-                           "withheld_reason": n.withheld_reason})
-                q_n = estimated_reactive_power_var(
-                    u_value, i_value, p_value,
-                    voltage_location=f"PCC {phase}",
-                    current_location=f"PCC {phase}")
-                out[f"pcc_estimated_reactive_power_{phase}"] = _calculation_entry(
-                    value=q_n.value, unit="var", origin="calculated_estimate",
-                    quantity="estimated_pcc_reactive_power_magnitude",
-                    formula=FORMULA_PCC_ESTIMATED_REACTIVE_POWER,
-                    location=f"PCC {upper}",
-                    source_location=(f"PCC {phase} (direct reported phase "
-                                     "voltage, PCC current and PCC active power, same AC block)"),
-                    assumption=q_n.assumption,
-                    source_entries=base_sources + [
-                        source_entry(f"pcc_active_power_{phase}")],
-                    eligibility=EXPERIMENTAL_ELIGIBILITY,
-                    calculated=True, estimated=True,
-                    estimate_status="experimental_sinusoidal_magnitude",
-                    extra={**extra_base, "sign": "unresolved",
-                           "sign_status": "unresolved",
-                           "p_exceeds_s": q_n.p_exceeds_s,
-                           "withheld_reason": q_n.withheld_reason})
-                continue
-            # Direct source unusable: withhold all direct-derived quantities
-            # with the exact reason; never substitute the experimental proxy.
-            missing = [name for name in (f"pcc_current_{phase}",
-                                         f"pcc_active_power_{phase}")
-                       if evidence.get(name) is None]
-            unsupported = [name for name in (direct_name, f"pcc_current_{phase}",
-                                             f"pcc_active_power_{phase}")
-                           if evidence.get(name) is not None and
-                           evidence[name].get("capability_status") == "unsupported"]
-            invalid = [name for name in (direct_name, f"pcc_current_{phase}",
-                                         f"pcc_active_power_{phase}")
-                       if evidence.get(name) is not None and
-                       evidence[name].get("capability_status") != "unsupported" and
-                       not is_finite_number(evidence[name].get("value"))]
-            zero_rms = []
-            if (pcc_i is not None and is_finite_number(pcc_i.get("value")) and
-                    pcc_i["value"] <= 0):
-                zero_rms.append(f"pcc_current_{phase}")
-            if (is_finite_number(direct.get("value")) and
-                    direct["value"] <= 0):
-                zero_rms.append(direct_name)
-            mismatch = []
-            if (not missing and not unsupported and not invalid and
-                    not zero_rms and not _same_recorded_sources(
-                        [direct, pcc_i, pcc_p])):
-                mismatch = [direct_name, f"pcc_current_{phase}",
-                            f"pcc_active_power_{phase}"]
-            if direct.get("capability_status") == "unsupported" or (
-                    unsupported and direct_name in unsupported):
-                reason, category = "direct_pcc_voltage_unsupported", "unsupported_source"
-                detail = (f"Direct reported PCC voltage {direct_name} is "
-                          "mask-declared unsupported; no proxy is substituted")
-                unsupported = [direct_name]
-            elif not is_finite_number(direct.get("value")) or direct["value"] <= 0:
-                reason, category = "direct_pcc_voltage_invalid", "invalid_source"
-                detail = (f"Direct reported PCC voltage {direct_name} is "
-                          "missing, non-finite or non-positive; no proxy is substituted")
-                invalid = [direct_name]
-            elif unsupported:
-                reason, category = ("unsupported_source_input",
-                                    "unsupported_source")
-                detail = ("Unsupported source evidence (capability mask): " +
-                          ", ".join(unsupported))
-            elif missing:
-                reason, category = "missing_required_input", "missing_input"
-                detail = "Missing required input evidence: " + ", ".join(missing)
-            elif invalid:
-                reason, category = "invalid_source_input", "invalid_source"
-                detail = "Invalid or non-finite source evidence: " + ", ".join(invalid)
-            elif zero_rms:
-                reason, category = ("invalid_or_nonpositive_rms_input",
-                                    "invalid_source")
-                detail = ("Zero, negative or non-finite RMS source evidence: " +
-                          ", ".join(zero_rms))
-            else:
-                reason, category = ("direct_pcc_voltage_not_colocated",
-                                    "source_mismatch")
-                detail = ("Direct PCC voltage and PCC current/active power do "
-                          "not share one recorded device/cycle/block/timestamp")
-            out.update(_pcc_withheld_entries(
-                phase, direct_basis=True, reason=reason, category=category,
-                detail=detail, source_entries=direct_sources,
-                missing_sources=missing, unsupported_sources=unsupported,
-                invalid_sources=invalid, source_mismatch_sources=mismatch,
-                direct_name=direct_name))
+    if not selected:
+        return [], {"invalid_catalogue_metadata_sources": 0,
+                    "catalogue_identities": []}
+    block_name, _, source_names = _calculated_selection(name)
+    selected_ids = [row["block_id"] for row in selected]
+    cycle_ids = list({row["cycle_id"] for row in selected})
+    cycle_placeholders = ",".join("?" for _ in cycle_ids)
+    names_sql = ",".join("?" for _ in source_names)
+    rows = db.execute(f"""SELECT {MEASUREMENT_COLUMNS}
+        FROM measurements m INDEXED BY measurements_cycle
+        JOIN cycles c ON c.cycle_id=m.cycle_id
+        JOIN blocks b ON b.block_id=m.block_id
+        WHERE m.device_id=? AND m.cycle_id IN ({cycle_placeholders})
+        AND m.name IN ({names_sql})
+        ORDER BY m.cycle_id,m.block_id,m.measurement_id""",
+        (device_id, *cycle_ids, *source_names)).fetchall()
+    raw_items = [_measurement(row) for row in rows]
+    references = [row["completed_at"] or row["started_at"] or
+                  row["response_received_at"] for row in selected]
+    timeline = operating_state_timeline(
+        db, device_id, min(references), max(references))
+    all_block_ids = set(selected_ids)
+    all_block_ids.update(item.get("block_id") for item in raw_items)
+    all_block_ids.update(item.get("block_id") for _, item in timeline)
+    identities = _block_identity_map(db, all_block_ids)
+    invalid_source_count = 0
+    valid_by_cycle = {}
+    for item in raw_items:
+        if not _source_matches_block_catalogue(item, identities):
+            invalid_source_count += 1
             continue
-        # No direct PCC voltage: estimate only under valid applicability.
-        source_names = (f"ac_voltage_{phase}", f"pcc_current_{phase}",
-                        f"pcc_active_power_{phase}")
-        uv = evidence.get(source_names[0])
-        present_sources = pcc_sources(*source_names, include_state=True)
-        missing, unsupported, invalid, rms_invalid = [], [], [], []
-        for name in source_names:
-            item = evidence.get(name)
-            if item is None:
-                missing.append(name)
-                continue
-            if item.get("capability_status") == "unsupported":
-                unsupported.append(name)
-                continue
-            if not is_finite_number(item.get("value")):
-                invalid.append(name)
-                continue
-            if name in (source_names[0], source_names[1]) and item["value"] <= 0:
-                rms_invalid.append(name)
-        mismatch = []
-        if not (missing or unsupported or invalid or rms_invalid):
-            if not _same_recorded_sources([uv, pcc_i, pcc_p]):
-                mismatch = list(source_names)
-        if missing:
-            reason, category = "missing_required_input", "missing_input"
-            detail = "Missing required input evidence: " + ", ".join(missing)
-        elif unsupported:
-            reason, category = "unsupported_source_input", "unsupported_source"
-            detail = ("Unsupported source evidence (capability mask): " +
-                      ", ".join(unsupported))
-        elif invalid:
-            reason, category = "invalid_source_input", "invalid_source"
-            detail = "Invalid or non-finite source evidence: " + ", ".join(invalid)
-        elif rms_invalid:
-            reason, category = ("invalid_or_nonpositive_rms_input",
-                                "invalid_source")
-            detail = ("Zero, negative or non-finite RMS source evidence: " +
-                      ", ".join(rms_invalid))
-        elif mismatch:
-            reason, category = "source_evidence_not_colocated", "source_mismatch"
-            detail = ("Source measurements do not share the same recorded "
-                      "device/cycle/block/timestamp: " + ", ".join(mismatch))
+        valid_by_cycle.setdefault(item["cycle_id"], []).append(item)
+    valid_timeline = []
+    for observed, item in timeline:
+        if _source_matches_block_catalogue(item, identities):
+            valid_timeline.append((observed, item))
         else:
-            reason = category = detail = None
-        if reason:
-            out.update(_pcc_withheld_entries(
-                phase, direct_basis=False, reason=reason, category=category,
-                detail=detail, source_entries=present_sources,
-                missing_sources=missing, unsupported_sources=unsupported,
-                invalid_sources=invalid + rms_invalid,
-                source_mismatch_sources=mismatch))
+            invalid_source_count += 1
+    valid_items = [item for group in valid_by_cycle.values() for item in group]
+    annotate_ac_measurements(db, valid_items)
+    samples = []
+    for row in selected:
+        block_id = row["block_id"]
+        block_catalogue_id = row["catalogue_id"]
+        block_catalogue_version = row["catalogue_version"]
+        if not block_catalogue_id or not block_catalogue_version:
             continue
-        topology = pcc_topology_applicability(
-            state, [uv, pcc_i, pcc_p], reference_time=reference_time)
-        if not topology["applicable"]:
-            topo_reason = topology["reason"]
-            category = ("stale_state" if topo_reason == "operating_state_stale"
-                        else "topology_restriction")
-            out.update(_pcc_withheld_entries(
-                phase, direct_basis=False, reason=topo_reason,
-                category=category,
-                detail=_pcc_topology_withheld_detail(topology),
-                source_entries=present_sources, topology=topology))
-            continue
-        u_value = experimental_pcc_voltage_estimate(uv["value"])
-        if u_value is None:
-            out.update(_pcc_withheld_entries(
-                phase, direct_basis=False,
-                reason="invalid_source_input", category="invalid_source",
-                detail="Inverter phase voltage is not a usable positive RMS value",
-                source_entries=present_sources, topology=topology,
-                invalid_sources=[f"ac_voltage_{phase}"]))
-            continue
-        voltage_sources = [
-            source_entry(f"ac_voltage_{phase}", "estimated_voltage_proxy"),
-            source_entry(f"pcc_current_{phase}", "pcc_phase_evidence"),
-            source_entry(f"pcc_active_power_{phase}", "pcc_phase_evidence"),
-            source_entry("inverter_operating_state", "topology_applicability"),
+        cycle_rows = valid_by_cycle.get(row["cycle_id"], [])
+        reference_time = row["completed_at"] or row["started_at"] or row["response_received_at"]
+        measurements = [
+            item for item in cycle_rows if item["block_id"] == block_id
         ]
-        out[f"pcc_voltage_estimated_{phase}"] = _calculation_entry(
-            value=u_value, unit="V", origin="estimated",
-            quantity="pcc_voltage_estimate",
-            formula=FORMULA_PCC_VOLTAGE_ESTIMATE,
-            location=f"PCC {upper}",
-            source_location=(f"PCC {phase} (experimental proxy from inverter "
-                             f"AC {upper} voltage; grid-connected operating "
-                             "state within freshness)"),
-            assumption=PCC_VOLTAGE_ESTIMATE_ASSUMPTION,
-            source_entries=voltage_sources,
-            eligibility=EXPERIMENTAL_ELIGIBILITY,
-            calculated=False, estimated=True,
-            estimate_status="experimental_pcc_voltage_estimate",
-            extra={
-                "calculated": False,
-                "calculation_origin": "estimated",
-                "sign_status": "not_applicable",
-                "voltage_basis": "estimated_from_inverter_voltage",
-                "topology_applicability": topology,
-                "sources": voltage_sources,
-            })
-        i_value = pcc_i["value"]
-        topology_s = topology
-        s_sources = [
-            source_entry(f"ac_voltage_{phase}", "estimated_voltage_proxy"),
-            source_entry(f"pcc_current_{phase}"),
-            source_entry(f"pcc_active_power_{phase}", "pcc_phase_evidence"),
-            source_entry("inverter_operating_state", "topology_applicability"),
-        ]
-        s_value = apparent_power_va(
-            u_value, i_value, voltage_location=f"PCC {phase}",
-            current_location=f"PCC {phase}")
-        common_estimated = {
-            "sign_status": "not_applicable",
-            "voltage_basis": "estimated_from_inverter_voltage",
-            "topology_applicability": topology_s,
-            "signed_q_available": False,
-        }
-        out[f"pcc_apparent_power_{phase}"] = _calculation_entry(
-            value=s_value, unit="VA", origin="calculated_estimate",
-            quantity="pcc_apparent_power",
-            formula=FORMULA_PCC_APPARENT_POWER,
-            location=f"PCC {upper}",
-            source_location=(f"PCC {phase} (experimental estimated phase voltage "
-                             "from same-block inverter voltage × reported PCC current)"),
-            assumption=(PCC_VOLTAGE_ESTIMATE_ASSUMPTION +
-                        " S_PCC_est also assumes co-located PCC current and same-block evidence."),
-            source_entries=s_sources,
-            eligibility=EXPERIMENTAL_ELIGIBILITY,
-            calculated=True, estimated=True,
-            estimate_status="experimental_pcc_voltage_estimate",
-            extra=dict(common_estimated))
-        p_value = pcc_p["value"]
-        topology_p = topology
-        p_sources = s_sources
-        common_estimated_p = {
-            **common_estimated,
-            "topology_applicability": topology_p,
-        }
-        pf = signed_power_factor(p_value, s_value)
-        if pf is not None:
-            out[f"pcc_calculated_pf_{phase}"] = _calculation_entry(
-                value=pf, unit="1", origin="calculated_estimate",
-                quantity="pcc_power_factor", formula=FORMULA_PCC_POWER_FACTOR,
-                location=f"PCC {upper}",
-                source_location=(f"PCC {phase} (experimental estimated phase "
-                                 "voltage, reported PCC current and PCC active power)"),
-                assumption=("P_PCC / S_PCC_est from same-block PCC evidence and "
-                            "the experimental PCC voltage estimate; unexpected "
-                            "|PF|>1 preserved, never clamped"),
-                source_entries=p_sources,
-                eligibility=EXPERIMENTAL_ELIGIBILITY,
-                calculated=True, estimated=True,
-                estimate_status="experimental_pcc_voltage_estimate",
-                extra={**common_estimated_p, "outside_expected_range": abs(pf) > 1})
-        n = non_active_power_var(
-            u_value, i_value, p_value,
-            voltage_location=f"PCC {phase}",
-            current_location=f"PCC {phase}")
-        out[f"pcc_non_active_power_{phase}"] = _calculation_entry(
-            value=n.value, unit="VA", origin="calculated_estimate",
-            quantity="pcc_non_active_power", formula=FORMULA_PCC_NON_ACTIVE,
-            location=f"PCC {upper}",
-            source_location=(f"PCC {phase} (experimental estimated phase "
-                             "voltage, reported PCC current and PCC active power)"),
-            assumption=n.assumption + "; depends on experimental PCC voltage estimate",
-            source_entries=p_sources,
-            eligibility=EXPERIMENTAL_ELIGIBILITY,
-            calculated=True, estimated=True,
-            estimate_status="experimental_pcc_voltage_estimate",
-            extra={**common_estimated_p, "sign": "unresolved",
-                   "p_exceeds_s": n.p_exceeds_s,
-                   "withheld_reason": n.withheld_reason})
-        q_n = estimated_reactive_power_var(
-            u_value, i_value, p_value,
-            voltage_location=f"PCC {phase}",
-            current_location=f"PCC {phase}")
-        out[f"pcc_estimated_reactive_power_{phase}"] = _calculation_entry(
-            value=q_n.value, unit="var", origin="calculated_estimate",
-            quantity="estimated_pcc_reactive_power_magnitude",
-            formula=FORMULA_PCC_ESTIMATED_REACTIVE_POWER,
-            location=f"PCC {upper}",
-            source_location=(f"PCC {phase} (experimental estimated phase "
-                             "voltage, reported PCC current and PCC active power)"),
-            assumption=q_n.assumption + "; depends on experimental PCC voltage estimate",
-            source_entries=p_sources,
-            eligibility=EXPERIMENTAL_ELIGIBILITY,
-            calculated=True, estimated=True,
-            estimate_status="experimental_sinusoidal_magnitude",
-            extra={**common_estimated_p, "sign": "unresolved",
-                   "p_exceeds_s": q_n.p_exceeds_s,
-                   "withheld_reason": q_n.withheld_reason})
-    # Inverter/PCC phase sums preserve the existing reported-only rule.
-    for location in ("inverter", "pcc"):
-        for quantity in ("active", "reactive"):
-            keys = [f"{location}_{quantity}_power_{phase}" for phase in PHASES]
-            if (all(key in by_name for key in keys) and
-                    len({evidence[key]["block_id"] for key in keys}) == 1 and
-                    evidence[keys[0]]["block_id"] is not None):
-                total = phase_power_sum(by_name[key] for key in keys)
-                out[f"{location}_{quantity}_phase_sum"] = {"value": total,
-                    "unit": "W" if quantity == "active" else "var",
-                    "formula": ("ΣP = P_L1 + P_L2 + P_L3" if quantity == "active"
-                                else "ΣQ = Q_L1 + Q_L2 + Q_L3"),
-                    "source_location": f"{location} AC phases L1-L3 (same block)",
-                    "calculation_eligibility": "calculation_eligible",
-                    "sources": sources(*keys), "assumption": "Sum of three reported phases"}
-                reported = by_name.get(f"{location}_{quantity}_power_total")
-                if (reported is not None and
-                        evidence[f"{location}_{quantity}_power_total"]["block_id"] ==
-                        evidence[keys[0]]["block_id"]):
-                    out[f"{location}_{quantity}_difference"] = {
-                        "value": total_power_difference(total, reported),
-                        "unit": "W" if quantity == "active" else "var",
-                        "formula": ("ΔP = phase sum − reported total" if quantity == "active"
-                                    else "ΔQ = phase sum − reported total"),
-                        "source_location": f"{location} AC phases L1-L3 and total (same block)",
-                        "calculation_eligibility": "calculation_eligible",
-                        "sources": sources(*keys, f"{location}_{quantity}_power_total"),
-                        "assumption": "Phase sum minus independently reported total"}
-    # Total P/Q/S consistency: compare only same-block reported values. This
-    # never repairs a zero word and never replaces the reported apparent power.
-    p_total = by_name.get("inverter_active_power_total")
-    q_total = by_name.get("inverter_reactive_power_total")
-    s_total = by_name.get("inverter_apparent_power_total_reported")
-    if (p_total is not None and q_total is not None and
-            evidence["inverter_active_power_total"]["block_id"] is not None and
-            evidence["inverter_active_power_total"]["block_id"] ==
-            evidence["inverter_reactive_power_total"]["block_id"]):
-        s_from_pq = pq_vector_magnitude(p_total, q_total)
-        out["inverter_apparent_power_total_from_pq"] = {
-            "value": s_from_pq, "unit": "VA",
-            "quantity": "pq_vector_magnitude",
-            "formula": "S_PQ = √(P² + Q²)",
-            "source_location": "inverter AC total P/Q (same block)",
-            "calculation_eligibility": "comparison_only_not_apparent_power",
-            "sources": sources("inverter_active_power_total",
-                               "inverter_reactive_power_total"),
-            "assumption": "sqrt(P^2+Q^2) from same-block reported totals; a P/Q "
-                          "vector magnitude, not automatically total RMS apparent power"}
-        if (s_total is not None and
-                evidence["inverter_apparent_power_total_reported"]["block_id"] ==
-                evidence["inverter_active_power_total"]["block_id"]):
-            difference = s_total - s_from_pq
-            out["inverter_total_power_triangle"] = {
-                "reported_s_va": s_total, "s_from_pq_va": s_from_pq,
-                "difference_va": difference,
-                "difference_fraction": (abs(difference) / max(s_total, s_from_pq)
-                                        if max(s_total, s_from_pq) > 0 else None),
-                "reported_s_zero_with_nonzero_p": s_total == 0 and p_total != 0,
-                "formula": "ΔS = reported S − √(P² + Q²)",
-                "source_location": "inverter AC total P/Q/S (same block)",
-                "calculation_eligibility": "comparison_only_not_apparent_power",
-                "sources": sources("inverter_active_power_total",
-                                   "inverter_reactive_power_total",
-                                   "inverter_apparent_power_total_reported"),
-                "assumption": "Reported apparent power minus the P/Q vector magnitude "
-                              "sqrt(P^2+Q^2); no reconciliation"}
-    if ("pv1_power" in by_name and "pv2_power" in by_name and
-            evidence["pv1_power"]["block_id"] is not None and
-            evidence["pv1_power"]["block_id"] == evidence["pv2_power"]["block_id"]):
-        out["pv_interface_combined_power"] = {"value": pv_interface_total_power(
-            (by_name["pv1_power"], by_name["pv2_power"])), "unit": "W",
-            "formula": "P_total = P_PV1 + P_PV2",
-            "source_location": "DC input PV1 and PV2 (same block)",
-            "calculation_eligibility": "calculation_eligible",
-            "sources": sources("pv1_power", "pv2_power"),
-            "assumption": "Sum of two PV-interface power channels; not solar attribution"}
-    return out
+        state = operating_state_for_reference(valid_timeline, reference_time)
+        if state is not None and not any(
+                item["measurement_id"] == state["measurement_id"]
+                for item in measurements):
+            measurements.append(state)
+        calculation = derived(
+            measurements, reference_time=reference_time).get(name)
+        if not calculation or calculation.get("withheld"):
+            continue
+        try:
+            source = next(item for item in measurements
+                          if item["measurement_id"] ==
+                          calculation["sources"][0]["measurement_id"])
+        except (StopIteration, KeyError, IndexError):
+            continue
+        samples.append({
+            "device_id": device_id,
+            "measurement_id": source["measurement_id"],
+            "series_id": name,
+            "cycle_id": source["cycle_id"],
+            "block_id": block_id,
+            "response_received_at": row["response_received_at"],
+            "value": calculation["value"],
+            "unit": calculation["unit"],
+            "calculated": calculation.get("calculated", True),
+            "series_calculated": True,
+            "estimated": bool(calculation.get("estimated")),
+            "origin": calculation.get("origin", "calculated"),
+            "estimate_status": calculation.get("estimate_status"),
+            "calculation_version": (calculation.get("calculation_version") or
+                                    CALCULATION_VERSION),
+            "derivation": calculation,
+            "sources": calculation["sources"],
+            "catalogue_id": source["catalogue_id"],
+            "catalogue_version": source["catalogue_version"],
+            "block_catalogue_id": block_catalogue_id,
+            "block_catalogue_version": block_catalogue_version,
+            "catalogue_identity_basis": "stored_block_and_source_measurement",
+        })
+    samples.sort(key=lambda item: (item["response_received_at"],
+                                   item["block_id"]))
+    identities_response = sorted({
+        (row["catalogue_id"], row["catalogue_version"]) for row in selected
+        if row["catalogue_id"] and row["catalogue_version"]
+    })
+    meta = {
+        "invalid_catalogue_metadata_sources": invalid_source_count,
+        "catalogue_identities": [
+            {"catalogue_id": catalogue_id,
+             "catalogue_version": catalogue_version}
+            for catalogue_id, catalogue_version in identities_response
+        ],
+    }
+    return samples, meta
+
+
+_COMPACT_SOURCE_FIELDS = (
+    "measurement_id", "block_id", "cycle_id", "name", "raw_address", "value",
+    "unit", "response_received_at", "sign_status", "capability_status",
+    "semantic_status", "validation_status", "catalogue_id",
+    "catalogue_version", "decoder_version", "source_qualification", "qualified",
+)
+_COMPACT_SOURCE_QUALIFICATION_FIELDS = (
+    "name", "measurement_id", "qualified", "qualification",
+)
+
+
+def compact_latest_response(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Additive compact live projection; full evidence remains on /latest.
+
+    Electrical values, units, qualification flags, source identities and
+    calculation provenance fields needed by the live UI are retained. Repeated
+    duplicate source-key spelling and block raw words are replaced by stable
+    references/counts; full evidence remains available from the default full
+    response, /raw, /cycles and exact sample endpoints.
+    """
+    compact = dict(snapshot)
+    blocks = []
+    for block in snapshot.get("blocks", []):
+        item = dict(block)
+        raw_words = item.pop("raw_words", None)
+        item["raw_word_count"] = (len(raw_words)
+                                  if isinstance(raw_words, list) else 0)
+        blocks.append(item)
+    compact["blocks"] = blocks
+    derived_compact = {}
+    for name, entry in (snapshot.get("derived") or {}).items():
+        if not isinstance(entry, dict):
+            derived_compact[name] = entry
+            continue
+        item = dict(entry)
+        if isinstance(item.get("sources"), list):
+            item["sources"] = [
+                {key: source[key] for key in _COMPACT_SOURCE_FIELDS
+                 if key in source}
+                for source in item["sources"] if isinstance(source, dict)
+            ]
+        if isinstance(item.get("source_qualifications"), list):
+            item["source_qualifications"] = [
+                {key: qualification[key]
+                 for key in _COMPACT_SOURCE_QUALIFICATION_FIELDS
+                 if key in qualification}
+                for qualification in item["source_qualifications"]
+                if isinstance(qualification, dict)
+            ]
+        derived_compact[name] = item
+    compact["derived"] = derived_compact
+    compact["response_contract"] = "live_compact_v1"
+    return compact
+
 
 class EvidenceQueries:
     def __init__(self, path):
@@ -1808,6 +868,12 @@ class EvidenceQueries:
                     "decoder_version": row["decoder_version"],
                 })
             plan = PLAN_BY_NAME.get(kind.removeprefix("diagnostics_"))
+            counter_interpretation = None
+            if field in COUNTER_FIELDS:
+                interval = plan.interval_s if plan else 300.0
+                gap_seconds = max(10.0, float(interval or 300.0) * 2.5)
+                counter_interpretation = interpret_counter_series(
+                    points, field=field, gap_seconds=gap_seconds)
             return {"device_id": device_id, "kind": kind, "field": field,
                     "interval_s": plan.interval_s if plan else None,
                     "description": plan.description if plan else None,
@@ -1815,7 +881,8 @@ class EvidenceQueries:
                     "has_more": len(rows) > limit,
                     "unit": points[0]["unit"] if points else None,
                     "semantic_status": (points[0]["semantic_status"]
-                                        if points else None)}
+                                        if points else None),
+                    "counter_interpretation": counter_interpretation}
 
     def auxiliary_snapshot(self, device_id, snapshot_id):
         with self.connect() as db:
@@ -2029,14 +1096,15 @@ class EvidenceQueries:
                 return {"device_id": device_id, "cycle": None, "measurements": [],
                         "blocks": [], "derived": {}}
             measurements = [_measurement(r) for r in db.execute(
-                f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
+                f"""SELECT {MEASUREMENT_COLUMNS}
+                    FROM measurements m INDEXED BY measurements_cycle
                     LEFT JOIN blocks b ON b.block_id=m.block_id
                     JOIN cycles c ON c.cycle_id=m.cycle_id
                     WHERE m.device_id=? AND m.cycle_id=? ORDER BY m.measurement_id""",
                 (device_id, cycle["cycle_id"]))]
             annotate_ac_measurements(db, measurements)
             blocks = [_block(r) for r in db.execute(
-                "SELECT * FROM blocks WHERE device_id=? AND cycle_id=? ORDER BY block_id",
+                "SELECT * FROM blocks INDEXED BY blocks_cycle WHERE device_id=? AND cycle_id=? ORDER BY block_id",
                 (device_id, cycle["cycle_id"]))]
             reference_time = cycle["completed_at"] or cycle["started_at"]
             state = _operating_state_at_or_before(db, device_id, reference_time)
@@ -2052,7 +1120,8 @@ class EvidenceQueries:
 
     def history(self, device_id, name, start, end, limit, cursor=0):
         with self.connect() as db:
-            rows = db.execute(f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
+            rows = db.execute(f"""SELECT {MEASUREMENT_COLUMNS}
+              FROM measurements m INDEXED BY measurements_history
               JOIN cycles c ON c.cycle_id=m.cycle_id
               LEFT JOIN blocks b ON b.block_id=m.block_id
               WHERE m.device_id=? AND m.name=? AND m.response_received_at>=?
@@ -2073,7 +1142,8 @@ class EvidenceQueries:
             args = [device_id, name, start, end]
             if before is not None or after is not None:
                 args.append(before if before is not None else after)
-            rows = db.execute(f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
+            rows = db.execute(f"""SELECT {MEASUREMENT_COLUMNS}
+                FROM measurements m INDEXED BY measurements_history
                 JOIN cycles c ON c.cycle_id=m.cycle_id
                 LEFT JOIN blocks b ON b.block_id=m.block_id
                 WHERE m.device_id=? AND m.name=? AND m.response_received_at>=?
@@ -2111,109 +1181,83 @@ class EvidenceQueries:
             return {"markers": [{"at": r[0], "reason": "/".join(r[1:])}
                                 for r in blocks[:2000]], "truncated": len(blocks) > 2000}
 
-    def calculated_series(self, device_id, name, start, end, limit, before=None, after=None,
-                          catalogue_id=None, catalogue_version=None):
-        """One calculation per eligible raw block with bounded state provenance.
+    def calculated_series(self, device_id, name, start, end, limit,
+                          before=None, after=None, catalogue_id=None,
+                          catalogue_version=None, compact=False):
+        """Catalogue-aware reconstruction for one calculated channel.
 
-        Reconstruction uses only source measurements stored for that exact
-        recorded cycle/block and the most recent valid operating-state
-        observation at or before that cycle's completion within the explicit
-        freshness bound. It never consults the latest cycle, interpolates
-        across gaps or carries a later operating state backwards.
+        Historical reconstruction uses each stored block/measurement catalogue
+        identity rather than filtering to the currently assigned catalogue.
+        Source metadata that is missing or inconsistent with its own response
+        block is withheld explicitly. The optional compact representation
+        retains identity/value/qualification/stable evidence references while
+        full derivation remains available from ``calculated_sample``.
         """
-        block_name = "pv" if name == "pv_interface_combined_power" else "ac"
+        block_name, _, _ = _calculated_selection(name)
         with self.connect() as db:
             clause = "AND b.block_id<?" if before is not None else (
                 "AND b.block_id>?" if after is not None else "")
-            args = [device_id, block_name, start, end, catalogue_id, catalogue_version]
+            args = [device_id, block_name, start, end]
             if before is not None or after is not None:
                 args.append(before if before is not None else after)
-            blocks = db.execute(f"""SELECT b.block_id,b.response_received_at,b.cycle_id,
-                  c.completed_at,c.started_at FROM blocks b
+            rows = db.execute(f"""SELECT b.block_id,b.response_received_at,
+                  b.cycle_id,c.completed_at,c.started_at,b.catalogue_id,
+                  b.catalogue_version FROM blocks b
                 JOIN cycles c ON c.cycle_id=b.cycle_id
                 WHERE b.device_id=? AND b.name=? AND b.response_received_at>=?
-                  AND b.response_received_at<=? AND b.catalogue_id=?
-                  AND b.catalogue_version=? AND b.outcome='success' {clause}
+                  AND b.response_received_at<=? AND b.outcome='success'
+                  AND b.catalogue_id IS NOT NULL AND b.catalogue_version IS NOT NULL
+                  {clause}
                 ORDER BY b.block_id DESC LIMIT ?""", (*args, limit + 1)).fetchall()
-            selected = blocks[:limit]
+            selected_rows = rows[:limit]
+            selected = [dict(row) for row in selected_rows]
             if not selected:
-                return {"device_id": device_id, "channel": name, "samples": [],
-                        "has_more": False, "oldest_id": None, "newest_id": None}
-            identifiers = [b[0] for b in selected]
-            cycle_ids = list({b[2] for b in selected})
-            cycle_placeholders = ",".join("?" for _ in cycle_ids)
-            if name == "pv_interface_combined_power":
-                phase = None
-                source_names = ("pv1_power", "pv2_power")
-            else:
-                phase = name.rsplit("_", 1)[-1]
-                if name.startswith("pcc_"):
-                    source_names = (f"ac_voltage_{phase}", f"pcc_current_{phase}",
-                                    f"pcc_active_power_{phase}")
-                else:
-                    source_names = (f"ac_voltage_{phase}", f"inverter_current_{phase}",
-                                    f"inverter_active_power_{phase}")
-            extras = ()
-            if phase is not None:
-                extras = tuple(pattern.format(phase=phase)
-                               for pattern in DIRECT_PCC_VOLTAGE_PATTERNS) + (
-                    "inverter_operating_state",)
-            source_names = tuple(dict.fromkeys(source_names + extras))
-            names_sql = ",".join("?" for _ in source_names)
-            rows = db.execute(f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
-                JOIN cycles c ON c.cycle_id=m.cycle_id
-                JOIN blocks b ON b.block_id=m.block_id
-                WHERE m.device_id=? AND m.cycle_id IN ({cycle_placeholders})
-                AND m.name IN ({names_sql})
-                ORDER BY m.cycle_id,m.block_id,m.measurement_id""",
-                (device_id, *cycle_ids, *source_names))
-            by_cycle = {}
-            for row in rows:
-                item = _measurement(row)
-                if (item["catalogue_id"], item["catalogue_version"]) != (
-                        catalogue_id, catalogue_version):
-                    continue
-                by_cycle.setdefault(item["cycle_id"], []).append(item)
-            annotate_ac_measurements(
-                db, [item for group in by_cycle.values() for item in group])
-            references = [row[3] or row[4] or row[1] for row in selected]
-            timeline = operating_state_timeline(
-                db, device_id, min(references), max(references))
-            samples = []
-            for block_id, at, cycle_id, completed_at, started_at in selected:
-                cycle_rows = by_cycle.get(cycle_id, [])
-                reference_time = completed_at or started_at or at
-                measurements = [
-                    item for item in cycle_rows if item["block_id"] == block_id
-                ]
-                state = operating_state_for_reference(timeline, reference_time)
-                if state is not None and not any(
-                        item["measurement_id"] == state["measurement_id"]
-                        for item in measurements):
-                    measurements.append(state)
-                calculation = derived(
-                    measurements, reference_time=reference_time).get(name)
-                if calculation and not calculation.get("withheld"):
-                    source = next(m for m in measurements if m["measurement_id"] ==
-                                  calculation["sources"][0]["measurement_id"])
-                    samples.append({
-                        "device_id": device_id, "measurement_id": source["measurement_id"],
-                        "series_id": name, "cycle_id": source["cycle_id"], "block_id": block_id,
-                        "response_received_at": at, "value": calculation["value"],
-                        "unit": calculation["unit"],
-                        "calculated": calculation.get("calculated", True),
-                        "series_calculated": True,
-                        "estimated": bool(calculation.get("estimated")),
-                        "origin": calculation.get("origin", "calculated"),
-                        "estimate_status": calculation.get("estimate_status"),
-                        "calculation_version": calculation.get("calculation_version"),
-                        "derivation": calculation, "sources": calculation["sources"],
-                        "catalogue_id": source["catalogue_id"],
-                        "catalogue_version": source["catalogue_version"]})
-            samples.sort(key=lambda m: (m["response_received_at"], m["block_id"]))
-            return {"device_id": device_id, "channel": name, "samples": samples,
-                    "has_more": len(blocks) > limit,
-                    "oldest_id": min(identifiers), "newest_id": max(identifiers)}
+                return {
+                    "device_id": device_id, "channel": name, "samples": [],
+                    "has_more": False, "oldest_id": None, "newest_id": None,
+                    "reconstruction_policy": "catalogue_aware_stored_identities_v1",
+                    "requested_catalogue_filter_applied": False,
+                    "catalogue_identities": [],
+                    "invalid_catalogue_metadata_sources": 0,
+                    "response_contract": ("calculated_series_compact_v1"
+                                          if compact else
+                                          "calculated_series_full_v1"),
+                }
+            identifiers = [row["block_id"] for row in selected]
+            samples, meta = _reconstruct_calculated_blocks(
+                db, device_id, name, selected)
+            if compact:
+                samples = [_compact_calculated_sample(sample, device_id, name)
+                           for sample in samples]
+            return {
+                "device_id": device_id, "channel": name, "samples": samples,
+                "has_more": len(rows) > limit,
+                "oldest_id": min(identifiers), "newest_id": max(identifiers),
+                "reconstruction_policy": "catalogue_aware_stored_identities_v1",
+                "requested_catalogue_filter_applied": False,
+                "response_contract": ("calculated_series_compact_v1"
+                                      if compact else
+                                      "calculated_series_full_v1"),
+                **meta,
+            }
+
+    def calculated_sample(self, device_id, block_id, name):
+        """Full derivation/provenance for one calculated series sample block."""
+        block_name, _, _ = _calculated_selection(name)
+        with self.connect() as db:
+            row = db.execute("""SELECT b.block_id,b.response_received_at,
+                  b.cycle_id,c.completed_at,c.started_at,b.catalogue_id,
+                  b.catalogue_version FROM blocks b
+                JOIN cycles c ON c.cycle_id=b.cycle_id
+                WHERE b.device_id=? AND b.block_id=? AND b.name=?
+                  AND b.outcome='success' AND b.catalogue_id IS NOT NULL
+                  AND b.catalogue_version IS NOT NULL""",
+                (device_id, block_id, block_name)).fetchone()
+            if row is None:
+                return None
+            samples, _ = _reconstruct_calculated_blocks(
+                db, device_id, name, [dict(row)])
+            return samples[0] if samples else None
 
     def sample(self, device_id, measurement_id):
         with self.connect() as db:
@@ -2235,10 +1279,11 @@ class EvidenceQueries:
             if cycle is None:
                 return None
             blocks = [_block(r) for r in db.execute(
-                "SELECT * FROM blocks WHERE cycle_id=? AND device_id=? ORDER BY block_id",
+                "SELECT * FROM blocks INDEXED BY blocks_cycle WHERE cycle_id=? AND device_id=? ORDER BY block_id",
                 (cycle_id, device_id))]
             measurements = [_measurement(r) for r in db.execute(
-                f"""SELECT {MEASUREMENT_COLUMNS} FROM measurements m
+                f"""SELECT {MEASUREMENT_COLUMNS}
+                FROM measurements m INDEXED BY measurements_cycle
                 JOIN cycles c ON c.cycle_id=m.cycle_id
                 LEFT JOIN blocks b ON b.block_id=m.block_id
                 WHERE m.device_id=? AND m.cycle_id=? ORDER BY m.measurement_id""",
@@ -2269,7 +1314,7 @@ class EvidenceQueries:
                 return None
             return {"device_id": device_id, "cycle_id": cycle_id,
                     "blocks": [_block(row) for row in db.execute(
-                        "SELECT * FROM blocks WHERE cycle_id=? AND device_id=? ORDER BY block_id",
+                        "SELECT * FROM blocks INDEXED BY blocks_cycle WHERE cycle_id=? AND device_id=? ORDER BY block_id",
                         (cycle_id, device_id))]}
 
     def diagnostics(self, device_id, max_age_seconds=10):
@@ -2290,7 +1335,8 @@ class EvidenceQueries:
                 (device_id, cycle["started_at"])).fetchone() if cycle else None
             block_details = [dict(r) for r in db.execute("""SELECT name,outcome,latency_ms,
                 decode_outcome,storage_outcome,error,request_started_at,response_received_at
-                FROM blocks WHERE device_id=? AND cycle_id=? ORDER BY block_id""",
+                FROM blocks INDEXED BY blocks_cycle
+                WHERE device_id=? AND cycle_id=? ORDER BY block_id""",
                 (device_id, cycle["cycle_id"]))] if cycle else []
             now = datetime.now(timezone.utc)
             age = ((now - datetime.fromisoformat(last_success[0])).total_seconds()
@@ -2318,16 +1364,58 @@ class EvidenceQueries:
                 "blocks": block_details}
 
     def energy(self, device_id, name, start, end, max_interval_seconds):
-        """Bounded scientific integration from original successful persisted observations."""
+        """Bounded scientific integration with per-sample historical mask eligibility.
+
+        Mask qualification uses each stored measurement's own response block;
+        a current/latest mask is never applied retrospectively to history.
+        Unsupported samples are excluded and break interval coverage explicitly.
+        """
         with self.connect() as db:
-            samples = db.execute("""SELECT response_received_at,value FROM measurements
-                WHERE device_id=? AND name=? AND response_received_at>=?
-                  AND response_received_at<=?
-                ORDER BY response_received_at,measurement_id LIMIT 3602""",
+            rows = db.execute("""SELECT m.measurement_id,m.block_id,m.name,
+                  m.raw_address,m.value,m.response_received_at
+                FROM measurements m INDEXED BY measurements_history
+                WHERE m.device_id=? AND m.name=? AND m.response_received_at>=?
+                  AND m.response_received_at<=?
+                ORDER BY m.response_received_at,m.measurement_id LIMIT 3602""",
                 (device_id, name, start, end)).fetchall()
-            if len(samples) > 3601:
-                return {"device_id": device_id, "channel": name, "status": "window_too_dense",
-                        "reason": "Reduce the interval; energy integration requires complete evidence"}
+            if len(rows) > 3601:
+                return {"device_id": device_id, "channel": name,
+                        "status": "window_too_dense",
+                        "reason": ("Reduce the interval; energy integration "
+                                   "requires complete evidence")}
+            items = [{"measurement_id": row["measurement_id"],
+                      "block_id": row["block_id"],
+                      "name": row["name"],
+                      "raw_address": row["raw_address"],
+                      "value": row["value"],
+                      "response_received_at": row["response_received_at"]}
+                     for row in rows]
+            annotate_ac_measurements(db, items)
+            eligible = [item for item in items
+                        if item.get("capability_status") != "unsupported"]
+            unsupported = [item for item in items
+                           if item.get("capability_status") == "unsupported"]
+            basis = "per_sample_stored_response_block_mask"
+            if items and not eligible and unsupported:
+                return {
+                    "device_id": device_id, "channel": name,
+                    "status": "diagnostic_only_not_energy_eligible",
+                    "reason": ("capability mask declares this active-power "
+                               "source unsupported in every stored sample of "
+                               "the requested interval; diagnostic presentation "
+                               "only"),
+                    "positive_kwh": None, "negative_kwh": None, "net_kwh": None,
+                    "coverage_seconds": 0, "total_seconds": None,
+                    "coverage_fraction": None,
+                    "sample_count": 0,
+                    "excluded_unsupported_samples": len(unsupported),
+                    "eligible_sample_count": 0,
+                    "historical_capability_basis": basis,
+                    "requested_start": start, "requested_end": end,
+                    "excluded_intervals": [],
+                    "assumption": ("Diagnostic-only values are excluded from "
+                                   "production energy integration."),
+                }
             definition = db.execute("""SELECT b.name FROM measurements m
                 JOIN blocks b ON b.block_id=m.block_id
                 WHERE m.device_id=? AND m.name=? ORDER BY m.measurement_id DESC LIMIT 1""",
@@ -2345,26 +1433,38 @@ class EvidenceQueries:
                 AND started_at>? AND started_at<?
                 ORDER BY started_at LIMIT 3602""", (device_id, start, end)).fetchall()
             if len(failures) > 3601 or len(coordination) > 3601:
-                return {"device_id": device_id, "channel": name, "status": "window_too_dense"}
-            points = [(datetime.fromisoformat(r[0]), r[1]) for r in samples]
-            failures = [(datetime.fromisoformat(r[0]),
-                         f"{r[1]}/{r[2]}/{r[3]}") for r in failures]
-            failures.extend((datetime.fromisoformat(r[0]), r[1]) for r in coordination)
+                return {"device_id": device_id, "channel": name,
+                        "status": "window_too_dense"}
+            points = [(datetime.fromisoformat(item["response_received_at"]),
+                       item["value"]) for item in eligible]
+            failure_intervals = [
+                (datetime.fromisoformat(r[0]), f"{r[1]}/{r[2]}/{r[3]}")
+                for r in failures]
+            failure_intervals.extend(
+                (datetime.fromisoformat(r[0]), r[1]) for r in coordination)
+            for item in unsupported:
+                failure_intervals.append(
+                    (datetime.fromisoformat(item["response_received_at"]),
+                     "capability_unsupported"))
             bounds = (datetime.fromisoformat(start), datetime.fromisoformat(end))
             result = integrate_signed_energy(points, max_interval=timedelta(
-                seconds=max_interval_seconds), failures=failures,
+                seconds=max_interval_seconds), failures=failure_intervals,
                 requested_start=bounds[0], requested_end=bounds[1])
             return {"device_id": device_id, "channel": name,
                 "status": "calculated" if result.coverage_seconds else "no_coverage",
-                "sample_count": len(points), "positive_kwh": result.positive_kwh if result.coverage_seconds else None,
+                "sample_count": len(points),
+                "positive_kwh": result.positive_kwh if result.coverage_seconds else None,
                 "negative_kwh": result.negative_kwh if result.coverage_seconds else None,
                 "net_kwh": result.net_kwh if result.coverage_seconds else None,
                 "requested_start": start, "requested_end": end,
-                "first_sample_at": samples[0][0] if samples else None,
-                "last_sample_at": samples[-1][0] if samples else None,
+                "first_sample_at": eligible[0]["response_received_at"] if eligible else None,
+                "last_sample_at": eligible[-1]["response_received_at"] if eligible else None,
                 "coverage_seconds": result.coverage_seconds, "total_seconds": result.total_seconds,
                 "coverage_fraction": result.coverage_fraction,
                 "excluded_intervals": [(a.isoformat(), b.isoformat(), reason)
                                        for a, b, reason in result.excluded_intervals],
+                "eligible_sample_count": len(eligible),
+                "excluded_unsupported_samples": len(unsupported),
+                "historical_capability_basis": basis,
                 "assumption": "Linear interpolation between successful adjacent observations only; "
-                              "known failures and timestamp gaps exclude intervals"}
+                              "known failures, capability-unsupported samples and timestamp gaps exclude intervals"}

@@ -19,6 +19,7 @@ class BlockResult:
     storage_outcome: str = "not_attempted"
     decoding_error: str | None = None
     storage_error: str | None = None
+    error_category: str | None = None
 
 
 @dataclass(frozen=True)

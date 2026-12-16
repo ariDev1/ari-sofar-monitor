@@ -129,10 +129,9 @@ def _calculated_export_lines(db, device_id, format_, start, end):
     intervals produce no synthetic calculation rows.
     """
     from .calculations import CALCULATION_VERSION
-    from .web.queries import (MEASUREMENT_COLUMNS, _measurement,
-                              calculation_inputs, derived,
-                              operating_state_for_reference,
-                              operating_state_timeline)
+    from .derived import derived, operating_state_for_reference
+    from .evidence import (MEASUREMENT_COLUMNS, calculation_inputs,
+                           measurement_row, operating_state_timeline)
 
     sql = """SELECT b.block_id,b.cycle_id,b.response_received_at,b.name,
           c.completed_at,c.started_at
@@ -160,7 +159,7 @@ def _calculated_export_lines(db, device_id, format_, start, end):
             (device_id, *cycle_ids)).fetchall()
         by_cycle = {}
         for row in measurement_rows:
-            item = _measurement(row)
+            item = measurement_row(row)
             by_cycle.setdefault(item["cycle_id"], []).append(item)
         cycle_references = {}
         for row in batch:

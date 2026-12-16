@@ -165,10 +165,38 @@ def storage_report(database_path, hours: int | None, state: dict | None = None,
                     database["allocated_bytes"] = pragmas["page_size"] * pragmas["page_count"]
                 if pragmas["page_size"] and pragmas["freelist_count"] is not None:
                     database["reusable_bytes"] = pragmas["page_size"] * pragmas["freelist_count"]
-                rows = connection.execute("""SELECT device_id,MIN(started_at),MAX(started_at)
-                    FROM cycles GROUP BY device_id ORDER BY device_id""").fetchall()
-                ranges = [{"device_id": row[0], "oldest_at": row[1], "newest_at": row[2]}
-                          for row in rows]
+                # Discover device identities and range endpoints through bounded
+                # index lookups (cycles_device_time) instead of a full GROUP BY
+                # scan over all historical cycle rows. Devices with no cycles
+                # are not reported, matching the previous GROUP BY semantics.
+                ranges = []
+                last_device = None
+                while True:
+                    if last_device is None:
+                        next_row = connection.execute(
+                            "SELECT device_id FROM cycles "
+                            "ORDER BY device_id LIMIT 1").fetchone()
+                    else:
+                        next_row = connection.execute(
+                            "SELECT device_id FROM cycles WHERE device_id>? "
+                            "ORDER BY device_id LIMIT 1",
+                            (last_device,)).fetchone()
+                    if next_row is None:
+                        break
+                    device_id = next_row[0]
+                    oldest = connection.execute(
+                        "SELECT started_at FROM cycles WHERE device_id=? "
+                        "ORDER BY started_at ASC LIMIT 1", (device_id,)).fetchone()
+                    newest = connection.execute(
+                        "SELECT started_at FROM cycles WHERE device_id=? "
+                        "ORDER BY started_at DESC LIMIT 1", (device_id,)).fetchone()
+                    if oldest is not None and oldest[0] is not None:
+                        ranges.append({
+                            "device_id": device_id,
+                            "oldest_at": oldest[0] if oldest else None,
+                            "newest_at": newest[0] if newest else oldest[0],
+                        })
+                    last_device = device_id
                 report["history"]["devices"] = ranges
                 oldest = min((row["oldest_at"] for row in ranges if row["oldest_at"]),
                              default=None)

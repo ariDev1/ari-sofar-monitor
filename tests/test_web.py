@@ -669,7 +669,7 @@ def test_v4_copy_migration_adds_only_indexes(tmp_path):
     evidence = original.execute("SELECT cycle_id,device_id,name,raw_words_json,value FROM measurements").fetchall()
     original.close()
     migrated = Store(source)
-    assert migrated.db.execute("SELECT version FROM schema_info").fetchone()[0] == 8
+    assert migrated.db.execute("SELECT version FROM schema_info").fetchone()[0] == 9
     assert migrated.db.execute("SELECT cycle_id,device_id,name,raw_words_json,value FROM measurements").fetchall() == evidence
     assert migrated.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     migrated.close()
