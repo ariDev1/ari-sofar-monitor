@@ -304,3 +304,123 @@ Live shadow works, but physical control remains blocked by:
 
 The live read-only EMS shadow subsystem remains running with production
 monitoring active; no physical control functionality was added.
+
+
+## 6. Phase 3.1 workspace responsiveness correction and live acceptance
+
+Status: 2026-12-16. No production DB migration, EMS research schema change,
+strategy semantics change, write path or gateway/allowlist change. The
+shadow runner remained independent of the browser and was only restarted as
+part of the controlled monitoring-service deployment; the tunnel service was
+not restarted and kept the same PID.
+
+### Reproduction and correction
+
+Before changing code, the live workspace was observed with a browser DOM
+mutation/sampling harness while the old drawer remained open. Over 24 s it took
+483 samples and recorded 241 nearly-empty samples (sections dropped from 5 to 0)
+with repeating `5 → 0 → 5` transitions about every 10 s: the background drawer
+context refresh cleared `#ems-body` to a loading placeholder and the old
+renderer rebuilt the complete workspace, tables and chart on every response.
+The same renderer also fetched full latest/history/comparison payloads and
+replaced chart paths every cycle.
+
+The corrected workspace mounts its skeleton once, updates referenced nodes and
+attributes in place, and keeps the persistent SVG chart instance. Independent
+resource schedulers skip ticks while the same resource is in flight, abort
+work on close, use generation/device guards to discard stale or delayed
+responses, retain last-valid data on failures with component-level stale
+messages, and stop all polling when the drawer is closed. Device switching
+clears the previous device before loading the newly selected device; delayed
+old-device responses cannot render under the new device. The chart preserves
+metric/strategy/range/zoom/cursor and selection/scroll/focus across refreshes,
+and labels dense display-only min/max-extrema rendering without altering stored
+data. Presentation uses readable strategy/status/feasibility labels, compact
+strategy table columns, expandable reasons/limitations, grouped actual
+measurements/units, concise UTC timestamps with precise UTC/local tooltips and
+explicit simulated-versus-physical/authority wording.
+
+### Backend latency and payload measurements (live, new code)
+
+Measured against the live private research database through the local viewer
+API after controlled restart (20 repetitions unless noted; warm history cache
+except the one-time cold first call):
+
+| Endpoint | Median | p95 | Max | Payload |
+|---|---:|---:|---:|---:|
+| `/api/v1/ems/status` | 5.4 ms | 10.7 ms | 14.3 ms | 2,465 B |
+| ARI `/latest?compact=1` | 38.8 ms | 48.1 ms | 66.1 ms | 23,150 B |
+| Labor `/latest?compact=1` | 36.7 ms | 45.5 ms | 50.7 ms | 23,444 B |
+| ARI `/latest` (default full contract) | 40.2 ms | 57.2 ms | 57.2 ms | 80,492 B |
+| ARI `/history?...&compact=1` (15 min, 693 points, n=15) | 65.9 ms | 81.4 ms | 978.4 ms* | 2,018,022 B |
+| ARI `/history?compact=1&after_frame_id=...` incremental | 2.2 ms | 3.8 ms | 4.1 ms | 515 B |
+| `/comparison` (15 min, 20 metrics, n=15) | 164.4 ms | 186.4 ms | 235.7 ms | 23,154 B |
+
+\*One cold-cache first history call after restart populated decoded compact
+metric records; subsequent calls were warm. Before the correction, the same
+live history call took ~1,572 ms and returned 9.14 MB; comparison took ~4,312 ms
+and returned 4.06 MB. Compact latest omits bulk decision diagnostics while
+preserving proposed/adjusted targets, simulation status and all metrics; default
+full latest/history contracts remain compatible. EXPLAIN QUERY PLAN confirms
+`ems_frames_device_time`, `ems_decisions_frame_strategy` and
+`ems_decisions_device_time` indexes are used; focused regression tests are in
+`tests/test_ems_phase31.py` and browser lifecycle/slow-response tests in
+`tests/test_ems_browser.py`.
+
+### Continuous live browser acceptance (5 minutes)
+
+Final acceptance ran `2026-12-16T19:20:07Z`–`19:25:21Z` (305.1 s) in headless
+Chromium against the deployed local viewer, with the workspace open,
+metric/strategy/range set to battery / Zero PCC / 15 min, zoomed and cursor
+active, scroll/focus positioned, and DOM/network/long-task observation active:
+
+| Metric | Result |
+|---|---:|
+| DOM samples | 3,526 |
+| Unexpected blank/loading samples | **0** |
+| Failure-state samples | 0 |
+| Chart cursor / zoom state missing samples | 0 / 0 |
+| Minimum sections / strategy rows / chart series / comparison rows | 5 / 5 / 4 / 20 |
+| Removed sections / strategy table / chart nodes | 0 / 0 / 0 |
+| Same section / table / chart / drawer node identity | true / true / true / true |
+| Chart updates (in-place path/data attribute mutations) | 285 |
+| Selections / scroll / focus preserved | true / true / true |
+| Latest requests (successful, overlaps) | 305 (0 failures, 0 overlaps) |
+| Status requests | 76 |
+| History requests (successful, overlaps) | 61 (0 failures, 0 overlaps) |
+| Comparison requests | 15 |
+| Browser page/console errors, failed requests | 0 / 0 |
+| Browser request median/p95/max | latest 58.0/93.4/230.8 ms; status 11.3/36.2/166.4 ms; history 18.2/32.5/53.1 ms; comparison 219.6/255.2/345.9 ms |
+
+Display-only extrema-preserving decimation was active and labelled in all
+samples; stored chart data was untouched. The persistent chart and all five
+sections stayed visible throughout; there were no transient structural
+removals. Long-task observation recorded 63 tasks (max 146 ms) during the
+observed run; a standalone 20 s baseline showed the production viewer itself
+also emits periodic long tasks (~3 per 20 s, max ~98 ms), while the open EMS
+workspace added roughly one long task per 20 s in that comparison.
+
+### EMS runner and production acquisition health
+
+The shadow runner stayed active during acceptance (`runner_running=true`,
+`runner_error=null`, session `6821a811-3fda-40e1-8688-a3e9da00ca06`):
+its session totals grew from 8 to 462 frames, 40 to 2,310 decisions and 24 to
+1,386 simulated decisions; validation remained degraded with zero constraint
+adjustments/rejections and no runner failure. Database counts grew accordingly
+(EMS frames 7,379 → 7,833; research sessions 7; annotation preserved).
+
+Production acquisition during the 5-minute window:
+
+| Device | Cycles success/total | Non-success | Overruns | Avg cycle | Block latency avg / max |
+|---|---:|---:|---:|---:|---:|
+| ARI | 312/314 | 2 (one isolated `dc_bus_voltage` remote-RTU response timeout 1.03 s, then one quarantined recovery cycle) | 1 | 0.391 s | 89.7 / 1,030.2 ms |
+| Labor | 287/287 | 0 | 12 | 0.627 s | 176.7 / 3,412.1 ms |
+
+The single ARI timeout/quarantine pattern also appeared earlier in the day
+(17:00, 17:39, 19:00) unrelated to EMS evaluation; acquisition recovered on the
+next cycle and the conservative quarantine/no-retry safeguards behaved as
+designed. Both production workers stayed active, latest frames were fresh for
+both devices at acceptance end, and the service journal showed no EMS errors or
+prune failures. Private acceptance JSON and theme screenshots remain outside
+Git at `/tmp/opencode/phase31-live-acceptance.json` and
+`/tmp/opencode/phase31-live-ems-{dark,light,instrument}.png`.

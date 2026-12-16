@@ -348,28 +348,79 @@ gateway allowlists or production schema.
 The viewer exposes a hidden-by-default `EMS research` utility button and
 read-only drawer workspace only when `/api/v1/ems/status` reports enabled shadow
 research. It uses the existing ARI theme tokens (dark/light/instrument) and
-compact instrumentation layout. Sections show:
+compact instrumentation layout. The workspace DOM is mounted once per open and
+updated in place (stale-while-revalidate): periodic refreshes never clear or
+replace sections, tables, controls or the persistent SVG chart, preserving last
+valid data, scroll, focus, selected metric/strategy/range, chart zoom and chart
+cursor. Initial loading or component-level status text are used only while a
+component has no valid data; fetch failures retain the previous data and mark
+that component stale/temporarily unavailable. Device switching cancels
+in-flight device requests, advances a generation guard and clears the previous
+device's data before showing the newly selected device, so delayed old-device
+responses can never appear under a new device. Closing the drawer stops timers
+and aborts in-flight requests; the backend shadow runner is independent of the
+browser.
+
+Component refresh policies (no overlapping same-resource request; skipped timer
+ticks while a slow request is still in flight):
+
+| Component | Interval |
+|---|---:|
+| Latest electrical measurements and shadow decisions (`/latest?compact=1`) | ~1 s |
+| Research status / runner evidence (`/status`) | ~4 s |
+| Historical chart frames (`/history?...&compact=1`, incremental `after_frame_id`) | ~5 s |
+| ARI versus Labor descriptive comparison (`/comparison`) | ~20 s |
+| Capability/static device metadata | on demand/device change |
+
+Sections show:
 
 * Research status: selected inverter, SOFAR operating/storage mode when
-  available, execution mode, measurement validity, active strategies, decision
-  interval, last decision timestamp and availability limitations;
-* Electrical operating conditions: PCC L1/L2/L3, aggregate PCC, positive/
-  negative phase power, opposing power, phase spread, cancellation, battery
-  power, PV power, DC bus voltage;
-* Strategy comparison: each strategy's hypothetical Gdes/Blo/Bup, validity,
-  constraint status, reason and simulation status/limitations;
-* Historical analysis: metric/range/strategy selectors and SVG trend
+  available, execution mode, measurement validity, active strategies (readable
+  names such as `Autonomous reference`, `Zero PCC`, `Charge only`, `Fixed
+  battery power`, `Phase-aware analysis`), decision interval, concise UTC last
+  decision timestamp with precise UTC/local tooltip and availability
+  limitations;
+* Electrical operating conditions, grouped by physical boundary: PCC active
+  power L1/L2/L3 + aggregate and phase metrics, inverter AC terminals, storage/
+  PV/DC actual measurements, normalized units/signs and explicit actual versus
+  hypothetical separation;
+* Strategy comparison: compact human-readable strategy table with hypothetical
+  Gdes/Blo/Bup targets, readable validity/constraint/feasibility states
+  (`Limited validity`, `Analysis only`, `Not applicable`, `Feasibility
+  unknown`), simulated acceptance explicitly labelled `Simulated accepted` and
+  documented as synthetic only (not physical inverter acceptance or
+  authorization), with long reasons/limitations in expandable details;
+* Historical analysis: metric/range/strategy selectors and persistent SVG trend
   visualization for PCC phases/total, actual battery power + proposed bounds/
-  Gdes, proposed Gdes, phase cancellation and DC bus voltage, with gaps
-  preserved and unavailable series explicit;
-* ARI versus Labor descriptive comparison table with overlap/limitations and
-  consistent normalized signs/units.
+  Gdes, proposed Gdes, phase cancellation and DC bus voltage, with exact stored
+  points, preserved gaps, no interpolation/resampling, omitted dense point
+  markers, incremental updates, wheel zoom/double-click reset and a cursor
+  tooltip whose state survives refreshes. Existing SVG nodes and path `d`
+  attributes are updated in place. When a series is dense, rendering uses a
+  labelled display-only per-bucket min/max envelope that preserves global/
+  bucket extrema and gap breaks; stored points and API data are never altered
+  or averaged;
+* ARI versus Labor descriptive comparison table with overlap/limitations,
+  readable statuses and consistent normalized signs/units.
 
 The workspace has a prominent `Shadow mode — no physical control` badge, no
 physical control buttons/sliders and no write endpoints. GET-only routes:
 `/api/v1/ems/status`, `/api/v1/ems/devices/{id}/latest`, `/history`,
 `/annotations`, `/api/v1/ems/comparison`, `/api/v1/ems/events/{id}/analysis`.
-POST/PUT are not registered (405).
+POST/PUT are not registered (405). For bounded workspace traffic:
+
+* `/latest?compact=1` omits bulk `input_measurements`/diagnostic decision
+  payloads and returns only the frame fields and display/decision contract used
+  by the workspace; default `/latest` remains the full compatibility contract.
+* `/history?...&compact=1` returns `ems_history_compact_v1` frame/decision
+  chart points with exact metrics/targets, `after_frame_id` incremental
+  cursor, `limit_reached`/`last_frame_id`; default `/history` remains the full
+  compatibility contract. Decoded compact metric records are cached in process
+  memory by database path, frame identity/timestamp and noise threshold so
+  5 s history refreshes avoid repeatedly z85-decompressing every stored frame.
+* Comparison report aggregation reuses the same immutable frame-metric cache
+  and compact decision records; no production database migration or research
+  schema change is introduced.
 
 ## 14. Emonio independent-source boundary
 
@@ -412,6 +463,10 @@ that boundary.
 
 Browser verification is covered by `tests/test_ems_browser.py` (synthetic
 workspace screenshot outside Git at
-`/tmp/opencode/ems-workspace-synthetic.png`); regression coverage is in
-`tests/test_ems_core.py`, `tests/test_ems_runtime.py` and
-`tests/test_ems_browser.py`.
+`/tmp/opencode/ems-workspace-synthetic.png`), including continuous-refresh DOM
+mutation observation, delayed/out-of-order requests, temporary API failures
+with last-valid retention, device switching, range changes during refresh,
+zoom/cursor/selection/scroll stability, repeated close/reopen/timer cleanup and
+all three themes. Backend compact payloads/incremental queries/index plans are
+covered by `tests/test_ems_phase31.py`; core/runtime regressions remain in
+`tests/test_ems_core.py`, `tests/test_ems_runtime.py`.
