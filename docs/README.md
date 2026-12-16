@@ -29,6 +29,7 @@ and cleanup history remain available from Git tags/history (e.g. `v0.9.2`,
 | EMS research engine, shadow/replay/simulation and workspace | `src/ari_sofar/ems/*`, `config.ems.example.toml`, `web/frontend/js/ems.js`, `web/frontend/css/ems.css` | [ems](ems.md), [ems-architecture](ems-architecture.md), [web-api](web-api.md) | `test_ems_core.py`, `test_ems_runtime.py`, `test_ems_browser.py` |
 | Phase 4 physical control readiness and restricted command simulation | `src/ari_sofar/control/*`, read-only readiness workspace section | [physical-control-readiness](physical-control-readiness.md), [ems-architecture](ems-architecture.md), [passive-mode-registers](research/passive-mode-registers.md) | `test_control_phase4.py`, `test_ems_browser.py` |
 | Phase 4.1 live read-only control commissioning | `diagnostics.py` candidate8 control schedules, persisted readiness evidence | [phase4.1-live-control-commissioning](research/phase4.1-live-control-commissioning.md), [diagnostics-acquisition](diagnostics-acquisition.md), [physical-control-readiness](physical-control-readiness.md) | `test_control_phase41.py` |
+| Phase 5 restricted command transport and isolated bench | `src/ari_sofar/command/*`, guarded FC16/FC06 in `transport/modbus_rtu.py`, `ari-sofar-command-gateway` | [phase5-restricted-command-bench](research/phase5-restricted-command-bench.md), [passive-mode-registers](research/passive-mode-registers.md), [modbus-rtu](modbus-rtu.md) | `test_command_phase5.py`, `test_modbus_rtu.py`, `test_remote_rtu.py` |
 | Database schema/migrations/evidence export | `storage.py`, `migration_lock.py`, `evidence.py`, `evidence_export.py` | [database-migration](database-migration.md), [backup-recovery](backup-recovery.md), [configuration-evidence](configuration-evidence.md) | `test_storage.py`, `test_v092_database_migration.py`, `test_v092_backup_recovery.py`, `test_v092_measurement_integrity.py` |
 | Retention and device Pause/Resume | `retention.py`, `acquisition_control.py` | [retention](retention.md), [acquisition-control](acquisition-control.md) | `test_retention.py`, `test_acquisition_control.py` |
 | API, frontend history/workspace/themes | `web/application.py`, `routes.py`, `queries.py`, `frontend/` | [web-api](web-api.md), [history-display](history-display.md), [theme-system](theme-system.md), [design-compatibility](design-compatibility.md) | `test_web.py`, `test_history_layers_browser.py`, `test_workspace_browser.py`, `test_theme_browser.py`, `test_focus_mode_browser.py`, `test_performance_browser.py` |
@@ -42,6 +43,8 @@ and cleanup history remain available from Git tags/history (e.g. `v0.9.2`,
 .venv/bin/python -m pytest -q tests/test_ems_research.py tests/test_regulation_probe.py
 .venv/bin/python -m pytest -q tests/test_ems_core.py tests/test_ems_runtime.py tests/test_ems_browser.py
 .venv/bin/python -m pytest -q tests/test_control_phase4.py
+.venv/bin/python -m pytest -q tests/test_command_phase5.py
+.venv/bin/python -m pytest -q tests/test_modbus_rtu.py tests/test_remote_rtu.py
 .venv/bin/python -m pytest -q tests/test_modbus_rtu.py tests/test_remote_rtu.py
 .venv/bin/python -m pytest -q tests/test_acquisition.py tests/test_flexible_communication.py
 .venv/bin/python -m pytest -q tests/test_web.py tests/test_storage.py

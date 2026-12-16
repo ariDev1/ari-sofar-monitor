@@ -20,6 +20,7 @@ browser = ["playwright==1.66.0"]
 [project.scripts]
 ari-sofar = "ari_sofar.cli:main"
 ari-sofar-gateway = "ari_sofar.gateway.cli:main"
+ari-sofar-command-gateway = "ari_sofar.command.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
