@@ -144,11 +144,13 @@ def test_ems_workspace_visible_enabled_readonly_sections_and_chart(ems_service):
                         "ARI versus Labor"):
             page.get_by_text(heading, exact=False).first.wait_for(timeout=10000)
         workspace_text = drawer.inner_text()
-        assert "inverter_home" in workspace_text
+        assert "ARI synthetic" in workspace_text
         assert "self-use" not in workspace_text or True  # mode unavailable if state missing
-        assert "zero_pcc" in workspace_text
-        assert "phase_aware_research" in workspace_text
+        assert "Zero PCC" in workspace_text
+        assert "Autonomous reference" in workspace_text
+        assert "Phase-aware analysis" in workspace_text
         assert "Phase cancellation" in workspace_text
+        assert "Feasibility unknown" in workspace_text
         # No physical control buttons/sliders in the workspace.
         assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
         assert page.locator('[data-drawer="ems"] button').count() == 1  # header close only
@@ -157,11 +159,13 @@ def test_ems_workspace_visible_enabled_readonly_sections_and_chart(ems_service):
         # Strategy table has hypothetical targets and analysis-only status.
         table = page.locator("#ems-strategy-table")
         assert table.locator('tr[data-strategy="zero_pcc"]').count() == 1
+        assert table.locator('tr[data-strategy="zero_pcc"] td').first.get_attribute("title") == "zero_pcc"
         zero_text = table.locator('tr[data-strategy="zero_pcc"]').inner_text()
-        assert "accepted" in zero_text
+        assert "Accepted" in zero_text
+        assert "Simulated accepted" in zero_text
         assert table.locator('tr[data-strategy="observe_autonomous"]').inner_text()
         phase_text = table.locator('tr[data-strategy="phase_aware_research"]').inner_text()
-        assert "analysis_only" in phase_text
+        assert "Analysis only" in phase_text
         # History chart renders stored points and switches metric groups.
         page.locator("#ems-history-plot").wait_for(state="visible", timeout=10000)
         assert page.locator("#ems-history-plot circle").count() > 0
@@ -233,3 +237,458 @@ def test_ems_workspace_hidden_by_default_and_theme_compatible(ems_disabled_servi
             page.close()
             context.close()
         browser.close()
+
+
+FETCH_HARNESS = r"""
+(() => {
+  const state = {delayRules: [], failRules: [], logs: []};
+  window.__emsTest = state;
+  const originalFetch = window.fetch.bind(window);
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  function takeRule(list, url) {
+    for (let index = 0; index < list.length; index++) {
+      const rule = list[index];
+      if (!url.includes(rule.match)) continue;
+      const copy = {...rule};
+      if (rule.times == null || rule.times <= 1) list.splice(index, 1);
+      else rule.times -= 1;
+      return copy;
+    }
+    return null;
+  }
+  window.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    const entry = {
+      url, method: init.method || "GET", start: performance.now(), end: null,
+      headersAt: null, status: null, error: null, aborted: false,
+      delayed: false, failed: false,
+    };
+    state.logs.push(entry);
+    const signal = init.signal;
+    if (signal) {
+      if (signal.aborted) entry.aborted = true;
+      else signal.addEventListener("abort", () => { entry.aborted = true; }, {once: true});
+    }
+    let rule = null;
+    if (url.includes("/api/v1/ems/")) {
+      rule = takeRule(state.failRules, url) || takeRule(state.delayRules, url);
+      if (rule) {
+        entry.delayed = Boolean(rule.delayMs);
+        entry.failed = Boolean(rule.fail);
+        entry.ignoreAbort = Boolean(rule.ignoreAbort);
+      }
+    }
+    try {
+      if (rule?.fail) {
+        if (rule.delayMs) await sleep(rule.delayMs);
+        throw new TypeError("simulated EMS API failure");
+      }
+      const response = await originalFetch(input, init);
+      entry.headersAt = performance.now();
+      if (rule?.delayMs) await sleep(rule.delayMs);
+      if (signal?.aborted && !rule?.ignoreAbort) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      entry.end = performance.now();
+      entry.status = response.status;
+      return response;
+    } catch (error) {
+      entry.end = performance.now();
+      entry.error = error?.name || String(error);
+      throw error;
+    }
+  };
+})();
+"""
+
+OBSERVER_JS = r"""
+() => {
+  const host = document.getElementById("ems-body");
+  const obs = {
+    samples: [], removed: 0, removedSections: 0,
+    sectionNode: host.querySelector('[data-ems-section="status"]'),
+    tableNode: host.querySelector("#ems-strategy-table"),
+    chartNode: host.querySelector("#ems-history-plot"),
+    chartPathNode: host.querySelector("#ems-history-plot path.ems-series"),
+  };
+  window.__emsObs = obs;
+  const sample = () => {
+    const sections = host.querySelectorAll(".ems-section").length;
+    const rows = host.querySelectorAll("#ems-strategy-body tr[data-strategy]").length;
+    const paths = host.querySelectorAll("#ems-history-plot path.ems-series").length;
+    const comparisonRows = host.querySelectorAll("#ems-comparison-body tr[data-metric]").length;
+    const loading = host.innerText.includes("Loading research evidence");
+    obs.samples.push({t: performance.now(), sections, rows, paths, comparisonRows, loading});
+  };
+  obs.sample = sample;
+  obs.observer = new MutationObserver(mutations => {
+    for (const mutation of mutations) {
+      for (const node of mutation.removedNodes) {
+        if (node.nodeType !== 1) continue;
+        const matches = node.matches?.(".ems-section, #ems-strategy-table, #ems-history-plot");
+        const contains = node.querySelector?.(".ems-section, #ems-strategy-table, #ems-history-plot");
+        if (matches || contains) {
+          obs.removed += 1;
+          if (node.matches?.(".ems-section") || node.querySelector?.(".ems-section"))
+            obs.removedSections += 1;
+        }
+      }
+    }
+    sample();
+  });
+  obs.observer.observe(host, {childList: true, subtree: true, characterData: true});
+  obs.timer = setInterval(sample, 40);
+  sample();
+}
+"""
+
+
+def _new_harness_page(browser, service, *, viewport=None):
+    context = browser.new_context(viewport=viewport or {"width": 1440, "height": 820})
+    page = context.new_page()
+    page.add_init_script(FETCH_HARNESS)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("console", lambda message: errors.append(message.text)
+            if message.type == "error" else None)
+    _wait_view(page, service)
+    return context, page, errors
+
+
+def _open_populated_workspace(page, service):
+    page.locator("#ems-open").click()
+    drawer = page.locator('[data-drawer="ems"]')
+    drawer.wait_for(state="visible", timeout=10000)
+    page.locator("#ems-strategy-body tr[data-strategy=zero_pcc]").wait_for(
+        state="visible", timeout=10000)
+    page.locator("#ems-history-plot path.ems-series").first.wait_for(timeout=10000)
+    page.locator("#ems-comparison-body tr[data-metric]").first.wait_for(timeout=10000)
+    page.locator("#ems-body").get_by_text("Zero PCC", exact=True).first.wait_for(timeout=5000)
+    return drawer
+
+
+def _install_observer(page):
+    page.evaluate(OBSERVER_JS)
+
+
+def _observer_summary(page):
+    return page.evaluate("""() => {
+      const obs = window.__emsObs;
+      clearInterval(obs.timer);
+      obs.observer.disconnect();
+      const host = document.getElementById("ems-body");
+      return {
+        sample_count: obs.samples.length,
+        blank_samples: obs.samples.filter(s => s.sections < 5 || s.rows < 3 ||
+          s.paths < 1 || s.comparisonRows < 1 || s.loading).length,
+        min_sections: Math.min(...obs.samples.map(s => s.sections)),
+        min_rows: Math.min(...obs.samples.map(s => s.rows)),
+        min_paths: Math.min(...obs.samples.map(s => s.paths)),
+        min_comparison_rows: Math.min(...obs.samples.map(s => s.comparisonRows)),
+        loading_samples: obs.samples.filter(s => s.loading).length,
+        removed: obs.removed,
+        removed_sections: obs.removedSections,
+        same_section: obs.sectionNode === host.querySelector('[data-ems-section="status"]'),
+        same_table: obs.tableNode === host.querySelector("#ems-strategy-table"),
+        same_chart: obs.chartNode === host.querySelector("#ems-history-plot"),
+        same_chart_path: obs.chartPathNode ===
+          host.querySelector("#ems-history-plot path.ems-series"),
+      };
+    }""")
+
+
+def _ems_logs(page):
+    return page.evaluate("""() => (window.__emsTest?.logs || [])
+      .filter(entry => entry.url.includes('/api/v1/ems/'))
+      .map(entry => ({url: entry.url, start: entry.start, end: entry.end,
+        headers_at: entry.headersAt, status: entry.status, error: entry.error,
+        aborted: entry.aborted, delayed: entry.delayed, failed: entry.failed}))""")
+
+
+def _resource(entry):
+    url = entry["url"]
+    path = url.split("/api/v1/ems/", 1)[1].split("?", 1)[0]
+    if path.endswith("/latest"):
+        return "latest:" + path.split("/")[1]
+    if path.endswith("/history"):
+        return "history"
+    if path == "comparison":
+        return "comparison"
+    return path
+
+
+def _assert_no_overlaps(logs):
+    grouped = {}
+    for entry in logs:
+        if entry["aborted"]:
+            continue
+        grouped.setdefault(_resource(entry), []).append(entry)
+    for key, entries in grouped.items():
+        entries = sorted(entries, key=lambda item: item["start"])
+        for previous, current in zip(entries, entries[1:]):
+            if previous["end"] is None:
+                continue
+            assert current["start"] + 2 >= previous["end"], (
+                key, previous, current)
+
+
+def _configure_rules(page, *, delay=None, fail=None):
+    if delay:
+        page.evaluate("rule => window.__emsTest.delayRules.push(rule)", delay)
+    if fail:
+        page.evaluate("rule => window.__emsTest.failRules.push(rule)", fail)
+
+
+def test_ems_workspace_continuous_refresh_keeps_dom_visible_and_selections(ems_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        context, page, errors = _new_harness_page(
+            browser, ems_service, viewport={"width": 1440, "height": 760})
+        try:
+            drawer = _open_populated_workspace(page, ems_service)
+            # Preserve selections, scroll, zoom and cursor across live refreshes.
+            page.locator("#ems-history-metric").select_option("battery")
+            page.locator("#ems-history-strategy").select_option("fixed_battery_power")
+            page.evaluate("""() => {
+              const drawer = document.querySelector('[data-drawer="ems"]');
+              const svg = document.getElementById('ems-history-plot');
+              drawer.scrollTop = Math.max(0, svg.getBoundingClientRect().top -
+                drawer.getBoundingClientRect().top - 220);
+              window.__scrollBefore = drawer.scrollTop;
+            }""")
+            svg = page.locator("#ems-history-plot")
+            svg.scroll_into_view_if_needed()
+            page.evaluate("""() => {
+              const drawer = document.querySelector('[data-drawer="ems"]');
+              window.__scrollBefore = drawer.scrollTop;
+            }""")
+            box = svg.bounding_box()
+            page.mouse.move(box["x"] + box["width"] * 0.55,
+                            box["y"] + box["height"] * 0.45)
+            page.mouse.wheel(0, -240)
+            page.mouse.move(box["x"] + box["width"] * 0.6,
+                            box["y"] + box["height"] * 0.45)
+            page.wait_for_timeout(150)
+            assert page.locator("#ems-chart-cursor .ems-cursor-box").count() == 1
+            zoomed_path = page.locator("#ems-history-plot path.ems-series").first.get_attribute("d")
+            _install_observer(page)
+            page.wait_for_timeout(6500)
+            assert page.locator("#ems-history-metric").input_value() == "battery"
+            assert page.locator("#ems-history-strategy").input_value() == "fixed_battery_power"
+            assert page.locator("#ems-history-range").input_value() == "900"
+            assert page.locator("#ems-chart-cursor .ems-cursor-box").count() == 1
+            assert page.locator("#ems-history-plot path.ems-series").first.get_attribute("d") == zoomed_path
+            scroll_after = page.evaluate("""() => ({
+              before: window.__scrollBefore,
+              after: document.querySelector('[data-drawer="ems"]').scrollTop,
+            })""")
+            assert scroll_after["after"] == scroll_after["before"]
+            summary = _observer_summary(page)
+            assert summary["sample_count"] >= 20
+            assert summary["blank_samples"] == 0, summary
+            assert summary["loading_samples"] == 0, summary
+            assert summary["min_sections"] == 5, summary
+            assert summary["min_rows"] >= 3, summary
+            assert summary["removed"] == 0, summary
+            assert summary["removed_sections"] == 0, summary
+            assert summary["same_section"] and summary["same_table"] and summary["same_chart"]
+            assert summary["same_chart_path"]
+            logs = _ems_logs(page)
+            _assert_no_overlaps(logs)
+            latest = [item for item in logs if _resource(item) == "latest:inverter_home"]
+            history = [item for item in logs if _resource(item) == "history"]
+            status = [item for item in logs if _resource(item) == "status"]
+            assert len(latest) >= 5, len(latest)
+            assert len(history) >= 2, len(history)
+            assert len(status) >= 2, len(status)
+            assert page.locator("#footer-cycle").inner_text()
+            assert not errors, errors
+        finally:
+            page.close()
+            context.close()
+            browser.close()
+
+
+def test_ems_workspace_slow_out_of_order_errors_and_device_association(ems_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        context, page, errors = _new_harness_page(browser, ems_service)
+        try:
+            _open_populated_workspace(page, ems_service)
+            _install_observer(page)
+            # Delays exceed the 1 s latest and 5 s history refresh intervals.
+            _configure_rules(page, delay={"match": "/latest", "delayMs": 2300, "times": 1})
+            _configure_rules(page, delay={"match": "/history", "delayMs": 5400, "times": 1})
+            page.wait_for_function("""() => window.__emsTest.logs.some(entry =>
+              entry.url.includes('/latest') && entry.delayed)""", timeout=6000)
+            page.wait_for_function("""() => window.__emsTest.logs.some(entry =>
+              entry.url.includes('/history') && entry.delayed)""", timeout=10000)
+            page.wait_for_timeout(5800)
+            summary = _observer_summary(page)
+            assert summary["sample_count"] >= 20
+            assert summary["blank_samples"] == 0, summary
+            assert summary["loading_samples"] == 0, summary
+            assert summary["removed"] == 0, summary
+            logs = _ems_logs(page)
+            _assert_no_overlaps(logs)
+            assert any(item["delayed"] and "/latest" in item["url"] for item in logs)
+            assert any(item["delayed"] and "/history" in item["url"] for item in logs)
+            # A temporary failure retains the last valid populated data and
+            # recovers on the next scheduled refresh.
+            _configure_rules(page, fail={"match": "/latest", "fail": True, "times": 2,
+                                         "delayMs": 20})
+            page.get_by_text("Temporary API failure — showing last valid data", exact=False)\
+                .wait_for(timeout=5000)
+            assert page.locator("#ems-strategy-body tr[data-strategy=zero_pcc]").count() == 1
+            assert page.locator("#ems-history-plot path.ems-series").count() >= 1
+            page.get_by_text("Live · last measurement frame", exact=False)\
+                .wait_for(timeout=5000)
+            # Status failure also retains last valid status and marks staleness.
+            _configure_rules(page, fail={"match": "/status", "fail": True,
+                                         "times": 1, "delayMs": 20})
+            page.get_by_text("status refresh temporarily unavailable",
+                             exact=False).wait_for(timeout=7000)
+            assert page.locator("#ems-authority-note").inner_text().strip()
+            assert page.locator("#ems-strategy-body tr[data-strategy=zero_pcc]").count() == 1
+            page.wait_for_function("""() => !document.getElementById(
+              'ems-authority-note').innerText.includes(
+              'status refresh temporarily unavailable')""", timeout=7000)
+            assert "status refresh temporarily unavailable" not in \
+                page.locator("#ems-authority-note").inner_text()
+            # Delayed old-device response arrives after switching device and
+            # must never be shown under the new device.
+            _configure_rules(page, delay={
+                "match": "/devices/inverter_home/latest", "delayMs": 2600,
+                "times": 1, "ignoreAbort": True})
+            page.wait_for_function("""() => window.__emsTest.logs.some(entry =>
+              entry.url.includes('/inverter_home/latest') && entry.delayed &&
+              !entry.end)""", timeout=5000)
+            page.locator("#device-select").select_option(ems_service["lab"].id)
+            page.locator("#ems-body").get_by_text("Labor synthetic", exact=False)\
+                .first.wait_for(timeout=10000)
+            page.locator("#ems-strategy-body tr[data-strategy=zero_pcc]").wait_for(timeout=10000)
+            page.wait_for_timeout(3100)
+            selected = page.locator('[data-ems-field="selected_device"]').inner_text()
+            assert selected == "Labor synthetic"
+            assert "ARI synthetic" not in page.locator("#ems-body").inner_text()
+            assert page.locator("#ems-strategy-body tr[data-strategy=zero_pcc]").count() == 1
+            logs = _ems_logs(page)
+            _assert_no_overlaps(logs)
+            assert not errors, errors
+        finally:
+            page.close()
+            context.close()
+            browser.close()
+
+
+def test_ems_workspace_device_switches_range_pending_close_reopen_and_cleanup(ems_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        context, page, errors = _new_harness_page(browser, ems_service)
+        try:
+            _open_populated_workspace(page, ems_service)
+            page.locator("#ems-history-metric").select_option("battery")
+            page.locator("#ems-history-strategy").select_option("charge_only")
+            # Change range while a history request is in flight: no overlap,
+            # last valid points remain visible, final selection is honored.
+            _configure_rules(page, delay={"match": "/history", "delayMs": 1200, "times": 1})
+            page.locator("#ems-history-range").select_option("300")
+            page.wait_for_function("""() => window.__emsTest.logs.some(entry =>
+              entry.url.includes('/history') && entry.delayed && !entry.end)""",
+              timeout=4000)
+            page.locator("#ems-history-metric").select_option("gdes")
+            page.locator("#ems-history-range").select_option("900")
+            page.locator("#ems-history-plot path.ems-series").first.wait_for(
+                state="attached", timeout=8000)
+            page.wait_for_timeout(1800)
+            assert page.locator("#ems-history-metric").input_value() == "gdes"
+            assert page.locator("#ems-history-strategy").input_value() == "charge_only"
+            assert page.locator("#ems-history-range").input_value() == "900"
+            logs = _ems_logs(page)
+            _assert_no_overlaps(logs)
+            # History failure retains the last valid chart, then recovers.
+            _configure_rules(page, fail={"match": "/history", "fail": True,
+                                         "times": 1, "delayMs": 20})
+            page.locator("#ems-history-range").select_option("300")
+            page.get_by_text("Temporary API failure — showing last valid history",
+                             exact=False).wait_for(timeout=5000)
+            assert page.locator("#ems-history-plot path.ems-series").count() >= 1
+            page.locator("#ems-history-range").select_option("900")
+            page.get_by_text("Exact stored frames", exact=False).wait_for(timeout=5000)
+            # Repeated ARI/Labor switches keep device association correct.
+            for _round in range(2):
+                for device_id, label in ((ems_service["lab"].id, "Labor synthetic"),
+                                         (ems_service["home"].id, "ARI synthetic")):
+                    page.locator("#device-select").select_option(device_id)
+                    page.locator('[data-ems-field="selected_device"]').get_by_text(
+                        label, exact=True).wait_for(timeout=10000)
+                    page.locator("#ems-strategy-body tr[data-strategy=zero_pcc]").wait_for(
+                        timeout=10000)
+                    body = page.locator("#ems-body").inner_text()
+                    other = ("ARI synthetic" if label == "Labor synthetic"
+                             else "Labor synthetic")
+                    assert other not in body, (label, body[:300])
+            # Main viewer remains functional while drawer interactions occur.
+            page.locator("#ems-history-plot path.ems-series").first.wait_for(
+                state="attached", timeout=10000)
+            assert ems_service["home"].id in page.locator("#footer-cycle").inner_text() or \
+                "ARI synthetic" in page.locator("#footer-cycle").inner_text()
+            assert page.locator("#device-state").inner_text().strip()
+            assert page.locator("#sample-age").inner_text().strip() != ""
+            assert page.locator("#pv-measurements").inner_text().strip()
+            # An in-flight request is cancelled on close; no timer polls after
+            # the drawer is closed.
+            _configure_rules(page, delay={"match": "/latest", "delayMs": 2400,
+                                          "times": 1})
+            page.wait_for_function("""() => window.__emsTest.logs.some(entry =>
+              entry.url.includes('/latest') && entry.delayed && !entry.end)""",
+              timeout=5000)
+            page.locator('[data-drawer="ems"] [data-close]').click()
+            page.wait_for_timeout(300)
+            cancelled = page.evaluate("""() => window.__emsTest.logs.filter(entry =>
+              entry.url.includes('/latest') && entry.delayed)""")
+            assert cancelled and cancelled[-1]["aborted"] is True
+            baseline = len(_ems_logs(page))
+            page.wait_for_timeout(1600)
+            assert len(_ems_logs(page)) == baseline
+            # Comparison failure retains last valid rows and recovers on reopen.
+            _configure_rules(page, fail={"match": "/comparison", "fail": True,
+                                         "times": 1, "delayMs": 20})
+            page.locator("#ems-open").click()
+            page.get_by_text("Temporary API failure — showing last valid comparison",
+                             exact=False).wait_for(timeout=5000)
+            assert page.locator("#ems-comparison-body tr[data-metric]").count() > 1
+            page.locator('[data-drawer="ems"] [data-close]').click()
+            page.locator("#ems-open").click()
+            page.get_by_text("Descriptive comparison updated", exact=False)\
+                .wait_for(timeout=5000)
+            assert page.locator("#ems-history-metric").input_value() == "gdes"
+            assert page.locator("#ems-history-strategy").input_value() == "charge_only"
+            page.locator('[data-drawer="ems"] [data-close]').click()
+            # Repeated close/reopen keeps selections and does not leak timers.
+            for _ in range(3):
+                page.locator("#ems-open").click()
+                page.locator("#ems-strategy-body tr[data-strategy=zero_pcc]").wait_for(
+                    timeout=10000)
+                assert page.locator("#ems-history-metric").input_value() == "gdes"
+                assert page.locator("#ems-history-strategy").input_value() == "charge_only"
+                page.locator('[data-drawer="ems"] [data-close]').click()
+                page.wait_for_timeout(120)
+            reopen_mark = page.evaluate("performance.now()")
+            page.locator("#ems-open").click()
+            page.locator("#ems-strategy-body tr[data-strategy=zero_pcc]").wait_for(
+                timeout=10000)
+            page.wait_for_timeout(2600)
+            recent = [item for item in _ems_logs(page)
+                      if item["start"] >= reopen_mark and _resource(item).startswith("latest:")]
+            assert 2 <= len(recent) <= 4, len(recent)
+            _assert_no_overlaps(_ems_logs(page))
+            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
+            assert not errors, errors
+        finally:
+            page.close()
+            context.close()
+            browser.close()
