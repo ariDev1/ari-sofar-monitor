@@ -466,7 +466,7 @@ function positionTooltip(target) {
 
 function showOriginTooltip(target) {
   if (!target) return;
-  const text = target.title || target.dataset.tooltip || "";
+  const text = target.title || "";
   if (!text) return;
   const node = ensureTooltipNode();
   node.textContent = text.replace(/;\s+/g, "\n");

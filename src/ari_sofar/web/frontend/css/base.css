@@ -247,10 +247,6 @@ h2 { font-size: var(--text-title); font-weight: 700; letter-spacing: .02em; }
 .power-positive { color: var(--power-positive) !important; }
 .power-negative { color: var(--power-negative) !important; }
 .power-zero { color: var(--quantity-zero) !important; }
-/* Legacy sign classes now follow the approved active-power convention; new
-   code uses the explicit power-* classes. */
-.positive { color: var(--power-positive) !important; }
-.negative { color: var(--power-negative) !important; }
 .error { color: var(--danger) !important; }
 .muted { color: var(--muted) !important; }
 .derived { border-left: 2px solid var(--accent); padding-left: 4px; }

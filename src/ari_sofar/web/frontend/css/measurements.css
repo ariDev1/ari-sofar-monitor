@@ -16,7 +16,6 @@
 .ac-matrix { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-panel); background: var(--surface); }
 .ac-matrix > header { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 10px; border-bottom: 1px solid var(--border); background: var(--surface-2); border-radius: var(--radius-panel) var(--radius-panel) 0 0; }
 .ac-matrix h2 { font-size: var(--text-title); font-weight: 700; }
-.matrix-note { color: var(--muted); font: .52rem var(--mono); }
 .ac-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: var(--mono); font-size: var(--text-label); }
 .ac-table th, .ac-table td { padding: 1px 6px; border-bottom: 1px solid var(--row-divider); font-weight: 400; line-height: 1.25; }
 .ac-table thead th { padding-top: 3px; padding-bottom: 2px; color: var(--muted); font-size: var(--text-status-label); text-transform: uppercase; letter-spacing: .06em; }

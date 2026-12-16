@@ -9,7 +9,7 @@ import {FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
   isCalculatedHistoryChannel, isEstimatedHistoryChannel} from "./history-config.js";
 import {isPanelCollapsed, isPanelContentHidden, isPanelFocused,
   isPanelHiddenByFocus, onPanelExpanded, onFocusChange, setPanelSummary} from "./workspace.js";
-import {rollingTrend, stepPath, linePath, monotonePath} from "./trend.js";
+import {rollingTrend, stepPath, monotonePath} from "./trend.js";
 import {applyMeasurementIndicator, measurementIndicator,
   qualificationDescription} from "./measurement-presentation.js";
 

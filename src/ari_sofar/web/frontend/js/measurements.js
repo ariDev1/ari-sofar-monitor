@@ -37,7 +37,7 @@ const DC_METER_GROUPS = Object.freeze({
 const AC_PHASES = ["l1", "l2", "l3", "total"];
 const AC_MATRICES = [
   {
-    location: "inverter", title: "Inverter AC", note: "Origin and qualification indicators shown with each value",
+    location: "inverter", title: "Inverter AC",
     rows: [
       {label: "Voltage", channel: p => p === "total" ? null : `ac_voltage_${p}`},
       {label: "Current", channel: p => p === "total" ? null : `inverter_current_${p}`, meter: "unsigned", group: "inverter_current"},
@@ -63,7 +63,6 @@ const AC_MATRICES = [
   },
   {
     location: "pcc", title: "Grid (PCC)",
-    note: "Experimental voltage/PCC estimates require same-block evidence and a fresh grid-connected operating state at or before the cycle",
     rows: [
       {label: "Voltage (est.)", channel: p => p === "total" ? null :
         `pcc_voltage_estimated_${p}`, calc: true},
@@ -157,7 +156,6 @@ function setValue(element, m, channel) {
   if (powerClass) number.classList.add(powerClass);
   if (powerClass) element.dataset.sign = powerClass.replace("power-", "");
   else delete element.dataset.sign;
-  number.classList.remove("positive", "negative");
   const word = m?.capability_word;
   const diagnosticNote = diagnostic ?
     "; DIAGNOSTIC ONLY: mask-unsupported phase active power; arithmetic consistency only, not physically validated; excluded from production aggregates and energy" : "";
@@ -720,24 +718,12 @@ function bindAcVisibility() {
     if (!acPaused && !acSuppressed) scheduleAcAnimation();
   });
 }
-function renderAcWorkspace(snapshot, map, deviceId, stale = false, pccSource = null) {
+function renderAcWorkspace(snapshot, map, deviceId, stale = false) {
   if (!acBuilt || !document.getElementById("ac-matrices")?.childElementCount)
     buildAcWorkspace();
   bindAcVisibility();
   const section = document.querySelector(".ac-section");
   const badge = document.getElementById("ac-stale");
-  const pccNote = document.querySelector(
-    '.ac-matrix[data-location=pcc] .matrix-note');
-  if (pccNote) {
-    const label = pccSource?.label || "not identified";
-    pccNote.textContent = `PCC sample mode: ${label} · physical meter not inferred`;
-    pccNote.title = pccSource ?
-      `Inverter configuration, not physical presence or communication status · mode ${
-        pccSource.mode} · 0x${pccSource.register.toString(16).toUpperCase()} · ${
-        pccSource.observed_at} · CT ratio ${pccSource.ct_ratio ?? "not acquired"} · ${
-        pccSource.note}` :
-      "No stored PCC sample-mode observation; physical meter and measured PCC voltage remain unidentified (experimental voltage estimate requires same-block evidence and a fresh grid-connected operating state at or before the cycle)";
-  }
   if (!snapshot) {
     acPersistence.reset();
     for (const item of acCells) {
@@ -863,7 +849,7 @@ export function renderMeasurements(snapshot, device = null, status = null) {
   const stale = Boolean(status && status.fresh === false) ||
     Boolean(snapshot?.cycle?.communication_outcome &&
             snapshot.cycle.communication_outcome !== "success");
-  renderAcWorkspace(snapshot, map, deviceId, stale, device?.pcc_source || null);
+  renderAcWorkspace(snapshot, map, deviceId, stale);
   const pv = document.getElementById("pv-measurements");
   if (!pv.childElementCount) {
     for (const input of ["pv1", "pv2"]) {

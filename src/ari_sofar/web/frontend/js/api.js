@@ -39,8 +39,6 @@ export const sample = (id, measurementId, signal) => get(`${path(id)}/samples/${
 export const calculatedSample = (id, blockId, channel, signal) => get(
   `${path(id)}/calculated-samples/${blockId}?${new URLSearchParams({channel})}`, signal);
 export const cycle = (id, cycleId, signal) => get(`${path(id)}/cycles/${encodeURIComponent(cycleId)}`, signal);
-export const history = (id, channel, start, end, limit, cursor, signal) => get(
-  `${path(id)}/history?${new URLSearchParams({channel, start, end, limit, cursor})}`, signal);
 export const energy = (id, channel, start, end) => get(
   `${path(id)}/energy?${new URLSearchParams({channel, start, end})}`);
 export const series = (id, channel, start, end, limit = 1200, cursor = {}, signal) => get(
