@@ -13,6 +13,25 @@ from typing import Callable
 
 from .transport.errors import TransportError
 
+# Legacy configuration placeholders mean "no verified serial reference"; they
+# must never be compared as if they were an expected physical inverter serial.
+PLACEHOLDER_INVERTER_SERIALS = frozenset({"not verified", "not configured"})
+
+
+def normalized_inverter_serial_reference(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    if not cleaned or cleaned.casefold() in PLACEHOLDER_INVERTER_SERIALS:
+        return ""
+    return cleaned
+
+
+def configured_inverter_serial_reference(device) -> str:
+    return normalized_inverter_serial_reference(
+        getattr(device, "inverter_serial", ""))
+
+
 # Reviewed definitions already supported by auxiliary identity research.
 IDENTITY_REVIEWED_BLOCKS = (
     ("general_capability_mask", 0x0040, 4, "MASK64"),
@@ -78,7 +97,7 @@ def stored_inverter_serial(store, device_id: str) -> str | None:
         value = json.loads(row[0])
     except ValueError:
         return None
-    return value.strip() if isinstance(value, str) and value.strip() else None
+    return (normalized_inverter_serial_reference(value) or None)
 
 
 def verify_inverter_identity(device, read_block: Callable[[int, int], list[int]],
@@ -89,7 +108,7 @@ def verify_inverter_identity(device, read_block: Callable[[int, int], list[int]]
     using the same transport/scheduler path as acquisition. It must raise on
     communication failure.
     """
-    expected = (device.inverter_serial or "").strip() or \
+    expected = configured_inverter_serial_reference(device) or \
         (stored_inverter_serial(store, device.id) or "")
     expected_present = bool(expected)
     interface_id = interface_id or getattr(device, "active_interface", None)

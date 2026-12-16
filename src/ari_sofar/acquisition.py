@@ -19,6 +19,7 @@ from .decoder import DECODER_VERSION, decode_block
 from .devices import (active_communication_interface,
                       configured_interfaces, device_has_active_interface)
 from .identity import (IDENTITY_REVIEWED_BLOCKS, IdentityVerificationError,
+                       configured_inverter_serial_reference,
                        stored_inverter_serial, verify_inverter_identity)
 from .measurements import BlockResult
 from .scheduling import DcBusScheduler, StateScheduler
@@ -381,7 +382,7 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
 def _should_verify_identity(device, store=None) -> bool:
     if getattr(device, "identity_policy", "provisional") == "strict":
         return True
-    if (getattr(device, "inverter_serial", "") or "").strip():
+    if configured_inverter_serial_reference(device):
         return True
     if stored_inverter_serial(store, device.id):
         return True

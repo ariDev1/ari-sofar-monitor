@@ -557,3 +557,32 @@ def test_local_and_remote_rtu_do_not_import_pyserial():
     result = subprocess.run([sys.executable, "-c", code],
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("placeholder", ["Not verified", "Not configured", "not verified"])
+def test_legacy_placeholder_inverter_serial_is_unavailable_not_expected(tmp_path, placeholder):
+    device = _identity_device("provisional", placeholder)
+    transport = IdentityTransport("ACTUALSERIAL123")
+    status = verify_inverter_identity(
+        device, lambda address, count: transport.read_holding_registers(address, count))
+    assert status["state"] == "provisional"
+    assert status["verified"] is False
+    assert status["blocked"] is False
+    assert status["expected_reference_present"] is False
+    assert status["observed"]["serial_matches"] is None
+    # Legacy provisional acquisition proceeds; placeholder is not a mismatch.
+    store = Store(tmp_path / f"placeholder-{placeholder.replace(' ', '_')}.sqlite")
+    try:
+        control = AcquisitionControl(device.id)
+        transport = IdentityTransport("ACTUALSERIAL123")
+        assert run_worker(device, lambda _d: transport, BASE_CATALOGUE, store,
+                          cycles=1, control=control) == 1
+        assert store.db.execute(
+            "SELECT COUNT(*) FROM measurements").fetchone()[0] > 0
+        snapshot = control.snapshot()["identity_verification"]
+        assert snapshot["state"] == "provisional"
+        assert snapshot["blocked"] is False
+        assert not store.db.execute(
+            "SELECT 1 FROM blocks WHERE outcome='identity_mismatch' LIMIT 1").fetchone()
+    finally:
+        store.close()
