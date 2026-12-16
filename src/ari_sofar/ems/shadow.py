@@ -108,6 +108,7 @@ class ShadowRunner:
             raise ValueError(f"Device {device_id!r} is not enabled for EMS shadow mode")
         device = self.device_by_id[device_id]
         started = time.perf_counter()
+        started_clock = clock()
         frame = self.adapter.frame_for_device(
             device, now=now, extras=extras,
             validation_options=self.config.validation.validation_options())
@@ -116,7 +117,6 @@ class ShadowRunner:
             if not force and frame.cycle_id is not None and \
                     self.last_cycle_by_device.get(device_id) == frame.cycle_id:
                 self.summary["skipped_duplicate_cycle"] += 1
-                self.last_evaluate_monotonic[device_id] = check_time
                 return {"device_id": device_id, "skipped": True,
                         "reason": "cycle_already_evaluated",
                         "cycle_id": frame.cycle_id}
@@ -171,7 +171,10 @@ class ShadowRunner:
             self.summary["max_frame_computational_ms"] = max(
                 self.summary["max_frame_computational_ms"], computational_ms)
             self.last_cycle_by_device[device_id] = frame.cycle_id
-            self.last_evaluate_monotonic[device_id] = clock()
+            # Measure the decision interval from evaluation start rather than
+            # after persistence, so normal ~1 s acquisition cycles are not
+            # skipped simply because EMS write time is added to each interval.
+            self.last_evaluate_monotonic[device_id] = started_clock
             return {
                 "device_id": device_id, "skipped": False,
                 "session_id": self.session_id, "frame_id": frame_id,
