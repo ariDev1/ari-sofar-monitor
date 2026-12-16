@@ -12,10 +12,8 @@ import json
 import logging
 import sqlite3
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 from .measurements import BlockResult, DecodedMeasurement, iso
 from .migration_lock import MigrationLockError, migration_ownership

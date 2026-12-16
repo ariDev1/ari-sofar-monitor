@@ -16,14 +16,13 @@ from .acquisition_control import AcquisitionPaused
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import math
 import time
 import uuid
 
 from .acquisition import _serialized_channel
-from .auxiliary import (decode_auxiliary, load_auxiliary, mask_self_bits_set,
+from .auxiliary import (load_auxiliary, mask_self_bits_set,
                         mask_supports)
-from .auxiliary_probe import AUX_DECODER, auxiliary_read
+from .auxiliary_probe import auxiliary_read
 from .decoder import decode_words
 from .faults import (FAULT_MAP_FIRMWARE_APPLICABILITY, FAULT_MAP_SOURCE,
                      FAULT_MAP_VERSION, decode_fault_words)

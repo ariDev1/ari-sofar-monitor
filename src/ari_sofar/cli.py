@@ -9,10 +9,8 @@ import threading
 
 from . import __version__
 from .acquisition import run_worker, diagnostic_session
-from .catalogue import load_catalogue
 from .decoder import decode_block
-from .devices import (SUPPORTED_TRANSPORTS, get_device, load_settings,
-                      resolve_config_path)
+from .devices import get_device, load_settings, resolve_config_path
 from .observability import configure_logging, get_logger
 from .runtime import (load_device_catalogue as _runtime_load_catalogue,
                       transport_for_device as _runtime_transport)
@@ -150,11 +148,6 @@ def _print_cycle(device, catalogue, cycle_id, blocks, overrun, raw=False, **erro
             print(f"    raw @0x{block.address:04X}: {list(block.raw or ())}")
     for key, error in errors.items():
         print(f"{device.id}: {key.replace('_', ' ')}: {error}", file=sys.stderr)
-
-
-def _resolve_config_path(config_path, value):
-    """Resolve a configuration-owned path against the config file directory."""
-    return resolve_config_path(config_path, value)
 
 
 def _meter_registry_path(settings, args):
@@ -297,7 +290,7 @@ def _retention_command(settings, args):
 
 def _backup_command(args):
     import json
-    from .backup import BackupError, check_database, create_backup
+    from .backup import check_database, create_backup
     try:
         if args.command == "restore":
             from .backup import restore_backup

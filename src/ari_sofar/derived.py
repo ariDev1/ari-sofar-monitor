@@ -33,7 +33,7 @@ from ari_sofar.calculations import (CALCULATION_VERSION,
                                     non_active_power_var,
                                     phase_power_sum, positive_rms_values,
                                     pq_vector_magnitude, pv_interface_total_power,
-                                    signed_power_factor, integrate_signed_energy,
+                                    signed_power_factor,
                                     total_power_difference, valid_rms_values)
 
 PHASES = ("l1", "l2", "l3")

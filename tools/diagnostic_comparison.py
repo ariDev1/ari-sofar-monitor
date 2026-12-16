@@ -27,7 +27,7 @@ Examples::
 """
 import argparse
 from bisect import bisect_left
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import math
 from pathlib import Path

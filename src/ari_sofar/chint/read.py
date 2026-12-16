@@ -88,23 +88,6 @@ class MeterReadQueries:
               ORDER BY o.register_id""", (meter_id,)).fetchall()
         return [self._observation(row) for row in rows]
 
-    def latest_session_observations(self, meter_id: str):
-        with self.connect() as db:
-            if db is None:
-                return [], None
-            session = db.execute("""SELECT session_id FROM capture_sessions
-                WHERE meter_id=? ORDER BY started_at DESC, session_id LIMIT 1""",
-                (meter_id,)).fetchone()
-            if session is None:
-                return [], None
-            rows = db.execute("""SELECT o.*, e.outcome AS exchange_outcome,
-                 e.duplicate, s.source_label, s.mode
-                 FROM observations o JOIN exchanges e ON e.exchange_id=o.exchange_id
-                 JOIN capture_sessions s ON s.session_id=o.session_id
-                 WHERE o.session_id=? ORDER BY o.observation_id""",
-                (session["session_id"],)).fetchall()
-        return [self._observation(row) for row in rows], session["session_id"]
-
     def latest(self, meter_id: str, catalogue: MeterCatalogue):
         observations = self.latest_observations(meter_id)
         session_rows = self.sessions(meter_id, 1)

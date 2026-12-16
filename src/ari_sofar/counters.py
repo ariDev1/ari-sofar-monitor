@@ -93,16 +93,6 @@ def _parse(value):
     return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
 
 
-def _state_fields() -> dict[str, Any]:
-    return {
-        "daily_boundary_basis": DAILY_BOUNDARY_BASIS,
-        "daily_boundary_status": DAILY_BOUNDARY_STATUS,
-        "confirmed_inverter_local_reset_boundary": False,
-        "reset_timezone_status": RESET_TIMEZONE_STATUS,
-        "reset_timezone_note": RESET_TIMEZONE_NOTE,
-    }
-
-
 def compare_counter_endpoints(*, earlier_snapshot, later_snapshot, first, last):
     """Compare two stored counter endpoints without assuming continuity.
 

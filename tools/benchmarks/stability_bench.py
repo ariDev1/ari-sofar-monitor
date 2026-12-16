@@ -1,7 +1,6 @@
 """Isolated acquisition write/concurrency/failure benchmarks (no physical devices)."""
 import json, os, sqlite3, sys, threading, time
 from dataclasses import replace
-from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -9,7 +8,6 @@ sys.path.insert(0, str(ROOT / 'src'))
 from ari_sofar.acquisition import acquire_cycle, run_worker
 from ari_sofar.catalogue import load_catalogue
 from ari_sofar.devices import get_device, load_settings
-from ari_sofar.measurements import BlockResult
 from ari_sofar.storage import Store
 from ari_sofar.web.queries import EvidenceQueries
 

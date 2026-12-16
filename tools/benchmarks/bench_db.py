@@ -14,9 +14,7 @@ candidate must be measured on the identical dataset file (or identical copies).
 from __future__ import annotations
 
 import json
-import os
 import random
-import resource
 import sqlite3
 import statistics
 import sys

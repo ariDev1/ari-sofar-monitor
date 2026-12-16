@@ -6,7 +6,7 @@ one source by the other. Missing data remains missing; no physical energy
 discrepancy is inferred from unmatched coverage.
 """
 from bisect import bisect_left
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import json
 import math
 from pathlib import Path

@@ -9,7 +9,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
-import math
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -17,22 +16,14 @@ from typing import Any
 from ari_sofar.calculations import CALCULATION_VERSION, integrate_signed_energy
 from ari_sofar.capability import annotate_ac_measurements
 from ari_sofar.counters import COUNTER_FIELDS, interpret_counter_series
-from ari_sofar.derived import (
-    CALCULATED_HISTORY_PREFIXES, DIRECT_PCC_VOLTAGE_PATTERNS, PHASES,
-    PCC_OPERATING_STATE_MAX_AGE_SECONDS, UNVALIDATED_SOURCE_STATUSES,
-    _as_datetime, _calculation_entry, _pcc_direct_voltage_name,
-    _pcc_topology_withheld_detail, _pcc_withheld_entries,
-    _qualification_summary, _same_identity_with_cycle,
-    _same_recorded_sources, _source_entry, _source_qualification,
-    _usable_source, derived, is_calculated_channel,
-    operating_state_for_reference, pcc_topology_applicability)
+from ari_sofar.derived import derived, is_calculated_channel
 from ari_sofar.diagnostics import (BLOCK_INTERPRETATIONS, MASK_DEFINITIONS,
                                    PLAN_BY_NAME, interpret_battery_total_power,
                                    supported_block_runs)
 from ari_sofar.evidence import (
-    MEASUREMENT_COLUMNS, MEASUREMENT_KEYS, _block, _measurement,
+    MEASUREMENT_COLUMNS, _block, _measurement,
     _operating_state_at_or_before, calculation_inputs,
-    operating_state_at_or_before, operating_state_timeline)
+    operating_state_timeline)
 
 def _calculated_selection(name: str):
     block_name = "pv" if name == "pv_interface_combined_power" else "ac"
@@ -1054,10 +1045,6 @@ class EvidenceQueries:
         row = db.execute("""SELECT * FROM blocks WHERE device_id=? AND name=?
             ORDER BY block_id DESC LIMIT 1""", (device_id, name)).fetchone()
         return _block(row) if row is not None else None
-
-    def latest_internal_mask(self, device_id):
-        with self.connect() as db:
-            return self._latest_internal_mask(db, device_id)
 
     def latest_measurement(self, device_id, name):
         """Latest successful persisted observation, independent of the cycle."""

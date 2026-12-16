@@ -1,7 +1,6 @@
 """Versioned read-only HTTP API. No physical device commands are exposed."""
 import asyncio
 from datetime import datetime, timedelta, timezone
-import json
 import queue
 import threading
 

@@ -4,7 +4,6 @@ Raw frames and exchanges are persisted before the decoder runs. A capture can be
 a synthetic fixture or a replay of traffic obtained by an external passive tap;
 the source label is retained for every observation through its session.
 """
-from datetime import datetime, timezone
 import hashlib
 
 from .catalogue import MeterCatalogue

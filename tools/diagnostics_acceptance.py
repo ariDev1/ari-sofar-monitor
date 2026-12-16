@@ -16,7 +16,6 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
-import tempfile
 import time
 
 from ari_sofar.acquisition import BLOCKS, run_worker
