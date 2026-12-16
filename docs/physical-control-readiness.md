@@ -4,7 +4,8 @@ Status: 2026-12-16. Branch `research/external-energy-management`. Application
 version remains `0.9.2.1`; production database schema remains v9; EMS research
 schema remains v1. This phase implemented readiness, restricted command
 preparation, ownership/state-machine/watchdog/reconciliation/restoration/audit
-simulation and a read-only readiness view. **No physical Modbus write, Passive
+simulation and a read-only readiness view. Follow-up live read-only commissioning
+is recorded in [Phase 4.1 live control commissioning](research/phase4.1-live-control-commissioning.md). **No physical Modbus write, Passive
 Mode activation, inverter/battery/grid/firmware/allowlist change or production
 database migration was performed.**
 

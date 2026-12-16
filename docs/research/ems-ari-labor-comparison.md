@@ -88,3 +88,34 @@ established:
   battery bounds and hypothetical target agreement before designing any
   supervised physical-control experiment. See [ems.md](../ems.md) for commands
   and [ems-architecture.md](../ems-architecture.md) for safety gates.
+
+## Phase 4.1 live read-only evidence extension
+
+Status: 2026-12-16. The live Control Readiness workspace and reviewed read-only
+acquisition schedule add evidence that was previously stale or unavailable in
+production. The comparison remains descriptive; firmware, battery state,
+operating conditions and transport cadence confound any causal claim.
+
+| Dimension | ARI (`inverter_home`) | Labor (`inverter_lab`) | Interpretation |
+|---|---|---|---|
+| Identity / transport | `HYD 10KTL-3PH`, `V120005`, protocol `01.36`, remote RTU via gateway/tunnel | `HYD 8KTL-3PH`, `V112351`, protocol `01.08`, SOLARMAN v5 | Read-verified; firmware-specific semantics unverified |
+| Remote1 / Remote3 masks | `0x000FFFFFFFFF0FFF` / `0x000003FFFFFFFFFF` | identical | Fresh, self-bit valid, required targets supported; no difference |
+| Energy storage mode `0x1110` | `0` self-use | `0` self-use | Fresh; both autonomous |
+| Passive timeout/action `0x1184/2` | `0 s` / `0` force standby | identical | Both disabled/inert; physical behavior unverified |
+| Gdes / Blo / Bup `0x1187/6` | `0 / 0 / 0 W` raw `[0,0]` ×3 | identical | Fresh; zero not physical control proof |
+| Configured battery limits `0x104B/2` | `35 A / 35 A` | `14 A / 14 A` | Confirmed difference; inverter-held config, not BMS permission |
+| Pack current limits `0x0644/2` | `2.66 A` charge / `13.33 A` discharge | `13.33 A / 13.33 A` | Confirmed live difference; constant over observed power/SOC/temp variation; BMS authority unresolved |
+| BMS alarm words `0x9016/2` | raw `[4096,0]`, bit 28 set (persistent) | raw `[0,0]` | Raw difference; bit meanings unpublished, zero not alarm-free |
+| BMS protection words `0x9014/0x9015` | `0 / 0` | `0 / 0` | Raw zero; not confirmed clear without bit semantics |
+| BMS realtime `0x900E/8` | voltage ~53.6–53.8 V, current variable negative/positive, capacity 50, SOC 51 % | voltage ~52.5 V, current variable, capacity 945, SOC 95 % | Separate unverified source; boundary/scale/sign unresolved; not merged with inverter battery telemetry |
+| Fault words supported ranges | 24/30 words zero, 6 mask-unsupported | same | Incomplete coverage, never confirmed fault-free; firmware map applicability unverified |
+| Inverter operating state `0x0404` | `2` on-grid | `2` on-grid | Fresh when acquired; provisional code interpretation |
+| DC bus `0x06CC` | ~666–674 V during final acceptance | ~679–688 V | Descriptive difference; measurement boundary provisional; Labor freshness limited by adaptive outliers |
+| Battery SOC/temperature/power | SOC 44 %, 6 °C, power 0…+360 W (final acceptance; -130…+460 W in extended observation) | SOC 86 %, 22 °C, power 0…+110 W (final acceptance; extended included small discharge) | Different operating conditions; no causal inference |
+| Measurement freshness | Mostly control-fresh after per-device tuning; occasional trailing scheduling staleness | SOLARMAN throughput-limited; mode/limits sometimes and fault/BMS/DC-bus often older than control max ages | Explicit readiness limitations; safety deadlines not relaxed |
+
+New evidence did not establish a causal explanation for the installations'
+different energy-management behavior. It established that external-control
+configuration/masks and autonomous mode are currently identical, configured
+battery limits differ, pack current-limit values differ while remaining
+constant under observed conditions, and BMS/limit semantics remain unresolved.
