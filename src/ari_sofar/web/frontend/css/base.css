@@ -79,16 +79,13 @@
   --text-unit: 0.56rem;
   --text-status-label: 0.54rem;
   --text-status: 0.68rem;
-  --text-control: 0.62rem;
   --text-meta: 0.56rem;
   --letter-label: 0.08em;
   --weight-value: 700;
-  --weight-title: 700;
   --radius-panel: 3px;
   --radius-control: 2px;
   --panel-header-height: 29px;
   --row-height: 20px;
-  --panel-gap: 6px;
 }
 
 :root[data-theme="light"] {

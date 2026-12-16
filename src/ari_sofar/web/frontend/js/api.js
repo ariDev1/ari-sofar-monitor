@@ -61,15 +61,12 @@ export const meterHistory = (id, channel, start, end, limit = 600, cursor = null
   `${meterPath(id)}/history?${new URLSearchParams({
     channel, start, end, limit, ...(cursor ? {cursor} : {})})}`, signal);
 export const meterSessions = (id, limit = 20) => get(`${meterPath(id)}/sessions?limit=${limit}`);
-export const meterSession = (id, sessionId) => get(
-  `${meterPath(id)}/sessions/${encodeURIComponent(sessionId)}`);
 export const meterFrames = (id, sessionId, limit = 200) => get(
   `${meterPath(id)}/frames?${new URLSearchParams({
     limit, ...(sessionId ? {session_id: sessionId} : {})})}`);
 export const meterExchanges = (id, sessionId, limit = 200) => get(
   `${meterPath(id)}/exchanges?${new URLSearchParams({
     limit, ...(sessionId ? {session_id: sessionId} : {})})}`);
-export const meterCatalogue = (id) => get(`${meterPath(id)}/catalogue`);
 export const extendedDiagnostics = (id, signal) => get(
   `/api/v1/devices/${encodeURIComponent(id)}/extended-diagnostics`, signal);
 export const meterComparison = (id, start, end, tolerance = 2) => get(

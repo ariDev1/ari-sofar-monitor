@@ -253,12 +253,6 @@ const ELIGIBILITY_TEXT = Object.freeze({
   display_only_not_calculation_eligible:
     "display-only geometric presentation; not a backend-calculated, exported or energy-eligible quantity",
 });
-export function eligibilityText(measurement) {
-  const eligibility = calculationEligibility(measurement);
-  if (!eligibility) return null;
-  return ELIGIBILITY_TEXT[eligibility] || eligibility;
-}
-
 export function qualificationDescription(measurement) {
   const kind = qualificationKind(measurement);
   if (!kind) return "";
@@ -438,11 +432,6 @@ export function applyMeasurementIndicator(host, measurement, options = {}) {
     }
   }
   return info;
-}
-
-export function appendIndicator(parent, measurement, options = {}) {
-  if (!parent) return null;
-  return applyMeasurementIndicator(parent, measurement, options);
 }
 
 let tooltipNode = null;

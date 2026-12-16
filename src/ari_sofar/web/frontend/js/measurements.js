@@ -248,11 +248,6 @@ export function setBitList(value, width = 32) {
     if ((Number(value) >> bit) & 1) bits.push(bit);
   return bits;
 }
-function observationText(observation, {empty = "Not acquired"} = {}) {
-  if (!observation) return empty;
-  return `${observation.value}${displayUnit(observation.unit) ? ` ${displayUnit(observation.unit)}` : ""}${
-    observation.stale ? " · older observation" : ""}`;
-}
 function provenance(observation) {
   if (!observation) return "";
   return `${observation.observed_at} · ${hexWord(observation.register)} · ${

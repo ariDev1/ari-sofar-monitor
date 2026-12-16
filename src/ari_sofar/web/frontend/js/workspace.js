@@ -61,9 +61,6 @@ export function isPanelCollapsed(id) {
 export function isFocusMode() {
   return focusedPanel !== null;
 }
-export function focusedPanelId() {
-  return focusedPanel;
-}
 export function isPanelFocused(id) {
   return focusedPanel === id;
 }

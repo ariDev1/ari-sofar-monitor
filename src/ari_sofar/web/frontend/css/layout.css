@@ -205,8 +205,7 @@
 [data-workspace-panel][data-collapsed="true"] { padding-top: 2px !important; padding-bottom: 2px !important; }
 [data-workspace-panel][data-collapsed="true"] > .panel-header { margin: 0 !important; border-radius: var(--radius-panel); }
 [data-workspace-panel][data-collapsed="true"] > .panel-header { border-bottom: 0; margin-bottom: 0; }
-[data-workspace-panel][data-collapsed="true"] .matrix-note,
-[data-workspace-panel][data-collapsed="true"] .validation-note { display: none; }
+[data-workspace-panel][data-collapsed="true"] .matrix-note { display: none; }
 [data-workspace-panel="history"][data-collapsed="true"] { display: block; }
 [data-workspace-panel="history"][data-collapsed="true"] #history-mode { display: none; }
 .panel-collapse { flex: 0 0 auto; width: 18px; height: 18px; padding: 0; display: inline-flex; align-items: center; justify-content: center; background: var(--inset); border: 1px solid var(--border); color: var(--muted); cursor: pointer; }

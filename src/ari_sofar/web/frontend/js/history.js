@@ -634,9 +634,6 @@ function seriesGapSeconds(series) {
   }
   return Math.max(2, state.pollInterval * 2);
 }
-function counterGapSeconds() {
-  return seriesGapSeconds(state.series[0] || {});
-}
 function groupTitle() {
   if (isDiagnosticGroup(state.group)) return specFor()?.label || state.field;
   return `${fieldLabel(state.field)}(t) · ${

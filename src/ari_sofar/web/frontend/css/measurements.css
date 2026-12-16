@@ -85,15 +85,12 @@
 .measurement-row .label { color: var(--muted); font-size: var(--text-label); letter-spacing: var(--letter-label); white-space: nowrap; }
 .measurement-row strong { text-align: right; white-space: nowrap; font-family: var(--mono); font-size: var(--text-value); font-weight: var(--weight-value); font-variant-numeric: tabular-nums; }
 .measurement-row .unit { min-width: 19px; color: var(--muted); font-size: var(--text-unit); }
-.measurement-row .uncertainty { color: var(--warning); cursor: help; font-size: .56rem; }
-.measurement-row.location-heading { grid-column: 1 / -1; min-height: 17px; color: var(--accent); border: 0; font-size: .55rem; font-weight: 800; letter-spacing: .08em; }
 .derived-values { display: grid; grid-template-columns: repeat(2, 1fr); gap: 2px 6px; padding: 5px 8px; border-top: 1px solid var(--border); font: .58rem var(--mono); }
 .derived-values > span { color: var(--muted); display: flex; justify-content: space-between; }
 .derived-values strong { color: var(--accent); }
 .dc-panel { padding-bottom: 4px; }
 .dc-panel .section-title { display: flex; justify-content: space-between; align-items: center; margin: 0; padding: 5px 10px; border-bottom: 1px solid var(--border); background: var(--surface-2); border-radius: var(--radius-panel) var(--radius-panel) 0 0; }
 .dc-panel h2 { font-size: var(--text-title); font-weight: 700; }
-.validation-note { color: var(--warning); font-size: .59rem; }
 .dc-table { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px 12px; padding: 6px 10px; }
 .dc-table .phase-group .measurement-row, .dc-table .measurement-row { min-height: 22px; }
 #pv-measurements > .measurement-row { grid-column: 1 / -1; margin-top: 4px; padding-top: 3px; border-top: 1px solid var(--border); }
