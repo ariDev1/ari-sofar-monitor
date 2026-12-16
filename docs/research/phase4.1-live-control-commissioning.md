@@ -534,7 +534,12 @@ technical support:
 
 ## 20. Git commits and remote synchronization
 
-Code commits: `d9e5edb` (reviewed read-only control-readiness acquisition schedule) and `c9b2be5` (live persisted readiness evidence and workspace). Documentation/report commit follows on the same branch and is pushed to `origin/research/external-energy-management`.
+* `d9e5edb` — Add reviewed read-only control-readiness acquisition schedule
+* `c9b2be5` — Surface live control-readiness evidence and freshness in workspace
+* `64d0dff` — Document Phase 4.1 live read-only control commissioning
+* A final synchronization commit updates this Git section; all commits are pushed
+  to `origin/research/external-energy-management`. No merge into main, release
+  tag, version change or history rewrite was performed.
 
 ## 21. Exact remaining physical control blockers
 
