@@ -1053,11 +1053,6 @@ class EvidenceQueries:
         with self.connect() as db:
             return self._latest_measurement(db, device_id, name)
 
-    def latest_block(self, device_id, name):
-        """Latest request outcome for one internal block, including failures."""
-        with self.connect() as db:
-            return self._latest_block(db, device_id, name)
-
     def latest_internal(self, device_id):
         """One read-only connection for the four infrequent internal lookups.
 

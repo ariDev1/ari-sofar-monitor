@@ -8,7 +8,6 @@ value is presented as unresolved rather than as an implausible percentage.
 No device is contacted and the operational database is not used.
 """
 import asyncio
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import threading
 

@@ -23,7 +23,6 @@ CALCULATED_COLUMNS = ("device_id", "cycle_id", "block_id", "response_received_at
                       "source_location", "assumption", "source_qualified",
                       "calculation_eligibility", "calculation_version",
                       "sources_json", "source_qualifications_json", "derivation_json")
-CALCULATED_SCALAR_COLUMNS = CALCULATED_COLUMNS[:19]
 
 
 def export_lines(db, device_id, layer="decoded", format_="csv", start=None, end=None):

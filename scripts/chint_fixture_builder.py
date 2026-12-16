@@ -31,10 +31,6 @@ def f32_nan() -> tuple[int, int]:
     return 0x7FC0, 0x0000
 
 
-def u16(value: int) -> tuple[int, int]:
-    return (value,)
-
-
 def request(start: int, count: int) -> bytes:
     return bytes([SLAVE, 3]) + start.to_bytes(2, "big") + count.to_bytes(2, "big") + \
         crc_bytes(bytes([SLAVE, 3]) + start.to_bytes(2, "big") +

@@ -224,7 +224,7 @@ def _modbus_exception(exc):
     text = str(exc)
     lower = f"{name}: {text}".lower()
     known = {
-        "illegaladdress": 2, "illegaladdress": 2, "illegaldataaddress": 2,
+        "illegaladdress": 2, "illegaldataaddress": 2,
         "illegalfunction": 1, "illegaldataaccess": 2, "illegaldatavalue": 3,
         "slavedevicefailure": 4, "serverdevicefailure": 4,
         "gatewaypathunavailable": 10, "gatewaytargetfailed": 11,

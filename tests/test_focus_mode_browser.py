@@ -7,12 +7,10 @@ import asyncio
 from dataclasses import replace
 import json
 import threading
-import time
 
 import pytest
 from aiohttp import web
 
-from ari_sofar.acquisition import acquire_cycle
 from ari_sofar.catalogue import load_catalogue
 from ari_sofar.devices import get_device, load_settings, Settings
 from ari_sofar.storage import Store
@@ -20,8 +18,7 @@ from ari_sofar.web.application import create_app
 
 from test_workspace_browser import (PANELS, collapsed, open_viewer, toggle,
                                     workspace_service)  # noqa: F401
-from test_history_layers_browser import (ROOT, build_history_database,
-                                         history_service)  # noqa: F401
+from test_history_layers_browser import ROOT, history_service  # noqa: F401
 from test_acquisition_browser import acquisition_service  # noqa: F401
 
 

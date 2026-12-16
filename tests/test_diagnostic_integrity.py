@@ -3,7 +3,6 @@
 These tests use synthetic SQLite snapshots only; no device is contacted.
 """
 from datetime import datetime, timedelta, timezone
-import json
 
 import pytest
 

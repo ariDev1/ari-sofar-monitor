@@ -3,8 +3,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import time
 
-import pytest
-
 import ari_sofar.acquisition as acquisition
 from ari_sofar.acquisition import (acquire_cycle, next_electrical_deadline,
                                    run_worker)

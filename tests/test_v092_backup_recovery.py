@@ -8,7 +8,6 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from dataclasses import replace
 
 import pytest
 

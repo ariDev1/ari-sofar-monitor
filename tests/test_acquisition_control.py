@@ -1,8 +1,6 @@
 """Per-device pause/resume gate, persistence and request silence."""
-import json
 import threading
 import time
-from pathlib import Path
 
 import pytest
 

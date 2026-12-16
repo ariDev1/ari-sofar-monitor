@@ -158,18 +158,6 @@ def _usable_source(item):
             is_finite_number(item.get("value")))
 
 
-def _same_identity_with_cycle(items):
-    """Check device/cycle consistency without requiring a shared block time."""
-    if not items or any(item is None for item in items):
-        return False
-    for field in ("device_id", "cycle_id"):
-        values = [item.get(field) for item in items]
-        present = [value for value in values if value is not None]
-        if present and (len(present) != len(values) or len(set(present)) != 1):
-            return False
-    return True
-
-
 def _as_datetime(value):
     if isinstance(value, datetime):
         parsed = value

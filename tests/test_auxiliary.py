@@ -6,7 +6,6 @@ import asyncio
 import math
 import json
 from pathlib import Path
-import sqlite3
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -15,7 +14,7 @@ from ari_sofar.auxiliary import (
     compare_auxiliary, counter_increment, decode_auxiliary, load_auxiliary,
     mask_self_bits_set, mask_supports, power_control_bits)
 from ari_sofar.measurements import BlockResult
-from ari_sofar.auxiliary_probe import bounded_investigation, auxiliary_read
+from ari_sofar.auxiliary_probe import bounded_investigation
 from ari_sofar.acquisition import acquire_cycle
 from ari_sofar.catalogue import load_catalogue
 from ari_sofar.devices import get_device, load_settings

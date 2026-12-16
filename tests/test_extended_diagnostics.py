@@ -1,19 +1,16 @@
 """Synthetic-only tests for the v0.6.4 extended diagnostics layer."""
 from dataclasses import replace
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 
 import asyncio
 import sqlite3
 
-import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from ari_sofar.acquisition import BLOCKS, run_worker
-from ari_sofar.auxiliary import load_auxiliary
 from ari_sofar.catalogue import load_catalogue
-from ari_sofar.devices import Device, Settings, load_settings
+from ari_sofar.devices import Settings, load_settings
 from ari_sofar.diagnostics import (DiagnosticsJob, load_diagnostic_catalogue,
                                    interpret_battery_total_power,
                                    supported_block_runs)

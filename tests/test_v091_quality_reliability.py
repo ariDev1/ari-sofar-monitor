@@ -19,9 +19,8 @@ from ari_sofar.acquisition import acquire_cycle
 from ari_sofar.calculations import non_active_power_var
 from ari_sofar.catalogue import load_catalogue
 from ari_sofar.decoder import DECODER_VERSION
-from ari_sofar.devices import (Settings, get_device, load_settings,
-                               resolve_config_path)
-from ari_sofar.evidence_export import DECODED_COLUMNS, export_lines
+from ari_sofar.devices import Settings, get_device, load_settings
+from ari_sofar.evidence_export import DECODED_COLUMNS
 from ari_sofar.measurements import BlockResult
 from ari_sofar.storage import Store
 from ari_sofar.web.application import create_app
@@ -149,21 +148,6 @@ def test_device_metadata_and_diagnostics_paths_resolve_beside_config(tmp_path):
     device = get_device(settings, "inverter_home")
     assert device.metadata_catalogue == str(config_dir / "registers/meta.toml")
     assert device.diagnostics_catalogue == str(config_dir / "registers/diag.toml")
-
-
-def _device_block(extra=""):
-    return '''[[devices]]
-id = "bad"
-name = "Bad"
-logger_serial = 0
-transport = "solarman_v5"
-address = "SET_LOCALLY"
-port = 8899
-slave_id = 1
-poll_interval = 1.0
-enabled = false
-catalogue = "sofar_hyd_g3"
-''' + extra + "\n"
 
 
 @pytest.mark.parametrize("extra, phrase", [

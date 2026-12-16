@@ -6,8 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from ari_sofar.chint.comparison import COMPARISONS
-from ari_sofar.chint.demo import (HOME_VALUES, LAB_VALUES, build_demo,
-                                  build_inverter_database, build_meter_database)
+from ari_sofar.chint.demo import build_demo
 from ari_sofar.devices import load_settings
 
 ROOT = Path(__file__).parents[1]

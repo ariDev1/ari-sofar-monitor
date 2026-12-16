@@ -5,7 +5,6 @@ The tests verify presentation semantics and that existing calculation values
 and eligibility metadata remain numerically identical.
 """
 import json
-import math
 from pathlib import Path
 
 import pytest

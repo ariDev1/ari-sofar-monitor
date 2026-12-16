@@ -7,7 +7,6 @@ resizing, empty/unavailable states and existing narrow viewport coverage.
 """
 import json
 from pathlib import Path
-import time
 
 import pytest
 

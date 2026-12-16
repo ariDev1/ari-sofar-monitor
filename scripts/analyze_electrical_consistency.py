@@ -50,7 +50,6 @@ POWER_BINS = (
 )
 PHASE_POWER_NAMES = ("inverter_active_power_l1", "inverter_active_power_l2",
                      "inverter_active_power_l3")
-PHASE_ADDRESSES = dict(zip(PHASE_POWER_NAMES, (0x048F, 0x049A, 0x04A5)))
 MEASUREMENT_NAMES = (
     "inverter_active_power_total", *PHASE_POWER_NAMES,
     "pcc_active_power_total", "pcc_active_power_l1",
@@ -73,7 +72,6 @@ EXPECTED_BLOCKS = {"pv1_power": "pv", "pv2_power": "pv",
                    "battery1_power": "battery", "battery1_soc": "battery",
                    "inverter_operating_state": "state",
                    "dc_bus_voltage": "dc_bus_voltage"}
-AC_ONLY_NAMES = set(MEASUREMENT_NAMES) - set(EXPECTED_BLOCKS)
 COUNTER_NAMES = (
     "battery_charge_daily", "battery_discharge_daily",
     "battery_charge_total_lifetime", "battery_discharge_total_lifetime",

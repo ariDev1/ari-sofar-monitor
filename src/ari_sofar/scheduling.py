@@ -10,12 +10,6 @@ import time
 
 from .auxiliary import mask_self_bits_set, mask_supports
 
-STATES = ("disabled", "not_due", "due", "deferred_for_electrical_priority",
-          "requested", "communication_failed", "decode_failed",
-          "storage_failed", "acquired", "mask_declared_unsupported",
-          "capability_unknown")
-POLICIES = ("catalogue", "disabled", "every_cycle", "fixed_interval",
-            "adaptive")
 FALLBACK_LATENCY_S = 0.15
 LATENCY_HISTORY = 10
 LATENCY_WINDOW_S = 120.0

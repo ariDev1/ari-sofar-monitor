@@ -5,7 +5,6 @@ local temp/fake objects.
 """
 import importlib.util
 import json
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,7 +14,7 @@ from ari_sofar.auxiliary import load_auxiliary
 from ari_sofar.devices import get_device, load_settings
 from ari_sofar.measurements import BlockResult
 from ari_sofar.regulation_research import (
-    EXPLICIT_MASK_EXCEPTION_ADDRESSES, PLAN_NAMES, ProbeAllowlistTransport,
+    EXPLICIT_MASK_EXCEPTION_ADDRESSES, ProbeAllowlistTransport,
     authorized_request_pairs, load_research_catalogue, run_device_probe,
     validate_research_catalogue)
 from ari_sofar.storage import Store

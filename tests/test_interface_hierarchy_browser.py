@@ -1,7 +1,7 @@
 """Browser acceptance for the v0.7.3 presentation hierarchy."""
 import pytest
 
-from test_workspace_browser import (PANELS, collapsed, open_viewer, toggle,
+from test_workspace_browser import (PANELS, open_viewer, toggle,
                                     workspace_service)  # noqa: F401
 
 

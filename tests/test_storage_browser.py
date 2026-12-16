@@ -1,15 +1,12 @@
 """Browser acceptance for the Settings measurement-storage section."""
 import asyncio
 from dataclasses import replace
-from datetime import datetime, timezone
-from pathlib import Path
 import shutil
 import threading
 
 import pytest
 from aiohttp import web
 
-from ari_sofar.catalogue import load_catalogue
 from ari_sofar.devices import Settings
 from ari_sofar.web.application import create_app
 

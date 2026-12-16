@@ -1,7 +1,6 @@
 """Stored diagnostic history: field allowlist, provenance and no synthesis."""
 import asyncio
 from datetime import datetime, timedelta, timezone
-import json
 
 from aiohttp.test_utils import TestClient, TestServer
 

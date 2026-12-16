@@ -14,7 +14,6 @@ import pytest
 from ari_sofar.acquisition import acquire_cycle
 from ari_sofar.catalogue import load_catalogue
 from ari_sofar.counters import (DAILY_STATE, INCREMENT_STATE, RESET_STATE,
-                               compare_counter_endpoints,
                                interpret_counter_series)
 from ari_sofar.devices import Settings, get_device, load_settings
 from ari_sofar.measurements import BlockResult

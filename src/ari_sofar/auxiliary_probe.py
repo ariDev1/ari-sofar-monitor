@@ -63,7 +63,6 @@ PACK_READS = ("bms_pack_mask", "bms_served_pack", "bms_pack_remaining_ah",
 # The served-pack identifier is read before and after the pack values, so two
 # blocks with the same parameter id make a pack change visible. 0x9022 is a
 # reviewed read-only exception: the acquired BMS mask declares its bit clear.
-TOPOLOGY_READS = ("bms_online_groups",) + PACK_READS + ("bms_served_pack",)
 MASK_FOR = {
     "bms_manufacturer": "bms_system_mask",
     "bms_version": "bms_system_mask",

@@ -31,7 +31,6 @@ from .measurements import BlockResult
 DIAGNOSTIC_DECODER_VERSION = "ari-sofar-diagnostics/0.1.0"
 DIAGNOSTIC_CATALOGUE_ID = "sofar_g3_aux_122_research"
 DIAGNOSTIC_CATALOGUE_VERSION = "0.5.0-candidate6"
-DIAGNOSTIC_CATALOGUE = "registers/sofar_g3_aux_122_candidate6.toml"
 
 FALLBACK_LATENCY_S = 0.15
 LATENCY_WINDOW_S = 120.0

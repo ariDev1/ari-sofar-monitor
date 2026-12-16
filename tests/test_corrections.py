@@ -7,9 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import pytest
-
-from ari_sofar.acquisition import (ChannelLockError, _serialized_channel, acquire_cycle,
+from ari_sofar.acquisition import (_serialized_channel, acquire_cycle,
                                    diagnostic_read, run_worker)
 from ari_sofar.calculations import integrate_signed_energy
 from ari_sofar.catalogue import load_catalogue
