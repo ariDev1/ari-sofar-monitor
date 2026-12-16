@@ -2,7 +2,7 @@
 
 Python 3.12 package layers are device registry (`devices`), per-device catalogue and pure decoder, read-only transport, one authoritative worker engine, SQLite evidence store, separate calculations and CLI.
 
-## v0.6.4 extended digital acquisition (development)
+## v0.6.4 extended digital acquisition
 
 v0.6.4 adds an opt-in, disabled-by-default diagnostic layer on the same
 per-device worker. It uses the immutable
@@ -13,8 +13,10 @@ PCC context. One block is requested after a completed essential cycle; masks
 are acquired first, unsupported runs are skipped, and work is deferred rather
 than delaying essential acquisition. Raw words are committed before decoding.
 No schema migration is required: diagnostic snapshots reuse the auxiliary
-tables with `kind=diagnostics_<plan>`. The operational service remains on the
-v0.6.3 path until physical acceptance and release approval. Transport exposes only holding-register reads and disconnect; RTU can implement the same contract later.
+tables with `kind=diagnostics_<plan>`. The plans are opt-in and disabled by
+default; bounded physical acceptance is recorded in the
+[v0.6.4 physical acceptance record](v0.6.4-physical-acceptance-record.md).
+Transport exposes only holding-register reads and disconnect; RTU can implement the same contract later.
 
 ## v0.6.1 measurement visibility
 
@@ -34,7 +36,8 @@ passively observed Modbus RTU bytes only; there is no transmit method, no
 second master and no browser-triggered meter acquisition. A separate meter
 schema v1 SQLite database stores raw frames/exchanges before decoding and keeps
 secondary values, unvalidated primary candidates and calculated RMS S/PF/N in
-distinct layers. The operational inverter schema v8 is unchanged. Synthetic
+distinct layers. Schema v8 was the operational inverter schema at v0.6.0; the
+current release uses schema v9 (see the v0.9.2 migration section). Synthetic
 fixtures exercise F32 decoding, scaling once, CT/PT authority, signed P/Q, PF,
 frequency, energy counters, CRC/framing failures, exceptions, duplicates,
 timeouts and missing data. A read-only API and the existing drawer pattern

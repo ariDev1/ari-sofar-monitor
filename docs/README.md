@@ -21,6 +21,7 @@ their original Git release tags below and in Git history.
 - [v0.9.2 benchmark methodology](v0.9.2-benchmark-methodology.md) — datasets, isolation, iterations and reproducibility.
 - [v0.9.2 implementation report](v0.9.2-implementation-report.md) — finding closure matrix and release evidence.
 - [v0.9.2 acceptance review](v0.9.2-acceptance-review.md) — final acceptance evidence and verification results.
+- [Repository maintenance report](repository-maintenance.md) — v0.9.2 hygiene audit, cleanup rationale and before/after metrics.
 
 ## Measurement semantics, integrity and provenance
 
