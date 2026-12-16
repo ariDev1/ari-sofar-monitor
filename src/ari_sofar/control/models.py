@@ -50,6 +50,8 @@ EXECUTION_CLASSIFICATIONS = (
     "unit_simulation",
     "virtual_serial_bench",
     "isolated_hardware_bench",
+    "physical_inverter_preparation",
+    "physical_inverter_commissioning",
 )
 
 

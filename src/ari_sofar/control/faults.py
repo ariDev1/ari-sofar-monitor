@@ -9,6 +9,7 @@ from typing import Any, Mapping
 
 from ari_sofar.faults import FAULT_MAP_VERSION, FAULT_WORD_RANGES
 from ari_sofar.control.models import FreshnessEvaluation
+from ari_sofar.control.fault_coverage import build_fault_coverage_policy
 
 EXPECTED_FAULT_WORDS = sum(count for _address, count in FAULT_WORD_RANGES)
 BMS_COMM_FAULT_NUMBERS = frozenset({157, 158, 159, 160})
@@ -79,6 +80,9 @@ def classify_fault_status(frame, freshness: Mapping[str, FreshnessEvaluation]) -
         read_words = value.get("read_word_count")
         if isinstance(read_words, int):
             result["fault_words_read"] = read_words
+        result["fault_coverage_policy"] = build_fault_coverage_policy(
+            mask_evidence=value.get("mask_evidence"),
+            read_word_count=read_words)
         coverage = value.get("coverage_complete")
         if coverage is None:
             inactive = value.get("inactive_documented")
