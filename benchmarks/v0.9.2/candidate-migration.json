@@ -1,6 +1,6 @@
 {
   "10k-ram": {
-    "path": "/tmp/opencode/v092-bench-ram/db10k.sqlite",
+    "path": "<isolated-ram-benchmark-dir>/db10k.sqlite",
     "migration_ms": 555.5,
     "schema_version": 9,
     "sizes_before": {
@@ -33,7 +33,7 @@
     "check_ok": true
   },
   "10k-ssd": {
-    "path": "/home/rene1/ari-sofar-bench-v092-ssd/db10k.sqlite",
+    "path": "<isolated-ssd-benchmark-dir>/db10k.sqlite",
     "migration_ms": 770.1,
     "schema_version": 9,
     "sizes_before": {
@@ -66,7 +66,7 @@
     "check_ok": true
   },
   "100k-ssd": {
-    "path": "/home/rene1/ari-sofar-bench-v092-ssd/db100k.sqlite",
+    "path": "<isolated-ssd-benchmark-dir>/db100k.sqlite",
     "migration_ms": 8307.95,
     "schema_version": 9,
     "sizes_before": {
@@ -99,7 +99,7 @@
     "check_ok": true
   },
   "1m-ram": {
-    "path": "/tmp/opencode/v092-bench-ram/db1m.sqlite",
+    "path": "<isolated-ram-benchmark-dir>/db1m.sqlite",
     "migration_ms": 11886.75,
     "schema_version": 9,
     "sizes_before": {

@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.9.2 — Database Performance and Architectural Hardening
+- Add five measured additive schema-v9 indexes only (no evidence row rewrite):
+  `measurements_latest`, `blocks_calculated_series`,
+  `blocks_device_block_desc`, `cycles_started_at`,
+  `auxiliary_blocks_snapshot`; bounded indexed query plans remove
+  full-history scans for latest state/energy definitions, diagnostics,
+  calculated history, retention counts and auxiliary snapshot blocks.
+- Serialize Store initialization/migration with local thread + POSIX file
+  ownership, re-read schema version after ownership and inside `BEGIN
+  IMMEDIATE` migration transactions, roll back failed migrations to usable
+  schema v8, refuse newer schema versions, and verify before/after evidence
+  hashes, foreign keys, integrity and idempotent reopening.
+- Add `ari-sofar backup` (SQLite online backup API, explicit new destination,
+  private permissions, metadata/verification, atomic no-overwrite/cleanup),
+  `ari-sofar check-db` (quick/full integrity, schema/index and FK checks) and
+  `ari-sofar restore` (verified backup to a new destination only); document
+  sidecars, verification costs, offline rollback and production prerequisites.
+- Batch essentials acquisition persistence from 11 commits / 79 statements to
+  3 commits / 75 statements while preserving raw-before-decode durability:
+  cycle + raw response batch commits before decoding; decode outcomes/decoded
+  rows commit with per-block savepoints; completion commits separately.
+  SQLite WAL, foreign-key enforcement and default synchronous durability are
+  unchanged. Physical SSD median essentials write latency improved
+  ~10.65→6.25 ms; tmpfs index-maintenance cost is documented.
+- Add calculated-history block/time bounded reconstruction, catalogue-aware
+  stored block/source identity reconstruction with conservative withholding,
+  storage of per-sample capability qualification in historical `/energy`
+  (mask-unsupported samples excluded and coverage broken explicitly), and
+  compact opt-in calculated/live response contracts retaining exact sample
+  identity/qualification/provenance references while full evidence and exports
+  remain available.
+- Add backend-authoritative counter series interpretation and frontend
+  rendering (`daily_reset_boundary`, `observed_increment_semantics_unverified`,
+  `reset_or_rollover_unresolved`, `gap`, `invalid_observation`); UTC acquisition
+  dates are an explicit comparison basis, not confirmed physical inverter-local
+  reset boundaries, and the inverter reset timezone remains unresolved.
+- Preserve the frontend vector angle as explicitly display-only geometry
+  (`display_only: true`, `display_only_not_calculation_eligible`), absent from
+  backend derived/calculated exports; no signed reactive-power direction or
+  physical voltage-current angle interpretation was added and out-of-range
+  calculated PF `|PF|>1` remains preserved/unclamped rather than a validated
+  conventional PF.
+- Extract pure derivation/PCC domain (`ari_sofar.derived`), stored-row/state
+  interpretation (`ari_sofar.evidence`) and centralized capability authority
+  (`ari_sofar.capability`); remove the `cli`↔`web.application` import cycle via
+  neutral `ari_sofar.runtime`; decouple export from web queries.
+- Add centralized transport factory/registry (`solarman_v5` only; RTU/TCP
+  remain explicit unsupported errors with no serial implementation), verified
+  error taxonomy, narrowed confirmed-connection-lost short-circuit with
+  failed-block evidence, safe teardown disconnect, structured redacted logging,
+  and boundary type annotations.
+- Reduce nominal live history refresh to ≤4 s using incremental tails
+  (measured 4.000 s minimum interval, zero full-window refresh queries, zero
+  physical device requests); preserve pause/resume, pinned samples, focus mode,
+  device switching and export 24 h/4-concurrent/backpressure/cancellation
+  protections.
+- Final verification: **617 passed, 6 skipped, 0 failed** (browser acceptance
+  **178 passed, 6 skipped**, 33 new targeted cases); no new mandatory runtime
+  dependencies. Benchmark evidence and methodology (1M uses reduced density,
+  RAM-backed tmpfs and only three repeated observations) are in
+  `docs/v0.9.2-benchmark-methodology.md` and `benchmarks/v0.9.2/`.
+- Accepted deferrals: F-PERF-04 inherent aggregate cycle counts remain
+  index-range scans without stale caches; F-ARCH-04 external static type checker
+  deferred; F-ACQ-04 persisted clock-jump diagnostics deferred. Production
+  database migration/deployment is NOT part of this GitHub publication and
+  requires separate operator authorization; schema v9 migration duration/storage
+  depend on the actual database/disk/WAL behavior.
+
 ## 0.9.1 — Verified Quality and Reliability Improvements
 - Resolve configuration-owned relative paths (`database`, `catalogue`,
   `meter_database`, `meter_registry` and per-device metadata/diagnostics

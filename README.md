@@ -1,14 +1,48 @@
 # ARI SOFAR Monitor
 
-**Version 0.9.1 — Verified Quality and Reliability Improvements** is the
-published quality and reliability release. It resolves config-relative paths
-and legacy database conflicts, validates device configuration conservatively,
-centralizes measurement qualification metadata, bounds and offloads HTTP
-exports, fixes Raw Internal and stale-drawer behavior, clarifies acquisition
-versus chart controls and status vocabulary, and adds offline/browser
-regressions. No electrical formula, sign, unit, phase identity, raw evidence,
-schema v8, theme, acquisition cadence or retention rule changed, and no new
-mandatory runtime dependencies were added. See
+**Version 0.9.2 — Database Performance and Architectural Hardening** is the
+published release. It adds five measured additive schema-v9 indexes, bounded
+indexed query access and compact API projections, serialized evidence-preserving
+migration with backup/check/restore tooling, lower-write-amplification
+persistence while preserving raw-before-decode durability, backend-authoritative
+counter interpretation, stored per-sample historical energy eligibility,
+catalogue-aware historical calculation reconstruction with conservative
+withholding, a display-only vector angle, centralized transport construction
+(SOLARMAN v5 only; RTU/TCP remain unsupported) and structured redacted logging.
+No electrical formula, sign convention, unit, phase identity, raw evidence,
+export format/precision, theme, acquisition cadence or retention default
+changed, and no new mandatory runtime dependencies were added. Final
+verification: **617 passed, 6 skipped, 0 failed** (browser acceptance 178
+passed, 6 skipped; 33 new targeted cases). See
+[v0.9.2 performance and architecture](docs/v0.9.2-performance-architecture.md),
+[database migration](docs/v0.9.2-database-migration.md),
+[backup and recovery](docs/v0.9.2-backup-recovery.md),
+[benchmark methodology](docs/v0.9.2-benchmark-methodology.md),
+[implementation report](docs/v0.9.2-implementation-report.md) and
+[final acceptance review](docs/v0.9.2-acceptance-review.md).
+
+Important interpretation limits of this release: UTC counter date boundaries
+are an explicit comparison basis and are **not confirmed physical
+inverter-local reset boundaries** (the inverter reset timezone remains
+unresolved); out-of-range calculated power factors (`|PF| > 1`) are preserved
+unchanged with `outside_expected_range`, are **not silently clamped**, and are
+not presented as validated conventional power factors; batching preserves the
+raw-before-decode durability guarantee while the interval between receipt of an
+individual response and its durable commit may span the essential response
+collection batch; the million-cycle benchmark uses **reduced measurement
+density and RAM-backed (tmpfs) storage** and only **three repeated
+observations**; production migration duration and storage requirements depend
+on the actual database, filesystem and workload and must be measured during the
+separate operator-authorized deployment.
+
+The previous **v0.9.1 — Verified Quality and Reliability Improvements** release
+resolved config-relative paths and legacy database conflicts, validated device
+configuration conservatively, centralized measurement qualification metadata,
+bounded and offloaded HTTP exports, fixed Raw Internal and stale-drawer
+behavior, clarified acquisition versus chart controls and status vocabulary,
+and added offline/browser regressions. It changed no electrical formula, sign,
+unit, phase identity, raw evidence, schema, theme, acquisition cadence or
+retention rule and added no mandatory runtime dependency. See
 [v0.9.1 quality and reliability](docs/v0.9.1-quality-reliability.md) and the
 [v0.9.1 implementation report](docs/v0.9.1-implementation-report.md).
 
@@ -438,7 +472,7 @@ Relative paths in `config.toml` (`database`, `catalogue`, `meter_database`, `met
 
 Acquisition is read-only, uses only function code 03, and requests the three tested blocks serially per cycle. `--once` and `--cycles N` are bounded attempts and terminate even when connection establishment fails. `--raw` with `acquire` includes response words in terminal output. Each device resolves and validates its own catalogue; equal values on separate devices are not assumed to have equal semantics.
 
-The database schema is versioned. The published v0.9.1 operational schema is v8 (failure-marker block index); the v0.9.2 development candidate adds additive schema-v9 query indexes only (no evidence row rewrite) with serialized migration ownership and version re-check; schema v7 added auxiliary discovery/lifecycle state and schema v6 added auxiliary snapshots/raw blocks without rewriting schema-v5 electrical measurements. Earlier migrations preserve original words, signs and timestamps. Production migration is not authorized/automatic; back up valuable databases first (`ari-sofar backup`, `ari-sofar check-db`, `ari-sofar restore`) and see [configuration evidence](docs/configuration-evidence.md), [architecture](docs/architecture.md) and [v0.9.2 database migration](docs/v0.9.2-database-migration.md).
+The database schema is versioned. The published v0.9.2 operational schema is **v9** (additive query indexes only; no evidence row rewrite) with serialized migration ownership and version re-check; v0.9.1 used schema v8 (failure-marker block index), and earlier migrations added discovery/lifecycle state, auxiliary snapshots/raw blocks and provenance metadata without rewriting original evidence. Existing production deployments remain schema v8 until a separately authorized migration; older v0.9.1 binaries refuse schema v9 rather than downgrade, so migration requires a verified schema-v8 backup for rollback. Back up valuable databases first (`ari-sofar backup`, `ari-sofar check-db`, `ari-sofar restore`) and see [configuration evidence](docs/configuration-evidence.md), [architecture](docs/architecture.md) and [v0.9.2 database migration](docs/v0.9.2-database-migration.md). Production migration duration and storage requirements depend on the actual database/disk/WAL characteristics.
 
 The tracked laboratory fixture is a sanitized public test copy: its logger serial is replaced, while electrical register words and timestamps are retained. The unmodified original remains local under the ignored `.private-evidence/` directory. The original fixture was included in the already-published v0.1.0 commit; removing it from the current tree does not erase the old public Git object. Repository owners should treat that serial as previously exposed and rotate/assess it as appropriate. Git history is not rewritten automatically.
 
@@ -446,4 +480,4 @@ The tracked laboratory fixture is a sanitized public test copy: its logger seria
 
 See [AGENTS.md](AGENTS.md), [measurement integrity](docs/measurement-integrity.md), [architecture](docs/architecture.md), [register validation](docs/register-validation.md), [hardware evidence](docs/hardware-evidence.md), the [measurement-source architecture](docs/measurement-source-architecture.md), the [reactive power investigation](docs/reactive-power-investigation.md), [battery and BMS coverage](docs/battery-bms-coverage.md), [capability-mask semantics](docs/capability-mask-semantics.md), the [bounded acquisition plan](docs/acquisition-plan.md), the [CHINT communication research](docs/chint-communication-research.md), the [CHINT integration](docs/chint-integration.md), the [CHINT physical integration procedure](docs/chint-physical-integration.md), the [v0.6.0 offline acceptance record](docs/v0.6.0-offline-acceptance.md), the [v0.6.1 measurement-visibility acceptance record](docs/v0.6.1-ui-acceptance.md), the [v0.6.2 diagnostic phase-power policy](docs/v0.6.2-diagnostic-phase-power.md), the [v0.6.3 visual upgrade](docs/v0.6.3-visual-upgrade.md), the [v0.6.4 diagnostics acquisition design](docs/diagnostics-acquisition.md), the [v0.6.5 diagnostic integrity findings](docs/v0.6.5-diagnostic-integrity.md), the [v0.7.0 history and trend design](docs/v0.7.0-history-trends.md), the [v0.7.1 visualization and integrity findings](docs/v0.7.1-history-integrity.md),
 the [v0.7.2 collapsible workspace panels](docs/v0.7.2-workspace-panels.md), the [v0.7.3 interface hierarchy](docs/v0.7.3-interface-hierarchy.md), the [v0.7.4 Emonio visual alignment](docs/v0.7.4-emonio-visual-alignment.md), the [v0.7.5 measurement colour language](docs/v0.7.5-measurement-color-language.md), the [v0.7.6 rolling measurement retention](docs/v0.7.6-rolling-retention.md), the [v0.7.7 performance optimization](docs/v0.7.7-performance-optimization.md), the [v0.7.8 device acquisition control](docs/v0.7.8-device-acquisition-control.md), the [v0.7.8.1 acquisition-state UI correction](docs/v0.7.8.1-acquisition-state-ui-correction.md), the [v0.8.0 Focus Mode](docs/v0.8.0-focus-mode.md), the [v0.8.1 dynamic Focus Mode geometry](docs/v0.8.1-dynamic-focus-geometry.md), the [v0.8.2 measurement origin and quality indicators](docs/v0.8.2-measurement-origin-quality.md), the [v0.8.3.1 PCC reconstruction availability correction](docs/v0.8.3.1-pcc-reconstruction-availability.md),
-the [v0.8.3 experimental electrical reconstruction](docs/v0.8.3-experimental-electrical-reconstruction.md), the [v0.9.0 theme system](docs/v0.9.0-theme-system.md), the [v0.9.1 quality and reliability](docs/v0.9.1-quality-reliability.md), the [v0.6.4 physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and [procedure](docs/v0.6.4-physical-acceptance.md), the [operating-state acquisition investigation](docs/operating-state-acquisition.md), the [operational activation procedure](docs/operational-state-activation.md), the [adaptive scheduling design](docs/adaptive-acquisition-scheduling.md), the [internal DC bus research](docs/internal-dc-bus-research.md), the [DC bus integration design](docs/dc-bus-integration-design.md), the [measurement availability inventory](docs/measurement-availability-inventory.md), the [v0.5.0 acceptance procedure](docs/v0.5.0-acceptance.md), the [v0.5.0 browser acceptance](docs/v0.5.0-browser-acceptance.md), the [offline electrical consistency analysis](docs/electrical-consistency-analysis.md) and the optional, development-only [Emonio validation procedure](docs/emonia-validation.md). Register definitions marked candidate or provisional are not validated merely because reads succeeded.
+the [v0.8.3 experimental electrical reconstruction](docs/v0.8.3-experimental-electrical-reconstruction.md), the [v0.9.0 theme system](docs/v0.9.0-theme-system.md), the [v0.9.1 quality and reliability](docs/v0.9.1-quality-reliability.md), the [v0.9.2 performance and architecture](docs/v0.9.2-performance-architecture.md), the [v0.9.2 database migration](docs/v0.9.2-database-migration.md), the [v0.9.2 backup and recovery](docs/v0.9.2-backup-recovery.md), the [v0.9.2 benchmark methodology](docs/v0.9.2-benchmark-methodology.md), the [v0.9.2 implementation report](docs/v0.9.2-implementation-report.md), the [v0.9.2 final acceptance review](docs/v0.9.2-acceptance-review.md), the [v0.6.4 physical acceptance record](docs/v0.6.4-physical-acceptance-record.md) and [procedure](docs/v0.6.4-physical-acceptance.md), the [operating-state acquisition investigation](docs/operating-state-acquisition.md), the [operational activation procedure](docs/operational-state-activation.md), the [adaptive scheduling design](docs/adaptive-acquisition-scheduling.md), the [internal DC bus research](docs/internal-dc-bus-research.md), the [DC bus integration design](docs/dc-bus-integration-design.md), the [measurement availability inventory](docs/measurement-availability-inventory.md), the [v0.5.0 acceptance procedure](docs/v0.5.0-acceptance.md), the [v0.5.0 browser acceptance](docs/v0.5.0-browser-acceptance.md), the [offline electrical consistency analysis](docs/electrical-consistency-analysis.md) and the optional, development-only [Emonio validation procedure](docs/emonia-validation.md). Register definitions marked candidate or provisional are not validated merely because reads succeeded.

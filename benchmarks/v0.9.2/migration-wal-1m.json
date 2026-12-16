@@ -1,5 +1,5 @@
 {
-  "dataset": "1M reduced synthetic v8->v9, tmpfs /tmp/opencode/v092-wal",
+  "dataset": "1M reduced synthetic v8->v9, tmpfs <isolated-ram-migration-dir>",
   "cycles": 1000000,
   "measurements": 6623710,
   "blocks": 1219780,

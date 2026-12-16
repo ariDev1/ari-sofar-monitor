@@ -1,5 +1,5 @@
 {
-  "database": "/home/rene1/ari-sofar-bench-v092-ssd/db100k-v8.sqlite",
+  "database": "<isolated-ssd-benchmark-dir>/db100k-v8.sqlite",
   "device": "dev0",
   "note": "Fresh process + new read-only connection observation; OS page cache is warm and was not dropped. Not a cold-OS-cache claim.",
   "latest_internal": {

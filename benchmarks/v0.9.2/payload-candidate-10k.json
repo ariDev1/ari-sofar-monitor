@@ -1,5 +1,5 @@
 {
-  "database": "/tmp/opencode/v092-bench-ram/db10k.sqlite",
+  "database": "<isolated-ram-benchmark-dir>/db10k.sqlite",
   "device": "dev0",
   "live_latest_full": {
     "median_query_ms": 2.349,

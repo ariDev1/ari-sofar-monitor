@@ -1,15 +1,16 @@
 {
-  "candidate": {
+  "release": {
+    "release": "v0.9.2 \u2014 Database Performance and Architectural Hardening",
     "branch": "feature/v0.9.2-performance-architecture",
     "base_commit": "bc5c263b3a91534f2742aed698495fd107c04d1c",
     "implementation_commit": "597413a",
-    "candidate_docs_commit": "1ec4d49",
-    "application_version": "0.9.1",
+    "acceptance_commit": "97df855",
+    "application_version": "0.9.2",
     "schema_version": 9,
-    "target_release": "v0.9.2 (not published)"
+    "publication_status": "published with annotated tag v0.9.2"
   },
   "tests": {
-    "full_suite": "617 passed, 6 skipped, 0 failed in 541.90 s",
+    "final_release_full_suite": "617 passed, 6 skipped, 0 failed in 540.94 s",
     "browser": "184 collected: 178 passed, 6 skipped, 0 failed",
     "new_targeted_cases": 33
   },
@@ -2801,7 +2802,7 @@
   },
   "migration": {
     "10k-ram": {
-      "path": "/tmp/opencode/v092-bench-ram/db10k.sqlite",
+      "path": "<isolated-ram-benchmark-dir>/db10k.sqlite",
       "migration_ms": 555.5,
       "schema_version": 9,
       "sizes_before": {
@@ -2834,7 +2835,7 @@
       "check_ok": true
     },
     "10k-ssd": {
-      "path": "/home/rene1/ari-sofar-bench-v092-ssd/db10k.sqlite",
+      "path": "<isolated-ssd-benchmark-dir>/db10k.sqlite",
       "migration_ms": 770.1,
       "schema_version": 9,
       "sizes_before": {
@@ -2867,7 +2868,7 @@
       "check_ok": true
     },
     "100k-ssd": {
-      "path": "/home/rene1/ari-sofar-bench-v092-ssd/db100k.sqlite",
+      "path": "<isolated-ssd-benchmark-dir>/db100k.sqlite",
       "migration_ms": 8307.95,
       "schema_version": 9,
       "sizes_before": {
@@ -2900,7 +2901,7 @@
       "check_ok": true
     },
     "1m-ram": {
-      "path": "/tmp/opencode/v092-bench-ram/db1m.sqlite",
+      "path": "<isolated-ram-benchmark-dir>/db1m.sqlite",
       "migration_ms": 11886.75,
       "schema_version": 9,
       "sizes_before": {
@@ -2935,7 +2936,7 @@
   },
   "migration_wal": {
     "100k": {
-      "dataset": "100k full synthetic v8->v9, tmpfs /tmp/opencode/v092-wal",
+      "dataset": "100k full synthetic v8->v9, tmpfs <isolated-ram-migration-dir>",
       "cycles": 100000,
       "measurements": 4817236,
       "blocks": 301998,
@@ -2976,7 +2977,7 @@
       "schema_index_ok": true
     },
     "1m": {
-      "dataset": "1M reduced synthetic v8->v9, tmpfs /tmp/opencode/v092-wal",
+      "dataset": "1M reduced synthetic v8->v9, tmpfs <isolated-ram-migration-dir>",
       "cycles": 1000000,
       "measurements": 6623710,
       "blocks": 1219780,
@@ -3225,7 +3226,7 @@
     }
   },
   "payload": {
-    "database": "/tmp/opencode/v092-bench-ram/db10k.sqlite",
+    "database": "<isolated-ram-benchmark-dir>/db10k.sqlite",
     "device": "dev0",
     "live_latest_full": {
       "median_query_ms": 2.349,
@@ -3264,7 +3265,7 @@
   },
   "export": {
     "baseline-decoded": {
-      "database": "/tmp/opencode/v092-bench-ram/db10k.sqlite",
+      "database": "<isolated-ram-benchmark-dir>/db10k.sqlite",
       "device": "dev0",
       "export": {
         "status": 200,
@@ -3286,7 +3287,7 @@
       "peak_rss_kb": 106768
     },
     "candidate-decoded": {
-      "database": "/tmp/opencode/v092-bench-ram/db10k.sqlite",
+      "database": "<isolated-ram-benchmark-dir>/db10k.sqlite",
       "device": "dev0",
       "export": {
         "status": 200,
@@ -3308,7 +3309,7 @@
       "peak_rss_kb": 106244
     },
     "baseline-raw": {
-      "database": "/tmp/opencode/v092-bench-ram/db10k.sqlite",
+      "database": "<isolated-ram-benchmark-dir>/db10k.sqlite",
       "device": "dev0",
       "export": {
         "status": 200,
@@ -3330,7 +3331,7 @@
       "peak_rss_kb": 60160
     },
     "candidate-raw": {
-      "database": "/tmp/opencode/v092-bench-ram/db10k.sqlite",
+      "database": "<isolated-ram-benchmark-dir>/db10k.sqlite",
       "device": "dev0",
       "export": {
         "status": 200,
@@ -4104,7 +4105,7 @@
   },
   "coldstart": {
     "baseline": {
-      "database": "/home/rene1/ari-sofar-bench-v092-ssd/db100k-v8.sqlite",
+      "database": "<isolated-ssd-benchmark-dir>/db100k-v8.sqlite",
       "device": "dev0",
       "note": "Fresh process + new read-only connection observation; OS page cache is warm and was not dropped. Not a cold-OS-cache claim.",
       "latest_internal": {
@@ -4129,7 +4130,7 @@
       }
     },
     "candidate": {
-      "database": "/home/rene1/ari-sofar-bench-v092-ssd/db100k.sqlite",
+      "database": "<isolated-ssd-benchmark-dir>/db100k.sqlite",
       "device": "dev0",
       "note": "Fresh process + new read-only connection observation; OS page cache is warm and was not dropped. Not a cold-OS-cache claim.",
       "latest_internal": {

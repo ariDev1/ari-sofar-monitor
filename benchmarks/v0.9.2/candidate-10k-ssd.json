@@ -1,6 +1,6 @@
 {
   "dataset": {
-    "path": "/home/rene1/ari-sofar-bench-v092-ssd/db10k.sqlite",
+    "path": "<isolated-ssd-benchmark-dir>/db10k.sqlite",
     "cycles": 10000,
     "blocks": 30199,
     "measurements": 481722,

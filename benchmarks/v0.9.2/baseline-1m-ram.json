@@ -1,6 +1,6 @@
 {
   "dataset": {
-    "path": "/tmp/opencode/v092-bench-ram/db1m.sqlite",
+    "path": "<isolated-ram-benchmark-dir>/db1m.sqlite",
     "cycles": 1000000,
     "blocks": 1219780,
     "measurements": 6623710,

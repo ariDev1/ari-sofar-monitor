@@ -1,5 +1,5 @@
 {
-  "database": "/tmp/opencode/v092-bench-ram/db10k.sqlite",
+  "database": "<isolated-ram-benchmark-dir>/db10k.sqlite",
   "device": "dev0",
   "export": {
     "status": 200,
