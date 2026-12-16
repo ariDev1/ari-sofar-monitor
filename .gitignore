@@ -17,6 +17,11 @@ config.toml
 /exports/
 config.private.toml
 config.*.private.toml
+# Private local configuration backups (never commit actual backups)
+*.toml.bak
+*.toml.backup
+*.toml.orig
+config.toml.*.bak
 private/
 .private-evidence/
 *.private.jsonl
