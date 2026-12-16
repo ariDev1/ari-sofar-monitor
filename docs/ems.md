@@ -12,6 +12,7 @@ Related documents:
 * [external-energy-management research](research/external-energy-management.md)
 * [Passive Mode register research](research/passive-mode-registers.md)
 * [EMS architecture and future physical-control design](ems-architecture.md)
+* [Phase 3 live shadow commissioning](research/ems-live-commissioning.md)
 * [Measurement integrity](measurement-integrity.md) and
   [transport/gateway](remote-rs485-gateway.md) contracts.
 
@@ -236,7 +237,9 @@ the application refuses identical paths. Schema v1 tables:
   summary, computational timing, device/identity references;
 * `ems_frames` — source/cycle references, reference/generated timestamps,
   validation status and compact normalized measurement evidence JSON (enough to
-  reproduce decisions after production retention expiry);
+  reproduce decisions after production retention expiry). JSON columns at or
+  above 512 bytes are transparently stored as `z85:` base85-encoded
+  zlib-compressed payloads while older plain-JSON rows remain readable;
 * `ems_decisions` — frame/session/device/strategy IDs and versions, proposed,
   constraint-adjusted/effective targets, constraint result/feasibility, reason,
   limitations, input measurement references, diagnostic payload, computational
@@ -248,9 +251,14 @@ the application refuses identical paths. Schema v1 tables:
 
 There is no migration of the production measurement database (stays v9) and no
 copying of millions of raw production rows. Configurable `retention_hours`
-prunes expired EMS sessions (cascading to their frames/decisions/simulations)
-and expired annotations in bounded batches; latest production knowledge and
-measurement integrity are untouched.
+prunes expired unannotated EMS sessions (cascading to their frames/decisions/
+simulations) in bounded batches, while annotations and sessions with frames
+overlapping annotated experiment windows (or explicitly linked annotations) are
+preserved. The runtime prunes every 5 minutes and on startup. Latest production
+knowledge and measurement integrity are untouched. Phase 3 measured live
+compressed growth ~146 MB/h (~28 KB/frame for two devices); see the live
+commissioning report for 1 h/6 h/day/7-day/30-day estimates and the recommended
+24 h-or-shorter retention on this host.
 
 ## 11. ARI versus Labor comparison and event analysis
 
@@ -310,10 +318,14 @@ cp config.ems.example.toml config.ems.toml  # edit private paths as needed
 .venv/bin/python -m ari_sofar.cli --config config.toml ems status \
   --ems-config config.ems.toml
 
-# Add an event annotation for event-window analysis
+# Add a bounded event/transition annotation for event-window analysis.
+# Recommended labels: experiment_start, converter_on, converter_off,
+# experiment_end, operator_observation, config_change. Because end_at must be
+# later than start_at, a transition point can use a short transition window.
 .venv/bin/python -m ari_sofar.cli --config config.toml ems annotate \
   --ems-config config.ems.toml --device inverter_home --label converter_on \
-  --start 2026-12-16T00:02:00+00:00 --end 2026-12-16T00:04:00+00:00
+  --start 2026-12-16T00:02:00+00:00 --end 2026-12-16T00:02:02+00:00 \
+  --notes "Operator switched experimental converter on"
 ```
 
 Explicitly enabling shadow mode for a future operator-approved deployment

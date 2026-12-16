@@ -6,7 +6,9 @@ Passive Mode activation or browser control is implemented.** The production
 monitor remains a local, single-owner, read-only FC03 acquisition/query service
 with schema v9 and unchanged configuration/UI contracts. The implemented
 shadow/replay/simulator/research-DB/workspace details and commands are in
-[ems.md](ems.md); related evidence is in
+[ems.md](ems.md) and
+[Phase 3 live shadow commissioning](research/ems-live-commissioning.md);
+related evidence is in
 [external-energy-management](research/external-energy-management.md) and
 [passive-mode-registers](research/passive-mode-registers.md).
 
@@ -248,6 +250,50 @@ defense in depth; none of these may be deferred to UI-only checks:
 | 4 | Write-capable EMS prototype on isolated bench/simulated gateway; sign/scale/safety/fallback validation | Separate design/authorization; not part of current read-only gateway/protocol |
 | 5 | Supervised low-power controlled physical test with backup, rollback, independent watchdogs and evidence checklist | Requires explicit written operator authorization and all evidence gates |
 | 6 | Optional production EMS operation | Only after proven safety, reliability, wear and operational ownership model; monitor remains independent/read-only |
+
+## 7b. Phase 3 live commissioning findings (2026-12-16)
+
+The read-only shadow subsystem was commissioned live on the monitoring host
+with both operational installations (private ignored `config.ems.toml`,
+`serve --ems-config`, one monitoring acquisition worker per device, one EMS
+shadow runner, no gateway/tunnel restart and no allowlist change). Both ARI
+(`remote_rtu`) and Labor (`solarman_v5`) contributed valid measurement frames;
+five strategies produced hypothetical decisions for both with conservative
+500 W research limits and `fixed_battery_power` +100 W; simulations were
+explicitly synthetic-only; production acquisition success/latency remained
+consistent with the pre-EMS baseline. Full sanitized results are in
+[ems-live-commissioning](research/ems-live-commissioning.md).
+
+Key remaining physical-control prerequisites confirmed by live evidence:
+
+1. **Fresh dynamic BMS charge/discharge power limits** are not available in
+   the normalized frames (persisted diagnostic current limits A exist but are
+   stale; no verified W limit source). A freshness/cadence design and a
+   separately authorized reviewed acquisition plan (not a scan) are required.
+2. **Fresh fault/warning and operating-state gating**: fault indicators and
+   energy storage mode exist in auxiliary research/diagnostic evidence but are
+   stale relative to the 5 s electrical freshness bound; persisted diagnostic
+   fault words are mapped but stale snapshots must not be treated as confirmed
+   fault-free. Per-measurement age policy or authorized higher-cadence reviewed
+   acquisition is needed before gating writes.
+3. **Aligned DC bus/state timing** is sparse/asynchronous, especially Labor;
+   keep timestamps separate and plan optional reviewed acquisition alignment.
+4. **Independent PCC sign validation** remains pending; normalized SOFAR PCC
+   inversion is protocol/community-consistent and tested but not physically
+   validated with a reference instrument.
+5. **Labor inverter phase active power** remains capability-mask unsupported;
+   use PCC phase powers for phase-aware comparison and do not bypass mask policy.
+6. **Verified Passive Mode command semantics** (Gdes tracking/timing/accuracy,
+   Blo/Bup window/equal-bound behavior, timeout fallback, volatile vs EEPROM
+   write endurance, interaction with BMS/SOC/temp/grid/EPS) remain unverified.
+7. A **separate write-capable architecture** is still required before any active
+   control: authenticated restricted write protocol/gateway, explicit write
+   allowlist, command readback verification, watchdog/timeout fallback,
+   change-only write/wear protection, restoration of autonomous mode,
+   independent shutdown and supervised low-power bench/field commissioning.
+
+The live shadow subsystem remains read-only and can keep running while these
+prerequisites are addressed.
 
 ## 8. Failure and security invariants
 
