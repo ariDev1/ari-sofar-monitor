@@ -16,10 +16,11 @@ application version is in `pyproject.toml`; topic details are indexed in
 | Acquisition | `acquisition.py`, `acquisition_control.py`, `scheduling.py`, `identity.py` | Worker loop, raw-before-decode batch commit, pause/resume persistence, adaptive optional requests, reviewed identity verification |
 | Gateway | `gateway/` | Independent `ari-sofar-gateway`: local serial ownership/timing/CRC via `ModbusRtuTransport`, FC03 allowlist, JSON HTTPS/loopback protocol, auth/TLS, duplicate/busy/rate limits, graceful shutdown; imports no viewer/DB/decoder/calculations |
 | Data | `storage.py`, `backup.py`, `retention.py`, `migration_lock.py` | Schema v9, additive migrations, transactions/savepoints, backup/check/restore, rolling retention |
-| Domain | `catalogue.py`, `decoder.py`, `measurements.py`, `auxiliary*.py`, `metadata_discovery.py`, `faults.py`, `diagnostics.py`, `regulation_research.py` | Immutable catalogues, decoding, auxiliary/diagnostic allowlists and scheduling helpers |
+| Domain | `catalogue.py`, `decoder.py`, `measurements.py`, `auxiliary*.py`, `metadata_discovery.py`, `faults.py`, `diagnostics.py`, `regulation_research.py`, `ems_research.py` | Immutable catalogues, decoding, auxiliary/diagnostic allowlists and scheduling helpers; separate read-only EMS/Passive Mode research plan (not imported by production) |
 | Calculations/evidence | `calculations.py`, `derived.py`, `counters.py`, `capability.py`, `evidence.py`, `evidence_export.py` | Pure formulas/PCC reconstruction, counter interpretation, capability qualification, stored-row views, streaming export |
 | HTTP/UI | `web/application.py`, `routes.py`, `queries.py`, `ownership.py`, `capability.py`, `frontend/` | Single-owner service, query-only API, local ownership, browser cards/history/themes |
 | CLI/CHINT | `cli.py`, `chint/` | Operator commands; independent passive CHINT receive-only evidence path |
+| External EMS research | `ems_research.py`, `tools/ems_diagnostic.py`, `registers/sofar_hyd_g3_ems_research.toml` | Disabled-by-default read-only external-control catalogue/probe; exclusive ownership; separate evidence DB; no write path |
 
 ## Configuration and communication selection
 
@@ -106,6 +107,25 @@ application version is in `pyproject.toml`; topic details are indexed in
   applies origin/qualification symbols; themes are CSS token sets documented in
   [theme-system.md](theme-system.md). Browser code never decodes Modbus or
   writes configuration.
+
+## External EMS / Passive Mode boundary
+
+- The monitor service, browser, transports and existing `ari-rtu-gateway/1`
+  protocol remain FC03 read-only; no write endpoint or Passive Mode activation
+  path exists.
+- `registers/sofar_hyd_g3_ems_research.toml` is a separate
+  disabled-by-default research catalogue (`application_write_permission=false`);
+  manufacturer `RW` labels never authorize application writes.
+- `tools/ems_diagnostic.py` runs a fixed read-only plan under exclusive
+  `ServiceOwnership` using the existing transport registry, a separate
+  diagnostic database (operational DB refused) and optional private ledger;
+  capability masks gate follow-ups and unsupported/zero/exception/communication
+  outcomes remain distinct.
+- Future independent EMS control, shadow mode, CHINT passive monitoring and
+  safety gates are design-only in [ems-architecture.md](ems-architecture.md);
+  evidence and live read-only comparison are in
+  [research/external-energy-management.md](research/external-energy-management.md)
+  and [research/passive-mode-registers.md](research/passive-mode-registers.md).
 
 ## Compatibility and safety invariants
 
