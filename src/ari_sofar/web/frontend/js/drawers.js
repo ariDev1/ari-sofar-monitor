@@ -20,6 +20,26 @@ function setActionFeedback(id, message) {
   const node = document.getElementById(id);
   if (node) node.textContent = message || "";
 }
+function transportSummary(device) {
+  const parameters = device?.transport_parameters || {};
+  const summary = {
+    transport: device?.transport,
+    address: device?.address,
+  };
+  if (device?.transport === "modbus_rtu") {
+    summary["serial framing"] = parameters.serial_baud == null ? "—" :
+      `${parameters.serial_baud} baud · ${parameters.serial_bytesize ?? "—"}${parameters.serial_parity ?? "—"}${parameters.serial_stopbits ?? "—"}`;
+    summary["slave_id"] = parameters.slave_id;
+    summary["response timeout"] = parameters.serial_timeout_s == null ? "—" :
+      `${parameters.serial_timeout_s} s`;
+    summary["minimum inter-request gap"] = parameters.serial_min_gap_ms == null ? "—" :
+      `${parameters.serial_min_gap_ms} ms configured · host-enforced`;
+    summary["serial flow control"] = parameters.flow_control || "none";
+  } else if (parameters.port != null) {
+    summary["logger port"] = parameters.port;
+  }
+  return summary;
+}
 function updateRawCopy() {
   const button = document.getElementById("copy-raw");
   if (!button) return;
@@ -880,7 +900,7 @@ async function loadDrawer(name, deviceId, cycleId) {
     panels.overview.append(card("Configured device · local reference", {
       id: currentDevice?.id, name: currentDevice?.name,
       model: currentDevice?.model, firmware: currentDevice?.firmware,
-      transport: currentDevice?.transport, address: currentDevice?.address,
+      ...transportSummary(currentDevice),
       poll_interval: currentDevice?.poll_interval,
       catalogue: currentDevice?.catalogue,
       configured_battery_capacity_kwh: currentDevice?.battery_capacity_kwh,
@@ -1189,6 +1209,26 @@ async function loadDrawer(name, deviceId, cycleId) {
   if (name === "diagnostics") {
     const payload = await diagnostic(deviceId);
     if (superseded(token, deviceId)) return;
+    const parameters = payload.transport_parameters || {};
+    const transportFields = {};
+    if (payload.transport_parameters) {
+      transportFields.transport = parameters.transport;
+      transportFields.address = parameters.address;
+      if (parameters.transport === "modbus_rtu") {
+        transportFields.serial_framing = `${parameters.serial_baud} baud · ${parameters.serial_bytesize}${parameters.serial_parity}${parameters.serial_stopbits}`;
+        transportFields.slave_id = parameters.slave_id;
+        transportFields.serial_timeout_s = parameters.serial_timeout_s;
+        transportFields.configured_min_inter_request_gap_ms = parameters.serial_min_gap_ms;
+        transportFields.transport_timing_basis = payload.transport_timing?.basis || "host_observed_monotonic";
+        transportFields.transport_timing_note = payload.transport_timing?.note;
+        transportFields.flow_control = parameters.flow_control;
+        transportFields.recent_timeout_failures = payload.recent_timeout_failures;
+        transportFields.recent_crc_protocol_failures = payload.recent_crc_protocol_failures;
+        transportFields.transport_provenance = "current configuration only; historical per-sample transport provenance is not persisted in schema v9";
+      } else {
+        transportFields.logger_port = parameters.port;
+      }
+    }
     body(name).replaceChildren(card("Current acquisition", {
       device_id: deviceId, worker_running: payload.worker_running,
       worker_status: payload.worker_running ? "Local worker running" : "Local worker not running",
@@ -1213,6 +1253,7 @@ async function loadDrawer(name, deviceId, cycleId) {
       recent_storage_failures: payload.recent_storage_failures,
       last_worker_error: JSON.stringify(payload.last_worker_error),
       overrun: payload.latest_cycle?.overrun, catalogue: payload.catalogue,
+      ...transportFields,
     }));
     for (const block of payload.blocks) body(name).append(card(`Block ${block.name.toUpperCase()}`, block));
   } else if (name === "raw") {
@@ -1291,7 +1332,7 @@ export function updateContext(device, cycleId) {
   if (changedDevice || !body("device").childElementCount)
     body("device").replaceChildren(card("Configured device · not acquired", {
       id: device?.id, name: device?.name, model: device?.model, firmware: device?.firmware,
-      transport: device?.transport, address: device?.address, poll_interval: device?.poll_interval,
+      ...transportSummary(device), poll_interval: device?.poll_interval,
       configured_battery_capacity_kwh: device?.battery_capacity_kwh,
       battery_capacity_source: device?.battery_capacity_source,
       installation_description: device?.installation_description,

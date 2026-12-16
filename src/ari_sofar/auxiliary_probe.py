@@ -12,6 +12,7 @@ import uuid
 from .acquisition import _serialized_channel, acquire_cycle
 from .auxiliary import decode_auxiliary, mask_supports
 from .measurements import BlockResult
+from .transport.errors import transport_error_detail
 
 AUX_DECODER = "ari-sofar-aux/0.4.0"
 # Explicit reviewed allowlist; never infer a physical read list from a TOML file.
@@ -133,7 +134,7 @@ def auxiliary_read(device, transport, definition, store, snapshot_id):
             block = BlockResult(definition.id, definition.address, definition.count,
                                 requested, datetime.now(timezone.utc),
                                 (time.monotonic() - start) * 1000, None,
-                                "communication_error", f"{type(exc).__name__}: {exc}")
+                                "communication_error", transport_error_detail(exc))
         else:
             at = datetime.now(timezone.utc)
             block = BlockResult(definition.id, definition.address, definition.count,

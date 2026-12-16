@@ -12,7 +12,7 @@ if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
     python3 -m venv "$ROOT/.venv"
 fi
 if [[ ! -x "$ROOT/.venv/bin/ari-sofar" ]] || ! cmp -s "$ROOT/pyproject.toml" "$ROOT/.venv/.sofar-pyproject"; then
-    "$ROOT/.venv/bin/python" -m pip install -e "$ROOT[solarman]"
+    "$ROOT/.venv/bin/python" -m pip install -e "$ROOT[solarman,rtu]"
     cp "$ROOT/pyproject.toml" "$ROOT/.venv/.sofar-pyproject"
 fi
 exec "$ROOT/.venv/bin/python" -m ari_sofar.cli --config "$ROOT/config.toml" serve "$@"

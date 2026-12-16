@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.9.2.1 — Native Modbus RTU transport (candidate; not released)
+- Add native read-only Modbus RTU transport (`ari_sofar.transport.modbus_rtu`)
+  through the existing transport registry alongside `solarman_v5`; application
+  version remains 0.9.2 and database schema remains v9 with no schema change.
+  `modbus_tcp` and other transports remain explicitly unsupported.
+- Implement FC03-only request/response framing with CRC-16 Modbus, strict
+  address/slave/quantity/length/CRC/exception validation, preserved unsigned
+  original register words and preserved available raw response bytes on failure;
+  golden transaction `01 03 04 04 00 01 C4 FB` -> `01 03 02 00 02 39 85`.
+- Add pyserial 3.5 as optional `[rtu]` extra with lazy import and actionable
+  missing-dependency error; base/SOLARMAN application paths work without
+  requiring pyserial and no new mandatory runtime dependency is added.
+- Extend device configuration with static RTU validation (absolute serial path,
+  slave 1–247, framing, positive finite timeout, minimum 20 ms gap, no flow
+  control, explicit SOLARMAN-only field handling) without opening hardware during
+  validation; disabled RTU devices need no adapter. Support mixed
+  SOLARMAN/RTU configurations and reject duplicate canonical serial channels.
+- Enforce host-observed monotonic inter-request spacing (configured >=20 ms or
+  3.5-character RTU frame separation) at the transport/channel boundary for
+  essential/optional/metadata/diagnostics/CLI requests; add bounded write, flush,
+  receive and shutdown operations, quarantine failed/ambiguous sessions,
+  preserve/reject pending late bytes without silent flush, enforce conservative
+  recovery timing, and never retry automatically.
+- Integrate canonical-path in-process/cross-process serial ownership (`flock`,
+  pyserial `exclusive=True`/`TIOCEXCL`) with worker/service serialization,
+  reconnect by persistent path, capability-mask invalidation after reconnect,
+  cancellation and idempotent disconnect; map serial errors to distinct existing
+  taxonomy extensions.
+- Add additive transport-specific API/UI metadata (`transport_parameters`,
+  `transport_provenance` current-configuration-only scope, RTU serial parameters
+  and timing) while preserving SOLARMAN metadata and all themes. Document schema
+  v9 per-sample transport provenance limitation and additive v10 proposal for
+  separate owner review in `docs/modbus-rtu.md`.
+- Offline verification: **695 passed, 6 skipped, 0 failed** (browser acceptance
+  **179 passed, 6 skipped**; 78 new tests) including fake serial, pseudo-terminal,
+  ownership, configuration, timing, measurement equivalence and mixed-transport
+  acceptance; no physical serial, inverter, RS485, SOLARMAN or production
+  database/config/service access occurred. Installed-wheel checks verified base
+  package without pyserial and `[rtu]` extra. Physical acceptance on Omarchy and
+  production deployment remain separately authorized.
+
 ## 0.9.2 — Database Performance and Architectural Hardening
 - Add five measured additive schema-v9 indexes only (no evidence row rewrite):
   `measurements_latest`, `blocks_calculated_series`,

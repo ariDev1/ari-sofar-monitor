@@ -7,7 +7,8 @@ import re
 import tempfile
 import tomllib
 
-from .transport.factory import supported_transport_ids
+from .transport.channel import canonical_serial_path
+from .transport.factory import supported_transport_ids, validate_transport_fields
 
 RETENTION_HOURS = (6, 12, 24, 48, 168)
 UNLIMITED_RETENTION_VALUES = (None, 0, "unlimited", "off", "disabled")
@@ -103,6 +104,7 @@ def _validate_device(device: "Device") -> None:
     _integer(device.slave_id, "slave_id")
     if not 1 <= device.slave_id <= 247:
         raise ValueError("slave_id must be 1..247")
+    validate_transport_fields(device)
     _finite_number(device.poll_interval, "poll_interval")
     if device.poll_interval <= 0:
         raise ValueError("poll_interval must be greater than zero")
@@ -249,14 +251,23 @@ def update_retention_setting(path: str | Path, hours: int | None) -> None:
 class Device:
     id: str
     name: str
-    logger_serial: int
     transport: str
     address: str
-    port: int
-    slave_id: int
     poll_interval: float
     enabled: bool
     catalogue: str
+    logger_serial: int = 0
+    port: int = 8899
+    slave_id: int = 1
+    serial_baud: int = 9600
+    serial_bytesize: int = 8
+    serial_parity: str = "N"
+    serial_stopbits: int | float = 1
+    serial_timeout_s: float = 1.0
+    serial_min_gap_ms: float = 20.0
+    serial_xonxoff: bool = False
+    serial_rtscts: bool = False
+    serial_dsrdtr: bool = False
     model: str = ""
     firmware: str = ""
     inverter_serial: str = ""
@@ -346,8 +357,17 @@ def load_settings(path: str | Path) -> Settings:
         raise ValueError("Device IDs must be unique")
     channels = {}
     serials = {}
+    rtu_channels = {}
     for device in devices:
         if not device.enabled or not device.address or device.address == "SET_LOCALLY":
+            continue
+        if device.transport == "modbus_rtu":
+            key = canonical_serial_path(device.address)
+            if key in rtu_channels:
+                invalid.extend(((device.id, "Duplicate physical communication channel"),
+                                (rtu_channels[key], "Duplicate physical communication channel")))
+            else:
+                rtu_channels[key] = device.id
             continue
         channel = (device.address, device.port)
         for index, seen in ((channels, channel), (serials, device.logger_serial)):

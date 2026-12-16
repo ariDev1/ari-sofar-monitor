@@ -435,7 +435,9 @@ def main(argv=None):
             for device in selected:
                 try:
                     if not device.address or device.address == "SET_LOCALLY":
-                        raise ValueError(f"Set a reachable logger address for {device.id} in {args.config}")
+                        raise ValueError(
+                            f"Set a reachable logger address or serial device path "
+                            f"for {device.id} in {args.config}")
                     prepared.append((device, _load_device_catalogue(settings, device, args.config)))
                 except (OSError, ValueError, KeyError, RuntimeError) as exc:
                     errors.append(exc)

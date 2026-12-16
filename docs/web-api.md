@@ -62,3 +62,16 @@ The registry endpoint omits logger and inverter serials. New device-metadata sna
 Historical query connections use SQLite `mode=ro`; the service initializes/migrates the database before workers start. Rolling retention runs in the acquisition service with short write transactions and preserves the latest device knowledge. The storage GET route and `retention status/plan` inspect read-only; the settings POST writes only the validated local configuration key. Schema v5 added `measurements_history(device_id,name,response_received_at,measurement_id)` and `measurements_cycle(cycle_id,measurement_id)`. Schema v9 adds additive indexes `measurements_latest(device_id,name,measurement_id DESC)`, `blocks_calculated_series(device_id,name,outcome,response_received_at,block_id)`, `blocks_device_block_desc(device_id,block_id DESC)`, `cycles_started_at(started_at)` and `auxiliary_blocks_snapshot(snapshot_id)` (additive migration, serialized local ownership, version recheck, no evidence rewrite; older v0.9.1 binaries refuse v9 rather than downgrade). Historical query limits and energy density limits prevent unbounded browser reads. Exports intentionally stream the requested interval in bounded chunks/chunks-of-batches; the HTTP export producer connection belongs to the producer thread and cancellation cleanly stops/closes it. The browser history chart is explicitly labelled `Live · chart refreshes ≤4 s` and uses incremental tails after the initial window; chart refresh cadence is independent of acquisition cadence. The frontend-only power-vector angle is display-only geometric presentation (`display_only: true`, `display_only_not_calculation_eligible`), never a backend calculated/exported quantity or signed reactive-power direction inference.
 
 CHINT meter evidence uses a **separate meter SQLite database** with its own schema version 1. The v0.9.2 operational inverter schema is **v9** (additive indexes only; existing schema-v8 deployments remain on v8 until separately authorized migration). Meter endpoints are read-only and never start acquisition or open a serial interface. A missing meter database returns no observations, not zeros; synthetic sessions remain labelled `synthetic_fixture` in every response.
+
+
+## Native Modbus RTU additive fields
+
+For a `modbus_rtu` device, `/api/v1/devices` and diagnostics include additive
+`transport_parameters` (serial path, slave ID, baud/framing, timeout, configured
+minimum gap, no flow control) and `transport_provenance` explaining that this is
+current configuration only (schema v9 does not persist per-sample transport
+provenance). RTU device metadata reports `port: null` instead of a meaningless
+TCP port; SOLARMAN metadata/port behavior is unchanged. RTU diagnostics also
+report host-observed configured timing (`transport_timing`), not electrical wire
+timing. Browser routes remain query-only and never start acquisition or perform
+Modbus requests.

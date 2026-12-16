@@ -18,8 +18,9 @@ from .acquisition_control import AcquisitionPaused
 from .decoder import DECODER_VERSION, decode_block
 from .measurements import BlockResult
 from .scheduling import DcBusScheduler, StateScheduler
+from .transport.channel import device_channel_key
 from .transport.errors import (classify_transport_exception,
-                               startup_failure_outcome)
+                               startup_failure_outcome, transport_error_detail)
 
 _LOGGER = logging.getLogger("ari_sofar.acquisition")
 
@@ -57,7 +58,7 @@ def _iso(dt: datetime) -> str:
 
 
 def _channel_lock(device):
-    key = (device.address, device.port, device.logger_serial)
+    key = device_channel_key(device)
     with _channel_locks_guard:
         return _channel_locks.setdefault(key, threading.Lock())
 
@@ -66,7 +67,7 @@ def _channel_lock(device):
 def _serialized_channel(device, *, timeout=None):
     if timeout is None:
         timeout = LOCK_TIMEOUT
-    key = (device.address, device.port, device.logger_serial)
+    key = device_channel_key(device)
     thread_lock = _channel_lock(device)
     lock_dir = Path(tempfile.gettempdir()) / "ari-sofar-monitor-channel-locks"
     lock_path = lock_dir / (hashlib.sha256(repr(key).encode()).hexdigest() + ".lock")
@@ -156,7 +157,7 @@ def _read_block(device, transport, name, address, count):
                 return BlockResult(
                     name, address, count, request_at, observation_at, latency,
                     None, "communication_error",
-                    f"{type(exc).__name__}: {exc}",
+                    transport_error_detail(exc),
                     error_category=category)
             else:
                 response_at = datetime.now(timezone.utc)

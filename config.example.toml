@@ -17,6 +17,32 @@ retention_hours = 24
 # meter_registry = "meters.toml"
 
 # Copy to config.toml and fill in site-specific addresses. config.toml is ignored by git.
+# Each device selects its own transport. Native Modbus RTU additionally requires
+# the optional dependency: pip install -e ".[rtu]" (pyserial 3.5).
+# A mixed installation may keep solarman_v5 here and configure another device
+# with modbus_rtu, for example (use a local persistent serial path, never a
+# private committed path):
+#
+# [[devices]]
+# id = "inverter_rtu"
+# name = "Local RTU installation"
+# transport = "modbus_rtu"
+# address = "/dev/serial/by-id/usb-FTDI_...-if00-port0"
+# slave_id = 1
+# serial_baud = 9600
+# serial_bytesize = 8
+# serial_parity = "N"
+# serial_stopbits = 1
+# serial_timeout_s = 1.0
+# serial_min_gap_ms = 20.0
+# poll_interval = 1.0
+# catalogue = "sofar_hyd_g3"
+# (Set enabled true locally only after review; disabled RTU devices require no adapter.)
+#
+# SOLARMAN-only fields (port, logger_serial) are omitted for RTU. Flow control
+# is always disabled in the verified SOFAR RTU profile. Static validation never
+# opens the serial device.
+
 [[devices]]
 id = "inverter_home"
 name = "Home installation"

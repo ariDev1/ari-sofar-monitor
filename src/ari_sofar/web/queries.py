@@ -1311,7 +1311,7 @@ class EvidenceQueries:
             last_failure = db.execute("""SELECT request_started_at,outcome,error FROM blocks
                 WHERE device_id=? AND outcome IN ('communication_error','connection_error')
                 ORDER BY block_id DESC LIMIT 1""", (device_id,)).fetchone()
-            recent = db.execute("""SELECT outcome,decode_outcome,storage_outcome,latency_ms
+            recent = db.execute("""SELECT outcome,decode_outcome,storage_outcome,latency_ms,error
                 FROM blocks WHERE device_id=? ORDER BY block_id DESC LIMIT 120""",
                 (device_id,)).fetchall()
             previous_cycle = db.execute("""SELECT started_at FROM cycles WHERE device_id=?
@@ -1343,6 +1343,14 @@ class EvidenceQueries:
                 "recent_failed_requests": sum(r[0] in ("communication_error","connection_error") for r in recent),
                 "recent_decoder_failures": sum(r[1] == "error" for r in recent),
                 "recent_storage_failures": sum(r[2] not in ("success","legacy_unknown") for r in recent),
+                "recent_timeout_failures": sum(
+                    r[0] in ("communication_error","connection_error") and
+                    "timeout" in (r[4] or "").lower() for r in recent),
+                "recent_crc_protocol_failures": sum(
+                    r[0] in ("communication_error","connection_error") and
+                    any(term in (r[4] or "").lower()
+                        for term in ("crc", "protocol", "malformed", "invalid response"))
+                    for r in recent),
                 "recent_min_latency_ms": min((r[3] for r in recent if r[3] is not None), default=None),
                 "recent_max_latency_ms": max((r[3] for r in recent if r[3] is not None), default=None),
                 "blocks": block_details}

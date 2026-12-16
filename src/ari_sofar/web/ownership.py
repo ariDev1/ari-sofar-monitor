@@ -5,13 +5,15 @@ import os
 from pathlib import Path
 import tempfile
 
+from ari_sofar.transport.channel import device_channel_key
+
 
 class ServiceOwnershipError(RuntimeError):
     """Another local acquisition owner holds the physical logger."""
 
 
 def _lock_path(device):
-    channel = (device.address, device.port, device.logger_serial)
+    channel = device_channel_key(device)
     name = hashlib.sha256(repr(channel).encode()).hexdigest()
     directory = Path(tempfile.gettempdir()) / "ari-sofar-monitor-service"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)

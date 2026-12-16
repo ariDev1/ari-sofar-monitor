@@ -237,6 +237,11 @@ async function refresh(id = selected, token = generation, options = {}) {
     text("device-name", device?.name || id);
     document.getElementById("device-name").title = device?.name || id;
     text("target-address", device?.address);
+    text("target-address-label", device?.transport === "modbus_rtu"
+      ? "Serial path" : "Device IP");
+    document.getElementById("target-address").title = device?.transport === "modbus_rtu"
+      ? "Configured persistent serial device path; not proof of current physical link"
+      : "Configured logger address; not proof of current physical link";
     text("transport", device?.transport?.replaceAll("_", " ").toUpperCase());
     const cycleAt = cycle?.completed_at ? Date.parse(cycle.completed_at) : null;
     const sampleAge = cycleAt != null

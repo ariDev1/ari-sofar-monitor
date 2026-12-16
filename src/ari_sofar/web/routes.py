@@ -282,6 +282,30 @@ def _pcc_source(evidence):
     }
 
 
+def _transport_parameters(device):
+    """Configuration view; never historical per-sample transport provenance."""
+    parameters = {
+        "transport": device.transport,
+        "address": device.address,
+        "slave_id": device.slave_id,
+        "provenance_scope": "current_configuration_only",
+    }
+    if device.transport == "modbus_rtu":
+        parameters.update({
+            "port": None,
+            "serial_baud": device.serial_baud,
+            "serial_bytesize": device.serial_bytesize,
+            "serial_parity": device.serial_parity,
+            "serial_stopbits": device.serial_stopbits,
+            "serial_timeout_s": device.serial_timeout_s,
+            "serial_min_gap_ms": device.serial_min_gap_ms,
+            "flow_control": "none",
+        })
+    else:
+        parameters["port"] = device.port
+    return parameters
+
+
 def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None,
               pcc_evidence=None):
     # Do not expose logger or inverter serials in the browser or exported fixtures.
@@ -297,9 +321,12 @@ def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None
     discovery["refresh_state"] = (
         "completed" if attempt and attempt.get("discovery_status") == "completed"
         else "interrupted" if attempt else "not_attempted")
-    return {"id": device.id, "name": device.name, "model": device.model,
+    transport_parameters = _transport_parameters(device)
+    payload = {"id": device.id, "name": device.name, "model": device.model,
             "firmware": device.firmware, "transport": device.transport,
-            "address": device.address, "port": device.port, "poll_interval": device.poll_interval,
+            "address": device.address,
+            "port": (None if device.transport == "modbus_rtu" else device.port),
+            "poll_interval": device.poll_interval,
             "enabled": device.enabled, "catalogue": device.catalogue,
             "battery_capacity_kwh": device.battery_capacity_kwh,
             "battery_capacity_source": ("configured_reference" if device.battery_capacity_kwh is not None
@@ -310,7 +337,13 @@ def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None
             "installation_description": (device.installation_description or
                                          device.experimental_configuration),
             "discovery": discovery,
-            "metadata_interval_s": device.metadata_interval_s}
+            "metadata_interval_s": device.metadata_interval_s,
+            "transport_parameters": transport_parameters,
+            "transport_provenance": (
+                "current_configuration_only; schema v9 does not persist "
+                "per-sample transport provenance"),
+            }
+    return payload
 
 
 async def version(request):
@@ -569,6 +602,15 @@ async def diagnostics(request):
     details["catalogue"] = device.catalogue
     details["last_worker_error"] = _runtime(request).last_errors.get(device.id)
     details["acquisition"] = _runtime(request).acquisition_status(device.id)
+    details["transport_parameters"] = _transport_parameters(device)
+    if device.transport == "modbus_rtu":
+        details["transport_timing"] = {
+            "configured_min_gap_ms": device.serial_min_gap_ms,
+            "serial_timeout_s": device.serial_timeout_s,
+            "basis": "host_observed_monotonic",
+            "note": ("Enforced at the transport boundary; host-observed "
+                     "timing is not electrical wire timing"),
+        }
     return web.json_response(details)
 
 

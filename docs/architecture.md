@@ -109,3 +109,44 @@ Acquisition batches essential JSON evidence writes into three commit boundaries:
 Calculated historical series use catalogue-aware stored block/measurement identities (older valid catalogues reconstruct with their own identity; inconsistent/missing source metadata is withheld) and an additive compact opt-in mode (`compact=1`, retention of exact sample identity/value/unit/origin/qualification/calculation version and stable evidence reference; full derivation at `/calculated-samples/{block_id}`). Live `/latest` supports an additive compact projection (query `compact=1` or header `X-ARI-SOFAR-View: compact`) used by the browser without changing the full default endpoint; blocks replace repeated raw words with a count and derived sources retain presentation/provenance fields with shorter key spelling. Historical `/energy` applies each stored sample's own response-block mask, excludes capability-unsupported samples with explicit coverage exclusions, and no longer uses the latest mask retrospectively. Counter display uses the backend-authoritative `counter_interpretation` returned with diagnostic history (UTC acquisition-date basis explicitly not confirmed physical inverter-local reset boundaries; the inverter reset timezone remains unresolved; no fabricated device-restart attribution). Out-of-range calculated power factors (`|PF| > 1`) are preserved unchanged with `outside_expected_range`, are not silently clamped, and are not presented as validated conventional power factors. The frontend-only vector angle remains explicitly display-only geometry with no backend calculation version/eligibility/export. History live refresh cadence is reduced to ≤4 seconds after incremental/query optimization; acquisition cadence is unchanged.
 
 Operational database tools: `ari-sofar backup` (SQLite online backup API, explicit new destination, private permissions, atomic publish/cleanup, metadata/verification), `ari-sofar check-db` (quick/full SQLite integrity, schema/required index and foreign-key checks with documented costs), and `ari-sofar restore` (verified backup to a new destination only, never overwriting/running-database replacement). Retention continues bounded deletion batches with latest-knowledge preservation; storage report device ranges use index-ordered lookups and keep-set discovery avoids full history window partitions. Benchmark interpretation limits: million-cycle results use reduced measurement density and RAM-backed tmpfs storage and only three repeated observations; synthetic migration measurements are planning evidence only, and production migration duration and storage requirements depend on the actual database, filesystem and workload. See [v0.9.2 database migration](v0.9.2-database-migration.md), [backup/recovery](v0.9.2-backup-recovery.md), [performance/architecture](v0.9.2-performance-architecture.md), [final acceptance review](v0.9.2-acceptance-review.md), and [implementation report](v0.9.2-implementation-report.md).
+
+
+## v0.9.2.1 candidate: native read-only Modbus RTU transport
+
+The `feature/v0.9.2.1-modbus-rtu` candidate keeps application version 0.9.2 and
+schema v9 and adds `ari_sofar.transport.modbus_rtu` through the existing
+transport registry (`solarman_v5` and `modbus_rtu`; `modbus_tcp` remains
+unsupported). One device can use native RTU while another keeps SOLARMAN;
+acquisition, decoding, scheduling, persistence, APIs, exports and UI evidence
+layers are shared unchanged. pyserial 3.5 is an optional `[rtu]` extra imported
+only when an RTU session opens; SOLARMAN-only installations need no pyserial.
+
+The RTU adapter emits only validated FC03 requests (CRC-16 Modbus, low byte
+first), validates exact response framing/CRC/byte count/slave/function and FC03
+exceptions, preserves original unsigned register words and available raw
+response bytes on failure, and never retries. Host-observed monotonic spacing
+enforces the greater of the configured 20 ms minimum gap and the 3.5-character
+RTU frame separation at the shared serial channel, covering essential, optional,
+metadata, diagnostics, CLI and consecutive-cycle requests. Writes/flushes and
+receives are deadline-bounded. Failed framing/timeout/late-byte transactions
+quarantine the session (no further transmission until disconnect/reconnect),
+reject pending unsolicited bytes instead of flushing them, and apply a
+conservative recovery window; valid Modbus exceptions remain explicit
+`modbus_exception` errors. Device-specific serial paths are canonicalized for
+worker, service and transport-session ownership (`flock` plus pyserial
+`exclusive=True`/`TIOCEXCL`), duplicate enabled aliases are rejected, and
+ownership is released only after idempotent disconnect. Local locks do not
+coordinate workstations or privileged/non-cooperating processes; the hardware
+requires a single bus master.
+
+Configuration validates RTU fields statically without opening hardware,
+rejects broadcast slave 0, invalid framing/timeout, gaps below 20 ms and flow
+control, and handles SOLARMAN-only fields explicitly. Metadata/UI display
+transport-specific serial parameters and omit meaningless TCP port/logger
+serial values for RTU devices. Worker reconnect re-resolves persistent by-id
+paths and invalidates cached capability masks before gated requests. Schema v9
+does not persist per-sample transport provenance: current transport configuration
+is labelled `current_configuration_only` and historical evidence is never
+relabelled. A future additive migration proposal is documented in
+[Modbus RTU transport](modbus-rtu.md) for separate owner approval; no schema v10
+is introduced.

@@ -8,9 +8,12 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from .errors import (TransportConfigurationError, TransportConnectionError,
-                     TransportConnectionLostError, TransportError,
-                     TransportInvalidResponseError, TransportProtocolError,
+from .errors import (TransportCancelledError, TransportConfigurationError,
+                     TransportConnectionError, TransportConnectionLostError,
+                     TransportDependencyError, TransportDeviceUnavailableError,
+                     TransportError, TransportInvalidResponseError,
+                     TransportModbusExceptionError, TransportOwnershipError,
+                     TransportProtocolError, TransportSerialPermissionError,
                      TransportTimeoutError, UnsupportedTransportError)
 
 
@@ -31,4 +34,7 @@ __all__ = [
     "TransportConnectionError", "TransportConnectionLostError",
     "TransportTimeoutError", "TransportProtocolError",
     "TransportInvalidResponseError", "UnsupportedTransportError",
+    "TransportDependencyError", "TransportOwnershipError",
+    "TransportDeviceUnavailableError", "TransportSerialPermissionError",
+    "TransportCancelledError", "TransportModbusExceptionError",
 ]

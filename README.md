@@ -1,9 +1,12 @@
 # ARI SOFAR Monitor
 
 **Version 0.9.2 — Database Performance and Architectural Hardening** is the
-published release. Current features include local-first read-only SOFAR HYD
-acquisition through SOLARMAN v5 loggers (RTU/TCP remain explicitly
-unsupported), raw-before-decode SQLite evidence storage with schema **v9**,
+published release. The `feature/v0.9.2.1-modbus-rtu` candidate adds a native
+read-only Modbus RTU (FC03) transport alongside existing SOLARMAN v5 support;
+Modbus TCP remains explicitly unsupported. Application version remains 0.9.2
+and schema remains **v9**. Current features include local-first read-only SOFAR HYD
+acquisition through SOLARMAN v5 loggers and native Modbus RTU,
+raw-before-decode SQLite evidence storage with schema **v9**,
 bounded indexed history/calculated queries, compact/full API projections,
 versioned backup/check/restore tooling, catalogue-aware historical
 reconstruction, backend-authoritative counter interpretation, structured
@@ -35,10 +38,23 @@ Requires Python 3.12+. From the repository root:
 ```bash
 python -m venv .venv
 . .venv/bin/activate
+# SOLARMAN-only installation (pyserial is not required):
 python -m pip install -e '.[test,solarman]'
+# Add native Modbus RTU (optional pyserial==3.5 extra):
+python -m pip install -e '.[test,solarman,rtu]'
 cp config.example.toml config.toml
-# Edit config.toml with the locally reachable logger address and actual logger serials.
+# Edit config.toml with locally reachable logger addresses/serials or a local
+# persistent serial device path for modbus_rtu. Keep private paths out of Git.
 ```
+
+Each inverter independently selects `transport = "solarman_v5"` or
+`transport = "modbus_rtu"`; mixed configurations are supported. Native RTU uses
+9600 8N1, slave 1, FC03 only, a 20 ms minimum inter-request gap and a 1 s
+response timeout with retries disabled. Configuration validation never opens a
+serial device, and a disabled RTU device needs no adapter. See
+[Modbus RTU transport](docs/modbus-rtu.md) for prerequisites, verified
+parameters, ownership, timing, timeout/late-response recovery, error taxonomy,
+historical-provenance limits and deployment guidance.
 
 Set `ARI_SOFAR_CONFIG` or pass `--config PATH` to use another configuration. The database path is configurable in TOML.
 
@@ -50,7 +66,7 @@ Set `ARI_SOFAR_CONFIG` or pass `--config PATH` to use another configuration. The
 ari-sofar --config config.toml serve --host 127.0.0.1 --port 8788
 ```
 
-Open `http://127.0.0.1:8788/`. The startup script does not overwrite your configuration or database. It installs the pinned runtime and transport dependencies in `.venv` if necessary. Stop with Ctrl+C. **One application service per configured logger per workstation** is enforced locally; do not run the CLI acquisition concurrently with the service. Local locks cannot coordinate another computer accessing the same inverter. Assign one authoritative acquisition workstation at a time.
+Open `http://127.0.0.1:8788/`. The startup script does not overwrite your configuration or database. It installs the pinned runtime and transport dependencies in `.venv` if necessary (including the optional RTU extra; SOLARMAN-only installations remain usable without pyserial). Stop with Ctrl+C. **One application service per configured logger per workstation** is enforced locally; do not run the CLI acquisition concurrently with the service. Local locks cannot coordinate another computer accessing the same inverter. Assign one authoritative acquisition workstation at a time.
 
 For private-network access, set `ARI_SOFAR_WEB_TOKEN` to a strong local secret and pass `--host` with a private interface address. HTTP Basic authentication on plain HTTP does **not** encrypt credentials; use a trusted network or a secure tunnel. Never expose the server or logger ports to the public internet. Default loopback binding requires no token. No endpoint performs Modbus writes or scanning.
 
@@ -117,6 +133,13 @@ button replaces it and reads `Exit focus mode (Esc)`.
 - **Persistence** is intentionally temporary: Focus Mode is in memory only and
   is not restored after a full browser reload. Existing folded-panel preferences
   and scroll restoration remain intact.
+
+Native Modbus RTU is an optional transport, not a new measurement formula or
+separate acquisition pipeline: the same decoder, qualification, raw-before-
+decode evidence, scheduler, retention, backup/restore, APIs, exports and
+themes are used. Historical schema v9 rows do not carry per-sample transport
+provenance, so current transport configuration is never used to relabel old
+SOLARMAN evidence; see [Modbus RTU transport](docs/modbus-rtu.md).
 
 See [measurement origin and quality indicators](docs/v0.8.2-measurement-origin-quality.md),
 [experimental electrical reconstruction](docs/v0.8.3-experimental-electrical-reconstruction.md),
