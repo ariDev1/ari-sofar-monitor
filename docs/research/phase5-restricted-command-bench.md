@@ -197,6 +197,15 @@ timeout, readback mismatch/failure; watchdog timeout, restoration failure and
 emulated-watchdog labelling; audit classification/separation and preserved
 unit simulation.
 
+Regression summary on the final tree: `tests/test_command_phase5.py`
+18 passed; existing control/transport/gateway targeted suites passed
+(`test_control_phase4.py`, `test_control_phase41.py`, `test_modbus_rtu.py`,
+`test_remote_rtu.py`, `test_remote_rtu_e2e.py`); full-suite collection was
+834 tests. The single full-suite command reached 807 tests (including 6
+expected skips) with no failures before the environment's 600 s command
+timeout; the remaining final `test_web.py` / `test_workspace_browser.py`
+tests passed separately (32 passed), covering the last 27 unique tests.
+
 ## 7. Explicitly unverified / out of scope
 
 * No physical inverter (ARI or Labor), production gateway, gateway credential,
