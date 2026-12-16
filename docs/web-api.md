@@ -56,7 +56,7 @@ Mask-unsupported phase active power is returned with `diagnostic_display: true` 
 
 `pcc_source` reports the latest stored PCC sample-mode observation (any snapshot kind): raw mode, label, register, timestamp, snapshot ID, CT ratio and a note that it is inverter configuration only — not meter identity, physical presence, wiring or communication status. No repeated physical request is made by the API.
 
-`extended-diagnostics` reports the newest terminal diagnostic snapshot as the evidence basis, the newest attempt separately (including in-progress and blocks recorded), the newest successful observation of every block with its own timestamp, the last failure, and per-block reviewed/supported/acquired/unsupported/unread coverage. It never starts a device request. Plans are keyed by `fault_status`, `internal`, `energy`, `bms`, `system`, `battery_limits`, `battery_protocol` and `pcc_source`. Fault values distinguish active documented bits, unknown active bits, unavailable blocks and stale snapshots; a zero bit is not a fault-free claim. Device energy counters are explicitly separate from `/energy` integration. The 0x0667 signed candidate is a separate decoder layer and does not rewrite the stored U16 raw word.
+`extended-diagnostics` reports the newest terminal diagnostic snapshot as the evidence basis, the newest attempt separately (including in-progress and blocks recorded), the newest successful observation of every block with its own timestamp, the last failure, and per-block reviewed/supported/acquired/unsupported/unread coverage. It never starts a device request. Plans are keyed by `fault_status`, `internal`, `energy`, `bms`, `bms_version`, `system`, `battery_limits`, `battery_configured_limits`, `energy_storage_mode`, `passive_configuration`, `battery_protocol` and `pcc_source` (versioned by catalogue; legacy candidate6 snapshots retain the candidate6 plan metadata). Fault values distinguish active documented bits, unknown active bits, unavailable blocks and stale snapshots; a zero bit is not a fault-free claim. Device energy counters are explicitly separate from `/energy` integration. The 0x0667 signed candidate is a separate decoder layer and does not rewrite the stored U16 raw word.
 
 `battery_capacity_inferred` is derived only from one completed discovery snapshot. It carries `freshness` (`current`/`last_known`/`stale`, age, refresh state), `compatibility: same_snapshot`, `inputs` with snapshot IDs/timestamps/raw words, and an optional `configuration_candidate` marked `unresolved_not_used` when the configuration Ah/rated-voltage pair contradicts the module profile. A configured reference remains separate and is never labelled acquired.
 
@@ -88,3 +88,19 @@ per-history transport provenance. Diagnostics report host-observed gateway/local
 timing separately from client network RTT; electrical wire timing is not
 claimed. Browser routes remain query-only, never start acquisition, and provide
 no runtime interface-switch or Modbus-write control.
+
+
+### Control readiness evidence
+
+`GET /api/v1/ems/devices/{device_id}/control-readiness` and
+`GET /api/v1/control/readiness/{device_id}` return the GET-only
+`ems_control_readiness_v1` report. It always carries
+`physical_control_locked=true`, `physical_write_authorized=false` and
+`physical_transmission=false`. In addition to capability/measurement freshness,
+the persisted read-only evidence includes `configuration_readback` (energy
+storage mode, passive timeout/action, Gdes/Blo/Bup raw words, configured
+battery limits) and BMS pack current limits/protection/alarm raw words.
+Capability masks carry observation ages and fail closed when stale beyond the
+control cap (`600 s`). Research-derived battery power candidates preserve
+their raw product, 0.9 factor provenance and verification flags and are never
+reported as manufacturer-confirmed permissions.

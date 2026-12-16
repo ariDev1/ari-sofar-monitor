@@ -133,6 +133,43 @@ an observation older than its target is `overdue` but still usable, and only
 older than twice the target is `stale`. A fault state is never stated without
 evaluated fault words.
 
+## Phase 4.1 read-only control-readiness schedule (candidate8)
+
+`registers/sofar_g3_aux_122_candidate8.toml` (`0.7.0-candidate8`) is an
+additive catalogue extending the immutable candidate6 definitions with
+`remote3_mask`, `passive_timeout`, `passive_timeout_action`,
+`passive_manual_gdes`, `passive_battery_min` and `passive_battery_max`.
+Candidate6 remains loadable and retains its documented v0.6.4 schedule.
+Catalogue presence is never request authorization; `DiagnosticsJob` selects
+the fixed versioned `CONTROL_PLANS` schedule only for candidate8.
+
+| Control plan | Interval | Capability mask | Reviewed FC03 blocks |
+|---|---:|---|---|
+| `fault_status` | 10 s | `0x0400` | `0x0405/18` split into mask-supported runs, `0x0432/12` |
+| `bms` | 10 s | `0x9000` | `0x900E/8`, `0x9016/2` |
+| `battery_limits` | 5 s | `0x0640` | `0x0644/2` |
+| `energy_storage_mode` | 5 s | `0x1100` | `0x1110/1` |
+| `passive_configuration` | 10 s | `0x1180` | `0x1184/2`, `0x1187/6` |
+| `battery_configured_limits` | 3600 s | `0x1040` | `0x104B/2` |
+| `bms_version` | 300 s | `0x9000` | `0x9018/4` |
+
+The existing non-control plans (`internal`, `energy`, `system`,
+`battery_protocol`, `pcc_source`) remain in the same reviewed schedule for
+compatibility. `remote1_mask` (`0x1100`) and `remote3_mask` (`0x1180`) are
+re-read on a bounded session TTL (`300 s`) and on reconnect; a failed periodic
+revalidation fails closed rather than reusing stale capability bits. The
+optional per-device `diagnostics_interval_scale` multiplier (default `1.0`) can
+slow plans on a constrained transport without changing freshness deadlines.
+
+Auxiliary/block errors distinguish `modbus_exception`, `communication_error`
+and transport/configuration rejections (`transport_error`, for example a
+gateway read-allowlist rejection). A rejection is never counted as an inverter
+communication failure. Multi-field blocks preserve signed I32 high-word-first
+values (`Gdes/Blo/Bup`), raw words and unresolved sign status. BMS alarm words
+and protection words remain raw bitfields with unresolved bit meanings; zero
+is never claimed alarm-free. Fault coverage remains incomplete when a reviewed
+fault word is declared unsupported by the capability mask.
+
 ## Viewer independence
 
 Device details renders the stored essential evidence (Overview, Internal

@@ -22,7 +22,7 @@ import uuid
 from .acquisition import _serialized_channel
 from .auxiliary import (load_auxiliary, mask_self_bits_set,
                         mask_supports)
-from .auxiliary_probe import auxiliary_read
+from .auxiliary_probe import auxiliary_read, read_failure_outcome
 from .decoder import decode_words
 from .faults import (FAULT_MAP_FIRMWARE_APPLICABILITY, FAULT_MAP_SOURCE,
                      FAULT_MAP_VERSION, decode_fault_words)
@@ -31,6 +31,10 @@ from .measurements import BlockResult
 DIAGNOSTIC_DECODER_VERSION = "ari-sofar-diagnostics/0.1.0"
 DIAGNOSTIC_CATALOGUE_ID = "sofar_g3_aux_122_research"
 DIAGNOSTIC_CATALOGUE_VERSION = "0.5.0-candidate6"
+CONTROL_DIAGNOSTIC_CATALOGUE_VERSION = "0.7.0-candidate8"
+SUPPORTED_DIAGNOSTIC_CATALOGUE_VERSIONS = (
+    DIAGNOSTIC_CATALOGUE_VERSION, CONTROL_DIAGNOSTIC_CATALOGUE_VERSION)
+CONTROL_MASK_REVALIDATE_S = 300.0
 
 FALLBACK_LATENCY_S = 0.15
 LATENCY_WINDOW_S = 120.0
@@ -151,13 +155,149 @@ PLANS = (
                          mask_exception=True)),
         "PCC sample mode and CT ratio; 0x1060 requires an explicit mask exception"),
 )
+
+# Phase 4.1 reviewed read-only control-readiness schedule.  This versioned plan
+# set is selected only for candidate8; the immutable candidate6 PLANS above
+# remains the documented v0.6.4 schedule for compatibility and stored evidence.
+CONTROL_PLANS = (
+    DiagnosticPlan(
+        "fault_status", 10.0, _fault_blocks(),
+        "30 reviewed inverter fault words (mask-supported ranges); V1.22 map, firmware applicability unverified"),
+    DiagnosticPlan(
+        "bms", 10.0,
+        (DiagnosticBlock("bms_realtime", 0x900E, 8,
+                         ("bms_realtime_capacity", "bms_total_voltage",
+                          "bms_total_current", "bms_cell_average_temperature",
+                          "bms_soc", "bms_soh", "bms_protection_0",
+                          "bms_protection_1"), 0x9000, "bms"),
+         DiagnosticBlock("bms_alarms", 0x9016, 2, ("bms_alarms",),
+                         0x9000, "bms")),
+        "Independent BMS real-time, protection and alarm words; bit meanings unresolved"),
+    DiagnosticPlan(
+        "battery_limits", 5.0,
+        (DiagnosticBlock("battery_current_limits", 0x0644, 2,
+                         ("battery_charge_current_limit",
+                          "battery_discharge_current_limit"),
+                         0x0640, "battery_limits"),),
+        "Documented pack charge/discharge current limits; dynamic BMS authority unverified"),
+    DiagnosticPlan(
+        "energy_storage_mode", 5.0,
+        (DiagnosticBlock("energy_storage_mode", 0x1110, 1,
+                         ("energy_storage_mode",), 0x1100, "energy_management",
+                         single=True),),
+        "Current energy storage operating mode (0 self-use ... 4 peak-shaving)"),
+    DiagnosticPlan(
+        "passive_configuration", 10.0,
+        (DiagnosticBlock("passive_timeout_group", 0x1184, 2,
+                         ("passive_timeout", "passive_timeout_action"),
+                         0x1180, "passive_mode"),
+         DiagnosticBlock("passive_setpoints", 0x1187, 6,
+                         ("passive_manual_gdes", "passive_battery_min",
+                          "passive_battery_max"), 0x1180, "passive_mode")),
+        "Passive Mode timeout/fallback and Gdes/Blo/Bup readback (FC03 only)"),
+    DiagnosticPlan(
+        "bms_version", 300.0,
+        (DiagnosticBlock("bms_version", 0x9018, 4,
+                         ("bms_version_stage", "bms_version_major",
+                          "bms_version_custom", "bms_version_minor"),
+                         0x9000, "bms"),),
+        "BMS version components; encoding unresolved"),
+    DiagnosticPlan(
+        "battery_configured_limits", 3600.0,
+        (DiagnosticBlock("battery_configured_limits", 0x104B, 2,
+                         ("battery_max_charge_current",
+                          "battery_max_discharge_current"),
+                         0x1040, "battery_configuration"),),
+        "Inverter-held configured battery current limits; static configuration context, not dynamic BMS permission"),
+    DiagnosticPlan(
+        "internal", 60.0,
+        (DiagnosticBlock("internal_a", 0x06C4, 8,
+                         ("leakage_current", "bus_balance_current",
+                          "dc_current_r", "dc_current_s", "dc_current_t",
+                          "dc_voltage_r", "dc_voltage_s", "dc_voltage_t"),
+                         0x06C0, "internal"),
+         DiagnosticBlock("internal_b", 0x06CD, 4,
+                         ("bus_voltage_positive", "bus_voltage_negative",
+                          "bus_voltage_llc", "buck_boost_current"),
+                         0x06C0, "internal")),
+        "Internal electrical diagnostics; 0x06CC remains the existing live DC bus"),
+    DiagnosticPlan(
+        "energy", 300.0,
+        (DiagnosticBlock("energy_statistics", 0x0684, 24,
+                         ("pv_energy_today", "pv_energy_total",
+                          "load_energy_today", "load_energy_total",
+                          "grid_purchase_daily", "grid_purchase_total",
+                          "grid_feed_in_daily", "grid_feed_in_total",
+                          "battery_charge_daily", "battery_charge_total_lifetime",
+                          "battery_discharge_daily", "battery_discharge_total_lifetime"),
+                         0x0680, "energy"),),
+        "Twelve device-reported energy counters; not sample-integrated energy"),
+    DiagnosticPlan(
+        "system", 300.0,
+        (DiagnosticBlock("grid_connection_countdown", 0x0417, 1,
+                         ("grid_connection_countdown",), 0x0400, "system"),
+         DiagnosticBlock("temperature", 0x0418, 11,
+                         ("ambient_temperature_1", "ambient_temperature_2",
+                          "heatsink_temperature_1", "heatsink_temperature_2",
+                          "heatsink_temperature_3", "heatsink_temperature_4",
+                          "heatsink_temperature_5", "heatsink_temperature_6",
+                          "module_temperature_1", "module_temperature_2",
+                          "module_temperature_3"), 0x0400, "system"),
+         DiagnosticBlock("runtime", 0x0426, 6,
+                         ("generation_time_today", "generation_time_total",
+                          "service_time_total", "insulation_resistance"),
+                         0x0400, "system"),
+         DiagnosticBlock("inverter_clock", 0x042C, 6,
+                         ("inverter_clock_year", "inverter_clock_month",
+                          "inverter_clock_date", "inverter_clock_hour",
+                          "inverter_clock_minute", "inverter_clock_second"),
+                         0x0400, "system")),
+        "Temperatures, insulation resistance, runtime and inverter clock"),
+    DiagnosticPlan(
+        "battery_protocol", 3600.0,
+        (DiagnosticBlock("bms_communication_protocol", 0x1046, 1,
+                         ("bms_communication_protocol",), 0x1040,
+                         "battery_configuration", single=True),),
+        "Inverter-held BMS communication protocol selection"),
+    DiagnosticPlan(
+        "pcc_source", 3600.0,
+        (DiagnosticBlock("ct_ratio", 0x1062, 1, ("ct_ratio",),
+                         0x1040, "measurement_system", single=True),
+         DiagnosticBlock("pcc_measurement_source_mode", 0x1060, 1,
+                         ("pcc_measurement_source_mode",), 0x1040,
+                         "measurement_system", single=True,
+                         mask_exception=True)),
+        "PCC sample mode and CT ratio; 0x1060 requires an explicit mask exception"),
+)
 PLAN_BY_NAME = {plan.name: plan for plan in PLANS}
+CONTROL_PLAN_BY_NAME = {plan.name: plan for plan in CONTROL_PLANS}
+
+
+def plans_for_catalogue(catalogue):
+    if catalogue.version == CONTROL_DIAGNOSTIC_CATALOGUE_VERSION:
+        return CONTROL_PLANS
+    if catalogue.version == DIAGNOSTIC_CATALOGUE_VERSION:
+        return PLANS
+    raise ValueError(
+        f"Unsupported diagnostic catalogue version: {catalogue.version}")
+
+
+def plan_for_version(catalogue_version, plan_name):
+    if catalogue_version == CONTROL_DIAGNOSTIC_CATALOGUE_VERSION:
+        return CONTROL_PLAN_BY_NAME.get(plan_name) or PLAN_BY_NAME.get(plan_name)
+    return PLAN_BY_NAME.get(plan_name)
 # Fields that may be requested from stored diagnostic evidence for history. The
 # set is derived from the reviewed plans, never from arbitrary JSON paths.
 HISTORY_FIELDS = {
     f"diagnostics_{plan.name}": tuple(sorted({
         field for block in plan.blocks for field in block.definition_ids}))
     for plan in PLANS
+}
+
+CONTROL_HISTORY_FIELDS = {
+    f"diagnostics_{plan.name}": tuple(sorted({
+        field for block in plan.blocks for field in block.definition_ids}))
+    for plan in CONTROL_PLANS
 }
 MASK_DEFINITIONS = {
     0x0400: "realtime_sysinfo_mask",
@@ -166,6 +306,8 @@ MASK_DEFINITIONS = {
     0x9000: "bms_system_mask",
     0x0640: "battery_totals_mask",
     0x1040: "config_battery_mask",
+    0x1100: "remote_control_mask",
+    0x1180: "remote3_mask",
 }
 
 
@@ -236,10 +378,10 @@ def interpret_battery_total_power(raw_words):
 def load_diagnostic_catalogue(path):
     catalogue = load_auxiliary(path)
     if (catalogue.id != DIAGNOSTIC_CATALOGUE_ID or
-            catalogue.version != DIAGNOSTIC_CATALOGUE_VERSION):
+            catalogue.version not in SUPPORTED_DIAGNOSTIC_CATALOGUE_VERSIONS):
         raise ValueError(
             f"Diagnostics require {DIAGNOSTIC_CATALOGUE_ID}@"
-            f"{DIAGNOSTIC_CATALOGUE_VERSION}")
+            + " or @".join(SUPPORTED_DIAGNOSTIC_CATALOGUE_VERSIONS))
     return catalogue
 
 
@@ -247,10 +389,10 @@ def _definitions(catalogue):
     return {definition.id: definition for definition in catalogue.definitions}
 
 
-def validate_plans(catalogue):
+def validate_plans(catalogue, plans=None):
     definitions = _definitions(catalogue)
     expected = set()
-    for plan in PLANS:
+    for plan in (PLANS if plans is None else plans):
         for block in plan.blocks:
             if block.count <= 0 or block.address < 0 or block.address + block.count > 0x10000:
                 raise ValueError(f"{block.name}: invalid range")
@@ -300,7 +442,8 @@ def supported_block_runs(block, mask_words):
 def _field_payload(definition, block_address, words):
     offset = definition.address - block_address
     raw = tuple(words[offset:offset + definition.count])
-    value = decode_words(raw, definition.data_type, definition.scale)
+    value = decode_words(raw, definition.data_type, definition.scale,
+                         definition.word_order)
     return {
         "parameter_id": definition.id,
         "address": definition.address,
@@ -314,7 +457,7 @@ def _field_payload(definition, block_address, words):
         "definition_source": definition.source,
         "firmware_applicability": definition.applicability,
         "semantic_status": "documented_unverified",
-        "sign_status": ("unresolved" if definition.data_type == "I16" else
+        "sign_status": ("unresolved" if definition.data_type in ("I16", "I32") else
                         "not_applicable"),
         "decoder_version": DIAGNOSTIC_DECODER_VERSION,
     }
@@ -372,11 +515,13 @@ def diagnostic_block_read(device, transport, store, snapshot_id, block,
         except AcquisitionPaused:
             raise
         except Exception as exc:
+            outcome, category = read_failure_outcome(exc)
             result = BlockResult(
                 block.name, block.address, block.count, requested,
                 datetime.now(timezone.utc),
                 (time.monotonic() - start) * 1000, None,
-                "communication_error", f"{type(exc).__name__}: {exc}")
+                outcome, f"{type(exc).__name__}: {exc}",
+                error_category=category)
         else:
             at = datetime.now(timezone.utc)
             result = BlockResult(
@@ -419,31 +564,53 @@ class DiagnosticsJob:
 
     def __init__(self, catalogue, *, allow_pcc_mode_exception=False,
                  plan_names=None, mask_only=False, margin=0.15,
-                 latency_factor=2.0, max_deferrals=5, clock=time.monotonic):
+                 latency_factor=2.0, max_deferrals=5, clock=time.monotonic,
+                 interval_scale=1.0, mask_revalidate_s=None):
         if not 0 <= margin <= 5:
             raise ValueError("Diagnostic margin must be 0..5 s")
         if not 1 <= latency_factor <= 10:
             raise ValueError("Diagnostic latency factor must be 1..10")
         if not 1 <= max_deferrals <= 100:
             raise ValueError("Diagnostic max deferrals must be 1..100")
+        if (isinstance(interval_scale, bool) or
+                not isinstance(interval_scale, (int, float)) or
+                not 0.25 <= float(interval_scale) <= 10.0):
+            raise ValueError("Diagnostic interval scale must be 0.25..10")
         self.catalogue = catalogue
-        self.definitions, self.reviewed_ids = validate_plans(catalogue)
-        selected = tuple(plan_names or (plan.name for plan in PLANS))
-        if any(name not in PLAN_BY_NAME for name in selected):
+        available_plans = plans_for_catalogue(catalogue)
+        self.plan_by_name = {plan.name: plan for plan in available_plans}
+        self.definitions, self.reviewed_ids = validate_plans(
+            catalogue, available_plans)
+        selected = tuple(plan_names or (plan.name for plan in available_plans))
+        if any(name not in self.plan_by_name for name in selected):
             raise ValueError("Unknown diagnostic plan")
-        self.plans = tuple(PLAN_BY_NAME[name] for name in selected)
+        self.plans = tuple(self.plan_by_name[name] for name in selected)
         self.allow_pcc_mode_exception = bool(allow_pcc_mode_exception)
         self.mask_only = bool(mask_only)
         self.margin = float(margin)
         self.latency_factor = float(latency_factor)
         self.max_deferrals = int(max_deferrals)
         self.clock = clock
+        self.interval_scale = float(interval_scale)
+        if mask_revalidate_s is None:
+            mask_revalidate_s = (
+                CONTROL_MASK_REVALIDATE_S
+                if catalogue.version == CONTROL_DIAGNOSTIC_CATALOGUE_VERSION
+                else None)
+        if mask_revalidate_s is not None and (
+                isinstance(mask_revalidate_s, bool) or
+                not isinstance(mask_revalidate_s, (int, float)) or
+                float(mask_revalidate_s) <= 0):
+            raise ValueError("mask_revalidate_s must be positive or None")
+        self.mask_revalidate_s = (None if mask_revalidate_s is None
+                                  else float(mask_revalidate_s))
         self.snapshot_id = None
         self.plan = None
         self.queue = []
         self.index = 0
         self.next_due = {plan.name: 0.0 for plan in self.plans}
         self.masks = {}
+        self.mask_observed = {}
         self.mask_retry = {}
         self.latencies = deque(maxlen=LATENCY_HISTORY)
         self.last_decision = {"status": "idle", "request": False}
@@ -480,6 +647,7 @@ class DiagnosticsJob:
     def reconnect(self, store):
         self._finish(store, "interrupted")
         self.masks = {}
+        self.mask_observed = {}
         self.mask_retry = {}
         for plan in self.plans:
             self.next_due[plan.name] = 0.0
@@ -487,12 +655,25 @@ class DiagnosticsJob:
     def close(self, store):
         self._finish(store, "interrupted")
 
+    def _cache_fresh(self, mask_address, now):
+        cached = self.masks.get(mask_address)
+        if cached is None:
+            return False
+        observed = self.mask_observed.get(mask_address)
+        if self.mask_revalidate_s is None:
+            return True
+        return observed is not None and (now - observed) < self.mask_revalidate_s
+
     def _mask_for(self, store, device, transport, block):
         mask_address = block.mask_address
-        cached = self.masks.get(mask_address)
-        if cached is not None:
-            return cached
-        if self.clock() < self.mask_retry.get(mask_address, 0.0):
+        now = self.clock()
+        if self._cache_fresh(mask_address, now):
+            return self.masks[mask_address]
+        # An expired mask is removed before the fresh attempt so a failed
+        # periodic revalidation fails closed rather than reusing stale bits.
+        self.masks.pop(mask_address, None)
+        self.mask_observed.pop(mask_address, None)
+        if now < self.mask_retry.get(mask_address, 0.0):
             return None
         definition = self.definitions[MASK_DEFINITIONS[mask_address]]
         result = diagnostic_read(device, transport, definition, store,
@@ -505,6 +686,7 @@ class DiagnosticsJob:
             self.mask_retry[mask_address] = self.clock() + 300.0
             return None
         self.masks[mask_address] = words
+        self.mask_observed[mask_address] = self.clock()
         return words
 
     def _record_skip(self, store, block, outcome, detail):
@@ -533,7 +715,7 @@ class DiagnosticsJob:
         self.index += 1
         if self.index >= len(self.queue):
             self._finish(store, "partial" if self.plan_failed else status)
-            self.next_due[plan.name] = now + plan.interval_s
+            self.next_due[plan.name] = now + plan.interval_s * self.interval_scale
             return True
         return False
 
@@ -565,7 +747,7 @@ class DiagnosticsJob:
         plan = self.plan
         if self.index >= len(self.queue):
             self._finish(store, "completed")
-            self.next_due[plan.name] = now + plan.interval_s
+            self.next_due[plan.name] = now + plan.interval_s * self.interval_scale
             return None
         block = self.queue[self.index]
         remaining = (next_deadline - now) if next_deadline is not None else None
@@ -579,7 +761,7 @@ class DiagnosticsJob:
                 "deferrals": self.deferrals,
                 "deferral_threshold_reached": self.deferrals >= self.max_deferrals}
             return None
-        mask_already_cached = block.mask_address in self.masks
+        mask_already_cached = self._cache_fresh(block.mask_address, now)
         mask_words = self._mask_for(store, device, transport, block)
         if mask_words is None:
             self._record_skip(store, block, "capability_unknown",
@@ -595,14 +777,14 @@ class DiagnosticsJob:
                 "plan": plan.name, "block": block.name}
             if self.mask_only:
                 self._finish(store, "completed")
-                self.next_due[plan.name] = now + plan.interval_s
+                self.next_due[plan.name] = now + plan.interval_s * self.interval_scale
             return None
         if self.mask_only:
             self.last_decision = {
                 "status": "capability_acquired", "request": True,
                 "plan": plan.name, "block": block.name}
             self._finish(store, "completed")
-            self.next_due[plan.name] = now + plan.interval_s
+            self.next_due[plan.name] = now + plan.interval_s * self.interval_scale
             return None
         if block.single:
             if block.mask_exception and not self.allow_pcc_mode_exception:

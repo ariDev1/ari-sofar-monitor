@@ -184,6 +184,7 @@ class Device:
     diagnostics_latency_factor: float = 2.0
     diagnostics_max_deferrals: int = 5
     diagnostics_pcc_mode_exception: bool = False
+    diagnostics_interval_scale: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -334,6 +335,9 @@ def _validate_device(device: Device) -> None:
     if not 1 <= device.diagnostics_max_deferrals <= 100:
         raise ValueError("diagnostics_max_deferrals must be 1..100")
     _boolean(device.diagnostics_pcc_mode_exception, "diagnostics_pcc_mode_exception")
+    _finite_number(device.diagnostics_interval_scale, "diagnostics_interval_scale")
+    if not 0.25 <= device.diagnostics_interval_scale <= 10.0:
+        raise ValueError("diagnostics_interval_scale must be 0.25..10")
     if device.interfaces:
         if not isinstance(device.interfaces, tuple) or any(
                 not isinstance(item, CommunicationInterface) for item in device.interfaces):

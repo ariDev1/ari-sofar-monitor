@@ -12,7 +12,24 @@ import uuid
 from .acquisition import _serialized_channel, acquire_cycle
 from .auxiliary import decode_auxiliary, mask_supports
 from .measurements import BlockResult
-from .transport.errors import transport_error_detail
+from .transport.errors import (TransportModbusExceptionError,
+                               classify_transport_exception,
+                               transport_error_detail)
+
+_COMMUNICATION_CATEGORIES = frozenset({
+    "connection_error", "connection_lost", "timeout", "device_unavailable",
+    "gateway_unavailable", "network_timeout", "gateway_timeout", "gateway_busy",
+    "protocol_error", "invalid_response"})
+
+
+def read_failure_outcome(exc):
+    """Preserve Modbus exceptions and transport/config rejections distinctly."""
+    category = classify_transport_exception(exc)
+    if isinstance(exc, TransportModbusExceptionError) or category == "modbus_exception":
+        return "modbus_exception", category
+    if category in _COMMUNICATION_CATEGORIES:
+        return "communication_error", category
+    return "transport_error", category
 
 AUX_DECODER = "ari-sofar-aux/0.4.0"
 # Explicit reviewed allowlist; never infer a physical read list from a TOML file.
@@ -131,10 +148,12 @@ def auxiliary_read(device, transport, definition, store, snapshot_id):
         except AcquisitionPaused:
             raise
         except Exception as exc:
+            outcome, category = read_failure_outcome(exc)
             block = BlockResult(definition.id, definition.address, definition.count,
                                 requested, datetime.now(timezone.utc),
                                 (time.monotonic() - start) * 1000, None,
-                                "communication_error", transport_error_detail(exc))
+                                outcome, transport_error_detail(exc),
+                                error_category=category)
         else:
             at = datetime.now(timezone.utc)
             block = BlockResult(definition.id, definition.address, definition.count,

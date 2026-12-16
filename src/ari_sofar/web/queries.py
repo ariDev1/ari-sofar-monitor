@@ -21,7 +21,7 @@ from ari_sofar.derived import (DIRECT_PCC_VOLTAGE_PATTERNS, derived,
                                operating_state_for_reference)
 from ari_sofar.diagnostics import (BLOCK_INTERPRETATIONS, MASK_DEFINITIONS,
                                    PLAN_BY_NAME, interpret_battery_total_power,
-                                   supported_block_runs)
+                                   plan_for_version, supported_block_runs)
 from ari_sofar.evidence import (
     MEASUREMENT_COLUMNS, _block, _measurement,
     _operating_state_at_or_before, calculation_inputs,
@@ -564,6 +564,7 @@ class EvidenceQueries:
                     "values": values}
 
     DIAGNOSTIC_FAILURE_OUTCOMES = ("communication_error", "connection_error",
+                                   "transport_error", "modbus_exception",
                                    "decode_error", "storage_error")
 
     @staticmethod
@@ -683,7 +684,10 @@ class EvidenceQueries:
             for plan_name in plan_names:
                 attempt = latest[plan_name]
                 basis = evidence.get(plan_name)
-                plan = PLAN_BY_NAME.get(plan_name)
+                plan_catalogue_version = (basis["catalogue_version"]
+                                          if basis is not None else
+                                          attempt.get("catalogue_version"))
+                plan = plan_for_version(plan_catalogue_version, plan_name)
                 blocks = []
                 if basis is not None:
                     for block in db.execute("""SELECT b.*,v.value_json,v.unit AS value_unit,
@@ -860,7 +864,9 @@ class EvidenceQueries:
                     "catalogue": f"{row['catalogue_id']}@{row['catalogue_version']}",
                     "decoder_version": row["decoder_version"],
                 })
-            plan = PLAN_BY_NAME.get(kind.removeprefix("diagnostics_"))
+            plan_catalogue_version = rows[0]["catalogue_version"] if rows else None
+            plan = plan_for_version(plan_catalogue_version,
+                                    kind.removeprefix("diagnostics_"))
             counter_interpretation = None
             if field in COUNTER_FIELDS:
                 interval = plan.interval_s if plan else 300.0

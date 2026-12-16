@@ -127,6 +127,9 @@ catalogue = "sofar_hyd_g3"
 # diagnostics_margin_s = 0.15
 # diagnostics_latency_factor = 2.0
 # diagnostics_max_deferrals = 5
+# Optional per-device interval multiplier for slower links (default 1.0).
+# It scales reviewed plan due intervals; it does not relax freshness policy.
+# diagnostics_interval_scale = 1.0
 # The 0x1060 sample-mode read is mask-declared unsupported on both known
 # installations. Enable only after explicit operator authorization.
 # diagnostics_pcc_mode_exception = false

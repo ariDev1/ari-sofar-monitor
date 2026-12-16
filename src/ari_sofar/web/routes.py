@@ -13,7 +13,7 @@ from ari_sofar.acquisition_control import AcquisitionControlError
 from ari_sofar.devices import (RETENTION_HOURS,
                                 active_communication_interface,
                                 configured_interfaces)
-from ari_sofar.diagnostics import HISTORY_FIELDS
+from ari_sofar.diagnostics import CONTROL_HISTORY_FIELDS, HISTORY_FIELDS
 from ari_sofar.retention import (RetentionConfirmationRequired,
                                  RetentionError)
 from .capability import ac_capability, internal_status
@@ -814,7 +814,8 @@ async def diagnostic_history(request):
     device = _device(request)
     kind = request.query.get("kind")
     field = request.query.get("field")
-    if kind not in HISTORY_FIELDS or field not in HISTORY_FIELDS[kind]:
+    allowed_fields = HISTORY_FIELDS.get(kind) or CONTROL_HISTORY_FIELDS.get(kind)
+    if allowed_fields is None or field not in allowed_fields:
         raise web.HTTPBadRequest(text="Unknown diagnostic history field")
     start, end = _range(request)
     if datetime.fromisoformat(end) - datetime.fromisoformat(start) > timedelta(hours=1):

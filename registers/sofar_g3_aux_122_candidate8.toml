@@ -1,0 +1,93 @@
+# Additive Phase 4.1 control-readiness definitions over candidate6.
+# A catalogue is not a request list: diagnostics.py contains the reviewed
+# control-readiness plan and every block still requires its capability mask.
+# Sources: SOFAR G3 Modbus Protocol English V1.22 only 3PH and the SOFAR
+# HYD-3PH / SOFAR-G3 Modbus Protocol 2021-10-14. RW labels document the
+# manufacturer register attributes; this project implements FC03 reads only.
+catalogue_id = "sofar_g3_aux_122_research"
+version = "0.7.0-candidate8"
+extends = "sofar_g3_aux_122_candidate6.toml"
+
+[[register]]
+id = "remote3_mask"
+category = "protocol_capabilities"
+address = 0x1180
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 row 653 AddressMask_Config_Remote3; 2021 PDF rows 1180-1183"
+applicability = "unknown for both local firmware generations; gates 0x1184-0x11BF; mask self-bits must be set before reading any follow-up address"
+
+[[register]]
+id = "passive_timeout"
+category = "passive_mode"
+address = 0x1184
+count = 1
+data_type = "U16"
+scale = 1
+unit = "s"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 654 Passive_Timeout; 2021 PDF row 1184 (write with 1185)"
+applicability = "documented 0..65535 s, default 0 disables timeout; RW documentation only with no write permission; firmware applicability unverified"
+
+[[register]]
+id = "passive_timeout_action"
+category = "passive_mode"
+address = 0x1185
+count = 1
+data_type = "U16"
+scale = 1
+unit = "mode"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 655 Passive_Timeout_Action; 2021 PDF row 1185"
+applicability = "documented 0 force standby, 1 restore energy-storage mode before entering passive; physical behaviour unverified; RW documentation only"
+[register.enum]
+0 = "force_standby"
+1 = "restore_previous_energy_storage_mode"
+
+[[register]]
+id = "passive_manual_gdes"
+category = "passive_mode"
+address = 0x1187
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 657 Passive_Manual_Gdes; 2021 PDF row 1187"
+applicability = "documented desired grid power Gdes, I32 high word first; both documents state positive = import from grid, negative = export to grid; V1.22 marks volatile; tracking/sign effect not physically validated locally; RW documentation only"
+
+[[register]]
+id = "passive_battery_min"
+category = "passive_mode"
+address = 0x1189
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 659 Passive_Manual_Blo; 2021 PDF row 1189"
+applicability = "CONFLICT: 2021 PDF row 1189 repeats Gdes text/sign; V1.22 identifies minimum battery charge/discharge power Blo positive = charging, negative = discharging; bound interaction unverified; RW documentation only"
+
+[[register]]
+id = "passive_battery_max"
+category = "passive_mode"
+address = 0x118B
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 661 Passive_Manual_Bup; 2021 PDF row 118B"
+applicability = "documented maximum battery charge/discharge power Bup positive = charging, negative = discharging; intended bound pair with Blo; ordering/clamping behaviour unverified; RW documentation only"

@@ -185,7 +185,8 @@ class MonitorRuntime:
                            allow_pcc_mode_exception=device.diagnostics_pcc_mode_exception,
                            margin=device.diagnostics_margin_s,
                            latency_factor=device.diagnostics_latency_factor,
-                           max_deferrals=device.diagnostics_max_deferrals)
+                           max_deferrals=device.diagnostics_max_deferrals,
+                           interval_scale=device.diagnostics_interval_scale)
                        if device.id in self.diagnostics_catalogues else None)
         except Exception as exc:
             _LOGGER.error("event=worker_failure device=%s error_class=%s",
