@@ -283,5 +283,9 @@ passed; browser groups 51 passed; 64 passed + 3 skipped; 40 passed + 3 skipped;
 * Raw snapshot evidence is stored only in ignored private local evidence
   outside Git; no serials, credentials, network details, screenshots or raw
   private measurements are committed.
-* Commits on `research/external-energy-management` are recorded in the final
-  Git report commit; no main merge, version change or release tag.
+* Commits on `research/external-energy-management` (pushed to `origin`, no main
+  merge, version change or release tag):
+  * `0c6d81c` — control: define firmware fault coverage policy and preparation classification
+  * `25705f2` — command: prepare disabled ARI physical gateway and serial coordination
+  * `ded169b` — docs: add Phase 6 physical commissioning preparation and operator procedures
+  * final documentation synchronization commit records these hashes/regression counts.
