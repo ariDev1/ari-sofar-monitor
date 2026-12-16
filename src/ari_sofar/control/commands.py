@@ -227,6 +227,37 @@ def prepare_command_plan(command_type, *, device_id: str,
                 k: v for k, v in common.items()
                 if k not in ("device_id", "firmware", "transport")})
 
+    if ctype == CommandType.PREPARE_COMBINED_BATTERY_BOUNDS:
+        blo_value = _int_value(blo_w if blo_w is not None else value,
+                               "blo_w", minimum=I32_MIN, maximum=I32_MAX)
+        bup_value = _int_value(bup_w if bup_w is not None else (current_configuration or {}).get("bup_w"),
+                               "bup_w", minimum=I32_MIN, maximum=I32_MAX)
+        if blo_value > bup_value:
+            raise ValueError("Invalid parameter range: Blo must be <= Bup")
+        words = encode_i32(blo_value) + encode_i32(bup_value)
+        decoded = {"blo_w": decode_i32(words[0:2]), "bup_w": decode_i32(words[2:4])}
+        if decoded != {"blo_w": blo_value, "bup_w": bup_value}:
+            raise ValueError("Signed I32 battery bounds round-trip verification failed")
+        return _write_plan(
+            ctype, {"parameter_id": "passive_battery_bounds_block"},
+            address=0x1189, width=4,
+            proposed_value={"blo_w": blo_value, "bup_w": bup_value},
+            raw_words=words, unit="W",
+            expected_readback={"decoded": decoded, "raw_words": list(words)},
+            write_group={
+                "documented_grouping": "0x1189 length 4 high-word-first I32 bounds block",
+                "register_order": ["0x1189/2 Blo", "0x118B/2 Bup"],
+                "requires_atomic_group_write": True,
+                "bound_pair_blo_le_bup_interaction_unverified": True,
+            },
+            extra_disallowed=[
+                "individual_battery_bound_write_outside_reviewed_group_ambiguous",
+                "bound_pair_blo_le_bup_interaction_unverified",
+            ],
+            device_id=device_id, firmware=firmware, transport=transport, **{
+                k: v for k, v in common.items()
+                if k not in ("device_id", "firmware", "transport")})
+
     if ctype == CommandType.PREPARE_COMBINED_PASSIVE_TARGET:
         gdes_value = _int_value(gdes_w if gdes_w is not None else value,
                                 "gdes_w", minimum=I32_MIN, maximum=I32_MAX)

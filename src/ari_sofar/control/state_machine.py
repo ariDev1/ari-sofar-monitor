@@ -11,7 +11,8 @@ from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from ari_sofar.ems.models import iso_now, parse_timestamp
-from ari_sofar.control.models import ControlSessionState as S
+from ari_sofar.control.models import (ControlSessionState as S,
+                                      EXECUTION_CLASSIFICATIONS)
 
 
 class InvalidStateTransition(RuntimeError):
@@ -47,17 +48,24 @@ _ALLOWED = {
 
 class ControlSessionStateMachine:
     def __init__(self, *, simulated_only: bool = True,
-                 session_id: str | None = None):
+                 session_id: str | None = None,
+                 execution_classification: str = "unit_simulation"):
         if not simulated_only:
-            raise ValueError("Phase 4 state machine supports simulated control only")
+            raise ValueError("State machine supports non-physical classifications only")
+        if execution_classification not in EXECUTION_CLASSIFICATIONS:
+            raise ValueError(
+                "Unsupported or unavailable execution classification; physical "
+                "inverter execution is forbidden in Phase 5")
         self.simulated_only = True
         self.session_id = session_id
+        self.execution_classification = execution_classification
         self.state = S.DISABLED
         self.history: list[dict[str, Any]] = []
         self.evidence: dict[str, Any] = {}
         self.authorization: dict[str, Any] | None = None
         self._record("initialized", S.DISABLED, S.DISABLED,
-                     {"simulated_only": True})
+                     {"simulated_only": True,
+                      "execution_classification": execution_classification})
 
     def _record(self, action: str, previous: S, target: S,
                 detail: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -66,6 +74,7 @@ class ControlSessionStateMachine:
             "action": action, "from": previous.value, "to": target.value,
             "detail": dict(detail or {}), "simulated_only": True,
             "physical_transmission": False,
+            "execution_classification": self.execution_classification,
         }
         self.history.append(event)
         return event
@@ -156,9 +165,15 @@ class ControlSessionStateMachine:
         if self.state not in (S.ARMED, S.ACTIVATING):
             raise InvalidStateTransition("Transmission result requires ARMED/ACTIVATING")
         data = result if isinstance(result, Mapping) else dict(result)
+        classification = data.get("execution_classification")
+        if classification is not None and classification not in EXECUTION_CLASSIFICATIONS:
+            self.fail("execution_classification_forbidden", category="separation")
+            raise InvalidStateTransition(
+                "Physical inverter execution classification is unavailable in Phase 5")
         if data.get("physical_transmission"):
             self.fail("physical_transmission_forbidden", category="separation")
-            raise InvalidStateTransition("Physical transmission is forbidden in Phase 4")
+            raise InvalidStateTransition(
+                "Physical inverter transmission is forbidden in Phase 5")
         activation = self.evidence.setdefault("activation", {})
         activation["transmission_recorded"] = True
         activation["transmission"] = dict(data)
@@ -311,6 +326,7 @@ class ControlSessionStateMachine:
             "session_id": self.session_id,
             "state": self.state.value,
             "simulated_only": True,
+            "execution_classification": self.execution_classification,
             "physical_transmission": False,
             "authorization": dict(self.authorization or {}),
             "evidence": dict(self.evidence),

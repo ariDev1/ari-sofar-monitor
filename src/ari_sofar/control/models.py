@@ -39,10 +39,18 @@ class CommandType(str, Enum):
     PREPARE_BLO = "prepare_lower_battery_power_bound"
     PREPARE_BUP = "prepare_upper_battery_power_bound"
     PREPARE_COMBINED_PASSIVE_TARGET = "prepare_combined_passive_target"
+    PREPARE_COMBINED_BATTERY_BOUNDS = "prepare_combined_battery_bounds"
     PREPARE_WATCHDOG_CONFIGURATION = "prepare_watchdog_configuration"
     PREPARE_FALLBACK_CONFIGURATION = "prepare_fallback_configuration"
     PREPARE_OPERATING_MODE_TRANSITION = "prepare_operating_mode_transition"
     PREPARE_RESTORE_ORIGINAL_CONFIGURATION = "prepare_restore_original_configuration"
+
+
+EXECUTION_CLASSIFICATIONS = (
+    "unit_simulation",
+    "virtual_serial_bench",
+    "isolated_hardware_bench",
+)
 
 
 class ControlSessionState(str, Enum):

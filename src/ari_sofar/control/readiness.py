@@ -42,7 +42,7 @@ REQUIRED_CAPABILITY_TARGETS = (
 
 _OWNERSHIP_READY = frozenset({
     "exclusive_available", "control_owner", "exclusive_control_ownership",
-    "acquired_exclusive", "simulated_exclusive",
+    "acquired_exclusive", "simulated_exclusive", "bench_exclusive",
 })
 _WATCHDOG_READY = frozenset({"verified", "simulation_verified", "ready"})
 _RESTORATION_READY = frozenset({"ready", "verified", "prepared"})

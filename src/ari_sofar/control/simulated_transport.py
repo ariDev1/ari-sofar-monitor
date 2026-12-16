@@ -217,6 +217,50 @@ class SimulatedRegisterBank:
         self.exchanges.append(record)
         return record
 
+    def apply_bench_write(self, *, address: int, words: list[int],
+                          function_code: int = 16) -> dict[str, Any]:
+        """Apply one framed bench write to the isolated simulated register map.
+
+        This is only used behind the virtual-serial bench slave after genuine
+        Modbus RTU framing/CRC validation; it is never a physical transport.
+        """
+        if function_code not in (6, 16):
+            return {"outcome": "rejected", "applied": False,
+                    "reason": "unsupported_bench_function_code"}
+        if function_code == 6 and len(words) != 1:
+            return {"outcome": "rejected", "applied": False,
+                    "reason": "fc06_requires_single_word"}
+        updated = self._stage_write(address, words)
+        if self.delay_readback_writes > 0:
+            self._pending_registers = updated
+            self._delay_remaining = int(self.delay_readback_writes)
+        else:
+            self.registers = updated
+        if 0x1110 in updated:
+            self.physical_state["energy_storage_mode"] = updated[0x1110]
+        if self.apply_physical_effect:
+            try:
+                gdes = decode_i32([updated[0x1187], updated[0x1188]])
+                blo = decode_i32([updated[0x1189], updated[0x118A]])
+                bup = decode_i32([updated[0x118B], updated[0x118C]])
+                if updated.get(0x1110, 0) == 3:
+                    self.physical_state["battery_power_w"] = float((blo + bup) / 2)
+                    self.physical_state["grid_power_w"] = float(gdes)
+                else:
+                    self.physical_state["battery_power_w"] = 0.0
+                    self.physical_state["grid_power_w"] = 0.0
+            except Exception:
+                pass
+        record = {
+            "address": address, "address_hex": f"0x{address:04X}",
+            "words": list(words), "function_code": function_code,
+            "outcome": "accepted", "applied": True,
+            "execution_classification": "virtual_serial_bench",
+            "physical_transmission": False,
+        }
+        self.exchanges.append(record)
+        return record
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "configuration": self.read_configuration(),

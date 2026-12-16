@@ -10,6 +10,7 @@ import threading
 from typing import Any, Mapping
 import uuid
 
+from ari_sofar.control.models import EXECUTION_CLASSIFICATIONS
 from ari_sofar.ems.models import iso_now
 
 CONTROL_AUDIT_SCHEMA_VERSION = 1
@@ -40,6 +41,11 @@ def _assert_simulated(payload: Any, path: str = "payload") -> None:
     if isinstance(payload, Mapping):
         if payload.get("physical_transmission") is True:
             raise ValueError(f"{path}.physical_transmission must be false")
+        classification = payload.get("execution_classification")
+        if classification is not None and classification not in EXECUTION_CLASSIFICATIONS:
+            raise ValueError(
+                f"{path}.execution_classification {classification!r} is unsupported or "
+                "unavailable (physical inverter execution is forbidden in Phase 5)")
         for key, value in payload.items():
             _assert_simulated(value, f"{path}.{key}")
     elif isinstance(payload, (list, tuple)):
@@ -130,9 +136,15 @@ class ControlAuditStore:
     def begin_session(self, *, device_id: str, firmware: str | None,
                       operator: str | None,
                       authorization: Mapping[str, Any] | None = None,
-                      started_at: str | None = None) -> str:
+                      started_at: str | None = None,
+                      execution_classification: str = "unit_simulation") -> str:
+        if execution_classification not in EXECUTION_CLASSIFICATIONS:
+            raise ValueError(
+                "Unsupported or unavailable execution classification; physical "
+                "inverter execution is forbidden in Phase 5")
         session_id = str(uuid.uuid4())
         auth = _redact(dict(authorization or {}))
+        auth["execution_classification"] = execution_classification
         _assert_simulated(auth)
         self.db.execute(
             """INSERT INTO control_sessions(session_id,started_at,device_id,
@@ -184,16 +196,34 @@ class ControlAuditStore:
                        simulated_readback: Mapping[str, Any] | None = None,
                        state_transitions: Any = None,
                        watchdog_events: Any = None, abort_events: Any = None,
-                       restoration_outcome: Mapping[str, Any] | None = None
+                       restoration_outcome: Mapping[str, Any] | None = None,
+                       execution_classification: str = "unit_simulation",
+                       bench_transaction: Mapping[str, Any] | None = None
                        ) -> int:
+        if execution_classification not in EXECUTION_CLASSIFICATIONS:
+            raise ValueError(
+                "Unsupported or unavailable execution classification; physical "
+                "inverter execution is forbidden in Phase 5")
         data = command.to_dict() if hasattr(command, "to_dict") else dict(command)
+        data["execution_classification"] = execution_classification
+        data["physical_transmission"] = False
+        if bench_transaction is not None:
+            data["bench_transaction"] = _redact(dict(bench_transaction))
         _assert_simulated(data)
         data = _redact(data)
         data["physical_transmission"] = False
-        data.setdefault("record_kind", "simulated_control_command")
+        data.setdefault(
+            "record_kind",
+            "simulated_control_command"
+            if execution_classification == "unit_simulation"
+            else "bench_control_command")
         _assert_simulated(data)
         parts = {
-            "validation_result": _redact(validation_result),
+            "validation_result": _redact({
+                **(dict(validation_result or {})),
+                "execution_classification": execution_classification,
+                **({"bench_transaction": _redact(dict(bench_transaction))}
+                   if bench_transaction is not None else {})}),
             "encoded_words": data.get("raw_encoded_words"),
             "simulated_transmission_result": _redact(simulated_transmission_result),
             "simulated_readback": _redact(simulated_readback),
@@ -265,6 +295,9 @@ class ControlAuditStore:
             "abort_events": json.loads(row[13]),
             "restoration_outcome": json.loads(row[14]),
             "physical_transmission": False,
+            "execution_classification": json.loads(row[6]).get(
+                "execution_classification", "unit_simulation"),
+            "bench_transaction": json.loads(row[6]).get("bench_transaction"),
         } for row in rows]
 
     def verify_chain(self, session_id: str) -> bool:
