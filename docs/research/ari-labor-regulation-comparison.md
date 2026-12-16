@@ -1897,8 +1897,8 @@ retained to preserve provenance.
 ## T10. Service interruption, execution and restoration
 
 * Preflight verified one operational service: PID `79507`, cwd
-  `/home/rene1/ari-sofar-monitor`, command
-  `/home/rene1/ari-sofar-monitor/.venv/bin/python -m ari_sofar.cli --config /home/rene1/ari-sofar-monitor/config.toml serve`,
+  the local repository root, command
+  `.venv/bin/python -m ari_sofar.cli --config <repository-root>/config.toml serve`,
   configuration hash
   `ef13aa68a26be2e30918757440bde7dc63ed25b2b7b59e4a465ffc32095926b3`;
   both devices `requested=true, actual=online`; schema 8; retention 6 h.

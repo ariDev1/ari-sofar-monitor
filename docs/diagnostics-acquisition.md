@@ -1,4 +1,4 @@
-# Extended diagnostics acquisition (v0.6.4 development)
+# Extended diagnostics acquisition (v0.6.4)
 
 This layer is **opt-in, read-only and disabled by default**. It extends the
 existing owning electrical worker with a small number of reviewed FC03 block
@@ -6,8 +6,9 @@ reads after the essential AC/PV/battery cycle. It never changes the essential
 1-second plan, never writes a register, never selects a firmware page and never
 scans an address.
 
-The implementation is offline-only at this stage. Physical acceptance is a
-separate, explicitly authorized procedure.
+The plans are opt-in and disabled by default. Bounded physical acceptance was
+completed on 2026-12-13; see the
+[physical acceptance record](v0.6.4-physical-acceptance-record.md).
 
 ## Catalogue and request authority
 

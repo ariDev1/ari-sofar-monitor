@@ -1,4 +1,4 @@
-# Measurement availability inventory (v0.6.4 development)
+# Measurement availability inventory
 
 Consolidated review of documented definitions, live coverage and research value.
 The machine-readable register-level matrix remains
@@ -60,20 +60,20 @@ an inverter PCC value.
 | Internal mask and other auxiliary masks | V1.22/2021; read | Generic capability declarations | Explain unsupported/unknown availability, not physical values |
 | Settings/regulation/energy management registers | Reviewed auxiliary catalogue | Configuration; selector/page reads excluded | Firmware/configuration comparison only |
 
-## 3b. Extended diagnostics prepared in v0.6.4 (not physically accepted)
+## 3b. Extended diagnostics (opt-in, disabled by default)
 
 | Area | Definitions | Capability evidence | Status |
 |---|---|---|---|
-| Inverter faults `0x0405–0x0416`, `0x0432–0x043D` | 30 U16 fault words, 480 documented bits | Mask `0x0400` not yet acquired | Catalogue/decoder/UI prepared; opt-in and disabled; V1.22 firmware applicability unverified |
+| Inverter faults `0x0405–0x0416`, `0x0432–0x043D` | 30 U16 fault words, 480 documented bits | Mask `0x0400` not yet acquired | Opt-in and mask-gated; disabled unless configured; V1.22 firmware applicability unverified |
 | Device energy `0x0684–0x069B` | 12 U32 counters | Mask `0x0680` read and supports all words on both current devices | Acquired and activated; quantized 0.01/0.1 kWh; PV increments consistent with integrated PV power within one quantum; scope of load/grid/battery counters unresolved; separate from sample integration |
-| Internal diagnostics `0x06C4–0x06CB`, `0x06CD–0x06D0` | 12 internal values | Mask `0x06C0` supports them on both current devices | Prepared; `0x06CC` remains the existing live value |
+| Internal diagnostics `0x06C4–0x06CB`, `0x06CD–0x06D0` | 12 internal values | Mask `0x06C0` supports them on both current devices | Opt-in and mask-gated; `0x06CC` remains the existing live value |
 | BMS `0x900E–0x9015`, `0x9018–0x901B` | 12 BMS values/protection/version words | Mask `0x9000` supports the addresses | Acquired and activated; `0x900E` unit unresolved (raw presentation); BMS current sign/scale/scope unresolved; SOC offset from inverter SOC constant |
 | System `0x0417–0x0422`, `0x0426–0x042B`, `0x042C–0x0431` | 22 values (16 supported) | Mask `0x0400` acquired and reviewed | Acquired and activated; `0x0426` observed as local minutes-since-midnight; runtime counters advance with elapsed time; clock timezone unestablished |
-| Battery limits/protocol `0x0644`/`0x0645`, `0x1046` | 3 configuration values | Masks `0x0640`/`0x1040` support them | Prepared; dynamic BMS authority unverified |
-| PCC context `0x1062`; `0x1060` conditional | 2 configuration values | `0x1062` supported; `0x1060` mask exception disabled | Prepared; `0x1069` documented but mask-unsupported and not requested |
+| Battery limits/protocol `0x0644`/`0x0645`, `0x1046` | 3 configuration values | Masks `0x0640`/`0x1040` support them | Opt-in and mask-gated; dynamic BMS authority unverified |
+| PCC context `0x1062`; `0x1060` conditional | 2 configuration values | `0x1062` supported; `0x1060` mask exception disabled | Opt-in and mask-gated; `0x1069` documented but mask-unsupported and not requested |
 
-No extended diagnostic value is calculation-eligible. The plans are opt-in
-and are not active in the operational service.
+No extended diagnostic value is calculation-eligible. The plans are opt-in and
+disabled by default; operator configuration decides activation.
 
 ## 4. Availability classification
 
