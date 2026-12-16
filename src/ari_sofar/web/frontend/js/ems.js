@@ -1,7 +1,7 @@
 // Persistent, read-only Energy Management research workspace (shadow only).
 // Mounted once per open; periodic refreshes update existing elements instead of
 // replacing the workspace. No physical control buttons, sliders or write API.
-import {emsStatus, emsLatest, emsHistory, emsComparison, registry} from "./api.js";
+import {emsStatus, emsLatest, emsHistory, emsComparison, controlReadiness, registry} from "./api.js";
 import {formatValue} from "./formatting.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -9,6 +9,7 @@ const REFRESH_LATEST_MS = 1000;
 const REFRESH_STATUS_MS = 4000;
 const REFRESH_HISTORY_MS = 5000;
 const REFRESH_COMPARISON_MS = 20000;
+const REFRESH_READINESS_MS = 5000;
 
 const STRATEGY_LABELS = Object.freeze({
   observe_autonomous: "Autonomous reference",
@@ -81,6 +82,54 @@ const LIMITATION_LABELS = Object.freeze({
   operating_state_missing: "Operating state missing",
   fault_indicators_missing_or_stale: "Fault/warning evidence missing or stale",
 });
+
+const READINESS_STATUS_LABELS = Object.freeze({
+  READY: "Ready (technical checks)",
+  NOT_READY: "Not ready",
+  UNKNOWN: "Unknown",
+  STALE: "Stale",
+  UNSUPPORTED: "Unsupported",
+  BLOCKED_BY_CONFIGURATION: "Blocked by configuration",
+  BLOCKED_BY_FAULT: "Blocked by fault",
+  BLOCKED_BY_BMS: "Blocked by BMS",
+  BLOCKED_BY_OWNERSHIP: "Blocked by ownership",
+  BLOCKED_BY_AUTHORIZATION: "Blocked by authorization",
+});
+const FAULT_STATUS_LABELS = Object.freeze({
+  confirmed_fault_free: "Confirmed fault-free (complete fresh coverage)",
+  confirmed_fault: "Confirmed fault",
+  unknown_fault_status: "Unknown fault status",
+  stale_fault_information: "Stale fault information",
+  unsupported_fault_information: "Unsupported fault information",
+});
+const BMS_ALARM_LABELS = Object.freeze({
+  confirmed_clear: "Confirmed clear",
+  confirmed_fault: "Confirmed BMS protection/fault",
+  unknown: "Unknown / unresolved",
+  stale: "Stale",
+  unsupported: "Unsupported",
+  invalid: "Invalid",
+});
+const READINESS_FIELDS = [
+  ["overall_status", "Overall control readiness"],
+  ["selected_inverter", "Selected inverter"],
+  ["control_authority", "Control authority"],
+  ["operating_mode", "Operating mode"],
+  ["operating_state", "Operating state"],
+  ["bms_charge_permission", "BMS charging permission"],
+  ["bms_discharge_permission", "BMS discharging permission"],
+  ["bms_communication_status", "BMS communication status"],
+  ["dynamic_charge_limit", "Dynamic charge limit"],
+  ["dynamic_discharge_limit", "Dynamic discharge limit"],
+  ["fault_status", "Fault status"],
+  ["bms_alarm_status", "BMS alarm/protection status"],
+  ["measurement_freshness", "Measurement freshness"],
+  ["communication_ownership", "Communication ownership"],
+  ["register_capabilities", "Verified register capabilities"],
+  ["watchdog", "Watchdog verification"],
+  ["restoration_plan", "Restoration-plan status"],
+  ["write_authorization", "Operator write authorization"],
+];
 
 const STATUS_FIELDS = [
   ["selected_device", "Selected inverter"],
@@ -196,6 +245,10 @@ const state = {
   comparisonDeviceId: null,
   comparisonError: false,
   comparisonUpdatedAt: null,
+  readiness: null,
+  readinessDeviceId: null,
+  readinessUpdatedAt: null,
+  readinessError: false,
   devices: null,
   historyLoading: false,
   chartZoom: null,
@@ -205,9 +258,9 @@ const state = {
   chartNodes: null,
   chartMarkerCount: 0,
   chartDecimated: false,
-  timers: {latest: null, status: null, history: null, comparison: null},
-  inFlight: {latest: false, status: false, history: false, comparison: false},
-  controllers: {latest: null, status: null, history: null, comparison: null},
+  timers: {latest: null, status: null, history: null, comparison: null, readiness: null},
+  inFlight: {latest: false, status: false, history: false, comparison: false, readiness: false},
+  controllers: {latest: null, status: null, history: null, comparison: null, readiness: null},
   elements: {},
   legendKey: null,
   strategyRows: new Map(),
@@ -523,11 +576,24 @@ function mountSkeleton() {
     "Consistent normalized signs/units; comparisons are descriptive only, not causal.");
   comparisonSection.append(comparisonSummary, comparisonState, comparisonTable, comparisonNotes);
 
-  host.append(statusSection, conditionsSection, strategySection, historySection, comparisonSection);
+  const readinessSection = buildSection("readiness", "Control readiness · read-only");
+  const readinessBanner = el("div", {className: "ems-readiness-banner",
+    id: "ems-readiness-banner"}, "Physical control locked");
+  const readinessList = metricList(READINESS_FIELDS);
+  const readinessState = el("p", {className: "ems-note", id: "ems-readiness-state"},
+    "Loading read-only control readiness…");
+  const readinessBlockers = el("div", {className: "ems-readiness-blockers",
+    id: "ems-readiness-blockers"}, "");
+  readinessSection.append(readinessBanner, readinessList.dl, readinessState, readinessBlockers);
+
+  host.append(statusSection, conditionsSection, readinessSection, strategySection,
+              historySection, comparisonSection);
 
   state.elements = {
     authorityNote, latestState, statusFields: statusList.map,
     conditionGroups: conditionFields, conditionsNote,
+    readinessBanner, readinessState, readinessBlockers,
+    readinessFields: readinessList.map,
     strategyBody: tbody, strategyDetailsBody, strategyTable,
     historyState, metricSelect, rangeSelect, strategySelect, chartSvg: svg,
     chartData, chartCursor, legend, historyEmpty,
@@ -634,6 +700,9 @@ function startTimers() {
   state.timers.comparison = setInterval(() => {
     if (state.active && !state.inFlight.comparison) refreshComparison();
   }, REFRESH_COMPARISON_MS);
+  state.timers.readiness = setInterval(() => {
+    if (state.active && !state.inFlight.readiness) refreshReadiness();
+  }, REFRESH_READINESS_MS);
 }
 
 export function updateEmsVisibility(status) {
@@ -715,6 +784,11 @@ function renderPlaceholders() {
   sameText(e.comparisonState, "Loading comparison…");
   sameText(e.comparisonNotes,
     "Consistent normalized signs/units; comparisons are descriptive only, not causal.");
+  if (e.readinessFields) {
+    for (const node of e.readinessFields.values()) setField(node, "—", {unavailable: true});
+  }
+  if (e.readinessState) sameText(e.readinessState, "Loading read-only control readiness…");
+  if (e.readinessBlockers) sameText(e.readinessBlockers, "");
   state.legendKey = null;
   state.historyLoading = false;
   state.chartZoom = null;
@@ -1404,6 +1478,152 @@ function renderHistory() {
   renderChartData();
 }
 
+function readinessHuman(value) {
+  return READINESS_STATUS_LABELS[value] ||
+    (value ? String(value).replaceAll("_", " ") : "—");
+}
+
+function statusWord(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  const text = String(value).replaceAll("_", " ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function limitText(item) {
+  if (!item) return "—";
+  if (item.usable_for_control && item.value_w != null)
+    return `${formatValue(Number(item.value_w), "power", "W", false)} W`;
+  const status = statusWord(item.status);
+  const candidate = item.derived_candidate?.conservative_power_limit_w;
+  if (candidate != null) return `${status} (candidate ${formatValue(Number(candidate), "power", "W", false)} W)`;
+  return status;
+}
+
+function renderReadiness() {
+  if (!state.mounted) return;
+  const e = state.elements;
+  if (!e.readinessFields) return;
+  const payload = state.readiness && state.readinessDeviceId === state.deviceId
+    ? state.readiness : null;
+  if (!payload) {
+    for (const node of e.readinessFields.values()) setField(node, "—", {unavailable: true});
+    sameText(e.readinessState, state.readinessError
+      ? "Control-readiness request failed — no readiness data for selected device yet"
+      : "Loading read-only control readiness…");
+    e.readinessState.title = "";
+    sameText(e.readinessBlockers, "");
+    e.readinessBlockers.title = "";
+    return;
+  }
+  const capability = payload.register_capability_evidence || {};
+  const capabilityParts = [];
+  for (const [key, label] of [["remote1_mask", "Remote1"],
+                              ["remote3_mask", "Remote3"]]) {
+    const item = capability[key] || {};
+    capabilityParts.push(`${label}: ${item.status || "unknown"}` +
+      (item.all_required_supported ? " (required registers supported)" : ""));
+  }
+  const freshness = payload.measurement_freshness || {};
+  const counts = { control_usable: 0, stale: 0, unknown: 0, unsupported: 0, research_usable: 0, display_usable: 0 };
+  for (const item of Object.values(freshness)) {
+    const key = item.classification;
+    if (key in counts) counts[key] += 1;
+  }
+  const mode = payload.operating_mode || {};
+  const stateInfo = payload.operating_state || {};
+  const modeText = mode.value == null ? "—" :
+    `${mode.value} · ${statusWord(mode.mode_name || mode.status)}` +
+    (mode.freshness && mode.freshness !== "control_usable" ? ` (${statusWord(mode.freshness)})` : "");
+  const stateTextValue = stateInfo.value == null ? "—" :
+    `${stateInfo.value} · ${statusWord(stateInfo.status)}` +
+    (stateInfo.freshness && stateInfo.freshness !== "control_usable"
+      ? ` (${statusWord(stateInfo.freshness)})` : "");
+  const bms = payload.bms || {};
+  const values = {
+    overall_status: [readinessHuman(payload.overall_status), false],
+    selected_inverter: [payload.device_name || payload.device_id || "—", false],
+    control_authority: ["Read-only monitoring · physical control locked", false],
+    operating_mode: [modeText, mode.value == null],
+    operating_state: [stateTextValue, stateInfo.value == null],
+    bms_charge_permission: [statusWord(bms.charge_permission?.status), bms.charge_permission?.status !== "permitted"],
+    bms_discharge_permission: [statusWord(bms.discharge_permission?.status), bms.discharge_permission?.status !== "permitted"],
+    bms_communication_status: [statusWord(bms.communication_status?.status), bms.communication_status?.status !== "confirmed_ok"],
+    dynamic_charge_limit: [limitText(payload.dynamic_power_limits?.charge), !(payload.dynamic_power_limits?.charge?.usable_for_control)],
+    dynamic_discharge_limit: [limitText(payload.dynamic_power_limits?.discharge), !(payload.dynamic_power_limits?.discharge?.usable_for_control)],
+    fault_status: [FAULT_STATUS_LABELS[payload.fault_status?.status] || statusWord(payload.fault_status?.status), payload.fault_status?.status !== "confirmed_fault_free"],
+    bms_alarm_status: [BMS_ALARM_LABELS[payload.bms_alarm_status?.status] || statusWord(payload.bms_alarm_status?.status), payload.bms_alarm_status?.status !== "confirmed_clear"],
+    measurement_freshness: [`${counts.control_usable} control-fresh · ${counts.stale} stale · ${counts.unknown} unknown · ${counts.unsupported} unsupported`, counts.control_usable === 0],
+    communication_ownership: [statusWord(payload.control_ownership?.status), !payload.control_ownership?.exclusive_control_ownership],
+    register_capabilities: [capabilityParts.join(" · ") || "—", !(capability.remote1_mask?.all_required_supported && capability.remote3_mask?.all_required_supported)],
+    watchdog: [statusWord(payload.watchdog?.status), payload.watchdog?.status !== "verified"],
+    restoration_plan: [statusWord(payload.restoration_plan?.status), payload.restoration_plan?.status !== "verified"],
+    write_authorization: ["Not granted — physical control locked", true],
+  };
+  for (const [key, node] of e.readinessFields) {
+    const [text, unavailable] = values[key] || ["—", true];
+    let title = "";
+    if (key === "dynamic_charge_limit" || key === "dynamic_discharge_limit") {
+      const item = key === "dynamic_charge_limit"
+        ? payload.dynamic_power_limits?.charge : payload.dynamic_power_limits?.discharge;
+      title = [...(item?.reasons || []), item?.derived_candidate?.validation_status || ""]
+        .filter(Boolean).join(" · ");
+    } else if (key === "overall_status") {
+      title = (payload.readiness_reasons || []).join(", ");
+    } else if (key === "measurement_freshness") {
+      title = `Control max-age policy: ${counts.control_usable} usable; ${counts.stale} stale; ${counts.unknown} unknown; ${counts.unsupported} unsupported`;
+    }
+    setField(node, text, {unavailable, title});
+    if (key === "overall_status") {
+      const kind = payload.overall_status === "READY" ? "valid" :
+        String(payload.overall_status || "unknown").toLowerCase();
+      if (node.dataset.kind !== kind) node.dataset.kind = kind;
+    }
+  }
+  const blockers = payload.blockers || [];
+  const blockerText = blockers.length
+    ? "Blockers: " + blockers.map(item => `${item.code} (${item.status})`).join(" · ")
+    : "No technical control-readiness blockers reported (physical control remains locked).";
+  sameText(e.readinessBlockers, blockerText);
+  e.readinessBlockers.title = blockers.map(item => `${item.code}: ${item.detail}`).join("\n");
+  const updated = state.readinessUpdatedAt ? formatTimestamp(state.readinessUpdatedAt) : "—";
+  sameText(e.readinessState, state.readinessError
+    ? `Temporary API failure — showing last valid control readiness from ${updated}`
+    : `Read-only readiness from persisted evidence · ${updated} · technical readiness is not write authorization`);
+  e.readinessState.title = timestampTitle(state.readinessUpdatedAt);
+}
+
+async function refreshReadiness() {
+  if (!state.active || !state.deviceId || state.inFlight.readiness) return;
+  const generation = state.generation;
+  const deviceId = state.deviceId;
+  state.inFlight.readiness = true;
+  const controller = new AbortController();
+  state.controllers.readiness = controller;
+  try {
+    const data = await controlReadiness(deviceId, controller.signal);
+    if (generation !== state.generation || deviceId !== state.deviceId || !state.active) return;
+    if (!data || data.device_id !== deviceId ||
+        typeof data.overall_status !== "string") {
+      throw new Error("Invalid or mismatched control readiness response");
+    }
+    state.readiness = data;
+    state.readinessDeviceId = deviceId;
+    state.readinessUpdatedAt = new Date().toISOString();
+    state.readinessError = false;
+    renderReadiness();
+  } catch (error) {
+    if (error?.name === "AbortError" || generation !== state.generation ||
+        deviceId !== state.deviceId) return;
+    state.readinessError = true;
+    renderReadiness();
+  } finally {
+    if (state.controllers.readiness === controller) {
+      state.inFlight.readiness = false;
+      state.controllers.readiness = null;
+    }
+  }
+}
+
 async function loadDevices(signal = undefined) {
   if (state.devices) return state.devices;
   const result = await registry(signal);
@@ -1596,7 +1816,7 @@ async function refreshComparison() {
 }
 
 function switchDevice(deviceId) {
-  for (const name of ["latest", "status", "history", "comparison"])
+  for (const name of ["latest", "status", "history", "comparison", "readiness"])
     cancelResource(name);
   state.generation++;
   state.deviceId = deviceId;
@@ -1618,6 +1838,10 @@ function switchDevice(deviceId) {
   state.comparisonDeviceId = null;
   state.comparisonError = false;
   state.comparisonUpdatedAt = null;
+  state.readiness = null;
+  state.readinessDeviceId = null;
+  state.readinessUpdatedAt = null;
+  state.readinessError = false;
   renderPlaceholders();
 }
 
@@ -1642,12 +1866,14 @@ export async function loadEmsWorkspace(deviceId) {
     // DOM visible and refresh resources independently.
     renderAuthority();
     renderLatest();
+    renderReadiness();
     renderHistory();
     renderComparison();
   }
   if (refreshNow) {
     refreshStatus();
     refreshLatest();
+    refreshReadiness();
     refreshHistory({reset: changed || state.historyDeviceId !== deviceId});
     refreshComparison();
   }

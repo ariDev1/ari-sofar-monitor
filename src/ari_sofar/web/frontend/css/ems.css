@@ -77,3 +77,7 @@
   .ems-authority { align-items: flex-start; flex-direction: column; }
   .ems-authority span:last-child { text-align: left; }
 }
+
+.ems-readiness-banner { display: inline-block; margin-bottom: 6px; padding: 4px 8px; border: 1px solid var(--warning); background: var(--warn-soft); color: var(--text); font: 800 .62rem var(--mono); letter-spacing: .06em; }
+.ems-section[data-ems-section="readiness"] .ems-grid { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 3px 18px; }
+.ems-readiness-blockers { margin-top: 6px; color: var(--muted); font: .54rem/1.45 var(--mono); white-space: pre-line; overflow-wrap: anywhere; }

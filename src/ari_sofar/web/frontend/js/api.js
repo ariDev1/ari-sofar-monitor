@@ -89,3 +89,5 @@ export const emsComparison = (deviceA, deviceB, start = null, end = null,
     ...(start ? {start} : {}), ...(end ? {end} : {})})}`, signal);
 export const emsAnnotations = id => get(
   `/api/v1/ems/devices/${encodeURIComponent(id)}/annotations`);
+export const controlReadiness = (id, signal) => get(
+  `/api/v1/ems/devices/${encodeURIComponent(id)}/control-readiness`, signal);

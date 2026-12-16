@@ -140,10 +140,14 @@ def test_ems_workspace_visible_enabled_readonly_sections_and_chart(ems_service):
         page.get_by_text("Shadow mode — no physical control", exact=True).wait_for(timeout=10000)
         # All required workspace sections are present.
         for heading in ("Research status", "Electrical operating conditions",
-                        "Strategy comparison", "Historical analysis",
-                        "ARI versus Labor"):
+                        "Control readiness", "Strategy comparison",
+                        "Historical analysis", "ARI versus Labor"):
             page.get_by_text(heading, exact=False).first.wait_for(timeout=10000)
+        page.locator("#ems-readiness-state").get_by_text(
+            "Read-only readiness from persisted evidence", exact=False).wait_for(timeout=10000)
         workspace_text = drawer.inner_text()
+        assert "Physical control locked" in workspace_text
+        assert "Not granted — physical control locked" in workspace_text
         assert "ARI synthetic" in workspace_text
         assert "self-use" not in workspace_text or True  # mode unavailable if state missing
         assert "Zero PCC" in workspace_text
@@ -233,6 +237,7 @@ def test_ems_workspace_hidden_by_default_and_theme_compatible(ems_disabled_servi
                 " border: getComputedStyle(e.querySelector('.ems-section')).borderTopColor})")
             assert style["color"] == color, (theme, style)
             assert page.locator("#ems-strategy-table tr[data-strategy=zero_pcc]").count() == 1
+            assert page.get_by_text("Physical control locked", exact=True).is_visible()
             assert not errors, (theme, errors)
             page.close()
             context.close()
@@ -307,6 +312,8 @@ OBSERVER_JS = r"""
   const obs = {
     samples: [], removed: 0, removedSections: 0,
     sectionNode: host.querySelector('[data-ems-section="status"]'),
+    readinessNode: host.querySelector('[data-ems-section="readiness"]'),
+    readinessFieldNode: host.querySelector('[data-ems-field="overall_status"]'),
     tableNode: host.querySelector("#ems-strategy-table"),
     chartNode: host.querySelector("#ems-history-plot"),
     chartPathNode: host.querySelector("#ems-history-plot path.ems-series"),
@@ -317,7 +324,8 @@ OBSERVER_JS = r"""
     const rows = host.querySelectorAll("#ems-strategy-body tr[data-strategy]").length;
     const paths = host.querySelectorAll("#ems-history-plot path.ems-series").length;
     const comparisonRows = host.querySelectorAll("#ems-comparison-body tr[data-metric]").length;
-    const loading = host.innerText.includes("Loading research evidence");
+    const loading = host.innerText.includes("Loading research evidence") ||
+      host.innerText.includes("Loading read-only control readiness");
     obs.samples.push({t: performance.now(), sections, rows, paths, comparisonRows, loading});
   };
   obs.sample = sample;
@@ -363,6 +371,8 @@ def _open_populated_workspace(page, service):
         state="visible", timeout=10000)
     page.locator("#ems-history-plot path.ems-series").first.wait_for(timeout=10000)
     page.locator("#ems-comparison-body tr[data-metric]").first.wait_for(timeout=10000)
+    page.locator("#ems-readiness-state").get_by_text(
+        "Read-only readiness from persisted evidence", exact=False).wait_for(timeout=10000)
     page.locator("#ems-body").get_by_text("Zero PCC", exact=True).first.wait_for(timeout=5000)
     return drawer
 
@@ -379,7 +389,7 @@ def _observer_summary(page):
       const host = document.getElementById("ems-body");
       return {
         sample_count: obs.samples.length,
-        blank_samples: obs.samples.filter(s => s.sections < 5 || s.rows < 3 ||
+        blank_samples: obs.samples.filter(s => s.sections < 6 || s.rows < 3 ||
           s.paths < 1 || s.comparisonRows < 1 || s.loading).length,
         min_sections: Math.min(...obs.samples.map(s => s.sections)),
         min_rows: Math.min(...obs.samples.map(s => s.rows)),
@@ -389,6 +399,9 @@ def _observer_summary(page):
         removed: obs.removed,
         removed_sections: obs.removedSections,
         same_section: obs.sectionNode === host.querySelector('[data-ems-section="status"]'),
+        same_readiness: obs.readinessNode === host.querySelector('[data-ems-section="readiness"]'),
+        same_readiness_field: obs.readinessFieldNode ===
+          host.querySelector('[data-ems-field="overall_status"]'),
         same_table: obs.tableNode === host.querySelector("#ems-strategy-table"),
         same_chart: obs.chartNode === host.querySelector("#ems-history-plot"),
         same_chart_path: obs.chartPathNode ===
@@ -488,11 +501,13 @@ def test_ems_workspace_continuous_refresh_keeps_dom_visible_and_selections(ems_s
             assert summary["sample_count"] >= 20
             assert summary["blank_samples"] == 0, summary
             assert summary["loading_samples"] == 0, summary
-            assert summary["min_sections"] == 5, summary
+            assert summary["min_sections"] == 6, summary
             assert summary["min_rows"] >= 3, summary
             assert summary["removed"] == 0, summary
             assert summary["removed_sections"] == 0, summary
-            assert summary["same_section"] and summary["same_table"] and summary["same_chart"]
+            assert summary["same_section"] and summary["same_readiness"]
+            assert summary["same_readiness_field"]
+            assert summary["same_table"] and summary["same_chart"]
             assert summary["same_chart_path"]
             logs = _ems_logs(page)
             _assert_no_overlaps(logs)
@@ -687,6 +702,46 @@ def test_ems_workspace_device_switches_range_pending_close_reopen_and_cleanup(em
             assert 2 <= len(recent) <= 4, len(recent)
             _assert_no_overlaps(_ems_logs(page))
             assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
+            assert not errors, errors
+        finally:
+            page.close()
+            context.close()
+            browser.close()
+
+
+def test_control_readiness_persistent_refresh_and_error_retention(ems_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        context, page, errors = _new_harness_page(browser, ems_service)
+        try:
+            _open_populated_workspace(page, ems_service)
+            _install_observer(page)
+            initial = page.locator('[data-ems-field="overall_status"]').inner_text()
+            assert initial and initial != "—"
+            assert page.locator("#ems-readiness-banner").inner_text() == "Physical control locked"
+            # Delayed readiness response must not clear the populated section.
+            _configure_rules(page, delay={"match": "/control-readiness",
+                                          "delayMs": 700, "times": 1})
+            page.wait_for_function("""() => window.__emsTest.logs.some(entry =>
+              entry.url.includes('/control-readiness') && entry.delayed)""",
+              timeout=8000)
+            assert page.locator("#ems-readiness-banner").inner_text() == "Physical control locked"
+            assert page.locator('[data-ems-field="overall_status"]').inner_text() not in ("", "—")
+            page.wait_for_timeout(5200)
+            # A readiness failure retains last valid values and marks stale.
+            _configure_rules(page, fail={"match": "/control-readiness", "fail": True,
+                                         "times": 1, "delayMs": 20})
+            page.get_by_text("Temporary API failure — showing last valid control readiness",
+                             exact=False).wait_for(timeout=8000)
+            assert page.locator('[data-ems-field="overall_status"]').inner_text() not in ("", "—")
+            assert page.locator("#ems-readiness-banner").inner_text() == "Physical control locked"
+            assert page.locator("#ems-readiness-blockers").inner_text().strip()
+            summary = _observer_summary(page)
+            assert summary["blank_samples"] == 0, summary
+            assert summary["removed"] == 0, summary
+            assert summary["same_readiness"] and summary["same_readiness_field"]
+            assert page.locator('[data-drawer="ems"] button').count() == 1
             assert not errors, errors
         finally:
             page.close()
