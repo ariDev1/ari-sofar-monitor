@@ -3,6 +3,7 @@ import {diagnostic, raw, catalogue, cycle, latest as latestSnapshot, auxiliarySn
   extendedDiagnostics} from "./api.js";
 import {displayUnit, hexWord, onlineGroups, setBitList, packLayoutText} from "./measurements.js";
 import {loadMeterDrawer} from "./meter.js";
+import {loadEmsWorkspace} from "./ems.js";
 let currentDevice = null, currentCycle = null, lastRaw = null;
 // A drawer render is superseded only by another drawer render or by a device
 // change. Background measurement refreshes advance their own context counter
@@ -897,6 +898,10 @@ async function loadDrawer(name, deviceId, cycleId) {
   const token = ++drawerRender;
   if (name === "meter") {
     await loadMeterDrawer(deviceId);
+    return;
+  }
+  if (name === "ems") {
+    await loadEmsWorkspace(deviceId);
     return;
   }
   if (name === "device") {

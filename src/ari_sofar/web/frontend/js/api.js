@@ -70,3 +70,15 @@ export const extendedDiagnostics = (id, signal) => get(
 export const meterComparison = (id, start, end, tolerance = 2) => get(
   `/api/v1/meters/comparison?${new URLSearchParams({meter_id: id, start, end,
     tolerance_s: tolerance})}`);
+
+export const emsStatus = () => get("/api/v1/ems/status");
+export const emsLatest = id => get(`/api/v1/ems/devices/${encodeURIComponent(id)}/latest`);
+export const emsHistory = (id, start, end, limit = 600, strategy = null) => get(
+  `/api/v1/ems/devices/${encodeURIComponent(id)}/history?${new URLSearchParams({
+    start, end, limit, ...(strategy ? {strategy} : {})})}`);
+export const emsComparison = (deviceA, deviceB, start = null, end = null) => get(
+  `/api/v1/ems/comparison?${new URLSearchParams({
+    device_a: deviceA, device_b: deviceB,
+    ...(start ? {start} : {}), ...(end ? {end} : {})})}`);
+export const emsAnnotations = id => get(
+  `/api/v1/ems/devices/${encodeURIComponent(id)}/annotations`);

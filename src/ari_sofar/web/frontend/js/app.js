@@ -11,6 +11,7 @@ import {renderInternal, setupInternal} from "./internal.js";
 import {setupWorkspace, updateSummaries, isPanelContentHidden, isFocusMode,
   onPanelExpanded, onFocusChange} from "./workspace.js";
 import {setupMeasurementPresentation} from "./measurement-presentation.js";
+import {setupEms} from "./ems.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
 let selected = null, generation = 0, socket = null, snapshot = null;
@@ -373,6 +374,7 @@ async function init() {
   setupMeasurementPresentation();
   setupWorkspace();
   setupDrawers();
+  setupEms().catch(() => {});
   setupStorage();
   setupHistory();
   setupInternal();
