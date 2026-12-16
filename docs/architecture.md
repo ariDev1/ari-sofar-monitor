@@ -111,9 +111,9 @@ Calculated historical series use catalogue-aware stored block/measurement identi
 Operational database tools: `ari-sofar backup` (SQLite online backup API, explicit new destination, private permissions, atomic publish/cleanup, metadata/verification), `ari-sofar check-db` (quick/full SQLite integrity, schema/required index and foreign-key checks with documented costs), and `ari-sofar restore` (verified backup to a new destination only, never overwriting/running-database replacement). Retention continues bounded deletion batches with latest-knowledge preservation; storage report device ranges use index-ordered lookups and keep-set discovery avoids full history window partitions. Benchmark interpretation limits: million-cycle results use reduced measurement density and RAM-backed tmpfs storage and only three repeated observations; synthetic migration measurements are planning evidence only, and production migration duration and storage requirements depend on the actual database, filesystem and workload. See [v0.9.2 database migration](v0.9.2-database-migration.md), [backup/recovery](v0.9.2-backup-recovery.md), [performance/architecture](v0.9.2-performance-architecture.md), [final acceptance review](v0.9.2-acceptance-review.md), and [implementation report](v0.9.2-implementation-report.md).
 
 
-## v0.9.2.1 candidate: native read-only Modbus RTU transport
+## v0.9.2.1 native read-only Modbus RTU transport
 
-The `feature/v0.9.2.1-modbus-rtu` candidate keeps application version 0.9.2 and
+The v0.9.2.1 release uses application version 0.9.2.1 and
 schema v9 and adds `ari_sofar.transport.modbus_rtu` through the existing
 transport registry (`solarman_v5` and `modbus_rtu`; `modbus_tcp` remains
 unsupported). One device can use native RTU while another keeps SOLARMAN;
@@ -154,8 +154,8 @@ is introduced.
 
 ## v0.9.2.1 flexible communication and remote RS485 gateway
 
-The candidate extends the v0.9.2.1 work with a physical-inverter /
-communication-interface separation. `Device` remains the stable measurement
+The v0.9.2.1 release adds physical-inverter /
+communication-interface separation on top of the native RTU transport. `Device` remains the stable measurement
 and history identity; additive `[[devices.interfaces]]` configuration defines
 one or more interfaces (`solarman_v5`, local `modbus_rtu`, remote `remote_rtu`).
 Legacy flat single-transport rows remain valid and synthesize one `legacy`

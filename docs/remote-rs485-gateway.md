@@ -1,10 +1,10 @@
 # Remote RS485 Gateway and Flexible Communication Interfaces
 
-Authoritative reference for the v0.9.2.1 candidate: native `modbus_rtu`,
-existing `solarman_v5`, and the new authenticated `remote_rtu` transport.
+Authoritative reference for v0.9.2.1: native `modbus_rtu`,
+existing `solarman_v5`, and the authenticated `remote_rtu` transport.
 
-Application version remains 0.9.2; database schema remains **v9**. No schema
-v10 or runtime interface-switching control is implemented in this stage.
+Application version is 0.9.2.1; database schema remains **v9**. No schema
+v10 or runtime interface-switching control is implemented in this release.
 
 ## Supported transports
 

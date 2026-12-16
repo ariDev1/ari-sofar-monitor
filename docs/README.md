@@ -1,7 +1,7 @@
 # Documentation index
 
 Authoritative release history is maintained in [CHANGELOG.md](../CHANGELOG.md);
-current application version is 0.9.2 with database schema v9. Historical
+current application version is 0.9.2.1 with database schema v9. Historical
 version-prefixed reports removed from the current tree remain available from
 their original Git release tags below and in Git history.
 

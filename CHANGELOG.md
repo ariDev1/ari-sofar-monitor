@@ -1,9 +1,9 @@
 # Changelog
 
-## 0.9.2.1 — Native Modbus RTU, flexible interfaces and remote RS485 gateway (candidate; not released)
+## 0.9.2.1 — Native Modbus RTU, flexible interfaces and remote RS485 gateway
 - Add native read-only Modbus RTU transport (`ari_sofar.transport.modbus_rtu`)
   and authenticated `remote_rtu` transport through the existing transport
-  registry alongside `solarman_v5`; application version remains 0.9.2 and
+  registry alongside `solarman_v5`; application version is 0.9.2.1 and
   database schema remains v9 with no schema change. `modbus_tcp` and raw serial
   forwarders remain explicitly unsupported.
 - Implement FC03-only request/response framing with CRC-16 Modbus, strict
@@ -68,8 +68,11 @@
   transport-specific parameters, gateway/serial timing and failure distinction,
   credentials/logger serial withholding, no runtime switch control, and explicit
   current-configuration-only/historical schema-v9 provenance limitation.
-- Offline verification: **734 passed, 6 skipped, 0 failed** (browser acceptance
-  **180 passed, 6 skipped**; 39 new tests over the 695/179 baseline) including
+- Treat legacy inverter identity placeholders `"Not verified"` and
+  `"Not configured"` as unavailable identity references rather than expected
+  serials, preserving genuine mismatch protection and legacy Labor acquisition.
+- Offline verification: **737 passed, 6 skipped, 0 failed** (browser acceptance
+  **180 passed, 6 skipped**; 42 new tests over the 695/179 baseline) including
   fake serial, pseudo-terminal, ownership, flexible configuration, identity,
   protocol/security/TLS/allowlist/duplicate/timeout tests, actual gateway+client
   end-to-end simulated service/viewer equivalence across all three transports,

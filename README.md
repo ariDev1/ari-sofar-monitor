@@ -1,14 +1,14 @@
 # ARI SOFAR Monitor
 
-**Version 0.9.2 — Database Performance and Architectural Hardening** is the
-published release. The `feature/v0.9.2.1-modbus-rtu` candidate adds flexible
+**Version 0.9.2.1 — Native Modbus RTU, Flexible Communication Interfaces and Remote RS485 Gateway** is the
+published release. It adds flexible
 per-inverter communication interfaces supporting existing SOLARMAN v5, native
 local Modbus RTU (FC03), and the authenticated `remote_rtu` transport via a
 dedicated lightweight ARI RS485 gateway. Multiple alternatives may be configured
 per physical inverter with explicit active-interface selection (currently via
 configuration and controlled service restart; no automatic fallback and no
 runtime switch button). Modbus TCP/raw serial forwarding remain explicitly
-unsupported. Application version remains 0.9.2 and schema remains **v9**.
+unsupported. Application version is 0.9.2.1 and schema remains **v9**.
 Current features include local-first read-only SOFAR HYD acquisition, raw-before-
 decode SQLite evidence storage with schema **v9**,
 bounded indexed history/calculated queries, compact/full API projections,
@@ -18,7 +18,8 @@ redacted logging, and a browser workstation with Dark, Light and Instrument
 themes, Measurement History, Focus Mode, diagnostics, drawers, sample
 inspector and paused/resumed acquisition or chart follow. No cloud service,
 external frontend assets or Node build is required. Existing schema-v8
-deployments remain on v8 until a separately operator-authorized migration.
+deployments remain on v8 until a separately operator-authorized migration;
+v0.9.2.1 introduces no schema change beyond v9.
 See [CHANGELOG.md](CHANGELOG.md) for authoritative release history and
 [docs/README.md](docs/README.md) for the complete documentation index,
 including historical reports available from their original release tags.
