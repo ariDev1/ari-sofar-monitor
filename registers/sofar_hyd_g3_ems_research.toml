@@ -1,0 +1,504 @@
+# Separate, disabled-by-default research catalogue for SOFAR HYD external
+# energy-management / Passive Mode investigation.
+#
+# A catalogue is documentation, NOT an authorization to poll production
+# devices and NEVER a write permission. `access = "RW"` records what the
+# manufacturer protocol documents; this project implements FC03 reads only.
+# The reviewed fixed request plan lives in src/ari_sofar/ems_research.py and
+# must be invoked only through tools/ems_diagnostic.py under exclusive
+# ServiceOwnership. Nothing in production acquisition, diagnostics, metadata,
+# web/API or browser code references this catalogue.
+#
+# Primary sources:
+# 1. SOFAR G3 Modbus Protocol English V1.22 only 3PH workbook (sheet
+#    "Address Description", section 4.2 rows 609-662; "Version update log").
+# 2. SOFAR HYD-3PH / SOFAR-G3 Modbus Protocol PDF dated 2021-10-14, Remote
+#    control section 0x1100-0x12FF rows 1100-11A9.
+# Community implementations (evcc sofarsolar-g3, ha-solarman sofar_g3hyd.yaml,
+# mimikm/HA-Sofar-Modbus, vbartusevicius/sofarsolar-mqtt) are corroborating
+# implementation evidence only; they are not manufacturer validation.
+#
+# Local firmware applicability is UNVERIFIED for ARI (V120005, protocol 01.36)
+# and Labor (V112351, protocol 01.08). No local physical read or write has been
+# performed for these definitions. Signed 32-bit values use high word at the
+# lower address (word_order = "high_first").
+catalogue_id = "sofar_hyd_g3_ems_research"
+version = "0.1.0"
+research_only = true
+enabled_by_default = false
+application_write_permission = false
+protocol_function_code = 3
+firmware_applicability = "unverified for ARI V120005/01.36 and Labor V112351/01.08"
+
+[[register]]
+id = "remote_control_mask"
+category = "protocol_capabilities"
+address = 0x1100
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 sheet Address Description row 609 AddressMask_Config_Remote1; 2021 PDF Remote control 0x1100-0x1103"
+applicability = "unknown for both local firmware generations; mask self-bits (base+0..base+3) must be set before interpreting capability bits"
+
+[[register]]
+id = "remote_on_off_control"
+category = "remote_control"
+address = 0x1104
+count = 1
+data_type = "U16"
+scale = 1
+unit = "mode"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 610 Remote_On_Off_Control; 2021 PDF row 1104; V1.22 write-address note contains typo 0x10A5"
+applicability = "documented 0 power off / 1 power on; RW documentation only, read-only FC03 candidate; firmware applicability unverified; no write permission"
+[register.enum]
+0 = "power_off"
+1 = "power_on"
+
+[[register]]
+id = "power_control_flags"
+category = "remote_control"
+address = 0x1105
+count = 1
+data_type = "U16"
+scale = 1
+unit = "bitmask"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 611 Power_Control; 2021 PDF row 1105 (bits 0-2 only)"
+applicability = "RW documentation only; read-only FC03 candidate; 2021 PDF documents bits 0 active enable, 1 reactive enable, 2 reactive mode (0 reactive/1 PF); V1.22 adds bits 3 SVG enable and 4 SVG mode, so bits 3-4 are version-dependent/unresolved; unknown bits are preserved"
+
+[[register]]
+id = "active_export_limit"
+category = "remote_control"
+address = 0x1106
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "%"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 612 Active_Power_Export_Limit; 2021 PDF row 1106"
+applicability = "documented 0..1000 (0..100.0 %) output maximum active power percentage under remote power control; RW documentation only; firmware behavior/priority unverified"
+
+[[register]]
+id = "active_import_limit"
+category = "remote_control"
+address = 0x1107
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "%"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 613 Active_Power_Import_Limit; 2021 PDF row 1107"
+applicability = "documented 0..1000 (0..100.0 %) input maximum active power percentage under remote power control; RW documentation only; firmware behavior/priority unverified"
+
+[[register]]
+id = "reactive_power_setpoint"
+category = "remote_control"
+address = 0x1108
+count = 1
+data_type = "I16"
+scale = 0.1
+unit = "%"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 614 Reactive_Power_Setting; 2021 PDF row 1108 (inverter end positive leading / negative lagging)"
+applicability = "documented -1000..1000 (-100.0..100.0 %) reactive power percentage; signed raw preserved; RW documentation only; model limit and firmware applicability unverified"
+
+[[register]]
+id = "power_factor_setpoint"
+category = "remote_control"
+address = 0x1109
+count = 1
+data_type = "I16"
+scale = 0.01
+unit = "p.u."
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 615 Power_Factor_Setting; 2021 PDF row 1109 (positive leading / negative lagging)"
+applicability = "documented -100..100 (-1.00..1.00 p.u.); signed raw preserved; RW documentation only; model limit and firmware applicability unverified"
+
+[[register]]
+id = "active_power_limit_speed"
+category = "remote_control"
+address = 0x110A
+count = 1
+data_type = "U16"
+scale = 1
+unit = "%"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 616 Active_Power_Limit_Speed; 2021 PDF row 110A"
+applicability = "documented active power limit change rate 1..65535 %; meaning tied to remote power control flags; RW documentation only; firmware applicability unverified"
+
+[[register]]
+id = "reactive_power_response_time"
+category = "remote_control"
+address = 0x110B
+count = 1
+data_type = "U16"
+scale = 0.1
+unit = "s"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 617 Reactive_Power_Response_Time; 2021 PDF row 110B"
+applicability = "documented reactive power setting response time 0..6553.5 s; meaning tied to remote power control flags; RW documentation only; firmware applicability unverified"
+
+[[register]]
+id = "svg_fixed_reactive_power_setting"
+category = "remote_control"
+address = 0x110C
+count = 1
+data_type = "I16"
+scale = 0.1
+unit = "kvar"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 618 SVG_Fixed_Reactive_Power_Setting; reserved/not defined in 2021 PDF Remote control table"
+applicability = "V1.22-only documented SVG fixed reactive power -3276.8..3276.7 kvar, marked not used/readable; conflicting/absent in 2021 PDF; RW documentation only; firmware applicability unverified"
+
+[[register]]
+id = "energy_storage_mode"
+category = "energy_management"
+address = 0x1110
+count = 1
+data_type = "U16"
+scale = 1
+unit = "mode"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 620 Energy_Storage_Mode_Control; 2021 PDF row 1110"
+applicability = "common documented modes 0 self-use, 1 time-of-use tariff, 2 timed charge/discharge, 3 passive/manual, 4 peak-shaving; V1.22 text also names 5 off-grid and 6 generator despite adjacent range 0..4 (community mapping also mentions 7); values outside 0..4 intentionally remain unknown; RW documentation only; both local devices stored raw 0 self-use but Passive Mode 3 effect unverified"
+[register.enum]
+0 = "self_consumption"
+1 = "time_of_use_tariff"
+2 = "timed_charge_discharge"
+3 = "passive"
+4 = "peak_shaving"
+
+[[register]]
+id = "timed_control_enable"
+category = "energy_management"
+address = 0x1112
+count = 1
+data_type = "U16"
+scale = 1
+unit = "bitmask"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 622 Timing_On_Off_Control; 2021 PDF row 1112"
+applicability = "documented bitfield bit0 charge enable, bit1 discharge enable; selector register 0x1111 intentionally not included/requested; RW documentation only; firmware applicability unverified"
+[register.enum]
+0 = "disabled"
+1 = "charge_enable"
+2 = "discharge_enable"
+3 = "charge_and_discharge_enable"
+
+[[register]]
+id = "remote3_mask"
+category = "protocol_capabilities"
+address = 0x1180
+count = 4
+data_type = "MASK64"
+scale = 1
+unit = "bitmask"
+access = "R"
+function_code = 3
+source = "SOFAR G3 V1.22 row 653 AddressMask_Config_Remote3; 2021 PDF rows 1180-1183"
+applicability = "unknown for both local firmware generations; gates 0x1184-0x11BF; mask self-bits must be set before reading any follow-up address"
+
+[[register]]
+id = "passive_timeout"
+category = "passive_mode"
+address = 0x1184
+count = 1
+data_type = "U16"
+scale = 1
+unit = "s"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 654 Passive_Timeout; 2021 PDF row 1184 (must be written together with 1185)"
+applicability = "documented 0..65535 s, default 0 disables timeout; V1.22 says write fixed first address 0x1184 length 2 with 1185; community reports shortest display/selectable 300 s but that is an app-level observation not register documentation; RW documentation only with no write permission; firmware applicability unverified"
+
+[[register]]
+id = "passive_timeout_action"
+category = "passive_mode"
+address = 0x1185
+count = 1
+data_type = "U16"
+scale = 1
+unit = "mode"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 655 Passive_Timeout_Action; 2021 PDF row 1185"
+applicability = "documented 0 force standby, 1 restore energy-storage mode before entering passive; RW documentation only; firmware applicability unverified"
+[register.enum]
+0 = "force_standby"
+1 = "restore_previous_energy_storage_mode"
+
+[[register]]
+id = "passive_manual_gdes"
+category = "passive_mode"
+address = 0x1187
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 657 Passive_Manual_Gdes; 2021 PDF row 1187"
+applicability = "documented desired grid power Gdes, I32 high word first, -2147483648..2147483647 W; BOTH documents state positive = grid to system (import), negative = system to grid (export), opposite to SOFAR telemetry 0x0488 convention where positive = export; V1.22 marks volatile; sign/volatility/effect not physically validated locally; RW documentation only with no write permission"
+
+[[register]]
+id = "passive_battery_min"
+category = "passive_mode"
+address = 0x1189
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 659 Passive_Manual_Blo; 2021 PDF row 1189"
+applicability = "CONFLICT: 2021 PDF row 1189 repeats Gdes text/sign, while V1.22 and field name identify minimum battery charge/discharge power Blo with positive = charging, negative = discharging; community implementations read +charge/-discharge; range -2147483648..2147483647 W; RW documentation only; firmware applicability unverified"
+
+[[register]]
+id = "passive_battery_max"
+category = "passive_mode"
+address = 0x118B
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 661 Passive_Manual_Bup; 2021 PDF row 118B"
+applicability = "documented maximum battery charge/discharge power Bup, positive = charging, negative = discharging, -2147483648..2147483647 W; intended bound pair with Blo but ordering/clamping behavior not documented or locally validated; RW documentation only with no write permission"
+
+# The following 0x118D-0x11A9 definitions appear only in the 2021-10-14 PDF.
+# They are absent from the V1.22 Address Description table (which jumps from
+# 0x118C to 0x1300), although the V1.22 version log mentions a data-type update
+# for some of them. They are retained as unresolved research definitions only:
+# the reviewed diagnostic tool does NOT request them.
+
+[[register]]
+id = "legacy_passive_manual_gdzup"
+category = "passive_mode_legacy_2021"
+address = 0x118D
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 118D Passive_Manual_Gdzup only"
+applicability = "uncertain legacy 2021-only definition absent from V1.22 table; manual-mode sell/export power bound noted only works with peak-shaving mode; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_manual_gdzlo"
+category = "passive_mode_legacy_2021"
+address = 0x118F
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 118F Passive_Manual_Gdzlo only"
+applicability = "uncertain legacy 2021-only definition absent from V1.22 table; manual-mode buy/import power bound; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_scheduler_gdes_ante"
+category = "passive_mode_legacy_2021"
+address = 0x1191
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 1191 Passive_Scheduler_Gdes_Ante only"
+applicability = "uncertain legacy 2021-only scheduler definition absent from V1.22 table; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_scheduler_blo_ante"
+category = "passive_mode_legacy_2021"
+address = 0x1193
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 1193 Passive_Scheduler_Blo_Ante only"
+applicability = "uncertain legacy 2021-only scheduler definition absent from V1.22 table; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_scheduler_bup_ante"
+category = "passive_mode_legacy_2021"
+address = 0x1195
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 1195 Passive_Scheduler_Bup_Ante only"
+applicability = "uncertain legacy 2021-only scheduler definition absent from V1.22 table; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_scheduler_gdzup_ante"
+category = "passive_mode_legacy_2021"
+address = 0x1197
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 1197 Passive_Scheduler_Gdzup_Ante only"
+applicability = "uncertain legacy 2021-only scheduler definition absent from V1.22 table; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_scheduler_gdzlo_ante"
+category = "passive_mode_legacy_2021"
+address = 0x1199
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 1199 Passive_Scheduler_Gdzlo_Ante only"
+applicability = "uncertain legacy 2021-only scheduler definition absent from V1.22 table; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_scheduler_gdes_post"
+category = "passive_mode_legacy_2021"
+address = 0x119B
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 119B Passive_Scheduler_Gdes_Post only"
+applicability = "uncertain legacy 2021-only scheduler definition absent from V1.22 table; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_scheduler_blo_post"
+category = "passive_mode_legacy_2021"
+address = 0x119D
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 119D Passive_Scheduler_Blo_Post only"
+applicability = "uncertain legacy 2021-only scheduler definition absent from V1.22 table; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_scheduler_bup_post"
+category = "passive_mode_legacy_2021"
+address = 0x119F
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 119F Passive_Scheduler_Bup_Post only"
+applicability = "uncertain legacy 2021-only scheduler definition absent from V1.22 table; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_scheduler_gdzup_post"
+category = "passive_mode_legacy_2021"
+address = 0x11A1
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 11A1 Passive_Scheduler_Gdzup_Post only"
+applicability = "uncertain legacy 2021-only scheduler definition absent from V1.22 table; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_scheduler_gdzlo_post"
+category = "passive_mode_legacy_2021"
+address = 0x11A3
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 11A3 Passive_Scheduler_Gdzlo_Post only"
+applicability = "uncertain legacy 2021-only scheduler definition absent from V1.22 table; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_scheduler_start_time"
+category = "passive_mode_legacy_2021"
+address = 0x11A5
+count = 2
+data_type = "U32"
+scale = 1
+unit = "s"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 11A5 Passive_Scheduler_StartTime only"
+applicability = "uncertain legacy 2021-only scheduler definition absent from V1.22 table; U32 high word first; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_scheduler_duration"
+category = "passive_mode_legacy_2021"
+address = 0x11A7
+count = 2
+data_type = "U32"
+scale = 1
+unit = "s"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 11A7 Passive_Scheduler_DurationTime only"
+applicability = "uncertain legacy 2021-only scheduler definition absent from V1.22 table; U32 high word first; not requested by diagnostic tool; RW documentation only"
+
+[[register]]
+id = "legacy_passive_scheduler_management_mode"
+category = "passive_mode_legacy_2021"
+address = 0x11A9
+count = 1
+data_type = "U16"
+scale = 1
+unit = "mode"
+access = "RW"
+function_code = 3
+source = "2021 PDF row 11A9 Passive_Scheduler_ManagementMode only"
+applicability = "uncertain legacy 2021-only scheduler definition absent from V1.22 table; 0 self-use, 1 manual, 2 scheduler; not requested by diagnostic tool; RW documentation only"
+[register.enum]
+0 = "spontaneous_self_use"
+1 = "manual"
+2 = "scheduler"

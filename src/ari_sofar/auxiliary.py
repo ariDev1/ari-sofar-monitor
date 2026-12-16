@@ -12,8 +12,9 @@ import tomllib
 
 from .decoder import decode_words
 
-WIDTHS = {"U16": 1, "I16": 1, "U32": 2, "F32": 2, "ASCII": None,
-          "MASK64": 4, "BCD16": 1, "VERSION4": 4}
+WIDTHS = {"U16": 1, "I16": 1, "U32": 2, "I32": 2, "F32": 2,
+          "ASCII": None, "MASK64": 4, "BCD16": 1, "VERSION4": 4}
+WORD_ORDERS = {"high_first", "low_first"}
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class AuxiliaryDefinition:
     applicability: str
     enum: dict[int, str]
     sentinels: dict[int, str]
+    word_order: str = "high_first"
 
 
 @dataclass(frozen=True)
@@ -67,13 +69,15 @@ def load_auxiliary(path: str | Path) -> AuxiliaryCatalogue:
             unit=row["unit"], access=row["access"], source=row["source"],
             applicability=row["applicability"],
             enum={int(k): v for k, v in row.get("enum", {}).items()},
-            sentinels={int(k): v for k, v in row.get("sentinels", {}).items()})
+            sentinels={int(k): v for k, v in row.get("sentinels", {}).items()},
+            word_order=row.get("word_order", "high_first"))
         if (definition.data_type not in WIDTHS or
                 definition.count != (WIDTHS[definition.data_type] or definition.count) or
                 definition.count < 1 or definition.count > 16 or
                 not 0 <= definition.address <= 65536 - definition.count or
                 not math.isfinite(definition.scale) or
                 definition.scale <= 0 or definition.access not in ("R", "RW") or
+                definition.word_order not in WORD_ORDERS or
                 not definition.source or not definition.applicability):
             raise ValueError(f"{definition.id}: unsafe/unsupported auxiliary definition")
         # A definition's read permission does not authorize an actual request.
@@ -142,7 +146,8 @@ def decode_auxiliary(definition: AuxiliaryDefinition, words: tuple[int, ...] | l
         # The low address is the highest word; bit N represents address base+N.
         value = f"0x{sum(word << (16 * (3 - index)) for index, word in enumerate(words)):016X}"
     else:
-        raw_number = decode_words(words, definition.data_type, 1)
+        raw_number = decode_words(words, definition.data_type, 1,
+                                  definition.word_order)
         value = _scaled_value(raw_number, definition.scale)
     if definition.data_type == "MASK64":
         raw_number = value

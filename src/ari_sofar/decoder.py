@@ -22,11 +22,13 @@ def decode_words(raw: tuple[int, ...] | list[int], data_type: str,
         value = words[0]
         if data_type == "I16" and value >= 0x8000:
             value -= 0x10000
-    elif data_type == "U32":
+    elif data_type in ("U32", "I32"):
         if len(words) != 2:
-            raise ValueError("U32 requires exactly two registers")
+            raise ValueError(f"{data_type} requires exactly two registers")
         high, low = words if word_order == "high_first" else words[::-1]
         value = (high << 16) | low
+        if data_type == "I32" and value >= 0x80000000:
+            value -= 0x100000000
     else:
         raise ValueError(f"Unsupported data type: {data_type}")
     scaled = value * scale

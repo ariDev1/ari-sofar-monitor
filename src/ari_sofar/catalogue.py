@@ -4,7 +4,7 @@ import math
 from pathlib import Path
 import tomllib
 
-SUPPORTED_TYPES = {"U16": 1, "I16": 1, "U32": 2}
+SUPPORTED_TYPES = {"U16": 1, "I16": 1, "U32": 2, "I32": 2}
 SUPPORTED_WORD_ORDERS = {"high_first", "low_first"}
 SUPPORTED_BYTE_ORDERS = {"big"}
 
