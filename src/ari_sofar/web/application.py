@@ -36,6 +36,7 @@ from ari_sofar.ems.config import (default_disabled_config,
 from ari_sofar.ems.shadow import ShadowRunner
 from ari_sofar.ems.adapter import ProductionMeasurementAdapter
 from ari_sofar.ems.api import register_ems_routes
+from ari_sofar.control.api import register_control_routes
 from .ownership import ServiceOwnership, ServiceOwnershipError
 from .keys import RUNTIME, ACCESS_TOKEN, BIND_HOST
 from .queries import EvidenceQueries
@@ -365,6 +366,7 @@ def create_app(settings, catalogues, database, *, start_workers=True,
     app.router.add_get("/ws/v1/measurements", websocket)
     register_routes(app)
     register_ems_routes(app)
+    register_control_routes(app)
     if start_workers:
         async def context(app):
             await runtime.start()

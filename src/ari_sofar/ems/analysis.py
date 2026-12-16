@@ -92,7 +92,8 @@ def validate_frame(frame: MeasurementFrame, *, max_age_s: float = 5.0,
                    battery_voltage_limits_v: tuple[float, float] = (0.0, 1000.0),
                    battery_current_limits_a: tuple[float, float] = (-1000.0, 1000.0),
                    battery_temp_limits_c: tuple[float, float] = (-100.0, 150.0),
-                   total_phase_tolerance_w: float = 50.0) -> MeasurementFrame:
+                   total_phase_tolerance_w: float = 50.0,
+                   freshness_policy=None) -> MeasurementFrame:
     """Validate/normalize a frame in place and compute quality indicators."""
     issues: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -156,24 +157,53 @@ def validate_frame(frame: MeasurementFrame, *, max_age_s: float = 5.0,
                             "measurement_after_reference_time", name=name,
                             delta_s=delta))
                     elif measurement.quality in ("valid", "derived") and delta > max_age_s:
-                        measurement.quality = "stale"
-                        stale.append(name)
-                        issues.append(_issue(
-                            "stale_measurement", name=name,
-                            age_s=round(delta, 3), max_age_s=max_age_s))
+                        if freshness_policy is not None:
+                            evaluation = freshness_policy.classify(
+                                measurement, name,
+                                reference_time=frame.reference_time)
+                            limit = evaluation.max_age_display_s
+                            is_stale = evaluation.classification == "stale"
+                        else:
+                            limit = max_age_s
+                            is_stale = True
+                        if is_stale and measurement.quality in ("valid", "derived"):
+                            measurement.quality = "stale"
+                            stale.append(name)
+                            issues.append(_issue(
+                                "stale_measurement", name=name,
+                                age_s=round(delta, 3), max_age_s=limit))
                 elif measurement.quality in ("valid", "derived") and measurement.age_s is not None:
                     if measurement.age_s > max_age_s:
-                        measurement.quality = "stale"
-                        stale.append(name)
-                        issues.append(_issue("stale_measurement", name=name,
-                                             age_s=measurement.age_s,
-                                             max_age_s=max_age_s))
+                        if freshness_policy is not None:
+                            evaluation = freshness_policy.classify(
+                                measurement, name,
+                                reference_time=frame.reference_time)
+                            limit = evaluation.max_age_display_s
+                            is_stale = evaluation.classification == "stale"
+                        else:
+                            limit = max_age_s
+                            is_stale = True
+                        if is_stale and measurement.quality in ("valid", "derived"):
+                            measurement.quality = "stale"
+                            stale.append(name)
+                            issues.append(_issue("stale_measurement", name=name,
+                                                 age_s=measurement.age_s,
+                                                 max_age_s=limit))
         elif measurement.quality in ("valid", "derived") and measurement.age_s is not None:
             if measurement.age_s > max_age_s:
-                measurement.quality = "stale"
-                stale.append(name)
-                issues.append(_issue("stale_measurement", name=name,
-                                     age_s=measurement.age_s, max_age_s=max_age_s))
+                if freshness_policy is not None:
+                    evaluation = freshness_policy.classify(
+                        measurement, name, reference_time=frame.reference_time)
+                    limit = evaluation.max_age_display_s
+                    is_stale = evaluation.classification == "stale"
+                else:
+                    limit = max_age_s
+                    is_stale = True
+                if is_stale and measurement.quality in ("valid", "derived"):
+                    measurement.quality = "stale"
+                    stale.append(name)
+                    issues.append(_issue("stale_measurement", name=name,
+                                         age_s=measurement.age_s, max_age_s=limit))
         if measurement.quality not in ("valid", "derived"):
             if measurement.quality == "unsupported":
                 issues.append(_issue("unsupported_measurement", name=name))

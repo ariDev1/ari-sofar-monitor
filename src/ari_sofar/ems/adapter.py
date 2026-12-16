@@ -218,6 +218,26 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
             }
         # Existing persisted diagnostic evidence is exposed when available;
         # timestamps are preserved and validation marks aged evidence stale.
+        # Inverter-held configured current limits are static configuration
+        # context, not dynamic BMS permission; preserve separate provenance.
+        configured_limits = self._latest_diagnostic(
+            device.id, "device_metadata",
+            ("battery_max_charge_current", "battery_max_discharge_current"))
+        for source_id, channel_name in (
+                ("battery_max_charge_current", "battery_configured_charge_limit_a"),
+                ("battery_max_discharge_current", "battery_configured_discharge_limit_a")):
+            record = configured_limits.get(source_id)
+            if record is None or channel_name in channels:
+                continue
+            value = record.get("value")
+            if value is None:
+                continue
+            channels[channel_name] = {
+                "value": value, "unit": "A",
+                "observed_at": record["observed_at"], "quality": "valid",
+                "source": "production_metadata_evidence",
+                "raw_address": record["raw_address"],
+            }
         diagnostic_limits = self._latest_diagnostic(
             device.id, "diagnostics_battery_limits",
             ("battery_current_limits",))
@@ -242,11 +262,16 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                     "source": "production_diagnostic_evidence",
                     "raw_address": limits_record["raw_address"],
                 }
-        fault_diagnostic = self._latest_diagnostic(
-            device.id, "diagnostics_fault_status",
-            ("fault_words_1_18_0405", "fault_words_19_30"))
+        fault_diagnostic = {}
+        for parameter_id in ("fault_words_1_18_0405", "fault_words_1_18",
+                             "fault_words_19_30"):
+            found = self._latest_diagnostic(
+                device.id, "diagnostics_fault_status", (parameter_id,))
+            if parameter_id in found:
+                fault_diagnostic[parameter_id] = found[parameter_id]
         if fault_diagnostic and "fault_indicators" not in channels:
             active, unknown_active, block_times = [], [], []
+            read_words = 0
             for parameter_id, record in fault_diagnostic.items():
                 block_times.append(record["observed_at"])
                 payload = record.get("value") or {}
@@ -254,16 +279,51 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                 if isinstance(faults, dict):
                     active.extend(faults.get("active") or [])
                     unknown_active.extend(faults.get("unknown_active") or [])
+                    if isinstance(faults.get("read_word_count"), int):
+                        read_words += faults["read_word_count"]
+            # Both reviewed blocks (18 + 12 words) must be present for complete
+            # coverage; a partial read is never promoted to fault-free.
+            coverage_complete = (read_words >= 30 and
+                                 "fault_words_19_30" in fault_diagnostic and
+                                 any(name in fault_diagnostic for name in
+                                     ("fault_words_1_18_0405", "fault_words_1_18")))
             channels["fault_indicators"] = {
                 "value": {
                     "active": active, "unknown_active": unknown_active,
                     "source_blocks": sorted(fault_diagnostic),
                     "fault_word_basis": "persisted_extended_diagnostics",
+                    "read_word_count": read_words,
+                    "coverage_complete": coverage_complete,
+                    "fault_map_version": "sofar-g3-v1.22-faults/1",
                 },
                 "unit": "flags", "observed_at": max(block_times),
                 "quality": "valid",
                 "source": "production_diagnostic_evidence",
             }
+        # Raw BMS protection/alarm words from persisted diagnostic evidence; bit
+        # meanings remain unresolved and are never mapped to alarm-free.
+        bms_diagnostic = self._latest_diagnostic(
+            device.id, "diagnostics_bms", ("bms_realtime",))
+        bms_record = bms_diagnostic.get("bms_realtime")
+        if bms_record is not None and "bms_alarm_raw" not in channels:
+            payload = bms_record.get("value") or {}
+            fields = payload.get("fields") if isinstance(payload, dict) else {}
+            raw_words = {}
+            for field_name in ("bms_protection_0", "bms_protection_1"):
+                field = (fields or {}).get(field_name)
+                if not isinstance(field, dict):
+                    continue
+                value = field.get("raw_words", field.get("value"))
+                if value is not None:
+                    raw_words[field_name] = value
+            if raw_words:
+                channels["bms_alarm_raw"] = {
+                    "value": {"protection_words": raw_words,
+                              "bit_meanings_status": "unresolved"},
+                    "unit": "flags", "observed_at": bms_record["observed_at"],
+                    "quality": "valid", "source": "production_diagnostic_evidence",
+                    "raw_address": bms_record["raw_address"],
+                }
         blocks = snapshot.get("blocks") or []
         essential = [block for block in blocks if block.get("name") in ("ac", "pv", "battery")]
         cycle_complete = bool(essential) and all(

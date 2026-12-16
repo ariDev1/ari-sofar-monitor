@@ -154,9 +154,20 @@ EXTRA_FIELDS: dict[str, tuple[str, str]] = {
     "pv_power_w": ("W", "PV power total when supplied by adapter"),
     "battery_charge_limit_w": ("W", "available battery charging power limit"),
     "battery_discharge_limit_w": ("W", "available battery discharging power limit"),
+    "battery_charge_limit_w_derived": ("W", "derived battery charging power candidate"),
+    "battery_discharge_limit_w_derived": ("W", "derived battery discharging power candidate"),
     "battery_charge_limit_a": ("A", "available battery charging current limit"),
     "battery_discharge_limit_a": ("A", "available battery discharging current limit"),
+    "battery_configured_charge_limit_a": ("A", "inverter-held configured charge current limit"),
+    "battery_configured_discharge_limit_a": ("A", "inverter-held configured discharge current limit"),
     "bms_restrictions": ("flags", "available BMS restriction indicators"),
+    "bms_alarm_raw": ("flags", "raw BMS protection/alarm words; bit meanings unresolved"),
+    "bms_charge_enable": ("boolean", "explicit BMS charge-enable evidence when available"),
+    "bms_discharge_enable": ("boolean", "explicit BMS discharge-enable evidence when available"),
+    "bms_charge_permission": ("permission", "explicit BMS charging permission when available"),
+    "bms_discharge_permission": ("permission", "explicit BMS discharging permission when available"),
+    "bms_communication_status": ("status", "BMS communication status when available"),
+    "bms_protection_state": ("status", "BMS protection state when available"),
     "fault_indicators": ("flags", "fault/warning indicator summary"),
     "energy_management_mode": ("mode", "inverter energy/storage mode when available"),
     "pcc_l1_voltage_v": ("V", "direct PCC voltage when available"),
@@ -164,7 +175,12 @@ EXTRA_FIELDS: dict[str, tuple[str, str]] = {
     "pcc_l3_voltage_v": ("V", "direct PCC voltage when available"),
 }
 
-NON_NUMERIC_FIELDS = frozenset({"fault_indicators", "bms_restrictions"})
+NON_NUMERIC_FIELDS = frozenset({
+    "fault_indicators", "bms_restrictions", "bms_alarm_raw",
+    "bms_charge_enable", "bms_discharge_enable", "bms_charge_permission",
+    "bms_discharge_permission", "bms_communication_status",
+    "bms_protection_state",
+})
 
 NORMALIZED_FIELDS: dict[str, str] = {
     normalized: unit for normalized, unit, _mult, _note in SOURCE_MAP.values()

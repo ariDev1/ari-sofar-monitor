@@ -1,0 +1,302 @@
+"""Separate simulated control audit store with hash-chained integrity."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import threading
+from typing import Any, Mapping
+import uuid
+
+from ari_sofar.ems.models import iso_now
+
+CONTROL_AUDIT_SCHEMA_VERSION = 1
+_SECRET_KEYS = ("token", "secret", "password", "credential", "authorization_header",
+                "cookie", "api_key")
+
+
+def _redact(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        result = {}
+        for key, item in value.items():
+            lowered = str(key).lower()
+            if any(secret in lowered for secret in _SECRET_KEYS):
+                result[key] = "[REDACTED]"
+            else:
+                result[key] = _redact(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_redact(item) for item in value]
+    return value
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _assert_simulated(payload: Any, path: str = "payload") -> None:
+    if isinstance(payload, Mapping):
+        if payload.get("physical_transmission") is True:
+            raise ValueError(f"{path}.physical_transmission must be false")
+        for key, value in payload.items():
+            _assert_simulated(value, f"{path}.{key}")
+    elif isinstance(payload, (list, tuple)):
+        for index, value in enumerate(payload):
+            _assert_simulated(value, f"{path}[{index}]")
+
+
+def _hash_entry(previous_hash: str, payload: Mapping[str, Any]) -> str:
+    body = _canonical(dict(payload))
+    return hashlib.sha256((previous_hash + "|" + body).encode("utf-8")).hexdigest()
+
+
+class ControlAuditStore:
+    """Research-only simulated control audit SQLite store (separate from EMS)."""
+
+    def __init__(self, path: str | Path):
+        self.path = str(path)
+        db_path = Path(path)
+        if db_path.parent and not db_path.parent.exists():
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
+        self.db.execute("PRAGMA busy_timeout=30000")
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self._lock = threading.RLock()
+        self._initialize()
+
+    def _initialize(self):
+        self.db.executescript("""
+          CREATE TABLE IF NOT EXISTS control_audit_schema_info(version INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS control_sessions(
+            session_id TEXT PRIMARY KEY,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            device_id TEXT NOT NULL,
+            firmware TEXT,
+            operator TEXT,
+            authorization_json TEXT,
+            status TEXT NOT NULL,
+            physical_transmission INTEGER NOT NULL DEFAULT 0 CHECK(physical_transmission=0)
+          );
+          CREATE TABLE IF NOT EXISTS control_audit_events(
+            event_id INTEGER PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES control_sessions(session_id) ON DELETE CASCADE,
+            sequence INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            previous_hash TEXT NOT NULL,
+            entry_hash TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS control_audit_events_session
+            ON control_audit_events(session_id, sequence);
+          CREATE TABLE IF NOT EXISTS control_commands(
+            command_audit_id INTEGER PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES control_sessions(session_id) ON DELETE CASCADE,
+            recorded_at TEXT NOT NULL,
+            command_id TEXT NOT NULL,
+            command_type TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            firmware TEXT,
+            payload_json TEXT NOT NULL,
+            validation_result TEXT,
+            encoded_words_json TEXT,
+            simulated_transmission_result_json TEXT,
+            simulated_readback_json TEXT,
+            state_transitions_json TEXT,
+            watchdog_events_json TEXT,
+            abort_events_json TEXT,
+            restoration_outcome_json TEXT,
+            physical_transmission INTEGER NOT NULL DEFAULT 0 CHECK(physical_transmission=0)
+          );
+          CREATE INDEX IF NOT EXISTS control_commands_session
+            ON control_commands(session_id, command_audit_id);
+        """)
+        row = self.db.execute(
+            "SELECT version FROM control_audit_schema_info LIMIT 1").fetchone()
+        if row is None:
+            self.db.execute("INSERT INTO control_audit_schema_info VALUES (?)",
+                            (CONTROL_AUDIT_SCHEMA_VERSION,))
+            self.db.commit()
+        elif row[0] != CONTROL_AUDIT_SCHEMA_VERSION:
+            version = row[0]
+            self.db.close()
+            raise RuntimeError(f"Unsupported control audit schema version {version}")
+
+    def close(self):
+        self.db.close()
+
+    def begin_session(self, *, device_id: str, firmware: str | None,
+                      operator: str | None,
+                      authorization: Mapping[str, Any] | None = None,
+                      started_at: str | None = None) -> str:
+        session_id = str(uuid.uuid4())
+        auth = _redact(dict(authorization or {}))
+        _assert_simulated(auth)
+        self.db.execute(
+            """INSERT INTO control_sessions(session_id,started_at,device_id,
+               firmware,operator,authorization_json,status,physical_transmission)
+               VALUES(?,?,?,?,?,?,?,0)""",
+            (session_id, started_at or iso_now(), device_id, firmware,
+             operator, _canonical(auth), "in_progress"))
+        self.db.commit()
+        return session_id
+
+    def _last_hash(self, session_id: str) -> tuple[int, str]:
+        row = self.db.execute(
+            """SELECT sequence,entry_hash FROM control_audit_events
+               WHERE session_id=? ORDER BY sequence DESC LIMIT 1""",
+            (session_id,)).fetchone()
+        return (0, "GENESIS") if row is None else (int(row[0]), str(row[1]))
+
+    def record_event(self, session_id: str, event_type: str,
+                     payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        _assert_simulated(payload or {})
+        clean = _redact(dict(payload or {}))
+        clean["physical_transmission"] = False
+        _assert_simulated(clean)
+        clean["record_kind"] = clean.get("record_kind", "control_simulated_audit")
+        if clean["record_kind"] == "ems_shadow_decision":
+            raise ValueError("Control audit records must be distinguishable from EMS shadow decisions")
+        with self._lock:
+            sequence, previous_hash = self._last_hash(session_id)
+            sequence += 1
+            created_at = iso_now()
+            record = {
+                "session_id": session_id, "sequence": sequence,
+                "created_at": created_at, "event_type": event_type,
+                "payload": clean, "previous_hash": previous_hash,
+            }
+            entry_hash = _hash_entry(previous_hash, record)
+            self.db.execute(
+                """INSERT INTO control_audit_events(session_id,sequence,
+                   created_at,event_type,payload_json,previous_hash,entry_hash)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (session_id, sequence, created_at, event_type,
+                 _canonical(clean), previous_hash, entry_hash))
+            self.db.commit()
+            return {**record, "entry_hash": entry_hash}
+
+    def record_command(self, session_id: str, *, command: Any,
+                       validation_result: Mapping[str, Any] | None = None,
+                       simulated_transmission_result: Mapping[str, Any] | None = None,
+                       simulated_readback: Mapping[str, Any] | None = None,
+                       state_transitions: Any = None,
+                       watchdog_events: Any = None, abort_events: Any = None,
+                       restoration_outcome: Mapping[str, Any] | None = None
+                       ) -> int:
+        data = command.to_dict() if hasattr(command, "to_dict") else dict(command)
+        _assert_simulated(data)
+        data = _redact(data)
+        data["physical_transmission"] = False
+        data.setdefault("record_kind", "simulated_control_command")
+        _assert_simulated(data)
+        parts = {
+            "validation_result": _redact(validation_result),
+            "encoded_words": data.get("raw_encoded_words"),
+            "simulated_transmission_result": _redact(simulated_transmission_result),
+            "simulated_readback": _redact(simulated_readback),
+            "state_transitions": _redact(state_transitions),
+            "watchdog_events": _redact(watchdog_events),
+            "abort_events": _redact(abort_events),
+            "restoration_outcome": _redact(restoration_outcome),
+        }
+        _assert_simulated(parts)
+        cursor = self.db.execute(
+            """INSERT INTO control_commands(session_id,recorded_at,command_id,
+               command_type,device_id,firmware,payload_json,validation_result,
+               encoded_words_json,simulated_transmission_result_json,
+               simulated_readback_json,state_transitions_json,watchdog_events_json,
+               abort_events_json,restoration_outcome_json,physical_transmission)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)""",
+            (session_id, iso_now(), data.get("command_id", str(uuid.uuid4())),
+             data.get("command_type", "unknown"), data.get("device_id", "unknown"),
+             data.get("firmware"), _canonical(data),
+             _canonical(parts["validation_result"]),
+             _canonical(parts["encoded_words"]),
+             _canonical(parts["simulated_transmission_result"]),
+             _canonical(parts["simulated_readback"]),
+             _canonical(parts["state_transitions"]),
+             _canonical(parts["watchdog_events"]),
+             _canonical(parts["abort_events"]),
+             _canonical(parts["restoration_outcome"])))
+        self.db.commit()
+        return int(cursor.lastrowid)
+
+    def finish_session(self, session_id: str, *, status: str,
+                       finished_at: str | None = None) -> None:
+        self.db.execute(
+            "UPDATE control_sessions SET status=?,finished_at=? WHERE session_id=?",
+            (status, finished_at or iso_now(), session_id))
+        self.db.commit()
+
+    def events(self, session_id: str) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            """SELECT sequence,created_at,event_type,payload_json,previous_hash,
+                      entry_hash FROM control_audit_events
+               WHERE session_id=? ORDER BY sequence""", (session_id,)).fetchall()
+        return [{
+            "sequence": row[0], "created_at": row[1], "event_type": row[2],
+            "payload": json.loads(row[3]), "previous_hash": row[4],
+            "entry_hash": row[5],
+        } for row in rows]
+
+    def commands(self, session_id: str) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            """SELECT command_audit_id,recorded_at,command_id,command_type,
+                      device_id,firmware,payload_json,validation_result,
+                      encoded_words_json,simulated_transmission_result_json,
+                      simulated_readback_json,state_transitions_json,
+                      watchdog_events_json,abort_events_json,
+                      restoration_outcome_json
+               FROM control_commands WHERE session_id=? ORDER BY command_audit_id""",
+            (session_id,)).fetchall()
+        return [{
+            "command_audit_id": row[0], "recorded_at": row[1],
+            "command_id": row[2], "command_type": row[3], "device_id": row[4],
+            "firmware": row[5], "payload": json.loads(row[6]),
+            "validation_result": json.loads(row[7]),
+            "encoded_words": json.loads(row[8]),
+            "simulated_transmission_result": json.loads(row[9]),
+            "simulated_readback": json.loads(row[10]),
+            "state_transitions": json.loads(row[11]),
+            "watchdog_events": json.loads(row[12]),
+            "abort_events": json.loads(row[13]),
+            "restoration_outcome": json.loads(row[14]),
+            "physical_transmission": False,
+        } for row in rows]
+
+    def verify_chain(self, session_id: str) -> bool:
+        previous = "GENESIS"
+        events = self.events(session_id)
+        for expected_sequence, event in enumerate(events, start=1):
+            if event["sequence"] != expected_sequence:
+                return False
+            if event["previous_hash"] != previous:
+                return False
+            record = {
+                "session_id": session_id, "sequence": event["sequence"],
+                "created_at": event["created_at"],
+                "event_type": event["event_type"],
+                "payload": event["payload"], "previous_hash": previous,
+            }
+            if _hash_entry(previous, record) != event["entry_hash"]:
+                return False
+            previous = event["entry_hash"]
+        return True
+
+    def session(self, session_id: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            """SELECT session_id,started_at,finished_at,device_id,firmware,
+                      operator,authorization_json,status,physical_transmission
+               FROM control_sessions WHERE session_id=?""",
+            (session_id,)).fetchone()
+        if row is None:
+            return None
+        return {
+            "session_id": row[0], "started_at": row[1], "finished_at": row[2],
+            "device_id": row[3], "firmware": row[4], "operator": row[5],
+            "authorization": json.loads(row[6]), "status": row[7],
+            "physical_transmission": bool(row[8]),
+        }
