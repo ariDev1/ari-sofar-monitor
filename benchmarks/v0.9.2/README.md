@@ -20,6 +20,15 @@ used.
 - `coldstart-{baseline,candidate}-100k.json` — process-start/new-connection
   first query versus warm repeats on 100k SSD (OS page cache warm; not an OS
   cold-cache claim).
+- `migration-wal-{100k,1m}.json` — migration peak WAL/temp/main growth and
+  post-migration integrity/FK checks.
+- `refresh-{1,2}client(s).json` — 4 s history refresh request counts,
+  incremental query modes, pause/resume and server query load with one/two
+  browser clients.
+- `measurement-integrity-evidence.json` — before/after fixtures for F-MI-02,
+  F-MI-05, F-MI-06 and F-MI-03 display-only evidence.
+- `review-summary.json` — consolidated machine-readable acceptance review
+  summary across all artifacts.
 
 Reproduce with `tools/benchmarks/` scripts and methodology in
 `docs/v0.9.2-benchmark-methodology.md`. Results describe this workstation,

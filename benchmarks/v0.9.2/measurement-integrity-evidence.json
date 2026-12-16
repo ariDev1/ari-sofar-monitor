@@ -1,0 +1,201 @@
+{
+  "F-MI-02": {
+    "input_points": [
+      {
+        "observed_at": "2026-01-31T23:50:00+00:00",
+        "value": 5.0
+      },
+      {
+        "observed_at": "2026-02-01T00:01:00+00:00",
+        "value": 0.1
+      },
+      {
+        "observed_at": "2026-02-01T00:02:00+00:00",
+        "value": 0.15
+      },
+      {
+        "observed_at": "2026-02-01T00:03:00+00:00",
+        "value": 0.12
+      },
+      {
+        "observed_at": "2026-02-01T10:00:00+00:00",
+        "value": 0.2
+      },
+      {
+        "observed_at": "2026-02-01T10:01:00+00:00",
+        "value": null
+      }
+    ],
+    "interval_states": [
+      {
+        "state": "daily_reset_boundary",
+        "label": "Daily boundary (UTC basis; inverter reset timezone unresolved)",
+        "difference": null,
+        "time": "2026-02-01T00:01:00+00:00",
+        "previous": "2026-01-31T23:50:00+00:00"
+      },
+      {
+        "state": "observed_increment_semantics_unverified",
+        "label": "Observed increment (semantics unverified)",
+        "difference": "0.05",
+        "time": "2026-02-01T00:02:00+00:00",
+        "previous": "2026-02-01T00:01:00+00:00"
+      },
+      {
+        "state": "reset_or_rollover_unresolved",
+        "label": "Unexplained intra-day decrease (reset/rollover unresolved)",
+        "difference": "-0.03",
+        "time": "2026-02-01T00:03:00+00:00",
+        "previous": "2026-02-01T00:02:00+00:00"
+      },
+      {
+        "state": "gap",
+        "label": "Missing observations across interval",
+        "difference": null,
+        "time": "2026-02-01T10:00:00+00:00",
+        "previous": "2026-02-01T00:03:00+00:00"
+      },
+      {
+        "state": "invalid_observation",
+        "label": "Invalid or unavailable observation",
+        "difference": null,
+        "time": "2026-02-01T10:01:00+00:00",
+        "previous": "2026-02-01T10:00:00+00:00"
+      }
+    ],
+    "summary": {
+      "increments": 1,
+      "daily_reset_boundary": 1,
+      "reset_or_rollover_unresolved": 1,
+      "gaps": 1,
+      "invalid_observations": 1
+    },
+    "daily_boundary_basis": "utc_acquisition_date",
+    "daily_boundary_status": "diagnostic_utc_date_comparison_not_confirmed_inverter_reset",
+    "confirmed_inverter_local_reset_boundary": false,
+    "reset_timezone_status": "unresolved",
+    "reset_timezone_note": "The inverter's daily counter-reset timezone is not documented. UTC acquisition dates are used only as an explicit comparison basis; they are not assumed to be the inverter's local day. A decrease is not attributed to a device restart, and counter rollover is not assumed."
+  },
+  "F-MI-05": {
+    "fixture_cycles": [
+      {
+        "offset_s": 0,
+        "mask_relation": "supported",
+        "p_word": 30,
+        "latest": false
+      },
+      {
+        "offset_s": 1,
+        "mask_relation": "supported",
+        "p_word": 30,
+        "latest": false
+      },
+      {
+        "offset_s": 2,
+        "mask_relation": "unsupported_l1_active_power",
+        "p_word": 500,
+        "latest": false
+      },
+      {
+        "offset_s": 3,
+        "mask_relation": "supported",
+        "p_word": 15,
+        "latest": false
+      },
+      {
+        "offset_s": 4,
+        "mask_relation": "unsupported_l1_active_power (latest cycle mask updated after construction; differs from earlier supported cycles)",
+        "p_word": 15,
+        "latest": true
+      }
+    ],
+    "latest_mask_declares_l1_active_power_supported": false,
+    "v0.9.1_latest_mask_route_result_for_historical_supported_window": "diagnostic_only_not_energy_eligible (latest unsupported mask would reject whole interval)",
+    "v0.9.2_window_0_to_5s": {
+      "status": "calculated",
+      "eligible_sample_count": 3,
+      "excluded_unsupported_samples": 2,
+      "historical_capability_basis": "per_sample_stored_response_block_mask",
+      "covered_seconds": 1.0,
+      "positive_kwh": 8.333333333333333e-05,
+      "negative_kwh": 0.0,
+      "excluded_intervals": [
+        [
+          "2026-01-01T11:59:59+00:00",
+          "2026-01-01T12:00:00+00:00",
+          "missing_leading"
+        ],
+        [
+          "2026-01-01T12:00:01+00:00",
+          "2026-01-01T12:00:03+00:00",
+          "acquisition_failure: capability_unsupported"
+        ],
+        [
+          "2026-01-01T12:00:03+00:00",
+          "2026-01-01T12:00:05+00:00",
+          "missing_trailing"
+        ]
+      ]
+    },
+    "v0.9.2_historical_supported_window_0_to_1s_despite_latest_unsupported": {
+      "status": "calculated",
+      "positive_kwh": 8.333333333333333e-05,
+      "coverage_seconds": 1.0,
+      "eligible_sample_count": 2
+    }
+  },
+  "F-MI-06": {
+    "mixed_catalogue_samples": [
+      {
+        "block_id": 1,
+        "measurement_id": 10,
+        "catalogue_id": "sofar_hyd_g3",
+        "catalogue_version": "0.2.0",
+        "block_catalogue_id": "sofar_hyd_g3",
+        "block_catalogue_version": "0.2.0",
+        "value": 1.3043478260869565,
+        "calculation_version": "ari-sofar-calculations/0.8.3.1",
+        "formula": "PF = P / S"
+      },
+      {
+        "block_id": 4,
+        "measurement_id": 59,
+        "catalogue_id": "sofar_hyd_g3_v05",
+        "catalogue_version": "0.5.0",
+        "block_catalogue_id": "sofar_hyd_g3_v05",
+        "block_catalogue_version": "0.5.0",
+        "value": 1.3043478260869565,
+        "calculation_version": "ari-sofar-calculations/0.8.3.1",
+        "formula": "PF = P / S"
+      }
+    ],
+    "reconstruction_policy": "catalogue_aware_stored_identities_v1",
+    "requested_catalogue_filter_applied": false,
+    "catalogue_identities": [
+      {
+        "catalogue_id": "sofar_hyd_g3",
+        "catalogue_version": "0.2.0"
+      },
+      {
+        "catalogue_id": "sofar_hyd_g3_v05",
+        "catalogue_version": "0.5.0"
+      }
+    ],
+    "withholding_example": {
+      "invalid_catalogue_metadata_sources": 1,
+      "sample_count": 1,
+      "samples": [
+        {
+          "catalogue_id": "sofar_hyd_g3",
+          "catalogue_version": "0.2.0",
+          "value": 1.3043478260869565
+        }
+      ]
+    }
+  },
+  "F-MI-03": {
+    "backend_derived_angle_keys": [],
+    "backend_export_angle_channels": [],
+    "frontend_flag": "display_only: true; calculation_eligibility: display_only_not_calculation_eligible; no signed reactive direction inferred"
+  }
+}

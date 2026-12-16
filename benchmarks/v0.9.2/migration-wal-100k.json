@@ -1,0 +1,41 @@
+{
+  "dataset": "100k full synthetic v8->v9, tmpfs /tmp/opencode/v092-wal",
+  "cycles": 100000,
+  "measurements": 4817236,
+  "blocks": 301998,
+  "migration_ms": 7027.35,
+  "schema_version": 9,
+  "before_bytes": {
+    "": 1775497216,
+    "-wal": 0,
+    "-shm": 0,
+    "-journal": 0
+  },
+  "peak_observed_bytes": {
+    "": 1988071424,
+    "-wal": 213832152,
+    "-shm": 425984,
+    "-journal": 0
+  },
+  "peak_total_observed_bytes": 2201235928,
+  "sizes_before_close": {
+    "": 1988071424,
+    "-wal": 213832152,
+    "-shm": 425984,
+    "-journal": 0
+  },
+  "after_close_bytes": {
+    "": 1988071424,
+    "-wal": 0,
+    "-shm": 0,
+    "-journal": 0
+  },
+  "wal_growth_peak_bytes": 213832152,
+  "main_growth_bytes": 212574208,
+  "total_peak_growth_bytes": 425738712,
+  "post_close_wal_bytes": 0,
+  "integrity_ok": true,
+  "foreign_key_ok": true,
+  "quick_check_ok": true,
+  "schema_index_ok": true
+}

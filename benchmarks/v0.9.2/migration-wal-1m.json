@@ -1,0 +1,41 @@
+{
+  "dataset": "1M reduced synthetic v8->v9, tmpfs /tmp/opencode/v092-wal",
+  "cycles": 1000000,
+  "measurements": 6623710,
+  "blocks": 1219780,
+  "migration_ms": 12122.09,
+  "schema_version": 9,
+  "before_bytes": {
+    "": 3102117888,
+    "-wal": 0,
+    "-shm": 0,
+    "-journal": 0
+  },
+  "peak_observed_bytes": {
+    "": 3486072832,
+    "-wal": 386217072,
+    "-shm": 753664,
+    "-journal": 0
+  },
+  "peak_total_observed_bytes": 3867411568,
+  "sizes_before_close": {
+    "": 3486072832,
+    "-wal": 386217072,
+    "-shm": 753664,
+    "-journal": 0
+  },
+  "after_close_bytes": {
+    "": 3486072832,
+    "-wal": 0,
+    "-shm": 0,
+    "-journal": 0
+  },
+  "wal_growth_peak_bytes": 386217072,
+  "main_growth_bytes": 383954944,
+  "total_peak_growth_bytes": 765293680,
+  "post_close_wal_bytes": 0,
+  "integrity_ok": true,
+  "foreign_key_ok": true,
+  "quick_check_ok": true,
+  "schema_index_ok": true
+}
