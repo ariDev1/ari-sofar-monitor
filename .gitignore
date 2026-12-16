@@ -24,3 +24,64 @@ private/
 *.measurement-export.*
 *.retention-state.json
 *.acquisition-state.json
+
+# SQLite rollback journals, sidecars and backup metadata
+*.sqlite-journal
+*.sqlite3-journal
+*.db-journal
+*.db3-journal
+*.db-wal
+*.db-shm
+*.db3-wal
+*.db3-shm
+*.backup.json
+*.tmp
+
+# Local private registries at repository root (tracked fixtures remain tracked)
+/meters.toml
+
+# Local environment, credentials and private diagnostic reports
+.env
+.env.*
+*.pem
+*.key
+*.private.json
+*.private.*
+
+# OS and editor metadata/backups
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.#*
+#*#
+
+# Logs, temporary screenshots and browser test artifacts
+*.log
+/screenshots/
+/docs/screenshots/
+*-screenshot.png
+/*.png
+/*.jpg
+/*.jpeg
+playwright-report/
+test-results/
+
+# Build, coverage and analysis caches
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+*.whl
+
+# Generated benchmark/diagnostic output
+/benchmark-results/
+/benchmark-data/
+/diagnostic-output/
