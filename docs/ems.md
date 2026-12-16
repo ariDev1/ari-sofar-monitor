@@ -13,6 +13,7 @@ Related documents:
 * [Passive Mode register research](research/passive-mode-registers.md)
 * [EMS architecture and future physical-control design](ems-architecture.md)
 * [Phase 3 live shadow commissioning](research/ems-live-commissioning.md)
+* [Phase 4 physical control readiness](physical-control-readiness.md)
 * [Measurement integrity](measurement-integrity.md) and
   [transport/gateway](remote-rs485-gateway.md) contracts.
 
@@ -390,6 +391,12 @@ Sections show:
   unknown`), simulated acceptance explicitly labelled `Simulated accepted` and
   documented as synthetic only (not physical inverter acceptance or
   authorization), with long reasons/limitations in expandable details;
+* Control readiness (read-only): persistent Phase 4 section showing `Physical
+  control locked`, overall technical readiness, operating mode/state, BMS
+  permissions/dynamic limits, fault/BMS alarm status, freshness, ownership,
+  verified capabilities, watchdog/restoration status and blockers via GET-only
+  readiness endpoint; no control buttons or physical write path (see
+  [physical-control-readiness](physical-control-readiness.md));
 * Historical analysis: metric/range/strategy selectors and persistent SVG trend
   visualization for PCC phases/total, actual battery power + proposed bounds/
   Gdes, proposed Gdes, phase cancellation and DC bus voltage, with exact stored
@@ -468,5 +475,7 @@ mutation observation, delayed/out-of-order requests, temporary API failures
 with last-valid retention, device switching, range changes during refresh,
 zoom/cursor/selection/scroll stability, repeated close/reopen/timer cleanup and
 all three themes. Backend compact payloads/incremental queries/index plans are
-covered by `tests/test_ems_phase31.py`; core/runtime regressions remain in
+covered by `tests/test_ems_phase31.py`; Phase 4 control readiness, restricted
+command preparation and simulation are covered by `tests/test_control_phase4.py`
+(no physical transmissions); core/runtime regressions remain in
 `tests/test_ems_core.py`, `tests/test_ems_runtime.py`.

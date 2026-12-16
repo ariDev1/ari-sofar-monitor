@@ -1,8 +1,10 @@
 # Independent ARI EMS architecture and safety design (research/design only)
 
-Status: Phase 2 read-only EMS foundation implemented, 2026-12-16. **No
-write-capable EMS component, gateway write endpoint, inverter write path,
-Passive Mode activation or browser control is implemented.** The production
+Status: Phase 2 read-only EMS foundation implemented; Phase 3 live shadow
+commissioned; Phase 4 control-readiness/restricted command preparation
+implemented and simulated, 2026-12-16. **No write-capable EMS component,
+gateway write endpoint, inverter write path, Passive Mode activation or browser
+control is implemented.** See [physical-control-readiness](physical-control-readiness.md). The production
 monitor remains a local, single-owner, read-only FC03 acquisition/query service
 with schema v9 and unchanged configuration/UI contracts. The implemented
 shadow/replay/simulator/research-DB/workspace details and commands are in
