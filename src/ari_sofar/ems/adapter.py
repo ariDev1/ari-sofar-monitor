@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from ..auxiliary import mask_self_bits_set, mask_supports
+from ..faults import FAULT_WORD_RANGES
 from ..web.queries import EvidenceQueries
 from .analysis import build_frame, validate_frame
 from .models import MeasurementFrame, iso_now, parse_timestamp
@@ -47,7 +49,8 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                 for parameter_id in parameter_ids:
                     row = db.execute(
                         """SELECT v.value_json,b.response_received_at,
-                                  s.snapshot_id,b.start_address
+                                  s.snapshot_id,b.start_address,b.raw_words_json,
+                                  s.kind,b.block_id
                            FROM auxiliary_snapshots s
                            JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
                            JOIN auxiliary_values v ON v.block_id=b.block_id
@@ -58,18 +61,30 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                     if row is None:
                         continue
                     raw_value = json.loads(row[0])
+                    field_payload = None
                     if isinstance(raw_value, dict) and "fields" in raw_value:
                         fields = raw_value.get("fields") or {}
                         field = fields.get(parameter_id)
                         if field is None and len(fields) == 1:
                             field = next(iter(fields.values()))
                         if isinstance(field, dict):
-                            raw_value = field.get("decoded_candidate")
+                            field_payload = field
+                            raw_value = field.get("value", field.get("decoded_candidate"))
+                    try:
+                        raw_words = (json.loads(row[4]) if row[4] is not None else None)
+                    except (TypeError, ValueError):
+                        raw_words = None
+                    if field_payload is not None and field_payload.get("raw_words") is not None:
+                        raw_words = field_payload.get("raw_words")
                     result[parameter_id] = {
                         "value": raw_value,
                         "observed_at": row[1],
                         "snapshot_id": row[2],
                         "raw_address": row[3],
+                        "raw_words": raw_words,
+                        "kind": row[5],
+                        "block_id": row[6],
+                        "field": field_payload,
                         "source": "production_auxiliary_evidence",
                     }
         except Exception:
@@ -87,7 +102,8 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                 for parameter_id in parameter_ids:
                     row = db.execute(
                         """SELECT v.value_json,b.response_received_at,
-                                  s.snapshot_id,b.start_address
+                                  s.snapshot_id,b.start_address,
+                                  b.raw_words_json
                            FROM auxiliary_snapshots s
                            JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
                            JOIN auxiliary_values v ON v.block_id=b.block_id
@@ -102,9 +118,14 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                         value = json.loads(row[0])
                     except (TypeError, ValueError):
                         continue
+                    try:
+                        raw_words = (json.loads(row[4]) if row[4] is not None else None)
+                    except (TypeError, ValueError):
+                        raw_words = None
                     result[parameter_id] = {
                         "value": value, "observed_at": row[1],
                         "snapshot_id": row[2], "raw_address": row[3],
+                        "raw_words": raw_words,
                     }
         except Exception:
             return {}
@@ -220,23 +241,50 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
         # timestamps are preserved and validation marks aged evidence stale.
         # Inverter-held configured current limits are static configuration
         # context, not dynamic BMS permission; preserve separate provenance.
-        configured_limits = self._latest_diagnostic(
+        configured_candidates: dict[str, list[tuple[str, dict[str, Any], Any]]] = {
+            "battery_max_charge_current": [],
+            "battery_max_discharge_current": [],
+        }
+        metadata_limits = self._latest_diagnostic(
             device.id, "device_metadata",
             ("battery_max_charge_current", "battery_max_discharge_current"))
+        for source_id in configured_candidates:
+            record = metadata_limits.get(source_id)
+            if record is not None and record.get("value") is not None:
+                configured_candidates[source_id].append(
+                    (record["observed_at"], record, record["value"]))
+        diagnostic_configured = self._latest_diagnostic(
+            device.id, "diagnostics_battery_configured_limits",
+            ("battery_configured_limits",))
+        configured_block = diagnostic_configured.get("battery_configured_limits")
+        if configured_block is not None:
+            payload = configured_block.get("value") or {}
+            fields = payload.get("fields") if isinstance(payload, dict) else {}
+            for source_id in configured_candidates:
+                field = (fields or {}).get(source_id)
+                if isinstance(field, dict) and field.get("value") is not None:
+                    configured_candidates[source_id].append(
+                        (configured_block["observed_at"], {
+                            "raw_address": field.get("address"),
+                            "raw_words": field.get("raw_words"),
+                            "source": "production_diagnostic_evidence",
+                            "unit": field.get("unit", "A"),
+                        }, field.get("value")))
         for source_id, channel_name in (
                 ("battery_max_charge_current", "battery_configured_charge_limit_a"),
                 ("battery_max_discharge_current", "battery_configured_discharge_limit_a")):
-            record = configured_limits.get(source_id)
-            if record is None or channel_name in channels:
+            if channel_name in channels or not configured_candidates[source_id]:
                 continue
-            value = record.get("value")
-            if value is None:
-                continue
+            observed_at, record, value = max(
+                configured_candidates[source_id],
+                key=lambda item: parse_timestamp(item[0]) or parse_timestamp(stamp))
             channels[channel_name] = {
-                "value": value, "unit": "A",
-                "observed_at": record["observed_at"], "quality": "valid",
-                "source": "production_metadata_evidence",
-                "raw_address": record["raw_address"],
+                "value": value, "unit": record.get("unit", "A"),
+                "observed_at": observed_at, "quality": "valid",
+                "source": record.get("source", "production_metadata_evidence"),
+                "raw_address": record.get("raw_address"),
+                "raw_words": record.get("raw_words"),
+                "semantic_status": "documented_unverified",
             }
         diagnostic_limits = self._latest_diagnostic(
             device.id, "diagnostics_battery_limits",
@@ -260,7 +308,10 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                     "observed_at": limits_record["observed_at"],
                     "quality": "valid",
                     "source": "production_diagnostic_evidence",
-                    "raw_address": limits_record["raw_address"],
+                    "raw_address": field.get("address", limits_record["raw_address"]),
+                    "raw_words": field.get("raw_words"),
+                    "semantic_status": field.get("semantic_status", "documented_unverified"),
+                    "sign_status": field.get("sign_status", "not_applicable"),
                 }
         fault_diagnostic = {}
         for parameter_id in ("fault_words_1_18_0405", "fault_words_1_18",
@@ -271,9 +322,11 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                 fault_diagnostic[parameter_id] = found[parameter_id]
         if fault_diagnostic and "fault_indicators" not in channels:
             active, unknown_active, block_times = [], [], []
+            block_observations = {}
             read_words = 0
             for parameter_id, record in fault_diagnostic.items():
                 block_times.append(record["observed_at"])
+                block_observations[parameter_id] = record["observed_at"]
                 payload = record.get("value") or {}
                 faults = payload.get("faults") if isinstance(payload, dict) else None
                 if isinstance(faults, dict):
@@ -287,42 +340,143 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                                  "fault_words_19_30" in fault_diagnostic and
                                  any(name in fault_diagnostic for name in
                                      ("fault_words_1_18_0405", "fault_words_1_18")))
+            mask_evidence = None
+            mask_record = self._latest_auxiliary(
+                device.id, ("realtime_sysinfo_mask",)).get("realtime_sysinfo_mask")
+            if mask_record is not None:
+                words = mask_record.get("raw_words") or mask_record.get("value")
+                if isinstance(words, str):
+                    try:
+                        number = int(words, 16)
+                        words = [(number >> shift) & 0xFFFF
+                                 for shift in (48, 32, 16, 0)]
+                    except ValueError:
+                        words = None
+                if (isinstance(words, (list, tuple)) and len(words) == 4 and
+                        mask_self_bits_set(tuple(words), 0x0400)):
+                    unsupported = []
+                    supported_words = 0
+                    for base, count in FAULT_WORD_RANGES:
+                        for address in range(base, base + count):
+                            if mask_supports(tuple(words), 0x0400, address):
+                                supported_words += 1
+                            else:
+                                unsupported.append(f"0x{address:04X}")
+                    mask_evidence = {
+                        "address": 0x0400,
+                        "raw_words": list(words),
+                        "self_bits_valid": True,
+                        "observed_at": mask_record["observed_at"],
+                        "supported_fault_words": supported_words,
+                        "unsupported_fault_words": unsupported,
+                    }
+            value = {
+                "active": active, "unknown_active": unknown_active,
+                "source_blocks": sorted(fault_diagnostic),
+                "block_observations": block_observations,
+                "fault_word_basis": "persisted_extended_diagnostics",
+                "read_word_count": read_words,
+                "expected_word_count": 30,
+                "coverage_complete": coverage_complete,
+                "fault_map_version": "sofar-g3-v1.22-faults/1",
+            }
+            if mask_evidence is not None:
+                value["mask_evidence"] = mask_evidence
             channels["fault_indicators"] = {
-                "value": {
-                    "active": active, "unknown_active": unknown_active,
-                    "source_blocks": sorted(fault_diagnostic),
-                    "fault_word_basis": "persisted_extended_diagnostics",
-                    "read_word_count": read_words,
-                    "coverage_complete": coverage_complete,
-                    "fault_map_version": "sofar-g3-v1.22-faults/1",
-                },
-                "unit": "flags", "observed_at": max(block_times),
+                "value": value,
+                "unit": "flags", "observed_at": min(block_times),
                 "quality": "valid",
                 "source": "production_diagnostic_evidence",
             }
         # Raw BMS protection/alarm words from persisted diagnostic evidence; bit
         # meanings remain unresolved and are never mapped to alarm-free.
         bms_diagnostic = self._latest_diagnostic(
-            device.id, "diagnostics_bms", ("bms_realtime",))
+            device.id, "diagnostics_bms", ("bms_realtime", "bms_alarms"))
         bms_record = bms_diagnostic.get("bms_realtime")
-        if bms_record is not None and "bms_alarm_raw" not in channels:
-            payload = bms_record.get("value") or {}
-            fields = payload.get("fields") if isinstance(payload, dict) else {}
-            raw_words = {}
-            for field_name in ("bms_protection_0", "bms_protection_1"):
-                field = (fields or {}).get(field_name)
-                if not isinstance(field, dict):
-                    continue
-                value = field.get("raw_words", field.get("value"))
-                if value is not None:
-                    raw_words[field_name] = value
-            if raw_words:
+        alarm_record = bms_diagnostic.get("bms_alarms")
+        if alarm_record is None:
+            alarm_record = self._latest_auxiliary(
+                device.id, ("bms_alarms",)).get("bms_alarms")
+        if (bms_record is not None or alarm_record is not None) and \
+                "bms_alarm_raw" not in channels:
+            protection_words = {}
+            alarm_words = {}
+            protection_bits = []
+            alarm_bits = []
+            source_times = []
+            if bms_record is not None:
+                payload = bms_record.get("value") or {}
+                fields = payload.get("fields") if isinstance(payload, dict) else {}
+                for field_name, word_index in (("bms_protection_0", 0),
+                                               ("bms_protection_1", 1)):
+                    field = (fields or {}).get(field_name)
+                    if not isinstance(field, dict):
+                        continue
+                    raw = field.get("raw_words", field.get("value"))
+                    if raw is None:
+                        continue
+                    raw_list = list(raw) if isinstance(raw, (list, tuple)) else [raw]
+                    protection_words[field_name] = raw_list
+                    for word_position, word in enumerate(raw_list):
+                        if isinstance(word, int):
+                            for bit in range(16):
+                                if word & (1 << bit):
+                                    protection_bits.append({
+                                        "field": field_name,
+                                        "word_index": word_index + word_position,
+                                        "bit": bit,
+                                        "meaning_status": "unresolved"})
+                source_times.append(bms_record["observed_at"])
+            if alarm_record is not None:
+                payload = alarm_record.get("value") or {}
+                field = None
+                if isinstance(payload, dict) and isinstance(payload.get("fields"), dict):
+                    field = payload["fields"].get("bms_alarms")
+                raw = None
+                if isinstance(field, dict):
+                    raw = field.get("raw_words", field.get("value"))
+                if raw is None:
+                    raw = alarm_record.get("raw_words")
+                if raw is None and isinstance(payload, int):
+                    raw = [(payload >> 16) & 0xFFFF, payload & 0xFFFF]
+                if isinstance(raw, (list, tuple)) and raw:
+                    raw_list = list(raw)
+                    alarm_words["bms_alarms"] = raw_list
+                    words_int = 0
+                    for word in raw_list:
+                        if not isinstance(word, int):
+                            continue
+                        words_int = (words_int << 16) | (word & 0xFFFF)
+                    total_bits = 16 * len(raw_list)
+                    for global_bit in range(total_bits):
+                        if words_int & (1 << global_bit):
+                            alarm_bits.append({
+                                "word_index": global_bit // 16,
+                                "bit": global_bit % 16,
+                                "u32_bit": global_bit,
+                                "meaning_status": "unresolved"})
+                source_times.append(alarm_record["observed_at"])
+            if protection_words or alarm_words:
                 channels["bms_alarm_raw"] = {
-                    "value": {"protection_words": raw_words,
-                              "bit_meanings_status": "unresolved"},
-                    "unit": "flags", "observed_at": bms_record["observed_at"],
+                    "value": {
+                        "protection_words": protection_words,
+                        "alarm_words": alarm_words,
+                        "protection_bits": protection_bits,
+                        "alarm_bits": alarm_bits,
+                        "bit_meanings_status": "unresolved",
+                        "sources_complete": bool(protection_words and alarm_words),
+                        "source_observations": {
+                            "protection": (bms_record["observed_at"]
+                                           if bms_record else None),
+                            "alarms": (alarm_record["observed_at"]
+                                       if alarm_record else None),
+                        },
+                    },
+                    "unit": "flags", "observed_at": min(source_times),
                     "quality": "valid", "source": "production_diagnostic_evidence",
-                    "raw_address": bms_record["raw_address"],
+                    "raw_address": max(
+                        [record["raw_address"] for record in (bms_record, alarm_record)
+                         if record is not None]),
                 }
         blocks = snapshot.get("blocks") or []
         essential = [block for block in blocks if block.get("name") in ("ac", "pv", "battery")]

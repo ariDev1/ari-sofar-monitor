@@ -49,6 +49,7 @@ def _readiness_payload(runtime, device) -> dict:
         capability_evidence=evidence.get("capability_evidence") or {},
         operator_authorization=None,
         ownership_status=ownership_status,
+        configuration_readback=evidence.get("configuration_readback") or {},
         watchdog_status={"status": "unverified",
                          "physical_verification": False},
         restoration_plan_status={"status": "not_prepared",

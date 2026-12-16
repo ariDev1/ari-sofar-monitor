@@ -47,6 +47,8 @@ _OWNERSHIP_READY = frozenset({
 _WATCHDOG_READY = frozenset({"verified", "simulation_verified", "ready"})
 _RESTORATION_READY = frozenset({"ready", "verified", "prepared"})
 
+CAPABILITY_MASK_CONTROL_MAX_AGE_S = 600.0
+
 _STATUS_PRIORITY = [
     ControlReadinessStatus.BLOCKED_BY_FAULT.value,
     ControlReadinessStatus.BLOCKED_BY_BMS.value,
@@ -82,8 +84,12 @@ def _freshness_status(evaluation) -> str:
     return "ok"
 
 
-def _capability_evidence(evidence: Mapping[str, Any] | None) -> dict[str, Any]:
+def _capability_evidence(evidence: Mapping[str, Any] | None,
+                         now: datetime | None = None) -> dict[str, Any]:
     source = dict(evidence or {})
+    provenance = source.get("provenance")
+    if not isinstance(provenance, Mapping):
+        provenance = {}
     result: dict[str, Any] = {
         "remote1_mask": {"address": REMOTE1_MASK_ADDRESS, "status": "missing",
                          "words": None, "self_bits_valid": False,
@@ -98,10 +104,39 @@ def _capability_evidence(evidence: Mapping[str, Any] | None) -> dict[str, Any]:
         "remote3_mask": (source.get("remote3_mask", source.get("remote3_mask_words")),
                          REMOTE3_MASK_ADDRESS, 0x1180, 0x11C0),
     }
+    provenance_keys = {
+        "remote1_mask": ("remote_control_mask", "remote1_mask"),
+        "remote3_mask": ("remote3_mask", "remote3_mask_words"),
+    }
     for key, (raw, base, lower, upper) in masks.items():
         words = parse_mask_evidence(raw)
         item = result[key]
         item["words"] = words
+        record = None
+        for candidate in provenance_keys[key]:
+            value = provenance.get(candidate)
+            if isinstance(value, Mapping):
+                record = value
+                break
+        observed_at = record.get("observed_at") if record else None
+        item["observed_at"] = observed_at
+        item["age_s"] = None
+        item["freshness"] = "unknown_not_supplied"
+        item["max_age_control_s"] = CAPABILITY_MASK_CONTROL_MAX_AGE_S
+        if record is not None:
+            observed = parse_timestamp(observed_at)
+            reference = now or datetime.now(timezone.utc)
+            if observed is None:
+                item["freshness"] = "invalid_timestamp"
+            else:
+                age = (reference - observed).total_seconds()
+                item["age_s"] = round(age, 3)
+                if age < -1.0:
+                    item["freshness"] = "invalid_timestamp"
+                elif age <= CAPABILITY_MASK_CONTROL_MAX_AGE_S:
+                    item["freshness"] = "control_usable"
+                else:
+                    item["freshness"] = "stale"
         if words is None:
             item["status"] = "missing"
             continue
@@ -194,6 +229,7 @@ def evaluate_control_readiness(
     units_verified: bool = False,
     required_measurements: tuple[str, ...] = REQUIRED_CONTROL_MEASUREMENTS,
     device_identity: Mapping[str, Any] | None = None,
+    configuration_readback: Mapping[str, Any] | None = None,
 ) -> ReadinessReport:
     policy = policy or DEFAULT_FRESHNESS_POLICY
     reference = reference_time or frame.reference_time
@@ -274,7 +310,7 @@ def evaluate_control_readiness(
               "communication", "latest acquisition cycle is incomplete")
 
     # Capability evidence.
-    capability = _capability_evidence(capability_evidence)
+    capability = _capability_evidence(capability_evidence, now=now)
     for name, item in capability.items():
         if item["status"] == "missing":
             block(f"{name}_missing", "UNSUPPORTED", "capability",
@@ -289,6 +325,11 @@ def evaluate_control_readiness(
             block(f"{name}_targets_unsupported", "UNSUPPORTED", "capability",
                   f"{name} does not declare required control registers",
                   unsupported=unsupported)
+        if item.get("freshness") in ("stale", "invalid_timestamp"):
+            block(f"{name}_{item['freshness']}", "STALE", "capability",
+                  f"{name} capability evidence is {item['freshness']}",
+                  observed_at=item.get("observed_at"), age_s=item.get("age_s"),
+                  max_age_control_s=CAPABILITY_MASK_CONTROL_MAX_AGE_S)
 
     # Required control measurement freshness.
     measurement_freshness: dict[str, Any] = {}
@@ -341,6 +382,14 @@ def evaluate_control_readiness(
         "freshness": mode_eval.classification if mode_eval else "unknown",
         "status": "unknown",
     }
+    mode_names = {0: "self_use", 1: "time_of_use_tariff",
+                  2: "timed_charge_discharge", 3: "passive",
+                  4: "peak_shaving"}
+    mode_value = getattr(mode_measurement, "value", None)
+    if (isinstance(mode_value, (int, float)) and
+            not isinstance(mode_value, bool) and int(mode_value) in mode_names):
+        operating_mode["mode_name"] = mode_names[int(mode_value)]
+        operating_mode["passive_mode_active"] = int(mode_value) == 3
     if mode_measurement is None or mode_measurement.value is None:
         block("energy_management_mode_missing", "UNKNOWN", "operating_mode",
               "energy storage mode is unavailable")
@@ -356,9 +405,7 @@ def evaluate_control_readiness(
     else:
         operating_mode.update(
             status="available",
-            mode_name={0: "self_use", 1: "time_of_use_tariff",
-                       2: "timed_charge_discharge", 3: "passive",
-                       4: "peak_shaving"}[int(mode_measurement.value)],
+            mode_name=mode_names[int(mode_measurement.value)],
             passive_mode_active=(int(mode_measurement.value) == 3))
         if int(mode_measurement.value) not in (0, 3):
             block("energy_management_mode_not_supported_for_control",
@@ -380,7 +427,12 @@ def evaluate_control_readiness(
         "fault": None,
         "warning": None,
         "status": "unknown",
+        "state_name": None,
     }
+    if (state_measurement is not None and state_measurement.value == 2):
+        operating_state["state_name"] = "grid_connected_on_grid"
+    elif (state_measurement is not None and state_measurement.value is not None):
+        operating_state["state_name"] = "not_grid_connected"
     if state_measurement is None or state_measurement.value is None:
         block("operating_state_missing", "UNKNOWN", "operating_state",
               "inverter operating state is unavailable")
@@ -514,7 +566,14 @@ def evaluate_control_readiness(
                 else {"status": watchdog_status if watchdog_status is not None
                       else "unverified"})
     watchdog_ready = watchdog.get("status") in _WATCHDOG_READY
+    readback = dict(configuration_readback or {})
+    watchdog_configuration = {}
+    for key in ("passive_timeout", "passive_timeout_action"):
+        if key in readback:
+            watchdog_configuration[key] = readback[key]
     watchdog.update({"ready": watchdog_ready, "physical_verification": False,
+                     "configuration": watchdog_configuration,
+                     "configuration_read_only": True,
                      "note": ("Manufacturer timeout/fallback semantics and "
                               "physical behaviour remain unverified")})
     if not watchdog_ready:
@@ -567,6 +626,7 @@ def evaluate_control_readiness(
         fault_status=fault_status, bms_alarm_status=bms_alarm,
         communication_health=comm,
         register_capability_evidence=capability,
+        configuration_readback=readback,
         operator_authorization=authorization,
         control_ownership=ownership, watchdog=watchdog,
         restoration_plan=restoration, notes=notes)

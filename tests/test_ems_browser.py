@@ -747,3 +747,34 @@ def test_control_readiness_persistent_refresh_and_error_retention(ems_service):
             page.close()
             context.close()
             browser.close()
+
+
+def test_control_readiness_workspace_shows_limits_watchdog_and_details(ems_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        context, page, errors = _new_harness_page(browser, ems_service)
+        try:
+            _open_populated_workspace(page, ems_service)
+            for field in ("configured_battery_limits", "pack_current_limits",
+                          "watchdog_configuration", "overall_status",
+                          "operating_mode", "fault_status", "bms_alarm_status"):
+                assert page.locator(f'[data-ems-field="{field}"]').count() == 1
+            details = page.locator("#ems-readiness-details")
+            assert details.count() == 1
+            details.locator("summary").click()
+            body = page.locator("#ems-readiness-details-body")
+            body.wait_for(state="visible", timeout=5000)
+            text = body.inner_text()
+            assert "Capability masks" in text
+            assert "Unresolved manufacturer semantics" in text
+            assert "candidate battery power limits" not in page.locator(
+                "#ems-body").inner_text().lower().replace("research candidate", "")
+            assert page.locator("#ems-readiness-banner").inner_text() == "Physical control locked"
+            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
+            assert page.locator('[data-drawer="ems"] button').count() == 1
+            assert not errors, errors
+        finally:
+            page.close()
+            context.close()
+            browser.close()

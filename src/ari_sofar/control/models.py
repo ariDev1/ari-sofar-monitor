@@ -132,6 +132,7 @@ class ReadinessReport:
     bms_alarm_status: dict[str, Any] = field(default_factory=dict)
     communication_health: dict[str, Any] = field(default_factory=dict)
     register_capability_evidence: dict[str, Any] = field(default_factory=dict)
+    configuration_readback: dict[str, Any] = field(default_factory=dict)
     operator_authorization: dict[str, Any] = field(default_factory=dict)
     control_ownership: dict[str, Any] = field(default_factory=dict)
     watchdog: dict[str, Any] = field(default_factory=dict)
@@ -164,6 +165,7 @@ class ReadinessReport:
             "bms_alarm_status": dict(self.bms_alarm_status),
             "communication_health": dict(self.communication_health),
             "register_capability_evidence": dict(self.register_capability_evidence),
+            "configuration_readback": dict(self.configuration_readback),
             "operator_authorization": dict(self.operator_authorization),
             "control_ownership": dict(self.control_ownership),
             "watchdog": dict(self.watchdog),

@@ -81,3 +81,6 @@
 .ems-readiness-banner { display: inline-block; margin-bottom: 6px; padding: 4px 8px; border: 1px solid var(--warning); background: var(--warn-soft); color: var(--text); font: 800 .62rem var(--mono); letter-spacing: .06em; }
 .ems-section[data-ems-section="readiness"] .ems-grid { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 3px 18px; }
 .ems-readiness-blockers { margin-top: 6px; color: var(--muted); font: .54rem/1.45 var(--mono); white-space: pre-line; overflow-wrap: anywhere; }
+.ems-readiness-details { margin-top: 6px; }
+.ems-readiness-details summary { cursor: pointer; color: var(--accent); font: .56rem var(--mono); }
+.ems-readiness-details-body { margin: 5px 0 0; padding: 6px; border: 1px solid var(--border); background: var(--inset); color: var(--muted); font: .52rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow: auto; }

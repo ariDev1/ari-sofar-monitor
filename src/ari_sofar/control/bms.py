@@ -63,6 +63,17 @@ def derive_battery_power_limit(
         "provenance": {
             "current_limit": dict(current_provenance or {}),
             "battery_voltage": dict(voltage_provenance or {}),
+            "formula": "P_candidate = U_battery * |I_limit| * safety_factor",
+            "safety_factor_status": (
+                "conservative software research assumption; not a "
+                "manufacturer-validated safety margin"),
+            "electrical_boundary": (
+                "battery voltage is the inverter battery interface measurement; "
+                "BMS pack total voltage is a separate source and is not mixed"),
+            "direction_convention": (
+                "charge/discharge current limits are separate registers; "
+                "charge-positive/discharge-negative battery telemetry is "
+                "documented but not independently validated at this boundary"),
             "note": ("Derived candidate only; not a BMS permission and not "
                      "interchangeable with AC grid or inverter power limits"),
         },
@@ -94,7 +105,9 @@ def derive_battery_power_limit(
     raw_product = float(battery_voltage_v) * float(current_limit_a)
     conservative = raw_product * float(safety_factor)
     result["raw_product_w"] = round(raw_product, 3)
+    result["unmodified_power_limit_w"] = round(raw_product, 3)
     result["conservative_power_limit_w"] = round(conservative, 3)
+    result["derated_power_limit_w"] = round(conservative, 3)
     if skew > max_timestamp_skew_s:
         result["validation_status"] = "timestamps_not_contemporaneous"
         result["reasons"].append("current_and_voltage_timestamp_skew_exceeds_limit")
@@ -210,12 +223,43 @@ def evaluate_bms(frame, freshness: Mapping[str, FreshnessEvaluation], *,
         }
         configured = frame.measurements.get(configured_name)
         if configured is not None and configured.quality in ("valid", "derived"):
+            configured_eval = freshness.get(configured_name)
             result["configured_context"] = {
                 "measurement": configured_name,
                 "value_a": configured.value,
                 "observed_at": configured.observed_at,
+                "age_s": (round(configured_eval.age_s, 3)
+                          if configured_eval and configured_eval.age_s is not None
+                          else None),
+                "freshness": (configured_eval.classification
+                              if configured_eval else "unknown"),
+                "source": configured.source,
+                "raw_address": (configured.provenance.get("record") or {}).get("raw_address"),
                 "note": ("Inverter-held configured limit; not a dynamic BMS "
                          "permission and never substituted for it"),
+            }
+        current_measurement = frame.measurements.get(current_name)
+        current_eval = freshness.get(current_name)
+        if current_measurement is not None:
+            result["current_limit"] = {
+                "measurement": current_name,
+                "documented_register": "0x0644" if label == "charge" else "0x0645",
+                "value_a": (current_measurement.value
+                            if current_measurement.quality in ("valid", "derived")
+                            else None),
+                "quality": current_measurement.quality,
+                "unit": current_measurement.unit,
+                "observed_at": current_measurement.observed_at,
+                "age_s": (round(current_eval.age_s, 3)
+                          if current_eval and current_eval.age_s is not None
+                          else None),
+                "freshness": (current_eval.classification
+                              if current_eval else "unknown"),
+                "source": current_measurement.source,
+                "raw_address": (current_measurement.provenance.get("record") or {}).get("raw_address"),
+                "raw_words": (current_measurement.provenance.get("record") or {}).get("raw_words"),
+                "dynamic_bms_authority": "unverified",
+                "semantic_status": "documented_unverified",
             }
         if measurement is not None and measurement.quality != "missing":
             if measurement.quality == "unsupported":
@@ -415,6 +459,10 @@ def evaluate_bms(frame, freshness: Mapping[str, FreshnessEvaluation], *,
         "discharge_permission": discharge_permission,
         "charge_limit": charge_limit,
         "discharge_limit": discharge_limit,
+        "current_limits": {
+            "charge": charge_limit.get("current_limit"),
+            "discharge": discharge_limit.get("current_limit"),
+        },
         "communication_status": comm_status,
         "protection_state": protection,
         "battery_available": battery_available,

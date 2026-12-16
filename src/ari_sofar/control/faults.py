@@ -72,6 +72,10 @@ def classify_fault_status(frame, freshness: Mapping[str, FreshnessEvaluation]) -
     result["unknown_active"] = unknown
     if isinstance(value, Mapping):
         result["map_version"] = value.get("map_version")
+        if value.get("mask_evidence") is not None:
+            result["mask_evidence"] = value.get("mask_evidence")
+        if value.get("block_observations") is not None:
+            result["block_observations"] = value.get("block_observations")
         read_words = value.get("read_word_count")
         if isinstance(read_words, int):
             result["fault_words_read"] = read_words

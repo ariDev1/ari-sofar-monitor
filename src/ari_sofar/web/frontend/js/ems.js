@@ -119,6 +119,8 @@ const READINESS_FIELDS = [
   ["bms_charge_permission", "BMS charging permission"],
   ["bms_discharge_permission", "BMS discharging permission"],
   ["bms_communication_status", "BMS communication status"],
+  ["configured_battery_limits", "Configured battery current limits"],
+  ["pack_current_limits", "Pack current limits"],
   ["dynamic_charge_limit", "Dynamic charge limit"],
   ["dynamic_discharge_limit", "Dynamic discharge limit"],
   ["fault_status", "Fault status"],
@@ -127,6 +129,7 @@ const READINESS_FIELDS = [
   ["communication_ownership", "Communication ownership"],
   ["register_capabilities", "Verified register capabilities"],
   ["watchdog", "Watchdog verification"],
+  ["watchdog_configuration", "Watchdog configuration"],
   ["restoration_plan", "Restoration-plan status"],
   ["write_authorization", "Operator write authorization"],
 ];
@@ -584,7 +587,14 @@ function mountSkeleton() {
     "Loading read-only control readiness…");
   const readinessBlockers = el("div", {className: "ems-readiness-blockers",
     id: "ems-readiness-blockers"}, "");
-  readinessSection.append(readinessBanner, readinessList.dl, readinessState, readinessBlockers);
+  const readinessDetails = el("details", {className: "ems-readiness-details",
+    id: "ems-readiness-details"});
+  readinessDetails.append(el("summary", {}, "Register readback, provenance and unresolved details"));
+  const readinessDetailsBody = el("pre", {className: "ems-readiness-details-body",
+    id: "ems-readiness-details-body"}, "No readiness evidence available.");
+  readinessDetails.append(readinessDetailsBody);
+  readinessSection.append(readinessBanner, readinessList.dl, readinessState,
+    readinessBlockers, readinessDetails);
 
   host.append(statusSection, conditionsSection, readinessSection, strategySection,
               historySection, comparisonSection);
@@ -593,7 +603,7 @@ function mountSkeleton() {
     authorityNote, latestState, statusFields: statusList.map,
     conditionGroups: conditionFields, conditionsNote,
     readinessBanner, readinessState, readinessBlockers,
-    readinessFields: readinessList.map,
+    readinessFields: readinessList.map, readinessDetailsBody,
     strategyBody: tbody, strategyDetailsBody, strategyTable,
     historyState, metricSelect, rangeSelect, strategySelect, chartSvg: svg,
     chartData, chartCursor, legend, historyEmpty,
@@ -1495,8 +1505,80 @@ function limitText(item) {
     return `${formatValue(Number(item.value_w), "power", "W", false)} W`;
   const status = statusWord(item.status);
   const candidate = item.derived_candidate?.conservative_power_limit_w;
-  if (candidate != null) return `${status} (candidate ${formatValue(Number(candidate), "power", "W", false)} W)`;
+  if (candidate != null) return `${status} · research candidate ${formatValue(Number(candidate), "power", "W", false)} W (not manufacturer-confirmed)`;
   return status;
+}
+
+function currentLimitText(item) {
+  if (!item || item.value_a == null) return "—";
+  const value = `${formatValue(Number(item.value_a), "battery_current", "A", false)} A`;
+  const freshness = item.freshness && item.freshness !== "control_usable"
+    ? ` (${statusWord(item.freshness)})` : "";
+  return value + freshness;
+}
+
+function configuredLimitText(item) {
+  if (!item || item.value_a == null) return "—";
+  return `${formatValue(Number(item.value_a), "battery_current", "A", false)} A`;
+}
+
+function watchdogConfigurationText(payload) {
+  const config = payload.watchdog?.configuration || payload.configuration_readback || {};
+  const timeout = config.passive_timeout?.value;
+  const action = config.passive_timeout_action?.value;
+  if (timeout == null && action == null) return "—";
+  const timeoutText = timeout == null ? "timeout —" : `timeout ${timeout} s`;
+  const actionText = action == null ? "fallback —" :
+    action === 0 ? "fallback force standby" :
+    action === 1 ? "fallback restore previous mode" : `fallback code ${action}`;
+  return `${timeoutText} · ${actionText}`;
+}
+
+function readinessDetailsText(payload) {
+  const lines = [];
+  const capability = payload.register_capability_evidence || {};
+  lines.push("Capability masks (read-only):");
+  for (const [key, label] of [["remote1_mask", "Remote1"], ["remote3_mask", "Remote3"]]) {
+    const item = capability[key] || {};
+    lines.push(`  ${label}: status=${item.status || "unknown"} words=${JSON.stringify(item.words)} ` +
+      `self_bits_valid=${item.self_bits_valid} freshness=${item.freshness || "unknown"} ` +
+      `observed_at=${item.observed_at || "—"} age_s=${item.age_s ?? "—"}`);
+  }
+  const config = payload.configuration_readback || {};
+  const configKeys = Object.keys(config);
+  lines.push("", "Persisted configuration readback:");
+  if (configKeys.length) {
+    for (const key of configKeys) {
+      const entry = config[key] || {};
+      lines.push(`  ${key}: value=${JSON.stringify(entry.value)} raw_words=${JSON.stringify(entry.raw_words)} ` +
+        `observed_at=${entry.observed_at || "—"} kind=${entry.kind || "—"}`);
+    }
+  } else {
+    lines.push("  (none acquired yet)");
+  }
+  const bms = payload.bms || {};
+  lines.push("", "BMS permission and limit evidence:");
+  lines.push(`  charge permission: ${JSON.stringify(bms.charge_permission || {})}`);
+  lines.push(`  discharge permission: ${JSON.stringify(bms.discharge_permission || {})}`);
+  lines.push(`  charge current limit: ${JSON.stringify(bms.charge_limit?.current_limit || null)}`);
+  lines.push(`  discharge current limit: ${JSON.stringify(bms.discharge_limit?.current_limit || null)}`);
+  lines.push(`  charge configured context: ${JSON.stringify(bms.charge_limit?.configured_context || null)}`);
+  lines.push(`  discharge configured context: ${JSON.stringify(bms.discharge_limit?.configured_context || null)}`);
+  lines.push(`  charge derived candidate: ${JSON.stringify(bms.charge_limit?.derived_candidate || null)}`);
+  lines.push(`  discharge derived candidate: ${JSON.stringify(bms.discharge_limit?.derived_candidate || null)}`);
+  const alarm = payload.bms_alarm_status || {};
+  lines.push("", "BMS alarm/protection (raw words, bit meanings unresolved):");
+  lines.push(`  ${JSON.stringify(alarm)}`);
+  const faults = payload.fault_status || {};
+  lines.push("", "Fault evidence:");
+  lines.push(`  ${JSON.stringify(faults)}`);
+  lines.push("", "Measurement freshness:");
+  for (const [name, item] of Object.entries(payload.measurement_freshness || {})) {
+    lines.push(`  ${name}: ${item.classification} age_s=${item.age_s ?? "—"} ` +
+      `observed_at=${item.observed_at || "—"} reason=${item.reason || "—"}`);
+  }
+  lines.push("", "Unresolved manufacturer semantics remain explicit; live values do not verify them.");
+  return lines.join("\n");
 }
 
 function renderReadiness() {
@@ -1513,6 +1595,7 @@ function renderReadiness() {
     e.readinessState.title = "";
     sameText(e.readinessBlockers, "");
     e.readinessBlockers.title = "";
+    if (e.readinessDetailsBody) sameText(e.readinessDetailsBody, "No readiness evidence available.");
     return;
   }
   const capability = payload.register_capability_evidence || {};
@@ -1535,10 +1618,20 @@ function renderReadiness() {
     `${mode.value} · ${statusWord(mode.mode_name || mode.status)}` +
     (mode.freshness && mode.freshness !== "control_usable" ? ` (${statusWord(mode.freshness)})` : "");
   const stateTextValue = stateInfo.value == null ? "—" :
-    `${stateInfo.value} · ${statusWord(stateInfo.status)}` +
+    `${stateInfo.value} · ${statusWord(stateInfo.state_name || stateInfo.status)}` +
     (stateInfo.freshness && stateInfo.freshness !== "control_usable"
       ? ` (${statusWord(stateInfo.freshness)})` : "");
   const bms = payload.bms || {};
+  const configuredCharge = bms.charge_limit?.configured_context;
+  const configuredDischarge = bms.discharge_limit?.configured_context;
+  const configuredText = (configuredCharge?.value_a == null && configuredDischarge?.value_a == null)
+    ? "—" : `Charge ${configuredLimitText(configuredCharge)} · Discharge ${configuredLimitText(configuredDischarge)}`;
+  const packCharge = bms.charge_limit?.current_limit;
+  const packDischarge = bms.discharge_limit?.current_limit;
+  const packText = (!packCharge || packCharge.value_a == null) &&
+    (!packDischarge || packDischarge.value_a == null)
+    ? "—" : `Charge ${currentLimitText(packCharge)} · Discharge ${currentLimitText(packDischarge)}`;
+  const watchdogConfigText = watchdogConfigurationText(payload);
   const values = {
     overall_status: [readinessHuman(payload.overall_status), false],
     selected_inverter: [payload.device_name || payload.device_id || "—", false],
@@ -1548,6 +1641,8 @@ function renderReadiness() {
     bms_charge_permission: [statusWord(bms.charge_permission?.status), bms.charge_permission?.status !== "permitted"],
     bms_discharge_permission: [statusWord(bms.discharge_permission?.status), bms.discharge_permission?.status !== "permitted"],
     bms_communication_status: [statusWord(bms.communication_status?.status), bms.communication_status?.status !== "confirmed_ok"],
+    configured_battery_limits: [configuredText, configuredText === "—"],
+    pack_current_limits: [packText, packText === "—"],
     dynamic_charge_limit: [limitText(payload.dynamic_power_limits?.charge), !(payload.dynamic_power_limits?.charge?.usable_for_control)],
     dynamic_discharge_limit: [limitText(payload.dynamic_power_limits?.discharge), !(payload.dynamic_power_limits?.discharge?.usable_for_control)],
     fault_status: [FAULT_STATUS_LABELS[payload.fault_status?.status] || statusWord(payload.fault_status?.status), payload.fault_status?.status !== "confirmed_fault_free"],
@@ -1556,6 +1651,7 @@ function renderReadiness() {
     communication_ownership: [statusWord(payload.control_ownership?.status), !payload.control_ownership?.exclusive_control_ownership],
     register_capabilities: [capabilityParts.join(" · ") || "—", !(capability.remote1_mask?.all_required_supported && capability.remote3_mask?.all_required_supported)],
     watchdog: [statusWord(payload.watchdog?.status), payload.watchdog?.status !== "verified"],
+    watchdog_configuration: [watchdogConfigText, watchdogConfigText === "—"],
     restoration_plan: [statusWord(payload.restoration_plan?.status), payload.restoration_plan?.status !== "verified"],
     write_authorization: ["Not granted — physical control locked", true],
   };
@@ -1585,6 +1681,7 @@ function renderReadiness() {
     : "No technical control-readiness blockers reported (physical control remains locked).";
   sameText(e.readinessBlockers, blockerText);
   e.readinessBlockers.title = blockers.map(item => `${item.code}: ${item.detail}`).join("\n");
+  if (e.readinessDetailsBody) sameText(e.readinessDetailsBody, readinessDetailsText(payload));
   const updated = state.readinessUpdatedAt ? formatTimestamp(state.readinessUpdatedAt) : "—";
   sameText(e.readinessState, state.readinessError
     ? `Temporary API failure — showing last valid control readiness from ${updated}`
