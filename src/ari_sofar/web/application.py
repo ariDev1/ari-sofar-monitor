@@ -29,6 +29,12 @@ from ari_sofar.acquisition_control import (AcquisitionControl,
                                            AcquisitionStateStore, GatedTransport)
 from ari_sofar.retention import RetentionManager
 from ari_sofar.storage import Store
+from ari_sofar.ems.config import (default_disabled_config,
+                                  validate_ems_database_separation,
+                                  validate_ems_devices)
+from ari_sofar.ems.shadow import ShadowRunner
+from ari_sofar.ems.adapter import ProductionMeasurementAdapter
+from ari_sofar.ems.api import register_ems_routes
 from .ownership import ServiceOwnership, ServiceOwnershipError
 from .keys import RUNTIME, ACCESS_TOKEN, BIND_HOST
 from .queries import EvidenceQueries
@@ -77,7 +83,7 @@ class MonitorRuntime:
     def __init__(self, settings, catalogues, database, *, transport_factory=transport_for_device,
                   cycles=None, metadata_catalogues=None, diagnostics_catalogues=None,
                   meters=(), meter_catalogues=None, meter_queries=None,
-                  config_path=None, start_retention=False):
+                  config_path=None, start_retention=False, ems_config=None):
         self.settings = settings
         self.catalogues = catalogues
         self.metadata_catalogues = metadata_catalogues or {}
@@ -102,6 +108,16 @@ class MonitorRuntime:
         self.start_retention = start_retention
         self.acquisition_store = (AcquisitionStateStore(config_path)
                                   if config_path is not None else None)
+        self.ems_config = ems_config or default_disabled_config()
+        self.ems_runner = None
+        self.ems_error = None
+        self.ems_tasks = set()
+        self.ems_busy_devices = set()
+        if ems_config is not None:
+            validate_ems_database_separation(self.ems_config, settings.database)
+            if self.ems_config.enabled:
+                validate_ems_devices(self.ems_config,
+                                     [d.id for d in settings.devices])
         self.controls = {
             device.id: AcquisitionControl(
                 device.id,
@@ -119,6 +135,31 @@ class MonitorRuntime:
             if queue.full():
                 queue.get_nowait()  # A missed notification never deletes persisted evidence.
             queue.put_nowait(event)
+        if self.ems_runner is not None and cycle_id and self.loop is not None:
+            try:
+                self.loop.call_soon_threadsafe(self._schedule_ems_evaluation, device_id)
+            except RuntimeError:
+                pass
+
+    def _schedule_ems_evaluation(self, device_id):
+        if (self.ems_runner is None or device_id in self.ems_busy_devices or
+                self.stop.is_set()):
+            return
+        self.ems_busy_devices.add(device_id)
+
+        async def run():
+            try:
+                await asyncio.to_thread(self.ems_runner.evaluate_device, device_id)
+            except Exception as exc:
+                self.ems_error = f"{type(exc).__name__}: {exc}"
+                _LOGGER.error("event=ems_shadow_failure device=%s error_class=%s",
+                              device_id, type(exc).__name__)
+            finally:
+                self.ems_busy_devices.discard(device_id)
+
+        task = self.loop.create_task(run())
+        self.ems_tasks.add(task)
+        task.add_done_callback(self.ems_tasks.discard)
 
     def _run(self, device):
         store = Store(self.queries.path)
@@ -191,10 +232,24 @@ class MonitorRuntime:
         devices = [d for d in self.settings.devices if d.id in self.catalogues]
         self.ownership = ServiceOwnership(devices)
         try:
+            if (self.ems_config.enabled and
+                    self.ems_config.effective_mode == "shadow"):
+                try:
+                    self.ems_runner = ShadowRunner(
+                        self.ems_config, self.settings.devices,
+                        self.queries.path,
+                        adapter=ProductionMeasurementAdapter(self.queries))
+                    self.ems_runner.start()
+                except Exception as exc:
+                    self.ems_error = f"{type(exc).__name__}: {exc}"
+                    self.ems_runner = None
+                    _LOGGER.error("event=ems_startup_failure error_class=%s",
+                                  type(exc).__name__)
             for device in devices:
                 self.workers[device.id] = self.loop.run_in_executor(self.executor, self._run, device)
-            _LOGGER.info("event=service_start devices=%d retention=%s",
-                         len(devices), bool(self.start_retention))
+            _LOGGER.info("event=service_start devices=%d retention=%s ems=%s",
+                         len(devices), bool(self.start_retention),
+                         bool(self.ems_runner))
         except BaseException:
             await self.close()
             raise
@@ -205,7 +260,16 @@ class MonitorRuntime:
         if self.workers:
             await asyncio.gather(*self.workers.values(), return_exceptions=True)
             self.workers.clear()
+        if self.ems_tasks:
+            await asyncio.gather(*tuple(self.ems_tasks), return_exceptions=True)
+            self.ems_tasks.clear()
         self.executor.shutdown(wait=True)
+        if self.ems_runner is not None:
+            try:
+                await asyncio.to_thread(self.ems_runner.close)
+            except Exception:
+                pass
+            self.ems_runner = None
         if self.ownership:
             self.ownership.close()
             self.ownership = None
@@ -215,14 +279,16 @@ class MonitorRuntime:
 def create_app(settings, catalogues, database, *, start_workers=True,
                access_token=None, transport_factory=transport_for_device, cycles=None, bind_host="127.0.0.1",
                metadata_catalogues=None, diagnostics_catalogues=None, meters=(),
-               meter_catalogues=None, meter_queries=None, config_path=None):
+               meter_catalogues=None, meter_queries=None, config_path=None,
+               ems_config=None):
     runtime = MonitorRuntime(settings, catalogues, database,
                               transport_factory=transport_factory, cycles=cycles,
                               metadata_catalogues=metadata_catalogues,
                               diagnostics_catalogues=diagnostics_catalogues,
                               meters=meters, meter_catalogues=meter_catalogues,
                               meter_queries=meter_queries, config_path=config_path,
-                              start_retention=start_workers and config_path is not None)
+                              start_retention=start_workers and config_path is not None,
+                              ems_config=ems_config)
     app = web.Application(middlewares=[local_security], client_max_size=16_384)
     app[RUNTIME] = runtime
     app[ACCESS_TOKEN] = access_token
@@ -268,6 +334,7 @@ def create_app(settings, catalogues, database, *, start_workers=True,
     app.router.add_get("/static/{category}/{filename}", static)
     app.router.add_get("/ws/v1/measurements", websocket)
     register_routes(app)
+    register_ems_routes(app)
     if start_workers:
         async def context(app):
             await runtime.start()
@@ -293,6 +360,8 @@ def main(argv=None):
     parser.add_argument("--config", default=os.environ.get("ARI_SOFAR_CONFIG", "config.toml"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8788)
+    parser.add_argument("--ems-config",
+                        help="Optional separate EMS research configuration (disabled by default)")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("port must be 1..65535")
@@ -307,6 +376,15 @@ def main(argv=None):
         print("ARI SOFAR Monitor: cannot start.", file=sys.stderr)
         print(f"  {exc}", file=sys.stderr)
         return 2
+    ems_config = None
+    if args.ems_config:
+        from ari_sofar.ems.config import load_ems_config
+        try:
+            ems_config = load_ems_config(args.ems_config)
+        except (OSError, ValueError) as exc:
+            print("ARI SOFAR Monitor: EMS configuration error.", file=sys.stderr)
+            print(f"  {exc}", file=sys.stderr)
+            return 2
     store = Store(settings.database)
     store.close()
     catalogues = {}
@@ -384,6 +462,7 @@ def main(argv=None):
 
     try:
         web.run_app(create_app(settings, catalogues, settings.database, access_token=token,
+                               ems_config=ems_config,
                                bind_host=args.host,
                                metadata_catalogues=metadata_catalogues,
                                diagnostics_catalogues=diagnostics_catalogues,

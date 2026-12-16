@@ -1,0 +1,326 @@
+"""Read-only HTTP API for the EMS research workspace (GET only)."""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from aiohttp import web
+
+from ..web.keys import RUNTIME
+from .models import parse_timestamp
+from .reporting import (analyze_event_window, comparison_report, frame_metrics,
+                        history_points)
+from .store import EmsResearchStore
+
+
+def _runtime(request):
+    return request.app[RUNTIME]
+
+
+def _time(value: str):
+    parsed = parse_timestamp(value)
+    if parsed is None:
+        raise web.HTTPBadRequest(
+            text="Timestamps require timezone-qualified ISO-8601")
+    return parsed
+
+
+def _range(request):
+    end = _time(request.query["end"]) if "end" in request.query else datetime.now(timezone.utc)
+    start = _time(request.query["start"]) if "start" in request.query else end - timedelta(minutes=10)
+    if start > end:
+        raise web.HTTPBadRequest(text="start must not exceed end")
+    if end - start > timedelta(days=7):
+        raise web.HTTPBadRequest(text="EMS research windows are limited to 7 days per query")
+    return start.isoformat(), end.isoformat()
+
+
+def _device(request, name="device_id"):
+    device_id = request.match_info.get(name, request.query.get("device"))
+    device = next((d for d in _runtime(request).settings.devices
+                   if d.id == device_id), None)
+    if device is None:
+        raise web.HTTPNotFound(text="Unknown device")
+    return device
+
+
+def _store_available(runtime) -> str | None:
+    config = getattr(runtime, "ems_config", None)
+    path = getattr(config, "database", None) if config else None
+    if not path or not Path(path).is_file():
+        return None
+    return path
+
+
+def _with_readonly_store(runtime, callback, default):
+    path = _store_available(runtime)
+    if not path:
+        return default
+    try:
+        store = EmsResearchStore(path, readonly=True)
+    except Exception:
+        return default
+    try:
+        return callback(store)
+    finally:
+        store.close()
+
+
+def _status_payload(runtime) -> dict:
+    config = getattr(runtime, "ems_config", None)
+    if config is None:
+        return {
+            "research_only": True, "shadow_only": True,
+            "physical_control": False, "physical_write_capability": False,
+            "control_authority": "none", "enabled": False, "mode": "disabled",
+            "configured_mode": "disabled", "active_devices": {},
+            "database_available": False,
+            "note": "EMS research subsystem not configured/disabled by default",
+        }
+    active_devices = {
+        device_id: {"enabled": device.enabled,
+                    "strategies": list(device.strategies)}
+        for device_id, device in config.devices.items()}
+
+    def read_store(store):
+        counts = store.counts()
+        latest = {}
+        for device_id in active_devices:
+            frame = store.latest_frame(device_id)
+            latest[device_id] = {
+                "latest_frame_at": frame["reference_time"] if frame else None,
+                "latest_validation_status": frame["validation_status"] if frame else None,
+            }
+        return {"counts": counts, "latest": latest}
+
+    store_info = _with_readonly_store(runtime, read_store, {
+        "counts": {}, "latest": {
+            device_id: {"latest_frame_at": None, "latest_validation_status": None}
+            for device_id in active_devices}})
+    runner = getattr(runtime, "ems_runner", None)
+    runner_status = runner.status_payload() if runner is not None else {}
+    return {
+        "research_only": True, "shadow_only": True,
+        "physical_control": False, "physical_write_capability": False,
+        "control_authority": "none",
+        "enabled": bool(config.enabled),
+        "mode": config.effective_mode,
+        "configured_mode": config.mode,
+        "decision_interval_s": config.decision_interval_s,
+        "retention_hours": config.retention_hours,
+        "active_devices": active_devices,
+        "limits": config.limits_for_output(),
+        "validation": config.validation_for_output(),
+        "database_available": _store_available(runtime) is not None,
+        "database_counts": store_info["counts"],
+        "latest_frames": store_info["latest"],
+        "runner_running": runner is not None,
+        "runner": runner_status,
+        "runner_error": getattr(runtime, "ems_error", None),
+        "note": ("Read-only/hypothetical EMS research. Shadow mode has no "
+                 "physical control or Modbus write capability."),
+    }
+
+
+def _latest_payload(runtime, device, config) -> dict:
+    device_id = device.id
+    strategy_ids = (list(config.devices[device_id].strategies)
+                    if config and device_id in config.devices else [])
+    noise_threshold = 10.0
+    if config and strategy_ids:
+        phase_cfg = config.strategy_config("phase_aware_research")
+        if "noise_threshold_w" in phase_cfg:
+            noise_threshold = float(phase_cfg["noise_threshold_w"])
+
+    def read_store(store):
+        frame_record = store.latest_frame(device_id)
+        decisions = (store.latest_decisions(device_id, strategy_ids=strategy_ids)
+                     if strategy_ids else store.latest_decisions(device_id))
+        frame = frame_record["frame"] if frame_record else None
+        metrics = frame_metrics(frame, noise_threshold_w=noise_threshold) if frame else None
+        return {
+            "frame_record": ({key: value for key, value in frame_record.items()
+                              if key != "frame"} if frame_record else None),
+            "frame": frame,
+            "metrics": metrics,
+            "decisions": decisions,
+        }
+
+    empty = {"frame_record": None, "frame": None, "metrics": None, "decisions": []}
+    data = (_with_readonly_store(runtime, read_store, empty)
+            if config and config.enabled else empty)
+    return {
+        "research_only": True, "shadow_only": True,
+        "physical_control": False, "physical_write_capability": False,
+        "control_authority": "none / shadow mode — no physical control",
+        "enabled": bool(config and config.enabled),
+        "mode": config.effective_mode if config else "disabled",
+        "device_id": device_id, "device_name": device.name,
+        "decision_interval_s": config.decision_interval_s if config else None,
+        "active_strategies": strategy_ids,
+        "database_available": _store_available(runtime) is not None,
+        **data,
+        "note": ("Actual normalized measurements and hypothetical shadow "
+                 "targets are shown separately; no command is transmitted."),
+    }
+
+
+def _history_payload(runtime, device, config, start, end, limit, strategy_id) -> dict:
+    noise_threshold = 10.0
+    if config:
+        phase_cfg = config.strategy_config("phase_aware_research")
+        if "noise_threshold_w" in phase_cfg:
+            noise_threshold = float(phase_cfg["noise_threshold_w"])
+    if strategy_id:
+        strategy_ids = [strategy_id]
+    elif config and device.id in config.devices:
+        strategy_ids = list(config.devices[device.id].strategies)
+    else:
+        strategy_ids = None
+
+    def read_store(store):
+        result = history_points(store, device.id, start=start, end=end,
+                                limit=limit, noise_threshold_w=noise_threshold)
+        if strategy_ids is not None:
+            allowed = set(strategy_ids)
+            for point in result["points"]:
+                point["decisions"] = [item for item in point["decisions"]
+                                      if item["strategy_id"] in allowed]
+        return result
+
+    default = {"device_id": device.id, "start": start, "end": end,
+               "point_count": 0, "points": [],
+               "note": "EMS research database unavailable or no stored frames"}
+    data = (_with_readonly_store(runtime, read_store, default)
+            if config and config.enabled else default)
+    return {
+        "research_only": True, "shadow_only": True,
+        "physical_control": False,
+        "enabled": bool(config and config.enabled),
+        "mode": config.effective_mode if config else "disabled",
+        **data,
+    }
+
+
+def _comparison_payload(runtime, device_a, device_b, start, end) -> dict:
+    config = getattr(runtime, "ems_config", None)
+    noise_threshold = 10.0
+    if config:
+        phase_cfg = config.strategy_config("phase_aware_research")
+        if "noise_threshold_w" in phase_cfg:
+            noise_threshold = float(phase_cfg["noise_threshold_w"])
+
+    def read_store(store):
+        return comparison_report(store, device_a, device_b, start=start,
+                                 end=end, noise_threshold_w=noise_threshold,
+                                 save=False)
+
+    default = {
+        "research_only": True, "shadow_only": True, "physical_control": False,
+        "causality_claim": "none; descriptive comparison only",
+        "device_a": device_a, "device_b": device_b, "start": start, "end": end,
+        "devices": {}, "metrics": {}, "limitations": ["ems_research_database_unavailable"],
+    }
+    data = (_with_readonly_store(runtime, read_store, default)
+            if config and config.enabled else default)
+    return {"enabled": bool(config and config.enabled),
+            "mode": config.effective_mode if config else "disabled", **data}
+
+
+async def ems_status(request):
+    return web.json_response(await asyncio.to_thread(_status_payload, _runtime(request)))
+
+
+async def ems_latest(request):
+    runtime = _runtime(request)
+    device = _device(request)
+    config = getattr(runtime, "ems_config", None)
+    return web.json_response(await asyncio.to_thread(_latest_payload, runtime, device, config))
+
+
+async def ems_history(request):
+    runtime = _runtime(request)
+    device = _device(request)
+    config = getattr(runtime, "ems_config", None)
+    start, end = _range(request)
+    try:
+        limit = max(1, min(int(request.query.get("limit", 300)), 2000))
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="Invalid limit") from exc
+    strategy_id = request.query.get("strategy")
+    return web.json_response(await asyncio.to_thread(
+        _history_payload, runtime, device, config, start, end, limit, strategy_id))
+
+
+async def ems_comparison(request):
+    runtime = _runtime(request)
+    device_a = request.query.get("device_a") or request.query.get("device")
+    device_b = request.query.get("device_b")
+    configured = {d.id for d in runtime.settings.devices}
+    if not device_a or not device_b:
+        raise web.HTTPBadRequest(text="device_a and device_b are required")
+    if device_a not in configured or device_b not in configured:
+        raise web.HTTPNotFound(text="Unknown comparison device")
+    start = _time(request.query["start"]).isoformat() if "start" in request.query else None
+    end = _time(request.query["end"]).isoformat() if "end" in request.query else None
+    if start and end and _time(start) > _time(end):
+        raise web.HTTPBadRequest(text="start must not exceed end")
+    return web.json_response(await asyncio.to_thread(
+        _comparison_payload, runtime, device_a, device_b, start, end))
+
+
+async def ems_annotations(request):
+    runtime = _runtime(request)
+    device = _device(request)
+    config = getattr(runtime, "ems_config", None)
+    if not config or not config.enabled:
+        return web.json_response({
+            "research_only": True, "shadow_only": True,
+            "physical_control": False, "enabled": False,
+            "device_id": device.id, "annotations": []})
+
+    def read_store(store):
+        return store.annotations(device.id, limit=200)
+
+    items = _with_readonly_store(runtime, read_store, [])
+    return web.json_response({
+        "research_only": True, "shadow_only": True,
+        "physical_control": False, "enabled": True,
+        "device_id": device.id, "annotations": items})
+
+
+async def ems_event_analysis(request):
+    runtime = _runtime(request)
+    config = getattr(runtime, "ems_config", None)
+    if not config or not config.enabled:
+        raise web.HTTPNotFound(text="EMS research is disabled")
+    try:
+        annotation_id = int(request.match_info["annotation_id"])
+        pre = float(request.query.get("pre_seconds", 60.0))
+        post = float(request.query.get("post_seconds", 120.0))
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="Invalid event analysis parameters") from exc
+    if pre < 0 or post < 0 or pre > 86400 or post > 86400:
+        raise web.HTTPBadRequest(text="pre/post seconds must be 0..86400")
+
+    def read_store(store):
+        try:
+            return analyze_event_window(store, annotation_id, pre_seconds=pre,
+                                        post_seconds=post)
+        except ValueError:
+            return None
+
+    result = _with_readonly_store(runtime, read_store, None)
+    if result is None:
+        raise web.HTTPNotFound(text="Unknown EMS annotation or research store")
+    return web.json_response(result)
+
+
+def register_ems_routes(app):
+    app.router.add_get("/api/v1/ems/status", ems_status)
+    app.router.add_get("/api/v1/ems/devices/{device_id}/latest", ems_latest)
+    app.router.add_get("/api/v1/ems/devices/{device_id}/history", ems_history)
+    app.router.add_get("/api/v1/ems/devices/{device_id}/annotations", ems_annotations)
+    app.router.add_get("/api/v1/ems/comparison", ems_comparison)
+    app.router.add_get("/api/v1/ems/events/{annotation_id}/analysis", ems_event_analysis)

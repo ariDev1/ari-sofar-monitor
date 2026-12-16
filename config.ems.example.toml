@@ -1,0 +1,76 @@
+# Separate EMS research configuration (disabled by default).
+# Copy to a private local file (for example config.ems.toml), keep credentials
+# and private paths out of tracked configuration. The EMS consumes already
+# acquired measurements read-only; it has NO physical control or Modbus write
+# capability and only supports "shadow" execution. Offline historical replay
+# uses this same file even while enabled = false.
+#
+# Enable shadow mode only in a future operator-approved deployment:
+#   .venv/bin/python -m ari_sofar.cli --config config.toml serve --ems-config config.ems.toml
+# Offline replay / research persistence uses a separate EMS database and never
+# modifies the production measurement database:
+#   .venv/bin/python -m ari_sofar.cli --config config.toml ems replay \
+#     --ems-config config.ems.toml \
+#     --start 2026-12-16T00:00:00+00:00 --end 2026-12-16T00:10:00+00:00
+
+[ems]
+enabled = false
+mode = "shadow"                 # supported: shadow or disabled; physical control modes are rejected
+decision_interval_s = 1.0
+database = "ari-sofar-ems.sqlite"
+retention_hours = 168
+
+# Required explicit research limits: never silently unrestricted. These are
+# additional software limits, not replacements for inverter protection/BMS.
+[ems.limits]
+max_charge_w = 2000
+max_discharge_w = 2000
+max_grid_import_w = 5000
+max_grid_export_w = 5000
+soc_min_pct = 10
+soc_max_pct = 95
+# Optional battery temperature bounds in °C:
+# battery_min_temperature_c = 5
+# battery_max_temperature_c = 45
+
+[ems.validation]
+max_age_s = 5.0
+voltage_min_v = 50
+voltage_max_v = 500
+max_current_a = 500
+total_phase_tolerance_w = 50
+mandatory_measurements = ["pcc_active_power_total_w"]
+
+[ems.strategies.zero_pcc]
+target_w = 0                    # normalized import-positive Gdes target (W)
+
+[ems.strategies.charge_only]
+target_grid_w = 0               # normalized import-positive Gdes target (W)
+
+[ems.strategies.fixed_battery_power]
+target_grid_w = 0
+battery_power_w = 500           # research hypothesis only; equal bounds do not guarantee fixed power
+
+[ems.strategies.phase_aware_research]
+noise_threshold_w = 10          # cancellation unavailable when |P1|+|P2|+|P3| <= threshold
+# aggregate_target_w = 0        # optional: propose aggregate target only; never per-phase commands
+
+[ems.devices.inverter_home]
+enabled = true
+strategies = [
+  "observe_autonomous",
+  "zero_pcc",
+  "charge_only",
+  "fixed_battery_power",
+  "phase_aware_research",
+]
+
+[ems.devices.inverter_lab]
+enabled = true
+strategies = [
+  "observe_autonomous",
+  "zero_pcc",
+  "charge_only",
+  "fixed_battery_power",
+  "phase_aware_research",
+]

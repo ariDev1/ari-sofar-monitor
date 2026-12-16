@@ -52,6 +52,8 @@ def parser():
     serve = commands.add_parser("serve")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8788)
+    serve.add_argument("--ems-config",
+                       help="Optional separate EMS research configuration (disabled by default)")
     meters = commands.add_parser("meters")
     meters_commands = meters.add_subparsers(dest="meters_command", required=True)
     meter_list = meters_commands.add_parser("list")
@@ -93,6 +95,26 @@ def parser():
     retention_run.add_argument("--batch-cycles", type=int, default=500)
     retention_run.add_argument("--batch-aux", type=int, default=250)
     retention_run.add_argument("--time-budget", type=float, default=3.0)
+    ems = commands.add_parser("ems")
+    ems_commands = ems.add_subparsers(dest="ems_command", required=True)
+    ems_replay = ems_commands.add_parser("replay")
+    ems_replay.add_argument("--ems-config", required=True)
+    ems_replay.add_argument("--start", required=True)
+    ems_replay.add_argument("--end", required=True)
+    ems_replay.add_argument("--device", action="append")
+    ems_replay.add_argument("--max-frames", type=int, default=10000)
+    ems_replay.add_argument("--noise-threshold-w", type=float, default=10.0)
+    ems_replay.add_argument("--annotation-file",
+                            help="Optional JSON list of event annotations to persist")
+    ems_status = ems_commands.add_parser("status")
+    ems_status.add_argument("--ems-config", required=True)
+    ems_annotate = ems_commands.add_parser("annotate")
+    ems_annotate.add_argument("--ems-config", required=True)
+    ems_annotate.add_argument("--device", required=True)
+    ems_annotate.add_argument("--label", required=True)
+    ems_annotate.add_argument("--start", required=True)
+    ems_annotate.add_argument("--end", required=True)
+    ems_annotate.add_argument("--notes", default="")
     export = commands.add_parser("export")
     export.add_argument("--device", required=True)
     export.add_argument("--output")
@@ -248,6 +270,82 @@ def _meters_command(settings, args):
     raise ValueError("Unknown meters command")
 
 
+def _ems_command(settings, args):
+    from .ems.config import load_ems_config, validate_ems_devices
+    from .ems.replay import run_replay
+    from .ems.store import EmsResearchStore
+    try:
+        config = load_ems_config(args.ems_config)
+    except (OSError, ValueError) as exc:
+        print(f"EMS configuration error: {exc}", file=sys.stderr)
+        return 2
+    if args.ems_command == "status":
+        existing = Path(config.database).is_file() if config.database else False
+        if not existing:
+            print(json.dumps({
+                "enabled": config.enabled, "mode": config.effective_mode,
+                "configured_mode": config.mode, "database_available": False,
+                "shadow_only": True, "physical_control": False,
+                "devices": {k: v.to_dict() for k, v in config.devices.items()},
+            }, indent=2, sort_keys=True))
+            return 0
+        store = EmsResearchStore(config.database, readonly=True)
+        try:
+            print(json.dumps({
+                "enabled": config.enabled, "mode": config.effective_mode,
+                "configured_mode": config.mode, "database_available": True,
+                "shadow_only": True, "physical_control": False,
+                "counts": store.counts(),
+                "sessions": store.sessions(10),
+            }, indent=2, sort_keys=True))
+        finally:
+            store.close()
+        return 0
+    if args.ems_command == "annotate":
+        validate_ems_devices(config, [d.id for d in settings.devices])
+        if not config.database:
+            raise ValueError("EMS research database is not configured")
+        store = EmsResearchStore(config.database)
+        try:
+            annotation_id = store.add_annotation(
+                device_id=args.device, label=args.label, start_at=args.start,
+                end_at=args.end, notes=args.notes)
+            print(json.dumps({"annotation_id": annotation_id,
+                              "research_only": True, "shadow_only": True,
+                              "physical_control": False}, indent=2, sort_keys=True))
+        finally:
+            store.close()
+        return 0
+    if args.ems_command == "replay":
+        if settings.invalid_devices:
+            print("Production configuration contains invalid devices; replay refused",
+                  file=sys.stderr)
+            return 2
+        if not config.database:
+            raise ValueError("EMS research database is not configured")
+        annotations = None
+        if args.annotation_file:
+            annotations = json.loads(Path(args.annotation_file).read_text(encoding="utf-8"))
+            if not isinstance(annotations, list):
+                raise ValueError("annotation file must contain a JSON list")
+        strategy_ids = None
+        if args.device:
+            device_ids = list(dict.fromkeys(args.device))
+            strategy_ids = {}
+            for device_id in device_ids:
+                if device_id not in config.devices:
+                    raise ValueError(f"Device {device_id!r} is not in EMS configuration")
+                strategy_ids[device_id] = list(config.devices[device_id].strategies)
+        summary = run_replay(
+            settings.database, config.database, config, list(settings.devices),
+            start=args.start, end=args.end, strategy_ids=strategy_ids,
+            annotations=annotations, max_frames_per_device=args.max_frames,
+            noise_threshold_w=args.noise_threshold_w)
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+    raise ValueError("Unknown EMS command")
+
+
 def _retention_command(settings, args):
     from datetime import datetime, timezone
     from .retention import (plan_retention, policy_description, read_state,
@@ -326,7 +424,10 @@ def main(argv=None):
     args = parser().parse_args(argv)
     if args.command == "serve":
         from .web.application import main as serve_main
-        return serve_main(["--config", args.config, "--host", args.host, "--port", str(args.port)])
+        command = ["--config", args.config, "--host", args.host, "--port", str(args.port)]
+        if getattr(args, "ems_config", None):
+            command.extend(["--ems-config", args.ems_config])
+        return serve_main(command)
     configure_logging()
     if args.command in ("backup", "check-db", "restore"):
         return _backup_command(args)
@@ -336,6 +437,8 @@ def main(argv=None):
         if settings.invalid_devices:
             for name, reason in settings.invalid_devices:
                 print(f"{name}: invalid device configuration: {reason}", file=sys.stderr)
+        if args.command == "ems":
+            return _ems_command(settings, args)
         if args.command == "meters":
             return _meters_command(settings, args)
         if args.command == "retention":
