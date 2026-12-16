@@ -424,22 +424,32 @@ class EmsResearchStore:
         if frame_id is not None:
             sql = self._DECISION_SELECT + " WHERE d.frame_id=?"
             args: list[Any] = [frame_id]
+            if strategy_ids:
+                placeholders = ",".join("?" for _ in strategy_ids)
+                sql += f" AND d.strategy_id IN ({placeholders})"
+                args.extend(strategy_ids)
+            sql += " ORDER BY d.strategy_id,d.decision_id DESC"
+            rows = self.db.execute(sql, args).fetchall()
         else:
-            # Latest decision per strategy for the device (and optional session).
-            sql = self._DECISION_SELECT + """
-              WHERE d.device_id=? AND d.decision_id IN (
-                SELECT max(d2.decision_id) FROM ems_decisions d2
-                WHERE d2.device_id=d.device_id
-                  AND (? IS NULL OR d2.session_id=?)
-                GROUP BY d2.strategy_id)
-            """
-            args = [device_id, session_id, session_id]
-        if strategy_ids:
-            placeholders = ",".join("?" for _ in strategy_ids)
-            sql += f" AND d.strategy_id IN ({placeholders})"
-            args.extend(strategy_ids)
-        sql += " ORDER BY d.strategy_id,d.decision_id DESC"
-        rows = self.db.execute(sql, args).fetchall()
+            # Resolve one max decision id per strategy first; this avoids a
+            # correlated subquery per outer row on large research databases.
+            id_sql = """SELECT max(decision_id) FROM ems_decisions
+                        WHERE device_id=? AND (? IS NULL OR session_id=?)
+                        """
+            id_args: list[Any] = [device_id, session_id, session_id]
+            if strategy_ids:
+                placeholders = ",".join("?" for _ in strategy_ids)
+                id_sql += f" AND strategy_id IN ({placeholders})"
+                id_args.extend(strategy_ids)
+            id_sql += " GROUP BY strategy_id ORDER BY strategy_id"
+            latest_ids = [row[0] for row in self.db.execute(id_sql, id_args).fetchall()]
+            if not latest_ids:
+                return []
+            placeholders = ",".join("?" for _ in latest_ids)
+            sql = (self._DECISION_SELECT +
+                   f" WHERE d.decision_id IN ({placeholders})"
+                   " ORDER BY d.strategy_id,d.decision_id DESC")
+            rows = self.db.execute(sql, latest_ids).fetchall()
         columns = self._decision_columns()
         results = []
         sim_columns = self._simulation_columns()

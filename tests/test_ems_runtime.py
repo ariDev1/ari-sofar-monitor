@@ -877,3 +877,48 @@ def test_adapter_maps_persisted_diagnostic_evidence_and_research_json_compresses
         assert stored["measurements"]["battery_charge_limit_a"]["value"] == pytest.approx(2.66)
     finally:
         reopened.close()
+
+
+def test_latest_decisions_avoids_correlated_subquery_slowdown(tmp_path):
+    from ari_sofar.ems.store import _json
+    import time
+    store = EmsResearchStore(tmp_path / "latency.sqlite")
+    try:
+        session_id = store.begin_session(
+            kind="replay", mode="offline_replay",
+            devices=[{"device_id": "inverter_home", "device_name": "Home"}],
+            config={}, source_label="synthetic")
+        frame = SyntheticMeasurementAdapter({
+            "pcc_active_power_total_w": {
+                "value": 0, "unit": "W", "quality": "valid",
+                "observed_at": BASE_TIME.isoformat()},
+            "inverter_home": {},
+        }).frame_for_device(synthetic_device(), now=BASE_TIME.isoformat())
+        frame_id = store.add_frame(session_id, frame)
+        rows = []
+        for index in range(1, 501):
+            rows.append((
+                session_id, frame_id, "inverter_home", "zero_pcc", "1.0.0",
+                BASE_TIME.isoformat(), "valid", "accepted", "within",
+                "reason", "objective", _json({"gdes_w": 0, "blo_w": 0, "bup_w": 0}),
+                _json({"gdes_w": 0, "blo_w": 0, "bup_w": 0}),
+                _json({"gdes_w": 0, "blo_w": 0, "bup_w": 0}),
+                _json({"status": "accepted"}), _json([]), _json([]), _json({}),
+                0.1))
+        store.db.executemany(
+            """INSERT INTO ems_decisions(
+               session_id,frame_id,device_id,strategy_id,strategy_version,
+               decision_timestamp,validity_status,constraint_status,
+               constraint_feasibility,reason,objective,proposed_json,
+               adjusted_json,effective_target_json,constraint_json,
+               limitations_json,inputs_json,diagnostic_json,computational_ms)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
+        store.db.commit()
+        started = time.perf_counter()
+        latest = store.latest_decisions("inverter_home")
+        elapsed = time.perf_counter() - started
+        assert len(latest) == 1
+        assert latest[0]["decision_id"] == latest[0]["decision_id"]
+        assert elapsed < 1.0, f"latest_decisions too slow: {elapsed:.3f}s"
+    finally:
+        store.close()
