@@ -247,9 +247,11 @@ def validate_frame(frame: MeasurementFrame, *, max_age_s: float = 5.0,
 
     faults = frame.measurements.get("fault_indicators")
     fault_active = False
-    if faults is not None and faults.value not in (None, [], {}, False, 0, "none"):
+    if (faults is not None and faults.quality in ("valid", "derived") and
+            faults.value not in (None, [], {}, False, 0, "none")):
         if isinstance(faults.value, Mapping):
             fault_active = bool(faults.value.get("active") or
+                                faults.value.get("unknown_active") or
                                 faults.value.get("count", 0) or
                                 faults.value.get("any", False))
         elif isinstance(faults.value, (list, tuple, set)):

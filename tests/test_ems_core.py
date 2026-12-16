@@ -57,6 +57,7 @@ def base_channels(**overrides):
         "pv_power_w": channel(180),
         "dc_bus_voltage_v": channel(380),
         "inverter_operating_state": channel(2),
+        "fault_indicators": channel({"active": [], "unknown_active": []}),
     }
     values.update(overrides)
     return values
@@ -405,6 +406,15 @@ def test_operational_constraints_clamp_reject_and_handle_unknown_feasibility():
     assert result.status == "accepted"
     assert result.feasibility == "unknown_bms_battery_limits_missing"
     assert "bms_battery_limits_missing_not_invented" in result.limitations
+    # Stale/missing fault indicators are also explicit unknown feasibility.
+    stale_fault_channels = base_channels()
+    stale_fault_channels["fault_indicators"] = channel(
+        {"active": [], "unknown_active": []},
+        observed_at="2025-12-31T23:00:00+00:00")
+    stale_fault_frame = make_frame(stale_fault_channels)
+    result = apply_constraints(charge_dec, stale_fault_frame, limits())
+    assert result.feasibility == "unknown_bms_battery_limits_missing_and_fault_indicators_unavailable"
+    assert "fault_indicators_missing_or_stale" in result.limitations
 
 
 def test_signed_i32_encoding_decoding_and_simulation_scenarios():

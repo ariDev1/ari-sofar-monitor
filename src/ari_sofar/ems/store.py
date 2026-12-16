@@ -1,12 +1,14 @@
 """Separate append-oriented EMS research database (never the production DB)."""
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
 import uuid
 from typing import Any
+import zlib
 
 from .models import (MeasurementFrame, SimulationResult, ValidatedDecision,
                      iso_now, parse_timestamp)
@@ -14,12 +16,25 @@ from .models import (MeasurementFrame, SimulationResult, ValidatedDecision,
 EMS_SCHEMA_VERSION = 1
 
 
+_COMPRESSED_PREFIX = "z85:"
+_COMPRESS_MIN_BYTES = 512
+
+
 def _json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    if len(raw.encode("utf-8")) >= _COMPRESS_MIN_BYTES:
+        encoded = base64.b85encode(zlib.compress(raw.encode("utf-8"), 6))
+        return _COMPRESSED_PREFIX + encoded.decode("ascii")
+    return raw
 
 
 def _load(value: str | None):
-    return None if value is None else json.loads(value)
+    if value is None:
+        return None
+    if isinstance(value, str) and value.startswith(_COMPRESSED_PREFIX):
+        decoded = base64.b85decode(value[len(_COMPRESSED_PREFIX):].encode("ascii"))
+        return json.loads(zlib.decompress(decoded).decode("utf-8"))
+    return json.loads(value)
 
 
 class EmsResearchStore:
@@ -534,6 +549,14 @@ class EmsResearchStore:
 
     def prune_expired(self, retention_hours: float, *, now: datetime | None = None,
                       batch_size: int = 200) -> dict[str, int]:
+        """Prune expired sessions while preserving annotated research evidence.
+
+        Annotations are small research metadata and are never deleted
+        automatically. A session is preserved when it is explicitly linked to
+        an annotation or contains frames whose reference time overlaps any
+        annotation for that device, so future converter-experiment evidence
+        remains reproducible after ordinary research frames expire.
+        """
         if retention_hours <= 0:
             raise ValueError("retention_hours must be positive")
         reference = now or datetime.now(timezone.utc)
@@ -544,17 +567,26 @@ class EmsResearchStore:
                ORDER BY started_at LIMIT ?""",
             (cutoff, max(1, int(batch_size)))).fetchall()
         deleted = 0
+        preserved = 0
         for (session_id,) in rows:
+            pinned = self.db.execute(
+                "SELECT 1 FROM ems_annotations WHERE session_id=? LIMIT 1",
+                (session_id,)).fetchone()
+            if pinned is None:
+                pinned = self.db.execute(
+                    """SELECT 1 FROM ems_annotations a
+                       JOIN ems_frames f ON f.device_id=a.device_id
+                       WHERE f.session_id=?
+                         AND a.start_at <= f.reference_time
+                         AND f.reference_time <= a.end_at
+                       LIMIT 1""", (session_id,)).fetchone()
+            if pinned is not None:
+                preserved += 1
+                continue
             self.db.execute("DELETE FROM ems_sessions WHERE session_id=?",
                             (session_id,))
             deleted += 1
-        annotation_rows = self.db.execute(
-            """SELECT annotation_id FROM ems_annotations
-               WHERE end_at < ? LIMIT ?""",
-            (cutoff, max(1, int(batch_size)))).fetchall()
-        for (annotation_id,) in annotation_rows:
-            self.db.execute("DELETE FROM ems_annotations WHERE annotation_id=?",
-                            (annotation_id,))
         self.db.commit()
-        return {"sessions_deleted": deleted,
-                "annotations_deleted": len(annotation_rows)}
+        return {"sessions_deleted": deleted, "sessions_preserved": preserved,
+                "annotations_deleted": 0, "annotations_preserved":
+                    self.db.execute("SELECT count(*) FROM ems_annotations").fetchone()[0]}

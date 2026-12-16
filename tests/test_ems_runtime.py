@@ -385,7 +385,8 @@ def test_shadow_mode_consumes_persisted_cycles_without_acquisition_or_writes(tmp
         assert runner.summary["skipped_interval"] == 1
         assert hashlib.sha256(production.read_bytes()).hexdigest() == after_fixture
         assert runner.prune(now=BASE_TIME + timedelta(days=10)) == {
-            "sessions_deleted": 1, "annotations_deleted": 0}
+            "sessions_deleted": 1, "sessions_preserved": 0,
+            "annotations_deleted": 0, "annotations_preserved": 0}
     finally:
         runner.close()
     # The changed production hash is only from the test fixture's new cycle;
@@ -490,12 +491,28 @@ def test_research_store_annotations_comparison_event_analysis_and_retention(tmp_
         assert any(decision["strategy_id"] == "zero_pcc"
                    for decision in points["points"][0]["decisions"])
 
-        # Retention pruning removes old sessions/annotations only.
+        # Retention pruning preserves annotations and overlapping annotated
+        # experiment evidence; a non-annotated old session is still pruned.
         counts_before = store.counts()
         pruned = store.prune_expired(24, now=datetime.now(timezone.utc) + timedelta(days=10))
-        assert pruned["sessions_deleted"] == 1
-        assert pruned["annotations_deleted"] == 1
-        assert store.counts()["ems_sessions"] == counts_before["ems_sessions"] - 1
+        assert pruned["sessions_deleted"] == 0
+        assert pruned["sessions_preserved"] == 1
+        assert pruned["annotations_deleted"] == 0
+        assert pruned["annotations_preserved"] == 1
+        assert store.counts()["ems_sessions"] == counts_before["ems_sessions"]
+        # A separate old session with no annotation window is ordinary prunable
+        # research data.
+        extra_session = store.begin_session(
+            kind="replay", mode="offline_replay",
+            devices=[{"device_id": home.id, "device_name": home.name}],
+            config={}, source_label="synthetic",
+            started_at="2025-01-01T00:00:00+00:00")
+        store.finish_session(extra_session, ended_at="2025-01-01T00:01:00+00:00")
+        pruned2 = store.prune_expired(24, now=datetime.now(timezone.utc) + timedelta(days=10))
+        assert pruned2["sessions_deleted"] == 1
+        assert pruned2["sessions_preserved"] == 1
+        assert pruned2["annotations_deleted"] == 0
+        assert len(store.annotations(home.id)) == 1
         assert store.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert store.db.execute("PRAGMA foreign_key_check").fetchall() == []
     finally:
@@ -782,3 +799,81 @@ def test_runtime_publish_schedules_shadow_evaluation_without_extra_transport(tmp
     # No acquisition worker/transport was started by the EMS notification path.
     assert runtime.transport_factory is not None
     assert not (tmp_path / "unexpected-ems.sqlite").exists()
+
+
+def test_adapter_maps_persisted_diagnostic_evidence_and_research_json_compresses(tmp_path):
+    from ari_sofar.measurements import BlockResult
+    production = tmp_path / "production.sqlite"
+    device = synthetic_device("inverter_diag", "Diagnostic synthetic")
+    build_production_db(production, [device], offsets=(0,), start=BASE_TIME)
+    store = Store(production)
+    try:
+        at = BASE_TIME + timedelta(seconds=1)
+        limits_snapshot = "diag-limits"
+        store.begin_auxiliary(
+            limits_snapshot, device.id, "diagnostics_battery_limits",
+            at.isoformat(), "candidate6", "0.5.0-candidate6", "test-decoder",
+            status="completed")
+        block_id = store.add_auxiliary_block(
+            limits_snapshot, "battery_current_limits",
+            BlockResult("battery_current_limits", 0x0644, 2, at, at, 1,
+                        (266, 1333), "success"))
+        store.add_auxiliary_value(block_id, {
+            "fields": {
+                "battery_charge_current_limit": {
+                    "value": 2.66, "unit": "A", "raw_words": [266]},
+                "battery_discharge_current_limit": {
+                    "value": 13.33, "unit": "A", "raw_words": [1333]},
+            }}, "mixed", "extended_diagnostics/battery_limits", "documented_unverified",
+            "synthetic", "test-decoder")
+        store.finish_auxiliary(limits_snapshot, at.isoformat(), status="completed")
+        fault_snapshot = "diag-faults"
+        store.begin_auxiliary(
+            fault_snapshot, device.id, "diagnostics_fault_status",
+            at.isoformat(), "candidate6", "0.5.0-candidate6", "test-decoder",
+            status="completed")
+        for parameter_id, address in (("fault_words_1_18_0405", 0x0405),
+                                      ("fault_words_19_30", 0x0432)):
+            block_id = store.add_auxiliary_block(
+                fault_snapshot, parameter_id,
+                BlockResult(parameter_id, address, 12, at, at, 1,
+                            tuple([0] * 12), "success"))
+            store.add_auxiliary_value(block_id, {
+                "faults": {"active": [], "unknown_active": []}},
+                "diagnostic_block", "extended_diagnostics/fault",
+                "documented_unverified", "synthetic", "test-decoder")
+        store.finish_auxiliary(fault_snapshot, at.isoformat(), status="completed")
+    finally:
+        store.close()
+    adapter = ProductionMeasurementAdapter(EvidenceQueries(production))
+    frame = adapter.frame_for_device(
+        device, now=(BASE_TIME + timedelta(seconds=2)).isoformat(),
+        validation_options={"max_age_s": 5.0})
+    assert frame.usable_value("battery_charge_limit_a") == pytest.approx(2.66)
+    assert frame.usable_value("battery_discharge_limit_a") == pytest.approx(13.33)
+    assert frame.measurements["fault_indicators"].quality == "valid"
+    assert frame.measurements["fault_indicators"].value["active"] == []
+    assert frame.measurements["fault_indicators"].value["unknown_active"] == []
+
+    # Compressed research JSON round-trips transparently and keeps old plain
+    # JSON readable; DB physical rows are much smaller than uncompressed frames.
+    ems_db = tmp_path / "compressed.sqlite"
+    research = EmsResearchStore(ems_db)
+    session_id = research.begin_session(
+        kind="replay", mode="offline_replay",
+        devices=[{"device_id": device.id, "device_name": device.name}],
+        config={"test": "compression"}, source_label="synthetic")
+    frame_id = research.add_frame(session_id, frame)
+    research.finish_session(session_id)
+    raw_frame = research.db.execute(
+        "SELECT frame_json FROM ems_frames WHERE frame_id=?", (frame_id,)).fetchone()[0]
+    assert raw_frame.startswith("z85:")
+    assert len(raw_frame) < len(json.dumps(frame.to_dict()))
+    research.close()
+    reopened = EmsResearchStore(ems_db, readonly=True)
+    try:
+        stored = reopened.frames(device.id)[0]["frame"]
+        assert stored["device_id"] == device.id
+        assert stored["measurements"]["battery_charge_limit_a"]["value"] == pytest.approx(2.66)
+    finally:
+        reopened.close()

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 
 from aiohttp import web, WSMsgType
 
@@ -113,6 +114,7 @@ class MonitorRuntime:
         self.ems_error = None
         self.ems_tasks = set()
         self.ems_busy_devices = set()
+        self.ems_prune_task = None
         if ems_config is not None:
             validate_ems_database_separation(self.ems_config, settings.database)
             if self.ems_config.enabled:
@@ -245,6 +247,9 @@ class MonitorRuntime:
                     self.ems_runner = None
                     _LOGGER.error("event=ems_startup_failure error_class=%s",
                                   type(exc).__name__)
+                if self.ems_runner is not None:
+                    self.ems_prune_task = self.loop.create_task(
+                        self._ems_prune_loop())
             for device in devices:
                 self.workers[device.id] = self.loop.run_in_executor(self.executor, self._run, device)
             _LOGGER.info("event=service_start devices=%d retention=%s ems=%s",
@@ -253,6 +258,27 @@ class MonitorRuntime:
         except BaseException:
             await self.close()
             raise
+
+    async def _ems_prune_loop(self):
+        """Periodically enforce EMS research retention without touching production."""
+        last_prune = None
+        while not self.stop.is_set():
+            now = time.monotonic()
+            if self.ems_runner is not None and (
+                    last_prune is None or now - last_prune >= 300.0):
+                try:
+                    result = await asyncio.to_thread(self.ems_runner.prune)
+                    last_prune = now
+                    _LOGGER.info("event=ems_retention_prune result=%s", result)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    _LOGGER.error("event=ems_retention_prune_failure error_class=%s",
+                                  type(exc).__name__)
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                return
 
     async def close(self):
         self.stop.set()
@@ -264,6 +290,10 @@ class MonitorRuntime:
             await asyncio.gather(*tuple(self.ems_tasks), return_exceptions=True)
             self.ems_tasks.clear()
         self.executor.shutdown(wait=True)
+        if self.ems_prune_task is not None:
+            self.ems_prune_task.cancel()
+            await asyncio.gather(self.ems_prune_task, return_exceptions=True)
+            self.ems_prune_task = None
         if self.ems_runner is not None:
             try:
                 await asyncio.to_thread(self.ems_runner.close)

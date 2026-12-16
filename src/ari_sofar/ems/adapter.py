@@ -76,6 +76,40 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
             return {}
         return result
 
+    def _latest_diagnostic(self, device_id: str, kind: str,
+                           parameter_ids: tuple[str, ...]):
+        """Read existing persisted diagnostic auxiliary evidence (no request)."""
+        if self.queries is None:
+            return {}
+        result = {}
+        try:
+            with self.queries.connect() as db:
+                for parameter_id in parameter_ids:
+                    row = db.execute(
+                        """SELECT v.value_json,b.response_received_at,
+                                  s.snapshot_id,b.start_address
+                           FROM auxiliary_snapshots s
+                           JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
+                           JOIN auxiliary_values v ON v.block_id=b.block_id
+                           WHERE s.device_id=? AND s.kind=? AND b.parameter_id=?
+                             AND b.outcome='success' AND b.decode_outcome='success'
+                           ORDER BY b.response_received_at DESC, b.block_id DESC
+                           LIMIT 1""",
+                        (device_id, kind, parameter_id)).fetchone()
+                    if row is None:
+                        continue
+                    try:
+                        value = json.loads(row[0])
+                    except (TypeError, ValueError):
+                        continue
+                    result[parameter_id] = {
+                        "value": value, "observed_at": row[1],
+                        "snapshot_id": row[2], "raw_address": row[3],
+                    }
+        except Exception:
+            return {}
+        return result
+
     def frame_for_device(self, device, *, now: str | None = None,
                          extras: Mapping[str, Mapping[str, Any]] | None = None,
                          validation_options: Mapping[str, Any] | None = None) -> MeasurementFrame:
@@ -181,6 +215,54 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                 "observed_at": record["observed_at"], "quality": "valid",
                 "source": "production_auxiliary_evidence",
                 "raw_address": record["raw_address"],
+            }
+        # Existing persisted diagnostic evidence is exposed when available;
+        # timestamps are preserved and validation marks aged evidence stale.
+        diagnostic_limits = self._latest_diagnostic(
+            device.id, "diagnostics_battery_limits",
+            ("battery_current_limits",))
+        limits_record = diagnostic_limits.get("battery_current_limits")
+        if limits_record is not None:
+            payload = limits_record.get("value") or {}
+            fields = payload.get("fields") if isinstance(payload, dict) else {}
+            for field_name, channel_name in (
+                ("battery_charge_current_limit", "battery_charge_limit_a"),
+                ("battery_discharge_current_limit", "battery_discharge_limit_a"),
+            ):
+                field = (fields or {}).get(field_name)
+                if not isinstance(field, dict) or channel_name in channels:
+                    continue
+                value = field.get("value", field.get("decoded_candidate"))
+                if value is None:
+                    continue
+                channels[channel_name] = {
+                    "value": value, "unit": field.get("unit", "A"),
+                    "observed_at": limits_record["observed_at"],
+                    "quality": "valid",
+                    "source": "production_diagnostic_evidence",
+                    "raw_address": limits_record["raw_address"],
+                }
+        fault_diagnostic = self._latest_diagnostic(
+            device.id, "diagnostics_fault_status",
+            ("fault_words_1_18_0405", "fault_words_19_30"))
+        if fault_diagnostic and "fault_indicators" not in channels:
+            active, unknown_active, block_times = [], [], []
+            for parameter_id, record in fault_diagnostic.items():
+                block_times.append(record["observed_at"])
+                payload = record.get("value") or {}
+                faults = payload.get("faults") if isinstance(payload, dict) else None
+                if isinstance(faults, dict):
+                    active.extend(faults.get("active") or [])
+                    unknown_active.extend(faults.get("unknown_active") or [])
+            channels["fault_indicators"] = {
+                "value": {
+                    "active": active, "unknown_active": unknown_active,
+                    "source_blocks": sorted(fault_diagnostic),
+                    "fault_word_basis": "persisted_extended_diagnostics",
+                },
+                "unit": "flags", "observed_at": max(block_times),
+                "quality": "valid",
+                "source": "production_diagnostic_evidence",
             }
         blocks = snapshot.get("blocks") or []
         essential = [block for block in blocks if block.get("name") in ("ac", "pv", "battery")]

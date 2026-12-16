@@ -198,12 +198,14 @@ def apply_constraints(decision: StrategyDecision, frame: MeasurementFrame,
             adjustments=adjustments, limitations=limitations,
             checks={"requested": checked, "inverter_operating_state": state})
     faults = frame.measurements.get("fault_indicators")
-    if faults is None or faults.quality in ("missing", "unsupported"):
-        limitations.append("fault_indicators_missing")
+    if faults is None or faults.quality not in ("valid", "derived"):
+        limitations.append("fault_indicators_missing_or_stale")
+        unknown_feasibility.append("fault_indicators_unavailable")
     else:
         fault_active = False
         if isinstance(faults.value, dict):
             fault_active = bool(faults.value.get("active") or
+                                faults.value.get("unknown_active") or
                                 faults.value.get("count", 0) or
                                 faults.value.get("any", False))
         elif isinstance(faults.value, (list, tuple, set)):
