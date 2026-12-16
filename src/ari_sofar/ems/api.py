@@ -9,8 +9,8 @@ from aiohttp import web
 
 from ..web.keys import RUNTIME
 from .models import parse_timestamp
-from .reporting import (analyze_event_window, comparison_report, frame_metrics,
-                        history_points)
+from .reporting import (analyze_event_window, compact_history_points,
+                        comparison_report, frame_metrics, history_points)
 from .store import EmsResearchStore
 
 
@@ -123,7 +123,15 @@ def _status_payload(runtime) -> dict:
     }
 
 
-def _latest_payload(runtime, device, config) -> dict:
+def _compact_latest_decision(decision: dict) -> dict:
+    item = {key: value for key, value in decision.items()
+            if key not in ("input_measurements", "diagnostic")}
+    if "limitations" in item:
+        item["limitations"] = list(item["limitations"])[:8]
+    return item
+
+
+def _latest_payload(runtime, device, config, *, compact: bool = False) -> dict:
     device_id = device.id
     strategy_ids = (list(config.devices[device_id].strategies)
                     if config and device_id in config.devices else [])
@@ -139,6 +147,16 @@ def _latest_payload(runtime, device, config) -> dict:
                      if strategy_ids else store.latest_decisions(device_id))
         frame = frame_record["frame"] if frame_record else None
         metrics = frame_metrics(frame, noise_threshold_w=noise_threshold) if frame else None
+        if compact and frame is not None:
+            frame = {
+                key: frame.get(key) for key in (
+                    "device_id", "device_name", "source", "cycle_id",
+                    "cycle_started_at", "cycle_completed_at", "generated_at",
+                    "reference_time", "timing", "validation",
+                    "capabilities", "metadata")
+            }
+        if compact:
+            decisions = [_compact_latest_decision(item) for item in decisions]
         return {
             "frame_record": ({key: value for key, value in frame_record.items()
                               if key != "frame"} if frame_record else None),
@@ -166,7 +184,9 @@ def _latest_payload(runtime, device, config) -> dict:
     }
 
 
-def _history_payload(runtime, device, config, start, end, limit, strategy_id) -> dict:
+def _history_payload(runtime, device, config, start, end, limit, strategy_id,
+                     *, compact: bool = False,
+                     after_frame_id: int | None = None) -> dict:
     noise_threshold = 10.0
     if config:
         phase_cfg = config.strategy_config("phase_aware_research")
@@ -180,6 +200,11 @@ def _history_payload(runtime, device, config, start, end, limit, strategy_id) ->
         strategy_ids = None
 
     def read_store(store):
+        if compact:
+            return compact_history_points(
+                store, device.id, start=start, end=end, limit=limit,
+                noise_threshold_w=noise_threshold, strategy_ids=strategy_ids,
+                after_frame_id=after_frame_id)
         result = history_points(store, device.id, start=start, end=end,
                                 limit=limit, noise_threshold_w=noise_threshold)
         if strategy_ids is not None:
@@ -236,7 +261,9 @@ async def ems_latest(request):
     runtime = _runtime(request)
     device = _device(request)
     config = getattr(runtime, "ems_config", None)
-    return web.json_response(await asyncio.to_thread(_latest_payload, runtime, device, config))
+    compact = request.query.get("compact", "").lower() in ("1", "true", "yes")
+    return web.json_response(await asyncio.to_thread(
+        _latest_payload, runtime, device, config, compact=compact))
 
 
 async def ems_history(request):
@@ -249,8 +276,23 @@ async def ems_history(request):
     except (TypeError, ValueError) as exc:
         raise web.HTTPBadRequest(text="Invalid limit") from exc
     strategy_id = request.query.get("strategy")
+    detail = request.query.get("detail", "").lower()
+    compact = request.query.get("compact")
+    if compact is not None:
+        compact = compact.lower() in ("1", "true", "yes")
+    else:
+        compact = detail == "compact"
+    after_frame_id = request.query.get("after_frame_id")
+    if after_frame_id is not None:
+        try:
+            after_frame_id = int(after_frame_id)
+            if after_frame_id < 0:
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise web.HTTPBadRequest(text="Invalid after_frame_id") from exc
     return web.json_response(await asyncio.to_thread(
-        _history_payload, runtime, device, config, start, end, limit, strategy_id))
+        _history_payload, runtime, device, config, start, end, limit,
+        strategy_id, compact=compact, after_frame_id=after_frame_id))
 
 
 async def ems_comparison(request):

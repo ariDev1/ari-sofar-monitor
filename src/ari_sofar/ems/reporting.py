@@ -1,8 +1,10 @@
 """Comparative research metrics, history points and event-window analysis."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 import statistics
+import threading
 from typing import Any
 
 from .analysis import PHASES, analyze_frame_phases
@@ -62,6 +64,89 @@ def frame_metrics(frame: MeasurementFrame, *, noise_threshold_w: float = 10.0) -
     }
 
 
+_FRAME_METRICS_CACHE: "OrderedDict[tuple, dict[str, Any]]" = OrderedDict()
+_FRAME_METRICS_CACHE_LOCK = threading.Lock()
+_FRAME_METRICS_CACHE_MAX = 12000
+
+
+def _cached_frame_metrics(store, device_id: str, *, start: str | None = None,
+                          end: str | None = None, limit: int = 5000,
+                          after_frame_id: int | None = None,
+                          noise_threshold_w: float = 10.0):
+    """Return (frame metadata, metrics) pairs, decoding frame JSON once.
+
+    Stored research frames are append-only and immutable, so decoded metrics can
+    be reused across periodic history/comparison requests. The cache is keyed by
+    database path, frame identity/timestamp and noise threshold, and bounded.
+    """
+    records = store.frame_index(device_id, start=start, end=end, limit=limit,
+                                after_frame_id=after_frame_id)
+    path = getattr(store, "path", id(store))
+    noise = float(noise_threshold_w)
+    metrics_by_id: dict[int, dict[str, Any]] = {}
+    missing = []
+    keys: dict[int, tuple] = {}
+    for record in records:
+        key = (path, record["frame_id"], record["reference_time"], noise)
+        keys[record["frame_id"]] = key
+        with _FRAME_METRICS_CACHE_LOCK:
+            cached = _FRAME_METRICS_CACHE.get(key)
+            if cached is not None:
+                _FRAME_METRICS_CACHE.move_to_end(key)
+        if cached is not None:
+            metrics_by_id[record["frame_id"]] = cached
+        else:
+            missing.append(record)
+    if missing:
+        payloads = store.frame_payloads([item["frame_id"] for item in missing])
+        for record in missing:
+            payload = payloads.get(record["frame_id"])
+            if payload is None:
+                continue
+            metrics = frame_metrics(_ensure_frame(payload),
+                                    noise_threshold_w=noise)
+            key = keys[record["frame_id"]]
+            with _FRAME_METRICS_CACHE_LOCK:
+                _FRAME_METRICS_CACHE[key] = metrics
+                _FRAME_METRICS_CACHE.move_to_end(key)
+                while len(_FRAME_METRICS_CACHE) > _FRAME_METRICS_CACHE_MAX:
+                    _FRAME_METRICS_CACHE.popitem(last=False)
+            metrics_by_id[record["frame_id"]] = metrics
+    return [(record, metrics_by_id[record["frame_id"]]) for record in records
+            if record["frame_id"] in metrics_by_id]
+
+
+def _frame_firmware(store, records) -> str | None:
+    if not records:
+        return None
+    for record, _metrics in records:
+        payloads = store.frame_payloads([record["frame_id"]])
+        payload = payloads.get(record["frame_id"])
+        if payload:
+            return payload.get("metadata", {}).get("device_firmware")
+    return None
+
+
+COMPACT_METRIC_KEYS = (
+    "timestamp", "cycle_id", "cycle_started_at", "cycle_completed_at",
+    "validation_status", "pcc_l1_active_power_w", "pcc_l2_active_power_w",
+    "pcc_l3_active_power_w", "pcc_total_w", "pcc_phase_sum_w",
+    "pcc_positive_phase_power_w", "pcc_negative_phase_power_w",
+    "pcc_opposing_power_w", "pcc_phase_spread_w", "phase_cancellation",
+    "phase_cancellation_status", "simultaneous_import_export",
+    "inverter_l1_active_power_w", "inverter_l2_active_power_w",
+    "inverter_l3_active_power_w", "inverter_active_power_total_w",
+    "battery_power_w", "battery_charge_power_w", "battery_discharge_power_w",
+    "pv_power_w", "dc_bus_voltage_v", "battery_soc_pct",
+    "battery_temperature_c", "inverter_operating_state",
+    "energy_management_mode",
+)
+
+
+def compact_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
+    return {key: metrics.get(key) for key in COMPACT_METRIC_KEYS}
+
+
 def _aggregate(values: list[float | int]) -> dict[str, Any] | None:
     clean = [float(value) for value in values if finite_number(value)]
     if not clean:
@@ -87,14 +172,21 @@ _METRIC_NAMES = (
 )
 
 
-def _window_metrics(frames: list[dict[str, Any]], *, noise_threshold_w: float) -> dict[str, Any]:
+def _metric_points(frames: list[dict[str, Any]], *,
+                   noise_threshold_w: float, compact: bool = False) -> list[dict[str, Any]]:
     points = []
     for record in frames:
         frame = record.get("frame")
         if frame is None:
             frame = MeasurementFrame.from_dict(record.get("frame_json"))
-        metrics = frame_metrics(_ensure_frame(frame), noise_threshold_w=noise_threshold_w)
-        points.append(metrics)
+        metrics = frame_metrics(_ensure_frame(frame),
+                                noise_threshold_w=noise_threshold_w)
+        points.append(compact_metrics(metrics) if compact else metrics)
+    return points
+
+
+def _aggregate_points(points: list[dict[str, Any]], *,
+                      include_points: bool = False) -> dict[str, Any]:
     aggregates = {}
     for name in _METRIC_NAMES:
         values = [point.get(name) for point in points]
@@ -110,18 +202,28 @@ def _window_metrics(frames: list[dict[str, Any]], *, noise_threshold_w: float) -
                 "available_count": 0, "missing_count": len(points),
                 "mean": None, "median": None, "min": None, "max": None,
             }
-    timestamps = [point["timestamp"] for point in points if point.get("timestamp")]
-    timestamps.sort()
-    return {
+    timestamps = sorted(point["timestamp"] for point in points
+                        if point.get("timestamp"))
+    result = {
         "frame_count": len(points),
         "first_frame_at": timestamps[0] if timestamps else None,
         "last_frame_at": timestamps[-1] if timestamps else None,
         "metrics": aggregates,
-        "points": points,
+        "points_included": bool(include_points),
         "phase_cancellation_available_count": sum(
             1 for point in points
             if finite_number(point.get("phase_cancellation"))),
     }
+    if include_points:
+        result["points"] = points
+    return result
+
+
+def _window_metrics(frames: list[dict[str, Any]], *, noise_threshold_w: float,
+                    compact: bool = False) -> dict[str, Any]:
+    points = _metric_points(frames, noise_threshold_w=noise_threshold_w,
+                            compact=compact)
+    return _aggregate_points(points, include_points=not compact)
 
 
 def _hypothetical_summary(decisions: list[dict[str, Any]]) -> dict[str, Any]:
@@ -166,14 +268,20 @@ def comparison_report(store, device_a: str, device_b: str, *,
                       noise_threshold_w: float = 10.0,
                       save: bool = False) -> dict[str, Any]:
     """Compare stored EMS frames/decisions for two devices; no causality claim."""
-    frames_a = store.frames(device_a, start=start, end=end, limit=5000)
-    frames_b = store.frames(device_b, start=start, end=end, limit=5000)
-    metrics_a = _window_metrics(frames_a, noise_threshold_w=noise_threshold_w)
-    metrics_b = _window_metrics(frames_b, noise_threshold_w=noise_threshold_w)
+    records_a = _cached_frame_metrics(store, device_a, start=start, end=end,
+                                      limit=5000,
+                                      noise_threshold_w=noise_threshold_w)
+    records_b = _cached_frame_metrics(store, device_b, start=start, end=end,
+                                      limit=5000,
+                                      noise_threshold_w=noise_threshold_w)
+    points_a = [compact_metrics(metrics) for _record, metrics in records_a]
+    points_b = [compact_metrics(metrics) for _record, metrics in records_b]
+    metrics_a = _aggregate_points(points_a)
+    metrics_b = _aggregate_points(points_b)
     decisions_a = store.decision_history(device_a, start=start, end=end,
-                                         limit=5000)
+                                         limit=5000, compact=True)
     decisions_b = store.decision_history(device_b, start=start, end=end,
-                                         limit=5000)
+                                         limit=5000, compact=True)
     if start is None:
         starts = [value for value in (metrics_a["first_frame_at"],
                                       metrics_b["first_frame_at"]) if value]
@@ -184,8 +292,8 @@ def comparison_report(store, device_a: str, device_b: str, *,
         end = max(ends) if ends else None
     overlap_start = None
     overlap_end = None
-    overlap_frames_a = []
-    overlap_frames_b = []
+    overlap_points_a = []
+    overlap_points_b = []
     if metrics_a["first_frame_at"] and metrics_a["last_frame_at"] and \
             metrics_b["first_frame_at"] and metrics_b["last_frame_at"]:
         a0 = parse_timestamp(metrics_a["first_frame_at"])
@@ -195,14 +303,18 @@ def comparison_report(store, device_a: str, device_b: str, *,
         o0, o1 = max(a0, b0), min(a1, b1)
         if o1 >= o0:
             overlap_start, overlap_end = o0.isoformat(), o1.isoformat()
-            overlap_frames_a = store.frames(device_a, start=overlap_start,
-                                            end=overlap_end, limit=5000)
-            overlap_frames_b = store.frames(device_b, start=overlap_start,
-                                            end=overlap_end, limit=5000)
-    overlapping = bool(overlap_start and overlap_frames_a and overlap_frames_b)
+            overlap_points_a = [
+                point for point in points_a
+                if point.get("timestamp") and
+                o0 <= parse_timestamp(point["timestamp"]) <= o1]
+            overlap_points_b = [
+                point for point in points_b
+                if point.get("timestamp") and
+                o0 <= parse_timestamp(point["timestamp"]) <= o1]
+    overlapping = bool(overlap_start and overlap_points_a and overlap_points_b)
     if overlapping:
-        ia = _window_metrics(overlap_frames_a, noise_threshold_w=noise_threshold_w)
-        ib = _window_metrics(overlap_frames_b, noise_threshold_w=noise_threshold_w)
+        ia = _aggregate_points(overlap_points_a)
+        ib = _aggregate_points(overlap_points_b)
     else:
         ia = {"metrics": {}}
         ib = {"metrics": {}}
@@ -237,16 +349,14 @@ def comparison_report(store, device_a: str, device_b: str, *,
                 "overlap_mean_device_b": b_value,
                 "difference_a_minus_b": a_value - b_value,
             }
-    firmware_a = next((record["frame"].get("metadata", {}).get("device_firmware")
-                       for record in frames_a if record.get("frame")), None)
-    firmware_b = next((record["frame"].get("metadata", {}).get("device_firmware")
-                       for record in frames_b if record.get("frame")), None)
+    firmware_a = _frame_firmware(store, records_a)
+    firmware_b = _frame_firmware(store, records_b)
     limitations = []
-    if not frames_a:
+    if not records_a:
         limitations.append(f"no_ems_frames_for_{device_a}")
-    if not frames_b:
+    if not records_b:
         limitations.append(f"no_ems_frames_for_{device_b}")
-    if not overlapping and frames_a and frames_b:
+    if not overlapping and records_a and records_b:
         limitations.append("no_overlapping_measurement_timestamps")
     if firmware_a and firmware_b and firmware_a != firmware_b:
         limitations.append("firmware_strings_differ")
@@ -277,8 +387,8 @@ def comparison_report(store, device_a: str, device_b: str, *,
         "overlap": {
             "overlapping": overlapping,
             "start": overlap_start, "end": overlap_end,
-            "device_a_frame_count": len(overlap_frames_a),
-            "device_b_frame_count": len(overlap_frames_b),
+            "device_a_frame_count": len(overlap_points_a),
+            "device_b_frame_count": len(overlap_points_b),
         },
         "metrics": metric_comparison,
         "limitations": limitations,
@@ -464,4 +574,40 @@ def history_points(store, device_id: str, *, start: str | None = None,
         "points": points,
         "note": ("Exact stored EMS research frames and decisions; no resampling "
                  "or interpolation; gaps preserved"),
+    }
+
+
+def compact_history_points(store, device_id: str, *, start: str | None = None,
+                           end: str | None = None, limit: int = 500,
+                           noise_threshold_w: float = 10.0,
+                           strategy_ids: list[str] | None = None,
+                           after_frame_id: int | None = None) -> dict[str, Any]:
+    """Compact history chart payload without full decision diagnostics."""
+    records = _cached_frame_metrics(store, device_id, start=start, end=end,
+                                    limit=limit, after_frame_id=after_frame_id,
+                                    noise_threshold_w=noise_threshold_w)
+    frame_ids = [record["frame_id"] for record, _metrics in records]
+    decisions = store.compact_decisions_for_frames(frame_ids,
+                                                   strategy_ids=strategy_ids)
+    points = []
+    for record, metrics in records:
+        points.append({
+            "frame_id": record["frame_id"],
+            "session_id": record["session_id"],
+            "cycle_id": record["cycle_id"],
+            "timestamp": record["reference_time"],
+            "validation_status": record["validation_status"],
+            "metrics": compact_metrics(metrics),
+            "decisions": decisions.get(record["frame_id"], []),
+        })
+    return {
+        "device_id": device_id, "start": start, "end": end,
+        "point_count": len(points), "points": points,
+        "payload_contract": "ems_history_compact_v1",
+        "incremental_after_frame_id": after_frame_id,
+        "limit": int(limit),
+        "limit_reached": len(records) >= int(limit),
+        "last_frame_id": max(frame_ids) if frame_ids else None,
+        "note": ("Exact stored EMS research frames/decisions compact view; no "
+                 "resampling or interpolation; gaps preserved"),
     }

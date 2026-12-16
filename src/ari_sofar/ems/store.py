@@ -466,7 +466,8 @@ class EmsResearchStore:
 
     def decision_history(self, device_id: str, *, start: str | None = None,
                          end: str | None = None, strategy_id: str | None = None,
-                         limit: int = 500, ascending: bool = True) -> list[dict[str, Any]]:
+                         limit: int = 500, ascending: bool = True,
+                         compact: bool = False) -> list[dict[str, Any]]:
         clauses = ["d.device_id=?"]
         args: list[Any] = [device_id]
         if start:
@@ -480,6 +481,33 @@ class EmsResearchStore:
             args.append(strategy_id)
         order = "ASC" if ascending else "DESC"
         args.append(max(1, min(int(limit), 5000)))
+        if compact:
+            rows = self.db.execute(
+                """SELECT d.decision_id,d.session_id,d.frame_id,d.device_id,
+                          d.strategy_id,d.strategy_version,d.decision_timestamp,
+                          d.validity_status,d.constraint_status,
+                          d.constraint_feasibility,d.reason,d.objective,
+                          d.proposed_json,d.adjusted_json,d.effective_target_json,
+                          f.reference_time AS frame_reference_time
+                   FROM ems_decisions d JOIN ems_frames f ON f.frame_id=d.frame_id
+                   WHERE """ + " AND ".join(clauses) +
+                f" ORDER BY d.decision_timestamp {order}, d.decision_id {order} LIMIT ?",
+                args).fetchall()
+            results = []
+            for row in rows:
+                results.append({
+                    "decision_id": row[0], "session_id": row[1],
+                    "frame_id": row[2], "device_id": row[3],
+                    "strategy_id": row[4], "strategy_version": row[5],
+                    "decision_timestamp": row[6], "validity_status": row[7],
+                    "constraint_status": row[8],
+                    "constraint_feasibility": row[9], "reason": row[10],
+                    "objective": row[11], "proposed": _load(row[12]),
+                    "adjusted": _load(row[13]),
+                    "effective_target": _load(row[14]),
+                    "frame_reference_time": row[15],
+                })
+            return results
         rows = self.db.execute(
             self._DECISION_SELECT + " WHERE " + " AND ".join(clauses) +
             f" ORDER BY d.decision_timestamp {order}, d.decision_id {order} LIMIT ?",
@@ -498,8 +526,43 @@ class EmsResearchStore:
             results.append(item)
         return results
 
-    def frames(self, device_id: str, *, start: str | None = None,
-               end: str | None = None, limit: int = 5000) -> list[dict[str, Any]]:
+    def compact_decisions_for_frames(self, frame_ids: list[int], *,
+                                     strategy_ids: list[str] | None = None) -> dict[int, list[dict[str, Any]]]:
+        """Minimal per-frame decision records for chart/history responses."""
+        ids = sorted({int(item) for item in frame_ids})
+        if not ids:
+            return {}
+        result: dict[int, list[dict[str, Any]]] = {frame_id: [] for frame_id in ids}
+        strategy_clause = ""
+        base_args: list[Any] = []
+        if strategy_ids:
+            placeholders = ",".join("?" for _ in strategy_ids)
+            strategy_clause = f" AND strategy_id IN ({placeholders})"
+            base_args.extend(strategy_ids)
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.db.execute(
+                f"""SELECT frame_id,strategy_id,strategy_version,decision_timestamp,
+                           validity_status,constraint_status,constraint_feasibility,
+                           proposed_json,adjusted_json,effective_target_json
+                    FROM ems_decisions
+                    WHERE frame_id IN ({placeholders}){strategy_clause}
+                    ORDER BY frame_id,strategy_id,decision_id""",
+                (*chunk, *base_args)).fetchall()
+            for row in rows:
+                result[row[0]].append({
+                    "strategy_id": row[1], "validity_status": row[4],
+                    "constraint_status": row[5], "constraint_feasibility": row[6],
+                    "proposed": _load(row[7]), "adjusted": _load(row[8]),
+                    "effective_target": _load(row[9]),
+                })
+        return result
+
+    def frame_index(self, device_id: str, *, start: str | None = None,
+                    end: str | None = None, limit: int = 5000,
+                    after_frame_id: int | None = None) -> list[dict[str, Any]]:
+        """Frame metadata without decompressing frame_json (for chart metrics)."""
         clauses = ["device_id=?"]
         args: list[Any] = [device_id]
         if start:
@@ -508,6 +571,47 @@ class EmsResearchStore:
         if end:
             clauses.append("reference_time<=?")
             args.append(end)
+        if after_frame_id is not None:
+            clauses.append("frame_id>?")
+            args.append(int(after_frame_id))
+        args.append(max(1, min(int(limit), 20000)))
+        columns = ("frame_id", "session_id", "device_id", "cycle_id", "source",
+                   "cycle_started_at", "cycle_completed_at", "reference_time",
+                   "generated_at", "validation_status", "computational_ms")
+        rows = self.db.execute(
+            "SELECT " + ",".join(columns) + " FROM ems_frames WHERE " +
+            " AND ".join(clauses) + " ORDER BY reference_time, frame_id LIMIT ?",
+            args).fetchall()
+        return [dict(zip(columns, row)) for row in rows]
+
+    def frame_payloads(self, frame_ids: list[int]) -> dict[int, Any]:
+        """Decode selected frame payloads in bounded batches."""
+        ids = sorted({int(item) for item in frame_ids})
+        result: dict[int, Any] = {}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.db.execute(
+                f"SELECT frame_id,frame_json FROM ems_frames WHERE frame_id IN ({placeholders})",
+                chunk).fetchall()
+            for frame_id, frame_json in rows:
+                result[int(frame_id)] = _load(frame_json)
+        return result
+
+    def frames(self, device_id: str, *, start: str | None = None,
+               end: str | None = None, limit: int = 5000,
+               after_frame_id: int | None = None) -> list[dict[str, Any]]:
+        clauses = ["device_id=?"]
+        args: list[Any] = [device_id]
+        if start:
+            clauses.append("reference_time>=?")
+            args.append(start)
+        if end:
+            clauses.append("reference_time<=?")
+            args.append(end)
+        if after_frame_id is not None:
+            clauses.append("frame_id>?")
+            args.append(int(after_frame_id))
         args.append(max(1, min(int(limit), 20000)))
         rows = self.db.execute(
             "SELECT * FROM ems_frames WHERE " + " AND ".join(clauses) +
