@@ -43,6 +43,11 @@ from .errors import (
 
 FUNCTION_READ_HOLDING_REGISTERS = 0x03
 FUNCTION_READ_HOLDING_EXCEPTION = 0x83
+FUNCTION_WRITE_SINGLE_REGISTER = 0x06
+FUNCTION_WRITE_SINGLE_EXCEPTION = 0x86
+FUNCTION_WRITE_MULTIPLE_REGISTERS = 0x10
+FUNCTION_WRITE_MULTIPLE_EXCEPTION = 0x90
+MAX_WRITE_QUANTITY = 123
 MIN_SLAVE_ID = 1
 MAX_SLAVE_ID = 247
 MAX_REGISTER_ADDRESS = 0xFFFF
@@ -179,6 +184,179 @@ def build_fc03_request(register_addr: int, quantity: int,
     return body + crc_bytes(body)
 
 
+def _validate_write_addr_qty(register_addr: int, quantity: int) -> None:
+    if isinstance(register_addr, bool) or not isinstance(register_addr, int) or \
+            not 0 <= register_addr <= MAX_REGISTER_ADDRESS:
+        raise TransportConfigurationError(
+            "register address must be an integer 0..65535")
+    if isinstance(quantity, bool) or not isinstance(quantity, int) or \
+            not 1 <= quantity <= MAX_WRITE_QUANTITY:
+        raise TransportConfigurationError(
+            f"write register quantity must be an integer 1..{MAX_WRITE_QUANTITY}")
+    if register_addr + quantity > MAX_REGISTER_ADDRESS + 1:
+        raise TransportConfigurationError(
+            "register address plus quantity exceeds the 16-bit register space")
+
+
+def _validate_slave_id(slave_id: int) -> None:
+    if isinstance(slave_id, bool) or not isinstance(slave_id, int) or \
+            not MIN_SLAVE_ID <= slave_id <= MAX_SLAVE_ID:
+        raise TransportConfigurationError(
+            "slave_id must be an integer 1..247 (broadcast address 0 is rejected)")
+
+
+def build_fc16_request(register_addr: int, words, slave_id: int = 1) -> bytes:
+    """Construct one Modbus FC16 write-multiple-registers request frame."""
+    _validate_slave_id(slave_id)
+    if not isinstance(words, (list, tuple)):
+        raise TransportConfigurationError("FC16 register words must be a list/tuple")
+    _validate_write_addr_qty(register_addr, len(words))
+    normalized = []
+    for word in words:
+        if isinstance(word, bool) or not isinstance(word, int) or \
+                not 0 <= word <= 0xFFFF:
+            raise TransportConfigurationError(
+                "FC16 register words must be unsigned 16-bit integers")
+        normalized.append(word)
+    byte_count = 2 * len(normalized)
+    body = (bytes((slave_id, FUNCTION_WRITE_MULTIPLE_REGISTERS)) +
+            register_addr.to_bytes(2, "big") +
+            len(normalized).to_bytes(2, "big") +
+            bytes((byte_count,)) +
+            b"".join(word.to_bytes(2, "big") for word in normalized))
+    return body + crc_bytes(body)
+
+
+def build_fc06_request(register_addr: int, value: int,
+                       slave_id: int = 1) -> bytes:
+    """Construct one Modbus FC06 write-single-register request frame."""
+    _validate_slave_id(slave_id)
+    _validate_write_addr_qty(register_addr, 1)
+    if isinstance(value, bool) or not isinstance(value, int) or \
+            not 0 <= value <= 0xFFFF:
+        raise TransportConfigurationError(
+            "FC06 register value must be an unsigned 16-bit integer")
+    body = (bytes((slave_id, FUNCTION_WRITE_SINGLE_REGISTER)) +
+            register_addr.to_bytes(2, "big") + value.to_bytes(2, "big"))
+    return body + crc_bytes(body)
+
+
+def _parse_exception_frame(raw: bytes, *, slave_id: int, function_code: int,
+                           label: str) -> None:
+    if raw[0] != slave_id:
+        raise _annotate(TransportProtocolError(
+            f"unexpected slave address {raw[0]}; expected {slave_id}"), raw)
+    if len(raw) != 5:
+        raise _annotate(TransportInvalidResponseError(
+            f"invalid Modbus exception response length for {label}"), raw)
+    expected_crc = crc16_modbus(raw[:-2])
+    received_crc = int.from_bytes(raw[-2:], "little")
+    if expected_crc != received_crc:
+        raise _annotate(TransportProtocolError(
+            f"Modbus RTU CRC mismatch: expected 0x{expected_crc:04X}, "
+            f"received 0x{received_crc:04X}"), raw)
+    code = raw[2]
+    name = EXCEPTION_NAMES.get(code, "unknown exception")
+    raise _annotate(TransportModbusExceptionError(
+        f"Modbus exception response for FC{function_code:02X}: code 0x{code:02X} ({name})",
+        exception_code=code), raw)
+
+
+def parse_fc16_response(raw: bytes, *, slave_id: int, register_addr: int,
+                        quantity: int) -> dict:
+    """Validate one complete FC16 response; return echoed target metadata."""
+    raw = bytes(raw)
+    _validate_slave_id(slave_id)
+    _validate_write_addr_qty(register_addr, quantity)
+    if len(raw) < 2:
+        raise _annotate(TransportInvalidResponseError(
+            f"incomplete Modbus RTU response: {len(raw)} byte(s)"), raw)
+    if raw[0] != slave_id:
+        raise _annotate(TransportProtocolError(
+            f"unexpected slave address {raw[0]}; expected {slave_id}"), raw)
+    function = raw[1]
+    if function == FUNCTION_WRITE_MULTIPLE_EXCEPTION:
+        _parse_exception_frame(raw, slave_id=slave_id,
+                               function_code=FUNCTION_WRITE_MULTIPLE_REGISTERS,
+                               label="FC16")
+    if function != FUNCTION_WRITE_MULTIPLE_REGISTERS:
+        raise _annotate(TransportProtocolError(
+            f"unexpected function code 0x{function:02X}; expected 0x10 or 0x90"),
+            raw)
+    if len(raw) < 8:
+        raise _annotate(TransportInvalidResponseError(
+            f"truncated FC16 response: received {len(raw)} of 8 expected bytes"),
+            raw)
+    if len(raw) > 8:
+        raise _annotate(TransportInvalidResponseError(
+            f"unexpected trailing bytes after FC16 response: received "
+            f"{len(raw)} bytes, expected 8"), raw)
+    expected_crc = crc16_modbus(raw[:-2])
+    received_crc = int.from_bytes(raw[-2:], "little")
+    if expected_crc != received_crc:
+        raise _annotate(TransportProtocolError(
+            f"Modbus RTU CRC mismatch: expected 0x{expected_crc:04X}, "
+            f"received 0x{received_crc:04X}"), raw)
+    echoed_addr = int.from_bytes(raw[2:4], "big")
+    echoed_qty = int.from_bytes(raw[4:6], "big")
+    if echoed_addr != register_addr or echoed_qty != quantity:
+        raise _annotate(TransportInvalidResponseError(
+            f"FC16 response echo mismatch: address 0x{echoed_addr:04X}/"
+            f"{echoed_qty} != requested 0x{register_addr:04X}/{quantity}"), raw)
+    return {
+        "slave_id": slave_id, "function_code": FUNCTION_WRITE_MULTIPLE_REGISTERS,
+        "register_address": echoed_addr, "quantity": echoed_qty,
+        "raw_bytes": raw, "raw_hex": raw.hex(" ").upper(),
+    }
+
+
+def parse_fc06_response(raw: bytes, *, slave_id: int, register_addr: int,
+                        value: int) -> dict:
+    """Validate one complete FC06 response; return echoed target metadata."""
+    raw = bytes(raw)
+    _validate_slave_id(slave_id)
+    _validate_write_addr_qty(register_addr, 1)
+    if isinstance(value, bool) or not isinstance(value, int) or             not 0 <= value <= 0xFFFF:
+        raise TransportConfigurationError(
+            "FC06 register value must be an unsigned 16-bit integer")
+    if len(raw) < 2:
+        raise _annotate(TransportInvalidResponseError(
+            f"incomplete Modbus RTU response: {len(raw)} byte(s)"), raw)
+    if raw[0] != slave_id:
+        raise _annotate(TransportProtocolError(
+            f"unexpected slave address {raw[0]}; expected {slave_id}"), raw)
+    function = raw[1]
+    if function == FUNCTION_WRITE_SINGLE_EXCEPTION:
+        _parse_exception_frame(raw, slave_id=slave_id,
+                               function_code=FUNCTION_WRITE_SINGLE_REGISTER,
+                               label="FC06")
+    if function != FUNCTION_WRITE_SINGLE_REGISTER:
+        raise _annotate(TransportProtocolError(
+            f"unexpected function code 0x{function:02X}; expected 0x06 or 0x86"),
+            raw)
+    if len(raw) != 8:
+        raise _annotate(TransportInvalidResponseError(
+            f"invalid FC06 response length {len(raw)}; expected 8"), raw)
+    expected_crc = crc16_modbus(raw[:-2])
+    received_crc = int.from_bytes(raw[-2:], "little")
+    if expected_crc != received_crc:
+        raise _annotate(TransportProtocolError(
+            f"Modbus RTU CRC mismatch: expected 0x{expected_crc:04X}, "
+            f"received 0x{received_crc:04X}"), raw)
+    echoed_addr = int.from_bytes(raw[2:4], "big")
+    echoed_value = int.from_bytes(raw[4:6], "big")
+    if echoed_addr != register_addr or echoed_value != value:
+        raise _annotate(TransportInvalidResponseError(
+            f"FC06 response echo mismatch: address 0x{echoed_addr:04X} "
+            f"value 0x{echoed_value:04X} != requested 0x{register_addr:04X} "
+            f"value 0x{value:04X}"), raw)
+    return {
+        "slave_id": slave_id, "function_code": FUNCTION_WRITE_SINGLE_REGISTER,
+        "register_address": echoed_addr, "value": echoed_value,
+        "raw_bytes": raw, "raw_hex": raw.hex(" ").upper(),
+    }
+
+
 def parse_fc03_response(raw: bytes, *, slave_id: int, quantity: int) -> list[int]:
     """Validate one complete FC03 response and return original unsigned words.
 
@@ -280,6 +458,16 @@ class _Diagnostics:
     connection_lost: int = 0
     cancelled: int = 0
     recovery_events: int = 0
+    write_transactions: int = 0
+    successful_writes: int = 0
+    write_timeouts: int = 0
+    write_crc_errors: int = 0
+    write_protocol_errors: int = 0
+    write_invalid_responses: int = 0
+    write_modbus_exceptions: int = 0
+    last_write_request_hex: str | None = None
+    last_write_response_hex: str | None = None
+    last_write_latency_ms: float | None = None
     observed_gaps_ms: deque = field(default_factory=lambda: deque(maxlen=32))
     last_host_observed_gap_ms: float | None = None
     last_response_latency_ms: float | None = None
@@ -377,6 +565,8 @@ class ModbusRtuTransport(RegisterTransport):
                  serial_min_gap_ms: float = MIN_RTU_GAP_MS,
                  serial_xonxoff: bool = False, serial_rtscts: bool = False,
                  serial_dsrdtr: bool = False,
+                 allow_writes: bool = False, write_allowlist=(),
+                 allow_fc06: bool = False,
                  serial_factory=None, cancel_event=None,
                  open_now: bool = True, **aliases):
         alias_map = {
@@ -408,6 +598,33 @@ class ModbusRtuTransport(RegisterTransport):
             serial_stopbits=serial_stopbits, serial_timeout_s=serial_timeout_s,
             serial_min_gap_ms=serial_min_gap_ms, serial_xonxoff=serial_xonxoff,
             serial_rtscts=serial_rtscts, serial_dsrdtr=serial_dsrdtr)
+        if not isinstance(allow_writes, bool) or not isinstance(allow_fc06, bool):
+            raise TransportConfigurationError("allow_writes/allow_fc06 must be booleans")
+        normalized_allowlist = set()
+        if write_allowlist is None:
+            write_allowlist = ()
+        try:
+            for item in write_allowlist:
+                if (not isinstance(item, (list, tuple)) or len(item) != 2):
+                    raise ValueError
+                addr, count = item
+                _validate_write_addr_qty(addr, count)
+                normalized_allowlist.add((addr, count))
+        except (TypeError, ValueError, TransportConfigurationError) as exc:
+            raise TransportConfigurationError(
+                "write_allowlist must contain exact (address, quantity) pairs") from exc
+        if allow_writes and not normalized_allowlist:
+            raise TransportConfigurationError(
+                "write_allowlist is required when allow_writes is enabled")
+        if not allow_writes and normalized_allowlist:
+            raise TransportConfigurationError(
+                "write_allowlist requires explicit allow_writes=true")
+        if allow_fc06 and not allow_writes:
+            raise TransportConfigurationError(
+                "allow_fc06 requires explicit allow_writes=true")
+        self.allow_writes = allow_writes
+        self.allow_fc06 = allow_fc06
+        self.write_allowlist = frozenset(normalized_allowlist)
         self.address = address
         self.slave_id = slave_id
         self.serial_baud = serial_baud
@@ -567,6 +784,19 @@ class ModbusRtuTransport(RegisterTransport):
         self._connected = False
         if serial_port is None:
             return
+        if getattr(self, "_tioclex_applied", False):
+            try:
+                import fcntl
+                import termios
+                tiocnxcl = getattr(termios, "TIOCNXCL", None)
+                fileno = getattr(serial_port, "fileno", None)
+                fd = fileno() if callable(fileno) else None
+                if tiocnxcl is not None and isinstance(fd, int) and fd >= 0:
+                    fcntl.ioctl(fd, tiocnxcl)
+            except (ImportError, OSError, ValueError, TypeError, AttributeError):
+                pass
+            finally:
+                self._tioclex_applied = False
         finished = threading.Event()
 
         def closer():
@@ -976,6 +1206,250 @@ class ModbusRtuTransport(RegisterTransport):
         except Exception:
             return b""
 
+    # ---- restricted write transactions (bench/gateway only) --------------
+    def _write_exchange(self, *, request: bytes, function_code: int,
+                        parser, label: str) -> dict:
+        if not self.allow_writes:
+            raise TransportConfigurationError(
+                "Modbus RTU write operations are not enabled on this transport")
+        if not self._transaction_lock.acquire(blocking=False):
+            raise TransportOwnershipError(
+                "Overlapping Modbus RTU requests on the same transport are forbidden")
+        try:
+            if self._disconnected:
+                raise TransportConnectionLostError(
+                    "Modbus RTU transport session is disconnected")
+            if self._quarantined:
+                raise TransportConnectionLostError(
+                    "Modbus RTU session is quarantined after a failed transaction; "
+                    "no automatic retry is performed ("
+                    f"{self._quarantine_reason})")
+            if self._serial is None:
+                if self._quarantined:
+                    raise TransportConnectionLostError(
+                        "Modbus RTU session is quarantined")
+                self._open_serial()
+            self._check_cancelled()
+            operation_started = time.monotonic()
+            self._diagnostics.transactions += 1
+            self._diagnostics.write_transactions += 1
+            request_hex = request.hex(" ").upper()
+            response_hex = None
+            self._diagnostics.last_write_request_hex = request_hex
+            self._diagnostics.last_write_response_hex = None
+            failed = False
+            error_to_record = None
+            serial_write_attempted = False
+            try:
+                _, observed_gap_ms = self._wait_for_gap()
+                if observed_gap_ms is not None:
+                    self._diagnostics.last_host_observed_gap_ms = observed_gap_ms
+                    self._diagnostics.observed_gaps_ms.append(observed_gap_ms)
+                unsolicited = self._read_nowait()
+                if unsolicited:
+                    raise _annotate(TransportProtocolError(
+                        "unexpected unsolicited/late bytes before write request; "
+                        "stream association cannot be established"), unsolicited)
+                serial_port = self._serial
+                if serial_port is None:
+                    raise TransportConnectionLostError(
+                        "Modbus RTU serial session is closed")
+                self._check_cancelled()
+                serial_write_attempted = True
+                written = self._bounded_io(
+                    "write", lambda: serial_port.write(request),
+                    self.serial_timeout_s)
+                if isinstance(written, int) and written != len(request):
+                    raise TransportTimeoutError(
+                        f"bounded {label} write incomplete: {written} of "
+                        f"{len(request)} bytes")
+                flush = getattr(serial_port, "flush", None)
+                if callable(flush):
+                    self._bounded_io("flush", flush, self.serial_timeout_s)
+                raw = self._receive_write_response(function_code)
+                response_hex = raw.hex(" ").upper()
+                self._diagnostics.last_write_response_hex = response_hex
+                parsed = parser(raw)
+                parsed["raw_request_hex"] = request_hex
+                parsed["raw_response_hex"] = response_hex
+                parsed["latency_ms"] = round(
+                    (time.monotonic() - operation_started) * 1000.0, 3)
+                self._diagnostics.successful_transactions += 1
+                self._diagnostics.successful_writes += 1
+                self._diagnostics.last_write_latency_ms = parsed["latency_ms"]
+                self._diagnostics.last_error = None
+                return parsed
+            except TransportCancelledError as exc:
+                failed = True; error_to_record = exc
+                self._diagnostics.cancelled += 1; raise
+            except TransportTimeoutError as exc:
+                failed = True; error_to_record = exc
+                self._diagnostics.timeouts += 1
+                self._diagnostics.write_timeouts += 1; raise
+            except TransportModbusExceptionError as exc:
+                failed = True; error_to_record = exc
+                self._diagnostics.modbus_exceptions += 1
+                self._diagnostics.write_modbus_exceptions += 1; raise
+            except TransportInvalidResponseError as exc:
+                failed = True; error_to_record = exc
+                self._diagnostics.invalid_responses += 1
+                self._diagnostics.write_invalid_responses += 1; raise
+            except TransportProtocolError as exc:
+                failed = True; error_to_record = exc
+                if "CRC" in str(exc):
+                    self._diagnostics.crc_errors += 1
+                    self._diagnostics.write_crc_errors += 1
+                else:
+                    self._diagnostics.protocol_errors += 1
+                    self._diagnostics.write_protocol_errors += 1
+                raise
+            except TransportConnectionLostError as exc:
+                failed = True; error_to_record = exc
+                self._diagnostics.connection_lost += 1; raise
+            except Exception as exc:
+                failed = True; error_to_record = exc; raise
+            finally:
+                self._record_completion(failed=failed)
+                self._diagnostics.last_total_operation_ms = round(
+                    (time.monotonic() - operation_started) * 1000.0, 3)
+                if failed:
+                    reason = (f"{type(error_to_record).__name__}: {error_to_record}"
+                              if error_to_record is not None else "transaction failure")
+                    self._diagnostics.last_error = reason
+                    if error_to_record is not None:
+                        try:
+                            error_to_record.raw_request_hex = request_hex
+                            error_to_record.raw_response_hex = response_hex
+                            error_to_record.serial_write_attempted = serial_write_attempted
+                        except Exception:
+                            pass
+                    if not isinstance(error_to_record,
+                                      TransportModbusExceptionError):
+                        self._quarantine(reason)
+        finally:
+            self._transaction_lock.release()
+
+    def _receive_write_response(self, function_code: int) -> bytes:
+        serial_port = self._serial
+        if serial_port is None:
+            raise TransportConnectionLostError(
+                "Modbus RTU serial session is closed")
+        buffer = bytearray()
+        deadline = time.monotonic() + self.serial_timeout_s
+        expected_length = None
+        exception_function = function_code | 0x80
+        response_started = time.monotonic()
+        while True:
+            self._check_cancelled()
+            if len(buffer) >= 2 and expected_length is None:
+                function = buffer[1]
+                if function == exception_function:
+                    expected_length = 5
+                elif function == function_code:
+                    expected_length = 8
+                else:
+                    trailing = self._drain_available_tolerant()
+                    if trailing:
+                        buffer.extend(trailing)
+                    raise _annotate(TransportProtocolError(
+                        f"unexpected function code 0x{function:02X} in write response"),
+                        bytes(buffer))
+            if expected_length is not None and len(buffer) >= expected_length:
+                break
+            if expected_length is not None and len(buffer) > expected_length:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if expected_length is not None:
+                need = max(1, expected_length - len(buffer))
+            elif len(buffer) >= 2:
+                need = 1
+            else:
+                need = 2 - len(buffer)
+            self._set_timeout(min(remaining, READ_SLICE_S))
+            slice_started = time.monotonic()
+            try:
+                chunk = self._bounded_read(serial_port, min(need, 64), remaining)
+            except Exception as exc:
+                mapped = exc if isinstance(exc, TransportError) else \
+                    map_serial_exception(exc, opening=False)
+                if buffer:
+                    _annotate(mapped, bytes(buffer))
+                raise mapped from exc
+            if chunk is self._READ_DEADLINE:
+                break
+            if chunk:
+                buffer.extend(chunk if isinstance(chunk, (bytes, bytearray))
+                              else bytes(chunk))
+                continue
+            if time.monotonic() - slice_started < 0.001:
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(0.002, remaining))
+        self._diagnostics.last_response_latency_ms = round(
+            (time.monotonic() - response_started) * 1000.0, 3)
+        if len(buffer) == 0:
+            timeout = TransportTimeoutError(
+                f"Modbus RTU response timeout after {self.serial_timeout_s:g} s")
+            raise _annotate(timeout, b"")
+        if expected_length is not None and len(buffer) >= expected_length:
+            trailing = self._drain_available_tolerant()
+            if trailing:
+                buffer.extend(trailing)
+            return bytes(buffer)
+        if len(buffer) > 0:
+            trailing = self._drain_available_tolerant()
+            if trailing:
+                buffer.extend(trailing)
+            raise _annotate(TransportInvalidResponseError(
+                f"incomplete Modbus RTU write response: received {len(buffer)} "
+                "byte(s) before the response deadline"), bytes(buffer))
+        timeout = TransportTimeoutError(
+            f"Modbus RTU response timeout after {self.serial_timeout_s:g} s")
+        raise _annotate(timeout, b"")
+
+    def write_multiple_registers(self, register_addr: int, words) -> dict:
+        """Execute one FC16 request within the explicit write allowlist."""
+        if not self.allow_writes:
+            raise TransportConfigurationError(
+                "Modbus RTU write operations are not enabled on this transport")
+        if not isinstance(words, (list, tuple)) or not words:
+            raise TransportConfigurationError("FC16 requires at least one register word")
+        _validate_write_addr_qty(register_addr, len(words))
+        if (register_addr, len(words)) not in self.write_allowlist:
+            raise TransportConfigurationError(
+                f"Write target 0x{register_addr:04X}/{len(words)} is outside the "
+                "explicit transport write allowlist")
+        request = build_fc16_request(register_addr, list(words), self.slave_id)
+        return self._write_exchange(
+            request=request, function_code=FUNCTION_WRITE_MULTIPLE_REGISTERS,
+            parser=lambda raw: parse_fc16_response(
+                raw, slave_id=self.slave_id, register_addr=register_addr,
+                quantity=len(words)),
+            label="FC16")
+
+    def write_single_register(self, register_addr: int, value: int) -> dict:
+        """Execute one FC06 request only when explicitly enabled and allowlisted."""
+        if not self.allow_writes:
+            raise TransportConfigurationError(
+                "Modbus RTU write operations are not enabled on this transport")
+        if not self.allow_fc06:
+            raise TransportConfigurationError(
+                "FC06 writes are not explicitly permitted on this transport")
+        _validate_write_addr_qty(register_addr, 1)
+        if (register_addr, 1) not in self.write_allowlist:
+            raise TransportConfigurationError(
+                f"Write target 0x{register_addr:04X}/1 is outside the "
+                "explicit transport write allowlist")
+        request = build_fc06_request(register_addr, value, self.slave_id)
+        return self._write_exchange(
+            request=request, function_code=FUNCTION_WRITE_SINGLE_REGISTER,
+            parser=lambda raw: parse_fc06_response(
+                raw, slave_id=self.slave_id, register_addr=register_addr,
+                value=value),
+            label="FC06")
+
     # ---- teardown / diagnostics ------------------------------------------
     def disconnect(self) -> None:
         """Idempotent session teardown; releases ownership after close."""
@@ -1008,6 +1482,19 @@ class ModbusRtuTransport(RegisterTransport):
                 "electrical wire timing or inverter internal processing latency"),
             "transactions": diag.transactions,
             "successful_transactions": diag.successful_transactions,
+            "write_transactions": diag.write_transactions,
+            "successful_writes": diag.successful_writes,
+            "write_timeouts": diag.write_timeouts,
+            "write_crc_errors": diag.write_crc_errors,
+            "write_protocol_errors": diag.write_protocol_errors,
+            "write_invalid_responses": diag.write_invalid_responses,
+            "write_modbus_exceptions": diag.write_modbus_exceptions,
+            "last_write_request_hex": diag.last_write_request_hex,
+            "last_write_response_hex": diag.last_write_response_hex,
+            "last_write_latency_ms": diag.last_write_latency_ms,
+            "allow_writes": self.allow_writes,
+            "allow_fc06": self.allow_fc06,
+            "write_allowlist": sorted([list(item) for item in self.write_allowlist]),
             "timeouts": diag.timeouts,
             "crc_errors": diag.crc_errors,
             "protocol_errors": diag.protocol_errors,
