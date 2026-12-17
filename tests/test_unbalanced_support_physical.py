@@ -6,6 +6,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import threading
+import time
 import uuid
 
 import pytest
@@ -1849,6 +1851,67 @@ def test_viewer_explicit_charging_windows_and_observation_hold_are_read_only(tmp
         finally:
             await client.close()
     asyncio.run(run())
+
+
+def test_control_state_is_not_blocked_by_command_refresh_wait(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(tmp_path, authorization_id="lock-scope-auth")
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = auth_path
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_refresh(device, *, reason, wait_s=None):
+        entered.set()
+        release.wait(3.0)
+        return {"requested": False, "reason": reason}
+
+    def refused_outcome(*_args, **_kwargs):
+        return {
+            "request_status": "failure", "error_category": "test_refusal",
+            "status": "TEST_REFUSED", "executed": False, "applied": False,
+            "physical_transmission": False, "blockers": [],
+            "message": "simulated refusal for lock-scope test",
+            "no_automatic_retry": True,
+        }
+
+    manager._refresh_control_acquisition_for_device = slow_refresh
+    manager._execute_physical_command = refused_outcome
+    session = manager.request_session(home.id, {
+        "operator": "lock-test", "experiment_id": "lock-scope"})
+    assert session["request_status"] == "success", session
+    assert acquisition_control.control_hold["active"] is True
+    result = {}
+
+    def run_apply():
+        result["outcome"] = manager.apply(home.id, {})
+
+    worker = threading.Thread(target=run_apply, daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(5.0)
+        started = time.perf_counter()
+        state = manager.state(home.id)
+        elapsed = time.perf_counter() - started
+        assert state["session_active"] is True
+        assert state["manual_research"]["session_active"] is True
+        # State must return from the last consistent session snapshot without
+        # waiting for the serial/gateway refresh inside apply.
+        assert elapsed < 0.8, elapsed
+    finally:
+        release.set()
+        worker.join(5.0)
+    assert not worker.is_alive()
+    assert result["outcome"]["request_status"] == "failure"
+    assert result["outcome"]["physical_transmission"] is False
+    assert acquisition_control.control_hold["active"] is True
+    manager.end_session(home.id, {})
+    assert acquisition_control.control_hold["active"] is False
 
 
 def test_gateway_command_config_supports_expanded_bup_400_bounds(tmp_path):

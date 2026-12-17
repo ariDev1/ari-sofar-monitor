@@ -79,6 +79,15 @@ SCHEMA_TABLES = (
       definition_source TEXT NOT NULL, decoder_version TEXT NOT NULL)""",
 )
 
+# Additive, idempotent evidence-lookup indexes applied at every startup so an
+# existing schema-v9 database receives them without a destructive version bump.
+_CONTROL_EVIDENCE_INDEXES = (
+    ("auxiliary_blocks_control_latest", """CREATE INDEX IF NOT EXISTS
+        auxiliary_blocks_control_latest
+        ON auxiliary_blocks(parameter_id,outcome,decode_outcome,
+            response_received_at DESC,block_id DESC,snapshot_id)"""),
+)
+
 SCHEMA_INDEXES = (
     "CREATE INDEX IF NOT EXISTS cycles_device_time ON cycles(device_id, started_at)",
     "CREATE INDEX IF NOT EXISTS blocks_cycle ON blocks(cycle_id)",
@@ -103,6 +112,7 @@ SCHEMA_INDEXES = (
     "CREATE INDEX IF NOT EXISTS cycles_started_at ON cycles(started_at)",
     """CREATE INDEX IF NOT EXISTS auxiliary_blocks_snapshot
       ON auxiliary_blocks(snapshot_id)""",
+    *(statement for _name, statement in _CONTROL_EVIDENCE_INDEXES),
 )
 
 
@@ -181,6 +191,27 @@ class Store:
     def _columns(self, table: str) -> set[str]:
         return {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
 
+    def _ensure_additive_indexes(self) -> None:
+        """Apply additive IF NOT EXISTS indexes to an already-current DB.
+
+        Existing evidence rows and schema_info.version are preserved. The
+        statements are skipped entirely when every index is already present.
+        """
+        existing = {row[0] for row in self.db.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'")}
+        missing = [statement for name, statement in _CONTROL_EVIDENCE_INDEXES
+                   if name not in existing]
+        if not missing:
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in missing:
+                self.db.execute(statement)
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
     def _run_migration(self, expected: int, target: int, body) -> bool:
         """Run one additive migration transactionally, re-checking its version."""
         self.db.execute("BEGIN IMMEDIATE")
@@ -249,6 +280,7 @@ class Store:
                 if current != SCHEMA_VERSION:
                     raise SchemaVersionError(
                         f"Unsupported database schema version {current}")
+                self._ensure_additive_indexes()
         except MigrationLockError:
             _LOGGER.error("event=migration_ownership_failure database=%s", self.path)
             raise

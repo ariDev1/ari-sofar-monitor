@@ -35,7 +35,7 @@ REQUIRED_INDEXES_BY_VERSION = {
         "auxiliary_device_history", "blocks_device_name_time",
         "measurements_latest", "blocks_calculated_series",
         "blocks_device_block_desc", "cycles_started_at",
-        "auxiliary_blocks_snapshot",
+        "auxiliary_blocks_snapshot", "auxiliary_blocks_control_latest",
     ),
 }
 

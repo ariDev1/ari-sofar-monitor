@@ -5,9 +5,14 @@
 // "nice" ticks, active power is zero-centred with an explicit zero reference,
 // and verified control events are drawn as labelled vertical markers. Series
 // paths are always unfilled lines; no filled polygons are created here.
+//
+// Live polls update the existing SVG nodes, path data and text in place. Axes,
+// labels, traces and markers are only rebuilt when their structure (dimensions,
+// tick count, series set or event identity set) actually changes.
 import {stepPath} from "./trend.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+const chartState = new WeakMap();
 
 function svgNode(tag, attrs = {}, text = null) {
   const node = document.createElementNS(SVG_NS, tag);
@@ -17,6 +22,28 @@ function svgNode(tag, attrs = {}, text = null) {
   }
   if (text !== null && text !== undefined) node.textContent = String(text);
   return node;
+}
+
+function setAttrs(node, attrs) {
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === undefined || value === null) continue;
+    const text = String(value);
+    if (node.getAttribute(key) !== text) node.setAttribute(key, text);
+  }
+}
+
+function setText(node, text) {
+  const value = text === null || text === undefined ? "" : String(text);
+  if (node.textContent !== value) node.textContent = value;
+}
+
+function ensureCount(list, count, create, parent) {
+  while (list.length < count) {
+    const node = create();
+    parent.append(node);
+    list.push(node);
+  }
+  while (list.length > count) list.pop().remove();
 }
 
 export function niceTickValues(minimum, maximum, target = 4) {
@@ -63,6 +90,118 @@ function chartDimensions(svg) {
   return {width, height};
 }
 
+function emptyCache(svg, width, height, emptyMessage) {
+  svg.replaceChildren();
+  const text = svgNode("text", {
+    x: width / 2, y: height / 2, "text-anchor": "middle",
+    class: "control-chart-empty",
+  }, emptyMessage);
+  svg.append(text);
+  const state = {empty: true, width, height};
+  chartState.set(svg, state);
+  return state;
+}
+
+function buildCache(svg, width, height, xTickCount) {
+  svg.replaceChildren();
+  const state = {
+    empty: false,
+    width,
+    height,
+    xTickCount,
+    xGrid: [],
+    xLabels: [],
+    yGrid: [],
+    yLabels: [],
+    zeroLine: svgNode("line", {class: "control-chart-zero"}),
+    axisLeft: svgNode("line", {class: "control-chart-axis"}),
+    axisBottom: svgNode("line", {class: "control-chart-axis"}),
+    unitLabel: svgNode("text", {class: "control-chart-axis-label"}),
+    utcLabel: svgNode("text", {
+      class: "control-chart-axis-label", "text-anchor": "end",
+    }, "UTC"),
+    series: new Map(),
+    events: [],
+    eventSignature: null,
+  };
+  svg.append(state.zeroLine, state.axisLeft, state.axisBottom,
+    state.unitLabel, state.utcLabel);
+  chartState.set(svg, state);
+  return state;
+}
+
+function ensureSeries(state, svg, item) {
+  let entry = state.series.get(item.key);
+  if (entry) return entry;
+  const path = svgNode("path", {
+    fill: "none",
+    class: `control-chart-series control-series-${item.cls}`,
+    "data-series": item.key,
+    "aria-label": `${item.label || item.key} gap-aware step trace of live samples`,
+  });
+  const circle = svgNode("circle", {
+    r: 0, class: `control-chart-point control-series-${item.cls}`,
+    "data-series": item.key,
+  });
+  svg.append(path, circle);
+  entry = {path, circle};
+  state.series.set(item.key, entry);
+  return entry;
+}
+
+function renderEvents(svg, state, visibleEvents, geometry) {
+  const {left, top, plotBottom, plotRight, plotWidth, x} = geometry;
+  const signature = visibleEvents.map(event =>
+    `${event.eventId || event.index}:${event.at}:${event.label || ""}:${event.summary || ""}`).join("|");
+  if (signature !== state.eventSignature) {
+    for (const entry of state.events) {
+      entry.marker.remove();
+      entry.label.remove();
+    }
+    state.events = visibleEvents.map((event, index) => {
+      const marker = svgNode("line", {
+        class: "control-chart-event history-command-event",
+        "data-event-type": event.eventType || "control_event",
+        "data-event-id": event.eventId || "",
+        "data-parameter-change": event.parameterChange ? "true" : "false",
+      });
+      marker.append(svgNode("title", {}, [
+        event.label || event.eventType || "verified parameter change",
+        event.summary || "",
+        event.at ? new Date(event.at).toISOString() : "",
+      ].filter(Boolean).join(" · ")));
+      const label = svgNode("text", {
+        class: "control-chart-event-label",
+        "data-event-id": event.eventId || "",
+      }, (event.label || event.eventType || "change").slice(0, 26));
+      svg.append(marker, label);
+      return {marker, label, event, index};
+    });
+    state.eventSignature = signature;
+  }
+  state.events.forEach((entry, index) => {
+    const event = visibleEvents[index] || entry.event;
+    const eventX = x(event.at);
+    setAttrs(entry.marker, {
+      x1: eventX, x2: eventX, y1: top, y2: plotBottom,
+    });
+    const anchor = eventX > left + plotWidth * 0.72 ? "end" : "start";
+    const labelX = anchor === "end"
+      ? Math.max(left + 2, eventX - 3)
+      : Math.min(plotRight - 2, Math.max(left + 2, eventX + 3));
+    setAttrs(entry.label, {
+      x: labelX, y: top + 10 + (index % 2) * 11, "text-anchor": anchor,
+    });
+    setText(entry.label, (event.label || event.eventType || "change").slice(0, 26));
+    const title = entry.marker.querySelector("title");
+    if (title) setText(title, [
+      event.label || event.eventType || "verified parameter change",
+      event.summary || "",
+      event.at ? new Date(event.at).toISOString() : "",
+    ].filter(Boolean).join(" · "));
+  });
+}
+
 export function renderTimeSeriesChart(svg, {
   series = [],
   events = [],
@@ -71,18 +210,7 @@ export function renderTimeSeriesChart(svg, {
   emptyMessage = "Waiting for live electrical samples…",
 } = {}) {
   if (!svg) return;
-  svg.replaceChildren();
   const {width, height} = chartDimensions(svg);
-  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-  const left = width < 320 ? 46 : 58;
-  const right = 12;
-  const top = 22;
-  const bottom = 26;
-  const plotWidth = Math.max(60, width - left - right);
-  const plotHeight = Math.max(60, height - top - bottom);
-  const plotRight = left + plotWidth;
-  const plotBottom = top + plotHeight;
-
   const prepared = series.map(item => ({
     ...item,
     points: (item.points || [])
@@ -92,11 +220,30 @@ export function renderTimeSeriesChart(svg, {
   }));
   const samples = prepared.flatMap(item => item.points);
   if (!samples.length) {
-    svg.append(svgNode("text", {
-      x: width / 2, y: height / 2, "text-anchor": "middle",
-      class: "control-chart-empty",
-    }, emptyMessage));
+    const current = chartState.get(svg);
+    if (!current || !current.empty || current.width !== width || current.height !== height) {
+      emptyCache(svg, width, height, emptyMessage);
+    }
     return;
+  }
+
+  const left = width < 320 ? 46 : 58;
+  const right = 12;
+  const top = 22;
+  const bottom = 26;
+  const plotWidth = Math.max(60, width - left - right);
+  const plotHeight = Math.max(60, height - top - bottom);
+  const plotRight = left + plotWidth;
+  const plotBottom = top + plotHeight;
+  const xTickCount = width < 320 ? 3 : 4;
+
+  let state = chartState.get(svg);
+  if (!state || state.empty || state.width !== width || state.height !== height ||
+      state.xTickCount !== xTickCount) {
+    state = buildCache(svg, width, height, xTickCount);
+  }
+  if (svg.getAttribute("viewBox") !== `0 0 ${width} ${height}`) {
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
   }
 
   const allEvents = (events || [])
@@ -126,115 +273,105 @@ export function renderTimeSeriesChart(svg, {
   const y = value => top + (1 - (value - yMin) / (yMax - yMin)) * plotHeight;
   const clamp = value => Math.max(top, Math.min(plotBottom - 1, value));
 
-  const xTickCount = width < 320 ? 3 : 4;
-  for (let index = 0; index < xTickCount; index++) {
+  ensureCount(state.xGrid, Math.max(0, xTickCount - 2), () =>
+    svgNode("line", {class: "control-chart-grid"}), svg);
+  state.xGrid.forEach((line, index) => {
+    const fraction = (index + 1) / Math.max(1, xTickCount - 1);
+    const xPos = left + fraction * plotWidth;
+    setAttrs(line, {x1: xPos, y1: top, x2: xPos, y2: plotBottom});
+  });
+  ensureCount(state.xLabels, xTickCount, () =>
+    svgNode("text", {class: "control-chart-label"}), svg);
+  state.xLabels.forEach((label, index) => {
     const fraction = index / Math.max(1, xTickCount - 1);
     const xPos = left + fraction * plotWidth;
-    if (index > 0 && index < xTickCount - 1) {
-      svg.append(svgNode("line", {
-        x1: xPos, y1: top, x2: xPos, y2: plotBottom,
-        class: "control-chart-grid",
-      }));
-    }
     const at = xMin + fraction * (xMax - xMin);
     const anchor = index === 0 ? "start" : index === xTickCount - 1 ? "end" : "middle";
-    svg.append(svgNode("text", {
-      x: xPos, y: height - 7, "text-anchor": anchor,
-      class: "control-chart-label",
-    }, utcClock(at)));
-  }
+    setAttrs(label, {x: xPos, y: height - 7, "text-anchor": anchor});
+    setText(label, utcClock(at));
+  });
 
   const ticks = niceTickValues(yMin, yMax, plotHeight < 140 ? 3 : 4);
   if (!ticks.some(value => Math.abs(value) < 1e-9)) ticks.push(0);
   ticks.sort((a, b) => a - b);
-  for (const value of ticks) {
+  const visibleTicks = ticks.filter(value => {
     const yPos = y(value);
-    if (yPos < top - 0.5 || yPos > plotBottom + 0.5) continue;
-    svg.append(svgNode("line", {
-      x1: left, y1: yPos, x2: plotRight, y2: yPos,
-      class: Math.abs(value) < 1e-9 ? "control-chart-zero" : "control-chart-grid",
-    }));
-    svg.append(svgNode("text", {
-      x: left - 6, y: yPos + 3.5, "text-anchor": "end",
-      class: "control-chart-label",
-    }, tickText(value, unit)));
-  }
-  // Explicit zero reference even when the tick list is sparse.
-  if (yMin <= 0 && yMax >= 0) {
-    const zeroY = clamp(y(0));
-    if (!svg.querySelector(".control-chart-zero")) {
-      svg.append(svgNode("line", {
-        x1: left, y1: zeroY, x2: plotRight, y2: zeroY,
-        class: "control-chart-zero",
-      }));
-    }
-  }
-  svg.append(svgNode("line", {
-    x1: left, y1: top, x2: left, y2: plotBottom,
-    class: "control-chart-axis",
-  }));
-  svg.append(svgNode("line", {
-    x1: left, y1: plotBottom, x2: plotRight, y2: plotBottom,
-    class: "control-chart-axis",
-  }));
-  svg.append(svgNode("text", {
-    x: 4, y: top - 7, class: "control-chart-axis-label",
-  }, unit || ""));
-  svg.append(svgNode("text", {
-    x: plotRight, y: top - 7, "text-anchor": "end",
-    class: "control-chart-axis-label",
-  }, "UTC"));
+    return yPos >= top - 0.5 && yPos <= plotBottom + 0.5;
+  });
+  const nonZeroTicks = visibleTicks.filter(value => Math.abs(value) >= 1e-9);
+  ensureCount(state.yGrid, nonZeroTicks.length, () =>
+    svgNode("line", {class: "control-chart-grid"}), svg);
+  state.yGrid.forEach((line, index) => {
+    const yPos = y(nonZeroTicks[index]);
+    setAttrs(line, {x1: left, y1: yPos, x2: plotRight, y2: yPos});
+  });
+  ensureCount(state.yLabels, visibleTicks.length, () =>
+    svgNode("text", {class: "control-chart-label", "text-anchor": "end"}), svg);
+  state.yLabels.forEach((label, index) => {
+    const value = visibleTicks[index];
+    setAttrs(label, {x: left - 6, y: y(value) + 3.5});
+    setText(label, tickText(value, unit));
+  });
+  // Explicit zero reference always rendered, including sparse tick lists.
+  const zeroY = clamp(y(0));
+  setAttrs(state.zeroLine, {
+    x1: left, y1: zeroY, x2: plotRight, y2: zeroY,
+  });
+  if (state.zeroLine.parentNode !== svg) svg.append(state.zeroLine);
+  if (state.axisLeft.parentNode !== svg) svg.append(state.axisLeft);
+  if (state.axisBottom.parentNode !== svg) svg.append(state.axisBottom);
+  if (state.unitLabel.parentNode !== svg) svg.append(state.unitLabel);
+  if (state.utcLabel.parentNode !== svg) svg.append(state.utcLabel);
+  setAttrs(state.axisLeft, {x1: left, y1: top, x2: left, y2: plotBottom});
+  setAttrs(state.axisBottom, {x1: left, y1: plotBottom, x2: plotRight, y2: plotBottom});
+  setAttrs(state.unitLabel, {x: 4, y: top - 7});
+  setText(state.unitLabel, unit || "");
+  setAttrs(state.utcLabel, {x: plotRight, y: top - 7});
 
+  const activeKeys = new Set();
   for (const item of prepared) {
-    if (!item.points.length) continue;
-    const geometry = stepPath(item.points, {
-      x, y, gapSeconds, clamp,
+    activeKeys.add(item.key);
+    const entry = ensureSeries(state, svg, item);
+    setAttrs(entry.path, {
+      class: `control-chart-series control-series-${item.cls}`,
+      "data-series": item.key,
+      fill: "none",
     });
+    if (!item.points.length) {
+      setAttrs(entry.path, {d: ""});
+      setAttrs(entry.circle, {r: 0});
+      continue;
+    }
+    const geometry = stepPath(item.points, {x, y, gapSeconds, clamp});
     if (geometry.d) {
-      svg.append(svgNode("path", {
+      setAttrs(entry.path, {
         d: geometry.d,
         fill: "none",
-        class: `control-chart-series control-series-${item.cls}`,
-        "data-series": item.key,
         "data-segments": geometry.segments,
-        "aria-label": `${item.label || item.key} gap-aware step trace of live samples`,
-      }));
+      });
     }
     if (item.points.length === 1) {
       const point = item.points[0];
-      svg.append(svgNode("circle", {
-        cx: x(point.time).toFixed(1), cy: clamp(y(point.value)).toFixed(1), r: 3,
-        class: `control-chart-point control-series-${item.cls}`,
-        "data-series": item.key,
-      }));
+      setAttrs(entry.circle, {
+        cx: x(point.time).toFixed(1),
+        cy: clamp(y(point.value)).toFixed(1),
+        r: 3,
+      });
+    } else {
+      setAttrs(entry.circle, {r: 0});
+    }
+  }
+  for (const [key, entry] of state.series) {
+    if (!activeKeys.has(key)) {
+      entry.path.remove();
+      entry.circle.remove();
+      state.series.delete(key);
     }
   }
 
   const visibleEvents = allEvents.filter(event =>
     event.at >= xMin && event.at <= xMax);
-  visibleEvents.forEach((event, index) => {
-    const eventX = x(event.at);
-    const marker = svgNode("line", {
-      x1: eventX, x2: eventX, y1: top, y2: plotBottom,
-      class: "control-chart-event history-command-event",
-      "data-event-type": event.eventType || "control_event",
-      "data-event-id": event.eventId || "",
-      "data-parameter-change": event.parameterChange ? "true" : "false",
-    });
-    marker.append(svgNode("title", {}, [
-      event.label || event.eventType || "verified parameter change",
-      event.summary || "",
-      event.at ? new Date(event.at).toISOString() : "",
-    ].filter(Boolean).join(" · ")));
-    svg.append(marker);
-    const labelX = Math.min(plotRight - 2, Math.max(left + 2, eventX + 3));
-    const anchor = eventX > left + plotWidth * 0.72 ? "end" : "start";
-    svg.append(svgNode("text", {
-      x: anchor === "end" ? Math.max(left + 2, eventX - 3) : labelX,
-      y: top + 10 + (index % 2) * 11,
-      "text-anchor": anchor,
-      class: "control-chart-event-label",
-      "data-event-id": event.eventId || "",
-    }, (event.label || event.eventType || "change").slice(0, 26)));
+  renderEvents(svg, state, visibleEvents, {
+    left, top, plotBottom, plotRight, plotWidth, x,
   });
 }

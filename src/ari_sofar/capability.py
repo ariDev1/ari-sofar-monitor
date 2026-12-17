@@ -116,7 +116,8 @@ def annotate_load_measurements(db, items):
         device_ph = ",".join("?" for _ in devices)
         for row in db.execute(
                 f"""SELECT cycle_id,device_id,block_id,raw_words_json,response_received_at
-                    FROM blocks WHERE name='load_mask' AND outcome='success'
+                    FROM blocks INDEXED BY blocks_cycle
+                    WHERE name='load_mask' AND outcome='success'
                     AND cycle_id IN ({cycle_ph}) AND device_id IN ({device_ph})
                     ORDER BY block_id""", (*cycles, *devices)):
             if row[3] is None:

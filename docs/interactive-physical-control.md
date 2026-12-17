@@ -428,6 +428,15 @@ functions.
   Self-use/baseline acquisition never reports an experimental breach, mandatory
   electrical/BMS/freshness protections remain separate and unchanged, and a
   baseline is recaptured only by explicit operator action, never automatically.
+- The control-state endpoint reads persisted/cached worker evidence only and
+  never triggers fresh acquisition; each request deduplicates per-device
+  evidence reads and uses the additive `auxiliary_blocks_control_latest`
+  index. Session-mutating commands serialise on a separate command lock while
+  the short session lock is held only for in-memory snapshot/mutation and is
+  not held across serial/gateway waits or DB evidence reads. The workspace
+  updates chart paths/axes and audit event rows in place and coalesces poll
+  renders, while preserving freshness, preflight, readback verification,
+  counters, session limits, restoration reserve and authorised write scope.
 - Authorization is a compact dialog opened from the workspace status strip when
   needed: explicit on-site, independent-shutdown-ready and explicit-write
   confirmations plus bounded command/session/validity limits call

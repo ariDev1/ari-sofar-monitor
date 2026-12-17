@@ -33,6 +33,18 @@ CREATE INDEX IF NOT EXISTS auxiliary_blocks_snapshot
 
 Query plans are asserted in `tests/test_v092_database_migration.py::test_query_plans_use_v9_indexes`. The migration itself does not drop, rewrite or replace existing indexes/columns/rows.
 
+### Additive post-v9 control-evidence index (startup, no version bump)
+
+The control workspace's persisted readback lookup (`read_persisted_control_evidence`) uses the same indexed best-effort pattern over the auxiliary tables. An additional idempotent index is applied at startup (and included in fresh schemas) without changing `schema_info.version` or rewriting evidence:
+
+```sql
+CREATE INDEX IF NOT EXISTS auxiliary_blocks_control_latest
+  ON auxiliary_blocks(parameter_id,outcome,decode_outcome,
+      response_received_at DESC,block_id DESC,snapshot_id);
+```
+
+`auxiliary_snapshots` already has the device-prefixed `auxiliary_device_history` index and a primary key on `snapshot_id`; `auxiliary_values` has the unique `block_id` index. Existing v9 databases receive the missing block composite index through the additive startup check when absent; existing rows and schema version stay unchanged.
+
 ### Avoided redundant indexes
 
 - No second measurement timestamp index was added: `measurements_history` already serves bounded time-range series and operating-state timeline queries; `measurements_latest` specifically serves identity-ordered latest lookup.

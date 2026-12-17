@@ -631,14 +631,16 @@ def _device_by_id(runtime, device_id: str):
     return device
 
 
-def _build_readiness(runtime, device) -> dict[str, Any]:
+def _build_readiness(runtime, device, *, evidence=None, frame=None) -> dict[str, Any]:
     config = getattr(runtime, "ems_config", None) or default_disabled_config()
     options = config.validation.validation_options()
     options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
-    adapter = ProductionMeasurementAdapter(runtime.queries)
-    frame = adapter.frame_for_device(device, now=iso_now(),
-                                     validation_options=options)
-    evidence = read_persisted_control_evidence(runtime.queries.path, device.id)
+    if frame is None:
+        adapter = ProductionMeasurementAdapter(runtime.queries)
+        frame = adapter.frame_for_device(device, now=iso_now(),
+                                         validation_options=options)
+    if evidence is None:
+        evidence = read_persisted_control_evidence(runtime.queries.path, device.id)
     ownership_status = ("monitoring_acquisition_active"
                         if getattr(runtime, "ownership", None) is not None
                         else "not_established")
@@ -671,13 +673,14 @@ def _build_readiness(runtime, device) -> dict[str, Any]:
     return payload
 
 
-def _live_payload(runtime, device) -> dict[str, Any]:
+def _live_payload(runtime, device, *, frame=None) -> dict[str, Any]:
     config = getattr(runtime, "ems_config", None) or default_disabled_config()
     options = config.validation.validation_options()
     options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
-    adapter = ProductionMeasurementAdapter(runtime.queries)
-    frame = adapter.frame_for_device(device, now=iso_now(),
-                                     validation_options=options)
+    if frame is None:
+        adapter = ProductionMeasurementAdapter(runtime.queries)
+        frame = adapter.frame_for_device(device, now=iso_now(),
+                                         validation_options=options)
     noise = 10.0
     if config is not None:
         phase_cfg = config.strategy_config("phase_aware_research")
@@ -1797,7 +1800,11 @@ class InteractiveControlManager:
                  physical_refresh_wait_s: float = DEFAULT_POST_WRITE_REFRESH_WAIT_S,
                  physical_apply_recovery_wait_s: float = DEFAULT_APPLY_RECOVERY_WAIT_S):
         self.runtime = runtime
+        # _lock only guards short in-memory session snapshots/mutations.
+        # _command_lock serializes session-mutating control operations; it is
+        # never used by GET /control, so serial/gateway waits cannot block it.
         self._lock = threading.RLock()
+        self._command_lock = threading.Lock()
         self._sessions: dict[str, dict[str, Any]] = {}
         self.physical_authorization_path = physical_authorization_path
         self.physical_authorization_template_path = None
@@ -1877,8 +1884,15 @@ class InteractiveControlManager:
         ac_records = _ac_records(evidence)
         ari_ac_records = _ac_records(ari_evidence)
         labor_ac_records = _ac_records(labor_evidence)
-        readiness = _build_readiness(self.runtime, device)
-        live = _live_payload(self.runtime, device)
+        config = getattr(self.runtime, "ems_config", None) or default_disabled_config()
+        options = config.validation.validation_options()
+        options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
+        adapter = ProductionMeasurementAdapter(self.runtime.queries)
+        frame = adapter.frame_for_device(device, now=iso_now(),
+                                         validation_options=options)
+        readiness = _build_readiness(self.runtime, device,
+                                     evidence=evidence, frame=frame)
+        live = _live_payload(self.runtime, device, frame=frame)
         restrictions = _restriction_entries(readiness)
         limits = _theme_limit_values(getattr(self.runtime, "ems_config", None))
         physical_authorization, physical_auth_error = self._physical_authorization_for(device)
@@ -2668,8 +2682,10 @@ class InteractiveControlManager:
             return {"request_status": "failure", "error_category": "invalid_request",
                     "error_message": "operator, experiment_id and note must be bounded text",
                     "state": self.state(device_id)}
-        with self._lock:
-            if device.id in self._sessions:
+        with self._command_lock:
+            with self._lock:
+                already_active = device.id in self._sessions
+            if already_active:
                 return {"request_status": "failure",
                         "error_category": "session_already_active",
                         "error_message": "An interactive control session is already active for this device",
@@ -2677,7 +2693,7 @@ class InteractiveControlManager:
             evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
             records = _actual_records(evidence)
             ac_records = _ac_records(evidence)
-            readiness = _build_readiness(self.runtime, device)
+            readiness = _build_readiness(self.runtime, device, evidence=evidence)
             live = _live_payload(self.runtime, device)
             original = {key: _actual_int(records.get(key)) for key in PARAMETER_BY_KEY}
             for key in AC_PROPOSAL_KEYS:
@@ -2918,9 +2934,11 @@ class InteractiveControlManager:
             session["research_energy_samples"] = []
             session["research_window_samples"] = []
             session["research_window_started_at"] = None
-            self._sessions[device.id] = session
             self._ensure_session_continuous_hold(device, session)
-        return {"request_status": "success", "session": self._session_public(session),
+            with self._lock:
+                self._sessions[device.id] = session
+                session_public = self._session_public(session)
+        return {"request_status": "success", "session": session_public,
                 "state": self.state(device_id)}
 
     def _require_session(self, device_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -2934,19 +2952,25 @@ class InteractiveControlManager:
         return device, session
 
     def propose(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        with self._lock:
-            try:
-                device, session = self._require_session(device_id)
-            except ValueError as exc:
+        with self._command_lock:
+            error = None
+            with self._lock:
+                try:
+                    device, session = self._require_session(device_id)
+                except ValueError as exc:
+                    error = exc
+            if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
-                        "error_message": str(exc), "state": self.state(device_id)}
+                        "error_message": str(error), "state": self.state(device_id)}
             values = body.get("values") if isinstance(body, Mapping) else None
             if not isinstance(values, Mapping) or not values:
                 return {"request_status": "failure", "error_category": "invalid_request",
                         "error_message": "values mapping is required",
                         "state": self.state(device_id)}
             limits = _theme_limit_values(getattr(self.runtime, "ems_config", None))
-            proposed = dict(session["proposed"])
+            with self._lock:
+                proposed = dict(session["proposed"])
+                original_snapshot = dict(session["original"])
             errors = []
             for key, raw_value in values.items():
                 spec = PARAMETER_BY_KEY.get(key)
@@ -2959,11 +2983,11 @@ class InteractiveControlManager:
                     continue
                 if ac_spec is not None:
                     if not ac_spec["proposal_editable"]:
-                        current = session["original"].get(key)
+                        current = original_snapshot.get(key)
                         if raw_value != current:
                             errors.append(f"{key} is read-only: {ac_spec['restriction']}")
                         continue
-                    original_value = session["original"].get(key)
+                    original_value = original_snapshot.get(key)
                     if original_value is None:
                         errors.append(
                             f"{key} has no verified original physical readback; "
@@ -2984,7 +3008,7 @@ class InteractiveControlManager:
                     proposed[key] = raw_value
                     continue
                 if not spec["proposal_editable"]:
-                    current = session["original"].get(key)
+                    current = original_snapshot.get(key)
                     if raw_value != current:
                         errors.append(f"{key} is read-only: {spec['restriction']}")
                     continue
@@ -3008,9 +3032,10 @@ class InteractiveControlManager:
                         "error_message": "; ".join(errors),
                         "errors": errors, "state": self.state(device_id)}
             changed = {key: value for key, value in proposed.items()
-                       if value != session["original"].get(key)}
-            session["proposed"] = proposed
-            session["last_review"] = None
+                       if value != original_snapshot.get(key)}
+            with self._lock:
+                session["proposed"] = proposed
+                session["last_review"] = None
             self._record_event(session, "interactive_control_proposal_updated", {
                 "changed_values": changed,
                 "proposed_values": proposed,
@@ -3394,19 +3419,26 @@ class InteractiveControlManager:
         return review
 
     def review(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        with self._lock:
-            try:
-                device, session = self._require_session(device_id)
-            except ValueError as exc:
+        with self._command_lock:
+            error = None
+            with self._lock:
+                try:
+                    device, session = self._require_session(device_id)
+                except ValueError as exc:
+                    error = exc
+            if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
-                        "error_message": str(exc), "state": self.state(device_id)}
-            readiness = _build_readiness(self.runtime, device)
+                        "error_message": str(error), "state": self.state(device_id)}
+            evidence = read_persisted_control_evidence(
+                self.runtime.queries.path, device.id)
+            readiness = _build_readiness(self.runtime, device, evidence=evidence)
             restrictions = _restriction_entries(readiness)
             physical_authorization, _ = self._physical_authorization_for(device)
             review = self._command_review(
                 device, session, restrictions,
                 physical_authorization=physical_authorization)
-            session["last_review"] = review
+            with self._lock:
+                session["last_review"] = review
             self._record_event(session, "interactive_control_command_reviewed", {
                 "review_id": review["review_id"],
                 "status": review["status"],
@@ -3736,17 +3768,20 @@ class InteractiveControlManager:
             PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
         }[register]
         outcome_category = apply_category if action == "apply" else "configuration_restoration"
-        current_verified = dict(session.get("current_verified") or session["original"])
+        with self._lock:
+            current_verified = dict(
+                session.get("current_verified") or session["original"])
+            original_snapshot = dict(session["original"])
         if is_schedule:
             current_value = {field: current_verified.get(field)
                              for field in PASSIVE_SCHEDULE_FIELDS}
             proposed_value = {field: (proposed_value or {}).get(field)
                               if isinstance(proposed_value, Mapping) else None
                               for field in PASSIVE_SCHEDULE_FIELDS}
-            original_value = {field: session["original"].get(field)
+            original_value = {field: original_snapshot.get(field)
                               for field in PASSIVE_SCHEDULE_FIELDS}
         else:
-            original_value = session["original"].get(parameter)
+            original_value = original_snapshot.get(parameter)
             current_value = current_verified.get(parameter)
         try:
             plan = build_physical_command_plan(
@@ -3865,20 +3900,22 @@ class InteractiveControlManager:
                 blockers=[{"code": "physical_authorization_scope_mismatch",
                            "detail": "Authorization register/value scope mismatch"}])
 
-        physical_state = session.setdefault("physical_execution", {
-            "authorization_id": authorization.authorization_id,
-            "started_at": requested_at,
-            "command_count": 0,
-        })
-        if physical_state.get("authorization_id") != authorization.authorization_id:
+        with self._lock:
+            physical_state = session.setdefault("physical_execution", {
+                "authorization_id": authorization.authorization_id,
+                "started_at": requested_at,
+                "command_count": 0,
+            })
+            bound_authorization_id = physical_state.get("authorization_id")
+            count = int(physical_state.get("command_count", 0))
+            started = parse_timestamp(physical_state.get("started_at"))
+        if bound_authorization_id != authorization.authorization_id:
             return refused(
                 "REFUSED_AUTHORIZATION_INVALID",
                 "physical_authorization_rejected",
                 "Active session is bound to a different physical authorization",
                 blockers=[{"code": "physical_authorization_session_mismatch",
                            "detail": "Request a new viewer session for a new authorization"}])
-        count = int(physical_state.get("command_count", 0))
-        started = parse_timestamp(physical_state.get("started_at"))
         now_dt = datetime.now(timezone.utc)
         elapsed = ((now_dt - started).total_seconds()
                    if started is not None else float("inf"))
@@ -4159,7 +4196,8 @@ class InteractiveControlManager:
             "physical_transmission": False,
             "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
         })
-        physical_state["command_count"] = count + 1
+        with self._lock:
+            physical_state["command_count"] = count + 1
         envelope = None
         error = None
         try:
@@ -4327,10 +4365,11 @@ class InteractiveControlManager:
                 updated_verified[field] = proposed_value[field]
         else:
             updated_verified[parameter] = proposed_value
-        session["current_verified"] = updated_verified
-        session["current_verified_at"] = iso_now()
-        session["research_window_started_at"] = iso_now()
-        session["research_window_samples"] = []
+        with self._lock:
+            session["current_verified"] = updated_verified
+            session["current_verified_at"] = iso_now()
+            session["research_window_started_at"] = iso_now()
+            session["research_window_samples"] = []
         outcome = {
             "request_status": "success",
             "error_category": None,
@@ -4435,12 +4474,16 @@ class InteractiveControlManager:
             store.close()
 
     def apply(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        with self._lock:
-            try:
-                device, session = self._require_session(device_id)
-            except ValueError as exc:
+        with self._command_lock:
+            error = None
+            with self._lock:
+                try:
+                    device, session = self._require_session(device_id)
+                except ValueError as exc:
+                    error = exc
+            if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
-                        "error_message": str(exc), "state": self.state(device_id)}
+                        "error_message": str(error), "state": self.state(device_id)}
             # If a valid physical authorization exists, acquire fresh control
             # telemetry before evaluating any readiness/preflight state.
             _auth_probe, _ = self._physical_authorization_for(device)
@@ -4448,20 +4491,22 @@ class InteractiveControlManager:
                 self._refresh_control_acquisition_for_device(
                     device, reason="command_request",
                     wait_s=self.physical_refresh_wait_s)
-            readiness = _build_readiness(self.runtime, device)
-            restrictions = _restriction_entries(readiness)
             evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
+            readiness = _build_readiness(self.runtime, device, evidence=evidence)
+            restrictions = _restriction_entries(readiness)
             records = _actual_records(evidence)
             ac_records = _ac_records(evidence)
             command_readiness = _command_readiness(
                 restrictions, session, records, ac_records)
-            review = session.get("last_review")
+            with self._lock:
+                review = session.get("last_review")
             if review is None or review.get("status") == "no_changes":
                 fallback_authorization, _ = self._physical_authorization_for(device)
                 review = self._command_review(
                     device, session, restrictions,
                     physical_authorization=fallback_authorization)
-                session["last_review"] = review
+                with self._lock:
+                    session["last_review"] = review
             applicable_codes = list(review.get("applicable_blocker_codes") or [])
             if not applicable_codes:
                 applicable_codes = [item["code"] for item in restrictions]
@@ -4476,8 +4521,11 @@ class InteractiveControlManager:
             }
             authorization, auth_error = self._physical_authorization_for(device)
             if authorization is not None or auth_error is not None:
-                current_verified = session.get("current_verified") or session["original"]
-                changes = exact_changes_summary(current_verified, session["proposed"])
+                with self._lock:
+                    current_verified = dict(
+                        session.get("current_verified") or session["original"])
+                    proposed_snapshot = dict(session["proposed"])
+                changes = exact_changes_summary(current_verified, proposed_snapshot)
                 if authorization is None:
                     outcome = {
                         "request_status": "failure",
@@ -4533,13 +4581,13 @@ class InteractiveControlManager:
                         register = PASSIVE_SCHEDULE_REGISTER_ADDRESS
                     if register == PASSIVE_SCHEDULE_REGISTER_ADDRESS:
                         proposed_payload = {
-                            field: session["proposed"].get(field)
+                            field: proposed_snapshot.get(field)
                             for field in PASSIVE_SCHEDULE_FIELDS}
                     elif register == OPERATING_MODE_REGISTER_ADDRESS:
-                        proposed_payload = session["proposed"].get(
+                        proposed_payload = proposed_snapshot.get(
                             "energy_storage_mode")
                     elif register == COMMAND_REGISTER_ADDRESS:
-                        proposed_payload = session["proposed"].get(
+                        proposed_payload = proposed_snapshot.get(
                             "unbalanced_support")
                     else:
                         proposed_payload = None
@@ -4555,7 +4603,8 @@ class InteractiveControlManager:
                         action="apply", changes=changes, review=review,
                         register_address=register,
                         recovery_wait_s=recovery_wait)
-                session["last_apply"] = outcome
+                with self._lock:
+                    session["last_apply"] = outcome
                 self._record_event(session, "interactive_control_apply_requested", {
                     "review_id": review.get("review_id"),
                     "status": outcome.get("status"),
@@ -4607,7 +4656,8 @@ class InteractiveControlManager:
                     "status": "NO_CHANGES",
                     "message": "No proposed parameter differs from the current verified configuration.",
                 })
-            session["last_apply"] = outcome
+            with self._lock:
+                session["last_apply"] = outcome
             self._record_event(session, "interactive_control_apply_requested", {
                 "review_id": review.get("review_id"),
                 "status": outcome["status"],
@@ -4669,12 +4719,16 @@ class InteractiveControlManager:
         return {**outcome, "state": self.state(device_id)}
 
     def restore(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        with self._lock:
-            try:
-                device, session = self._require_session(device_id)
-            except ValueError as exc:
+        with self._command_lock:
+            error = None
+            with self._lock:
+                try:
+                    device, session = self._require_session(device_id)
+                except ValueError as exc:
+                    error = exc
+            if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
-                        "error_message": str(exc), "state": self.state(device_id)}
+                        "error_message": str(error), "state": self.state(device_id)}
             # If a valid physical authorization exists, acquire fresh control
             # telemetry before evaluating any readiness/preflight state.
             _auth_probe, _ = self._physical_authorization_for(device)
@@ -4682,9 +4736,9 @@ class InteractiveControlManager:
                 self._refresh_control_acquisition_for_device(
                     device, reason="command_request",
                     wait_s=self.physical_refresh_wait_s)
-            readiness = _build_readiness(self.runtime, device)
-            restrictions = _restriction_entries(readiness)
             evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
+            readiness = _build_readiness(self.runtime, device, evidence=evidence)
+            restrictions = _restriction_entries(readiness)
             records = _actual_records(evidence)
             ac_records = _ac_records(evidence)
             command_readiness = _command_readiness(
@@ -4697,11 +4751,13 @@ class InteractiveControlManager:
             restoration_set = set(restoration_codes)
             restoration_blockers = [item for item in restrictions
                                     if item["code"] in restoration_set]
-            plan = session.get("restoration_plan")
+            with self._lock:
+                plan = session.get("restoration_plan")
+                snapshot_error = session.get("snapshot_error")
             if plan is None:
                 plan = {
                     "status": "not_prepared",
-                    "reason": session.get("snapshot_error") or "original snapshot incomplete",
+                    "reason": snapshot_error or "original snapshot incomplete",
                     "physical_transmission": False,
                     "executable": False,
                     "order_physically_unverified": True,
@@ -4734,11 +4790,14 @@ class InteractiveControlManager:
                         "display_label": "Physical command refused",
                         "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
                     })
-                    session["last_restore"] = outcome
+                    with self._lock:
+                        session["last_restore"] = outcome
                     return {**outcome, "state": self.state(device_id)}
 
-                original = session["original"]
-                current_verified = dict(session.get("current_verified") or original)
+                with self._lock:
+                    original = dict(session["original"])
+                    current_verified = dict(
+                        session.get("current_verified") or original)
                 recovery_wait_s = DEFAULT_RESTORE_RECOVERY_WAIT_S
                 if isinstance(body, Mapping) and "recovery_wait_s" in body:
                     try:
@@ -4834,7 +4893,8 @@ class InteractiveControlManager:
                         "message": "Current verified configuration already equals captured original.",
                         "no_automatic_retry": True,
                     }
-                    session["last_restore"] = outcome
+                    with self._lock:
+                        session["last_restore"] = outcome
                     self._record_event(session, "interactive_control_restore_requested", {
                         "status": outcome["status"],
                         "executed": False,
@@ -4872,7 +4932,8 @@ class InteractiveControlManager:
                         "message": "No restoration write was transmitted.",
                         "no_automatic_retry": True,
                     }
-                    session["last_restore"] = outcome
+                    with self._lock:
+                        session["last_restore"] = outcome
                     self._record_event(session, "interactive_control_restore_requested", {
                         "status": outcome["status"],
                         "executed": False,
@@ -4938,14 +4999,17 @@ class InteractiveControlManager:
                         outcome["completed_steps"] = completed_steps
                         outcome["partial_restore"] = bool(completed_steps)
                         outcome["restoration_verified"] = False
-                        outcome["current_verified_values"] = dict(
-                            session.get("current_verified") or original)
-                        session["last_restore"] = outcome
+                        with self._lock:
+                            outcome["current_verified_values"] = dict(
+                                session.get("current_verified") or original)
+                            session["last_restore"] = outcome
+                            snapshot_integrity_sha256 = session.get(
+                                "snapshot_integrity_sha256")
                         self._record_event(session, "interactive_control_restore_requested", {
                             "status": outcome.get("status"),
                             "executed": bool(outcome.get("executed")),
                             "error_category": outcome.get("error_category"),
-                            "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
+                            "snapshot_integrity_sha256": snapshot_integrity_sha256,
                             "command_category": "configuration_restoration",
                             "blocker_codes": [item.get("code") for item in
                                               outcome.get("blockers") or []
@@ -4964,14 +5028,15 @@ class InteractiveControlManager:
                         return {**outcome, "state": self.state(device_id)}
                     # Update current verified state for completed restoration step,
                     # including ALREADY_ORIGINAL_NO_WRITE where device already matches.
-                    updated = dict(session.get("current_verified") or original)
-                    if step["kind"] == "passive_schedule":
-                        for field in PASSIVE_SCHEDULE_FIELDS:
-                            updated[field] = step["proposed_value"][field]
-                    else:
-                        updated[step["parameter"]] = step["proposed_value"]
-                    session["current_verified"] = updated
-                    session["current_verified_at"] = iso_now()
+                    with self._lock:
+                        updated = dict(session.get("current_verified") or original)
+                        if step["kind"] == "passive_schedule":
+                            for field in PASSIVE_SCHEDULE_FIELDS:
+                                updated[field] = step["proposed_value"][field]
+                        else:
+                            updated[step["parameter"]] = step["proposed_value"]
+                        session["current_verified"] = updated
+                        session["current_verified_at"] = iso_now()
                     completed_steps.append({
                         "kind": step["kind"],
                         "register_address": register,
@@ -4990,8 +5055,11 @@ class InteractiveControlManager:
                 outcome["partial_restore"] = False
                 outcome["restoration_verified"] = True
                 outcome["restored_original_values"] = dict(original)
-                outcome["current_verified_values"] = dict(
-                    session.get("current_verified") or original)
+                with self._lock:
+                    outcome["current_verified_values"] = dict(
+                        session.get("current_verified") or original)
+                    snapshot_integrity_sha256 = session.get(
+                        "snapshot_integrity_sha256")
                 outcome["recovery_wait_s"] = recovery_wait_s
                 outcome["physical_transmission"] = any(
                     bool(item.get("physical_transmission")) for item in step_outcomes)
@@ -5006,12 +5074,13 @@ class InteractiveControlManager:
                     f"Ordered restoration sequence verified ({len(step_outcomes)} step(s)): "
                     "original scheduling block and operating mode restored with exact "
                     "readback verification.")
-                session["last_restore"] = outcome
+                with self._lock:
+                    session["last_restore"] = outcome
                 self._record_event(session, "interactive_control_restore_requested", {
                     "status": outcome.get("status"),
                     "executed": bool(outcome.get("executed")),
                     "error_category": outcome.get("error_category"),
-                    "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
+                    "snapshot_integrity_sha256": snapshot_integrity_sha256,
                     "command_category": "configuration_restoration",
                     "blocker_codes": [],
                     "step_statuses": [
@@ -5044,14 +5113,17 @@ class InteractiveControlManager:
                             "no physical write was transmitted. Exact command-specific "
                             "restoration blockers are listed."),
             }
-            session["last_restore"] = result
+            with self._lock:
+                session["last_restore"] = result
+                snapshot_integrity_sha256 = session.get("snapshot_integrity_sha256")
+                ac_snapshot_sha256 = session.get(
+                    "ac_power_regulation_snapshot_sha256")
             self._record_event(session, "interactive_control_restore_requested", {
                 "status": result["status"],
                 "executed": False,
                 "physical_transmission": False,
-                "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
-                "ac_power_regulation_snapshot_sha256": session.get(
-                    "ac_power_regulation_snapshot_sha256"),
+                "snapshot_integrity_sha256": snapshot_integrity_sha256,
+                "ac_power_regulation_snapshot_sha256": ac_snapshot_sha256,
                 "command_category": "configuration_restoration",
                 "command_readiness": command_readiness,
                 "blocker_codes": restoration_codes,
@@ -5065,13 +5137,17 @@ class InteractiveControlManager:
                                  body: Mapping[str, Any] | None = None
                                  ) -> dict[str, Any]:
         """Update bounded experimental grid-import criteria inside a session."""
-        with self._lock:
-            try:
-                device, session = self._require_session(device_id)
-            except ValueError as exc:
+        with self._command_lock:
+            error = None
+            with self._lock:
+                try:
+                    device, session = self._require_session(device_id)
+                except ValueError as exc:
+                    error = exc
+            if error is not None:
                 return {"request_status": "failure",
                         "error_category": "session_or_control_error",
-                        "error_message": str(exc), "state": self.state(device_id)}
+                        "error_message": str(error), "state": self.state(device_id)}
             body = body if isinstance(body, Mapping) else {}
             allowed = set(RESEARCH_GRID_IMPORT_CRITERIA) | {"recapture_baseline", "note"}
             unknown = sorted(set(body) - allowed)
@@ -5080,8 +5156,9 @@ class InteractiveControlManager:
                         "error_message": "Unknown research criterion field(s): " +
                                          ", ".join(unknown),
                         "state": self.state(device_id)}
-            envelope = _ensure_research_envelope(session)
-            before = dict(envelope)
+            with self._lock:
+                envelope = _ensure_research_envelope(session)
+                before = dict(envelope)
             updates = {}
             for name, spec in RESEARCH_GRID_IMPORT_CRITERIA.items():
                 if name not in body:
@@ -5121,11 +5198,14 @@ class InteractiveControlManager:
                 updates["baseline_phase_import_w"] = [
                     round(max(0.0, value), 3) for value in phases]
                 updates["baseline_captured_at"] = iso_now()
-            envelope.update(updates)
-            envelope["enabled"] = True
+            with self._lock:
+                envelope.update(updates)
+                envelope["enabled"] = True
+                after_snapshot = {key: envelope.get(key) for key in envelope}
+                before_snapshot = {key: before.get(key) for key in envelope}
             self._record_event(session, "interactive_control_research_envelope_updated", {
-                "before": {key: before.get(key) for key in envelope},
-                "after": {key: envelope.get(key) for key in envelope},
+                "before": before_snapshot,
+                "after": after_snapshot,
                 "updates": updates,
                 "summary": "Experimental grid-import criteria updated inside session envelope",
                 "display_label": "Research criteria updated",
@@ -5369,14 +5449,22 @@ class InteractiveControlManager:
 
     def end_session(self, device_id: str,
                     body: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        with self._lock:
+        with self._command_lock:
             device = self._device(device_id)
-            session = self._sessions.get(device.id)
+            session = None
+            with self._lock:
+                session = self._sessions.get(device.id)
+                if session is not None:
+                    differences = self._restoration_differences(session)
+                    if not differences:
+                        self._sessions.pop(device.id, None)
+                        session["status"] = "ended"
+                else:
+                    differences = None
             if session is None:
                 return {"request_status": "failure", "error_category": "session_not_active",
                         "error_message": "No active interactive control session",
                         "state": self.state(device_id)}
-            differences = self._restoration_differences(session)
             if differences:
                 return {
                     "request_status": "failure",
@@ -5387,8 +5475,6 @@ class InteractiveControlManager:
                     "differences": differences,
                     "state": self.state(device_id),
                 }
-            self._sessions.pop(device.id, None)
-            session["status"] = "ended"
             generation = session.get("continuous_hold_generation")
             control = (getattr(self.runtime, "controls", {}) or {}).get(device.id)
             if control is not None and hasattr(control, "stop_control_hold"):
@@ -5403,23 +5489,27 @@ class InteractiveControlManager:
                             "physical_transmission": False,
                         })
                 except Exception as exc:
-                    session["continuous_hold_stop_error"] = (
-                        f"{type(exc).__name__}: {exc}")
+                    with self._lock:
+                        session["continuous_hold_stop_error"] = (
+                            f"{type(exc).__name__}: {exc}")
             self._record_event(session, "interactive_control_session_ended", {
                 "status": "ended",
                 "summary": "Interactive control session ended; no physical command transmitted",
                 "display_label": "Session ended",
                 "physical_transmission": False,
             })
-            if session.get("audit_session_id"):
+            audit_session_id = session.get("audit_session_id")
+            if audit_session_id:
                 store = self._open_audit()
                 try:
-                    store.finish_session(session["audit_session_id"],
+                    store.finish_session(audit_session_id,
                                          status="ended_preparation_only")
                 finally:
                     store.close()
-            result = {"request_status": "success", "session": self._session_public(session),
-                      "physical_transmission": False}
+            with self._lock:
+                result = {"request_status": "success",
+                          "session": self._session_public(session),
+                          "physical_transmission": False}
             if isinstance(body, Mapping) and body.get("revoke_authorization") is True:
                 path = authorization_path(self.physical_authorization_path)
                 try:

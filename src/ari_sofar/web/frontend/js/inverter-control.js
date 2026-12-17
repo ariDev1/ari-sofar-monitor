@@ -68,6 +68,7 @@ const state = {
   authDialogDismissed: false,
   samples: [],
   lastSampleKey: null,
+  eventSignature: null,
   timers: {refresh: null},
   inFlight: false,
   controller: null,
@@ -76,6 +77,20 @@ const state = {
   parameterRows: new Map(),
   acRows: new Map(),
 };
+
+let renderFrame = null;
+let renderQueued = false;
+
+function queueRender() {
+  renderQueued = true;
+  if (renderFrame !== null) return;
+  renderFrame = requestAnimationFrame(() => {
+    renderFrame = null;
+    if (!renderQueued) return;
+    renderQueued = false;
+    render();
+  });
+}
 
 function el(tag, attrs = {}, text = null) {
   const node = document.createElement(tag);
@@ -521,6 +536,9 @@ function mountSkeleton() {
     input.addEventListener("input", () => updateAuthorizationButtons());
     input.addEventListener("change", () => updateAuthorizationButtons());
   }
+  advanced.addEventListener("toggle", () => {
+    if (advanced.open) render();
+  });
   criteriaSave.addEventListener("click", () => saveResearchEnvelope(false));
   baselineRecapture.addEventListener("click", () => saveResearchEnvelope(true));
   for (const input of Object.values(criteriaInputs)) {
@@ -544,6 +562,7 @@ function resetWorkspaceForDevice(deviceId) {
   state.authDialogDismissed = false;
   state.samples = [];
   state.lastSampleKey = null;
+  state.eventSignature = null;
   // Live metric nodes and advanced table row maps are populated once by
   // mountSkeleton() and updated in place; never clear them on device switches.
 }
@@ -1011,31 +1030,40 @@ function renderAdvanced(payload, manual, session) {
   } else {
     sameText(e.gridEvaluation, criteria.note || "No active criteria evaluation.");
   }
-  // Audit events
-  e.eventBody.replaceChildren();
+  // Audit events: rebuild rows only when the underlying event list changed.
   const events = payload.recent_events || [];
-  if (!events.length) {
-    const row = el("tr");
-    const cell = el("td", {colspan: "5"}, "No recorded control events yet.");
-    row.append(cell);
-    e.eventBody.append(row);
-  } else {
-    for (const event of events.slice(0, 40)) {
+  const eventSignature = events.slice(0, 40).map(event => [
+    event.event_id || event.created_at || "", event.event_type || "",
+    event.label || event.display_label || "",
+    event.physical_transmission === true ? "1" : "0",
+  ].join(":")).join("|");
+  if (eventSignature !== state.eventSignature) {
+    e.eventBody.replaceChildren();
+    if (!events.length) {
       const row = el("tr");
-      row.append(
-        el("td", {}, event.created_at || "—"),
-        el("td", {}, event.event_type || "—"),
-        el("td", {}, event.label || event.display_label || "—"),
-        el("td", {}, event.physical_transmission === true ? "true" : "false"),
-        el("td", {}, JSON.stringify(event.payload || {})),
-      );
+      const cell = el("td", {colspan: "5"}, "No recorded control events yet.");
+      row.append(cell);
       e.eventBody.append(row);
+    } else {
+      for (const event of events.slice(0, 40)) {
+        const row = el("tr");
+        row.append(
+          el("td", {}, event.created_at || "—"),
+          el("td", {}, event.event_type || "—"),
+          el("td", {}, event.label || event.display_label || "—"),
+          el("td", {}, event.physical_transmission === true ? "true" : "false"),
+          el("td", {}, JSON.stringify(event.payload || {})),
+        );
+        e.eventBody.append(row);
+      }
     }
+    state.eventSignature = eventSignature;
   }
 }
 
 function render() {
   if (!state.mounted) return;
+  renderQueued = false;
   const e = state.elements;
   const payload = currentPayload();
   if (!payload) {
@@ -1077,12 +1105,12 @@ async function refresh() {
     state.control = data;
     state.controlDeviceId = deviceId;
     state.error = false;
-    render();
+    queueRender();
   } catch (error) {
     if (error?.name === "AbortError" || generation !== state.generation ||
         deviceId !== state.deviceId) return;
     state.error = true;
-    render();
+    queueRender();
   } finally {
     if (state.controller === controller) {
       state.inFlight = false;
@@ -1301,6 +1329,7 @@ async function restoreAndFinish() {
     state.modeDraft = null;
     state.samples = [];
     state.lastSampleKey = null;
+    state.eventSignature = null;
     state.authFormInitialized = false;
     state.authDialogOpen = false;
     state.authDialogDismissed = false;

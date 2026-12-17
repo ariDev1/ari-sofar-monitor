@@ -114,6 +114,39 @@ def test_fresh_database_is_schema_v9_with_all_required_indexes(tmp_path):
         reopened.close()
 
 
+def test_additive_control_evidence_index_restored_without_version_bump(tmp_path):
+    path = tmp_path / "additive-index.sqlite"
+    store = Store(path)
+    store.begin_cycle("c1", DEVICE.id, "2026-01-01T00:00:00+00:00",
+                      "cat", "1", "dec")
+    store.finish_cycle("c1", "2026-01-01T00:00:01+00:00")
+    store.close()
+    with sqlite3.connect(path) as db:
+        db.execute("DROP INDEX IF EXISTS auxiliary_blocks_control_latest")
+        db.commit()
+        assert db.execute(
+            "SELECT version FROM schema_info").fetchone()[0] == 9
+    reopened = Store(path)
+    try:
+        with sqlite3.connect(path) as db:
+            assert db.execute(
+                "SELECT version FROM schema_info").fetchone()[0] == 9
+            assert "auxiliary_blocks_control_latest" in _index_names(path)
+            assert db.execute(
+                "SELECT cycle_id FROM cycles").fetchall() == [("c1",)]
+            plan = " ".join(str(row[3]) for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT v.value_json FROM auxiliary_snapshots s "
+                "JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id "
+                "JOIN auxiliary_values v ON v.block_id=b.block_id "
+                "WHERE s.device_id=? AND b.parameter_id=? "
+                "AND b.outcome='success' AND b.decode_outcome='success' "
+                "ORDER BY b.response_received_at DESC,b.block_id DESC LIMIT 1",
+                (DEVICE.id, "energy_storage_mode")))
+            assert "auxiliary_blocks_control_latest" in plan
+    finally:
+        reopened.close()
+
+
 def test_schema_v8_empty_and_populated_migrate_with_evidence_preservation(
         tmp_path):
     for populated in (False, True):
