@@ -417,6 +417,217 @@ AC_REGULATION_SETTINGS = (
             "in Passive/Peak Shaving are unverified; no physical execution."),
     },
     {
+        "key": "power_control_flags",
+        "label": "Remote power-control enable flags",
+        "register": "0x1105/1", "address": 0x1105, "width": 1,
+        "data_type": "U16", "scale": 1, "unit": "bitmask",
+        "documented_range": {"min": 0, "max": 65535},
+        "documented_meaning": (
+            "Power_Control flags in the Remote Control block. Common 2021/V1.22 "
+            "bits: bit0 active-power enable, bit1 reactive enable, bit2 reactive "
+            "mode (0 Q setpoint / 1 PF setpoint). V1.22 adds bits 3-4 SVG enable/"
+            "mode and bit5 SVG PF compensation, bit8 night operation; V1.41/V1.43 "
+            "rename the block Power Scheduling. Older V1.17/V1.22/2023 documents "
+            "mark the block volatile for frequent real-time writes; V1.41/V1.43 "
+            "do not repeat that wording. Unknown bits are preserved as raw."),
+        "evidence_source": (
+            "SOFAR G3 V1.22 sheet 3 row 611 Power_Control; 2021 PDF 0x1105; "
+            "V1.41/V1.43 [Power Scheduling] Enable; V1.43 0x1105/4 example"),
+        "firmware_applicability": (
+            "Remote1 mask supports 0x1105 and persisted FC03 reads are present "
+            "on ARI V120005/01.36 and Labor V112351/01.08; actual behavior under "
+            "nonzero flags, version-dependent bits and write acceptance are "
+            "unverified locally"),
+        "mask_name": "remote1_mask", "mask_address": 0x1100,
+        "evidence_key": "power_control_flags",
+        "access": ("RW/RWV documented in manufacturer protocol; FC03 read-only "
+                   "research evidence in this viewer; no write enabled"),
+        "proposal_editable": False, "proposal_kind": "readonly",
+        "restriction": (
+            "Read-only research inventory: highest-priority candidate for a "
+            "separately authorized future commissioning test. Firmware-dependent "
+            "bits 3-5/8, grouping with setpoints, interaction with Self-use/"
+            "Passive/feed-in/PCC purchase controls and restoration ordering are "
+            "unverified. No physical write is enabled by this viewer."),
+    },
+    {
+        "key": "active_export_limit",
+        "label": "Active power output (export) limit",
+        "register": "0x1106/1", "address": 0x1106, "width": 1,
+        "data_type": "U16", "scale": 0.1, "unit": "%",
+        "documented_range": {"min": 0, "max": 1000},
+        "documented_meaning": (
+            "Percentage of maximum active power output under remote power "
+            "control (0..1000 = 0.0..100.0 % in 2021/V1.22/V1.41; V1.43 extends "
+            "the documented range to 0..1100 = 0.0..110.0 %). It is an aggregate "
+            "inverter output percentage, not a direct PCC-W target or battery "
+            "charge command; effective only under 0x1105 active-control flags "
+            "according to manufacturer/V1.17 semantics."),
+        "evidence_source": (
+            "SOFAR G3 V1.22 sheet 3 row 612 Active_Power_Export_Limit; 2021 PDF "
+            "0x1106; V1.41/V1.43 [Power Scheduling] Output active power percentage"),
+        "firmware_applicability": (
+            "Mask-supported and persisted FC03 reads exist on both devices; "
+            "nonzero-flag behavior, interaction with Self-use/Passive/feed-in "
+            "limits and V120005 write acceptance unverified"),
+        "mask_name": "remote1_mask", "mask_address": 0x1100,
+        "evidence_key": "active_export_limit",
+        "access": ("RW/RWV documented; FC03 read-only research evidence in this "
+                   "viewer; no write enabled"),
+        "proposal_editable": False, "proposal_kind": "integer",
+        "restriction": (
+            "Read-only research inventory: aggregate percentage output limit, "
+            "not an independent per-phase or battery-charge target. Paired "
+            "0x1105/0x1106 block-write examples exist, but V1.43 range differs "
+            "and exact grouping/priority/restoration must be established before "
+            "any separately authorized physical write."),
+    },
+    {
+        "key": "active_import_limit",
+        "label": "Active power input (import) limit",
+        "register": "0x1107/1", "address": 0x1107, "width": 1,
+        "data_type": "U16", "scale": 0.1, "unit": "%",
+        "documented_range": {"min": 0, "max": 1000},
+        "documented_meaning": (
+            "Percentage of maximum active power input under remote power control "
+            "(0..1000 = 0.0..100.0 %). Aggregate input percentage, not direct W "
+            "PCC purchase control or battery target; effective only under 0x1105 "
+            "active-control flags according to manufacturer semantics."),
+        "evidence_source": (
+            "SOFAR G3 V1.22 sheet 3 row 613 Active_Power_Import_Limit; 2021 PDF "
+            "0x1107; V1.41/V1.43 [Power Scheduling] Input active power percentage"),
+        "firmware_applicability": (
+            "Mask-supported and persisted FC03 reads exist on both devices; "
+            "nonzero-flag behavior and V120005 write applicability unverified"),
+        "mask_name": "remote1_mask", "mask_address": 0x1100,
+        "evidence_key": "active_import_limit",
+        "access": ("RW/RWV documented; FC03 read-only research evidence in this "
+                   "viewer; no write enabled"),
+        "proposal_editable": False, "proposal_kind": "integer",
+        "restriction": (
+            "Read-only research inventory: aggregate percentage input limit, not "
+            "per-phase or battery authority. Write grouping, priority versus "
+            "Self-use/Passive/PCC purchase control and exact original-word "
+            "restoration remain unverified; no physical write enabled."),
+    },
+    {
+        "key": "reactive_power_setpoint",
+        "label": "Reactive power target",
+        "register": "0x1108/1", "address": 0x1108, "width": 1,
+        "data_type": "I16", "scale": 0.1, "unit": "%",
+        "documented_range": {"min": -1000, "max": 1000},
+        "documented_meaning": (
+            "Reactive power percentage target -1000..1000 (-100.0..100.0 %); "
+            "2021 PDF/V1.22 define positive at the inverter end as leading and "
+            "negative as lagging; model-dependent limit unresolved. Requires "
+            "0x1105 bit1 reactive enable with bit2 clear for Q setpoint mode "
+            "(bit2 set selects PF target 0x1109 instead)."),
+        "evidence_source": (
+            "SOFAR G3 V1.22 sheet 3 row 614 Reactive_Power_Setting; 2021 PDF "
+            "0x1108 (sign convention); V1.41/V1.43 [Power Scheduling] Reactive "
+            "power percentage"),
+        "firmware_applicability": (
+            "Mask-supported and persisted FC03 reads exist on both devices; "
+            "signed semantics, model limits, nonzero-flag electrical effect and "
+            "V120005 write applicability unverified"),
+        "mask_name": "remote1_mask", "mask_address": 0x1100,
+        "evidence_key": "reactive_power_setpoint",
+        "access": ("RW/RWV documented; FC03 read-only research evidence in this "
+                   "viewer; no write enabled"),
+        "proposal_editable": False, "proposal_kind": "integer",
+        "restriction": (
+            "Read-only research inventory; highest-priority candidate for a "
+            "future separately authorized reactive-control test. Aggregate "
+            "inverter reactive target, not per-phase active power or battery "
+            "charge; sign/effect on delta-capacitor LOAD and grid import must be "
+            "measured, and exact original words/flags restored. No physical write "
+            "enabled."),
+    },
+    {
+        "key": "power_factor_setpoint",
+        "label": "Power factor target",
+        "register": "0x1109/1", "address": 0x1109, "width": 1,
+        "data_type": "I16", "scale": 0.01, "unit": "p.u.",
+        "documented_range": {"min": -100, "max": 100},
+        "documented_meaning": (
+            "Power factor target -100..100 (-1.00..1.00 p.u.); 2021 PDF/V1.22 "
+            "positive leading / negative lagging at inverter end; model-dependent "
+            "minimum unresolved. Requires 0x1105 bit1 and bit2 set; mutually "
+            "exclusive with the 0x1108 reactive-Q target."),
+        "evidence_source": (
+            "SOFAR G3 V1.22 sheet 3 row 615 Power_Factor_Setting; 2021 PDF "
+            "0x1109; V1.41/V1.43 [Power Scheduling] Power factor target"),
+        "firmware_applicability": (
+            "Mask-supported and persisted FC03 reads exist on both devices; "
+            "nonzero-flag behavior, model limits, sign and write applicability "
+            "unverified"),
+        "mask_name": "remote1_mask", "mask_address": 0x1100,
+        "evidence_key": "power_factor_setpoint",
+        "access": ("RW/RWV documented; FC03 read-only research evidence in this "
+                   "viewer; no write enabled"),
+        "proposal_editable": False, "proposal_kind": "integer",
+        "restriction": (
+            "Read-only research inventory: aggregate PF target mutually exclusive "
+            "with Q target; requires bit1+bit2 flag grouping and exact "
+            "original PF/flags restoration. No physical write enabled."),
+    },
+    {
+        "key": "active_power_limit_speed",
+        "label": "Active power limit change rate",
+        "register": "0x110A/1", "address": 0x110A, "width": 1,
+        "data_type": "U16", "scale": 1, "unit": "%",
+        "documented_range": {"min": 1, "max": 65535},
+        "documented_meaning": (
+            "Active power limit change rate. 2021/V1.22: U16 x1 % [1..65535] "
+            "tied to remote active-power control. V1.43 documents [Power "
+            "Scheduling] Active power ramp rate with raw range [0..65535] and "
+            "unit 1Pn/min; the revision unit conflict is preserved and no "
+            "editable setpoint is exposed."),
+        "evidence_source": (
+            "SOFAR G3 V1.22 sheet 3 row 616 Active_Power_Limit_Speed; 2021 PDF "
+            "0x110A; V1.41/V1.43 [Power Scheduling] Active power ramp rate"),
+        "firmware_applicability": (
+            "Mask-supported on both devices; earlier readback verified [100], "
+            "but current production evidence lacks the row and V120005 scale/unit "
+            "and write applicability are unresolved"),
+        "mask_name": "remote1_mask", "mask_address": 0x1100,
+        "evidence_key": "active_power_limit_speed",
+        "access": ("RW/RWV documented; read-only/unavailable in this viewer; no "
+                   "write enabled"),
+        "proposal_editable": False, "proposal_kind": "integer",
+        "restriction": (
+            "Read-only research inventory: V1.22 percent-rate versus V1.43 Pn/min "
+            "unit conflict and missing current persisted readback prevent an "
+            "editable proposal. Preserve/restore exact original words if later "
+            "commissioned."),
+    },
+    {
+        "key": "reactive_power_response_time",
+        "label": "Reactive power response time",
+        "register": "0x110B/1", "address": 0x110B, "width": 1,
+        "data_type": "U16", "scale": 0.1, "unit": "s",
+        "documented_range": {"min": 0, "max": 65535},
+        "documented_meaning": (
+            "Reactive power response time U16 x0.1 s [0..6553.5 s], tied to "
+            "remote reactive/PF control flags."),
+        "evidence_source": (
+            "SOFAR G3 V1.22 sheet 3 row 617 Reactive_Power_Response_Time; 2021 PDF "
+            "0x110B; V1.41/V1.43 [Power Scheduling] Reactive power response time"),
+        "firmware_applicability": (
+            "Mask-supported on both devices; earlier readback verified [1] "
+            "(0.1 s), but current production evidence lacks the row and V120005 "
+            "write applicability is unresolved"),
+        "mask_name": "remote1_mask", "mask_address": 0x1100,
+        "evidence_key": "reactive_power_response_time",
+        "access": ("RW/RWV documented; read-only/unavailable in this viewer; no "
+                   "write enabled"),
+        "proposal_editable": False, "proposal_kind": "integer",
+        "restriction": (
+            "Read-only research inventory: requires fresh readback and separate "
+            "explicit commissioning; preserve/restore exact original words and "
+            "verify interaction with reactive/PF flags before any write."),
+    },
+    {
         "key": "pcc_purchase_control_enable",
         "label": "PCC Purchase Control enable",
         "register": "0x106A/1", "address": 0x106A, "width": 1,

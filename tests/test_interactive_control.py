@@ -376,6 +376,38 @@ def test_interactive_control_workflow_is_restricted_and_audited(tmp_path):
 
 def test_ac_power_regulation_readbacks_and_command_specific_readiness(tmp_path):
     app, home, lab, production = _service(tmp_path)
+    now = datetime.now(timezone.utc)
+    store = Store(production)
+    try:
+        def research_value(parameter_id, address, raw_words, decoded, unit,
+                           scale, data_type):
+            return {"fields": {parameter_id: {
+                "parameter_id": parameter_id, "address": address,
+                "raw_words": raw_words, "decoded_candidate": decoded,
+                "unit": unit, "scale": scale, "data_type": data_type,
+                "semantic_status": "documented_unverified"}}}
+        _add_aux(store, home.id, now, "targeted_regulation_research", [
+            ("active_export_limit", 0x1106, 1, (1000,),
+             research_value("active_export_limit", 0x1106, [1000], 100.0,
+                            "%", 0.1, "U16"), "success"),
+            ("active_import_limit", 0x1107, 1, (1000,),
+             research_value("active_import_limit", 0x1107, [1000], 100.0,
+                            "%", 0.1, "U16"), "success"),
+            ("reactive_power_setpoint", 0x1108, 1, (0,),
+             research_value("reactive_power_setpoint", 0x1108, [0], 0.0,
+                            "%", 0.1, "I16"), "success"),
+            ("power_factor_setpoint", 0x1109, 1, (100,),
+             research_value("power_factor_setpoint", 0x1109, [100], 1.0,
+                            "p.u.", 0.01, "I16"), "success"),
+            ("active_power_limit_speed", 0x110A, 1, (100,),
+             research_value("active_power_limit_speed", 0x110A, [100], 100,
+                            "%", 1, "U16"), "success"),
+            ("reactive_power_response_time", 0x110B, 1, (1,),
+             research_value("reactive_power_response_time", 0x110B, [1], 0.1,
+                            "s", 0.1, "U16"), "success"),
+        ])
+    finally:
+        store.close()
 
     async def run():
         client = TestClient(TestServer(app))
@@ -388,7 +420,22 @@ def test_ac_power_regulation_readbacks_and_command_specific_readiness(tmp_path):
             assert [choice["value"] for choice in modes["choices"]] == [0, 3, 4]
             assert "Peak Shaving" in " ".join(choice["label"] for choice in modes["choices"])
             ac = {item["key"]: item for item in state["ac_power_regulation"]}
-            assert len(ac) == 11
+            assert len(ac) == 18
+            for key, expected in (
+                    ("power_control_flags", 0),
+                    ("active_export_limit", 100.0),
+                    ("active_import_limit", 100.0),
+                    ("reactive_power_setpoint", 0.0),
+                    ("power_factor_setpoint", 1.0),
+                    ("active_power_limit_speed", 100),
+                    ("reactive_power_response_time", 0.1)):
+                assert ac[key]["read_only"] is True
+                assert ac[key]["proposal_editable"] is False
+                assert ac[key]["command_availability"]["physical_executable"] is False
+                assert ac[key]["ari_actual_physical_value"] == expected
+            assert ac["power_control_flags"]["capability_mask"]["supported"] is True
+            assert "no physical write enabled" in ac[
+                "reactive_power_setpoint"]["restriction"].lower()
             for key in ("feed_in_limitation_mode", "feed_in_power_limit_w",
                         "unbalanced_support"):
                 assert ac[key]["proposal_editable"] is True

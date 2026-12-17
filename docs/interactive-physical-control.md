@@ -155,6 +155,19 @@ for manual V13.2 findings, actual ARI/Labor register comparison, command-specifi
 readiness matrix and ranked experiments. Physical execution remains unavailable
 for every category; no allowlist or gateway change was made for this update.
 
+The compact AC Power Regulation evidence table also exposes the seven
+highest-priority remote power-scheduling candidates as **read-only research
+inventory**: `0x1105` enable flags, `0x1106` active output percentage limit,
+`0x1107` active input percentage limit, `0x1108` reactive-Q target, `0x1109`
+PF target, `0x110A` active limit change rate and `0x110B` reactive response
+time. Persisted targeted-research readbacks are shown for ARI and Labor
+alongside documented revision conflicts, mask evidence, grouping notes and
+restoration cautions; none has an editable proposal or physical command path.
+Any future commissioning remains separately authorized and must first resolve
+firmware-dependent flag bits, paired/block grouping, percentage versus power
+semantics, priority versus Self-use/Passive/feed-in/PCC controls, electrical
+effect and exact original-word restoration.
+
 ## 6. API routes
 
 * `GET /api/v1/ems/devices/{device_id}/control` — panel state, parameters,

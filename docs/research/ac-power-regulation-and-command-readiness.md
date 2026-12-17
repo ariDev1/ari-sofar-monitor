@@ -79,8 +79,14 @@ Labor not used), firmware/protocol and battery/BMS state. A future refresh of
 
 ## 3. Interactive panel extension
 
-The existing restricted **Interactive physical control** panel now contains a
-compact **AC Power Regulation** section showing every setting above with:
+The existing restricted **Interactive physical control** panel now also shows
+the seven highest-priority remote power-scheduling registers
+`0x1105–0x110B` as **read-only research inventory** with persisted ARI/Labor
+readbacks, revision conflicts (`0x1106` range, `0x110A` percent vs `Pn/min`),
+mask evidence, grouping notes and restoration cautions; no proposal or physical
+write is enabled for them.
+
+The compact **AC Power Regulation** section shows every setting above with:
 
 * separate actual ARI and Labor raw/decoded readbacks and observation times;
 * documented meaning, range, revision conflicts, evidence source, capability
