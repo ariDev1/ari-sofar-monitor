@@ -286,6 +286,7 @@ const state = {
   controlRestore: null,
   controlRows: new Map(),
   controlLiveRows: new Map(),
+  controlAcRows: new Map(),
   updatingControlInputs: false,
   devices: null,
   historyLoading: false,
@@ -677,6 +678,28 @@ function mountSkeleton() {
   }
   const controlParamBody = el("tbody", {id: "ems-control-parameter-body"});
   controlParamTable.append(controlParamHead, controlParamBody);
+  const acRegulationHeading = el("div", {className: "ems-subhead",
+    id: "ems-ac-regulation-heading"},
+    "AC Power Regulation · ARI / Labor actual readbacks · documented meaning and command availability");
+  const acRegulationTable = el("table", {className: "ems-table ems-control-param-table ems-ac-regulation-table",
+    id: "ems-ac-regulation-table"});
+  const acRegulationHead = el("tr");
+  for (const title of ["Setting / register", "ARI actual (raw / observed)",
+                       "Labor actual (raw / observed)", "Documented meaning / range / evidence",
+                       "Proposal", "Command availability / restriction"]) {
+    acRegulationHead.append(el("th", {}, title));
+  }
+  const acRegulationBody = el("tbody", {id: "ems-ac-regulation-body"});
+  acRegulationTable.append(acRegulationHead, acRegulationBody);
+  const acRegulationNote = el("p", {className: "ems-note", id: "ems-ac-regulation-note"},
+    "Loading AC Power Regulation evidence…");
+  const controlReadinessDetails = el("details", {className: "ems-control-details",
+    id: "ems-control-readiness-details"});
+  controlReadinessDetails.append(el("summary", {},
+    "Command-specific physical readiness matrix (mode / Passive scheduling / AC regulation / restoration)"));
+  const controlReadinessBody = el("pre", {className: "ems-control-review-body",
+    id: "ems-control-readiness-body"}, "Loading command-specific readiness…");
+  controlReadinessDetails.append(controlReadinessBody);
   const controlReviewDetails = el("details", {className: "ems-control-details",
     id: "ems-control-review-details"});
   controlReviewDetails.append(el("summary", {}, "Proposed command review, restoration preview and live blockers"));
@@ -692,7 +715,8 @@ function mountSkeleton() {
   controlRestrictionsDetails.append(controlRestrictionsBody);
   controlSection.append(controlBanner, controlSessionState, controlButtons,
     controlMessage, controlLiveHeading, controlLiveTable, controlParamHeading,
-    controlParamTable, controlReviewDetails, controlRestrictionsDetails);
+    controlParamTable, acRegulationHeading, acRegulationTable, acRegulationNote,
+    controlReadinessDetails, controlReviewDetails, controlRestrictionsDetails);
 
   host.append(statusSection, conditionsSection, readinessSection, controlSection,
               strategySection, historySection, comparisonSection);
@@ -704,6 +728,8 @@ function mountSkeleton() {
     readinessFields: readinessList.map, readinessDetailsBody,
     controlBanner, controlSessionState, controlButtons, controlButtonNodes,
     controlMessage, controlLiveBody, controlParamBody,
+    acRegulationBody, acRegulationNote, controlReadinessDetails,
+    controlReadinessBody,
     controlReviewDetails, controlReviewBody, controlRestrictionsDetails,
     controlRestrictionsBody,
     strategyBody: tbody, strategyDetailsBody, strategyTable,
@@ -911,6 +937,8 @@ function renderPlaceholders() {
   if (e.controlSessionState) sameText(e.controlSessionState, "Loading interactive control state…");
   if (e.controlMessage) sameText(e.controlMessage, "");
   if (e.controlReviewBody) sameText(e.controlReviewBody, "No command reviewed yet.");
+  if (e.controlReadinessBody) sameText(e.controlReadinessBody, "Loading command-specific readiness…");
+  if (e.acRegulationNote) sameText(e.acRegulationNote, "Loading AC Power Regulation evidence…");
   if (e.controlRestrictionsBody) sameText(e.controlRestrictionsBody, "Loading restrictions…");
   state.control = null;
   state.controlDeviceId = null;
@@ -1923,8 +1951,9 @@ function controlInputForParameter(spec, value) {
 
 async function submitControlProposal(key, rawValue) {
   if (state.updatingControlInputs || !state.deviceId) return;
-  const value = Number(rawValue);
-  if (!Number.isInteger(value)) {
+  const text = String(rawValue ?? "").trim();
+  const value = Number(text);
+  if (!text || !Number.isInteger(value)) {
     state.controlMessage = `Proposal rejected: ${key} must be an integer`;
     renderControl();
     return;
@@ -2023,6 +2052,129 @@ function ensureControlParameterRows(payload) {
   }
 }
 
+function acActualText(value, unit, rawHex, observedAt) {
+  if (value === null || value === undefined) return "—";
+  const raw = Array.isArray(rawHex) && rawHex.length ? ` · raw ${rawHex.join(" ")}` : "";
+  const observed = observedAt ? ` · ${formatTimestamp(observedAt)}` : "";
+  return `${value} ${unit || ""}${raw}${observed}`.trim();
+}
+
+function acAvailabilityLabel(spec) {
+  const status = spec.command_availability?.status || "read_only";
+  if (status === "restricted_preparation_only") return "Restricted · prep only";
+  if (status === "read_only_missing_readback_or_mask_unsupported") return "Read-only · unavailable";
+  return "Read-only";
+}
+
+function renderAcPowerRegulation(payload) {
+  const body = state.elements.acRegulationBody;
+  if (!body || !payload) return;
+  const active = Boolean(payload.session_active);
+  const busy = Boolean(state.controlBusy);
+  for (const spec of payload.ac_power_regulation || []) {
+    let entry = state.controlAcRows.get(spec.key);
+    if (!entry) {
+      const row = el("tr", {dataset: {acParameter: spec.key}});
+      const name = el("td", {});
+      const ari = el("td", {className: "ems-control-ac-actual"});
+      const labor = el("td", {className: "ems-control-ac-actual"});
+      const meaning = el("td", {className: "ems-control-meaning"});
+      const proposalCell = el("td", {});
+      const availability = el("td", {});
+      const badge = el("span", {className: "ems-badge"}, "—");
+      const restriction = el("div", {className: "ems-control-restriction"});
+      availability.append(badge, restriction);
+      row.append(name, ari, labor, meaning, proposalCell, availability);
+      body.append(row);
+      entry = {row, name, ari, labor, meaning, proposalCell, availability,
+               badge, restriction, control: null, key: spec.key,
+               proposalEditable: Boolean(spec.proposal_editable)};
+      state.controlAcRows.set(spec.key, entry);
+    }
+    sameText(entry.name, `${spec.label} · ${spec.register}`);
+    entry.name.title = `${spec.data_type} · ${spec.evidence_source}`;
+    const ariText = acActualText(spec.ari_actual_physical_value, spec.unit,
+      spec.ari_actual_raw_hex, spec.ari_actual_observed_at);
+    sameText(entry.ari, ariText);
+    entry.ari.classList.toggle("unavailable", ariText === "—");
+    entry.ari.title = `ARI actual: ${ariText} · ${spec.firmware_applicability}`;
+    const laborText = acActualText(spec.labor_actual_physical_value, spec.unit,
+      spec.labor_actual_raw_hex, spec.labor_actual_observed_at);
+    sameText(entry.labor, laborText);
+    entry.labor.classList.toggle("unavailable", laborText === "—");
+    entry.labor.title = `Labor actual: ${laborText} · reference only`;
+    const range = spec.documented_range || {};
+    const rangeText = `${range.min ?? "—"} … ${range.max ?? "—"} ${spec.unit || ""}`.trim();
+    const mask = spec.capability_mask || {};
+    const maskText = mask.name
+      ? `${mask.name}@${mask.address_hex}: ${mask.status}${mask.supported === true ? " (supported)" : ""}`
+      : "no register / no mask";
+    const meaningText = `${spec.documented_meaning} | Range: ${rangeText} | Evidence: ${spec.evidence_source} | Mask: ${maskText} | Firmware: ${spec.firmware_applicability}`;
+    sameText(entry.meaning, meaningText);
+    entry.meaning.title = meaningText;
+
+    const editable = Boolean(spec.proposal_editable);
+    if (!editable) {
+      sameText(entry.proposalCell, "Read-only");
+      entry.proposalCell.className = "ems-control-readonly";
+    } else {
+      if (!entry.control) {
+        entry.control = controlInputForParameter(spec, spec.proposed_value);
+        if (spec.proposal_kind === "integer") {
+          entry.control.step = String(spec.proposal_bounds?.step ?? 1);
+        }
+        const handler = () => submitControlProposal(spec.key, entry.control.value);
+        entry.control.addEventListener("change", handler);
+        entry.proposalCell.append(entry.control);
+      }
+      const bounds = spec.proposal_bounds || {};
+      state.updatingControlInputs = true;
+      const desired = spec.proposed_value === null || spec.proposed_value === undefined
+        ? "" : String(spec.proposed_value);
+      if (entry.control.value !== desired) entry.control.value = desired;
+      if (entry.control.tagName === "INPUT") {
+        entry.control.min = String(bounds.min ?? "");
+        entry.control.max = String(bounds.max ?? "");
+        entry.control.step = String(bounds.step ?? 1);
+      }
+      state.updatingControlInputs = false;
+      const disabled = !active || busy;
+      if ("disabled" in entry.control) entry.control.disabled = disabled;
+      entry.control.title = `${spec.restriction} | ${bounds.note || ""}`;
+      entry.proposalCell.className = "";
+    }
+    updateBadge(entry.badge, acAvailabilityLabel(spec),
+      editable ? "analysis_only" : "unavailable",
+      spec.restriction || "");
+    sameText(entry.restriction, spec.restriction || "—");
+    entry.restriction.title = spec.restriction || "";
+  }
+  sameText(state.elements.acRegulationNote, payload.ac_power_regulation_note || "");
+}
+
+function renderCommandReadiness(payload) {
+  const node = state.elements.controlReadinessBody;
+  if (!node) return;
+  if (!payload) {
+    sameText(node, "Loading command-specific readiness…");
+    return;
+  }
+  const lines = ["Command-specific physical commissioning readiness (all physical execution disabled):"];
+  for (const category of payload.command_readiness || []) {
+    lines.push("", `${category.label} [${category.category}] · status=${category.status} · physical_executable=${category.physical_executable}`);
+    lines.push(`  registers: ${(category.registers || []).join("; ")}`);
+    lines.push(`  applicable blockers: ${(category.applicable_blocker_codes || []).join(", ") || "(none)"}`);
+    for (const item of category.conditional_blockers || [])
+      lines.push(`  conditional blocker: ${item.code} — ${item.when}`);
+    for (const item of category.resolved_prerequisites || [])
+      lines.push(`  resolved/known: ${item}`);
+    for (const item of category.missing_evidence || [])
+      lines.push(`  missing evidence: ${item}`);
+    if (category.notes) lines.push(`  note: ${category.notes}`);
+  }
+  sameText(node, lines.join("\n"));
+}
+
 function renderControl() {
   if (!state.mounted) return;
   const e = state.elements;
@@ -2039,6 +2191,8 @@ function renderControl() {
     sameText(e.controlMessage, state.controlMessage || "");
     sameText(e.controlReviewBody, "No command reviewed yet.");
     sameText(e.controlRestrictionsBody, "Loading restrictions…");
+    if (e.acRegulationNote) sameText(e.acRegulationNote, "Loading AC Power Regulation evidence…");
+    renderCommandReadiness(null);
     for (const button of Object.values(e.controlButtonNodes || {})) button.disabled = true;
     return;
   }
@@ -2075,6 +2229,8 @@ function renderControl() {
     : payload.control_forbidden_reason || ""));
   renderControlLive(payload);
   ensureControlParameterRows(payload);
+  renderAcPowerRegulation(payload);
+  renderCommandReadiness(payload);
   const lines = [];
   if (session) {
     lines.push(`Session: ${session.session_id} · ${session.status}`);

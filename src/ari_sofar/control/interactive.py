@@ -7,6 +7,7 @@ audit store.  No transport is opened and no physical command is transmitted.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import threading
@@ -24,6 +25,8 @@ from ari_sofar.control.evidence import read_persisted_control_evidence
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
 from ari_sofar.control.models import CommandType
 from ari_sofar.control.readiness import evaluate_control_readiness
+from ari_sofar.control.registers import (mask_self_bits_set,
+                        mask_supports_address, parse_mask_evidence)
 from ari_sofar.ems.adapter import ProductionMeasurementAdapter
 from ari_sofar.ems.config import default_disabled_config
 from ari_sofar.ems.models import iso_now
@@ -45,16 +48,17 @@ PARAMETERS = (
         "label": "Energy storage operating mode",
         "register": "0x1110", "address": 0x1110, "width": 1,
         "data_type": "U16", "unit": "mode",
-        "sign_convention": "Enum (unsigned): 0 self-use, 1 time-of-use, 2 timed, 3 Passive, 4 peak-shaving",
+        "sign_convention": "Enum (unsigned): 0 self-use, 1 time-of-use, 2 timed, 3 Passive, 4 Peak Shaving",
         "documented_range": {"min": 0, "max": 4},
-        "range_evidence": "SOFAR V1.22/V1.41/V1.43 enum 0..4; reviewed command scope only 0 self-use and 3 Passive",
-        "evidence_source": "SOFAR V1.22 row 620; V1.41/V1.43 sections 4.5/5.12; manual V13.2",
+        "range_evidence": "SOFAR V1.22/V1.41/V1.43 enum 0..4; manual V13.2 modes; reviewed command scope exposed: 0 self-use, 3 Passive, 4 Peak Shaving (TOU/timed not exposed)",
+        "evidence_source": "SOFAR V1.22 row 620; V1.41/V1.43 sections 4.5/5.12; manual V13.2 sections 7.3.1/7.3.4/7.3.5",
         "proposal_editable": True, "proposal_kind": "select",
-        "choices": [{"value": 0, "label": "0 · Self-use"}, {"value": 3, "label": "3 · Passive"}],
+        "choices": [{"value": 0, "label": "0 · Self-use"}, {"value": 3, "label": "3 · Passive"},
+                    {"value": 4, "label": "4 · Peak Shaving"}],
         "evidence_key": "energy_storage_mode",
-        "restriction": ("Restricted: Passive activation/restoration order and write "
-                        "compatibility for V120005/01.36 are unverified; physical "
-                        "command gateway, authorization and safety prerequisites are not satisfied."),
+        "restriction": ("Restricted: mode-transition precedence/activation semantics and "
+                        "Peak Shaving/Passive behavior are not physically verified for V120005/01.36; "
+                        "physical command gateway, authorization and safety prerequisites are not satisfied."),
     },
     {
         "key": "timeout_s",
@@ -159,6 +163,316 @@ PARAMETERS = (
 )
 
 PARAMETER_BY_KEY = {item["key"]: item for item in PARAMETERS}
+
+# AC-power-regulation settings identified from manual V13.2 and protocol
+# documents.  This table is evidence/display metadata; only the three settings
+# with a verified persisted readback and mask-supported addresses are offered
+# as preparation-only proposals.  No entry grants physical execution.
+AC_REGULATION_SETTINGS = (
+    {
+        "key": "feed_in_limitation_mode",
+        "label": "Feed-in limitation enable / regulation method",
+        "register": "0x1023/1", "address": 0x1023, "width": 1,
+        "data_type": "U16", "scale": 1, "unit": "mode",
+        "documented_range": {"min": 0, "max": 3},
+        "documented_meaning": (
+            "Single mode register encoding feed-in/anti-backflow enable and "
+            "regulation method. 2021: 0 disabled, 1 default anti-backflow, 2 "
+            "average-power anti-backflow. V1.22: 0-2 plus 3 phase-power mode. "
+            "V1.41/V1.43: 0 disabled, 1 default mode, 2 total-power mode, 3 "
+            "phase-power mode. Manual V13.2 names Disable, Three phase limit "
+            "and Feed-in Limit (feeding phases only), but does not map the app "
+            "labels to enum values."),
+        "evidence_source": (
+            "SOFAR 2021-10-14 PDF row 1023; V1.22 sheet 3 row 506; V1.41/V1.43 "
+            "section 5.5; manual V13.2 section 5.11 and 7.4.3 item 3"),
+        "firmware_applicability": (
+            "Read-verified on ARI V120005/01.36 (0) and Labor V112351/01.08 (0); "
+            "write enum mapping/applicability not manufacturer-confirmed"),
+        "mask_name": "config_basic_mask", "mask_address": 0x1000,
+        "evidence_key": "export_limitation_mode",
+        "proposal_editable": True, "proposal_kind": "select",
+        "choices": [
+            {"value": 0, "label": "0 · Disabled (all revisions)"},
+            {"value": 1, "label": "1 · Default feed-in / anti-backflow (all revisions)"},
+            {"value": 2, "label": "2 · Average (2021/V1.22) or Total-power (V1.41/V1.43)"},
+            {"value": 3, "label": "3 · Phase power mode (V1.22/V1.41/V1.43; absent in 2021)"},
+        ],
+        "restriction": (
+            "Restricted preparation only: enum mode-to-manual-label mapping and "
+            "V120005/01.36 applicability are unverified; 0x1023 is grouped with "
+            "0x1024; no physical command is executable."),
+    },
+    {
+        "key": "feed_in_power_limit_w",
+        "label": "Feed-in power limit",
+        "register": "0x1024/1", "address": 0x1024, "width": 1,
+        "data_type": "U16/I16 (revision conflict)", "scale": 100, "unit": "W",
+        "documented_range": {"min": 0, "max": 6553500},
+        "documented_meaning": (
+            "Feed-in maximum power. 2021/V1.22 document U16 x100 W (0..65535 "
+            "raw); V1.41/V1.43 document I16 x0.1 kW (raw -32768..32767). "
+            "Manual V13.2 labels the app value in kW. sofar-modbus says 0x1023 "
+            "and 0x1024 must be written together; the manufacturer V1.41 table "
+            "lists a 1023/2 MLD block."),
+        "evidence_source": (
+            "SOFAR 2021-10-14 PDF row 1024; V1.22 sheet 3 row 507; "
+            "V1.41/V1.43 section 5.5; manual V13.2 section 7.4.3 item 3"),
+        "firmware_applicability": (
+            "Read-verified on ARI V120005/01.36 (0) and Labor V112351/01.08 (0); "
+            "signed/unsigned type and write grouping applicability unverified"),
+        "mask_name": "config_basic_mask", "mask_address": 0x1000,
+        "evidence_key": "export_power_limit",
+        "proposal_editable": True, "proposal_kind": "integer",
+        "proposal_step": 100,
+        "restriction": (
+            "Restricted preparation only: U16 x100 W vs I16 x0.1 kW conflict, "
+            "signed/negative semantics, 0x1023/2 write grouping and V120005/01.36 "
+            "applicability are unverified; proposal is bounded to non-negative "
+            "multiples of 100 W within EMS research limits; no physical execution."),
+    },
+    {
+        "key": "unbalanced_support",
+        "label": "Unbalanced Support",
+        "register": "0x1038/1", "address": 0x1038, "width": 1,
+        "data_type": "U16", "scale": 1, "unit": "mode",
+        "documented_range": {"min": 0, "max": 1},
+        "documented_meaning": (
+            "0 Disabled, 1 Enabled. Manual V13.2 section 7.4.3 item 11: with the "
+            "supplied three-phase smart meter and correct phase correlation, "
+            "per-phase output current of the inverter responds independently; "
+            "setting only allowed if parallel is disabled. Documented as "
+            "per-phase current/local-load/zero-export response, not a signed "
+            "per-phase active-power target."),
+        "evidence_source": (
+            "SOFAR 2021 PDF Basic Configuration 0x1038; V1.22 row 527; "
+            "V1.41/V1.43 section 4.1; manual V13.2 sections 3.5.7/7.4.3 item 11"),
+        "firmware_applicability": (
+            "Read-verified enabled (1) on both ARI V120005/01.36 and Labor "
+            "V112351/01.08; effective behavior/firmware prerequisites unverified"),
+        "mask_name": "config_basic_mask", "mask_address": 0x1000,
+        "evidence_key": "unbalanced_support",
+        "proposal_editable": True, "proposal_kind": "select",
+        "choices": [{"value": 0, "label": "0 · Disabled"},
+                    {"value": 1, "label": "1 · Enabled"}],
+        "restriction": (
+            "Restricted preparation only: effective per-phase current vs active-"
+            "power behavior, phase/CT correlation, app FAIL cause and retention "
+            "in Passive/Peak Shaving are unverified; no physical execution."),
+    },
+    {
+        "key": "pcc_purchase_control_enable",
+        "label": "PCC Purchase Control enable",
+        "register": "0x106A/1", "address": 0x106A, "width": 1,
+        "data_type": "U16", "scale": 1, "unit": "mode",
+        "documented_range": {"min": 0, "max": 1},
+        "documented_meaning": (
+            "0 Disabled, 1 Enabled. V1.22: PCCInputPowerControl (total purchase-"
+            "power limit enable). V1.41/V1.43: Grid import enable. Manual V13.2 "
+            "item 12 describes PCC Buy Control; total-power scope only."),
+        "evidence_source": (
+            "SOFAR V1.22 sheet 3 row 570; V1.41/V1.43 section 5.7; manual V13.2 "
+            "section 7.4.3 item 12"),
+        "firmware_applicability": (
+            "Research FC03 read on both devices returned 0, but config-battery "
+            "capability mask declares 0x106A unsupported; write applicability "
+            "on V120005/01.36 and V112351/01.08 unverified"),
+        "mask_name": "config_battery_mask", "mask_address": 0x1040,
+        "evidence_key": "pcc_input_power_control",
+        "proposal_editable": False, "proposal_kind": "select",
+        "choices": [{"value": 0, "label": "0 · Disabled"},
+                    {"value": 1, "label": "1 · Enabled"}],
+        "restriction": (
+            "Read-only: capability mask declares 0x106A unsupported despite a "
+            "successful bounded research read returning 0; write availability, "
+            "firmware applicability and interaction with export limits are "
+            "unverified. No control is exposed."),
+    },
+    {
+        "key": "pcc_purchase_power_limit_w",
+        "label": "PCC Purchase Power / grid import limit",
+        "register": "0x106B/1", "address": 0x106B, "width": 1,
+        "data_type": "U16", "scale": 100, "unit": "W",
+        "documented_range": {"min": 0, "max": 6553500},
+        "documented_meaning": (
+            "Maximum total power purchased from the PCC (manual V13.2 item 12); "
+            "V1.22 PCCInputLimitPower x100 W; V1.41/V1.43 Grid import power "
+            "limit U16 x0.1 kW [0..65535]. Total-power scope; not per-phase."),
+        "evidence_source": (
+            "SOFAR V1.22 sheet 3 row 571; V1.41/V1.43 section 5.7; manual V13.2 "
+            "section 7.4.3 item 12"),
+        "firmware_applicability": (
+            "Research FC03 read returned 0 on both devices, but config-battery "
+            "capability mask declares 0x106B unsupported; write applicability "
+            "and behavior when enable is 0 are unverified"),
+        "mask_name": "config_battery_mask", "mask_address": 0x1040,
+        "evidence_key": "pcc_input_limit_power",
+        "proposal_editable": False, "proposal_kind": "integer",
+        "restriction": (
+            "Read-only: capability mask declares 0x106B unsupported despite a "
+            "successful bounded research read returning 0; write availability "
+            "and firmware applicability are unverified. No control is exposed."),
+    },
+    {
+        "key": "pcc_power_bias_w",
+        "label": "PCC Power Bias (calibration)",
+        "register": "0x1069/1", "address": 0x1069, "width": 1,
+        "data_type": "I16", "scale": 1, "unit": "W",
+        "documented_range": {"min": -300, "max": 300},
+        "documented_meaning": (
+            "V1.22 PCCPowerDeviation: PCC acquisition total-power deviation "
+            "calibration, -300..300 W (manual item 13 example: -100 W bias to "
+            "make a 100 W export read as 0 W). This is a calibration value, "
+            "not an operating mode or export-limit bypass."),
+        "evidence_source": (
+            "SOFAR V1.22 sheet 3 row 569; manual V13.2 section 7.4.3 item 13; "
+            "absent from V1.41/V1.43 section 5 interface tables"),
+        "firmware_applicability": (
+            "Bounded research FC03 read returned 0 on both devices, but config-"
+            "battery capability mask declares 0x1069 unsupported and V1.41/"
+            "V1.43 do not document it; V120005/01.36 write applicability "
+            "unverified"),
+        "mask_name": "config_battery_mask", "mask_address": 0x1040,
+        "evidence_key": "pcc_power_deviation",
+        "access": ("RW in V1.22 only; absent from V1.41/V1.43; strictly read-only "
+                   "in this viewer (no physical write)"),
+        "proposal_editable": False, "proposal_kind": "integer",
+        "restriction": (
+            "Read-only: kept non-editable until PCC measurement and regulation "
+            "effects are established. Do not use calibration to falsify PCC "
+            "measurements or bypass export restrictions; mask declares 0x1069 "
+            "unsupported."),
+    },
+    {
+        "key": "peak_shaving_max_import_power_w",
+        "label": "Peak Shaving max grid import power",
+        "register": "0x1130/2", "address": 0x1130, "width": 2,
+        "data_type": "U32", "scale": 1, "unit": "W",
+        "documented_range": {"min": 100, "max": 65535},
+        "documented_meaning": (
+            "V1.41/V1.43: Max grid import power, U32 [100,65535] W. 2021 PDF "
+            "names 0x1130 Peak_Shaving_Discharge_Threshold but describes the "
+            "upper limit of power allowed to buy from the grid; name/direction "
+            "conflict preserved."),
+        "evidence_source": (
+            "SOFAR V1.41/V1.43 section 5.10; 2021-10-14 PDF rows 1130-1131; "
+            "manual V13.2 section 7.3.5"),
+        "firmware_applicability": (
+            "Remote1 mask supports 0x1130/2 on both devices; no persisted "
+            "physical readback acquired (not in current gateway allowlist); "
+            "V120005/01.36 writing/applicability unverified"),
+        "mask_name": "remote1_mask", "mask_address": 0x1100,
+        "evidence_key": "peak_shaving_max_import_power",
+        "proposal_editable": False, "proposal_kind": "integer",
+        "restriction": (
+            "Read-only/unavailable actual readback: no persisted 0x1130/2 "
+            "physical acquisition exists; 2021 name/direction conflict and "
+            "V120005/01.36 applicability unverified. No control is exposed."),
+    },
+    {
+        "key": "peak_shaving_max_export_power_w",
+        "label": "Peak Shaving max grid export power",
+        "register": "0x1132/2", "address": 0x1132, "width": 2,
+        "data_type": "U32", "scale": 1, "unit": "W",
+        "documented_range": {"min": 100, "max": 65535},
+        "documented_meaning": (
+            "V1.41/V1.43: Max grid export power, U32 [100,65535] W. 2021 PDF "
+            "names 0x1132 Peak_Shaving_Charge_Threshold but describes the upper "
+            "limit of power allowed to sell to the grid; name/direction "
+            "conflict preserved."),
+        "evidence_source": (
+            "SOFAR V1.41/V1.43 section 5.10; 2021-10-14 PDF rows 1132-1133; "
+            "manual V13.2 section 7.3.5"),
+        "firmware_applicability": (
+            "Remote1 mask supports 0x1132/2 on both devices; no persisted "
+            "physical readback acquired; V120005/01.36 writing/applicability "
+            "unverified"),
+        "mask_name": "remote1_mask", "mask_address": 0x1100,
+        "evidence_key": "peak_shaving_max_export_power",
+        "proposal_editable": False, "proposal_kind": "integer",
+        "restriction": (
+            "Read-only/unavailable actual readback: no persisted 0x1132/2 "
+            "physical acquisition exists; 2021 name/direction conflict and "
+            "V120005/01.36 applicability unverified. No control is exposed."),
+    },
+    {
+        "key": "peak_shaving_grid_charge_enable",
+        "label": "Peak Shaving grid charge control enable",
+        "register": "0x1134/1", "address": 0x1134, "width": 1,
+        "data_type": "U16", "scale": 1, "unit": "mode",
+        "documented_range": {"min": 0, "max": 1},
+        "documented_meaning": (
+            "V1.41/V1.43: 0 Disabled, 1 Enabled; permits grid charging in Peak "
+            "Shaving. Not present in 2021 PDF; exact priority/interaction with "
+            "self-use feed-in rules unverified."),
+        "evidence_source": (
+            "SOFAR V1.41/V1.43 section 5.10; absent in 2021-10-14 PDF"),
+        "firmware_applicability": (
+            "Remote1 capability mask declares 0x1134 unsupported on both "
+            "physical devices; never requested; no actual readback"),
+        "mask_name": "remote1_mask", "mask_address": 0x1100,
+        "evidence_key": "peak_shaving_grid_charge_enable",
+        "proposal_editable": False, "proposal_kind": "select",
+        "choices": [{"value": 0, "label": "0 · Disabled"},
+                    {"value": 1, "label": "1 · Enabled"}],
+        "restriction": (
+            "Read-only: capability mask declares 0x1134 unsupported on both "
+            "devices and no actual readback exists; grid-charge behavior and "
+            "firmware applicability unverified. No control is exposed."),
+    },
+    {
+        "key": "peak_shaving_backup_soc_limit_pct",
+        "label": "Peak Shaving backup SOC limit",
+        "register": "0x1135/1", "address": 0x1135, "width": 1,
+        "data_type": "U16", "scale": 1, "unit": "%",
+        "documented_range": {"min": 20, "max": 100},
+        "documented_meaning": (
+            "V1.41/V1.43: Backup SOC limit [20,100] % for Peak Shaving. Not "
+            "present in 2021 PDF; exact reserve behavior unverified."),
+        "evidence_source": (
+            "SOFAR V1.41/V1.43 section 5.10; absent in 2021-10-14 PDF"),
+        "firmware_applicability": (
+            "Remote1 capability mask declares 0x1135 unsupported on both "
+            "physical devices; never requested; no actual readback"),
+        "mask_name": "remote1_mask", "mask_address": 0x1100,
+        "evidence_key": "peak_shaving_backup_soc_limit",
+        "proposal_editable": False, "proposal_kind": "integer",
+        "restriction": (
+            "Read-only: capability mask declares 0x1135 unsupported on both "
+            "devices and no actual readback exists; firmware applicability "
+            "unverified. No control is exposed."),
+    },
+    {
+        "key": "self_use_deadband_w",
+        "label": "Self-use power-difference deadband",
+        "register": "not documented", "address": None, "width": None,
+        "data_type": "firmware behavior", "scale": 1, "unit": "W",
+        "documented_range": {"min": None, "max": 100},
+        "documented_meaning": (
+            "Manual V13.2 section 7.3.1: if PV generation equals load "
+            "consumption (delta P < 100 W), self-use mode will not charge or "
+            "discharge the battery. This is a firmware control deadband, not an "
+            "export-control deadband; no Modbus register for configuring it was "
+            "found in 2021/V1.22/V1.41/V1.43."),
+        "evidence_source": "Manual V13.2 section 7.3.1; no register definition found",
+        "firmware_applicability": (
+            "Manual behavior for HYD 5-20KTL-3PH; V120005/01.36 actual "
+            "threshold/filtering not independently verified externally"),
+        "mask_name": None, "mask_address": None,
+        "evidence_key": None,
+        "word_order": None,
+        "access": "no documented Modbus register; firmware behavior only (not readable or configurable)",
+        "proposal_editable": False, "proposal_kind": "readonly",
+        "restriction": (
+            "Read-only informational: no documented Modbus register, no "
+            "persisted readback and no external configurability. Not exposed as "
+            "a control."),
+    },
+)
+AC_REGULATION_BY_KEY = {item["key"]: item for item in AC_REGULATION_SETTINGS}
+AC_PROPOSAL_BY_KEY = {item["key"]: item for item in AC_REGULATION_SETTINGS
+                      if item["proposal_editable"]}
+AC_PROPOSAL_KEYS = tuple(AC_PROPOSAL_BY_KEY)
 LIVE_NORMALIZED_NAMES = (
     "pcc_active_power_total_w", "pcc_l1_active_power_w",
     "pcc_l2_active_power_w", "pcc_l3_active_power_w",
@@ -343,6 +657,193 @@ def _live_payload(runtime, device) -> dict[str, Any]:
     }
 
 
+def _actual_number(record: Mapping[str, Any] | None):
+    if not isinstance(record, Mapping):
+        return None
+    value = record.get("value")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _raw_hex(words: Any) -> list[str] | None:
+    if not isinstance(words, (list, tuple)):
+        return None
+    return [f"0x{int(word) & 0xFFFF:04X}" for word in words]
+
+
+def _mask_info(evidence: Mapping[str, Any], mask_name: str | None,
+               mask_address: int | None, address: int | None,
+               width: int | None) -> dict[str, Any]:
+    result = {
+        "name": mask_name, "address_hex": (f"0x{mask_address:04X}"
+                                           if mask_address is not None else None),
+        "supported": None, "status": "not_applicable" if mask_name is None else "missing",
+        "raw_words": None, "observed_at": None, "self_bits_valid": None,
+    }
+    if mask_name is None or mask_address is None or address is None:
+        result["status"] = "not_applicable"
+        return result
+    capability = evidence.get("capability_evidence") or {}
+    raw = capability.get(mask_name)
+    provenance = (capability.get("provenance") or {}).get(mask_name) or {}
+    words = parse_mask_evidence(raw)
+    if words is not None:
+        result["raw_words"] = list(words)
+    if isinstance(provenance, Mapping):
+        result["observed_at"] = provenance.get("observed_at")
+    if words is None:
+        return result
+    self_bits = mask_self_bits_set(words)
+    result["self_bits_valid"] = self_bits
+    if not self_bits:
+        result["status"] = "invalid_self_bits_clear"
+        return result
+    supported = mask_supports_address(words, mask_address, address, width or 1)
+    result["supported"] = bool(supported)
+    result["status"] = "declared_supported" if supported else "declared_unsupported"
+    return result
+
+
+def _actual_snapshot(record: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(record, Mapping):
+        return {"value": None, "raw_words": None, "raw_hex": None,
+                "observed_at": None, "source": None, "block": None,
+                "semantic_status": None}
+    raw_words = record.get("raw_words")
+    return {
+        "value": _actual_number(record),
+        "raw_words": list(raw_words) if isinstance(raw_words, (list, tuple)) else None,
+        "raw_hex": _raw_hex(raw_words),
+        "observed_at": record.get("observed_at"),
+        "source": record.get("kind"),
+        "block": record.get("block"),
+        "semantic_status": record.get("semantic_status"),
+        "interpretation": record.get("interpretation"),
+    }
+
+
+def _ac_proposal_bounds(spec: Mapping[str, Any], limits: Mapping[str, int]
+                        ) -> dict[str, Any]:
+    key = spec["key"]
+    if key == "feed_in_limitation_mode":
+        return {"min": 0, "max": 3, "step": 1,
+                "note": "revision-dependent enum; proposal preparation only"}
+    if key == "feed_in_power_limit_w":
+        max_grid = max(int(limits.get("max_grid_import_w", 0)),
+                       int(limits.get("max_grid_export_w", 0)))
+        bounded = max(0, (max_grid // 100) * 100)
+        return {"min": 0, "max": bounded, "step": 100,
+                "note": (f"operator proposal limited to 0..{bounded} W in "
+                         "multiples of 100 W by EMS research grid limits; not "
+                         "manufacturer BMS or grid permission")}
+    if key == "unbalanced_support":
+        return {"min": 0, "max": 1, "step": 1,
+                "note": "0 disabled, 1 enabled (documented enum)"}
+    return {"min": spec["documented_range"].get("min"),
+            "max": spec["documented_range"].get("max"), "step": 1,
+            "note": "read-only; no operator proposal"}
+
+
+def _public_ac_regulation(spec: Mapping[str, Any], record: Mapping[str, Any] | None,
+                          proposed, active_session: bool,
+                          ari_record: Mapping[str, Any] | None,
+                          labor_record: Mapping[str, Any] | None,
+                          ari_evidence: Mapping[str, Any],
+                          labor_evidence: Mapping[str, Any],
+                          limits: Mapping[str, int]) -> dict[str, Any]:
+    snapshot = _actual_snapshot(record)
+    ari_snapshot = _actual_snapshot(ari_record)
+    labor_snapshot = _actual_snapshot(labor_record)
+    mask = _mask_info(ari_evidence, spec.get("mask_name"), spec.get("mask_address"),
+                      spec.get("address"), spec.get("width"))
+    labor_mask = _mask_info(labor_evidence, spec.get("mask_name"),
+                            spec.get("mask_address"), spec.get("address"),
+                            spec.get("width"))
+    mask_allows_proposal = mask["supported"] is not False
+    proposal_editable = bool(spec.get("proposal_editable") and
+                             snapshot["value"] is not None and
+                             mask_allows_proposal)
+    bounds = _ac_proposal_bounds(spec, limits)
+    reasons = [spec["restriction"]]
+    if mask["status"] == "declared_unsupported":
+        reasons.append("capability mask declares this address unsupported on ARI")
+    if snapshot["value"] is None:
+        reasons.append("no persisted physical readback is available; no proposal or restoration value is fabricated")
+    if not spec.get("proposal_editable"):
+        status = "read_only"
+    elif proposal_editable:
+        status = "restricted_preparation_only"
+    else:
+        status = "read_only_missing_readback_or_mask_unsupported"
+    return {
+        "key": spec["key"],
+        "label": spec["label"],
+        "register": spec["register"],
+        "address_hex": (f"0x{spec['address']:04X}"
+                        if spec.get("address") is not None else None),
+        "address": spec.get("address"),
+        "width": spec.get("width"),
+        "data_type": spec["data_type"],
+        "scale": spec["scale"],
+        "unit": spec["unit"],
+        "word_order": spec.get("word_order", (
+            "single register" if spec.get("width") == 1
+            else "high word first (project protocol convention; confirm for V120005/01.36)"
+            if spec.get("width") == 2 else None)),
+        "access": spec.get("access", (
+            "RW documented in manufacturer protocol; FC03 read-only and no physical write in this viewer")),
+        "documented_range": dict(spec["documented_range"]),
+        "documented_meaning": spec["documented_meaning"],
+        "evidence_source": spec["evidence_source"],
+        "firmware_applicability": spec["firmware_applicability"],
+        "capability_mask": mask,
+        "labor_capability_mask": labor_mask,
+        "actual_physical_value": snapshot["value"],
+        "actual_raw_words": snapshot["raw_words"],
+        "actual_raw_hex": snapshot["raw_hex"],
+        "actual_observed_at": snapshot["observed_at"],
+        "actual_source": snapshot["source"],
+        "actual_block": snapshot["block"],
+        "actual_semantic_status": snapshot["semantic_status"],
+        "ari_actual_physical_value": ari_snapshot["value"],
+        "ari_actual_raw_words": ari_snapshot["raw_words"],
+        "ari_actual_raw_hex": ari_snapshot["raw_hex"],
+        "ari_actual_observed_at": ari_snapshot["observed_at"],
+        "labor_actual_physical_value": labor_snapshot["value"],
+        "labor_actual_raw_words": labor_snapshot["raw_words"],
+        "labor_actual_raw_hex": labor_snapshot["raw_hex"],
+        "labor_actual_observed_at": labor_snapshot["observed_at"],
+        "proposed_value": (proposed if proposal_editable else None),
+        "proposal_editable": proposal_editable,
+        "proposal_kind": spec.get("proposal_kind"),
+        "choices": spec.get("choices"),
+        "proposal_bounds": bounds,
+        "latest_verified_readback": {
+            "value": snapshot["value"], "raw_words": snapshot["raw_words"],
+            "raw_hex": snapshot["raw_hex"], "observed_at": snapshot["observed_at"],
+            "source": snapshot["source"], "block": snapshot["block"],
+            "semantic_status": snapshot["semantic_status"],
+            "freshness_note": ("latest persisted physical FC03 readback; read-only "
+                               "evidence, not proof of write capability"),
+        },
+        "read_only": not proposal_editable,
+        "command_availability": {
+            "physical_executable": False,
+            "proposal_editable": proposal_editable,
+            "review_available": bool(proposal_editable and active_session),
+            "status": status,
+            "category": "ac_power_regulation",
+            "reasons": reasons,
+        },
+        "restriction": spec["restriction"],
+    }
+
+
 def _restriction_entries(readiness: Mapping[str, Any]) -> list[dict[str, Any]]:
     entries = [
         {
@@ -443,6 +944,94 @@ def _restriction_entries(readiness: Mapping[str, Any]) -> list[dict[str, Any]]:
             "category": "unverified_battery_permission",
             "detail": ("No validated BMS communication-status register; raw BMS "
                        "realtime/protection/alarm semantics remain partly unresolved."),
+        },
+        {
+            "code": "mode_write_function_code_and_transition_semantics_unverified",
+            "category": "missing_firmware_documentation",
+            "detail": ("0x1110 is a single documented U16 mode register "
+                       "(0 self-use, 3 Passive, 4 Peak Shaving), but FC06 vs FC16 "
+                       "support, mode-activation precedence/reset behavior and "
+                       "Peak Shaving behavior on V120005/01.36 are not manufacturer-confirmed."),
+        },
+        {
+            "code": "restoration_order_physically_unverified",
+            "category": "unverified_command_semantics",
+            "detail": ("The ordered restoration preview (timeout/action, Passive "
+                       "setpoints, mode plus AC-regulation candidates) is a "
+                       "software plan only; physical order, partial-write "
+                       "outcomes and readback confirmation are unverified."),
+        },
+        {
+            "code": "feed_in_limitation_mode_semantics_conflict",
+            "category": "missing_firmware_documentation",
+            "detail": ("0x1023 enum conflicts across revisions: 2021 0/1/2 "
+                       "(disabled/default anti-backflow/average-power), V1.22 "
+                       "adds 3 phase-power, V1.41/V1.43 0/1/2/3 (disabled/default/"
+                       "total-power/phase-power); manual V13.2 Disable/Three-phase/"
+                       "Feed-in Limit labels lack an explicit enum mapping."),
+        },
+        {
+            "code": "feed_in_power_limit_type_range_conflict",
+            "category": "missing_firmware_documentation",
+            "detail": ("0x1024 is documented as U16 x100 W [0,65535] in 2021/V1.22 "
+                       "but I16 x0.1 kW [-32768,32767] in V1.41/V1.43; 0x1023/0x1024 "
+                       "are grouped (device ignores either written alone per "
+                       "sofar-modbus) and V120005/01.36 write applicability is unverified."),
+        },
+        {
+            "code": "unbalanced_support_effectiveness_unverified",
+            "category": "unverified_command_semantics",
+            "detail": ("0x1038 is read as 1 enabled on ARI and Labor and the "
+                       "Parallel Control=0 prerequisite is satisfied on both, but "
+                       "manual V13.2 describes per-phase output-current response "
+                       "for local loads/zero-export, not a signed per-phase active-"
+                       "power target; phase/CT correlation, effective operation, "
+                       "Passive/Peak Shaving retention and the app FAIL cause are unresolved."),
+        },
+        {
+            "code": "pcc_purchase_control_capability_mask_unsupported",
+            "category": "missing_firmware_documentation",
+            "detail": ("0x106A/0x106B (PCC Purchase Control enable / max purchase "
+                       "power) are documented as RW in V1.22 and V1.41/V1.43 and "
+                       "a bounded research FC03 read returned [0,0], but the "
+                       "config-battery capability mask declares both addresses "
+                       "unsupported; write availability and firmware applicability are unverified."),
+        },
+        {
+            "code": "pcc_power_bias_read_only_calibration",
+            "category": "missing_firmware_documentation",
+            "detail": ("0x1069 PCC Power Bias is a V1.22-only PCC acquisition "
+                       "calibration (-300..300 W), absent from V1.41/V1.43, and "
+                       "the capability mask declares it unsupported; it stays "
+                       "read-only and must not be used to falsify PCC measurements "
+                       "or bypass export restrictions."),
+        },
+        {
+            "code": "peak_shaving_parameters_unverified",
+            "category": "missing_firmware_documentation",
+            "detail": ("Peak Shaving parameters are not fully established: "
+                       "0x1130/2 and 0x1132/2 are mask-supported but have no "
+                       "persisted physical readback and 2021 names conflict with "
+                       "V1.41/V1.43 max grid import/export descriptions; "
+                       "0x1134/1 and 0x1135/1 are mask-unsupported on both devices "
+                       "and never requested."),
+        },
+        {
+            "code": "mode_peak_shaving_behavior_unverified",
+            "category": "unverified_command_semantics",
+            "detail": ("Mode 4 Peak Shaving is documented as an alternative "
+                       "autonomous grid-purchase-limiting algorithm (manual V13.2 "
+                       "section 7.3.5); its interaction with delta capacitors, "
+                       "Unbalanced Support, existing phase asymmetry and V120005/01.36 "
+                       "has not been physically verified."),
+        },
+        {
+            "code": "self_use_deadband_not_externally_configurable",
+            "category": "unverified_command_semantics",
+            "detail": ("Manual V13.2 section 7.3.1 documents a 100 W PV-vs-load "
+                       "power-difference deadband for self-use battery charge/"
+                       "discharge; no Modbus register or readback for configuring "
+                       "or reading it was found in 2021/V1.22/V1.41/V1.43."),
         },
     ]
     by_code = {item["code"] for item in entries}
@@ -558,6 +1147,8 @@ def _public_parameter(runtime, spec, record, proposed, active_session):
             "review_available": bool(active_session),
             "proposal_editable": bool(spec["proposal_editable"]),
             "status": "restricted_preparation_only" if spec["proposal_editable"] else "read_only",
+            "category": ("operating_mode_selection" if spec["key"] == "energy_storage_mode"
+                         else "passive_scheduling"),
             "reasons": [spec["restriction"]],
         },
         "restriction": spec["restriction"],
@@ -579,6 +1170,204 @@ def _proposal_bounds(spec: Mapping[str, Any], limits: Mapping[str, int]) -> tupl
     if key in ("blo_w", "bup_w"):
         return -limits["max_discharge_w"], limits["max_charge_w"]
     return spec["documented_range"]["min"], spec["documented_range"]["max"]
+
+
+def _ac_records(evidence: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    config = evidence.get("configuration_readback") or {}
+    result = {}
+    for key, spec in AC_REGULATION_BY_KEY.items():
+        evidence_key = spec.get("evidence_key")
+        result[key] = (config.get(evidence_key) if evidence_key else None) or {}
+    return result
+
+
+def _command_readiness(restrictions: list[dict[str, Any]],
+                       session: Mapping[str, Any] | None = None,
+                       records: Mapping[str, Any] | None = None,
+                       ac_records: Mapping[str, Any] | None = None
+                       ) -> list[dict[str, Any]]:
+    by_code = {item["code"]: item for item in restrictions}
+    common_categories = {
+        "confirmed_electrical_restriction", "unverified_battery_permission",
+        "missing_diagnostic_documentation", "measurement_not_control_usable",
+    }
+    common_codes: list[str] = []
+    for item in restrictions:
+        code = item["code"]
+        if code == "restoration_plan_not_ready":
+            continue
+        if item.get("category") in common_categories:
+            common_codes.append(code)
+    for code in ("control_ownership_not_exclusive",
+                 "physical_command_gateway_not_deployed",
+                 "interactive_transport_execution_not_implemented",
+                 "operator_authorization_not_granted",
+                 "register_endurance_unverified"):
+        if code in by_code and code not in common_codes:
+            common_codes.append(code)
+
+    definitions = (
+        {
+            "category": "operating_mode_selection",
+            "label": "Operating-mode selection",
+            "registers": ["0x1110/1"],
+            "specific_codes": [
+                "mode_write_function_code_and_transition_semantics_unverified",
+                "passive_retains_phase_regulation_unverified",
+                "mode_peak_shaving_behavior_unverified",
+                "restoration_order_physically_unverified",
+                "independent_emoni_validation_pending",
+            ],
+            "conditional_codes": [
+                {"code": "watchdog_not_verified",
+                 "when": "entering Passive Mode or configuring the watchdog/timeout"},
+            ],
+            "resolved_prerequisites": [
+                "0x1110 is a single documented U16 register; the 0x1187 six/ten-word block-width issue does not apply to mode selection itself",
+                "documented mode values exposed: 0 self-use, 3 Passive, 4 Peak Shaving; persisted ARI/Labor readback is 0 self-use",
+                "single-word FC16 candidate encoding can be reviewed without any physical transmission",
+            ],
+            "missing_evidence": [
+                "manufacturer confirmation of FC06/FC16 support, activation precedence and reset semantics for 0x1110 on V120005/01.36",
+                "physical verification that Passive/Peak Shaving transitions and restoration behave as expected with the delta capacitor installation",
+                "write-capable gateway/credential + single-owner handover, short-lived ARI-only operator authorization and electrical safety prerequisites",
+            ],
+            "notes": ("This category is genuinely narrower than Passive scheduling: "
+                      "the six/ten-word Passive block and timeout-action conflict are "
+                      "not prerequisites for a single 0x1110 write. Physical execution "
+                      "still remains blocked."),
+        },
+        {
+            "category": "passive_scheduling",
+            "label": "Passive scheduling and watchdog",
+            "registers": ["0x1184/2", "0x1187/6 or 0x1187/10", "0x118D/2", "0x118F/2"],
+            "specific_codes": [
+                "firmware_write_width_unverified",
+                "timeout_action_semantics_conflict",
+                "allowed_feed_in_import_semantics_conflict",
+                "passive_retains_phase_regulation_unverified",
+                "watchdog_not_verified",
+                "restoration_order_physically_unverified",
+                "independent_emoni_validation_pending",
+            ],
+            "conditional_codes": [],
+            "resolved_prerequisites": [
+                "remote3 capability mask supports 0x1184-0x118F on ARI and Labor",
+                "persisted physical FC03 readbacks exist for 0x1184/2, 0x1187/6, 0x1187/10, 0x118D/2 and 0x118F/2",
+                "six-word and ten-word candidate encodings are both shown for review and neither width is assumed",
+            ],
+            "missing_evidence": [
+                "manufacturer-confirmed V120005/01.36 Passive write width/FC16 grouping/order (six-word 0x1187/6 vs ten-word 0x1187/10)",
+                "physical confirmation of timeout fallback/watchdog behavior and timeout-action 1 meaning",
+                "confirmed 0x118D/0x118F sign/scope and whether Passive retains Unbalanced Support individual-phase behavior",
+                "write-capable gateway/credential + ownership handover, authorization and safety prerequisites",
+            ],
+            "notes": ("Both six-word and ten-word scheduling candidates remain "
+                      "unverified. No physical write is available."),
+        },
+        {
+            "category": "ac_power_regulation",
+            "label": "AC power regulation settings",
+            "registers": ["0x1023/1 + 0x1024/1", "0x1038/1", "0x1069/1", "0x106A/1 + 0x106B/1", "0x1130-0x1135"],
+            "specific_codes": [
+                "feed_in_limitation_mode_semantics_conflict",
+                "feed_in_power_limit_type_range_conflict",
+                "unbalanced_support_effectiveness_unverified",
+                "pcc_purchase_control_capability_mask_unsupported",
+                "pcc_power_bias_read_only_calibration",
+                "peak_shaving_parameters_unverified",
+                "mode_peak_shaving_behavior_unverified",
+                "restoration_order_physically_unverified",
+                "independent_emoni_validation_pending",
+            ],
+            "conditional_codes": [
+                {"code": "passive_retains_phase_regulation_unverified",
+                 "when": "evaluating Unbalanced Support while Passive Mode is selected"},
+            ],
+            "resolved_prerequisites": [
+                "config_basic_mask supports 0x1023/2, 0x1024/1 and 0x1038/1 on both ARI and Labor",
+                "Parallel Control 0x1035=0 is physically read on both devices, resolving the manual's 'parallel disabled' prerequisite for Unbalanced Support",
+                "ARI 0x1060=1 (power meter selected) and CT ratio 0x1062=40 are known configured values; physical CT phase/orientation correlation remains unverified",
+                "persisted physical readbacks: ARI/Labor 0x1023=0, 0x1024=0, 0x1038=1, 0x1069-0x106B=[0,0,0]",
+                "PCC Power Bias remains read-only; peak-shaving parameters are not exposed as executable controls",
+            ],
+            "missing_evidence": [
+                "manufacturer-confirmed mapping of V1.41/V1.43 0x1023 modes (default/total/phase power) and 0x1024 type/range to V120005/01.36",
+                "physical verification of Unbalanced Support per-phase response, phase/CT correlation, and retention in Passive/Peak Shaving",
+                "write applicability for mask-unsupported 0x106A/0x106B and read/verification for 0x1130-0x1135 (0x1134/0x1135 mask-unsupported)",
+                "write-capable gateway/credential + ownership handover, authorization and safety prerequisites",
+            ],
+            "notes": ("PCC Power Bias is a calibration setting and stays read-only. "
+                      "0x106A/0x106B and Peak Shaving parameters are displayed but not "
+                      "exposed as editable proposals while mask/readback and semantics "
+                      "remain unresolved."),
+        },
+        {
+            "category": "configuration_restoration",
+            "label": "Configuration restoration",
+            "registers": ["0x1184/2", "0x1187/6 (and 10-word preview)", "0x1110/1", "AC-regulation original candidates"],
+            "specific_codes": [
+                "firmware_write_width_unverified",
+                "timeout_action_semantics_conflict",
+                "allowed_feed_in_import_semantics_conflict",
+                "feed_in_limitation_mode_semantics_conflict",
+                "feed_in_power_limit_type_range_conflict",
+                "unbalanced_support_effectiveness_unverified",
+                "mode_write_function_code_and_transition_semantics_unverified",
+                "passive_retains_phase_regulation_unverified",
+                "watchdog_not_verified",
+                "restoration_order_physically_unverified",
+            ],
+            "conditional_codes": [],
+            "resolved_prerequisites": [
+                "interactive session captures persisted original values/raw words and a SHA-256 integrity digest",
+                "ordered restoration preview is generated (timeout/action -> Passive setpoints -> mode, plus AC-regulation candidates)",
+                "restoration does not depend on the Emonio experimental acceptance validation to return the inverter to its captured autonomous configuration",
+            ],
+            "missing_evidence": [
+                "physical verification of restoration order, partial-write handling and actual readback after each step",
+                "manufacturer-confirmed write width/grouping/function code for V120005/01.36",
+                "write-capable gateway/credential + ownership handover and operator authorization; independent electrical shutdown remains required",
+            ],
+            "notes": ("Restoration is not subject to the independent Emonio sign/"
+                      "phase experiment-validation prerequisite, but still requires "
+                      "electrical protection, gateway authorization, firmware write "
+                      "verification and operator authorization."),
+        },
+    )
+    session_active = bool(session)
+    snapshot_complete = bool(session and session.get("snapshot_complete"))
+    result = []
+    for definition in definitions:
+        codes = list(common_codes)
+        for code in definition["specific_codes"]:
+            if code in by_code and code not in codes:
+                codes.append(code)
+        # Only include conditional blockers when their referenced code exists.
+        conditional = [item for item in definition["conditional_codes"]
+                       if item["code"] in by_code]
+        blockers = [by_code[code] for code in codes if code in by_code]
+        resolved = list(definition["resolved_prerequisites"])
+        if definition["category"] == "configuration_restoration":
+            resolved[0] = ("active interactive session has captured the original "
+                           "snapshot and integrity digest" if snapshot_complete else
+                           "session snapshot capture is available when a control "
+                           "session is requested")
+        result.append({
+            "category": definition["category"],
+            "label": definition["label"],
+            "registers": definition["registers"],
+            "status": "blocked" if blockers or conditional else "ready",
+            "physical_executable": False,
+            "physical_transmission": False,
+            "applicable_blocker_codes": [item["code"] for item in blockers],
+            "blockers": blockers,
+            "conditional_blockers": conditional,
+            "resolved_prerequisites": resolved,
+            "missing_evidence": definition["missing_evidence"],
+            "notes": definition["notes"],
+        })
+    return result
 
 
 class InteractiveControlManager:
@@ -632,14 +1421,34 @@ class InteractiveControlManager:
             store.close()
         return list(reversed(rows))
 
+    def _evidence_pair(self, device):
+        current = read_persisted_control_evidence(self.runtime.queries.path, device.id)
+        if device.id == ARI_DEVICE_ID:
+            ari = current
+            labor = read_persisted_control_evidence(self.runtime.queries.path,
+                                                    LABOR_DEVICE_ID)
+        elif device.id == LABOR_DEVICE_ID:
+            labor = current
+            ari = read_persisted_control_evidence(self.runtime.queries.path,
+                                                  ARI_DEVICE_ID)
+        else:
+            ari = current
+            labor = read_persisted_control_evidence(self.runtime.queries.path,
+                                                    LABOR_DEVICE_ID)
+        return current, ari, labor
+
     def state(self, device_id: str) -> dict[str, Any]:
         device = self._device(device_id)
         forbidden = self._forbidden(device)
-        evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
+        evidence, ari_evidence, labor_evidence = self._evidence_pair(device)
         records = _actual_records(evidence)
+        ac_records = _ac_records(evidence)
+        ari_ac_records = _ac_records(ari_evidence)
+        labor_ac_records = _ac_records(labor_evidence)
         readiness = _build_readiness(self.runtime, device)
         live = _live_payload(self.runtime, device)
         restrictions = _restriction_entries(readiness)
+        limits = _theme_limit_values(getattr(self.runtime, "ems_config", None))
         with self._lock:
             session = self._sessions.get(device.id)
             if session is not None:
@@ -648,6 +1457,8 @@ class InteractiveControlManager:
             else:
                 proposed_values = {key: _actual_int(records.get(key))
                                    for key in PARAMETER_BY_KEY}
+                for key in AC_PROPOSAL_KEYS:
+                    proposed_values[key] = _actual_number(ac_records.get(key))
                 session_public = None
         parameters = [
             _public_parameter(self.runtime, spec, records.get(spec["key"]),
@@ -655,6 +1466,17 @@ class InteractiveControlManager:
                               bool(session_public))
             for spec in PARAMETERS
         ]
+        ac_power_regulation = [
+            _public_ac_regulation(
+                spec, ac_records.get(spec["key"]),
+                proposed_values.get(spec["key"]), bool(session_public),
+                ari_ac_records.get(spec["key"]),
+                labor_ac_records.get(spec["key"]),
+                ari_evidence, labor_evidence, limits)
+            for spec in AC_REGULATION_SETTINGS
+        ]
+        command_readiness = _command_readiness(
+            restrictions, session, records, ac_records)
         summary_metrics = {key: live["computed"].get(key) for key in LIVE_METRIC_NAMES}
         for key in ("battery_voltage_v", "battery_current_a",
                     "pv1_power_w", "pv2_power_w", "load_power_w"):
@@ -679,14 +1501,26 @@ class InteractiveControlManager:
             "control_allowed": forbidden is None,
             "control_forbidden_reason": forbidden["reason"] if forbidden else None,
             "parameters": parameters,
+            "ac_power_regulation": ac_power_regulation,
+            "ac_power_regulation_note": (
+                "AC Power Regulation settings from manual V13.2 and protocol "
+                "revisions. ARI and Labor actual readbacks are shown separately. "
+                "Only mask-supported settings with verified persisted readbacks "
+                "offer preparation-only proposals; PCC Power Bias is always "
+                "read-only and must never be used to falsify PCC measurements or "
+                "bypass export restrictions. Peak Shaving parameters without "
+                "actual readback or with mask-unsupported addresses are read-only."),
+            "command_readiness": command_readiness,
             "restrictions": restrictions,
             "categories": [
                 {"key": key, "label": label}
                 for key, label in CATEGORY_LABELS.items()
             ],
             "confirmations": {
-                "unbalanced_support_0x1038": "read 1 enabled on ARI; effective "
-                "individual-phase behavior in Passive Mode is unverified",
+                "unbalanced_support_0x1038": (
+                    "read raw [1] enabled on ARI and Labor; Parallel Control "
+                    "0x1035=0 on both; effective individual-phase behavior in "
+                    "Self-use/Passive/Peak Shaving is unverified"),
                 "delta_capacitors": "permanently connected; do not disconnect",
                 "battery_charging_while_alarm_bit28_set_observed": True,
                 "battery_charging_while_alarm_bit28_set_note": (
@@ -722,8 +1556,9 @@ class InteractiveControlManager:
             },
             "notes": [
                 "Editing a proposed value never transmits a physical command.",
-                "Physical apply and restore remain restricted until firmware write "
-                "compatibility, evaluation prerequisites and explicit authorization are satisfied.",
+                "Physical apply and restore remain restricted until command-specific "
+                "firmware, electrical protection, authorization and gateway prerequisites "
+                "are satisfied; see command_readiness per category.",
                 "Delta capacitors must remain connected; software rollback is not "
                 "an independent electrical shutdown.",
             ],
@@ -743,6 +1578,9 @@ class InteractiveControlManager:
             "original_raw_words": dict(session["original_raw_words"]),
             "original_observed_at": dict(session["original_observed_at"]),
             "extended_original_values": dict(session["extended_original"]),
+            "original_ac_power_regulation": dict(session.get("original_ac_power_regulation") or {}),
+            "ac_power_regulation_snapshot_sha256": session.get(
+                "ac_power_regulation_snapshot_sha256"),
             "snapshot_complete": bool(session.get("snapshot_complete")),
             "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
             "physical_snapshot": session.get("physical_snapshot"),
@@ -787,22 +1625,45 @@ class InteractiveControlManager:
                         "state": self.state(device_id)}
             evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
             records = _actual_records(evidence)
+            ac_records = _ac_records(evidence)
             readiness = _build_readiness(self.runtime, device)
             live = _live_payload(self.runtime, device)
             original = {key: _actual_int(records.get(key)) for key in PARAMETER_BY_KEY}
+            for key in AC_PROPOSAL_KEYS:
+                original[key] = _actual_number(ac_records.get(key))
             original_raw = {
                 key: (list(records[key].get("raw_words"))
                       if isinstance(records.get(key), Mapping) and
                       isinstance(records[key].get("raw_words"), (list, tuple)) else None)
                 for key in PARAMETER_BY_KEY
             }
+            for key in AC_PROPOSAL_KEYS:
+                record = ac_records.get(key)
+                original_raw[key] = (list(record.get("raw_words"))
+                                     if isinstance(record, Mapping) and
+                                     isinstance(record.get("raw_words"), (list, tuple))
+                                     else None)
             original_observed = {
                 key: records[key].get("observed_at") if isinstance(records.get(key), Mapping) else None
                 for key in PARAMETER_BY_KEY
             }
+            for key in AC_PROPOSAL_KEYS:
+                record = ac_records.get(key)
+                original_observed[key] = (record.get("observed_at")
+                                          if isinstance(record, Mapping) else None)
+            original_ac = {key: original.get(key) for key in AC_PROPOSAL_KEYS}
+            ac_snapshot_payload = {
+                "values": original_ac,
+                "raw_words": {key: original_raw.get(key) for key in AC_PROPOSAL_KEYS},
+                "observed_at": {key: original_observed.get(key) for key in AC_PROPOSAL_KEYS},
+            }
+            ac_snapshot_sha256 = hashlib.sha256(
+                json.dumps(ac_snapshot_payload, sort_keys=True, separators=(",", ":"))
+                .encode("utf-8")).hexdigest()
             extended_original = {
                 "allowed_feed_in_w": original.get("allowed_feed_in_w"),
                 "allowed_grid_import_w": original.get("allowed_grid_import_w"),
+                "ac_power_regulation": original_ac,
             }
             base_keys = ("energy_storage_mode", "timeout_s", "timeout_action",
                          "gdes_w", "blo_w", "bup_w")
@@ -850,6 +1711,57 @@ class InteractiveControlManager:
                             "firmware_write_applicability": "unverified for V120005/01.36",
                             "note": "10-word alternative candidate; do not assume six-word or ten-word write width",
                         }
+                    ac_restore = {
+                        "snapshot_sha256": ac_snapshot_sha256,
+                        "original_values": dict(original_ac),
+                        "order_physically_unverified": True,
+                        "prepared_only": True,
+                        "executable": False,
+                        "physical_transmission": False,
+                        "candidates": [],
+                        "note": ("AC-regulation original values captured for "
+                                 "restoration preview only; ordering relative to "
+                                 "timeout/setpoints/mode is unverified and no candidate executes."),
+                    }
+                    if isinstance(original.get("unbalanced_support"), int):
+                        restoration_plan.setdefault("expected_readback", {})[
+                            "unbalanced_support"] = original["unbalanced_support"]
+                        ac_restore["candidates"].append({
+                            "action": "restore_unbalanced_support_0x1038",
+                            "register_address": 0x1038, "register_width": 1,
+                            "register_hex": "0x1038",
+                            "raw_encoded_words": [original["unbalanced_support"]],
+                            "expected_readback": {
+                                "unbalanced_support": original["unbalanced_support"]},
+                            "firmware_write_applicability": "unverified for V120005/01.36",
+                            "executable": False, "physical_transmission": False,
+                            "order_physically_unverified": True,
+                        })
+                    if isinstance(original.get("feed_in_limitation_mode"), int) and \
+                            isinstance(original.get("feed_in_power_limit_w"), int):
+                        if original["feed_in_power_limit_w"] % 100 != 0:
+                            raise ValueError("Captured feed-in power limit is not a multiple of 100 W")
+                        raw_ac = [original["feed_in_limitation_mode"],
+                                  original["feed_in_power_limit_w"] // 100]
+                        restoration_plan.setdefault("expected_readback", {}).update({
+                            "feed_in_limitation_mode": original["feed_in_limitation_mode"],
+                            "feed_in_power_limit_w": original["feed_in_power_limit_w"],
+                        })
+                        ac_restore["candidates"].append({
+                            "action": "restore_feed_in_limitation_block_0x1023",
+                            "register_address": 0x1023, "register_width": 2,
+                            "register_hex": "0x1023",
+                            "raw_encoded_words": raw_ac,
+                            "expected_readback": {
+                                "feed_in_limitation_mode": original["feed_in_limitation_mode"],
+                                "feed_in_power_limit_w": original["feed_in_power_limit_w"],
+                            },
+                            "firmware_write_applicability": "unverified for V120005/01.36",
+                            "executable": False, "physical_transmission": False,
+                            "order_physically_unverified": True,
+                        })
+                    restoration_plan["ac_power_regulation_restoration"] = ac_restore
+                    restoration_plan["order_physically_unverified"] = True
                 except (PhysicalCommissioningError, ValueError) as exc:
                     snapshot_complete = False
                     snapshot_error = str(exc)
@@ -912,6 +1824,8 @@ class InteractiveControlManager:
                 "original": original,
                 "original_raw_words": original_raw,
                 "original_observed_at": original_observed,
+                "original_ac_power_regulation": original_ac,
+                "ac_power_regulation_snapshot_sha256": ac_snapshot_sha256,
                 "extended_original": extended_original,
                 "snapshot_complete": snapshot_complete,
                 "snapshot_error": snapshot_error,
@@ -919,8 +1833,9 @@ class InteractiveControlManager:
                 "physical_snapshot": physical_snapshot,
                 "restoration_plan": restoration_plan,
                 "proposed": {
-                    key: (original.get(key) if original.get(key) is not None else 0)
-                    for key in PARAMETER_BY_KEY
+                    **{key: (original.get(key) if original.get(key) is not None else 0)
+                       for key in PARAMETER_BY_KEY},
+                    **{key: original.get(key) for key in AC_PROPOSAL_KEYS},
                 },
                 "baseline": {
                     "captured_at": live["timestamp"],
@@ -972,11 +1887,38 @@ class InteractiveControlManager:
             errors = []
             for key, raw_value in values.items():
                 spec = PARAMETER_BY_KEY.get(key)
-                if spec is None:
+                ac_spec = AC_REGULATION_BY_KEY.get(key) if spec is None else None
+                if spec is None and ac_spec is None:
                     errors.append(f"unknown parameter {key!r}")
                     continue
                 if isinstance(raw_value, bool) or not isinstance(raw_value, int):
                     errors.append(f"{key} must be an integer")
+                    continue
+                if ac_spec is not None:
+                    if not ac_spec["proposal_editable"]:
+                        current = session["original"].get(key)
+                        if raw_value != current:
+                            errors.append(f"{key} is read-only: {ac_spec['restriction']}")
+                        continue
+                    original_value = session["original"].get(key)
+                    if original_value is None:
+                        errors.append(
+                            f"{key} has no verified original physical readback; "
+                            "cannot prepare a proposal or restoration value")
+                        continue
+                    bounds = _ac_proposal_bounds(ac_spec, limits)
+                    low, high = bounds["min"], bounds["max"]
+                    if low is None or high is None or not low <= raw_value <= high:
+                        errors.append(
+                            f"{key}={raw_value} outside operator proposal range "
+                            f"[{low}, {high}] ({bounds['note']})")
+                        continue
+                    if key == "feed_in_power_limit_w" and raw_value % 100 != 0:
+                        errors.append(
+                            f"{key}={raw_value} must be a multiple of 100 W "
+                            "(documented register scale 100 W / 0.1 kW)")
+                        continue
+                    proposed[key] = raw_value
                     continue
                 if not spec["proposal_editable"]:
                     current = session["original"].get(key)
@@ -989,8 +1931,10 @@ class InteractiveControlManager:
                         f"{key}={raw_value} outside operator proposal range [{low}, {high}] "
                         "(EMS configured research limits; not manufacturer BMS permission)")
                     continue
-                if key == "energy_storage_mode" and raw_value not in (0, 3):
-                    errors.append("energy_storage_mode proposal is restricted to 0 self-use or 3 Passive")
+                if key == "energy_storage_mode" and raw_value not in (0, 3, 4):
+                    errors.append(
+                        "energy_storage_mode proposal is restricted to 0 self-use, "
+                        "3 Passive or 4 Peak Shaving")
                     continue
                 proposed[key] = raw_value
             if proposed.get("blo_w", 0) > proposed.get("bup_w", 0):
@@ -1021,25 +1965,35 @@ class InteractiveControlManager:
         proposed = session["proposed"]
         commands = []
         firmware = getattr(device, "firmware", None) or ARI_FIRMWARE
+        editable_keys = tuple(PARAMETER_BY_KEY) + tuple(AC_PROPOSAL_KEYS)
         changes = {key: {"original": original.get(key),
                          "proposed": proposed.get(key)}
-                   for key in PARAMETER_BY_KEY
+                   for key in editable_keys
                    if proposed.get(key) != original.get(key)}
+        readiness = _command_readiness(restrictions, session)
+        readiness_by_category = {item["category"]: item for item in readiness}
+        restrictions_by_code = {item["code"]: item for item in restrictions}
 
-        def add_plan(plan_dict, *, width_candidate, extra_restrictions=None):
+        def category_restrictions(category):
+            entry = readiness_by_category.get(category) or {}
+            return [code for code in entry.get("applicable_blocker_codes", [])
+                    if code in restrictions_by_code]
+
+        def add_plan(plan_dict, *, width_candidate, command_category,
+                     extra_restrictions=None):
             plan_dict = dict(plan_dict)
             plan_dict.update({
                 "executable": False,
                 "physical_transmission": False,
                 "prepared_only": True,
+                "command_category": command_category,
+                "category": command_category,
                 "firmware_write_applicability": "unverified for V120005/01.36",
                 "write_width_verified": False,
                 "width_candidate": width_candidate,
-                "restrictions": list(extra_restrictions or [
-                    "firmware_write_width_unverified",
-                    "physical_command_gateway_not_deployed",
-                    "operator_authorization_not_granted",
-                ]),
+                "restrictions": list(
+                    extra_restrictions if extra_restrictions is not None
+                    else category_restrictions(command_category)),
                 "record_kind": "interactive_physical_control_command_review",
             })
             commands.append(plan_dict)
@@ -1048,8 +2002,16 @@ class InteractiveControlManager:
             plan = prepare_command_plan(
                 CommandType.PREPARE_OPERATING_MODE_TRANSITION,
                 device_id=device.id, firmware=firmware, transport="remote_rtu",
-                mode=proposed["energy_storage_mode"])
-            add_plan(plan.to_dict(), width_candidate="single_register_fc16")
+                mode=proposed["energy_storage_mode"],
+                allow_unverified_peak_shaving=True)
+            extra = category_restrictions("operating_mode_selection")
+            if proposed["energy_storage_mode"] == 3 and \
+                    "watchdog_not_verified" in restrictions_by_code and \
+                    "watchdog_not_verified" not in extra:
+                extra.append("watchdog_not_verified")
+            add_plan(plan.to_dict(), width_candidate="single_register_fc16",
+                     command_category="operating_mode_selection",
+                     extra_restrictions=extra)
         if proposed.get("timeout_s") != original.get("timeout_s") or \
                 proposed.get("timeout_action") != original.get("timeout_action"):
             plan = prepare_command_plan(
@@ -1057,7 +2019,8 @@ class InteractiveControlManager:
                 device_id=device.id, firmware=firmware, transport="remote_rtu",
                 timeout_s=proposed["timeout_s"],
                 timeout_action=proposed["timeout_action"])
-            add_plan(plan.to_dict(), width_candidate="two_word_timeout_group_fc16")
+            add_plan(plan.to_dict(), width_candidate="two_word_timeout_group_fc16",
+                     command_category="passive_scheduling")
         setpoint_changed = any(
             proposed.get(key) != original.get(key)
             for key in ("gdes_w", "blo_w", "bup_w"))
@@ -1069,7 +2032,9 @@ class InteractiveControlManager:
                 CommandType.PREPARE_COMBINED_PASSIVE_TARGET,
                 device_id=device.id, firmware=firmware, transport="remote_rtu",
                 gdes_w=gdes, blo_w=blo, bup_w=bup)
-            add_plan(six.to_dict(), width_candidate="six_word_v122_community")
+            add_plan(six.to_dict(),
+                     width_candidate="six_word_v122_community",
+                     command_category="passive_scheduling")
             feed = original.get("allowed_feed_in_w")
             imp = original.get("allowed_grid_import_w")
             if isinstance(feed, int) and isinstance(imp, int):
@@ -1103,11 +2068,14 @@ class InteractiveControlManager:
                     },
                     "documented_source": "SOFAR V1.41/V1.43 section 5.12; actual physical read 0x1187/10 acquired",
                 }
-                add_plan(ten, width_candidate="ten_word_v141_v143")
+                add_plan(ten, width_candidate="ten_word_v141_v143",
+                         command_category="passive_scheduling")
             else:
                 commands.append({
                     "command_id": str(uuid.uuid4()),
                     "command_type": "prepare_extended_passive_scheduling_block",
+                    "command_category": "passive_scheduling",
+                    "category": "passive_scheduling",
                     "device_id": device.id, "firmware": firmware,
                     "register_address": 0x1187, "register_width": 10,
                     "prepared_only": True, "physical_transmission": False,
@@ -1118,24 +2086,146 @@ class InteractiveControlManager:
                     "restrictions": ["missing_original_extended_values",
                                      "firmware_write_width_unverified"],
                 })
+        feed_mode_changed = (
+            proposed.get("feed_in_limitation_mode") !=
+            original.get("feed_in_limitation_mode"))
+        feed_power_changed = (
+            proposed.get("feed_in_power_limit_w") !=
+            original.get("feed_in_power_limit_w"))
+        if feed_mode_changed or feed_power_changed:
+            mode_value = proposed.get("feed_in_limitation_mode")
+            power_value = proposed.get("feed_in_power_limit_w")
+            if not isinstance(mode_value, int) or not isinstance(power_value, int):
+                commands.append({
+                    "command_id": str(uuid.uuid4()),
+                    "command_type": "prepare_ac_feed_in_limit_block",
+                    "command_category": "ac_power_regulation",
+                    "category": "ac_power_regulation",
+                    "device_id": device.id, "firmware": firmware,
+                    "register_address": 0x1023, "register_width": 2,
+                    "prepared_only": True, "physical_transmission": False,
+                    "executable": False,
+                    "firmware_write_applicability": "unverified for V120005/01.36",
+                    "width_candidate": "two_word_feed_in_limit_block_fc16",
+                    "status": "unavailable_missing_original_feed_in_values",
+                    "restrictions": ["missing_original_feed_in_values"],
+                })
+            elif power_value % 100 != 0:
+                commands.append({
+                    "command_id": str(uuid.uuid4()),
+                    "command_type": "prepare_ac_feed_in_limit_block",
+                    "command_category": "ac_power_regulation",
+                    "category": "ac_power_regulation",
+                    "device_id": device.id, "firmware": firmware,
+                    "register_address": 0x1023, "register_width": 2,
+                    "prepared_only": True, "physical_transmission": False,
+                    "executable": False,
+                    "firmware_write_applicability": "unverified for V120005/01.36",
+                    "width_candidate": "two_word_feed_in_limit_block_fc16",
+                    "status": "invalid_power_not_multiple_of_100_w",
+                    "restrictions": ["feed_in_power_limit_type_range_conflict"],
+                })
+            else:
+                raw_words = [mode_value, power_value // 100]
+                command = {
+                    "command_id": str(uuid.uuid4()),
+                    "command_type": "prepare_ac_feed_in_limit_block",
+                    "device_id": device.id, "firmware": firmware,
+                    "protocol_version": ARI_PROTOCOL_VERSION,
+                    "transport": "remote_rtu",
+                    "function_code": 16,
+                    "register_address": 0x1023, "register_width": 2,
+                    "register_hex": "0x1023",
+                    "proposed_value": {
+                        "feed_in_limitation_mode": mode_value,
+                        "feed_in_power_limit_w": power_value,
+                    },
+                    "raw_encoded_words": raw_words,
+                    "encoding": ("0x1023 mode U16 + 0x1024 power raw word "
+                                 "(100 W/LSB); grouped 0x1023/2 candidate"),
+                    "unit": "mode/W",
+                    "expected_readback": {
+                        "raw_words": raw_words,
+                        "decoded": {
+                            "feed_in_limitation_mode": mode_value,
+                            "feed_in_power_limit_w": power_value,
+                        },
+                    },
+                    "documented_source": (
+                        "SOFAR 2021/V1.22/V1.41/V1.43; manual V13.2 section "
+                        "7.4.3 item 3; sofar-modbus 0.34 grouped write note"),
+                    "write_group": {
+                        "documented_grouping": "0x1023/2 (mode + power)",
+                        "individual_word_write_permitted": False,
+                        "requires_atomic_group_write": True,
+                    },
+                }
+                add_plan(command,
+                         width_candidate="two_word_feed_in_limit_block_fc16",
+                         command_category="ac_power_regulation")
+        if proposed.get("unbalanced_support") != original.get("unbalanced_support"):
+            value = proposed.get("unbalanced_support")
+            command = {
+                "command_id": str(uuid.uuid4()),
+                "command_type": "prepare_unbalanced_support_mode",
+                "device_id": device.id, "firmware": firmware,
+                "protocol_version": ARI_PROTOCOL_VERSION,
+                "transport": "remote_rtu",
+                "function_code": 16,
+                "register_address": 0x1038, "register_width": 1,
+                "register_hex": "0x1038",
+                "proposed_value": {"unbalanced_support": value},
+                "raw_encoded_words": [value],
+                "encoding": "U16 0 disabled / 1 enabled",
+                "unit": "mode",
+                "expected_readback": {
+                    "raw_words": [value],
+                    "decoded": {"unbalanced_support": value},
+                },
+                "documented_source": (
+                    "SOFAR 2021 PDF Basic Configuration; V1.22 row 527; "
+                    "V1.41/V1.43 section 4.1; manual V13.2 item 11"),
+            }
+            add_plan(command, width_candidate="single_register_fc16",
+                     command_category="ac_power_regulation")
         status = "no_changes" if not commands else "prepared_review_only"
+        active_categories = []
+        for command in commands:
+            category = command.get("command_category")
+            if category and category not in active_categories:
+                active_categories.append(category)
+        applicable_codes = []
+        for category in active_categories:
+            for code in (readiness_by_category.get(category) or {}).get(
+                    "applicable_blocker_codes", []):
+                if code not in applicable_codes:
+                    applicable_codes.append(code)
+        applicable_blockers = [restrictions_by_code[code]
+                               for code in applicable_codes
+                               if code in restrictions_by_code]
         review = {
             "review_id": str(uuid.uuid4()),
             "reviewed_at": iso_now(),
             "status": status,
             "changes": changes,
+            "changed_categories": active_categories,
             "commands": commands,
             "command_count": len(commands),
             "restoration_plan": session.get("restoration_plan"),
             "restrictions": list(restrictions),
             "blocker_codes": [item["code"] for item in restrictions],
+            "applicable_blocker_codes": applicable_codes,
+            "applicable_blockers": applicable_blockers,
+            "command_readiness": readiness,
             "physical_execution_available": False,
             "physical_transmission": False,
             "executable": False,
             "no_automatic_retry": True,
             "note": ("Review only. There is no unrestricted write interface and no "
                      "physical command is transmitted. Six-word and ten-word Passive "
-                     "scheduling writes are both shown as unverified width candidates."),
+                     "scheduling writes are both shown as unverified width candidates; "
+                     "AC-regulation candidates are grouped and marked unverified. "
+                     "Command-specific prerequisites are in command_readiness."),
         }
         return review
 
@@ -1156,13 +2246,16 @@ class InteractiveControlManager:
                 "changes": review["changes"],
                 "commands": [
                     {"command_type": item.get("command_type"),
+                     "command_category": item.get("command_category"),
                      "register_address": item.get("register_address"),
                      "register_width": item.get("register_width"),
                      "raw_encoded_words": item.get("raw_encoded_words"),
                      "width_candidate": item.get("width_candidate")}
                     for item in review["commands"]
                 ],
+                "changed_categories": review.get("changed_categories") or [],
                 "blocker_codes": review["blocker_codes"],
+                "applicable_blocker_codes": review.get("applicable_blocker_codes") or [],
                 "summary": "Proposed command reviewed (preparation only, not transmitted)",
                 "display_label": "Command reviewed",
                 "physical_transmission": False,
@@ -1179,10 +2272,21 @@ class InteractiveControlManager:
                         "error_message": str(exc), "state": self.state(device_id)}
             readiness = _build_readiness(self.runtime, device)
             restrictions = _restriction_entries(readiness)
+            evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
+            records = _actual_records(evidence)
+            ac_records = _ac_records(evidence)
+            command_readiness = _command_readiness(
+                restrictions, session, records, ac_records)
             review = session.get("last_review")
             if review is None or review.get("status") == "no_changes":
                 review = self._command_review(device, session, restrictions)
                 session["last_review"] = review
+            applicable_codes = list(review.get("applicable_blocker_codes") or [])
+            if not applicable_codes:
+                applicable_codes = [item["code"] for item in restrictions]
+            applicable_set = set(applicable_codes)
+            applicable_blockers = [item for item in restrictions
+                                   if item["code"] in applicable_set]
             live = _live_payload(self.runtime, device)
             electrical_before = {
                 "timestamp": live["timestamp"], "cycle_id": live["cycle_id"],
@@ -1199,10 +2303,13 @@ class InteractiveControlManager:
                 "physical_write_authorized": False,
                 "status": "REFUSED_PRECONDITIONS_NOT_SATISFIED",
                 "review": review,
-                "blockers": restrictions,
+                "changed_categories": review.get("changed_categories") or [],
+                "command_readiness": command_readiness,
+                "applicable_blocker_codes": applicable_codes,
+                "blockers": applicable_blockers,
                 "electrical_before": electrical_before,
                 "message": ("Proposed command was NOT transmitted. Exact unresolved "
-                            "prerequisites are listed in blockers."),
+                            "command-specific prerequisites are listed in blockers."),
             }
             if review.get("status") == "no_changes":
                 outcome.update({
@@ -1217,10 +2324,13 @@ class InteractiveControlManager:
                 "error_category": outcome["error_category"],
                 "executed": False,
                 "physical_transmission": False,
-                "blocker_codes": [item["code"] for item in restrictions],
+                "blocker_codes": applicable_codes,
+                "changed_categories": review.get("changed_categories") or [],
+                "command_readiness": command_readiness,
                 "changes": review.get("changes"),
                 "commands": [
                     {"command_type": item.get("command_type"),
+                     "command_category": item.get("command_category"),
                      "register_address": item.get("register_address"),
                      "register_width": item.get("register_width"),
                      "raw_encoded_words": item.get("raw_encoded_words"),
@@ -1249,13 +2359,14 @@ class InteractiveControlManager:
                             validation_result={
                                 "status": outcome["status"],
                                 "executed": False,
-                                "blocker_codes": [item["code"] for item in restrictions],
+                                "blocker_codes": applicable_codes,
+                                "command_readiness": command_readiness,
                                 "firmware_write_applicability": "unverified for V120005/01.36",
                             },
                             simulated_transmission_result={
                                 "status": "not_transmitted",
                                 "physical_transmission": False,
-                                "blockers": [item["code"] for item in restrictions],
+                                "blockers": applicable_codes,
                             },
                             simulated_readback=None,
                             execution_classification=EXECUTION_CLASSIFICATION)
@@ -1276,6 +2387,19 @@ class InteractiveControlManager:
                         "error_message": str(exc), "state": self.state(device_id)}
             readiness = _build_readiness(self.runtime, device)
             restrictions = _restriction_entries(readiness)
+            evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
+            records = _actual_records(evidence)
+            ac_records = _ac_records(evidence)
+            command_readiness = _command_readiness(
+                restrictions, session, records, ac_records)
+            restoration_entry = next(
+                (item for item in command_readiness
+                 if item["category"] == "configuration_restoration"), None)
+            restoration_codes = (restoration_entry or {}).get(
+                "applicable_blocker_codes") or [item["code"] for item in restrictions]
+            restoration_set = set(restoration_codes)
+            restoration_blockers = [item for item in restrictions
+                                    if item["code"] in restoration_set]
             plan = session.get("restoration_plan")
             if plan is None:
                 plan = {
@@ -1283,6 +2407,7 @@ class InteractiveControlManager:
                     "reason": session.get("snapshot_error") or "original snapshot incomplete",
                     "physical_transmission": False,
                     "executable": False,
+                    "order_physically_unverified": True,
                 }
             result = {
                 "request_status": "failure",
@@ -1292,10 +2417,14 @@ class InteractiveControlManager:
                 "executed": False,
                 "physical_transmission": False,
                 "physical_write_authorized": False,
+                "command_category": "configuration_restoration",
+                "command_readiness": command_readiness,
+                "applicable_blocker_codes": restoration_codes,
                 "restoration_plan": plan,
-                "blockers": restrictions,
+                "blockers": restoration_blockers,
                 "message": ("Restoration plan prepared from captured original configuration; "
-                            "no physical write was transmitted. Exact blockers are listed."),
+                            "no physical write was transmitted. Exact command-specific "
+                            "restoration blockers are listed."),
             }
             session["last_restore"] = result
             self._record_event(session, "interactive_control_restore_requested", {
@@ -1303,7 +2432,11 @@ class InteractiveControlManager:
                 "executed": False,
                 "physical_transmission": False,
                 "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
-                "blocker_codes": [item["code"] for item in restrictions],
+                "ac_power_regulation_snapshot_sha256": session.get(
+                    "ac_power_regulation_snapshot_sha256"),
+                "command_category": "configuration_restoration",
+                "command_readiness": command_readiness,
+                "blocker_codes": restoration_codes,
                 "summary": "Original configuration restoration plan prepared (not executed)",
                 "display_label": "Restore preview",
                 "physical_transmission": False,
@@ -1361,6 +2494,6 @@ def control_events(runtime, device_id: str, *, start: str | None = None,
 
 
 __all__ = [
-    "INTERACTIVE_CONTRACT", "PARAMETERS", "InteractiveControlManager",
-    "control_events",
+    "INTERACTIVE_CONTRACT", "PARAMETERS", "AC_REGULATION_SETTINGS",
+    "InteractiveControlManager", "control_events",
 ]

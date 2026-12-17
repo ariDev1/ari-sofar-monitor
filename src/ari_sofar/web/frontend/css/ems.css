@@ -104,3 +104,10 @@
 .ems-control-details { margin-top: 6px; }
 .ems-control-details summary { cursor: pointer; color: var(--accent); font: .56rem var(--mono); }
 .ems-control-review-body, .ems-control-restrictions-body { margin: 5px 0 0; padding: 6px; border: 1px solid var(--border); background: var(--inset); color: var(--muted); font: .51rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
+
+/* AC Power Regulation compact comparison and readiness matrix. */
+.ems-ac-regulation-table th, .ems-ac-regulation-table td { vertical-align: top; }
+.ems-control-ac-actual { font-size: .50rem; line-height: 1.35; overflow-wrap: anywhere; }
+.ems-control-meaning { max-width: 360px; font-size: .50rem; line-height: 1.35; color: var(--muted); overflow-wrap: anywhere; }
+.ems-control-ac-actual.unavailable { opacity: .75; }
+#ems-ac-regulation-heading { text-transform: none; }

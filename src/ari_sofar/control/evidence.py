@@ -97,7 +97,9 @@ def _latest_field(db, device_id: str, field_id: str,
             for key in ("unit", "scale", "data_type", "word_order", "address",
                         "word_offset", "word_count", "definition_source",
                         "firmware_applicability", "semantic_status",
-                        "sign_status", "decoder_version"):
+                        "sign_status", "decoder_version", "access",
+                        "capability_status", "exception_applied",
+                        "interpretation", "semantic_qualification"):
                 if key in field_payload:
                     result[key] = field_payload[key]
         return result
@@ -133,7 +135,8 @@ def read_persisted_control_evidence(database: str | Path, device_id: str
     try:
         records = _latest_auxiliary(
             db, device_id,
-            ("remote_control_mask", "remote3_mask", "energy_storage_mode",
+            ("remote_control_mask", "remote3_mask", "config_basic_mask",
+             "config_battery_mask", "energy_storage_mode",
              "power_control_flags", "remote_on_off_control"))
     except sqlite3.Error as exc:
         return {"capability_evidence": {}, "configuration_readback": {},
@@ -152,11 +155,49 @@ def read_persisted_control_evidence(database: str | Path, device_id: str
                 db, device_id, "passive_timeout_action",
                 ("passive_timeout_group",)),
             "passive_manual_gdes": _latest_field(
-                db, device_id, "passive_manual_gdes", ("passive_setpoints",)),
+                db, device_id, "passive_manual_gdes",
+                ("passive_setpoints", "passive_scheduling_block")),
             "passive_battery_min": _latest_field(
-                db, device_id, "passive_battery_min", ("passive_setpoints",)),
+                db, device_id, "passive_battery_min",
+                ("passive_setpoints", "passive_scheduling_block")),
             "passive_battery_max": _latest_field(
-                db, device_id, "passive_battery_max", ("passive_setpoints",)),
+                db, device_id, "passive_battery_max",
+                ("passive_setpoints", "passive_scheduling_block")),
+            "export_limitation_mode": _latest_field(
+                db, device_id, "export_limitation_mode",
+                ("export_limitation_mode",)),
+            "export_power_limit": _latest_field(
+                db, device_id, "export_power_limit", ("export_power_limit",)),
+            "unbalanced_support": _latest_field(
+                db, device_id, "unbalanced_support", ("unbalanced_support",)),
+            "parallel_control": _latest_field(
+                db, device_id, "parallel_control", ("parallel_control",)),
+            "pcc_power_deviation": _latest_field(
+                db, device_id, "pcc_power_deviation",
+                ("pcc_power_group", "pcc_power_deviation")),
+            "pcc_input_power_control": _latest_field(
+                db, device_id, "pcc_input_power_control",
+                ("pcc_power_group", "pcc_input_power_control")),
+            "pcc_input_limit_power": _latest_field(
+                db, device_id, "pcc_input_limit_power",
+                ("pcc_power_group", "pcc_input_limit_power")),
+            "pcc_measurement_source_mode": _latest_field(
+                db, device_id, "pcc_measurement_source_mode",
+                ("pcc_measurement_source_mode",)),
+            "peak_shaving_max_import_power": _latest_field(
+                db, device_id, "peak_shaving_max_import_power",
+                ("peak_shaving_max_import_power",
+                 "peak_shaving_discharge_threshold", "peak_shaving_parameters")),
+            "peak_shaving_max_export_power": _latest_field(
+                db, device_id, "peak_shaving_max_export_power",
+                ("peak_shaving_max_export_power",
+                 "peak_shaving_charge_threshold", "peak_shaving_parameters")),
+            "peak_shaving_grid_charge_enable": _latest_field(
+                db, device_id, "peak_shaving_grid_charge_enable",
+                ("peak_shaving_grid_charge_enable", "peak_shaving_parameters")),
+            "peak_shaving_backup_soc_limit": _latest_field(
+                db, device_id, "peak_shaving_backup_soc_limit",
+                ("peak_shaving_backup_soc_limit", "peak_shaving_parameters")),
             "configured_battery_charge_limit": _latest_field(
                 db, device_id, "battery_max_charge_current",
                 ("battery_configured_limits",)),
@@ -171,12 +212,15 @@ def read_persisted_control_evidence(database: str | Path, device_id: str
     capability = {
         "remote1_mask": _mask_value(records.get("remote_control_mask")),
         "remote3_mask": _mask_value(records.get("remote3_mask")),
+        "config_basic_mask": _mask_value(records.get("config_basic_mask")),
+        "config_battery_mask": _mask_value(records.get("config_battery_mask")),
         "provenance": {
             name: {key: record[key] for key in
                    ("observed_at", "kind", "raw_address", "snapshot_id",
                     "raw_words")}
             for name, record in records.items()
             if name in ("remote_control_mask", "remote3_mask",
+                        "config_basic_mask", "config_battery_mask",
                         "energy_storage_mode", "power_control_flags",
                         "remote_on_off_control")
         },
@@ -236,6 +280,11 @@ def read_persisted_control_evidence(database: str | Path, device_id: str
             "data_type": record.get("data_type"),
             "semantic_status": record.get("semantic_status"),
             "sign_status": record.get("sign_status"),
+            "access": record.get("access"),
+            "capability_status": record.get("capability_status"),
+            "exception_applied": record.get("exception_applied"),
+            "interpretation": record.get("interpretation"),
+            "semantic_qualification": record.get("semantic_qualification"),
         }
     return {
         "capability_evidence": capability,

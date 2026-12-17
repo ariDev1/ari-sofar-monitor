@@ -119,6 +119,51 @@ def _seed_control_evidence(database, device, at):
                         "data_type": "I32", "semantic_status": "documented_unverified",
                         "sign_status": "unresolved"}}}, "success"),
         ])
+        _add_aux(store, device.id, at, "diagnostics_regulation_research", [
+            ("config_basic_mask", 0x1000, 4,
+             (16895, 25598, 30, 65535), "0x41FF63FE001EFFFF", "success"),
+            ("config_battery_mask", 0x1040, 4,
+             (0, 4, 2047, 65535), "0x0000000407FFFFFF", "success"),
+            ("export_limitation_mode", 0x1023, 1, (0,), {
+                "fields": {"export_limitation_mode": {
+                    "parameter_id": "export_limitation_mode", "address": 0x1023,
+                    "raw_words": [0], "value": 0, "unit": "mode", "scale": 1,
+                    "data_type": "U16", "semantic_status": "documented_unverified"}}},
+             "success"),
+            ("export_power_limit", 0x1024, 1, (0,), {
+                "fields": {"export_power_limit": {
+                    "parameter_id": "export_power_limit", "address": 0x1024,
+                    "raw_words": [0], "value": 0, "unit": "W", "scale": 100,
+                    "data_type": "U16", "semantic_status": "documented_unverified"}}},
+             "success"),
+            ("unbalanced_support", 0x1038, 1, (1,), {
+                "fields": {"unbalanced_support": {
+                    "parameter_id": "unbalanced_support", "address": 0x1038,
+                    "raw_words": [1], "value": 1, "unit": "mode", "scale": 1,
+                    "data_type": "U16", "semantic_status": "documented_unverified"}}},
+             "success"),
+            ("parallel_control", 0x1035, 1, (0,), {
+                "fields": {"parallel_control": {
+                    "parameter_id": "parallel_control", "address": 0x1035,
+                    "raw_words": [0], "value": 0, "unit": "mode", "scale": 1,
+                    "data_type": "U16", "semantic_status": "documented_unverified"}}},
+             "success"),
+            ("pcc_power_group", 0x1069, 3, (0, 0, 0), {
+                "fields": {
+                    "pcc_power_deviation": {
+                        "parameter_id": "pcc_power_deviation", "address": 0x1069,
+                        "raw_words": [0], "value": 0, "unit": "W", "scale": 1,
+                        "data_type": "I16", "semantic_status": "documented_unverified"},
+                    "pcc_input_power_control": {
+                        "parameter_id": "pcc_input_power_control", "address": 0x106A,
+                        "raw_words": [0], "value": 0, "unit": "mode", "scale": 1,
+                        "data_type": "U16", "semantic_status": "documented_unverified"},
+                    "pcc_input_limit_power": {
+                        "parameter_id": "pcc_input_limit_power", "address": 0x106B,
+                        "raw_words": [0], "value": 0, "unit": "W", "scale": 100,
+                        "data_type": "U16", "semantic_status": "documented_unverified"},
+                }}, "success"),
+        ])
     finally:
         store.close()
 
@@ -131,6 +176,8 @@ def _service(tmp_path):
     build_production_db(production, [home, lab], offsets=(0, 1),
                         start=now)
     _seed_control_evidence(production, home, now - timedelta(seconds=1))
+    _seed_control_evidence(production, lab,
+                           now - timedelta(seconds=1, milliseconds=1))
     config = make_config(tmp_path, [home, lab])
     settings = Settings(str(production),
                         str(ROOT / "registers/sofar_hyd_g3.toml"),
@@ -316,3 +363,160 @@ def _scenario(tmp_path):
 
 def test_interactive_control_workflow_is_restricted_and_audited(tmp_path):
     _scenario(tmp_path)
+
+
+def test_ac_power_regulation_readbacks_and_command_specific_readiness(tmp_path):
+    app, home, lab, production = _service(tmp_path)
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            modes = next(item for item in state["parameters"]
+                         if item["key"] == "energy_storage_mode")
+            assert [choice["value"] for choice in modes["choices"]] == [0, 3, 4]
+            assert "Peak Shaving" in " ".join(choice["label"] for choice in modes["choices"])
+            ac = {item["key"]: item for item in state["ac_power_regulation"]}
+            assert len(ac) == 11
+            for key in ("feed_in_limitation_mode", "feed_in_power_limit_w",
+                        "unbalanced_support"):
+                assert ac[key]["proposal_editable"] is True
+                assert ac[key]["read_only"] is False
+                assert ac[key]["command_availability"]["physical_executable"] is False
+                assert ac[key]["capability_mask"]["supported"] is True
+            assert ac["feed_in_limitation_mode"]["ari_actual_physical_value"] == 0
+            assert ac["feed_in_limitation_mode"]["labor_actual_physical_value"] == 0
+            assert ac["feed_in_limitation_mode"]["actual_observed_at"]
+            assert ac["feed_in_power_limit_w"]["ari_actual_physical_value"] == 0
+            assert ac["unbalanced_support"]["ari_actual_physical_value"] == 1
+            assert ac["unbalanced_support"]["labor_actual_physical_value"] == 1
+            assert ac["pcc_purchase_control_enable"]["read_only"] is True
+            assert ac["pcc_purchase_control_enable"]["ari_actual_physical_value"] == 0
+            assert ac["pcc_purchase_power_limit_w"]["read_only"] is True
+            assert ac["pcc_power_bias_w"]["read_only"] is True
+            assert ac["pcc_power_bias_w"]["ari_actual_physical_value"] == 0
+            assert "falsify PCC measurements" in ac["pcc_power_bias_w"]["restriction"]
+            assert "bypass export restrictions" in ac["pcc_power_bias_w"]["restriction"]
+            assert ac["pcc_purchase_control_enable"]["capability_mask"]["supported"] is False
+            assert ac["peak_shaving_max_import_power_w"]["capability_mask"]["supported"] is True
+            assert ac["peak_shaving_max_import_power_w"]["actual_physical_value"] is None
+            assert ac["peak_shaving_max_import_power_w"]["read_only"] is True
+            assert ac["peak_shaving_grid_charge_enable"]["capability_mask"]["supported"] is False
+            assert ac["peak_shaving_backup_soc_limit_pct"]["capability_mask"]["supported"] is False
+            assert ac["self_use_deadband_w"]["read_only"] is True
+            assert ac["self_use_deadband_w"]["actual_physical_value"] is None
+            assert "100 W" in ac["self_use_deadband_w"]["documented_meaning"]
+            # No physical control is exposed for unsupported/unverified parameters.
+            assert all(not item["command_availability"]["physical_executable"]
+                       for item in ac.values())
+
+            readiness = {item["category"]: item for item in state["command_readiness"]}
+            assert set(readiness) == {
+                "operating_mode_selection", "passive_scheduling",
+                "ac_power_regulation", "configuration_restoration"}
+            assert "firmware_write_width_unverified" not in \
+                readiness["operating_mode_selection"]["applicable_blocker_codes"]
+            assert "firmware_write_width_unverified" in \
+                readiness["passive_scheduling"]["applicable_blocker_codes"]
+            assert "timeout_action_semantics_conflict" in \
+                readiness["passive_scheduling"]["applicable_blocker_codes"]
+            assert "timeout_action_semantics_conflict" not in \
+                readiness["operating_mode_selection"]["applicable_blocker_codes"]
+            assert "feed_in_limitation_mode_semantics_conflict" in \
+                readiness["ac_power_regulation"]["applicable_blocker_codes"]
+            assert "unbalanced_support_effectiveness_unverified" in \
+                readiness["ac_power_regulation"]["applicable_blocker_codes"]
+            assert "firmware_write_width_unverified" not in \
+                readiness["ac_power_regulation"]["applicable_blocker_codes"]
+            assert "restoration_order_physically_unverified" in \
+                readiness["configuration_restoration"]["applicable_blocker_codes"]
+            assert "independent_emoni_validation_pending" not in \
+                readiness["configuration_restoration"]["applicable_blocker_codes"]
+            assert any("Parallel Control 0x1035=0" in item for item in
+                       readiness["ac_power_regulation"]["resolved_prerequisites"])
+
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session", json={})).json()
+            assert session["request_status"] == "success"
+            assert session["session"]["original_ac_power_regulation"] == {
+                "feed_in_limitation_mode": 0, "feed_in_power_limit_w": 0,
+                "unbalanced_support": 1}
+            assert session["session"]["ac_power_regulation_snapshot_sha256"]
+            assert session["session"]["restoration_plan_preview"][
+                "ac_power_regulation_restoration"]["original_values"][
+                "unbalanced_support"] == 1
+
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 4,
+                                 "feed_in_limitation_mode": 2,
+                                 "feed_in_power_limit_w": 200,
+                                 "unbalanced_support": 0}})).json()
+            assert proposed["request_status"] == "success"
+            assert proposed["changed_values"]["feed_in_power_limit_w"] == 200
+            bad_step = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"feed_in_power_limit_w": 150}})).json()
+            assert bad_step["request_status"] == "failure"
+            assert "multiple of 100 W" in bad_step["error_message"]
+            read_only_ac = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"pcc_power_bias_w": 10}})).json()
+            assert read_only_ac["request_status"] == "failure"
+            assert "read-only" in read_only_ac["error_message"].lower()
+            unsupported_ac = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"pcc_purchase_control_enable": 1}})).json()
+            assert unsupported_ac["request_status"] == "failure"
+            assert "read-only" in unsupported_ac["error_message"].lower()
+
+            review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert review["request_status"] == "success"
+            payload = review["review"]
+            assert set(payload["changed_categories"]) == {
+                "operating_mode_selection", "ac_power_regulation"}
+            by_type = {item["command_type"]: item for item in payload["commands"]}
+            assert by_type["prepare_ac_feed_in_limit_block"]["register_address"] == 0x1023
+            assert by_type["prepare_ac_feed_in_limit_block"]["register_width"] == 2
+            assert by_type["prepare_ac_feed_in_limit_block"]["raw_encoded_words"] == [2, 2]
+            assert by_type["prepare_unbalanced_support_mode"]["register_address"] == 0x1038
+            assert by_type["prepare_unbalanced_support_mode"]["raw_encoded_words"] == [0]
+            assert by_type["prepare_operating_mode_transition"]["raw_encoded_words"] == [4]
+            assert all(item["executable"] is False for item in payload["commands"])
+            assert "firmware_write_width_unverified" not in \
+                payload["applicable_blocker_codes"]
+            assert "feed_in_limitation_mode_semantics_conflict" in \
+                payload["applicable_blocker_codes"]
+
+            apply = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert apply["request_status"] == "failure"
+            codes = {item["code"] for item in apply["blockers"]}
+            assert "feed_in_limitation_mode_semantics_conflict" in codes
+            assert "unbalanced_support_effectiveness_unverified" in codes
+            assert "mode_peak_shaving_behavior_unverified" in codes
+            assert "physical_command_gateway_not_deployed" in codes
+            assert "operator_authorization_not_granted" in codes
+            assert "firmware_write_width_unverified" not in codes
+            assert apply["changed_categories"] == payload["changed_categories"]
+            assert apply["executed"] is False and apply["physical_transmission"] is False
+
+            restore = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore", json={})).json()
+            ac_restore = restore["restoration_plan"]["ac_power_regulation_restoration"]
+            assert ac_restore["original_values"]["unbalanced_support"] == 1
+            assert ac_restore["original_values"]["feed_in_limitation_mode"] == 0
+            actions = {item["action"] for item in ac_restore["candidates"]}
+            assert "restore_feed_in_limitation_block_0x1023" in actions
+            assert "restore_unbalanced_support_0x1038" in actions
+            assert restore["executed"] is False and restore["physical_transmission"] is False
+            assert all(item["code"] != "independent_emoni_validation_pending"
+                       for item in restore["blockers"])
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end", json={})
+        finally:
+            await client.close()
+    asyncio.run(run())

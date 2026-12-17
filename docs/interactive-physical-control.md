@@ -15,14 +15,30 @@ shows **Interactive physical control · ARI only · restricted**:
   session, captures an immutable original configuration snapshot (verified
   SHA-256) from persisted physical FC03 readbacks, records the live baseline,
   and opens a hash-chained control-audit session.
-* **Proposed operator values** for the eight reviewed parameters. Editing calls
-  a validation endpoint only; it never transmits a physical command.
+* **Proposed operator values** for the eight reviewed Passive/mode parameters
+  plus preparation-only AC Power Regulation proposals (`0x1023`, `0x1024`,
+  `0x1038`). Editing calls a validation endpoint only; it never transmits a
+  physical command.
+* **AC Power Regulation** compact section shows actual ARI/Labor readbacks,
+  documented meanings/ranges/evidence, masks, firmware applicability and
+  command availability for feed-in limitation/regulation method (`0x1023`),
+  feed-in power limit (`0x1024`), Unbalanced Support (`0x1038`), PCC Purchase
+  Control (`0x106A/0x106B`), PCC Power Bias (`0x1069`, strictly read-only),
+  Peak Shaving mode/parameters (`0x1110=4`, `0x1130–0x1135`) and the documented
+  self-use ΔP < 100 W deadband (no register). The mode selector exposes 0
+  Self-use, 3 Passive and 4 Peak Shaving.
+* **Command-specific physical readiness matrix** separates unresolved
+  prerequisites for operating-mode selection, Passive scheduling/watchdog, AC
+  power regulation and configuration restoration instead of applying one
+  identical blocker list to every operation. All categories remain physically
+  non-executable.
 * **Review proposed command** validates changes and produces exact FC16
   candidate encodings, expected readbacks, changed values and the ordered
   restoration preview. Passive scheduling changes show *both* the legacy
   six-word `0x1187/6` and the V1.41/V1.43 ten-word `0x1187/10` candidates,
   both explicitly marked `firmware_write_applicability = unverified for
-  V120005/01.36`; neither width is assumed executable.
+  V120005/01.36`; neither width is assumed executable. AC-regulation changes
+  show grouped `0x1023/2` and single-word `0x1038` candidates.
 * **Apply authorized settings** re-runs readiness/restriction evaluation and
   records the request in the audit chain. Because the exact unresolved
   prerequisites below are not satisfied, it returns `REFUSED_PRECONDITIONS_
@@ -30,8 +46,9 @@ shows **Interactive physical control · ARI only · restricted**:
   full categorised blocker list; no transport/coordinator call is made.
 * **Restore original configuration** prepares the ordered restoration plan
   (timeout/action → Passive scheduling block → energy-storage mode, plus the
-  ten-word extended-schedule candidate) from the captured snapshot and returns
-  `PREPARED_RESTORATION_NOT_EXECUTED`; it never writes.
+  ten-word extended-schedule candidate and AC Power Regulation original
+  candidates with a separate SHA-256 digest) from the captured snapshot and
+  returns `PREPARED_RESTORATION_NOT_EXECUTED`; it never writes.
 * **End control session** closes the session, finishes the audit session and
   releases session state.
 
@@ -42,7 +59,7 @@ A proposal is rejected for unknown fields, non-integers, out-of-range values,
 
 | Parameter | Register | Type / unit / sign | Proposal | Current physical readback |
 |---|---:|---|---|---|
-| Energy storage operating mode | `0x1110/1` | U16 enum 0 self-use, 1 TOU, 2 timed, 3 Passive, 4 peak-shaving | Editable proposal 0 or 3 | 0 self-use |
+| Energy storage operating mode | `0x1110/1` | U16 enum 0 self-use, 1 TOU, 2 timed, 3 Passive, 4 Peak Shaving | Editable proposal 0, 3 or 4 | 0 self-use |
 | Communication timeout | `0x1184/1` | U16 s, 0 disables timeout | Editable proposal 0..65535 | 0 s |
 | Timeout fallback action | `0x1185/1` | U16 enum; 0 Standby, 1 conflicts V1.22 restore previous vs V1.41/V1.43 Hold last state | **Read-only** (conflicting semantics) | 0 |
 | Desired grid power — Gdes | `0x1187/2` | I32 W, high-word-first, + import / − export | Editable proposal within configured EMS research envelope | 0 W raw `[0,0]` |
@@ -130,6 +147,13 @@ proposal editing, review, audit and restoration preview are functional.
 `Apply authorized settings` and `Restore original configuration` are
 deliberately restricted and return exact blocker codes; no physical write is
 sent. No battery/grid protection setting is exposed or changed.
+
+## 5a. AC Power Regulation and separate prerequisites
+
+See [AC power regulation and command readiness](research/ac-power-regulation-and-command-readiness.md)
+for manual V13.2 findings, actual ARI/Labor register comparison, command-specific
+readiness matrix and ranked experiments. Physical execution remains unavailable
+for every category; no allowlist or gateway change was made for this update.
 
 ## 6. API routes
 

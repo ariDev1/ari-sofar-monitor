@@ -132,6 +132,7 @@ def prepare_command_plan(command_type, *, device_id: str,
                          gdes_w: Any = None, blo_w: Any = None, bup_w: Any = None,
                          timeout_s: Any = None, timeout_action: Any = None,
                          mode: Any = None,
+                         allow_unverified_peak_shaving: bool = False,
                          original_configuration: Mapping[str, Any] | None = None,
                          current_configuration: Mapping[str, Any] | None = None,
                          required_capability_evidence: Mapping[str, Any] | None = None,
@@ -339,8 +340,13 @@ def prepare_command_plan(command_type, *, device_id: str,
     if ctype == CommandType.PREPARE_OPERATING_MODE_TRANSITION:
         mode_value = _int_value(mode if mode is not None else value, "mode",
                                 minimum=0, maximum=4)
-        if mode_value not in (0, 3):
-            raise ValueError("Initial restricted mode transition permits only 0 self-use or 3 Passive")
+        allowed_modes = (0, 3, 4) if allow_unverified_peak_shaving else (0, 3)
+        if mode_value not in allowed_modes:
+            raise ValueError(
+                "Initial restricted mode transition permits only 0 self-use or "
+                "3 Passive" if not allow_unverified_peak_shaving else
+                "Interactive preparation mode transition permits 0 self-use, "
+                "3 Passive or 4 Peak Shaving (unverified preparation only)")
         register = READ_CONTROL_REGISTERS[0x1110]
         plan = _write_plan(
             ctype, {"parameter_id": register.parameter_id},
@@ -354,12 +360,16 @@ def prepare_command_plan(command_type, *, device_id: str,
                 "required_precedence": (
                     "configure timeout/action and setpoints before entering Passive"
                     if mode_value == 3 else
+                    "verify Peak Shaving parameters and transition semantics before entering Peak Shaving"
+                    if mode_value == 4 else
                     "restore self-use/autonomous mode and verify operating state"),
                 "activation_sequence_documented": False,
+                "peak_shaving_behavior_unverified": mode_value == 4,
             },
             extra_disallowed=[
                 "fc06_vs_fc16_support_for_single_u16_undocumented",
                 "mode_activation_precedence_and_reset_semantics_unverified",
+                *(["peak_shaving_behavior_unverified"] if mode_value == 4 else []),
             ],
             device_id=device_id, firmware=firmware, transport=transport, **{
                 k: v for k, v in common.items()
