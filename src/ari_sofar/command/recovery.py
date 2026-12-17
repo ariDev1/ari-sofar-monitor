@@ -1,0 +1,479 @@
+"""Out-of-process restoration of an unresolved physical session.
+
+Only the existing gateway owns RS485. The live monitor is paused and drained
+through its public acquisition API before each gateway command; it is resumed
+in a finally block. This tool is intentionally never invoked by acquisition.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import time
+from urllib.request import Request, urlopen
+import uuid
+
+from ari_sofar.command.unbalanced_support import (
+    PhysicalCommandClient, load_physical_command_authorization,
+    validate_command_token_file, evaluate_operating_mode_preflight,
+    evaluate_passive_schedule_preflight,
+)
+from ari_sofar.command.physical import verify_physical_snapshot
+from ari_sofar.control.audit import ControlAuditStore
+from ari_sofar.control.evidence import read_persisted_control_evidence
+from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
+from ari_sofar.devices import get_device, load_settings
+from ari_sofar.ems.adapter import ProductionMeasurementAdapter
+from ari_sofar.ems.config import load_ems_config
+from ari_sofar.ems.models import iso_now
+from ari_sofar.ems.simulator import encode_passive_setpoints
+from ari_sofar.web.queries import EvidenceQueries
+
+
+class RecoveryRefused(RuntimeError):
+    """No physical write should be sent (or a result needs operator reconciliation)."""
+
+
+def _digest(payload):
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"))
+                          .encode()).hexdigest()
+
+
+def _api(base, method, path, body=None):
+    request = Request(base.rstrip("/") + path, method=method,
+                      data=(json.dumps(body).encode() if body is not None else None),
+                      headers={"Content-Type": "application/json"})
+    with urlopen(request, timeout=40) as response:
+        return json.load(response)
+
+
+def _atomic_new(path, payload):
+    path = Path(path)
+    if path.exists():
+        raise RecoveryRefused("Recovery evidence already exists; never overwrite it")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        json.dump(payload, stream, sort_keys=True, indent=2)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _journal(path, entry):
+    with open(path, "a", encoding="utf-8") as stream:
+        stream.write(json.dumps(entry, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _new_journal(path, entry):
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        stream.write(json.dumps(entry, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def load_capture(path):
+    path = Path(path)
+    if path.stat().st_mode & 0o077:
+        raise RecoveryRefused("Capture permissions must be owner-only")
+    capture = json.loads(path.read_text())
+    digest = capture.pop("capture_sha256")
+    try:
+        if digest != _digest(capture):
+            raise RecoveryRefused("Captured session digest mismatch")
+        if capture.get("contract") != "ari_restoration_recovery_snapshot_v1":
+            raise RecoveryRefused("Unknown captured session contract")
+        original = capture["original_values"]
+        snapshot = verify_physical_snapshot(capture["physical_snapshot"])
+        if (capture["device_id"] != "inverter_home" or
+                snapshot["integrity_sha256"] != capture["snapshot_integrity_sha256"] or
+                any(snapshot.get(key) != original.get(key) for key in
+                    ("energy_storage_mode", "gdes_w", "blo_w", "bup_w")) or
+                any(original.get(key) is None for key in
+                    ("energy_storage_mode", "gdes_w", "blo_w", "bup_w"))):
+            raise RecoveryRefused("Captured identity/original incomplete")
+        return capture
+    finally:
+        capture["capture_sha256"] = digest
+
+
+def _live_session(base, capture):
+    state = _api(base, "GET", "/api/v1/ems/devices/inverter_home/control")
+    session = state.get("session") or {}
+    if (session.get("session_id") != capture["session_id"] or
+            session.get("audit_session_id") != capture["audit_session_id"] or
+            session.get("snapshot_integrity_sha256") !=
+            capture["snapshot_integrity_sha256"] or
+            session.get("original_values") != capture["original_values"]):
+        raise RecoveryRefused("Running session no longer matches immutable capture")
+    return state
+
+
+def derive_verified_from_audit(capture, store):
+    """Reconstruct last verified mode/schedule from persisted physical proof.
+
+    Capture files are written before the first write, so after a process
+    interruption the original snapshot alone does not identify the current
+    changed values. Only hash-chained commands that were physically
+    transmitted and had a matching immediate FC03 readback contribute.
+    """
+    verified = dict(capture.get("current_verified_values")
+                    or capture["original_values"])
+    for command in store.physical_commands(capture["audit_session_id"]):
+        readback = command.get("readback") or {}
+        if not command.get("physical_transmission") or \
+                readback.get("match") is not True:
+            continue
+        register = readback.get("register_address")
+        if register == 0x1187:
+            decoded = readback.get("decoded") or readback.get("value")
+            if isinstance(decoded, Mapping):
+                for field in ("gdes_w", "blo_w", "bup_w"):
+                    if field in decoded:
+                        verified[field] = decoded[field]
+        elif register == 0x1110:
+            value = readback.get("value")
+            if isinstance(value, int) and not isinstance(value, bool):
+                verified["energy_storage_mode"] = value
+    return verified
+
+
+def prepare_authorization(capture, *, template_path, authorization_path,
+                          operator, operator_on_site,
+                          independent_shutdown_ready,
+                          explicit_write_authorization):
+    """Create an owner-only exact-original grant; never transmit a command."""
+    if (not operator_on_site or not independent_shutdown_ready or
+            not explicit_write_authorization or not operator or len(operator) > 200):
+        raise RecoveryRefused("Explicit on-site, independent-shutdown and write confirmations required")
+    template_path = Path(template_path)
+    if template_path.stat().st_mode & 0o077:
+        raise RecoveryRefused("Template must be owner-only")
+    template = json.loads(template_path.read_text())
+    if set(template) != {"gateway_address", "gateway_port", "gateway_channel",
+                         "expected_serial_path", "command_token_file"}:
+        raise RecoveryRefused("Unexpected gateway template fields")
+    validate_command_token_file(template["command_token_file"])
+    original = capture["original_values"]
+    keys = ("energy_storage_mode", "gdes_w", "blo_w", "bup_w")
+    exact = {key: original[key] for key in keys}
+    if exact["energy_storage_mode"] not in (0, 3) or any(
+            isinstance(value, bool) or not isinstance(value, int)
+            for value in exact.values()):
+        raise RecoveryRefused("Original has invalid mode or schedule words")
+    now = datetime.now(timezone.utc)
+    auth = {
+        **template, "authorization_id": "restoration-" + uuid.uuid4().hex,
+        "operator": operator, "experiment_id": "recovery-" + capture["session_id"],
+        "device_id": "inverter_home", "firmware": "V120005",
+        "protocol_version": "01.36", "purpose": "restore_only",
+        "recovery_session_id": capture["session_id"],
+        "recovery_snapshot_sha256": capture["snapshot_integrity_sha256"],
+        "recovery_original": exact,
+        "issued_at": now.isoformat(),
+        "expires_at": (now + timedelta(minutes=15)).isoformat(),
+        "max_commands": 2, "max_session_duration_s": 600,
+        "operator_on_site": True, "independent_shutdown_ready": True,
+        "explicit_write_authorization": True, "function_code": 16,
+        "allowed_commands": [
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+            {"kind": "passive_schedule", "register_address": 0x1187,
+             "width": 6, "function_code": 16,
+             **{f"{name}_{side}_w": exact[f"{name}_w"]
+                for name in ("gdes", "blo", "bup") for side in ("min", "max")},
+             "require_blo_le_bup": True},
+        ]}
+    _atomic_new(authorization_path, auth)
+    validated = load_physical_command_authorization(authorization_path)
+    if validated.purpose != "restore_only":
+        raise RecoveryRefused("Restoration grant failed validation")
+    return validated
+
+
+def _gate(base, *, pause):
+    path = "/api/v1/devices/inverter_home/acquisition"
+    if pause:
+        before = _api(base, "GET", path)
+        if before.get("requested") is not True:
+            raise RecoveryRefused("Acquisition was already paused; ownership is unresolved")
+        _api(base, "PUT", path, {"action": "pause"})
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            current = _api(base, "GET", path)
+            if (current.get("requested") is False and
+                    current.get("actual") == "paused" and
+                    current.get("in_flight") == 0):
+                return
+            time.sleep(0.05)
+        _api(base, "PUT", path, {"action": "resume"})
+        raise RecoveryRefused("Acquisition did not pause and drain")
+    else:
+        _api(base, "PUT", path, {"action": "resume"})
+
+
+def production_preflight(base, *, config_path, ems_config_path):
+    """Re-use the command's exact safety evaluation with worker-refresh evidence."""
+    settings = load_settings(config_path)
+    ems = load_ems_config(ems_config_path)
+    device = get_device(settings, "inverter_home")
+    if device.firmware != "V120005" or device.gateway_channel != "inverter_1":
+        raise RecoveryRefused("Configured physical target identity differs from captured ARI")
+    queries = EvidenceQueries(settings.database)
+
+    def check(address, capture, auth):
+        if (str(device.address).strip() != auth.gateway_address or
+                device.port != auth.gateway_port or
+                (device.token_file and
+                 Path(device.token_file).resolve() ==
+                 Path(auth.command_token_file).resolve())):
+            raise RecoveryRefused("Gateway endpoint or credential separation differs from active device")
+        response = _api(base, "POST",
+                        "/api/v1/ems/devices/inverter_home/control/preflight-verification",
+                        {"iterations": 1, "restoration_iterations": 0,
+                         "refresh_wait_s": 15})
+        if (response.get("request_status") != "success" or
+                not response.get("all_telemetry_fresh")):
+            raise RecoveryRefused("Single-owner read-only preflight acquisition not fresh")
+        options = ems.validation.validation_options()
+        options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
+        frame = ProductionMeasurementAdapter(queries).frame_for_device(
+            device, now=iso_now(), validation_options=options)
+        evidence = read_persisted_control_evidence(queries.path, device.id)
+        original = capture["original_values"]
+        verified = capture["current_verified_values"]
+        if address == 0x1187:
+            current = {key: verified[key] for key in ("gdes_w", "blo_w", "bup_w")}
+            target = {key: original[key] for key in current}
+            result = evaluate_passive_schedule_preflight(
+                frame=frame, evidence=evidence, device_id=device.id,
+                firmware=device.firmware, authorization=auth,
+                current_value=current, proposed_value=target,
+                original_value=target, current_mode=3,
+                changes={key: {"original": current[key], "proposed": target[key]}
+                         for key in current if current[key] != target[key]},
+                action="restore")
+        else:
+            result = evaluate_operating_mode_preflight(
+                frame=frame, evidence=evidence, device_id=device.id,
+                firmware=device.firmware, authorization=auth,
+                original_value=original["energy_storage_mode"],
+                proposed_value=original["energy_storage_mode"],
+                current_value=verified["energy_storage_mode"], action="restore",
+                changes={"energy_storage_mode": {
+                    "original": verified["energy_storage_mode"],
+                    "proposed": original["energy_storage_mode"]}})
+        if not result["ready"]:
+            raise RecoveryRefused(
+                "Command-specific restoration preflight blocked: " +
+                ",".join(result["blocker_codes"]))
+    return check
+
+
+def recover(capture, *, base, authorization_path, audit_path, journal_path,
+            preflight_check):
+    """Execute at most two exact-original FC16 commands under fresh checks.
+
+    ``preflight_check`` must return a fresh, command-specific safety evaluation
+    or raise. It is intentionally injected for offline/synthetic verification.
+    """
+    state = _live_session(base, capture)
+    if state.get("physical_write_authorized"):
+        raise RecoveryRefused("Experimental write authorization is still active")
+    auth = load_physical_command_authorization(authorization_path)
+    original = capture["original_values"]
+    exact = {key: original[key] for key in
+             ("energy_storage_mode", "gdes_w", "blo_w", "bup_w")}
+    if (auth is None or auth.purpose != "restore_only" or
+            auth.recovery_session_id != capture["session_id"] or
+            auth.recovery_snapshot_sha256 != capture["snapshot_integrity_sha256"] or
+            auth.recovery_original != exact):
+        raise RecoveryRefused("Restoration-only grant is not bound to this captured session")
+    audit_path = Path(audit_path)
+    if not audit_path.is_file():
+        raise RecoveryRefused("Existing audit database missing")
+    store = ControlAuditStore(audit_path)
+    try:
+        if not store.verify_chain(capture["audit_session_id"]) or \
+                not store.verify_physical_chain(capture["audit_session_id"]):
+            raise RecoveryRefused("Audit chain invalid")
+        capture = dict(capture)
+        capture["current_verified_values"] = derive_verified_from_audit(
+            capture, store)
+    finally:
+        store.close()
+    client = PhysicalCommandClient(
+        address=auth.gateway_address, port=auth.gateway_port,
+        gateway_channel=auth.gateway_channel, slave_id=1,
+        device_id=auth.device_id, firmware=auth.firmware,
+        protocol_version=auth.protocol_version,
+        token_file=auth.command_token_file,
+        command_scopes=auth.command_scopes)
+    expected_schedule = encode_passive_setpoints(
+        exact["gdes_w"], exact["blo_w"], exact["bup_w"])
+    verified = capture["current_verified_values"]
+    steps = [
+        (0x1187, 6, encode_passive_setpoints(
+            verified["gdes_w"], verified["blo_w"], verified["bup_w"]),
+         expected_schedule),
+        (0x1110, 1, [verified["energy_storage_mode"]],
+         [exact["energy_storage_mode"]]),
+    ]
+    _atomic_new(journal_path, {
+        "contract": "ari_restoration_recovery_attempt_v1",
+        "session_id": capture["session_id"],
+        "capture_sha256": capture["capture_sha256"],
+        "authorization_id": auth.authorization_id,
+        "status": "started", "physical_transmission": False})
+    journal_events = str(journal_path) + ".events.jsonl"
+    _new_journal(journal_events, {"event": "recovery_started",
+                                  "at": datetime.now(timezone.utc).isoformat()})
+    try:
+        _recover_steps(
+            capture, base=base, audit_path=audit_path,
+            authorization_path=authorization_path, auth=auth,
+            client=client, steps=steps, expected_schedule=expected_schedule,
+            verified=verified, preflight_check=preflight_check,
+            journal_events=journal_events)
+    except RecoveryRefused as exc:
+        _journal(journal_events, {
+            "event": "recovery_stopped_or_failed", "error": str(exc),
+            "at": datetime.now(timezone.utc).isoformat()})
+        raise
+    _journal(journal_events, {"event": "restoration_physically_verified",
+                              "at": datetime.now(timezone.utc).isoformat()})
+    current_auth = load_physical_command_authorization(authorization_path)
+    if current_auth is not None and current_auth.authorization_id == auth.authorization_id:
+        Path(authorization_path).unlink()
+        _journal(journal_events, {
+            "event": "restoration_authorization_revoked",
+            "authorization_id": auth.authorization_id,
+            "at": datetime.now(timezone.utc).isoformat()})
+    return True
+
+
+def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
+                   client, steps, expected_schedule, verified,
+                   preflight_check, journal_events):
+    for address, width, expected_before, target in steps:
+        current_auth = load_physical_command_authorization(authorization_path)
+        if (current_auth is None or
+                current_auth.authorization_id != auth.authorization_id or
+                (datetime.now(timezone.utc) -
+                 datetime.fromisoformat(auth.issued_at)).total_seconds() >
+                auth.max_session_duration_s):
+            raise RecoveryRefused("Restoration grant expired, changed, or exceeded its own duration")
+        _live_session(base, capture)
+        preflight_check(address, capture, auth)
+        paused = False
+        try:
+            _gate(base, pause=True)
+            paused = True
+            before = client.readback(register_address=address, register_width=width)
+            raw = before["raw_words"]
+            if raw != expected_before and raw != target:
+                raise RecoveryRefused(
+                    f"Pre-write 0x{address:04X} does not match verified state or original")
+            if address == 0x1187 and raw == expected_before and \
+                    verified["energy_storage_mode"] != 3:
+                raise RecoveryRefused("Schedule restoration requires verified Passive mode")
+            if raw != target:
+                _journal(journal_events, {"event": "write_prepared",
+                                          "address": address, "target": target,
+                                          "at": datetime.now(timezone.utc).isoformat()})
+                store = ControlAuditStore(audit_path)
+                try:
+                    store.record_physical_event(
+                        capture["audit_session_id"],
+                        "physical_recovery_write_prepared",
+                        {"address": address, "width": width,
+                         "expected_before": expected_before, "target": target,
+                         "authorization_id": auth.authorization_id,
+                         "physical_transmission": False})
+                finally:
+                    store.close()
+                try:
+                    outcome = client.write_words(
+                        target, register_address=address, register_width=width)
+                except Exception as exc:
+                    _journal(journal_events, {
+                        "event": "write_failed_or_uncertain",
+                        "address": address, "target": target,
+                        "error_category": getattr(exc, "category", type(exc).__name__),
+                        "outcome_unknown": bool(getattr(exc, "outcome_unknown", False)),
+                        "at": datetime.now(timezone.utc).isoformat()})
+                    store = ControlAuditStore(audit_path)
+                    try:
+                        store.record_physical_event(
+                            capture["audit_session_id"],
+                            "physical_recovery_write_failed_or_uncertain",
+                            {"address": address, "width": width, "target": target,
+                             "error_category": getattr(exc, "category", type(exc).__name__),
+                             "outcome_unknown": bool(getattr(exc, "outcome_unknown", False)),
+                             "write_acknowledged": bool(getattr(
+                                 exc, "write_acknowledged", False)),
+                             "physical_transmission": bool(getattr(
+                                 exc, "physical_transmission", False)),
+                             "authorization_id": auth.authorization_id,
+                             "no_automatic_retry": True})
+                    finally:
+                        store.close()
+                    raise RecoveryRefused(
+                        f"0x{address:04X} write failed or outcome uncertain; "
+                        f"no retry transmitted: {exc}") from exc
+                if outcome.get("readback_raw_words") != target or \
+                        outcome.get("readback_match") is not True:
+                    _journal(journal_events, {
+                        "event": "write_readback_mismatch",
+                        "address": address, "target": target,
+                        "readback_raw_words": outcome.get("readback_raw_words"),
+                        "request_id": outcome.get("request_id"),
+                        "at": datetime.now(timezone.utc).isoformat()})
+                    store = ControlAuditStore(audit_path)
+                    try:
+                        store.record_physical_event(
+                            capture["audit_session_id"],
+                            "physical_recovery_readback_mismatch",
+                            {"address": address, "width": width, "target": target,
+                             "readback_raw_words": outcome.get("readback_raw_words"),
+                             "request_id": outcome.get("request_id"),
+                             "authorization_id": auth.authorization_id,
+                             "physical_transmission": True,
+                             "no_automatic_retry": True})
+                    finally:
+                        store.close()
+                    raise RecoveryRefused(
+                        f"0x{address:04X} gateway immediate FC03 verification failed")
+                _journal(journal_events, {"event": "write_verified",
+                                          "address": address, "target": target,
+                                          "request_id": outcome.get("request_id"),
+                                          "at": datetime.now(timezone.utc).isoformat()})
+                store = ControlAuditStore(audit_path)
+                try:
+                    store.record_physical_event(
+                        capture["audit_session_id"], "physical_recovery_write_verified",
+                        {"address": address, "width": width, "target": target,
+                         "request_id": outcome.get("request_id"),
+                         "physical_transmission": True})
+                finally:
+                    store.close()
+            after = client.readback(register_address=address, register_width=width)
+            if after["raw_words"] != target:
+                raise RecoveryRefused(f"0x{address:04X} final readback differs")
+            if address == 0x1110:
+                schedule_after_mode = client.readback(
+                    register_address=0x1187, register_width=6)
+                if schedule_after_mode["raw_words"] != expected_schedule:
+                    raise RecoveryRefused("Schedule changed after Self-use transition")
+            _journal(journal_events, {"event": "step_readback_verified",
+                                      "address": address, "target": target,
+                                      "at": datetime.now(timezone.utc).isoformat()})
+        finally:
+            if paused:
+                _gate(base, pause=False)

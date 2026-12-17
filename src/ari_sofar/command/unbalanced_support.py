@@ -82,6 +82,9 @@ COMMAND_EXECUTION_CLASSIFICATION = "physical_inverter_commissioning"
 MAX_AUTHORIZATION_VALIDITY_S = 900.0
 MAX_SESSION_COMMANDS = 8
 MAX_SESSION_DURATION_S = 600
+RESTORATION_MAX_COMMANDS = 2
+RESTORATION_MAX_SESSION_DURATION_S = 600
+RESTORATION_MAX_VALIDITY_S = 900.0
 DEFAULT_AUTHORIZATION_FILE = "~/.config/ari-sofar-monitor/physical-command-authorization.json"
 AUTHORIZATION_ENV = "ARI_SOFAR_PHYSICAL_AUTHORIZATION"
 
@@ -314,6 +317,10 @@ class PhysicalCommandAuthorization:
     allow_fc06: bool = False
     revoked: bool = False
     allowed_commands: tuple[PhysicalCommandScope, ...] = ()
+    purpose: str = "experiment"
+    recovery_session_id: str | None = None
+    recovery_snapshot_sha256: str | None = None
+    recovery_original: Mapping[str, int] | None = None
 
     @property
     def command_scopes(self) -> tuple[PhysicalCommandScope, ...]:
@@ -374,6 +381,8 @@ class PhysicalCommandAuthorization:
             "allow_fc06": False,
             "revoked": bool(self.revoked),
             "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+            "purpose": self.purpose,
+            "recovery_session_id": self.recovery_session_id,
         }
 
 
@@ -434,7 +443,8 @@ def load_physical_command_authorization(
             "Physical authorization missing field(s): " + ", ".join(missing))
     allowed_fields = set(required) | {
         "allow_fc06", "revoked", "allowed_register_address", "allowed_values",
-        "allowed_commands"}
+        "allowed_commands", "purpose", "recovery_session_id",
+        "recovery_snapshot_sha256", "recovery_original"}
     if "allowed_commands" not in data and not (
             "allowed_register_address" in data and "allowed_values" in data):
         raise PhysicalCommandError(
@@ -491,6 +501,36 @@ def load_physical_command_authorization(
             "allowed_values": data["allowed_values"],
         })
         scopes = (scope,)
+    purpose = data.get("purpose", "experiment")
+    if purpose not in ("experiment", "restore_only"):
+        raise PhysicalCommandError("Physical authorization purpose is invalid")
+    if purpose == "restore_only":
+        original = data.get("recovery_original")
+        if (not isinstance(original, Mapping) or
+                set(original) != {"energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS} or
+                any(isinstance(v, bool) or not isinstance(v, int)
+                    for v in original.values()) or
+                original["energy_storage_mode"] not in OPERATING_MODE_ALLOWED_VALUES):
+            raise PhysicalCommandError("Restoration authorization requires exact original mode and schedule")
+        session_id = data.get("recovery_session_id")
+        digest = data.get("recovery_snapshot_sha256")
+        if (not isinstance(session_id, str) or not session_id or
+                not isinstance(digest, str) or len(digest) != 64 or
+                any(c not in "0123456789abcdef" for c in digest)):
+            raise PhysicalCommandError("Restoration authorization requires session and snapshot binding")
+        if set((scope.register_address for scope in scopes)) != {
+                OPERATING_MODE_REGISTER_ADDRESS, PASSIVE_SCHEDULE_REGISTER_ADDRESS}:
+            raise PhysicalCommandError("Restoration authorization requires only mode and schedule scopes")
+        schedule_scope = next(scope for scope in scopes
+                              if scope.register_address == PASSIVE_SCHEDULE_REGISTER_ADDRESS)
+        if any(schedule_scope.bounds_dict[field] != (original[field], original[field])
+               for field in PASSIVE_SCHEDULE_FIELDS):
+            raise PhysicalCommandError("Restoration schedule scope must match exact captured original")
+        if data["max_commands"] != RESTORATION_MAX_COMMANDS:
+            raise PhysicalCommandError("Restoration authorization permits at most two physical writes")
+    elif any(key in data for key in ("recovery_session_id", "recovery_snapshot_sha256",
+                                      "recovery_original")):
+        raise PhysicalCommandError("Experiment authorization must not carry restoration binding")
     register_address = scopes[0].register_address
     expected_values = list(scopes[0].allowed_values)
     if scopes[0].kind == "passive_schedule":
@@ -508,7 +548,9 @@ def load_physical_command_authorization(
         current = current.replace(tzinfo=timezone.utc)
     if issued is None or expires is None or expires <= issued:
         raise PhysicalCommandError("Physical authorization timestamps are invalid")
-    if (expires - issued).total_seconds() > MAX_AUTHORIZATION_VALIDITY_S:
+    validity_limit = (RESTORATION_MAX_VALIDITY_S
+                      if purpose == "restore_only" else MAX_AUTHORIZATION_VALIDITY_S)
+    if (expires - issued).total_seconds() > validity_limit:
         raise PhysicalCommandError(
             "Physical authorization validity exceeds short-lived maximum")
     if current < issued or current >= expires:
@@ -519,11 +561,13 @@ def load_physical_command_authorization(
         raise PhysicalCommandError(
             f"Physical authorization max_commands must be 1..{MAX_SESSION_COMMANDS}")
     duration = data["max_session_duration_s"]
+    duration_limit = (RESTORATION_MAX_SESSION_DURATION_S
+                      if purpose == "restore_only" else MAX_SESSION_DURATION_S)
     if isinstance(duration, bool) or not isinstance(duration, int) or \
-            not 1 <= duration <= MAX_SESSION_DURATION_S:
+            not 1 <= duration <= duration_limit:
         raise PhysicalCommandError(
             f"Physical authorization max_session_duration_s must be 1.."
-            f"{MAX_SESSION_DURATION_S}")
+            f"{duration_limit}")
     if data.get("revoked") is True:
         raise PhysicalCommandError("Physical authorization is revoked")
     return PhysicalCommandAuthorization(
@@ -539,7 +583,11 @@ def load_physical_command_authorization(
         explicit_write_authorization=True,
         allowed_register_address=register_address,
         allowed_values=tuple(expected_values), function_code=COMMAND_FUNCTION_CODE,
-        allowed_commands=scopes)
+        allowed_commands=scopes, purpose=purpose,
+        recovery_session_id=data.get("recovery_session_id"),
+        recovery_snapshot_sha256=data.get("recovery_snapshot_sha256"),
+        recovery_original=(dict(data["recovery_original"])
+                           if purpose == "restore_only" else None))
 
 
 def _response_flag(envelope: Mapping[str, Any], key: str):
@@ -1554,7 +1602,7 @@ def evaluate_passive_schedule_preflight(
                       reason=reason, proposed=proposed_schedule,
                       bounds={field: list(bounds)
                               for field, bounds in scope.bounds_dict.items()})
-        if current_schedule is not None and scope is not None:
+        if current_schedule is not None and scope is not None and action != "restore":
             ok, reason = scope.validate_schedule_values(current_schedule)
             if not ok:
                 block("current_passive_schedule_outside_authorized_bounds",
@@ -2112,6 +2160,9 @@ __all__ = [
     "OPERATING_MODE_ALLOWED_VALUES", "PASSIVE_SCHEDULE_REGISTER_ADDRESS",
     "PASSIVE_SCHEDULE_REGISTER_WIDTH", "PASSIVE_SCHEDULE_FIELDS",
     "PASSIVE_SCHEDULE_MAX_ABS_W", "SUPPORTED_COMMAND_POLICIES",
+    "MAX_AUTHORIZATION_VALIDITY_S", "MAX_SESSION_COMMANDS",
+    "MAX_SESSION_DURATION_S", "RESTORATION_MAX_COMMANDS",
+    "RESTORATION_MAX_SESSION_DURATION_S", "RESTORATION_MAX_VALIDITY_S",
     "PhysicalCommandScope", "parse_physical_command_scope",
     "COMMAND_EXECUTION_CLASSIFICATION", "AUTHORIZATION_ENV",
     "DEFAULT_AUTHORIZATION_FILE", "PhysicalCommandError",

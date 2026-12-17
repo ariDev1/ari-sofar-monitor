@@ -6,6 +6,7 @@ import {
   interactiveControlPropose, interactiveControlReview, interactiveControlApply,
   interactiveControlRestore, interactiveControlEnd,
   interactiveControlResearchEnvelope,
+  interactiveControlRestorationAuthorization, interactiveControlReconcile,
 } from "./api.js";
 import {renderTimeSeriesChart} from "./chart.js";
 
@@ -266,7 +267,8 @@ function scheduleApplyReason(payload, manual, session, values) {
   }
   if (!session) return "No active session — start an authorized session to enable Apply controls.";
   const auth = manual?.authorization || {};
-  const authorized = Boolean(auth.granted && payload.physical_write_authorized &&
+  const authorized = Boolean(auth.purpose !== "restore_only" &&
+    auth.granted && payload.physical_write_authorized &&
     auth.session_authorization_bound !== false);
   if (!authorized) {
     return "Physical authorization missing, expired or not bound to this session — Apply disabled.";
@@ -412,9 +414,11 @@ function mountSkeleton() {
   }
   const authButtons = el("div", {className: "control-button-row"});
   const authorizeStart = el("button", {type: "button", className: "control-primary", id: "control-authorize-start"}, "Authorize & start session");
+  const authorizeRestore = el("button", {type: "button", className: "control-primary",
+    id: "control-authorize-restore"}, "Authorize restoration & finish");
   const startSession = el("button", {type: "button", className: "control-primary", id: "control-start-session"}, "Start session");
   const cancelAuth = el("button", {type: "button", id: "control-cancel-auth"}, "Cancel authorization");
-  authButtons.append(authorizeStart, startSession, cancelAuth);
+  authButtons.append(authorizeStart, authorizeRestore, startSession, cancelAuth);
   authForm.append(authSetupNote, authFields, checks, authButtons);
   const authStatusDetail = el("p", {className: "control-note", id: "control-auth-status-detail"}, "");
   authCard.append(authForm, authStatusDetail);
@@ -636,7 +640,7 @@ function mountSkeleton() {
     authSummary, authForm, authSetupNote, operatorInput, experimentInput,
     maxCommandsInput, durationInput, validityInput,
     confirmOnsite, confirmShutdown, confirmWrite, confirmWriteText,
-    authorizeStart, startSession, cancelAuth, authStatusDetail,
+    authorizeStart, authorizeRestore, startSession, cancelAuth, authStatusDetail,
     settingsStatus, modeHeading, modeActual: modeHeading.querySelector("#control-mode-actual") || document.getElementById("control-mode-actual"),
     modeSelect, modeApply, modeVerified,
     scheduleRows, bupSlider: scheduleRows.bup_w.slider,
@@ -682,6 +686,7 @@ function mountSkeleton() {
     render();
   });
   authorizeStart.addEventListener("click", () => authorizeAndStart());
+  authorizeRestore.addEventListener("click", () => authorizeRestoration());
   startSession.addEventListener("click", () => startAuthorizedSession());
   cancelAuth.addEventListener("click", () => cancelAuthorization());
   restoreFinish.addEventListener("click", () => restoreAndFinish());
@@ -745,9 +750,12 @@ function updateAuthorizationButtons() {
   const allowed = Boolean(payload?.control_allowed);
   const confirmed = Boolean(e.confirmOnsite.checked && e.confirmShutdown.checked && e.confirmWrite.checked);
   e.authorizeStart.disabled = Boolean(!allowed || state.busy || session || auth.granted || !setup.configured || !confirmed);
+  e.authorizeRestore.disabled = Boolean(!allowed || state.busy ||
+    !manual.restoration_renewal_available || !confirmed || !setup.configured);
   e.startSession.disabled = Boolean(!allowed || state.busy || session || !auth.granted);
   e.cancelAuth.disabled = Boolean(!allowed || state.busy || session || !auth.granted);
   e.authorizeStart.hidden = Boolean(auth.granted || session || !setup.configured);
+  e.authorizeRestore.hidden = !manual.restoration_renewal_available;
   e.startSession.hidden = Boolean(!auth.granted || session);
   e.cancelAuth.hidden = Boolean(!auth.granted || session);
 }
@@ -771,38 +779,69 @@ function renderAuthorization(payload, manual, session) {
   e.maxCommandsInput.max = String(limits.max_commands ?? 8);
   e.durationInput.max = String(limits.max_session_duration_s ?? 600);
   e.validityInput.max = String(limits.max_validity_s ?? 900);
-  sameText(e.authSetupNote, setup.configured
-    ? `Server-enforced bounds: up to ${limits.max_commands ?? 8} commands total (including restoration), ` +
-      `${limits.max_session_duration_s ?? 600} s session, ${limits.max_validity_s ?? 900} s validity. ` +
-      `Exact reviewed scopes: mode 0x1110/1 {0,3} and schedule 0x1187/6 ${scheduleBoundsText(setupBounds)}.`
-    : `Authorization setup unavailable: ${setup.error || "server template not configured"}`);
+  sameText(e.authSetupNote, manual.restoration_renewal_available
+    ? "Experimental authorization is expired, exhausted or unavailable, but the " +
+      "inverter still differs from the original settings captured at session start. " +
+      "Confirm on-site presence, independent shutdown readiness and explicit " +
+      "restoration authorization below. This authorization permits only restoration " +
+      "of the exact captured original settings; no experimental changes are allowed."
+    : setup.configured
+      ? `Server-enforced bounds: up to ${limits.max_commands ?? 30} commands total (including restoration), ` +
+        `${limits.max_session_duration_s ?? 1800} s session, ${limits.max_validity_s ?? 2700} s validity. ` +
+        `Exact reviewed scopes: mode 0x1110/1 {0,3} and schedule 0x1187/6 ${scheduleBoundsText(setupBounds)}.`
+      : `Authorization setup unavailable: ${setup.error || "server template not configured"}`);
   sameText(e.confirmWriteText,
-    "I explicitly authorize bounded physical writes for 0x1110/1 {0,3} and 0x1187/6 " +
-    `${scheduleBoundsText(setupBounds)}. No physical write is sent until I press Apply.`);
+    manual.restoration_renewal_available
+      ? "I explicitly authorize restoration ONLY of this session's immutable captured " +
+        "original six-word scheduling block and operating mode. No experimental adjustments."
+      : "I explicitly authorize bounded physical writes for 0x1110/1 {0,3} and 0x1187/6 " +
+        `${scheduleBoundsText(setupBounds)}. No physical write is sent until I press Apply.`);
   sameText(e.authSummary, auth.granted
-    ? `Authorization ACTIVE · ${auth.authorization_id || "—"} · remaining ${formatRemaining(auth.remaining_s)} · ` +
+    ? `${auth.purpose === "restore_only" ? "RESTORATION ONLY" : "Authorization ACTIVE"} · ` +
+      `${auth.authorization_id || "—"} · remaining ${formatRemaining(auth.remaining_s)} · ` +
       `expires ${formatTimestamp(auth.expires_at)}`
-    : (auth.error ? `Authorization file invalid: ${auth.error}` :
-       "No active physical authorization. Confirm the on-site safety requirements to authorize a bounded session."));
+    : manual.restoration_renewal_available
+      ? "Restoration authorization required — original settings are not yet restored; experimental writes remain disabled."
+      : (auth.error ? `Authorization file invalid: ${auth.error}` :
+         "No active physical authorization. Confirm the on-site safety requirements to authorize a bounded session."));
   e.authModal.hidden = !state.authDialogOpen;
   sameText(e.authOpen, session ? "Session & authorization"
     : auth.granted ? "Authorization active" : "Authorize session…");
   e.authOpen.setAttribute("aria-expanded", String(state.authDialogOpen));
   e.authOpen.dataset.state = auth.granted ? "active" : "idle";
-  e.authForm.hidden = Boolean(session || auth.granted);
+  e.authForm.hidden = Boolean((session || auth.granted) &&
+    !manual.restoration_renewal_available);
+  for (const input of [e.experimentInput, e.maxCommandsInput,
+                       e.durationInput, e.validityInput]) {
+    input.parentElement.hidden = Boolean(manual.restoration_renewal_available);
+  }
   for (const input of [e.operatorInput, e.experimentInput, e.maxCommandsInput,
                        e.durationInput, e.validityInput, e.confirmOnsite,
                        e.confirmShutdown, e.confirmWrite]) {
-    input.disabled = Boolean(busy || !allowed || session || auth.granted || !setup.configured);
+    input.disabled = Boolean(busy || !allowed ||
+      ((session || auth.granted) && !manual.restoration_renewal_available) ||
+      !setup.configured);
   }
   updateAuthorizationButtons();
   const sessionAuth = payload.session?.authorization || {};
-  sameText(e.authStatusDetail, session
+  const sessionSeconds = auth.session_remaining_s === null ||
+    auth.session_remaining_s === undefined ? null : Number(auth.session_remaining_s);
+  const expiryWarning = manual.restoration_renewal_available && session
+    ? "Experimental authorization is unavailable or exhausted. Use Restore and finish to authorize restoration only. "
+    : (auth.granted && auth.remaining_s !== null &&
+       Number(auth.remaining_s) < 120 && session)
+      ? `WARNING: grant expires in ${formatRemaining(auth.remaining_s)}. ` +
+        "Reserve time to restore; experimental Apply stops on expiry. "
+      : (auth.granted && sessionSeconds !== null && sessionSeconds < 120 && session
+        ? `WARNING: experimental session time ${formatRemaining(sessionSeconds)}. ` +
+          "Reserve time to restore; experimental Apply stops at the limit. "
+        : "");
+  sameText(e.authStatusDetail, expiryWarning + (session
     ? `Session authorization: ${sessionAuth.granted ? "bound to active owner authorization" : "preparation/session active without physical write authorization"} · ` +
       `operator ${payload.session.operator} · experiment ${payload.session.experiment_id}`
     : (auth.granted
       ? "Authorization is prepared; start the session to enable controls and continuous acquisition."
-      : "Physical Apply controls remain disabled until authorization and session are active."));
+      : "Physical Apply controls remain disabled until authorization and session are active.")));
 }
 
 function renderStatus(payload, manual, session) {
@@ -841,11 +880,22 @@ function renderStatus(payload, manual, session) {
     ? `Session: active ${session.session_id?.slice(0, 8) || ""}… · ${session.operator} · ${session.experiment_id}`
     : "Session: no active session");
   sameText(e.authorizationState, auth.granted
-    ? `Authorization: active · ${formatRemaining(auth.remaining_s)} remaining`
-    : "Authorization: not granted");
+    ? `${auth.purpose === "restore_only" ? "Restoration authorization" : "Authorization"}: active · ${formatRemaining(auth.remaining_s)} remaining`
+    : (manual.restoration_renewal_available
+      ? "Authorization: expired/unavailable — restoration required"
+      : "Authorization: not granted"));
+  const sessionTime = auth.granted && auth.session_remaining_s !== null &&
+    auth.session_remaining_s !== undefined ? Number(auth.session_remaining_s) : null;
+  const budgetWarning = Boolean(
+    (manual.restoration_renewal_available && session) ||
+    (session && auth.granted && sessionTime !== null && sessionTime < 120));
   sameText(e.budgetState, auth.granted
-    ? `Command budget: ${auth.commands_used}/${auth.max_commands} used · ${auth.commands_remaining} remaining (restoration reserve included) · session ${formatRemaining(auth.session_remaining_s)}`
-    : "Command budget: unavailable without authorization");
+    ? `Command budget: ${auth.commands_used}/${auth.max_commands} used · ${auth.commands_remaining} remaining (restoration reserve included) · session time ${formatRemaining(auth.session_remaining_s)}`
+    : (session && manual.restoration_renewal_available
+      ? "Experimental session time exhausted or authorization expired · restoration still available"
+      : (session ? `Session active · ${restoration.required ? "original settings not restored" : "original settings verified"}`
+        : "Command budget: unavailable without authorization")));
+  e.budgetState.dataset.warning = String(budgetWarning);
   sameText(e.acquisitionState, hold.active
     ? `Fresh acquisition: active · ${formatRemaining(hold.remaining_s)} remaining`
     : `Fresh acquisition: ${hold.available ? "standby (starts with session)" : "unavailable"}`);
@@ -861,7 +911,8 @@ function renderSettings(payload, manual, session) {
   const auth = manual.authorization || {};
   const allowed = Boolean(payload.control_allowed);
   const busy = state.busy;
-  const authorized = Boolean(auth.granted && payload.physical_write_authorized &&
+  const authorized = Boolean(auth.purpose !== "restore_only" &&
+    auth.granted && payload.physical_write_authorized &&
     auth.session_authorization_bound !== false);
   const canControl = Boolean(allowed && session && authorized && !busy);
   sameText(e.settingsStatus, !allowed
@@ -946,14 +997,53 @@ function renderSettings(payload, manual, session) {
     return `${spec.title}: ${rb.value ?? "—"} W raw ${raw} observed ${formatTimestamp(rb.observed_at)} source ${rb.source || "—"}`;
   }).join(" | ");
   const restoration = manual.restoration || {};
-  sameText(e.restorationState, restoration.required
-    ? `Restoration REQUIRED · ${JSON.stringify(restoration.differences)}` +
-      (restoration.last_restore_status ? ` · last restore ${restoration.last_restore_status}` : "")
-    : `Original configuration verified${restoration.last_restore_status ? " · last restore " + restoration.last_restore_status : ""}`);
+  const restorationDiff = restoration.differences || {};
+  const restorationCurrent = restoration.current_verified_values || {};
+  const restorationOriginal = restoration.original_values || {};
+  const restorationParts = [];
+  if (["gdes_w", "blo_w", "bup_w"].some(key => key in restorationDiff)) {
+    restorationParts.push(
+      `passive schedule currently Gdes/Blo/Bup ${restorationCurrent.gdes_w ?? "—"}/` +
+      `${restorationCurrent.blo_w ?? "—"}/${restorationCurrent.bup_w ?? "—"} W; ` +
+      `original ${restorationOriginal.gdes_w ?? "—"}/` +
+      `${restorationOriginal.blo_w ?? "—"}/${restorationOriginal.bup_w ?? "—"} W`);
+  }
+  if ("energy_storage_mode" in restorationDiff) {
+    restorationParts.push(
+      `mode ${modeLabel(restorationCurrent.energy_storage_mode)}; ` +
+      `original ${modeLabel(restorationOriginal.energy_storage_mode)}`);
+  }
+  const handledRestorationKeys = new Set([
+    "gdes_w", "blo_w", "bup_w", "energy_storage_mode"]);
+  for (const key of Object.keys(restorationDiff)) {
+    if (!handledRestorationKeys.has(key)) restorationParts.push(key.replaceAll("_", " "));
+  }
+  const reconciled = Boolean(session?.recovery_requires_reconciliation);
+  let restorationText;
+  if (restoration.required) {
+    restorationText = `Restoration REQUIRED: ${restorationParts.join("; ") || "captured settings differ"}`;
+    if (manual.restoration_renewal_available) {
+      restorationText += " · experimental authorization expired/unavailable · " +
+        "press Restore original configuration & finish to authorize restoration only";
+    }
+    if (restoration.last_restore_status) {
+      restorationText += ` · last restore ${restoration.last_restore_status}`;
+    }
+  } else if (reconciled) {
+    restorationText = "Original configuration verified · press Restore original configuration & finish to confirm by fresh read-only reconciliation and close the session";
+  } else {
+    restorationText = `Original configuration verified${restoration.last_restore_status ? " · last restore " + restoration.last_restore_status : ""}`;
+  }
+  sameText(e.restorationState, restorationText);
   e.restorationState.dataset.required = String(Boolean(restoration.required));
+  e.restorationState.dataset.renewal = String(Boolean(manual.restoration_renewal_available));
   e.restoreFinish.disabled = busy || !allowed || !session;
   e.restoreFinish.title = session
-    ? (restoration.required ? "Restore original schedule and mode, verify readback, then end session and remove authorization" : "Verify restoration, end session and remove authorization")
+    ? (restoration.required
+      ? (manual.restoration_renewal_available
+        ? "Experimental authorization expired or exhausted: confirm restoration-only authorization, restore the exact captured original settings, verify readbacks, then close the session and remove authorization"
+        : "Restore original schedule and mode, verify readback, then end session and remove authorization")
+      : "Verify restoration by fresh read-only readback, end session and remove authorization")
     : "No active session";
   const breach = evaluation.breach;
   const breachExplanation = evaluation.explanation ||
@@ -1394,6 +1484,33 @@ async function runAction(label, fn) {
   }
 }
 
+async function authorizeRestoration() {
+  const e = state.elements;
+  const body = {
+    operator: e.operatorInput.value.trim() || "owner-on-site",
+    operator_on_site: e.confirmOnsite.checked,
+    independent_shutdown_ready: e.confirmShutdown.checked,
+    explicit_write_authorization: e.confirmWrite.checked,
+  };
+  const result = await runAction("Authorize exact-original restoration", id =>
+    interactiveControlRestorationAuthorization(id, body));
+  if (result?.request_status === "success") {
+    state.authDialogOpen = false;
+    e.confirmOnsite.checked = false;
+    e.confirmShutdown.checked = false;
+    e.confirmWrite.checked = false;
+    state.message = "Restoration-only authorization confirmed. Restoring the exact " +
+      "captured original settings; experimental changes remain disabled…";
+    render();
+    await restoreAndFinish();
+    return;
+  }
+  if (result) {
+    state.message = `Restoration authorization refused: ${result.error_message || result.error_category}`;
+  }
+  render();
+}
+
 async function authorizeAndStart() {
   if (!state.active || !state.deviceId || state.busy) return;
   const e = state.elements;
@@ -1556,18 +1673,52 @@ async function restoreAndFinish() {
   if (!state.active || !state.deviceId || state.busy) return;
   const e = state.elements;
   const deviceId = state.deviceId;
+  const manual = currentPayload()?.manual_research || {};
+  const restoration = manual.restoration || {};
+  if (restoration.required && manual.restoration_renewal_available) {
+    state.authDialogOpen = true;
+    state.authDialogDismissed = false;
+    state.message = "Experimental authorization is expired, exhausted or unavailable, " +
+      "but the inverter still differs from the original captured settings. " +
+      "Confirm on-site presence, independent shutdown readiness and explicit " +
+      "restoration authorization to proceed. No experimental changes are allowed.";
+    render();
+    return;
+  }
   state.busy = true;
   state.message = "Restore and finish: restoring original configuration…";
   render();
   try {
-    const restored = await interactiveControlRestore(deviceId);
+    const reconciled = Boolean(state.control?.session?.recovery_requires_reconciliation);
+    let restored = reconciled && !restoration.required
+      ? await interactiveControlReconcile(deviceId)
+      : await interactiveControlRestore(deviceId);
     applyControlResult(restored);
     if (restored.request_status !== "success" ||
         !(restored.restoration_verified === true || restored.status === "ALREADY_ORIGINAL_NO_WRITE")) {
+      if (restored.status === "REFUSED_AUTHORIZATION_INVALID" &&
+          currentPayload()?.manual_research?.restoration_renewal_available) {
+        state.authDialogOpen = true;
+        state.authDialogDismissed = false;
+        state.message = "Experimental authorization expired or unavailable. " +
+          "Confirm restoration-only authorization to restore the exact captured " +
+          "original settings and finish. Experimental changes remain disabled.";
+        return;
+      }
       const blockers = (restored.blockers || []).map(item => item.code).filter(Boolean);
       state.message = `Restore refused/failed — session remains active: ${restored.status || restored.error_category || "failure"}` +
         (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "");
       return;
+    }
+    if (state.control?.session?.recovery_requires_reconciliation) {
+      restored = await interactiveControlReconcile(deviceId);
+      applyControlResult(restored);
+      if (restored.request_status !== "success" ||
+          restored.restoration_verified !== true) {
+        state.message = "Restoration verified, but fresh read-only reconciliation " +
+          `did not confirm the original configuration: ${restored.error_category || restored.status || "failure"}`;
+        return;
+      }
     }
     const ended = await interactiveControlEnd(deviceId, {revoke_authorization: true});
     applyControlResult(ended);

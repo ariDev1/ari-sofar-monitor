@@ -2813,9 +2813,114 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
                 "energy_storage_mode", "blo_w", "bup_w"}
             assert manual["schedule_control"]["current_verified"] == {
                 "gdes_w": 0, "blo_w": 100, "bup_w": 200}
+            # Protections/freshness remain enforced under the experimental
+            # grant: a stale/faulted frame still refuses rather than skipping
+            # checks.
+            original_preflight = manager._physical_preflight
+            manager._physical_preflight = lambda *args, **kwargs: (
+                {"status": "BLOCKED", "ready": False,
+                 "physical_execution_available": False,
+                 "blockers": [{"code": "confirmed_or_unknown_fault_active",
+                               "detail": "synthetic active fault"}],
+                 "blocker_codes": ["confirmed_or_unknown_fault_active"]},
+                None)
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 0}})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 1})).json()
+            manager._physical_preflight = original_preflight
+            assert refused["request_status"] == "failure"
+            assert refused["physical_transmission"] is False
+            assert "confirmed_or_unknown_fault_active" in {
+                item["code"] for item in refused["blockers"]}
+            assert refused["timing"]["preflight_waits"][-1]["blocker_codes"] == [
+                "confirmed_or_unknown_fault_active"]
+            # Reproduce the actual deadlock: the on-site grant expires while
+            # physical values remain changed; neither Apply nor Restore writes.
+            expired = json.loads(auth_path.read_text())
+            expired["issued_at"] = (datetime.now(timezone.utc) -
+                                    timedelta(minutes=20)).isoformat()
+            expired["expires_at"] = (datetime.now(timezone.utc) -
+                                     timedelta(minutes=10)).isoformat()
+            auth_path.write_text(json.dumps(expired))
+            auth_path.chmod(0o600)
+            denied_apply = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert denied_apply["physical_transmission"] is False
+            denied_restore = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert denied_restore["status"] == "REFUSED_AUTHORIZATION_INVALID"
+            assert denied_restore["restoration_renewal_available"] is True
+            expired_state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert expired_state["manual_research"][
+                "restoration_renewal_available"] is True
+            assert expired_state["manual_research"]["restoration"][
+                "renewal_reason"] == "authorization_invalid_or_expired"
+            assert fake_client.writes == [
+                (0x1110, [3]), (0x1187, encode_passive_setpoints(0, 100, 200))]
+            template = tmp_path / "physical-authorization-template.json"
+            template.write_text(json.dumps({
+                "gateway_channel": "inverter_1",
+                "gateway_address": "127.0.0.1",
+                "gateway_port": 18080,
+                "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+                "command_token_file": str(tmp_path / "command.token"),
+            }))
+            template.chmod(0o600)
+            manager.physical_authorization_template_path = template
+            refused_recovery = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/restore",
+                json={"operator_on_site": True})).json()
+            assert refused_recovery["request_status"] == "failure"
+            recovered_auth = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/restore",
+                json={"operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert recovered_auth["request_status"] == "success", recovered_auth
+            assert recovered_auth["authorization"]["purpose"] == "restore_only"
+            assert recovered_auth["authorization"]["max_commands"] == 2
+            current_auth = json.loads(auth_path.read_text())
+            assert current_auth["recovery_original"] == {
+                "energy_storage_mode": 0, "gdes_w": 0,
+                "blo_w": 0, "bup_w": 0}
+            blocked_experiment = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert blocked_experiment["error_category"] == "restoration_only_authorization"
+            assert blocked_experiment["physical_transmission"] is False
+            with manager._lock:
+                manager._sessions[home.id]["restoration_execution"]["command_count"] = 2
+            exhausted = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert exhausted["request_status"] == "failure"
+            assert exhausted["restoration_steps"][0]["status"] == \
+                "REFUSED_COMMAND_BUDGET_EXHAUSTED"
+            assert len(fake_client.writes) == 2
+            with manager._lock:
+                manager._sessions[home.id]["restoration_execution"]["command_count"] = 0
             # Simulated hardware evidence reflects the verified new schedule
             # before restoration readback preflight.
             _seed_zero_schedule(production, home.id, gdes=0, blo=100, bup=200)
+            original_preflight = manager._physical_preflight
+            manager._physical_preflight = lambda *args, **kwargs: (
+                {"status": "BLOCKED", "ready": False,
+                 "blockers": [{"code": "confirmed_or_unknown_fault_active",
+                               "detail": "synthetic active fault"}]}, None)
+            failed_restore = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            manager._physical_preflight = original_preflight
+            assert failed_restore["request_status"] == "failure"
+            assert failed_restore["restoration_verified"] is False
+            assert fake_client.writes == [
+                (0x1110, [3]), (0x1187, encode_passive_setpoints(0, 100, 200))]
             restored = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore",
                 json={"recovery_wait_s": 0})).json()
@@ -2838,31 +2943,418 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
                 "preflight_waits"][0]["requested_diagnostics"] == [
                 "fault_status", "bms", "energy_storage_mode",
                 "passive_configuration", "passive_scheduling"]
-            # Protections/freshness remain enforced: a stale/faulted frame
-            # still refuses rather than skipping checks.
-            original_preflight = manager._physical_preflight
-            manager._physical_preflight = lambda *args, **kwargs: (
-                {"status": "BLOCKED", "ready": False,
-                 "physical_execution_available": False,
-                 "blockers": [{"code": "confirmed_or_unknown_fault_active",
-                               "detail": "synthetic active fault"}],
-                 "blocker_codes": ["confirmed_or_unknown_fault_active"]},
-                None)
-            await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/propose",
-                json={"values": {"energy_storage_mode": 3}})
-            await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            refused = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 1})).json()
-            manager._physical_preflight = original_preflight
-            assert refused["request_status"] == "failure"
-            assert refused["physical_transmission"] is False
-            assert "confirmed_or_unknown_fault_active" in {
-                item["code"] for item in refused["blockers"]}
-            assert refused["timing"]["preflight_waits"][-1]["blocker_codes"] == [
-                "confirmed_or_unknown_fault_active"]
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success"
+            assert ended["authorization_revoked"] is True
+            assert not auth_path.exists()
+            assert ended["state"]["session"] is None
         finally:
             await client.close()
     asyncio.run(run())
+
+
+def _recovery_service(tmp_path, *, max_commands=6,
+                      max_session_duration_s=600):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="recovery-session-auth",
+        allowed_commands=[
+            {"kind": "passive_schedule", "register_address": 0x1187,
+             "width": 6, "function_code": 16,
+             "gdes_min_w": -200, "gdes_max_w": 400,
+             "blo_min_w": -200, "blo_max_w": 400,
+             "bup_min_w": 0, "bup_max_w": 400,
+             "require_blo_le_bup": True},
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+        ])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = max_commands
+    data["max_session_duration_s"] = max_session_duration_s
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    template = tmp_path / "physical-authorization-template.json"
+    template.write_text(json.dumps({
+        "gateway_channel": "inverter_1",
+        "gateway_address": "127.0.0.1",
+        "gateway_port": 18080,
+        "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+        "command_token_file": str(tmp_path / "command.token"),
+    }))
+    template.chmod(0o600)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = auth_path
+    manager.physical_authorization_template_path = template
+    fake_client = FakeSchedulePhysicalClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+    return {
+        "app": app, "home": home, "lab": lab, "production": production,
+        "runtime": runtime, "manager": manager, "auth_path": auth_path,
+        "template": template, "fake_client": fake_client,
+    }
+
+
+async def _apply_recovery_changes(client, home):
+    started = await (await client.post(
+        f"/api/v1/ems/devices/{home.id}/control/session",
+        json={"operator": "test-op", "experiment_id": "recovery"})).json()
+    assert started["request_status"] == "success", started
+    for values in ({"energy_storage_mode": 3},
+                   {"gdes_w": 0, "blo_w": 100, "bup_w": 200}):
+        proposed = await (await client.post(
+            f"/api/v1/ems/devices/{home.id}/control/propose",
+            json={"values": values})).json()
+        assert proposed["request_status"] == "success", proposed
+        reviewed = await (await client.post(
+            f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+        assert reviewed["review"]["executable"] is True, reviewed
+        applied = await (await client.post(
+            f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+        assert applied["request_status"] == "success", applied
+    return started
+
+
+async def _authorize_restoration_only(client, home):
+    return await (await client.post(
+        f"/api/v1/ems/devices/{home.id}/control/authorization/restore",
+        json={"operator_on_site": True,
+              "independent_shutdown_ready": True,
+              "explicit_write_authorization": True})).json()
+
+
+def test_expired_session_duration_allows_restoration_only_recovery(tmp_path):
+    service = _recovery_service(
+        tmp_path, max_commands=6, max_session_duration_s=120)
+    app, home, production = service["app"], service["home"], service["production"]
+    manager, auth_path = service["manager"], service["auth_path"]
+    fake_client = service["fake_client"]
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await _apply_recovery_changes(client, home)
+            assert fake_client.writes == [
+                (0x1110, [3]), (0x1187, encode_passive_setpoints(0, 100, 200))]
+            with manager._lock:
+                manager._sessions[home.id]["physical_execution"]["started_at"] = (
+                    datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            manual = state["manual_research"]
+            assert manual["restoration"]["required"] is True
+            assert manual["restoration_renewal_available"] is True
+            assert manual["restoration"]["renewal_reason"] == \
+                "session_time_or_authorization_expired"
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 0}})
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert reviewed["review"]["executable"] is True, reviewed
+            refused_apply = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert refused_apply["status"] == "REFUSED_SESSION_DURATION_EXCEEDED"
+            assert fake_client.writes == [
+                (0x1110, [3]), (0x1187, encode_passive_setpoints(0, 100, 200))]
+            denied_restore = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert denied_restore["restoration_steps"][0]["status"] == \
+                "REFUSED_SESSION_DURATION_EXCEEDED"
+            renewed = await _authorize_restoration_only(client, home)
+            assert renewed["request_status"] == "success", renewed
+            assert renewed["authorization"]["purpose"] == "restore_only"
+            current = json.loads(auth_path.read_text())
+            assert current["max_commands"] == 2
+            assert current["max_session_duration_s"] == 600
+            blocked = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert blocked["error_category"] == "restoration_only_authorization"
+            _seed_zero_schedule(production, home.id, gdes=0, blo=100, bup=200)
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success"
+            assert not auth_path.exists()
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_exhausted_experimental_budget_allows_fresh_restoration_only_grant(tmp_path):
+    service = _recovery_service(
+        tmp_path, max_commands=4, max_session_duration_s=600)
+    app, home, production = service["app"], service["home"], service["production"]
+    manager, auth_path = service["manager"], service["auth_path"]
+    fake_client = service["fake_client"]
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await _apply_recovery_changes(client, home)
+            with manager._lock:
+                manager._sessions[home.id]["physical_execution"][
+                    "command_count"] = 4
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            manual = state["manual_research"]
+            assert manual["restoration"]["required"] is True
+            assert manual["restoration_renewal_available"] is True
+            assert manual["restoration"]["renewal_reason"] == \
+                "command_budget_exhausted"
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 0}})
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert reviewed["review"]["executable"] is True, reviewed
+            refused_apply = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert refused_apply["physical_transmission"] is False
+            assert refused_apply["status"] in (
+                "REFUSED_COMMAND_BUDGET_EXHAUSTED",
+                "REFUSED_RESTORATION_BUDGET_RESERVED")
+            exhausted = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert exhausted["restoration_steps"][0]["status"] == \
+                "REFUSED_COMMAND_BUDGET_EXHAUSTED"
+            assert fake_client.writes == [
+                (0x1110, [3]), (0x1187, encode_passive_setpoints(0, 100, 200))]
+            renewed = await _authorize_restoration_only(client, home)
+            assert renewed["request_status"] == "success", renewed
+            assert renewed["authorization"]["purpose"] == "restore_only"
+            assert json.loads(auth_path.read_text())["recovery_original"] == {
+                "energy_storage_mode": 0, "gdes_w": 0,
+                "blo_w": 0, "bup_w": 0}
+            _seed_zero_schedule(production, home.id, gdes=0, blo=100, bup=200)
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success"
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_partial_restoration_and_failed_readback_require_explicit_renewal(tmp_path):
+    service = _recovery_service(tmp_path, max_commands=6,
+                                max_session_duration_s=600)
+    app, home, production = service["app"], service["home"], service["production"]
+    manager, auth_path = service["manager"], service["auth_path"]
+    fake_client = service["fake_client"]
+
+    class FailingModeReadbackClient(FakeSchedulePhysicalClient):
+        def __init__(self):
+            super().__init__()
+            self.fail_mode_once = False
+
+        def write_words(self, words, *, register_address=None,
+                        register_width=None, nonce=None, request_id=None):
+            if register_address == 0x1110 and self.fail_mode_once:
+                self.fail_mode_once = False
+                self.writes.append((register_address, list(words)))
+                # Acknowledged write whose immediate FC03 readback is wrong.
+                return {
+                    "request_status": "success", "operation": "write",
+                    "request_id": request_id, "gateway_session_id": "fake",
+                    "device_id": "inverter_home", "firmware": "V120005",
+                    "protocol_version": "01.36", "channel": "inverter_1",
+                    "slave_id": 1, "register_address": register_address,
+                    "quantity": register_width, "function_code": 16,
+                    "words": list(words), "write_acknowledged": True,
+                    "applied": True, "physical_transmission": True,
+                    "serial_transmission": True,
+                    "readback_address": register_address,
+                    "readback_quantity": register_width,
+                    "readback_raw_words": [self.registers[register_address][0]],
+                    "readback_match": False,
+                    "outcome": "write_acknowledged_readback_mismatch",
+                    "outcome_unknown": False,
+                }
+            return super().write_words(
+                words, register_address=register_address,
+                register_width=register_width, nonce=nonce,
+                request_id=request_id)
+
+    failing_client = FailingModeReadbackClient()
+    manager.physical_client_factory = lambda auth: failing_client
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await _apply_recovery_changes(client, home)
+            expired = json.loads(auth_path.read_text())
+            expired["issued_at"] = (datetime.now(timezone.utc) -
+                                    timedelta(minutes=20)).isoformat()
+            expired["expires_at"] = (datetime.now(timezone.utc) -
+                                     timedelta(minutes=10)).isoformat()
+            auth_path.write_text(json.dumps(expired))
+            auth_path.chmod(0o600)
+            renewed = await _authorize_restoration_only(client, home)
+            assert renewed["request_status"] == "success", renewed
+            _seed_zero_schedule(production, home.id, gdes=0, blo=100, bup=200)
+            failing_client.fail_mode_once = True
+            partial = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert partial["request_status"] == "failure"
+            assert partial["partial_restore"] is True
+            assert partial["restoration_verified"] is False
+            assert partial["error_category"] == "readback_mismatch"
+            assert failing_client.writes == [
+                (0x1110, [3]), (0x1187, [0, 0, 0, 100, 0, 200]),
+                (0x1187, [0] * 6), (0x1110, [0])]
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            manual = state["manual_research"]
+            assert manual["restoration"]["required"] is True
+            assert set(manual["restoration"]["differences"]) == {
+                "energy_storage_mode"}
+            assert manual["restoration_renewal_available"] is True
+            assert manual["restoration"]["renewal_reason"] == \
+                "command_budget_exhausted"
+            # No blind retry occurred; explicit restoration-only renewal is
+            # required because both restoration commands were consumed.
+            second = await _authorize_restoration_only(client, home)
+            assert second["request_status"] == "success", second
+            assert failing_client.writes[-1] == (0x1110, [0])
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert failing_client.writes == [
+                (0x1110, [3]), (0x1187, [0, 0, 0, 100, 0, 200]),
+                (0x1187, [0] * 6), (0x1110, [0]), (0x1110, [0])]
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success"
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_restart_rehydrates_persisted_physical_changes_and_reconciles(tmp_path):
+    service = _recovery_service(tmp_path, max_commands=6,
+                                max_session_duration_s=600)
+    app, home, production = service["app"], service["home"], service["production"]
+    runtime, manager = service["runtime"], service["manager"]
+    auth_path, template = service["auth_path"], service["template"]
+    fake_client = service["fake_client"]
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            started = await _apply_recovery_changes(client, home)
+            session_id = started["session"]["session_id"]
+            _seed_zero_schedule(production, home.id, gdes=0, blo=100, bup=200)
+            expired = json.loads(auth_path.read_text())
+            expired["issued_at"] = (datetime.now(timezone.utc) -
+                                    timedelta(minutes=20)).isoformat()
+            expired["expires_at"] = (datetime.now(timezone.utc) -
+                                     timedelta(minutes=10)).isoformat()
+            auth_path.write_text(json.dumps(expired))
+            auth_path.chmod(0o600)
+            from ari_sofar.control.interactive import InteractiveControlManager
+            recovered = InteractiveControlManager(
+                runtime, physical_authorization_path=auth_path)
+            recovered.physical_authorization_template_path = template
+            recovered.physical_client_factory = lambda auth: fake_client
+            recovered.physical_post_write_wait_s = 0.0
+            runtime.interactive_control = recovered
+            state = recovered.state(home.id)
+            session = state["session"]
+            assert session["session_id"] == session_id
+            assert session["recovery_requires_reconciliation"] is True
+            assert session["original_values"]["energy_storage_mode"] == 0
+            assert session["current_verified_values"]["energy_storage_mode"] == 3
+            assert session["current_verified_values"]["bup_w"] == 200
+            assert recovered.apply(home.id)["error_category"] == \
+                "recovered_session_restoration_only"
+            assert recovered.end_session(home.id)["status"] == \
+                "REFUSED_UNRESTORED_SETTINGS"
+            assert state["manual_research"][
+                "restoration_renewal_available"] is True
+            renewed = await _authorize_restoration_only(client, home)
+            assert renewed["request_status"] == "success", renewed
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            _seed_zero_schedule(production, home.id)
+            reconciled = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/reconcile",
+                json={})).json()
+            assert reconciled["request_status"] == "success", reconciled
+            assert reconciled["restoration_verified"] is True
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success"
+            assert ended["session"]["session_id"] == session_id
+            assert ended["state"]["session"] is None
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_unresolved_session_snapshot_survives_simulated_service_interruption(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    runtime = app[RUNTIME]
+    started = runtime.interactive_control.request_session(
+        home.id, {"operator": "synthetic", "experiment_id": "interruption"})
+    assert started["request_status"] == "success"
+    original = started["session"]["original_values"]
+    path = production.parent / "control-recovery-snapshots" / (
+        started["session"]["session_id"] + ".json")
+    assert path.is_file() and path.stat().st_mode & 0o077 == 0
+    with runtime.interactive_control._lock:
+        runtime.interactive_control._sessions[home.id]["current_verified"].update(
+            energy_storage_mode=3, gdes_w=-22, blo_w=41, bup_w=209)
+    # A new manager has no access to the prior process's in-memory sessions.
+    # The immutable capture and original audit session remain available.
+    from ari_sofar.control.interactive import InteractiveControlManager
+    recovered = InteractiveControlManager(runtime)
+    assert recovered._sessions[home.id]["original"] == original
+    assert recovered._sessions[home.id]["recovery_requires_reconciliation"] is True
+    assert recovered.end_session(home.id)["status"] == "REFUSED_UNRESTORED_SETTINGS"
+    assert recovered.apply(home.id)["error_category"] == \
+        "recovered_session_restoration_only"
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+    _seed_zero_schedule(production, home.id, gdes=-22, blo=41, bup=209)
+    refused = recovered.reconcile_restored_session(home.id)
+    assert refused["error_category"] == "physical_original_not_verified"
+    assert recovered.end_session(home.id)["request_status"] == "failure"
+    _seed_zero_schedule(production, home.id)
+    reconciled = recovered.reconcile_restored_session(home.id)
+    assert reconciled["request_status"] == "success", reconciled
+    assert reconciled["restoration_verified"] is True
+    assert recovered.end_session(home.id)["request_status"] == "success"

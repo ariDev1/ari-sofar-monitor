@@ -88,6 +88,10 @@ export const interactiveControlAuthorization = (id, body) =>
   postJson(`${controlPath(id)}/authorization`, body);
 export const interactiveControlAuthorizationRevoke = id =>
   postJson(`${controlPath(id)}/authorization/revoke`, {});
+export const interactiveControlRestorationAuthorization = (id, body) =>
+  postJson(`${controlPath(id)}/authorization/restore`, body);
+export const interactiveControlReconcile = id =>
+  postJson(`${controlPath(id)}/reconcile`, {});
 export const interactiveControlPropose = (id, values) =>
   postJson(`${controlPath(id)}/propose`, {values});
 export const interactiveControlReview = id =>

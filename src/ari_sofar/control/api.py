@@ -167,6 +167,22 @@ async def control_authorization_revoke(request):
     return web.json_response(result)
 
 
+async def control_restoration_authorization(request):
+    """Explicit on-site renewal bound to the active immutable restoration snapshot."""
+    device = _device(request)
+    body = await _json_object(request)
+    result = await asyncio.to_thread(
+        _manager(request).create_restoration_authorization, device.id, body)
+    return web.json_response(result)
+
+
+async def control_reconcile_restoration(request):
+    device = _device(request)
+    result = await asyncio.to_thread(
+        _manager(request).reconcile_restored_session, device.id)
+    return web.json_response(result)
+
+
 async def control_preflight_verification(request):
     """Read-only: acquire fresh telemetry and evaluate preflight, never write."""
     device = _device(request)
@@ -242,6 +258,12 @@ def register_control_routes(app):
     app.router.add_post(
         "/api/v1/ems/devices/{device_id}/control/authorization/revoke",
         control_authorization_revoke)
+    app.router.add_post(
+        "/api/v1/ems/devices/{device_id}/control/authorization/restore",
+        control_restoration_authorization)
+    app.router.add_post(
+        "/api/v1/ems/devices/{device_id}/control/reconcile",
+        control_reconcile_restoration)
     app.router.add_post(
         "/api/v1/ems/devices/{device_id}/control/preflight-verification",
         control_preflight_verification)

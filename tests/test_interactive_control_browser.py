@@ -521,3 +521,102 @@ def test_inverter_control_browser_authorized_manual_workflow_simulated(tmp_path)
                 browser.close()
     finally:
         service["stop"]()
+
+
+def test_browser_disconnect_and_expired_grant_restore_finish_workflow(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1600, "height": 950})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            _open_control_workspace(page, service)
+            page.locator("#control-authorize-open").click()
+            page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+            page.locator("#control-confirm-onsite").check()
+            page.locator("#control-confirm-shutdown").check()
+            page.locator("#control-confirm-write").check()
+            page.locator("#control-auth-max-commands").fill("8")
+            page.locator("#control-auth-duration").fill("600")
+            page.locator("#control-auth-validity").fill("300")
+            page.locator("#control-authorize-start").click()
+            page.wait_for_function("""() => document.getElementById(
+                'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                timeout=20000)
+            page.locator("#control-mode-select").select_option("3")
+            page.locator("#control-mode-apply").click()
+            page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
+                document.getElementById('control-message')?.textContent || '')""",
+                timeout=25000)
+            page.locator("#control-bup-number").fill("120")
+            page.locator("#control-bup-number").dispatch_event("input")
+            page.locator("#control-bup-apply").click()
+            page.wait_for_function("""() => /Bup 120 W applied and verified/.test(
+                document.getElementById('control-message')?.textContent || '')""",
+                timeout=25000)
+            assert service["fake_client"].writes == [
+                (0x1110, [3]), (0x1187, [0, 0, 0, 0, 0, 120])]
+            # Expire the experimental grant and close the browser page.
+            expired = json.loads(service["auth_path"].read_text())
+            now = datetime.now(timezone.utc)
+            expired["issued_at"] = (now - timedelta(minutes=20)).isoformat()
+            expired["expires_at"] = (now - timedelta(minutes=10)).isoformat()
+            service["auth_path"].write_text(json.dumps(expired))
+            service["auth_path"].chmod(0o600)
+            page.close()
+            context.close()
+
+            # A fresh browser session sees the active unresolved session and
+            # offers the single Restore and finish workflow in plain language.
+            context = browser.new_context(viewport={"width": 1600, "height": 950})
+            page = context.new_page()
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                restoration_text = page.locator("#control-restoration-state").inner_text()
+                assert "Restoration REQUIRED" in restoration_text
+                assert "experimental authorization expired" in restoration_text.lower()
+                page.wait_for_function("""() => /expired/i.test(
+                    document.getElementById('control-budget-state')?.textContent || '')""",
+                    timeout=10000)
+                page.locator("#control-restore-finish").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                modal_text = page.locator("#control-authorization-card").inner_text()
+                assert "experimental authorization is expired" in modal_text.lower()
+                assert "no experimental changes" in modal_text.lower()
+                assert page.locator("#control-authorize-restore").is_visible()
+                assert page.locator("#control-authorize-restore").is_disabled()
+                page.locator("#control-confirm-onsite").check()
+                page.locator("#control-confirm-shutdown").check()
+                page.locator("#control-confirm-write").check()
+                assert page.locator("#control-authorize-restore").is_enabled()
+                page.locator("#control-authorize-restore").click()
+                page.wait_for_function("""() => /restored and verified/.test(
+                    document.getElementById('control-message')?.textContent || '') &&
+                    /session finished/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert service["fake_client"].writes[-2:] == [
+                    (0x1187, [0, 0, 0, 0, 0, 0]), (0x1110, [0])]
+                assert not service["auth_path"].exists()
+                assert page.locator("#control-auth-modal").is_hidden()
+                page.wait_for_function("""() => document.getElementById(
+                    'control-status-badge')?.textContent?.trim() === 'Locked'""",
+                    timeout=15000)
+                state = page.evaluate("""async () => await (await fetch(
+                    '/api/v1/ems/devices/inverter_home/control')).json()""")
+                assert state["session"] is None
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()

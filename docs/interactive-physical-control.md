@@ -508,6 +508,63 @@ functions.
   hold and removes the authorization file (`revoke_authorization=true`).
   Backend `end_session` refuses `unrestored_settings` while verified current
   values differ from the captured original, and keeps the session/hold active.
+
+### Expired-grant and exhausted-budget recovery (physical commissioning)
+
+Never restart the production monitor while a physical original is unresolved.
+Experimental authorization and restoration authorization are separate. When the
+original experimental grant is missing, expired, has exceeded its session
+duration, or no longer has enough experimental command budget/time to restore,
+an on-site operator can explicitly create a **restoration-only** grant bound to
+the immutable session ID, original snapshot digest and exact captured original
+values. It allows **only Restore**, never experimental Apply, and has its own
+fresh two-command / ten-minute / fifteen-minute-validity budget. Normal Apply
+reserves the commands and time needed to restore, stops experimental Apply
+before a short restoration window, and shows remaining session time and an
+early plain-language warning.
+
+In the viewer, **Restore original configuration & finish** is the single
+operator workflow. If experimental authorization has expired or been exhausted,
+that action explains in plain language that the inverter still differs from the
+captured original, opens the existing authorization dialog in restoration-only
+mode, and requires the explicit on-site, independent-shutdown and restoration
+authorization confirmations. After confirmation it creates the restoration-only
+grant, restores the captured original, verifies every readback, closes the
+session and removes the authorization. No experimental controls are enabled by
+this path. If restoration is partial or a physical readback fails, the session
+and audit remain active and no automatic retry occurs; the operator can
+explicitly request a fresh restoration-only grant after confirming the fault or
+communication issue is resolved.
+
+If the currently running service predates the restoration-only endpoint, use
+the separately tested `tools/recover_active_session.py` with an owner-only
+immutable capture and the workstation's existing owner-only gateway template.
+Preparation does **not** transmit a command; execution requires separate,
+explicit on-site authorization and independent shutdown readiness. The tool
+requests fresh worker telemetry, evaluates the existing command-specific
+preflights, pauses and drains only the existing worker, performs FC03 pre-write
+readback, sends exact FC16 `0x1187/6` original words **while Passive**, requires
+immediate gateway FC03 verification, resumes acquisition, refreshes preflight,
+then sends FC16 `0x1110/1` captured Self-use and verifies both mode and schedule
+readbacks. It writes append-only recovery attempt/audit evidence, computes
+current verified state from persisted physical audit when needed, stops without
+automatic retries on failed/uncertain outcomes, and revokes its separate grant
+after both final readbacks match. A later attempt requires a new explicit grant
+and journal path; earlier evidence is never overwritten. It never opens a serial
+port or starts a worker. Do not run it if another controller is writing.
+
+The original session must remain available until reconciliation. New sessions
+persist an owner-only original snapshot and record its digest in the hash
+chain before any write. On service interruption, the saved original and verified
+command audit are loaded into a **recovery-only** session: Apply and End remain
+disabled. If persisted physical changes exist, the same restoration-only
+workflow restores and verifies the exact original first; if the hardware already
+matches the original, `POST .../control/reconcile` requests fresh read-only FC03
+worker observations of mode, timeout/action and all three original schedule
+values, records reconciliation in the audit, and then the operator ends the
+original session. Never equate an expired grant or a browser restart with
+physical restoration. Recovery is blocked if the audit chain or original
+snapshot is invalid.
 - Diagnostics, raw parameter readbacks, protocol/authorization/session details,
   restrictions, review/restoration evidence and hash-chained audit events are
   collapsed into one separate **Advanced** view. Advanced parameter/AC/event

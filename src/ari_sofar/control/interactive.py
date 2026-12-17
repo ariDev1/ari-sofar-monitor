@@ -27,6 +27,8 @@ from ari_sofar.command.unbalanced_support import (
     COMMAND_ALLOWED_VALUES, COMMAND_EXECUTION_CLASSIFICATION,
     COMMAND_FUNCTION_CODE, COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
     MAX_AUTHORIZATION_VALIDITY_S, MAX_SESSION_COMMANDS, MAX_SESSION_DURATION_S,
+    RESTORATION_MAX_COMMANDS, RESTORATION_MAX_SESSION_DURATION_S,
+    RESTORATION_MAX_VALIDITY_S,
     OPERATING_MODE_ALLOWED_VALUES, OPERATING_MODE_REGISTER_ADDRESS,
     OPERATING_MODE_REGISTER_WIDTH, PASSIVE_SCHEDULE_FIELDS,
     PASSIVE_SCHEDULE_REGISTER_ADDRESS, PASSIVE_SCHEDULE_REGISTER_WIDTH,
@@ -95,6 +97,7 @@ PHYSICAL_COMMAND_POLICIES = (
     },
 )
 MAX_RECOVERY_WAIT_S = 120.0
+RESTORATION_TIME_RESERVE_S = 60.0
 DEFAULT_RESTORE_RECOVERY_WAIT_S = 90.0
 DEFAULT_APPLY_RECOVERY_WAIT_S = 20.0
 DEFAULT_POST_WRITE_REFRESH_WAIT_S = 25.0
@@ -1880,6 +1883,80 @@ class InteractiveControlManager:
         self.physical_apply_recovery_wait_s = max(
             0.0, min(float(physical_apply_recovery_wait_s), MAX_RECOVERY_WAIT_S))
         self.physical_recovery_poll_s = 0.5
+        self._load_unresolved_recovery_sessions()
+
+    def _recovery_capture_paths(self):
+        private_dir = Path(self.runtime.queries.path).parent / "control-recovery-snapshots"
+        paths = list(private_dir.glob("*.json")) if private_dir.is_dir() else []
+        current = (Path.home() / ".local/state/ari-sofar-monitor/"
+                   "unresolved-session-recovery.json")
+        if current.is_file():
+            paths.append(current)
+        return paths
+
+    def _load_unresolved_recovery_sessions(self):
+        """Recover original snapshots, not physical state, after service failure.
+
+        A recovered session never authorizes experimental Apply. Readback-based
+        reconciliation is mandatory before it can be finished.
+        """
+        from ari_sofar.command.recovery import derive_verified_from_audit, load_capture
+        audit_path = _control_audit_path(self.runtime)
+        if not audit_path.is_file():
+            return
+        store = self._open_audit()
+        try:
+            for path in self._recovery_capture_paths():
+                capture = load_capture(path)
+                audit = store.session(capture["audit_session_id"])
+                if audit is None or audit.get("status") != "in_progress" or \
+                        audit.get("device_id") != capture["device_id"]:
+                    continue
+                if not store.verify_chain(capture["audit_session_id"]):
+                    raise ValueError("Unresolved physical control audit chain invalid")
+                if capture["device_id"] in self._sessions:
+                    raise ValueError("Multiple unresolved sessions for one device")
+                original = dict(capture["original_values"])
+                physical_commands = store.physical_commands(capture["audit_session_id"])
+                verified = derive_verified_from_audit(capture, store)
+                session = {
+                    "session_id": capture["session_id"],
+                    "audit_session_id": capture["audit_session_id"],
+                    "device_id": capture["device_id"],
+                    "operator": audit.get("operator") or "owner-on-site",
+                    "experiment_id": "restoration-reconciliation",
+                    "note": "Recovered immutable session; physical state requires fresh reconciliation",
+                    "status": "recovered_pending_readback",
+                    "started_at": capture["started_at"],
+                    "original": original,
+                    "original_raw_words": capture["original_raw_words"],
+                    "original_observed_at": capture["original_observed_at"],
+                    "extended_original": {
+                        "allowed_feed_in_w": original.get("allowed_feed_in_w"),
+                        "allowed_grid_import_w": original.get("allowed_grid_import_w")},
+                    "original_ac_power_regulation": {},
+                    "snapshot_complete": True,
+                    "snapshot_integrity_sha256": capture["snapshot_integrity_sha256"],
+                    "physical_snapshot": capture["physical_snapshot"],
+                    "restoration_plan": capture.get("restoration_plan_preview"),
+                    "proposed": dict(original),
+                    "current_verified": verified,
+                    "current_verified_at": capture.get("current_verified_at"),
+                    "physical_execution": capture.get("physical_execution") or (
+                        {"authorization_id": "recovered-expired",
+                         "started_at": capture["started_at"],
+                         "command_count": len(physical_commands)}
+                        if physical_commands else None),
+                    "baseline": None, "baseline_metrics": {},
+                    "last_review": None, "last_apply": None, "last_restore": None,
+                    "ownership": {"status": "recovered_pending_readback",
+                                  "exclusive_control_ownership": False},
+                    "recovery_capture_path": str(path),
+                    "recovery_requires_reconciliation": True,
+                }
+                self._sessions[capture["device_id"]] = session
+        finally:
+            store.close()
 
     def _device(self, device_id: str):
         try:
@@ -2237,6 +2314,94 @@ class InteractiveControlManager:
                 for key in RESEARCH_RESTORATION_TRACKED_KEYS
                 if original.get(key) != current.get(key)}
 
+    def _restoration_steps_needed(self, session: Mapping[str, Any]) -> int:
+        original = session.get("original") or {}
+        current = session.get("current_verified") or original
+        steps = 0
+        if any(original.get(field) != current.get(field)
+               for field in PASSIVE_SCHEDULE_FIELDS):
+            steps += 1
+        if original.get("energy_storage_mode") != current.get(
+                "energy_storage_mode"):
+            steps += 1
+        if original.get("unbalanced_support") != current.get(
+                "unbalanced_support"):
+            steps += 1
+        return steps
+
+    def _authorization_can_complete_restoration(
+        self, session: Mapping[str, Any] | None,
+        authorization, now: datetime | None = None,
+    ) -> bool:
+        if session is None or authorization is None:
+            return False
+        steps = self._restoration_steps_needed(session)
+        if steps <= 0:
+            return False
+        now = now or datetime.now(timezone.utc)
+        if authorization.purpose == "restore_only":
+            exact = {
+                key: (session.get("original") or {}).get(key)
+                for key in ("energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS)}
+            if (authorization.recovery_session_id != session.get("session_id") or
+                    authorization.recovery_snapshot_sha256 !=
+                    session.get("snapshot_integrity_sha256") or
+                    authorization.recovery_original != exact):
+                return False
+            execution = session.get("restoration_execution") or {}
+        else:
+            execution = session.get("physical_execution") or {}
+        if execution.get("authorization_id") != authorization.authorization_id:
+            return False
+        count = int(execution.get("command_count", 0))
+        command_limit = min(int(authorization.max_commands),
+                            MAX_SESSION_COMMANDS)
+        if count + steps > command_limit:
+            return False
+        expires = parse_timestamp(authorization.expires_at)
+        started = parse_timestamp(execution.get("started_at"))
+        if expires is None or started is None:
+            return False
+        duration_limit = min(int(authorization.max_session_duration_s),
+                             MAX_SESSION_DURATION_S)
+        remaining = min(
+            (expires - now).total_seconds(),
+            duration_limit - (now - started).total_seconds())
+        return remaining > RESTORATION_TIME_RESERVE_S
+
+    def _restoration_renewal_state(self, session, authorization, auth_error):
+        if (session is None or not session.get("snapshot_complete") or
+                not session.get("snapshot_integrity_sha256") or
+                not self._restoration_differences(session)):
+            return False, None
+        now = datetime.now(timezone.utc)
+        if self._authorization_can_complete_restoration(
+                session, authorization, now):
+            return False, None
+        if auth_error is not None:
+            return True, "authorization_invalid_or_expired"
+        if authorization is None:
+            return True, "authorization_missing"
+        if authorization.purpose == "restore_only":
+            exact = {
+                key: (session.get("original") or {}).get(key)
+                for key in ("energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS)}
+            if (authorization.recovery_session_id != session.get("session_id") or
+                    authorization.recovery_snapshot_sha256 !=
+                    session.get("snapshot_integrity_sha256") or
+                    authorization.recovery_original != exact):
+                return True, "authorization_invalid_or_expired"
+            execution = session.get("restoration_execution") or {}
+        else:
+            execution = session.get("physical_execution") or {}
+        steps = self._restoration_steps_needed(session)
+        command_limit = min(int(authorization.max_commands),
+                            MAX_SESSION_COMMANDS)
+        if (int(execution.get("command_count", 0)) + steps >
+                command_limit):
+            return True, "command_budget_exhausted"
+        return True, "session_time_or_authorization_expired"
+
     def _authorization_template_file(self) -> Path:
         if self.physical_authorization_template_path is not None:
             return Path(self.physical_authorization_template_path).expanduser()
@@ -2322,7 +2487,8 @@ class InteractiveControlManager:
         }
 
     def create_physical_authorization(self, device_id: str,
-                                      body: Mapping[str, Any] | None = None
+                                      body: Mapping[str, Any] | None = None,
+                                      *, restore_only: bool = False
                                       ) -> dict[str, Any]:
         """Create the short-lived owner-only authorization from explicit operator confirmations."""
         try:
@@ -2376,10 +2542,32 @@ class InteractiveControlManager:
             return {"request_status": "failure", "error_category": "invalid_request",
                     "error_message": str(exc), "state": self.state(device_id)}
         with self._lock:
-            if device.id in self._sessions:
+            session = self._sessions.get(device.id)
+            if session is not None and not restore_only:
                 return {"request_status": "failure", "error_category": "session_active",
                         "error_message": "Finish the active session before replacing authorization",
                         "state": self.state(device_id)}
+            if restore_only:
+                if (session is None or
+                        not session.get("snapshot_complete") or
+                        not session.get("snapshot_integrity_sha256") or
+                        not self._restoration_differences(session)):
+                    return {"request_status": "failure", "error_category": "recovery_not_required",
+                            "error_message": "Restoration-only renewal requires an unresolved physical session",
+                            "state": self.state(device_id)}
+                original_restore = {
+                    key: session["original"].get(key)
+                    for key in ("energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS)}
+                if (original_restore["energy_storage_mode"] not in (0, 3) or
+                        any(isinstance(v, bool) or not isinstance(v, int)
+                            for v in original_restore.values())):
+                    return {"request_status": "failure",
+                            "error_category": "invalid_restoration_snapshot",
+                            "error_message": "Captured original is incomplete",
+                            "state": self.state(device_id)}
+                max_commands = RESTORATION_MAX_COMMANDS
+                max_session_duration_s = RESTORATION_MAX_SESSION_DURATION_S
+                validity_s = min(validity_s, RESTORATION_MAX_VALIDITY_S)
             try:
                 template = self._load_authorization_template()
                 validate_command_token_file(template["command_token_file"])
@@ -2433,6 +2621,29 @@ class InteractiveControlManager:
                      "require_blo_le_bup": True},
                 ],
             }
+            if restore_only:
+                authorization.update({
+                    "purpose": "restore_only",
+                    "recovery_session_id": session["session_id"],
+                    "recovery_snapshot_sha256": session["snapshot_integrity_sha256"],
+                    "recovery_original": original_restore,
+                    "max_commands": RESTORATION_MAX_COMMANDS,
+                    "max_session_duration_s": RESTORATION_MAX_SESSION_DURATION_S,
+                    "allowed_commands": [
+                        {"kind": "operating_mode",
+                         "register_address": OPERATING_MODE_REGISTER_ADDRESS,
+                         "width": 1, "function_code": COMMAND_FUNCTION_CODE,
+                         "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES)},
+                        {"kind": "passive_schedule",
+                         "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                         "width": PASSIVE_SCHEDULE_REGISTER_WIDTH,
+                         "function_code": COMMAND_FUNCTION_CODE,
+                         **{f"{field[:-2]}_{side}_w": original_restore[field]
+                            for field in PASSIVE_SCHEDULE_FIELDS
+                            for side in ("min", "max")},
+                         "require_blo_le_bup": True},
+                    ],
+                })
             temp_path = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
             try:
                 fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -2453,9 +2664,28 @@ class InteractiveControlManager:
                 return {"request_status": "failure",
                         "error_category": "authorization_create_failed",
                         "error_message": str(exc), "state": self.state(device_id)}
+        if restore_only:
+            with self._lock:
+                session.setdefault("restoration_authorization_history", []).append(
+                    dict(session.get("restoration_execution") or {}))
+                session["restoration_execution"] = {
+                    "authorization_id": public["authorization_id"],
+                    "started_at": iso_now(), "command_count": 0}
+            self._physical_audit_event(session, "physical_restoration_authorization_renewed", {
+                "authorization_id": public["authorization_id"],
+                "session_id": session["session_id"],
+                "snapshot_sha256": session["snapshot_integrity_sha256"],
+                "purpose": "restore_only", "physical_transmission": False,
+                "summary": "Explicit restoration-only authorization renewed",
+            })
         return {"request_status": "success", "authorization": public,
                 "authorization_setup": self._authorization_setup_status(),
                 "state": self.state(device_id)}
+
+    def create_restoration_authorization(self, device_id: str,
+                                         body: Mapping[str, Any] | None = None):
+        return self.create_physical_authorization(
+            device_id, body, restore_only=True)
 
     def revoke_physical_authorization(self, device_id: str) -> dict[str, Any]:
         try:
@@ -2547,6 +2777,7 @@ class InteractiveControlManager:
             "error": auth_error,
             "authorization_id": (authorization.authorization_id
                                  if authorization is not None else None),
+            "purpose": (authorization.purpose if authorization else None),
             "expires_at": (authorization.expires_at
                            if authorization is not None else None),
             "remaining_s": None,
@@ -2562,33 +2793,53 @@ class InteractiveControlManager:
             expires = parse_timestamp(authorization.expires_at)
             remaining = ((expires - now).total_seconds()
                          if expires is not None else None)
+            restoration_only = authorization.purpose == "restore_only"
             max_commands = min(int(authorization.max_commands), MAX_SESSION_COMMANDS)
             session_limit = min(int(authorization.max_session_duration_s),
                                 MAX_SESSION_DURATION_S)
-            commands_used = int(((session or {}).get("physical_execution") or {})
-                                .get("command_count", 0)) if session else 0
+            execution_key = ("restoration_execution" if restoration_only
+                             else "physical_execution")
+            execution = ((session or {}).get(execution_key) or {})
+            commands_used = int(execution.get("command_count", 0)) if session else 0
             session_remaining = None
             if session:
-                started = parse_timestamp(session.get("started_at"))
+                started = parse_timestamp(
+                    execution.get("started_at") or session.get("started_at"))
                 if started is not None:
                     session_remaining = max(0.0, round(
                         session_limit - (now - started).total_seconds(), 3))
+            if restoration_only:
+                exact = {
+                    key: ((session or {}).get("original") or {}).get(key)
+                    for key in ("energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS)}
+                bound = bool(
+                    session is not None and
+                    authorization.recovery_session_id == session.get("session_id") and
+                    authorization.recovery_snapshot_sha256 ==
+                    session.get("snapshot_integrity_sha256") and
+                    authorization.recovery_original == exact and
+                    execution.get("authorization_id") ==
+                    authorization.authorization_id)
+            else:
+                bound = (
+                    (lambda value: (
+                        True if not value.get("authorization_id") else
+                        value.get("authorization_id") ==
+                        authorization.authorization_id))(
+                        (session or {}).get("physical_execution") or {})
+                    if session else None)
             authorization_payload.update({
                 "remaining_s": (None if remaining is None else
                                 max(0.0, round(remaining, 3))),
-                "validity_limit_s": MAX_AUTHORIZATION_VALIDITY_S,
+                "validity_limit_s": (RESTORATION_MAX_VALIDITY_S
+                                     if restoration_only
+                                     else MAX_AUTHORIZATION_VALIDITY_S),
                 "max_commands": max_commands,
                 "commands_used": commands_used,
                 "commands_remaining": max(0, max_commands - commands_used),
                 "session_duration_limit_s": session_limit,
                 "session_remaining_s": session_remaining,
-                "session_authorization_bound": (
-                    (lambda execution: (
-                        True if not execution.get("authorization_id") else
-                        execution.get("authorization_id") ==
-                        authorization.authorization_id))(
-                        session.get("physical_execution") or {})
-                    if session else None),
+                "session_authorization_bound": bound,
             })
         values = _research_values_from_live(live)
         schedule_bounds = _schedule_bounds(_theme_limit_values(
@@ -2610,8 +2861,11 @@ class InteractiveControlManager:
             "required": False, "verified_original": False,
             "restore_available": False, "last_restore_status": None,
             "restoration_plan": None, "current_verified_values": None,
-            "original_values": None,
+            "original_values": None, "renewal_available": False,
+            "renewal_reason": None,
         }
+        renewal_available = False
+        renewal_reason = None
         if session is not None:
             envelope = _ensure_research_envelope(dict(session))
             session["research_envelope"] = envelope
@@ -2624,14 +2878,14 @@ class InteractiveControlManager:
             current = session.get("current_verified") or original
             differences = self._restoration_differences(session)
             last_restore = session.get("last_restore") or {}
+            renewal_available, renewal_reason = (
+                self._restoration_renewal_state(
+                    session, authorization, auth_error))
             restoration = {
                 "required": bool(differences),
                 "verified_original": not bool(differences),
-                "restore_available": bool(
-                    session and authorization is not None and differences and
-                    (MAX_SESSION_DURATION_S > 0) and
-                    (session.get("physical_execution") or {}).get(
-                        "authorization_id") == authorization.authorization_id),
+                "restore_available": self._authorization_can_complete_restoration(
+                    session, authorization, now),
                 "differences": differences,
                 "last_restore_status": last_restore.get("status"),
                 "restoration_verified": last_restore.get(
@@ -2642,6 +2896,8 @@ class InteractiveControlManager:
                 "restoration_plan": session.get("restoration_plan"),
                 "current_verified_values": dict(current),
                 "original_values": dict(original),
+                "renewal_available": renewal_available,
+                "renewal_reason": renewal_reason,
             }
         return {
             "contract": "manual_research_control_v1",
@@ -2650,6 +2906,8 @@ class InteractiveControlManager:
             "session_id": session.get("session_id") if session else None,
             "physical_write_authorized": authorization is not None,
             "authorization": authorization_payload,
+            "restoration_renewal_available": renewal_available,
+            "restoration_renewal_reason": renewal_reason,
             "authorization_setup": self._authorization_setup_status(),
             "continuous_acquisition": {
                 "available": control is not None,
@@ -2760,6 +3018,8 @@ class InteractiveControlManager:
             "ownership": session.get("ownership"),
             "physical_transmission": False,
             "execution_enabled": bool(session.get("physical_execution")),
+            "recovery_requires_reconciliation": bool(
+                session.get("recovery_requires_reconciliation")),
             "physical_execution": session.get("physical_execution"),
             "authorization": session.get("physical_authorization_public") or {
                 "granted": False,
@@ -3036,6 +3296,36 @@ class InteractiveControlManager:
             session["research_energy_samples"] = []
             session["research_window_samples"] = []
             session["research_window_started_at"] = None
+            if session["snapshot_complete"] and session["physical_snapshot"]:
+                from ari_sofar.command.recovery import _atomic_new, _digest
+                capture = {
+                    "contract": "ari_restoration_recovery_snapshot_v1",
+                    "captured_at": started_at,
+                    "session_id": session["session_id"],
+                    "audit_session_id": session["audit_session_id"],
+                    "device_id": device.id, "started_at": started_at,
+                    "original_values": dict(original),
+                    "original_raw_words": dict(original_raw),
+                    "original_observed_at": dict(original_observed),
+                    "current_verified_values": dict(original),
+                    "current_verified_at": started_at,
+                    "snapshot_integrity_sha256": session["snapshot_integrity_sha256"],
+                    "physical_snapshot": session["physical_snapshot"],
+                    "physical_execution": None,
+                    "restoration_plan_preview": restoration_plan,
+                }
+                capture["capture_sha256"] = _digest(capture)
+                capture_path = (Path(self.runtime.queries.path).parent /
+                                "control-recovery-snapshots" /
+                                (session["session_id"] + ".json"))
+                _atomic_new(capture_path, capture)
+                self._physical_audit_event(
+                    session, "physical_session_original_snapshot_preserved",
+                    {"snapshot_sha256": session["snapshot_integrity_sha256"],
+                     "original_values": dict(original),
+                     "original_raw_words": dict(original_raw),
+                     "capture_sha256": capture["capture_sha256"],
+                     "physical_transmission": False})
             self._ensure_session_continuous_hold(device, session)
             with self._lock:
                 self._sessions[device.id] = session
@@ -4157,6 +4447,29 @@ class InteractiveControlManager:
                 blockers=[{"code": "physical_authorization_changed",
                            "detail": "Authorization must remain unchanged for the session"}])
         authorization = reloaded
+        if authorization.purpose == "restore_only":
+            if (action != "restore" or
+                    authorization.recovery_session_id != session.get("session_id") or
+                    authorization.recovery_snapshot_sha256 !=
+                    session.get("snapshot_integrity_sha256") or
+                    authorization.recovery_original != {
+                        key: session["original"].get(key)
+                        for key in ("energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS)}):
+                return refused(
+                    "REFUSED_AUTHORIZATION_INVALID", "physical_authorization_rejected",
+                    "Restoration-only authorization cannot execute experimental changes",
+                    blockers=[{"code": "restoration_only_scope_mismatch",
+                               "detail": "Immutable session/original mismatch"}])
+            expected = (authorization.recovery_original["energy_storage_mode"]
+                        if register == OPERATING_MODE_REGISTER_ADDRESS else
+                        {field: authorization.recovery_original[field]
+                         for field in PASSIVE_SCHEDULE_FIELDS})
+            if proposed_value != expected:
+                return refused(
+                    "REFUSED_AUTHORIZATION_INVALID", "physical_authorization_rejected",
+                    "Restoration-only authorization permits captured original values only",
+                    blockers=[{"code": "restoration_only_value_mismatch",
+                               "detail": "Proposed value differs from captured original"}])
         scope = (authorization.scope_for(register, width)
                  if is_schedule else None)
         if is_schedule:
@@ -4172,7 +4485,10 @@ class InteractiveControlManager:
                            "detail": "Authorization register/value scope mismatch"}])
 
         with self._lock:
-            physical_state = session.setdefault("physical_execution", {
+            execution_key = ("restoration_execution"
+                             if authorization.purpose == "restore_only"
+                             else "physical_execution")
+            physical_state = session.setdefault(execution_key, {
                 "authorization_id": authorization.authorization_id,
                 "started_at": requested_at,
                 "command_count": 0,
@@ -4193,6 +4509,26 @@ class InteractiveControlManager:
         limit_commands = min(authorization.max_commands, MAX_SESSION_COMMANDS)
         limit_duration = min(authorization.max_session_duration_s,
                              MAX_SESSION_DURATION_S)
+        if action == "apply":
+            projected = dict(current_verified)
+            if is_schedule:
+                projected.update(proposed_value)
+            elif register == OPERATING_MODE_REGISTER_ADDRESS:
+                projected["energy_storage_mode"] = proposed_value
+            original_snapshot = session["original"]
+            reserve = int(any(projected.get(field) != original_snapshot.get(field)
+                              for field in PASSIVE_SCHEDULE_FIELDS))
+            reserve += int(projected.get("energy_storage_mode") !=
+                           original_snapshot.get("energy_storage_mode"))
+            reserve += int(projected.get("unbalanced_support") !=
+                           original_snapshot.get("unbalanced_support"))
+            if count + 1 + reserve > limit_commands:
+                return refused(
+                    "REFUSED_RESTORATION_BUDGET_RESERVED",
+                    "physical_authorization_rejected",
+                    "Command would consume a physical write needed for restoration",
+                    blockers=[{"code": "restoration_command_budget_reserved",
+                               "detail": f"{reserve} restoration write(s) reserved"}])
         if count >= limit_commands:
             return refused(
                 "REFUSED_COMMAND_BUDGET_EXHAUSTED",
@@ -4207,6 +4543,23 @@ class InteractiveControlManager:
                 "Physical session duration limit exceeded",
                 blockers=[{"code": "physical_session_duration_exceeded",
                            "detail": f"elapsed {elapsed:.1f}s > {limit_duration}s"}])
+        if action == "apply":
+            expires_at = parse_timestamp(authorization.expires_at)
+            remaining_authorization = (
+                (expires_at - now_dt).total_seconds()
+                if expires_at is not None else 0.0)
+            remaining_session = limit_duration - elapsed
+            if min(remaining_authorization, remaining_session) <= \
+                    RESTORATION_TIME_RESERVE_S:
+                return refused(
+                    "REFUSED_RESTORATION_TIME_RESERVED",
+                    "physical_authorization_rejected",
+                    "Insufficient authorization/session time remains to reserve restoration",
+                    blockers=[{
+                        "code": "restoration_time_reserved",
+                        "detail": (f"Require > {RESTORATION_TIME_RESERVE_S:g} s "
+                                   "remaining for restoration; request a fresh "
+                                   "authorization or Restore and finish")}])
 
         recovery_wait_requested = max(0.0, min(float(recovery_wait_s or 0.0),
                                                MAX_RECOVERY_WAIT_S))
@@ -4843,10 +5196,22 @@ class InteractiveControlManager:
             if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
                         "error_message": str(error), "state": self.state(device_id)}
+            if session.get("recovery_requires_reconciliation"):
+                return {"request_status": "failure",
+                        "error_category": "recovered_session_restoration_only",
+                        "physical_transmission": False,
+                        "error_message": "Recovered session requires physical reconciliation; experimental Apply forbidden",
+                        "state": self.state(device_id)}
             # Fresh command-specific telemetry is acquired inside the physical
             # command preflight loop. Do not issue a redundant full-plan
             # refresh here before evaluating readiness/review state.
             _auth_probe, _ = self._physical_authorization_for(device)
+            if _auth_probe is not None and _auth_probe.purpose == "restore_only":
+                return {"request_status": "failure",
+                        "error_category": "restoration_only_authorization",
+                        "error_message": "This authorization permits Restore only; Apply is disabled",
+                        "physical_transmission": False,
+                        "state": self.state(device_id)}
             evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
             readiness = _build_readiness(self.runtime, device, evidence=evidence)
             restrictions = _filter_restrictions_for_authorization(
@@ -5139,6 +5504,8 @@ class InteractiveControlManager:
             authorization, auth_error = self._physical_authorization_for(device)
             if authorization is not None or auth_error is not None:
                 if authorization is None:
+                    renewal_available, renewal_reason = (
+                        self._restoration_renewal_state(session, None, auth_error))
                     outcome = {
                         "request_status": "failure",
                         "error_category": "physical_authorization_rejected",
@@ -5150,10 +5517,20 @@ class InteractiveControlManager:
                         "physical_write_authorized": False,
                         "command_category": "configuration_restoration",
                         "restoration_plan": plan,
+                        "restoration_authorization_required": renewal_available,
+                        "restoration_renewal_available": renewal_available,
+                        "restoration_renewal_reason": renewal_reason,
                         "blockers": [{"code": "physical_authorization_invalid",
                                       "detail": auth_error or "authorization invalid"}],
-                        "message": ("Physical authorization is invalid; no restoration "
-                                    "write was transmitted. " + (auth_error or "")),
+                        "message": (
+                            ("Experimental authorization is expired or unavailable "
+                             "while original settings are not restored. Use Restore "
+                             "and finish to request restoration-only authorization; "
+                             "experimental changes remain disabled. No write was "
+                             "transmitted. ")
+                            if renewal_available else
+                            "Physical authorization is invalid; no restoration "
+                            "write was transmitted. ") + (auth_error or ""),
                         "no_automatic_retry": True,
                     }
                     self._physical_audit_event(session, "physical_command_refused", {
@@ -5834,6 +6211,76 @@ class InteractiveControlManager:
             "restoration_results": restoration_results,
         }
 
+    def reconcile_restored_session(self, device_id: str) -> dict[str, Any]:
+        """Read-only confirmation after externally verified emergency restoration."""
+        with self._command_lock:
+            with self._lock:
+                try:
+                    device, session = self._require_session(device_id)
+                except ValueError as exc:
+                    return {"request_status": "failure",
+                            "error_category": "session_or_control_error",
+                            "error_message": str(exc)}
+                if not session.get("recovery_requires_reconciliation"):
+                    return {"request_status": "failure",
+                            "error_category": "reconciliation_not_required"}
+            control = self._active_acquisition_control(device.id)
+            if control is None:
+                return {"request_status": "failure",
+                        "error_category": "acquisition_unavailable"}
+            spec = COMMAND_PREFLIGHT_ACQUISITION[OPERATING_MODE_REGISTER_ADDRESS]
+            refreshed = self._request_control_acquisition(
+                control, reason="reconcile:restored_original",
+                diagnostics_plans=spec["diagnostics_plans"],
+                diagnostic_blocks=spec["diagnostic_blocks"])
+            if not refreshed.get("completed"):
+                return {"request_status": "failure",
+                        "error_category": "physical_readback_refresh_incomplete",
+                        "acquisition": refreshed}
+            evidence = read_persisted_control_evidence(
+                self.runtime.queries.path, device.id)
+            records = _actual_records(evidence)
+            original = session["original"]
+            names = ("energy_storage_mode", "timeout_s", "timeout_action",
+                     *PASSIVE_SCHEDULE_FIELDS)
+            observed = {}
+            for name in names:
+                record = records.get(name)
+                age = ((datetime.now(timezone.utc) -
+                        parse_timestamp(record["observed_at"])).total_seconds()
+                       if isinstance(record, Mapping) and
+                       parse_timestamp(record.get("observed_at")) else None)
+                value = _actual_int(record)
+                raw = record.get("raw_words") if isinstance(record, Mapping) else None
+                expected_raw = session["original_raw_words"].get(name)
+                if (age is None or age < -1.0 or age > 60.0 or
+                        value != original.get(name) or
+                        (expected_raw is not None and
+                         list(raw or []) != list(expected_raw))):
+                    return {"request_status": "failure",
+                            "error_category": "physical_original_not_verified",
+                            "parameter": name, "actual": value,
+                            "expected": original.get(name), "age_s": age,
+                            "raw_words_match": raw == expected_raw}
+                observed[name] = {
+                    "value": value, "observed_at": record["observed_at"],
+                    "raw_words": record.get("raw_words")}
+            self._physical_audit_event(session, "physical_recovery_original_reconciled", {
+                "observed": observed,
+                "snapshot_sha256": session["snapshot_integrity_sha256"],
+                "physical_transmission": False,
+                "summary": "Worker FC03 readbacks equal immutable captured originals",
+            })
+            with self._lock:
+                session["current_verified"] = dict(original)
+                session["current_verified_at"] = iso_now()
+                session["recovery_requires_reconciliation"] = False
+                session["status"] = "recovered_original_verified"
+            return {"request_status": "success",
+                    "restoration_verified": True,
+                    "physical_transmission": False,
+                    "state": self.state(device_id)}
+
     def end_session(self, device_id: str,
                     body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         with self._command_lock:
@@ -5843,7 +6290,8 @@ class InteractiveControlManager:
                 session = self._sessions.get(device.id)
                 if session is not None:
                     differences = self._restoration_differences(session)
-                    if not differences:
+                    if not differences and not session.get(
+                            "recovery_requires_reconciliation"):
                         self._sessions.pop(device.id, None)
                         session["status"] = "ended"
                 else:
@@ -5852,13 +6300,13 @@ class InteractiveControlManager:
                 return {"request_status": "failure", "error_category": "session_not_active",
                         "error_message": "No active interactive control session",
                         "state": self.state(device_id)}
-            if differences:
+            if differences or session.get("recovery_requires_reconciliation"):
                 return {
                     "request_status": "failure",
                     "error_category": "unrestored_settings",
                     "status": "REFUSED_UNRESTORED_SETTINGS",
                     "error_message": ("Original configuration is not restored; "
-                                      "use Restore and finish before ending the session"),
+                                      "physical reconciliation is required before ending the session"),
                     "differences": differences,
                     "state": self.state(device_id),
                 }
@@ -5890,7 +6338,9 @@ class InteractiveControlManager:
                 store = self._open_audit()
                 try:
                     store.finish_session(audit_session_id,
-                                         status="ended_preparation_only")
+                                         status=("ended_after_physical_restoration"
+                                                 if session.get("physical_execution")
+                                                 else "ended_preparation_only"))
                 finally:
                     store.close()
             with self._lock:
