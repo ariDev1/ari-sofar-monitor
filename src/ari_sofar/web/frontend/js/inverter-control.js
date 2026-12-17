@@ -7,10 +7,13 @@ import {
   interactiveControlRestore, interactiveControlEnd,
   interactiveControlResearchEnvelope,
 } from "./api.js";
+import {renderTimeSeriesChart} from "./chart.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const REFRESH_MS = 1500;
 const MAX_SAMPLES = 240;
+const PASSIVE_REQUIRED_MESSAGE =
+  "Passive Mode (mode 3) is required: apply Passive Mode and wait for verified readback before Apply Bup.";
 
 const LIVE_FIELDS = [
   ["battery_power_w", "Battery power", "W"],
@@ -61,6 +64,8 @@ const state = {
   modeDraft: null,
   criteriaDirty: false,
   authFormInitialized: false,
+  authDialogOpen: false,
+  authDialogDismissed: false,
   samples: [],
   lastSampleKey: null,
   timers: {refresh: null},
@@ -137,6 +142,33 @@ function parameterByKey(payload, key) {
   return (payload?.parameters || []).find(item => item.key === key) || {};
 }
 
+function verifiedActualMode(payload, manual) {
+  const verified = manual?.mode_control?.current_verified_mode;
+  if (verified !== null && verified !== undefined &&
+      Number.isFinite(Number(verified))) return Number(verified);
+  const actualPhysical = manual?.mode_control?.actual_physical_mode;
+  if (actualPhysical !== null && actualPhysical !== undefined &&
+      Number.isFinite(Number(actualPhysical))) return Number(actualPhysical);
+  const parameter = parameterByKey(payload, "energy_storage_mode");
+  if (parameter?.actual_physical_value !== null &&
+      parameter?.actual_physical_value !== undefined &&
+      Number.isFinite(Number(parameter.actual_physical_value))) {
+    return Number(parameter.actual_physical_value);
+  }
+  const liveMode = manual?.live?.values?.energy_management_mode;
+  if (liveMode !== null && liveMode !== undefined &&
+      Number.isFinite(Number(liveMode))) return Number(liveMode);
+  return null;
+}
+
+function modeLabel(value) {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return "unverified";
+  const number = Number(value);
+  if (number === 3) return "Passive";
+  if (number === 0) return "Self-use";
+  return `other (${number})`;
+}
+
 function metricCard(key, label, unit) {
   const card = el("div", {className: "control-metric", dataset: {controlLive: key}});
   card.append(el("span", {className: "control-metric-label"}, label));
@@ -165,7 +197,9 @@ function mountSkeleton() {
   const statusLeft = el("div", {className: "control-status-head"});
   const statusBadge = el("span", {className: "control-status-badge", id: "control-status-badge"}, "Loading");
   const statusText = el("span", {className: "control-status-text", id: "control-status-text"}, "Loading inverter control state…");
-  statusLeft.append(statusBadge, statusText);
+  const authOpen = el("button", {type: "button", className: "control-auth-open",
+    id: "control-authorize-open", "aria-expanded": "false"}, "Authorize session…");
+  statusLeft.append(statusBadge, statusText, authOpen);
   const statusHints = el("div", {className: "control-session-grid"});
   const sessionState = el("span", {id: "control-session-state"}, "Session: —");
   const authorizationState = el("span", {id: "control-authorization-state"}, "Authorization: —");
@@ -181,9 +215,16 @@ function mountSkeleton() {
   const controlsColumn = el("div", {className: "control-column"});
   const liveColumn = el("div", {className: "control-column"});
 
-  // Session authorization card
-  const authCard = el("section", {className: "control-card", id: "control-authorization-card"});
-  authCard.append(el("h3", {}, "Session authorization"));
+  // Session authorization stays a compact dialog opened only when needed.
+  const authModal = el("div", {className: "control-auth-modal", id: "control-auth-modal"});
+  const authCard = el("section", {className: "control-card control-auth-dialog",
+    id: "control-authorization-card", role: "dialog", "aria-modal": "true",
+    "aria-labelledby": "control-auth-title"});
+  const authDialogHead = el("div", {className: "control-auth-dialog-head"});
+  const authClose = el("button", {type: "button", id: "control-auth-close",
+    "aria-label": "Close authorization dialog"}, "Close");
+  authDialogHead.append(el("h3", {id: "control-auth-title"}, "Session authorization"), authClose);
+  authCard.append(authDialogHead);
   const authSummary = el("p", {className: "control-note", id: "control-authorization-summary"}, "—");
   authCard.append(authSummary);
   const authForm = el("div", {className: "control-auth-form", id: "control-auth-form"});
@@ -226,6 +267,8 @@ function mountSkeleton() {
   authForm.append(authSetupNote, authFields, checks, authButtons);
   const authStatusDetail = el("p", {className: "control-note", id: "control-auth-status-detail"}, "");
   authCard.append(authForm, authStatusDetail);
+  authModal.append(authCard);
+  authModal.hidden = true;
 
   // Settings card
   const settingsCard = el("section", {className: "control-card", id: "control-settings-card"});
@@ -286,7 +329,7 @@ function mountSkeleton() {
   const gridBreach = el("p", {className: "control-breach", id: "control-grid-breach"}, "");
   settingsCard.append(modeBlock, bupBlock, gridBreach, restoreRow);
 
-  controlsColumn.append(authCard, settingsCard);
+  controlsColumn.append(settingsCard);
 
   // Live measurements card
   const liveCard = el("section", {className: "control-card", id: "control-live-card"});
@@ -419,12 +462,13 @@ function mountSkeleton() {
   advancedBody.append(eventBox);
 
   advanced.append(advancedBody);
-  shell.append(statusBand, layout, advanced);
+  shell.append(statusBand, layout, advanced, authModal);
   host.append(shell);
 
   state.elements = {
     statusBadge, statusText, sessionState, authorizationState, budgetState,
     acquisitionState, liveTimestamp, message,
+    authOpen, authModal, authClose, authCard,
     authSummary, authForm, authSetupNote, operatorInput, experimentInput,
     maxCommandsInput, durationInput, validityInput,
     confirmOnsite, confirmShutdown, confirmWrite,
@@ -457,6 +501,16 @@ function mountSkeleton() {
   modeSelect.addEventListener("change", () => { state.modeDraft = Number(modeSelect.value); });
   bupApply.addEventListener("click", () => applyBup());
   modeApply.addEventListener("click", () => applyMode());
+  authOpen.addEventListener("click", () => {
+    state.authDialogOpen = true;
+    state.authDialogDismissed = false;
+    render();
+  });
+  authClose.addEventListener("click", () => {
+    state.authDialogOpen = false;
+    state.authDialogDismissed = true;
+    render();
+  });
   authorizeStart.addEventListener("click", () => authorizeAndStart());
   startSession.addEventListener("click", () => startAuthorizedSession());
   cancelAuth.addEventListener("click", () => cancelAuthorization());
@@ -486,6 +540,8 @@ function resetWorkspaceForDevice(deviceId) {
   state.modeDraft = null;
   state.criteriaDirty = false;
   state.authFormInitialized = false;
+  state.authDialogOpen = false;
+  state.authDialogDismissed = false;
   state.samples = [];
   state.lastSampleKey = null;
   // Live metric nodes and advanced table row maps are populated once by
@@ -550,6 +606,11 @@ function renderAuthorization(payload, manual, session) {
       `expires ${formatTimestamp(auth.expires_at)}`
     : (auth.error ? `Authorization file invalid: ${auth.error}` :
        "No active physical authorization. Confirm the on-site safety requirements to authorize a bounded session."));
+  e.authModal.hidden = !state.authDialogOpen;
+  sameText(e.authOpen, session ? "Session & authorization"
+    : auth.granted ? "Authorization active" : "Authorize session…");
+  e.authOpen.setAttribute("aria-expanded", String(state.authDialogOpen));
+  e.authOpen.dataset.state = auth.granted ? "active" : "idle";
   e.authForm.hidden = Boolean(session || auth.granted);
   for (const input of [e.operatorInput, e.experimentInput, e.maxCommandsInput,
                        e.durationInput, e.validityInput, e.confirmOnsite,
@@ -636,17 +697,20 @@ function renderSettings(payload, manual, session) {
           : "Session active. Apply transmits one exact authorized command after fresh preflight.");
   const mode = manual.mode_control || {};
   const liveValues = manual.live?.values || {};
-  const actualMode = liveValues.energy_management_mode;
+  const liveMode = liveValues.energy_management_mode;
+  const actualPhysicalMode = mode.actual_physical_mode;
+  const displayedActualMode = actualPhysicalMode ?? liveMode;
   const verifiedMode = mode.current_verified_mode;
   const modeDraft = state.modeDraft !== null ? state.modeDraft : verifiedMode;
   e.modeSelect.value = String([0, 3].includes(Number(modeDraft)) ? Number(modeDraft) : 0);
   e.modeSelect.disabled = !canControl;
   e.modeApply.disabled = !canControl;
-  sameText(e.modeActual, `Actual physical mode: ${actualMode ?? "—"} (${Number(actualMode) === 3 ? "Passive" : Number(actualMode) === 0 ? "Self-use" : "other"})`);
+  sameText(e.modeActual, `Actual physical mode: ${displayedActualMode ?? "—"} (${modeLabel(displayedActualMode)})`);
   sameText(e.modeVerified, `Verified setting: ${verifiedMode ?? "—"} · options 0 Self-use / 3 Passive`);
-  const effectiveMode = verifiedMode !== null && verifiedMode !== undefined
-    ? Number(verifiedMode) : Number(actualMode);
-  const passiveReady = effectiveMode === 3;
+  // Gate Bup on the control state endpoint's verified actual mode, never on
+  // the UI selection or an un-applied draft.
+  const verifiedActual = verifiedActualMode(payload, manual);
+  const passiveReady = verifiedActual !== null && verifiedActual === 3;
   const bup = manual.bup_control || {};
   const maxBup = Number.isFinite(Number(bup.max_w)) ? Number(bup.max_w) : 400;
   const draft = state.bupDraft !== null ? state.bupDraft : (bup.current_verified_bup_w ?? 0);
@@ -664,12 +728,12 @@ function renderSettings(payload, manual, session) {
     Number(clamped) > Number(bup.current_verified_bup_w ?? 0));
   e.bupApply.disabled = !canControl || !passiveReady || breachBlockedIncrease;
   e.bupApply.title = !passiveReady
-    ? "Select Passive Mode first."
+    ? PASSIVE_REQUIRED_MESSAGE
     : breachBlockedIncrease
       ? "Grid-import criteria breached: reduce Bup or restore original configuration"
       : "";
   sameText(e.bupModeHint, !passiveReady
-    ? "Select Passive Mode first."
+    ? PASSIVE_REQUIRED_MESSAGE
     : (breachBlockedIncrease
       ? "Grid-import criteria breached: reduce Bup or restore original configuration."
       : ""));
@@ -738,94 +802,53 @@ function appendSample(payload, manual) {
   if (state.samples.length > MAX_SAMPLES) state.samples.splice(0, state.samples.length - MAX_SAMPLES);
 }
 
-function drawChart(svg, specs, samples) {
-  if (!svg) return;
-  svg.replaceChildren();
-  const width = 640, height = 220;
-  const left = 62, right = 16, top = 18, bottom = 32;
-  const plotW = width - left - right, plotH = height - top - bottom;
+function drawChart(svg, specs, samples, events = []) {
   const series = specs.map(([key, label, cls]) => ({
     key, label, cls,
-    points: samples.map(sample => {
-      const raw = sample.values?.[key];
-      const number = raw === null || raw === undefined ? NaN : Number(raw);
-      return {at: sample.at, value: Number.isFinite(number) ? number : null};
-    }),
+    points: samples.map(sample => ({
+      time: sample.at,
+      value: sample.values?.[key],
+    })),
   }));
-  const all = series.flatMap(item => item.points.map(point => point.value))
-    .filter(value => value !== null);
-  if (!all.length) {
-    svg.append(svgEl("text", {x: width / 2, y: height / 2, "text-anchor": "middle",
-      className: "control-chart-empty"}, "Waiting for live electrical samples…"));
-    return;
-  }
-  let min = Math.min(0, ...all);
-  let max = Math.max(0, ...all);
-  if (min === max) { min -= 1; max += 1; }
-  const pad = (max - min) * 0.1;
-  min -= pad; max += pad;
-  const xMin = samples[0].at;
-  const xMax = samples.length > 1 ? samples[samples.length - 1].at : xMin + 1000;
-  const xAt = at => left + ((at - xMin) / Math.max(1, xMax - xMin)) * plotW;
-  const yAt = value => top + (1 - (value - min) / (max - min)) * plotH;
-  const yTicks = 4;
-  for (let i = 0; i <= yTicks; i++) {
-    const y = top + (i / yTicks) * plotH;
-    const value = max - (i / yTicks) * (max - min);
-    svg.append(svgEl("line", {x1: left, y1: y, x2: left + plotW, y2: y,
-      className: i === yTicks ? "control-chart-axis" : "control-chart-grid"}));
-    svg.append(svgEl("text", {x: left - 6, y: y + 4, "text-anchor": "end",
-      className: "control-chart-label"}, `${value.toFixed(0)} W`));
-  }
-  const xTicks = 4;
-  for (let i = 0; i <= xTicks; i++) {
-    const x = left + (i / xTicks) * plotW;
-    const at = xMin + (i / xTicks) * (xMax - xMin);
-    if (i > 0 && i < xTicks) {
-      svg.append(svgEl("line", {x1: x, y1: top, x2: x, y2: top + plotH,
-        className: "control-chart-grid"}));
-    }
-    const label = new Date(at).toISOString().slice(11, 19);
-    svg.append(svgEl("text", {x, y: height - 9,
-      "text-anchor": i === 0 ? "start" : i === xTicks ? "end" : "middle",
-      className: "control-chart-label"}, label));
-  }
-  svg.append(svgEl("line", {x1: left, y1: top, x2: left, y2: top + plotH,
-    className: "control-chart-axis"}));
-  if (min < 0 && max > 0) {
-    const zeroY = yAt(0);
-    svg.append(svgEl("line", {x1: left, y1: zeroY, x2: left + plotW, y2: zeroY,
-      className: "control-chart-zero"}));
-  }
-  for (const item of series) {
-    let d = "";
-    let pen = false;
-    let single = null;
-    for (const point of item.points) {
-      if (point.value === null) { pen = false; continue; }
-      const x = xAt(point.at), y = yAt(point.value);
-      d += `${pen ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)} `;
-      pen = true;
-      single = {x, y};
-    }
-    if (d) {
-      svg.append(svgEl("path", {d: d.trim(),
-        className: `control-chart-series control-series-${item.cls}`}));
-    }
-    if (item.points.filter(point => point.value !== null).length === 1 && single) {
-      svg.append(svgEl("circle", {cx: single.x, cy: single.y, r: 3,
-        className: `control-chart-point control-series-${item.cls}`}));
-    }
-  }
-  svg.append(svgEl("text", {x: 4, y: top - 5, className: "control-chart-axis-label"}, "W"));
-  svg.append(svgEl("text", {x: left + plotW, y: top - 5, "text-anchor": "end",
-    className: "control-chart-axis-label"}, "UTC"));
+  renderTimeSeriesChart(svg, {
+    series,
+    events,
+    unit: "W",
+    gapSeconds: 6,
+    emptyMessage: "Waiting for live electrical samples…",
+  });
 }
 
-function renderCharts() {
+function verifiedChangeEvents(payload) {
+  return (payload?.recent_events || []).filter(event => {
+    if (event?.event_type !== "physical_command_completed") return false;
+    const detail = event.payload || {};
+    if (event.physical_transmission !== true && detail.physical_transmission !== true) return false;
+    const readback = detail.readback || {};
+    if (readback.match !== true) return false;
+    const changes = detail.parameter_changes || {};
+    return Object.keys(changes).length > 0;
+  }).map(event => {
+    const detail = event.payload || {};
+    const changes = detail.parameter_changes || {};
+    const parts = Object.entries(changes).map(([key, change]) =>
+      `${key} ${change?.from ?? "—"} → ${change?.to ?? "—"}`);
+    return {
+      at: Date.parse(event.created_at),
+      eventId: event.event_id || "",
+      eventType: event.event_type,
+      label: event.label || event.display_label || detail.change_label || event.event_type,
+      summary: parts.join(", "),
+      parameterChange: true,
+    };
+  }).filter(event => Number.isFinite(event.at));
+}
+
+function renderCharts(payload) {
   const e = state.elements;
-  drawChart(e.powerPlot, POWER_SERIES, state.samples);
-  drawChart(e.phasePlot, PHASE_SERIES, state.samples);
+  const events = verifiedChangeEvents(payload);
+  drawChart(e.powerPlot, POWER_SERIES, state.samples, events);
+  drawChart(e.phasePlot, PHASE_SERIES, state.samples, events);
 }
 
 function renderAdvanced(payload, manual, session) {
@@ -973,15 +996,18 @@ function renderAdvanced(payload, manual, session) {
     const thresholds = evaluation.thresholds;
     const current = evaluation.current || {};
     const observation = evaluation.observation || {};
+    const active = Boolean(observation.active);
     sameText(e.gridEvaluation,
-      `Grid-import criteria: ${evaluation.breach ? "BREACH — STOP/ABORT" : "OK"} · ` +
+      `Experimental grid-import criteria: ${active ? (evaluation.breach ? "BREACH — STOP/ABORT" : "OK") : "baseline phase — not evaluated (no verified physical change yet)"} · ` +
       `phase ${observation.phase || "baseline"} (baseline samples ${observation.baseline_sample_count ?? 0}, observation samples ${observation.observation_sample_count ?? 0}) · ` +
+      `relative to captured baseline total ${evaluation.baseline_total_import_w ?? "—"} W, phases ${JSON.stringify(evaluation.baseline_phase_import_w || [])} W · ` +
       `limits total ≤ ${thresholds.total_import_w} W, ` +
       `phases ≤ ${JSON.stringify(thresholds.phase_import_w)} W, rolling total ≤ ${thresholds.rolling_total_import_w} W, ` +
       `rolling phases ≤ ${JSON.stringify(thresholds.rolling_phase_import_w)} W, window import ≤ ${thresholds.window_import_energy_wh} Wh · ` +
       `current total ${current.pcc_total_w ?? "—"} W, phases ${JSON.stringify(current.pcc_phase_w || [])} W, window import ${current.window_grid_import_wh} Wh` +
       (evaluation.breaches?.length ? ` · ${evaluation.breaches.map(item => item.detail).join("; ")}` : ""));
     e.gridEvaluation.dataset.breach = String(Boolean(evaluation.breach));
+    e.gridEvaluation.dataset.phase = observation.phase || "baseline";
   } else {
     sameText(e.gridEvaluation, criteria.note || "No active criteria evaluation.");
   }
@@ -1030,7 +1056,7 @@ function render() {
   renderAuthorization(payload, manual, session);
   renderSettings(payload, manual, session);
   appendSample(payload, manual);
-  renderCharts();
+  renderCharts(payload);
   renderAdvanced(payload, manual, session);
 }
 
@@ -1125,6 +1151,8 @@ async function authorizeAndStart() {
     }
     state.bupDraft = null;
     state.modeDraft = null;
+    state.authDialogOpen = false;
+    state.authDialogDismissed = false;
     e.confirmOnsite.checked = false;
     e.confirmShutdown.checked = false;
     e.confirmWrite.checked = false;
@@ -1145,6 +1173,8 @@ async function startAuthorizedSession() {
     interactiveControlSession(deviceId, {operator, experiment_id: experimentId,
       note: "Operator manual control via Inverter Control workspace"}));
   if (result?.request_status === "success") {
+    state.authDialogOpen = false;
+    state.authDialogDismissed = false;
     state.message = "Authorized session active with fresh telemetry and continuous acquisition. Original configuration captured; no physical command written.";
   } else if (result) {
     state.message = `Session start refused: ${result.error_message || result.error_category || "failure"}`;
@@ -1218,9 +1248,26 @@ async function applyMode() {
 
 async function applyBup() {
   const e = state.elements;
+  const payload = currentPayload();
+  const manual = payload?.manual_research || {};
   const raw = state.bupDraft !== null ? state.bupDraft : Number(e.bupNumber.value);
   if (!Number.isInteger(raw) || raw < 0 || raw > 400) {
     state.message = "Bup rejected: enter an integer within 0–400 W.";
+    render();
+    return;
+  }
+  // Defensive client-side gate in addition to the disabled button and the
+  // backend Passive-Mode preflight refusal: use verified actual mode from the
+  // control state endpoint, never the UI selection or an un-applied draft.
+  if (verifiedActualMode(payload, manual) !== 3) {
+    state.message = PASSIVE_REQUIRED_MESSAGE;
+    render();
+    return;
+  }
+  const evaluation = manual.grid_import_criteria?.evaluation || {};
+  const currentBup = Number(manual.bup_control?.current_verified_bup_w ?? 0);
+  if (evaluation.breach && raw > currentBup) {
+    state.message = "Grid-import criteria breached: reduce Bup or restore original configuration.";
     render();
     return;
   }
@@ -1255,6 +1302,8 @@ async function restoreAndFinish() {
     state.samples = [];
     state.lastSampleKey = null;
     state.authFormInitialized = false;
+    state.authDialogOpen = false;
+    state.authDialogDismissed = false;
     e.confirmOnsite.checked = false;
     e.confirmShutdown.checked = false;
     e.confirmWrite.checked = false;

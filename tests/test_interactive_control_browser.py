@@ -152,14 +152,33 @@ def test_inverter_control_workspace_layout_no_duplicate_controls_and_advanced(tm
                 labels = page.locator("#control-power-plot text.control-chart-label").all_text_contents()
                 assert any("W" in item for item in labels), labels
                 assert any(":" in item for item in labels), labels
-                # At 1024 px width the live measurements remain beside the controls.
-                page.set_viewport_size({"width": 1024, "height": 850})
+                # At the operator's ~1024px screen the compact controls, live
+                # measurements and both graphs fit together without scrolling;
+                # authorization stays a dialog launched only when needed.
+                assert page.locator("#control-auth-modal").is_hidden()
+                assert page.locator("#control-authorization-card").is_hidden()
+                assert page.locator("#control-authorize-open").is_visible()
+                page.set_viewport_size({"width": 1024, "height": 768})
                 page.wait_for_timeout(200)
                 controls_box = page.locator("#control-settings-card").bounding_box()
                 live_box = page.locator("#control-live-card").bounding_box()
+                graph_box = page.locator("#control-graphs-card").bounding_box()
                 assert live_box["x"] > controls_box["x"] + 100
                 assert live_box["y"] < controls_box["y"] + controls_box["height"]
                 assert live_box["width"] > 250
+                assert controls_box["y"] < 200
+                assert controls_box["y"] + controls_box["height"] <= 768
+                assert live_box["y"] + live_box["height"] <= 768
+                assert graph_box["y"] + graph_box["height"] <= 768
+                assert page.locator("#control-power-plot line.control-chart-zero").count() >= 1
+                assert page.locator("#control-phase-plot line.control-chart-zero").count() >= 1
+                assert not errors, errors
+                # Opening the compact dialog keeps the form usable.
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                assert page.locator("#control-auth-form").is_visible()
+                page.locator("#control-auth-close").click()
+                page.locator("#control-auth-modal").wait_for(state="hidden", timeout=5000)
                 page.set_viewport_size({"width": 1600, "height": 950})
                 # Advanced content is moved into one separate collapsible section.
                 advanced = page.locator("#control-advanced")
@@ -219,6 +238,8 @@ def test_inverter_control_browser_authorized_manual_workflow_simulated(tmp_path)
                 _open_control_workspace(page, service)
                 assert not service["auth_path"].exists()
                 # Operator independently authorizes bounded session in the UI.
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
                 page.locator("#control-confirm-onsite").check()
                 page.locator("#control-confirm-shutdown").check()
                 page.locator("#control-confirm-write").check()
@@ -237,11 +258,19 @@ def test_inverter_control_browser_authorized_manual_workflow_simulated(tmp_path)
                 assert service["auth_path"].stat().st_mode & 0o077 == 0
                 assert service["acquisition_control"].control_hold["active"] is True
                 assert service["fake_client"].writes == []
-                # Controls become active; Bup stays blocked until Passive Mode.
+                # Controls become active; Bup stays blocked until Passive Mode
+                # is physically applied and readback-verified, even if the UI
+                # selection is changed without applying it.
+                assert page.locator("#control-auth-modal").is_hidden()
                 assert page.locator("#control-mode-select").is_enabled()
                 assert page.locator("#control-bup-slider").is_enabled()
                 assert page.locator("#control-bup-apply").is_disabled()
-                assert "Select Passive Mode first." in page.locator(
+                hint = page.locator("#control-bup-mode-hint").inner_text()
+                assert "Passive Mode (mode 3)" in hint
+                assert "verified readback" in hint
+                page.locator("#control-mode-select").select_option("3")
+                assert page.locator("#control-bup-apply").is_disabled()
+                assert "Passive Mode (mode 3)" in page.locator(
                     "#control-bup-mode-hint").inner_text()
                 assert page.locator("#control-restore-finish").is_enabled()
                 assert "Authorization ACTIVE" in page.locator(
@@ -274,8 +303,17 @@ def test_inverter_control_browser_authorized_manual_workflow_simulated(tmp_path)
                 assert "120" in page.locator("#control-bup-verified").inner_text()
                 assert "Restoration REQUIRED" in page.locator(
                     "#control-restoration-state").inner_text()
-                # Live values and graphs update after the command.
+                # Live values and graphs update after the command, including
+                # verified parameter-change markers from audit events.
                 assert page.locator("#control-live-grid [data-control-live]").count() >= 15
+                page.wait_for_function("""() => document.querySelectorAll(
+                    '#control-power-plot line.control-chart-event').length > 0 &&
+                    document.querySelectorAll(
+                    '#control-phase-plot line.control-chart-event').length > 0""",
+                    timeout=10000)
+                marker_title = page.locator(
+                    "#control-power-plot line.control-chart-event title").first.text_content()
+                assert "Bup" in marker_title or "Mode" in marker_title
                 # Session termination with unrestored settings is refused.
                 refused = page.evaluate("""async () => {
                   const response = await fetch('/api/v1/ems/devices/inverter_home/control/session/end',
@@ -302,18 +340,25 @@ def test_inverter_control_browser_authorized_manual_workflow_simulated(tmp_path)
                   const badge = document.getElementById('control-status-badge');
                   return badge?.textContent?.trim() === 'Locked';
                 }""", timeout=15000)
+                assert page.locator("#control-auth-modal").is_hidden()
+                assert page.locator("#control-authorize-open").is_visible()
+                page.locator("#control-bup-slider").wait_for(state="visible")
+                assert page.locator("#control-bup-slider").is_disabled()
+                assert page.locator("#control-restore-finish").is_disabled()
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
                 assert page.locator("#control-authorize-start").is_visible()
                 assert page.locator("#control-authorize-start").is_disabled()
                 assert page.locator("#control-auth-form").is_visible()
-                assert page.locator("#control-bup-slider").is_disabled()
-                assert page.locator("#control-restore-finish").is_disabled()
+                # Authorization confirmations must be checked again for a new session.
+                assert not page.locator("#control-confirm-onsite").is_checked()
+                page.locator("#control-auth-close").click()
+                page.locator("#control-auth-modal").wait_for(state="hidden", timeout=5000)
                 # Audit markers are available in the advanced section only.
                 page.locator("#control-advanced summary").click()
                 events_text = page.locator("#control-advanced-event-body").inner_text()
                 assert "physical_command_completed" in events_text
                 assert "session" in events_text.lower()
-                # Authorization confirmations must be checked again for a new session.
-                assert not page.locator("#control-confirm-onsite").is_checked()
                 assert not errors, errors
             finally:
                 page.close()

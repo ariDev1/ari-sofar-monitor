@@ -406,17 +406,37 @@ functions.
   `0–400 W` Bup slider synchronized with a precise integer input and Apply.
   Gdes=0 W and Blo=0 W are fixed; actual physical register values, raw
   readbacks, verified session settings and latest readback are shown beside
-  the adjustable values.
-- Live electrical measurements and two live SVG trend graphs (power and PCC
-  phases) are shown beside the controls, with session/current-setting
-  integrated energy from the existing sample integration.
-- Authorization is integrated into the workspace: explicit on-site,
-  independent-shutdown-ready and explicit-write confirmations plus bounded
-  command/session/validity limits call `POST .../control/authorization`, which
-  writes the existing owner-only short-lived authorization file atomically
-  using a local owner-only workstation template (serial/token paths are not
-  committed or returned in public payloads). `POST
-  .../control/authorization/revoke` removes an unused authorization.
+  the adjustable values. Bup Apply is gated on the verified actual operating
+  mode from the control-state endpoint (`mode_control.current_verified_mode`,
+  with `actual_physical_mode`/readback fallback), never on the UI selection or
+  an un-applied draft; Self-use disables Apply with an explicit Passive Mode
+  (mode 3) readback-verification message while the backend Passive preflight
+  refusal remains intact.
+- Live electrical measurements (battery, PV, DC bus, PCC, inverter AC phases/
+  total and signed LOAD) and two live SVG trend graphs (power and PCC phases)
+  are shown beside the controls, with session/current-setting integrated
+  energy from the existing sample integration. The compact controls,
+  measurements and graphs fit together at the operator's ~1024 px screen.
+  Graphs use the shared gap-aware measurement chart renderer (same proven tick/
+  step-trace geometry as measurement history), readable axes and units,
+  consistent series colours, an always-visible zero reference, and labelled
+  markers from verified physical-change audit events; series are unfilled line
+  traces, never filled polygons.
+- Experimental grid-import criteria are evaluated only during the verified
+  experimental interval (after a readback-verified physical setting differs
+  from the captured original baseline), relative to the captured baseline;
+  Self-use/baseline acquisition never reports an experimental breach, mandatory
+  electrical/BMS/freshness protections remain separate and unchanged, and a
+  baseline is recaptured only by explicit operator action, never automatically.
+- Authorization is a compact dialog opened from the workspace status strip when
+  needed: explicit on-site, independent-shutdown-ready and explicit-write
+  confirmations plus bounded command/session/validity limits call
+  `POST .../control/authorization`, which writes the existing owner-only
+  short-lived authorization file atomically using a local owner-only
+  workstation template (serial/token paths are not committed or returned in
+  public payloads). `POST .../control/authorization/revoke` removes an unused
+  authorization. When a session is active the dialog stays out of the
+  control/measurement flow.
 - **Restore original configuration & finish** is the single completion action:
   it verifies restoration, ends the session, stops the continuous acquisition
   hold and removes the authorization file (`revoke_authorization=true`).
@@ -424,7 +444,9 @@ functions.
   values differ from the captured original, and keeps the session/hold active.
 - Diagnostics, raw parameter readbacks, protocol/authorization/session details,
   restrictions, review/restoration evidence and hash-chained audit events are
-  collapsed into one separate **Advanced** section. Existing electrical
+  collapsed into one separate **Advanced** view. Advanced parameter/AC/event
+  tables are built from real DOM `<tr>`/`<td>` rows (never row-object strings)
+  with normal cell wrapping and horizontal containment. Existing electrical
   protections, BMS/freshness preflight, exact reviewed scopes, gateway
   restrictions, no-retry behavior and Labor prohibition are unchanged.
 - Verified with synthetic/simulated hardware in backend and browser tests,

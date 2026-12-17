@@ -2265,8 +2265,11 @@ def test_research_grid_import_criteria_baseline_not_accumulated_as_observation(t
     session["current_verified"] = dict(session["original"])
     live = {"timestamp": baseline_now}
     values = _research_values_from_live(live)
-    values.update({"pcc_total_w": 0.0, "pcc_l1_active_power_w": 0.0,
-                   "pcc_l2_active_power_w": 0.0, "pcc_l3_active_power_w": 0.0})
+    # High live PCC import in Self-use/baseline must not cause an experimental
+    # grid-import criteria breach (criteria apply only to the experimental
+    # interval after a verified physical change).
+    values.update({"pcc_total_w": 500.0, "pcc_l1_active_power_w": 100.0,
+                   "pcc_l2_active_power_w": 150.0, "pcc_l3_active_power_w": 250.0})
     baseline = _evaluate_research_grid_import(session, live, values)
     assert baseline["observation"]["phase"] == "baseline"
     assert baseline["observation"]["active"] is False
@@ -2274,6 +2277,7 @@ def test_research_grid_import_criteria_baseline_not_accumulated_as_observation(t
     assert baseline["current"]["window_grid_import_wh"] == 0.0
     assert baseline["current"]["window_duration_s"] == 0.0
     assert baseline["breach"] is False
+    assert baseline["breaches"] == []
     # Once a verified physical change activates experimental observation, the
     # same high-import window is evaluated and protections trigger.
     session["current_verified"]["energy_storage_mode"] = 3
@@ -2283,5 +2287,7 @@ def test_research_grid_import_criteria_baseline_not_accumulated_as_observation(t
     assert experimental["observation"]["observation_sample_count"] == 3
     assert experimental["breach"] is True
     codes = {item["code"] for item in experimental["breaches"]}
+    assert "grid_import_total_threshold" in codes
+    assert "grid_import_phase_l1_threshold" in codes
     assert "grid_import_total_rolling3" in codes
     assert "grid_import_energy_threshold" in codes

@@ -11,6 +11,7 @@ import {FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
 import {isPanelCollapsed, isPanelContentHidden, isPanelFocused,
   isPanelHiddenByFocus, onPanelExpanded, onFocusChange, setPanelSummary} from "./workspace.js";
 import {rollingTrend, stepPath, monotonePath} from "./trend.js";
+import {niceTickValues} from "./chart.js";
 import {applyMeasurementIndicator, measurementIndicator,
   qualificationDescription} from "./measurement-presentation.js";
 
@@ -667,22 +668,6 @@ function plotDimensions(svg) {
     focused, width, height, plotLeft, plotTop, plotRight, plotBottom,
     plotWidth: plotRight - plotLeft, plotHeight: plotBottom - plotTop,
   };
-}
-function niceTickValues(minimum, maximum, target) {
-  const span = maximum - minimum;
-  if (!(span > 0) || !Number.isFinite(span)) return [minimum, maximum];
-  const rough = span / Math.max(1, target - 1);
-  const magnitude = 10 ** Math.floor(Math.log10(rough));
-  const step = ([1, 2, 2.5, 5, 10].find(m => m * magnitude >= rough) || 10) * magnitude;
-  const values = [];
-  const start = Math.ceil(minimum / step - 1e-9) * step;
-  for (let value = start; value <= maximum + step * 1e-9 && values.length < 40;
-       value += step) {
-    const rounded = Number(value.toPrecision(12));
-    if (rounded >= minimum - 1e-9 && rounded <= maximum + 1e-9) values.push(rounded);
-  }
-  if (!values.length) return [minimum, maximum];
-  return [...new Set(values)];
 }
 export function renderPlot() {
   mode();

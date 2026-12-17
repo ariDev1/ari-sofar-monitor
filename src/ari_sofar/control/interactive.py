@@ -969,21 +969,27 @@ def _evaluate_research_grid_import(session: Mapping[str, Any],
     phase_limits = [base + phase_margin for base in baseline_phases]
     rolling_total_limit = baseline_total + rolling_total_margin
     rolling_phase_limits = [base + rolling_phase_margin for base in baseline_phases]
+    # Experimental grid-import criteria apply only after a verified physical
+    # setting differs from the captured original baseline. In Self-use /
+    # baseline acquisition they are informational and can never report a
+    # breach or block the operator; mandatory electrical/BMS/freshness
+    # protections remain separate and unchanged.
+    observation_active = _research_observation_active(session)
     breaches = []
-    if pcc_total is not None and pcc_total > total_limit:
+    if observation_active and pcc_total is not None and pcc_total > total_limit:
         breaches.append({
             "code": "grid_import_total_threshold",
             "value_w": round(pcc_total, 3), "limit_w": round(total_limit, 3),
             "detail": f"PCC total import {pcc_total:.1f} W exceeds {total_limit:.1f} W"})
-    for index, value in enumerate(phases):
-        if value is not None and value > phase_limits[index]:
-            breaches.append({
-                "code": f"grid_import_phase_l{index + 1}_threshold",
-                "value_w": round(value, 3),
-                "limit_w": round(phase_limits[index], 3),
-                "detail": f"PCC L{index + 1} import {value:.1f} W exceeds "
-                          f"{phase_limits[index]:.1f} W"})
-    observation_active = _research_observation_active(session)
+    if observation_active:
+        for index, value in enumerate(phases):
+            if value is not None and value > phase_limits[index]:
+                breaches.append({
+                    "code": f"grid_import_phase_l{index + 1}_threshold",
+                    "value_w": round(value, 3),
+                    "limit_w": round(phase_limits[index], 3),
+                    "detail": f"PCC L{index + 1} import {value:.1f} W exceeds "
+                              f"{phase_limits[index]:.1f} W"})
     window_samples = ((session.get("research_window_samples") or [])
                       if observation_active else [])
     if observation_active and len(window_samples) >= 3:
@@ -1902,7 +1908,9 @@ class InteractiveControlManager:
                 self._ensure_session_continuous_hold(device, session)
                 manual_research = self._manual_research_payload(
                     device, session, live, physical_authorization,
-                    physical_auth_error)
+                    physical_auth_error,
+                    actual_physical_mode=_actual_int(
+                        records.get("energy_storage_mode")))
                 proposed_values = dict(session["proposed"])
                 if physical_authorization is not None:
                     scope_labels = [
@@ -1930,7 +1938,9 @@ class InteractiveControlManager:
                 session_public = None
                 manual_research = self._manual_research_payload(
                     device, None, live, physical_authorization,
-                    physical_auth_error)
+                    physical_auth_error,
+                    actual_physical_mode=_actual_int(
+                        records.get("energy_storage_mode")))
         parameters = [
             _public_parameter(self.runtime, spec, records.get(spec["key"]),
                               proposed_values.get(spec["key"]),
@@ -2432,7 +2442,9 @@ class InteractiveControlManager:
 
     def _manual_research_payload(self, device, session: Mapping[str, Any] | None,
                                  live: Mapping[str, Any],
-                                 authorization, auth_error) -> dict[str, Any]:
+                                 authorization, auth_error,
+                                 actual_physical_mode: int | None = None
+                                 ) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         control = self._active_acquisition_control(device.id)
         hold = (control.control_hold_snapshot()
@@ -2564,6 +2576,7 @@ class InteractiveControlManager:
                 "current_verified_mode": (
                     ((session or {}).get("current_verified") or {}).get(
                         "energy_storage_mode") if session else None),
+                "actual_physical_mode": actual_physical_mode,
             },
             "live": {
                 "values": values,
