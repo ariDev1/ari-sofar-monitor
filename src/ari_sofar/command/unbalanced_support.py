@@ -239,6 +239,7 @@ class PhysicalCommandScope:
     allowed_values: tuple[int, ...] = ()
     schedule_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
     remote_power_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
+    remote_allowed_blocks: tuple[tuple[tuple[str, int], ...], ...] = ()
 
     @property
     def parameter(self) -> str:
@@ -271,6 +272,10 @@ class PhysicalCommandScope:
             data["fields"] = list(REMOTE_POWER_FIELDS)
             data["field_bounds"] = {
                 field: list(bounds) for field, bounds in self.bounds_dict.items()}
+            if self.remote_allowed_blocks:
+                data["allowed_blocks"] = [
+                    {field: value for field, value in block}
+                    for block in self.remote_allowed_blocks]
             data["block_width"] = REMOTE_POWER_BLOCK_WIDTH
         return data
 
@@ -307,8 +312,7 @@ class PhysicalCommandScope:
                 decoded = decode_remote_power_block(list(words))
             except PhysicalCommandError:
                 return False
-            ok, _reason = validate_remote_power_values(
-                decoded, bounds=self.bounds_dict)
+            ok, _reason = self.validate_remote_power_values(decoded)
             return ok
         return (len(words) == 1 and not isinstance(words[0], bool) and
                 isinstance(words[0], int) and words[0] in self.allowed_values)
@@ -316,7 +320,14 @@ class PhysicalCommandScope:
     def validate_remote_power_values(self, values: Mapping[str, Any]):
         if self.kind != "remote_power_block":
             return False, "not_a_remote_power_block_scope"
-        return validate_remote_power_values(values, bounds=self.bounds_dict)
+        ok, reason = validate_remote_power_values(values, bounds=self.bounds_dict)
+        if not ok:
+            return False, reason
+        if self.remote_allowed_blocks:
+            key = tuple((field, int(values[field])) for field in REMOTE_POWER_FIELDS)
+            if key not in self.remote_allowed_blocks:
+                return False, "remote_power_block_not_in_exact_authorized_blocks"
+        return True, None
 
     @property
     def range_key(self) -> tuple[int, int]:
@@ -411,7 +422,7 @@ def parse_physical_command_scope(raw: Any) -> PhysicalCommandScope:
             schedule_bounds=tuple(bounds))
     if kind == "remote_power_block":
         allowed = {"kind", "register_address", "width", "function_code",
-                   "field_bounds"}
+                   "field_bounds", "allowed_blocks"}
         unknown = sorted(set(raw) - allowed)
         if unknown:
             raise PhysicalCommandError(
@@ -450,12 +461,38 @@ def parse_physical_command_scope(raw: Any) -> PhysicalCommandScope:
                     f"Physical remote_power_block {field} bounds must stay within "
                     f"{max_low}..{max_high}")
             bounds.append((field, (low, high)))
+        bounds_map = dict(bounds)
+        exact_blocks: list[tuple[tuple[str, int], ...]] = []
+        if "allowed_blocks" in raw:
+            raw_blocks = raw.get("allowed_blocks")
+            if not isinstance(raw_blocks, (list, tuple)) or not raw_blocks:
+                raise PhysicalCommandError(
+                    "Physical remote_power_block allowed_blocks must be a non-empty array")
+            for index, item in enumerate(raw_blocks):
+                if not isinstance(item, Mapping) or \
+                        set(item) != set(REMOTE_POWER_FIELDS):
+                    raise PhysicalCommandError(
+                        "Physical remote_power_block allowed_blocks entry "
+                        f"{index} requires exact fields " + ", ".join(REMOTE_POWER_FIELDS))
+                values = {field: item.get(field) for field in REMOTE_POWER_FIELDS}
+                ok, reason = validate_remote_power_values(values, bounds=bounds_map)
+                if not ok:
+                    raise PhysicalCommandError(
+                        "Physical remote_power_block allowed_blocks entry "
+                        f"{index} invalid: {reason}")
+                key = tuple((field, int(values[field]))
+                            for field in REMOTE_POWER_FIELDS)
+                if key in exact_blocks:
+                    raise PhysicalCommandError(
+                        "Physical remote_power_block allowed_blocks contains duplicate block")
+                exact_blocks.append(key)
         return PhysicalCommandScope(
             kind="remote_power_block",
             register_address=REMOTE_POWER_BLOCK_ADDRESS,
             register_width=REMOTE_POWER_BLOCK_WIDTH,
             function_code=COMMAND_FUNCTION_CODE,
-            remote_power_bounds=tuple(bounds))
+            remote_power_bounds=tuple(bounds),
+            remote_allowed_blocks=tuple(exact_blocks))
     raise PhysicalCommandError(f"Unsupported physical command scope kind {kind!r}")
 
 

@@ -144,6 +144,88 @@ mismatch unless a separately authorized read-only refresh has been persisted.
 Restore the exact original block first between tests (or run the separately
 authorized read-only regulation probe), never edit the database to bypass it.
 
+
+## 3a. Prepared first supervised experiment (not yet authorized)
+
+Before any authorization request, the inspected evidence supports only a tiny
+reactive-power step in unchanged Self-use mode (`0x1110=0`):
+
+* **Grid-code profile:** ARI country code raw `0x2004=0x0D00` (`3328`) is
+  consistent with SOFAR country-code list entry **013-000 Austria — TOR
+  Erzeuger** (13 decimal in the high byte), while safety/profile version raw
+  `0x2005=1008` (`0x03F0`) remains an unresolved encoding. The SOFAR manual
+  states that the selected country code controls grid monitoring/protection
+  and must match the local network operator; it must not be changed. The
+  inspected manual/country-code list do not define a separate Modbus reactive
+  power limit for this profile, so the profile remains unchanged and the tiny
+  test stays far inside the datasheet capability envelope.
+* **Power base:** `0x1108` is documented as a signed I16 ×0.1 % reactive-power
+  percentage (-1000..1000) with model-dependent maximum; the protocol extract
+  does not explicitly define whether the percentage base is rated or maximum
+  apparent power. `0x06ED` rated power is mask-unsupported and was not read.
+  The HYD 5–20KTL-3PH datasheet lists HYD 10KTL-3PH rated output 10 kW, max
+  apparent power 11 kVA (grid) and rated apparent power 10 kVA (backup table).
+  Therefore `-1.0 %` (raw `-10`) is approximately **-100 var** at a 10 kVA
+  base (about -110 var at 11 kVA); use measured `0x0486` inverter Q total to
+  verify, do not assume the conversion.
+* **Sign convention:** 2021 protocol/V1.22/V1.43 document `0x1108` positive as
+  inverter-end leading and negative as lagging; local ARI `0x0486` sign is
+  provisional/unvalidated. The proposed negative target tests the documented
+  lagging direction; actual direction must be measured, not inferred.
+* **Permitted range:** raw register range is -100.0..+100.0 %, but the model
+  limit is unresolved and the datasheet power-factor capability is 0.8
+  lagging–0.8 leading (about ±60 % reactive relative to apparent rating, i.e.
+  roughly ±6.0–6.6 kvar at 10–11 kVA). The first experiment selects only
+  **-1.0 % (raw -10)**, about 10× the 10 var inverter Q-total telemetry
+  resolution and ~1.6 % of the previously observed ~6.2 kvar external
+  capacitive reactive power, not the full prepared range.
+* **Exact first command:** FC16 `0x1105/5` words `[2, 1000, 1000, 0xFFF6, 100]`
+  = flags `0x0002` (reactive enable, Q mode), export 100.0 %, import 100.0 %,
+  Q target -1.0 % raw -10, PF target unchanged 1.00 p.u. raw 100. All other
+  fields unchanged; no mode, Passive schedule, PF mode, active limit or
+  `0x110A/0x110B` change.
+* **Exact restoration command:** FC16 `0x1105/5` captured original words
+  `[0, 1000, 1000, 0, 100]`.
+* **First authorization:** an owner-only `allowed_commands` entry can restrict
+  the `remote_power_block` scope to **only** the exact original block and the
+  exact reviewed target block using optional `allowed_blocks` (in addition to
+  tight field bounds), with no mode/schedule/other-register scopes:
+
+```json
+{
+  "kind": "remote_power_block",
+  "register_address": 0x1105,
+  "width": 5,
+  "function_code": 16,
+  "field_bounds": {
+    "power_control_flags": [0, 2],
+    "active_export_limit_raw": [1000, 1000],
+    "active_import_limit_raw": [1000, 1000],
+    "reactive_power_setpoint_raw": [-10, 0],
+    "power_factor_setpoint_raw": [100, 100]
+  },
+  "allowed_blocks": [
+    {"power_control_flags": 0, "active_export_limit_raw": 1000, "active_import_limit_raw": 1000, "reactive_power_setpoint_raw": 0, "power_factor_setpoint_raw": 100},
+    {"power_control_flags": 2, "active_export_limit_raw": 1000, "active_import_limit_raw": 1000, "reactive_power_setpoint_raw": -10, "power_factor_setpoint_raw": 100}
+  ]
+}
+```
+
+  This scope permits only the reviewed target and exact restoration of the
+  captured original block; intermediate values such as flags 2 with Q 0 or
+  Q -5 are rejected before review/transmission. No authorization file is
+  created until the owner explicitly approves the supervised experiment.
+* **Live observation:** the existing Inverter Control live card shows Q target
+  requested/verified, inverter reactive total (`0x0486`), inverter per-phase
+  `|Q|est` unsigned estimates (direct per-phase Q is mask-unsupported),
+  inverter P total/per phase, PCC P total/per phase, PCC Q direct status and
+  per-phase `|Q|est` estimates, battery charge power, PV, DC bus, signed LOAD
+  total/per phase and integrated grid import/export energy. Measure command
+  acceptance/readback timing from the existing apply timing breakdown/audit,
+  first subsequent persisted cycle, and inverter electrical settling from the
+  timestamped live samples; matching register readback alone is not accepted
+  as proof of electrical regulation.
+
 ## 4. Concrete supervised first-command procedure
 
 No step below is authorized by this code/doc change; completed deployment and
@@ -178,12 +260,11 @@ authorization confirmations are prerequisites.
    must be executable only with the exact scope, empty non-executable reasons
    and warnings preserved.
 5. **First regulation command (recommended, one write):** select **Reactive Q
-   target**, enter `-10` (`-10.0 %`, raw `-100`), verify review encodings
-   `[2, 1000, 1000, 0xFF9C, 100]` (flags bit1 = reactive enable, bit2 = 0 Q
+   target**, enter `-1` (`-1.0 %`, raw `-10`), verify review encodings
+   `[2, 1000, 1000, 0xFFF6, 100]` (flags bit1 = reactive enable, bit2 = 0 Q
    target; export/import 100 % unchanged; PF target preserved 1.00), then press
-   **Apply AC regulation** once. If a smaller perturbation is approved,
-   `-5` (`-5.0 %`, raw `-50`, words `[2, 1000, 1000, 0xFFCE, 100]`) is the
-   equivalent smaller first command; use only one reviewed command.
+   **Apply AC regulation** once. This is the smallest meaningful step prepared
+   in section 3a; use only one reviewed command.
    Confirm immediate gateway readback equals the proposed words and the audit
    event records truthful physical transmission. Observe a brief bounded hold
    (e.g. 10–30 s; restore sooner on any unexpected condition) recording PCC
@@ -202,10 +283,10 @@ authorization confirmations are prerequisites.
    physical electrical effect; record the measured result separately.
 7. **Subsequent prioritized tests only after each restore to baseline:** each
    as a separate supervised command with fresh preflight/readback:
-   * **PF target:** select Power factor, `0.95 p.u.` → proposed words
+   * **PF target (not part of first authorization; only after separate review):** select Power factor, `0.95 p.u.` → proposed words
      `[6, 1000, 1000, 0, 95]` (flags bit1+bit2 = PF mode; Q preserved 0;
      export/import 100 %; PF raw 95).
-   * **Active input limit:** select Active input limit, `50 %` → proposed words
+   * **Active input limit (not part of first authorization; only after separate review):** select Active input limit, `50 %` → proposed words
      `[1, 1000, 500, 0, 100]` (flags bit0 active limits; export 100 %; import
      raw 500; Q/PF preserved original). This is an aggregate inverter AC input
      percentage limit, not a PCC-watt target and not a battery-charge command.

@@ -1259,6 +1259,33 @@ def test_remote_power_scope_encoder_decoder_and_policy_bounds():
     assert scope.validate_words([4, 1000, 1000, 0, 100]) is False
     assert scope.validate_words([8, 1000, 1000, 0, 100]) is False
     assert scope.validate_words([0, 1000, 1000, 0, 100, 0]) is False
+    original_block = {
+        "power_control_flags": 0,
+        "active_export_limit_raw": 1000,
+        "active_import_limit_raw": 1000,
+        "reactive_power_setpoint_raw": 0,
+        "power_factor_setpoint_raw": 100}
+    target_block = {**original_block, "power_control_flags": 2,
+                    "reactive_power_setpoint_raw": -10}
+    exact_scope = parse_physical_command_scope({
+        **scope_raw,
+        "field_bounds": {
+            "power_control_flags": [0, 2],
+            "active_export_limit_raw": [1000, 1000],
+            "active_import_limit_raw": [1000, 1000],
+            "reactive_power_setpoint_raw": [-10, 0],
+            "power_factor_setpoint_raw": [100, 100]},
+        "allowed_blocks": [original_block, target_block]})
+    assert exact_scope.validate_remote_power_values(original_block)[0] is True
+    assert exact_scope.validate_remote_power_values(target_block)[0] is True
+    assert exact_scope.validate_remote_power_values(
+        {**target_block, "reactive_power_setpoint_raw": 0}) == (
+            False, "remote_power_block_not_in_exact_authorized_blocks")
+    assert exact_scope.validate_words([2, 1000, 1000, 0xFFF6, 100]) is True
+    assert exact_scope.validate_words([0, 1000, 1000, 0, 100]) is True
+    assert exact_scope.validate_words([2, 1000, 1000, 0, 100]) is False
+    exact_public = exact_scope.to_public_dict()
+    assert exact_public["allowed_blocks"] == [original_block, target_block]
     for bad in (
             {k: v for k, v in scope_raw.items() if k != "field_bounds"},
             {**scope_raw, "width": 4},
@@ -1274,7 +1301,10 @@ def test_remote_power_scope_encoder_decoder_and_policy_bounds():
                 "active_export_limit_raw": [10, 9]}},
             {**scope_raw, "field_bounds": {
                 **scope_raw["field_bounds"],
-                "power_control_flags": [0, 8]}}):
+                "power_control_flags": [0, 8]}},
+            {**scope_raw, "allowed_blocks": []},
+            {**scope_raw, "allowed_blocks": [{"power_control_flags": 0}]},
+            {**scope_raw, "allowed_blocks": [original_block, original_block]}):
         with pytest.raises(PhysicalCommandError):
             parse_physical_command_scope(bad)
     values = {
