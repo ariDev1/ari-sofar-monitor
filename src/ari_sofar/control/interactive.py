@@ -1346,19 +1346,6 @@ def _restriction_entries(readiness: Mapping[str, Any]) -> list[dict[str, Any]]:
                        "interact with it is not documented."),
         },
         {
-            "code": "physical_command_gateway_not_deployed",
-            "category": "missing_implementation",
-            "detail": ("The existing Omarchy gateway remains FC03 read-only. No "
-                       "write-capable physical command endpoint, separate write "
-                       "credential or live single-owner coordinator handover is deployed."),
-        },
-        {
-            "code": "interactive_transport_execution_not_implemented",
-            "category": "missing_implementation",
-            "detail": ("The viewer controller prepares and audits commands only; "
-                       "no physical transport call, write lease or automated retry exists."),
-        },
-        {
             "code": "operator_authorization_not_granted",
             "category": "missing_operator_authorization",
             "detail": ("No short-lived ARI-only operator authorization, grant, "

@@ -450,12 +450,13 @@ functions.
   updates chart paths/axes and audit event rows in place and coalesces poll
   renders, while preserving freshness, preflight, readback verification,
   counters, session limits, restoration reserve and authorised write scope.
-- With a valid short-lived owner authorization present, review/apply/restore
-  suppress the pre-deployment placeholder restrictions
+- The obsolete pre-deployment placeholder restrictions
   (`physical_command_gateway_not_deployed`,
-  `interactive_transport_execution_not_implemented`,
-  `operator_authorization_not_granted`) so an exact authorized six-word
-  schedule review is `authorized_review_available`; any remaining
+  `interactive_transport_execution_not_implemented`) are no longer emitted;
+  with a valid short-lived owner authorization present the
+  `operator_authorization_not_granted` restriction is also suppressed so an
+  exact authorized six-word schedule review is `authorized_review_available`;
+  any remaining
   non-executable reason (for example values outside the active authorization
   bounds) is returned in `non_executable_reasons` and shown in the UI instead
   of a bare `prepared_review_only`. BMS charge/discharge permission and

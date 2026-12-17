@@ -224,7 +224,8 @@ def _scenario(tmp_path):
             assert state["live"]["metadata"]["raw_and_normalized_separate"] is True
             categories = {item["code"]: item["category"] for item in state["restrictions"]}
             assert categories["firmware_write_width_unverified"] == "missing_firmware_documentation"
-            assert categories["physical_command_gateway_not_deployed"] == "missing_implementation"
+            assert "physical_command_gateway_not_deployed" not in categories
+            assert "interactive_transport_execution_not_implemented" not in categories
             assert categories["operator_authorization_not_granted"] == "missing_operator_authorization"
             assert categories["bms_charge_discharge_permission_unknown"] == "unverified_battery_permission"
             assert "not an established unconditional charging prohibition" in categories["bms_alarm_bit_meanings_missing"] if False else True
@@ -315,7 +316,8 @@ def _scenario(tmp_path):
             assert apply["blockers"]
             codes = {item["code"] for item in apply["blockers"]}
             assert "firmware_write_width_unverified" in codes
-            assert "physical_command_gateway_not_deployed" in codes
+            assert "physical_command_gateway_not_deployed" not in codes
+            assert "interactive_transport_execution_not_implemented" not in codes
             assert "operator_authorization_not_granted" in codes
             assert "audit_command_ids" in apply
             assert apply["electrical_before"]["timestamp"]
@@ -505,7 +507,8 @@ def test_ac_power_regulation_readbacks_and_command_specific_readiness(tmp_path):
             assert "feed_in_limitation_mode_semantics_conflict" in codes
             assert "unbalanced_support_effectiveness_unverified" in codes
             assert "mode_peak_shaving_behavior_unverified" in codes
-            assert "physical_command_gateway_not_deployed" in codes
+            assert "physical_command_gateway_not_deployed" not in codes
+            assert "interactive_transport_execution_not_implemented" not in codes
             assert "operator_authorization_not_granted" in codes
             assert "firmware_write_width_unverified" not in codes
             assert apply["changed_categories"] == payload["changed_categories"]
