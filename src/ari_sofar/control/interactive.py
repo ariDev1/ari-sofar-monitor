@@ -7,10 +7,12 @@ audit store.  No transport is opened and no physical command is transmitted.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import threading
+import time
 import uuid
 from typing import Any, Mapping
 
@@ -18,6 +20,17 @@ from ari_sofar.command.physical import (
     ARI_DEVICE_ID, ARI_FIRMWARE, ARI_PROTOCOL_VERSION,
     PhysicalCommissioningError, build_physical_restoration_plan,
     build_physical_snapshot_from_readback,
+)
+from ari_sofar.command.unbalanced_support import (
+    COMMAND_ALLOWED_VALUES, COMMAND_EXECUTION_CLASSIFICATION,
+    COMMAND_FUNCTION_CODE, COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
+    MAX_SESSION_COMMANDS, MAX_SESSION_DURATION_S, PHYSICAL_CHANNEL,
+    PHYSICAL_DEVICE_ID, PHYSICAL_FIRMWARE, PHYSICAL_PROTOCOL_VERSION,
+    PHYSICAL_SLAVE_ID, PhysicalCommandClient, PhysicalCommandError,
+    PhysicalCommandTransportError, authorization_path,
+    build_physical_command_plan, evaluate_unbalanced_support_preflight,
+    exact_changes_summary, load_physical_command_authorization,
+    validate_command_token_file,
 )
 from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.control.commands import prepare_command_plan
@@ -29,7 +42,7 @@ from ari_sofar.control.registers import (mask_self_bits_set,
                         mask_supports_address, parse_mask_evidence)
 from ari_sofar.ems.adapter import ProductionMeasurementAdapter
 from ari_sofar.ems.config import default_disabled_config
-from ari_sofar.ems.models import iso_now
+from ari_sofar.ems.models import iso_now, parse_timestamp
 from ari_sofar.ems.reporting import frame_metrics
 from ari_sofar.ems.simulator import (
     encode_passive_scheduling, encode_passive_setpoints,
@@ -482,7 +495,9 @@ LIVE_NORMALIZED_NAMES = (
     "battery_soc_pct", "battery_temperature_c",
     "pv_power_w", "pv1_power_w", "pv2_power_w",
     "dc_bus_voltage_v", "inverter_operating_state", "energy_management_mode",
-    "load_power_w", "external_generation_power_w",
+    "load_power_w", "load_active_power_total_w",
+    "load_l1_active_power_w", "load_l2_active_power_w",
+    "load_l3_active_power_w", "external_generation_power_w",
 )
 LIVE_METRIC_NAMES = (
     "pcc_l1_active_power_w", "pcc_l2_active_power_w",
@@ -495,7 +510,9 @@ LIVE_METRIC_NAMES = (
     "battery_power_w", "battery_charge_power_w", "battery_discharge_power_w",
     "pv_power_w", "dc_bus_voltage_v", "battery_soc_pct",
     "battery_temperature_c", "inverter_operating_state",
-    "energy_management_mode",
+    "energy_management_mode", "load_power_w",
+    "load_active_power_total_w", "load_l1_active_power_w",
+    "load_l2_active_power_w", "load_l3_active_power_w",
 )
 
 CATEGORY_LABELS = {
@@ -1373,10 +1390,16 @@ def _command_readiness(restrictions: list[dict[str, Any]],
 class InteractiveControlManager:
     """Thread-safe in-memory session manager with separate audit persistence."""
 
-    def __init__(self, runtime):
+    def __init__(self, runtime, *, physical_authorization_path=None,
+                 physical_client_factory=None,
+                 physical_post_write_wait_s: float = 3.5):
         self.runtime = runtime
         self._lock = threading.RLock()
         self._sessions: dict[str, dict[str, Any]] = {}
+        self.physical_authorization_path = physical_authorization_path
+        self.physical_client_factory = physical_client_factory
+        self.physical_post_write_wait_s = max(
+            0.0, float(physical_post_write_wait_s))
 
     def _device(self, device_id: str):
         try:
@@ -1449,10 +1472,29 @@ class InteractiveControlManager:
         live = _live_payload(self.runtime, device)
         restrictions = _restriction_entries(readiness)
         limits = _theme_limit_values(getattr(self.runtime, "ems_config", None))
+        physical_authorization, physical_auth_error = self._physical_authorization_for(device)
+        if physical_authorization is not None:
+            restrictions = [
+                item for item in restrictions
+                if item.get("code") not in (
+                    "physical_command_gateway_not_deployed",
+                    "interactive_transport_execution_not_implemented",
+                    "operator_authorization_not_granted")
+            ]
         with self._lock:
             session = self._sessions.get(device.id)
             if session is not None:
                 proposed_values = dict(session["proposed"])
+                if physical_authorization is not None:
+                    session["physical_authorization_public"] = {
+                        "granted": True,
+                        "physical_write_authorized": True,
+                        "authorization": physical_authorization.to_public_dict(),
+                        "reason": ("Short-lived owner-only explicit physical "
+                                   "authorization is active for exact 0x1038 {0,1}"),
+                    }
+                else:
+                    session.pop("physical_authorization_public", None)
                 session_public = self._session_public(session)
             else:
                 proposed_values = {key: _actual_int(records.get(key))
@@ -1479,7 +1521,9 @@ class InteractiveControlManager:
             restrictions, session, records, ac_records)
         summary_metrics = {key: live["computed"].get(key) for key in LIVE_METRIC_NAMES}
         for key in ("battery_voltage_v", "battery_current_a",
-                    "pv1_power_w", "pv2_power_w", "load_power_w"):
+                    "pv1_power_w", "pv2_power_w", "load_power_w",
+                    "load_active_power_total_w", "load_l1_active_power_w",
+                    "load_l2_active_power_w", "load_l3_active_power_w"):
             summary_metrics[key] = (live["normalized"].get(key) or {}).get("value")
         live_summary = {
             "timestamp": live["timestamp"],
@@ -1489,9 +1533,30 @@ class InteractiveControlManager:
         return {
             "contract": INTERACTIVE_CONTRACT,
             "research_only": True,
-            "physical_control_locked": True,
-            "physical_write_authorized": False,
+            "physical_control_locked": physical_authorization is None,
+            "physical_write_authorized": physical_authorization is not None,
             "physical_transmission": False,
+            "physical_command": {
+                "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+                "authorized": physical_authorization is not None,
+                "authorization_error": physical_auth_error,
+                "authorization": (physical_authorization.to_public_dict()
+                                  if physical_authorization is not None else None),
+                "allowed_command": {
+                    "device_id": PHYSICAL_DEVICE_ID,
+                    "firmware": PHYSICAL_FIRMWARE,
+                    "protocol_version": PHYSICAL_PROTOCOL_VERSION,
+                    "gateway_channel": PHYSICAL_CHANNEL,
+                    "slave_id": PHYSICAL_SLAVE_ID,
+                    "register_address": COMMAND_REGISTER_ADDRESS,
+                    "width": COMMAND_REGISTER_WIDTH,
+                    "function_code": COMMAND_FUNCTION_CODE,
+                    "allowed_values": list(COMMAND_ALLOWED_VALUES),
+                },
+                "other_commands": "prepared_only_or_refused",
+                "session_execution": (session.get("physical_execution")
+                                      if session else None),
+            },
             "device_id": device.id,
             "device_name": device.name,
             "model": getattr(device, "model", None),
@@ -1549,8 +1614,8 @@ class InteractiveControlManager:
             "readiness": {
                 "overall_status": readiness.get("overall_status"),
                 "readiness_reasons": readiness.get("readiness_reasons") or [],
-                "physical_control_locked": True,
-                "physical_write_authorized": False,
+                "physical_control_locked": physical_authorization is None,
+                "physical_write_authorized": physical_authorization is not None,
                 "physical_transmission": False,
                 "blockers": readiness.get("blockers") or [],
             },
@@ -1593,8 +1658,9 @@ class InteractiveControlManager:
             "last_restore": session.get("last_restore"),
             "ownership": session.get("ownership"),
             "physical_transmission": False,
-            "execution_enabled": False,
-            "authorization": {
+            "execution_enabled": bool(session.get("physical_execution")),
+            "physical_execution": session.get("physical_execution"),
+            "authorization": session.get("physical_authorization_public") or {
                 "granted": False,
                 "physical_write_authorized": False,
                 "reason": "No short-lived operator authorization/grant present; "
@@ -1768,7 +1834,9 @@ class InteractiveControlManager:
             restrictions = _restriction_entries(readiness)
             baseline_metrics = {key: live["computed"].get(key) for key in LIVE_METRIC_NAMES}
             for key in ("battery_voltage_v", "battery_current_a",
-                        "pv1_power_w", "pv2_power_w", "load_power_w"):
+                        "pv1_power_w", "pv2_power_w", "load_power_w",
+                        "load_active_power_total_w", "load_l1_active_power_w",
+                        "load_l2_active_power_w", "load_l3_active_power_w"):
                 baseline_metrics[key] = (live["normalized"].get(key) or {}).get("value")
             started_at = iso_now()
             audit_session_id = None
@@ -1960,7 +2028,8 @@ class InteractiveControlManager:
                 "changed_values": changed,
                 "state": self.state(device_id)}
 
-    def _command_review(self, device, session, restrictions) -> dict[str, Any]:
+    def _command_review(self, device, session, restrictions,
+                        physical_authorization=None) -> dict[str, Any]:
         original = session["original"]
         proposed = session["proposed"]
         commands = []
@@ -2188,7 +2257,30 @@ class InteractiveControlManager:
             }
             add_plan(command, width_candidate="single_register_fc16",
                      command_category="ac_power_regulation")
-        status = "no_changes" if not commands else "prepared_review_only"
+        only_unbalanced = set(changes) == {"unbalanced_support"}
+        physical_executable = bool(
+            physical_authorization is not None and only_unbalanced and
+            len(commands) == 1 and
+            commands[0].get("command_type") == "prepare_unbalanced_support_mode" and
+            commands[0].get("function_code") == COMMAND_FUNCTION_CODE and
+            commands[0].get("register_address") == COMMAND_REGISTER_ADDRESS and
+            commands[0].get("register_width") == COMMAND_REGISTER_WIDTH and
+            commands[0].get("raw_encoded_words") in ([0], [1]))
+        if physical_executable:
+            commands[0]["executable"] = True
+            commands[0]["physical_transmission"] = False
+            commands[0]["physical_execution_available"] = True
+            commands[0]["restrictions"] = [
+                code for code in commands[0].get("restrictions", [])
+                if code != "unbalanced_support_effectiveness_unverified"
+            ]
+            commands[0]["command_specific_note"] = (
+                "Exact authorized physical command candidate: FC16 0x1038 {0,1}; "
+                "requires active owner-only authorization, fresh pre-write readback, "
+                "command-specific safety preflight and immediate readback verification.")
+        status = "no_changes" if not commands else (
+            "authorized_review_available" if physical_executable else
+            "prepared_review_only")
         active_categories = []
         for command in commands:
             category = command.get("command_category")
@@ -2217,14 +2309,15 @@ class InteractiveControlManager:
             "applicable_blocker_codes": applicable_codes,
             "applicable_blockers": applicable_blockers,
             "command_readiness": readiness,
-            "physical_execution_available": False,
+            "physical_execution_available": physical_executable,
             "physical_transmission": False,
-            "executable": False,
+            "executable": physical_executable,
             "no_automatic_retry": True,
             "note": ("Review only. There is no unrestricted write interface and no "
-                     "physical command is transmitted. Six-word and ten-word Passive "
-                     "scheduling writes are both shown as unverified width candidates; "
-                     "AC-regulation candidates are grouped and marked unverified. "
+                     "physical command is transmitted by review. Only the exact "
+                     "authorized 0x1038/1 FC16 {0,1} command can be executable; "
+                     "six-word and ten-word Passive scheduling and grouped "
+                     "AC-regulation writes remain prepared-only/refused. "
                      "Command-specific prerequisites are in command_readiness."),
         }
         return review
@@ -2238,7 +2331,10 @@ class InteractiveControlManager:
                         "error_message": str(exc), "state": self.state(device_id)}
             readiness = _build_readiness(self.runtime, device)
             restrictions = _restriction_entries(readiness)
-            review = self._command_review(device, session, restrictions)
+            physical_authorization, _ = self._physical_authorization_for(device)
+            review = self._command_review(
+                device, session, restrictions,
+                physical_authorization=physical_authorization)
             session["last_review"] = review
             self._record_event(session, "interactive_control_command_reviewed", {
                 "review_id": review["review_id"],
@@ -2263,6 +2359,599 @@ class InteractiveControlManager:
         return {"request_status": "success", "review": review,
                 "state": self.state(device_id)}
 
+    def _physical_authorization_for(self, device):
+        """Return (authorization, error_text). Missing file -> (None, None)."""
+        if device.id != ARI_DEVICE_ID:
+            return None, "Physical command execution is restricted to ARI inverter_home"
+        path = authorization_path(self.physical_authorization_path)
+        try:
+            authorization = load_physical_command_authorization(path)
+        except PhysicalCommandError as exc:
+            return None, str(exc)
+        if authorization is None:
+            return None, None
+        if authorization.device_id != PHYSICAL_DEVICE_ID or \
+                authorization.firmware != PHYSICAL_FIRMWARE or \
+                authorization.protocol_version != PHYSICAL_PROTOCOL_VERSION:
+            return None, "Physical authorization identity does not match exact ARI V120005/01.36"
+        read_token_file = getattr(device, "token_file", None)
+        if read_token_file:
+            try:
+                if Path(authorization.command_token_file).resolve() == \
+                        Path(read_token_file).resolve():
+                    return None, ("Physical command token file must be separate "
+                                  "from the production read token file")
+            except OSError:
+                pass
+        try:
+            validate_command_token_file(authorization.command_token_file)
+        except PhysicalCommandError as exc:
+            return None, str(exc)
+        configured_address = str(getattr(device, "address", "") or "").strip()
+        configured_port = getattr(device, "port", None)
+        if configured_address and configured_address != authorization.gateway_address:
+            return None, ("Physical authorization gateway_address does not match "
+                          "the configured ARI remote_rtu endpoint")
+        if isinstance(configured_port, int) and configured_port != authorization.gateway_port:
+            return None, ("Physical authorization gateway_port does not match "
+                          "the configured ARI remote_rtu endpoint")
+        if getattr(device, "gateway_channel", "") != authorization.gateway_channel:
+            return None, ("Physical authorization gateway_channel does not match "
+                          "the configured ARI remote_rtu channel")
+        if getattr(device, "slave_id", PHYSICAL_SLAVE_ID) != PHYSICAL_SLAVE_ID:
+            return None, "Configured ARI slave_id must be exact slave 1"
+        return authorization, None
+
+    def _fresh_frame_for_physical(self, device):
+        config = getattr(self.runtime, "ems_config", None) or default_disabled_config()
+        options = config.validation.validation_options()
+        options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
+        adapter = ProductionMeasurementAdapter(self.runtime.queries)
+        return adapter.frame_for_device(device, now=iso_now(),
+                                        validation_options=options)
+
+    def _physical_client_for(self, device, authorization):
+        if self.physical_client_factory is not None:
+            return self.physical_client_factory(authorization)
+        configured_address = str(getattr(device, "address", "") or "").strip()
+        configured_port = getattr(device, "port", None)
+        if configured_address != authorization.gateway_address or \
+                configured_port != authorization.gateway_port:
+            raise PhysicalCommandError(
+                "Configured ARI remote_rtu endpoint does not match the physical authorization")
+        if getattr(device, "gateway_channel", "") != authorization.gateway_channel:
+            raise PhysicalCommandError(
+                "Configured ARI gateway channel does not match the physical authorization")
+        read_token_file = getattr(device, "token_file", None)
+        if read_token_file and Path(read_token_file).resolve() == \
+                Path(authorization.command_token_file).resolve():
+            raise PhysicalCommandError(
+                "Physical command token file must be separate from the read token file")
+        return PhysicalCommandClient(
+            address=authorization.gateway_address,
+            port=authorization.gateway_port,
+            gateway_channel=authorization.gateway_channel,
+            slave_id=PHYSICAL_SLAVE_ID,
+            device_id=PHYSICAL_DEVICE_ID,
+            firmware=PHYSICAL_FIRMWARE,
+            protocol_version=PHYSICAL_PROTOCOL_VERSION,
+            token_file=authorization.command_token_file,
+            use_tls=bool(getattr(device, "use_tls", False)),
+            ca_file=getattr(device, "ca_file", None),
+            network_timeout_s=max(4.0, float(getattr(device, "network_timeout_s", 4.0))),
+        )
+
+    def _physical_audit_event(self, session, event_type: str,
+                              payload: Mapping[str, Any]) -> None:
+        audit_session_id = session.get("audit_session_id")
+        if not audit_session_id:
+            return
+        store = self._open_audit()
+        try:
+            store.record_physical_event(audit_session_id, event_type, payload)
+        finally:
+            store.close()
+
+    def _acquire_acquisition_gate(self, device_id: str):
+        if getattr(self.runtime, "ownership", None) is None:
+            return None, False, "no_active_monitor_worker"
+        control = (getattr(self.runtime, "controls", {}) or {}).get(device_id)
+        if control is None:
+            return None, False, "no_acquisition_control"
+        if not control.requested:
+            return None, False, "already_paused_by_operator"
+        control.request_pause()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            snapshot = control.snapshot()
+            if (not snapshot.get("requested") and
+                    snapshot.get("in_flight", 0) == 0 and
+                    snapshot.get("actual") == "paused"):
+                return control, True, "paused_and_drained"
+            time.sleep(0.05)
+        control.request_resume()
+        raise PhysicalCommandError(
+            "Acquisition did not pause/drain within the bounded wait; no write was transmitted")
+
+    def _release_acquisition_gate(self, control, should_resume: bool) -> None:
+        if control is not None and should_resume:
+            control.request_resume()
+
+    def _wait_for_post_write_cycle(self, device, previous_cycle_id):
+        wait_s = self.physical_post_write_wait_s
+        if wait_s <= 0:
+            return _live_payload(self.runtime, device), False
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            live = _live_payload(self.runtime, device)
+            if live.get("cycle_id") and live.get("cycle_id") != previous_cycle_id:
+                return live, True
+            time.sleep(0.1)
+        return _live_payload(self.runtime, device), False
+
+    @staticmethod
+    def _electrical_snapshot(live: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "timestamp": live.get("timestamp"),
+            "cycle_id": live.get("cycle_id"),
+            "metrics": live.get("computed"),
+            "normalized": live.get("normalized"),
+            "raw": live.get("raw"),
+        }
+
+    def _physical_preflight(self, device, session, authorization, *,
+                            original_value, proposed_value, changes):
+        frame = self._fresh_frame_for_physical(device)
+        evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
+        preflight = evaluate_unbalanced_support_preflight(
+            frame=frame, evidence=evidence, device_id=device.id,
+            firmware=getattr(device, "firmware", "") or "",
+            authorization=authorization, original_value=original_value,
+            proposed_value=proposed_value, changes=changes)
+        return preflight, frame
+
+    def _execute_physical_unbalanced_support(
+        self, device, session, authorization, *, proposed_value: int,
+        action: str, changes: Mapping[str, Any], review=None,
+    ) -> dict[str, Any]:
+        requested_at = iso_now()
+        original_value = session["original"].get("unbalanced_support")
+        try:
+            plan = build_physical_command_plan(
+                device.id, getattr(device, "firmware", ""),
+                value=proposed_value, original_value=original_value)
+        except PhysicalCommandError as exc:
+            plan = {
+                "command_type": "prepare_unbalanced_support_mode",
+                "device_id": device.id,
+                "firmware": getattr(device, "firmware", ""),
+                "register_address": COMMAND_REGISTER_ADDRESS,
+                "register_width": COMMAND_REGISTER_WIDTH,
+                "function_code": COMMAND_FUNCTION_CODE,
+                "raw_encoded_words": [proposed_value],
+                "proposed_value": {"unbalanced_support": proposed_value},
+                "original_value": {"unbalanced_support": original_value},
+                "prepared_only": True,
+                "executable": False,
+                "physical_transmission": False,
+                "validation_error": str(exc),
+                "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+            }
+        if review is not None:
+            matching = [item for item in review.get("commands") or []
+                        if item.get("command_type") == "prepare_unbalanced_support_mode"]
+            if len(matching) == 1 and matching[0].get("function_code") == COMMAND_FUNCTION_CODE \
+                    and matching[0].get("register_address") == COMMAND_REGISTER_ADDRESS \
+                    and matching[0].get("register_width") == COMMAND_REGISTER_WIDTH:
+                plan["command_id"] = matching[0].get("command_id", plan["command_id"])
+        live_before = _live_payload(self.runtime, device)
+        electrical_before = self._electrical_snapshot(live_before)
+
+        def refused(status: str, category: str, message: str,
+                    *, blockers, preflight=None, extra=None) -> dict[str, Any]:
+            result = {
+                "request_status": "failure",
+                "error_category": category,
+                "requested_at": requested_at,
+                "status": status,
+                "executed": False,
+                "applied": False,
+                "physical_transmission": False,
+                "physical_write_authorized": False,
+                "command_category": "ac_power_regulation",
+                "command": plan,
+                "preflight": preflight,
+                "blockers": list(blockers),
+                "electrical_before": electrical_before,
+                "message": message,
+                "no_automatic_retry": True,
+            }
+            if extra:
+                result.update(extra)
+            self._physical_audit_event(session, "physical_command_refused", {
+                "action": action, "status": status,
+                "error_category": category,
+                "blocker_codes": [item.get("code") for item in blockers
+                                  if isinstance(item, Mapping)],
+                "command": plan,
+                "authorization_id": (authorization.authorization_id
+                                     if authorization else None),
+                "summary": f"Physical {action} refused ({status}); no write transmitted",
+                "display_label": "Physical command refused",
+                "physical_transmission": False,
+                "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+            })
+            return result
+
+        if authorization is None:
+            return refused(
+                "REFUSED_PRECONDITIONS_NOT_SATISFIED",
+                "physical_execution_restricted",
+                "No valid short-lived explicit physical write authorization is present; "
+                "no write was transmitted.",
+                blockers=[{"code": "physical_authorization_missing",
+                           "detail": "Explicit owner write confirmation is required"}])
+
+        # Reload immediately so an expired/replaced/revoked file fails closed.
+        try:
+            reloaded = load_physical_command_authorization(
+                authorization_path(self.physical_authorization_path))
+        except PhysicalCommandError as exc:
+            return refused(
+                "REFUSED_AUTHORIZATION_INVALID",
+                "physical_authorization_rejected", str(exc),
+                blockers=[{"code": "physical_authorization_invalid", "detail": str(exc)}])
+        if reloaded is None or reloaded.authorization_id != authorization.authorization_id:
+            return refused(
+                "REFUSED_AUTHORIZATION_INVALID",
+                "physical_authorization_rejected",
+                "Physical authorization file changed or disappeared before transmission",
+                blockers=[{"code": "physical_authorization_changed",
+                           "detail": "Authorization must remain unchanged for the session"}])
+        authorization = reloaded
+
+        physical_state = session.setdefault("physical_execution", {
+            "authorization_id": authorization.authorization_id,
+            "started_at": requested_at,
+            "command_count": 0,
+        })
+        if physical_state.get("authorization_id") != authorization.authorization_id:
+            return refused(
+                "REFUSED_AUTHORIZATION_INVALID",
+                "physical_authorization_rejected",
+                "Active session is bound to a different physical authorization",
+                blockers=[{"code": "physical_authorization_session_mismatch",
+                           "detail": "Request a new viewer session for a new authorization"}])
+        count = int(physical_state.get("command_count", 0))
+        started = parse_timestamp(physical_state.get("started_at"))
+        now_dt = datetime.now(timezone.utc)
+        elapsed = ((now_dt - started).total_seconds()
+                   if started is not None else float("inf"))
+        limit_commands = min(authorization.max_commands, MAX_SESSION_COMMANDS)
+        limit_duration = min(authorization.max_session_duration_s,
+                             MAX_SESSION_DURATION_S)
+        if count >= limit_commands:
+            return refused(
+                "REFUSED_COMMAND_BUDGET_EXHAUSTED",
+                "physical_authorization_rejected",
+                f"Physical command budget exhausted ({count}/{limit_commands})",
+                blockers=[{"code": "physical_command_budget_exhausted",
+                           "detail": f"{count} of {limit_commands} commands used"}])
+        if elapsed > limit_duration:
+            return refused(
+                "REFUSED_SESSION_DURATION_EXCEEDED",
+                "physical_authorization_rejected",
+                "Physical session duration limit exceeded",
+                blockers=[{"code": "physical_session_duration_exceeded",
+                           "detail": f"elapsed {elapsed:.1f}s > {limit_duration}s"}])
+
+        preflight, _frame = self._physical_preflight(
+            device, session, authorization, original_value=original_value,
+            proposed_value=proposed_value, changes=changes)
+        if not preflight["ready"]:
+            return refused(
+                "REFUSED_PRECONDITIONS_NOT_SATISFIED",
+                "physical_execution_restricted",
+                "Command-specific physical preflight blocked the write; no write was transmitted.",
+                blockers=preflight["blockers"], preflight=preflight)
+
+        try:
+            client = self._physical_client_for(device, authorization)
+        except (PhysicalCommandError, OSError, ValueError) as exc:
+            return refused(
+                "REFUSED_GATEWAY_CLIENT_UNAVAILABLE",
+                "physical_command_client_unavailable", str(exc),
+                blockers=[{"code": "physical_command_client_unavailable",
+                           "detail": str(exc)}], preflight=preflight)
+
+        # Pause/drain monitoring before the fresh pre-write readback and keep
+        # the single serial owner quiet until write+readback finishes. This
+        # avoids gateway_busy races and preserves exact channel ownership.
+        control, should_resume, gate_note = self._acquire_acquisition_gate(device.id)
+        gate_released = False
+
+        def release_gate():
+            nonlocal gate_released
+            if not gate_released:
+                self._release_acquisition_gate(control, should_resume)
+                gate_released = True
+
+        try:
+            # Fresh live readback immediately before transmission. No write yet.
+            try:
+                pre_readback = client.readback()
+            except (PhysicalCommandTransportError, PhysicalCommandError) as exc:
+                release_gate()
+                return refused(
+                    "REFUSED_PREWRITE_READBACK_FAILED",
+                    "prewrite_readback_failed",
+                    f"Fresh pre-write 0x1038 readback failed: {exc}",
+                    blockers=[{"code": "prewrite_readback_failed",
+                               "detail": str(exc)}], preflight=preflight,
+                    extra={"readback_error_category": getattr(exc, "category", None)})
+        except BaseException:
+            release_gate()
+            raise
+        current_words = pre_readback.get("raw_words")
+        current_value = current_words[0] if isinstance(current_words, list) and \
+            len(current_words) == 1 else None
+        if current_value not in COMMAND_ALLOWED_VALUES:
+            release_gate()
+            return refused(
+                "REFUSED_PREWRITE_READBACK_FAILED",
+                "prewrite_readback_invalid",
+                f"Fresh pre-write 0x1038 value {current_value!r} is outside {{0, 1}}",
+                blockers=[{"code": "prewrite_readback_invalid",
+                           "detail": "Pre-write readback not in exact allowlist"}],
+                preflight=preflight)
+        if action == "apply" and current_value != original_value:
+            release_gate()
+            return refused(
+                "REFUSED_PREWRITE_READBACK_MISMATCH",
+                "prewrite_readback_mismatch",
+                f"Pre-write 0x1038 readback {current_value} != captured original {original_value}",
+                blockers=[{"code": "prewrite_readback_mismatch",
+                           "detail": "Device value changed since session snapshot"}],
+                preflight=preflight,
+                extra={"pre_write_readback": {
+                    "raw_words": list(current_words), "value": current_value}})
+        if action == "restore" and current_value == original_value:
+            release_gate()
+            outcome = {
+                "request_status": "success",
+                "error_category": None,
+                "status": "ALREADY_ORIGINAL_NO_WRITE",
+                "requested_at": requested_at,
+                "executed": False,
+                "applied": False,
+                "physical_transmission": False,
+                "physical_write_authorized": True,
+                "command_category": "configuration_restoration",
+                "command": plan,
+                "preflight": preflight,
+                "pre_write_readback": {
+                    "raw_words": list(current_words), "value": current_value},
+                "electrical_before": electrical_before,
+                "electrical_after": electrical_before,
+                "message": ("Fresh readback already equals the captured original 1; "
+                            "no restoration write was needed or transmitted."),
+                "no_automatic_retry": True,
+            }
+            return outcome
+
+        nonce = str(uuid.uuid4())
+        request_id = str(uuid.uuid4())
+        attempt_before = self._electrical_snapshot(
+            _live_payload(self.runtime, device))
+        self._physical_audit_event(session, "physical_command_attempt_prepared", {
+            "action": action,
+            "request_id": request_id,
+            "nonce": nonce,
+            "command": plan,
+            "authorization": authorization.to_public_dict(),
+            "preflight": preflight,
+            "pre_write_readback": {
+                "raw_words": list(current_words), "value": current_value},
+            "electrical_before": attempt_before,
+            "acquisition_gate": gate_note,
+            "summary": (f"Physical {action} prepared for 0x1038: "
+                        f"{current_value} -> {proposed_value}"),
+            "display_label": "Physical write prepared",
+            "physical_transmission": False,
+            "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+        })
+        # Increment budget before trying the transport: a timeout/unknown
+        # outcome must consume the bounded command opportunity and never retry.
+        physical_state["command_count"] = count + 1
+        envelope = None
+        error = None
+        try:
+            try:
+                envelope = client.write(proposed_value, nonce=nonce,
+                                        request_id=request_id)
+            except PhysicalCommandTransportError as exc:
+                error = exc
+        finally:
+            release_gate()
+
+        if error is not None:
+            transmission = error.envelope or {
+                "request_status": "failure",
+                "error_category": error.category,
+                "error_message": str(error),
+                "physical_transmission": bool(error.physical_transmission),
+                "outcome_unknown": bool(error.outcome_unknown),
+                "write_acknowledged": bool(error.write_acknowledged),
+                "request_id": request_id,
+            }
+            actual_transmission = bool(
+                error.physical_transmission if error.physical_transmission is not None
+                else transmission.get("physical_transmission", False))
+            live_after = _live_payload(self.runtime, device)
+            electrical_after = self._electrical_snapshot(live_after)
+            outcome = {
+                "request_status": "failure",
+                "error_category": error.category,
+                "requested_at": requested_at,
+                "status": ("PHYSICAL_WRITE_OUTCOME_UNKNOWN"
+                           if error.outcome_unknown else "PHYSICAL_WRITE_FAILED"),
+                "executed": bool(error.write_acknowledged),
+                "applied": False,
+                "physical_transmission": actual_transmission,
+                "serial_transmission": bool(transmission.get("serial_transmission", False)),
+                "outcome_unknown": bool(error.outcome_unknown),
+                "write_acknowledged": bool(error.write_acknowledged),
+                "physical_write_authorized": True,
+                "command_category": "ac_power_regulation",
+                "command": plan,
+                "preflight": preflight,
+                "pre_write_readback": {
+                    "raw_words": list(current_words), "value": current_value},
+                "transmission_result": transmission,
+                "readback": None,
+                "electrical_before": electrical_before,
+                "electrical_after": electrical_after,
+                "message": ("Physical write failed or outcome is uncertain; "
+                            "no automatic retry was performed. " + str(error)),
+                "no_automatic_retry": True,
+            }
+            self._record_physical_command_audit(
+                session, plan, preflight, transmission, None,
+                electrical_before, electrical_after, actual_transmission)
+            self._physical_audit_event(session, "physical_command_completed", {
+                "action": action, "request_id": request_id,
+                "status": outcome["status"],
+                "error_category": error.category,
+                "physical_transmission": actual_transmission,
+                "outcome_unknown": outcome["outcome_unknown"],
+                "write_acknowledged": outcome["write_acknowledged"],
+                "transmission_result": transmission,
+                "summary": (f"Physical {action} failed/uncertain; no retry"),
+                "display_label": "Physical write failed",
+                "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+            })
+            return outcome
+
+        readback_words = envelope.get("readback_raw_words")
+        readback_value = (readback_words[0]
+                          if isinstance(readback_words, list) and
+                          len(readback_words) == COMMAND_REGISTER_WIDTH else None)
+        readback_match = bool(envelope.get("readback_match")) and \
+            readback_words == [proposed_value] and readback_value == proposed_value
+        # Resume polling only after the acquisition gate has been released.
+        live_after, new_cycle_observed = self._wait_for_post_write_cycle(
+            device, live_before.get("cycle_id"))
+        electrical_after = self._electrical_snapshot(live_after)
+        readback = {
+            "register_address": COMMAND_REGISTER_ADDRESS,
+            "raw_words": list(readback_words) if isinstance(readback_words, list) else None,
+            "value": readback_value,
+            "expected_value": proposed_value,
+            "match": readback_match,
+            "observed_at": iso_now(),
+            "source": "gateway_immediate_fc03_readback_after_fc16",
+            "physical_transmission": True,
+        }
+        self._record_physical_command_audit(
+            session, plan, preflight, envelope, readback,
+            electrical_before, electrical_after, True)
+        if not readback_match:
+            outcome = {
+                "request_status": "failure",
+                "error_category": "readback_mismatch",
+                "requested_at": requested_at,
+                "status": "PHYSICAL_READBACK_MISMATCH",
+                "executed": True,
+                "applied": False,
+                "write_acknowledged": True,
+                "physical_transmission": True,
+                "physical_write_authorized": True,
+                "command_category": "ac_power_regulation",
+                "command": plan,
+                "preflight": preflight,
+                "pre_write_readback": {
+                    "raw_words": list(current_words), "value": current_value},
+                "transmission_result": envelope,
+                "readback": readback,
+                "electrical_before": electrical_before,
+                "electrical_after": electrical_after,
+                "new_cycle_observed_after_write": new_cycle_observed,
+                "message": ("FC16 write was acknowledged but immediate readback "
+                            "does not match the written value; no automatic retry/restore"),
+                "no_automatic_retry": True,
+            }
+            self._physical_audit_event(session, "physical_command_completed", {
+                "action": action, "request_id": request_id,
+                "status": outcome["status"], "physical_transmission": True,
+                "write_acknowledged": True, "readback": readback,
+                "summary": "Physical write acknowledged but readback mismatch",
+                "display_label": "Readback mismatch",
+                "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+            })
+            return outcome
+
+        outcome = {
+            "request_status": "success",
+            "error_category": None,
+            "requested_at": requested_at,
+            "status": ("PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED"
+                       if action == "apply" else
+                       "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED"),
+            "executed": True,
+            "applied": True,
+            "write_acknowledged": True,
+            "physical_transmission": True,
+            "physical_write_authorized": True,
+            "command_category": ("ac_power_regulation" if action == "apply"
+                                 else "configuration_restoration"),
+            "command": plan,
+            "preflight": preflight,
+            "pre_write_readback": {
+                "raw_words": list(current_words), "value": current_value},
+            "transmission_result": envelope,
+            "readback": readback,
+            "electrical_before": electrical_before,
+            "electrical_after": electrical_after,
+            "new_cycle_observed_after_write": new_cycle_observed,
+            "authorization": authorization.to_public_dict(),
+            "message": (f"FC16 write 0x1038 {current_value} -> {proposed_value} "
+                        "acknowledged and immediate readback verified."),
+            "no_automatic_retry": True,
+        }
+        self._physical_audit_event(session, "physical_command_completed", {
+            "action": action, "request_id": request_id,
+            "status": outcome["status"], "physical_transmission": True,
+            "write_acknowledged": True, "readback": readback,
+            "electrical_after": electrical_after,
+            "authorization": authorization.to_public_dict(),
+            "summary": (f"Physical {action} 0x1038 {current_value} -> "
+                        f"{proposed_value} acknowledged and verified"),
+            "display_label": ("Physical apply verified" if action == "apply"
+                              else "Physical restore verified"),
+            "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+        })
+        return outcome
+
+    def _record_physical_command_audit(self, session, plan, preflight,
+                                       transmission, readback,
+                                       electrical_before, electrical_after,
+                                       physical_transmission: bool) -> None:
+        audit_session_id = session.get("audit_session_id")
+        if not audit_session_id:
+            return
+        store = self._open_audit()
+        try:
+            store.record_physical_command(
+                audit_session_id, command=plan,
+                validation_result={"preflight": preflight},
+                transmission_result=transmission, readback=readback,
+                electrical_before=electrical_before,
+                electrical_after=electrical_after,
+                physical_transmission=physical_transmission,
+                execution_classification=COMMAND_EXECUTION_CLASSIFICATION)
+        finally:
+            store.close()
+
     def apply(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             try:
@@ -2279,7 +2968,10 @@ class InteractiveControlManager:
                 restrictions, session, records, ac_records)
             review = session.get("last_review")
             if review is None or review.get("status") == "no_changes":
-                review = self._command_review(device, session, restrictions)
+                fallback_authorization, _ = self._physical_authorization_for(device)
+                review = self._command_review(
+                    device, session, restrictions,
+                    physical_authorization=fallback_authorization)
                 session["last_review"] = review
             applicable_codes = list(review.get("applicable_blocker_codes") or [])
             if not applicable_codes:
@@ -2293,6 +2985,68 @@ class InteractiveControlManager:
                 "metrics": live["computed"], "normalized": live["normalized"],
                 "raw": live["raw"],
             }
+            authorization, auth_error = self._physical_authorization_for(device)
+            if authorization is not None or auth_error is not None:
+                changes = exact_changes_summary(session["original"], session["proposed"])
+                if authorization is None:
+                    outcome = {
+                        "request_status": "failure",
+                        "error_category": "physical_authorization_rejected",
+                        "requested_at": iso_now(),
+                        "status": "REFUSED_AUTHORIZATION_INVALID",
+                        "executed": False,
+                        "applied": False,
+                        "physical_transmission": False,
+                        "physical_write_authorized": False,
+                        "command_category": "ac_power_regulation",
+                        "blockers": [{"code": "physical_authorization_invalid",
+                                      "detail": auth_error or "authorization invalid"}],
+                        "electrical_before": electrical_before,
+                        "message": ("Physical authorization is invalid; no write was "
+                                    "transmitted. " + (auth_error or "")),
+                        "no_automatic_retry": True,
+                    }
+                    self._physical_audit_event(session, "physical_command_refused", {
+                        "action": "apply", "status": outcome["status"],
+                        "error_category": outcome["error_category"],
+                        "physical_transmission": False,
+                        "summary": "Physical apply refused: authorization invalid",
+                        "display_label": "Physical command refused",
+                        "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+                    })
+                else:
+                    outcome = self._execute_physical_unbalanced_support(
+                        device, session, authorization,
+                        proposed_value=session["proposed"].get("unbalanced_support"),
+                        action="apply", changes=changes, review=review)
+                session["last_apply"] = outcome
+                self._record_event(session, "interactive_control_apply_requested", {
+                    "review_id": review.get("review_id"),
+                    "status": outcome.get("status"),
+                    "error_category": outcome.get("error_category"),
+                    "executed": bool(outcome.get("executed")),
+                    "blocker_codes": [item.get("code") for item in outcome.get("blockers") or []
+                                      if isinstance(item, Mapping)],
+                    "changed_categories": review.get("changed_categories") or [],
+                    "changes": review.get("changes"),
+                    "commands": [
+                        {"command_type": item.get("command_type"),
+                         "command_category": item.get("command_category"),
+                         "register_address": item.get("register_address"),
+                         "register_width": item.get("register_width"),
+                         "raw_encoded_words": item.get("raw_encoded_words"),
+                         "width_candidate": item.get("width_candidate")}
+                        for item in review.get("commands") or []
+                    ],
+                    "electrical_before": electrical_before,
+                    "summary": (f"Physical apply {outcome.get('status')}; "
+                                f"physical_transmission={bool(outcome.get('physical_transmission'))}"),
+                    "display_label": ("Physical apply verified"
+                                      if outcome.get("executed") else
+                                      "Physical apply refused/failed"),
+                    "physical_transmission": False,
+                })
+                return {**outcome, "state": self.state(device_id)}
             requested_at = iso_now()
             outcome = {
                 "request_status": "failure",
@@ -2409,6 +3163,80 @@ class InteractiveControlManager:
                     "executable": False,
                     "order_physically_unverified": True,
                 }
+            authorization, auth_error = self._physical_authorization_for(device)
+            if authorization is not None or auth_error is not None:
+                original_unbalanced = session["original"].get("unbalanced_support")
+                if authorization is None:
+                    outcome = {
+                        "request_status": "failure",
+                        "error_category": "physical_authorization_rejected",
+                        "status": "REFUSED_AUTHORIZATION_INVALID",
+                        "requested_at": iso_now(),
+                        "executed": False,
+                        "applied": False,
+                        "physical_transmission": False,
+                        "physical_write_authorized": False,
+                        "command_category": "configuration_restoration",
+                        "restoration_plan": plan,
+                        "blockers": [{"code": "physical_authorization_invalid",
+                                      "detail": auth_error or "authorization invalid"}],
+                        "message": ("Physical authorization is invalid; no restoration "
+                                    "write was transmitted. " + (auth_error or "")),
+                        "no_automatic_retry": True,
+                    }
+                    self._physical_audit_event(session, "physical_command_refused", {
+                        "action": "restore", "status": outcome["status"],
+                        "error_category": outcome["error_category"],
+                        "physical_transmission": False,
+                        "summary": "Physical restore refused: authorization invalid",
+                        "display_label": "Physical command refused",
+                        "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+                    })
+                elif isinstance(original_unbalanced, bool) or \
+                        original_unbalanced not in COMMAND_ALLOWED_VALUES:
+                    outcome = {
+                        "request_status": "failure",
+                        "error_category": "physical_execution_restricted",
+                        "status": "REFUSED_PRECONDITIONS_NOT_SATISFIED",
+                        "requested_at": iso_now(),
+                        "executed": False,
+                        "applied": False,
+                        "physical_transmission": False,
+                        "physical_write_authorized": False,
+                        "command_category": "configuration_restoration",
+                        "restoration_plan": plan,
+                        "blockers": [{
+                            "code": "original_unbalanced_support_unavailable",
+                            "detail": "Captured original 0x1038 value is missing/outside {0,1}"}],
+                        "message": "No restoration write was transmitted.",
+                        "no_automatic_retry": True,
+                    }
+                else:
+                    changes = {"unbalanced_support": {
+                        "original": session["proposed"].get("unbalanced_support"),
+                        "proposed": original_unbalanced}}
+                    outcome = self._execute_physical_unbalanced_support(
+                        device, session, authorization,
+                        proposed_value=original_unbalanced,
+                        action="restore", changes=changes, review=None)
+                    outcome["restoration_plan"] = plan
+                session["last_restore"] = outcome
+                self._record_event(session, "interactive_control_restore_requested", {
+                    "status": outcome.get("status"),
+                    "executed": bool(outcome.get("executed")),
+                    "error_category": outcome.get("error_category"),
+                    "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
+                    "command_category": "configuration_restoration",
+                    "blocker_codes": [item.get("code") for item in outcome.get("blockers") or []
+                                      if isinstance(item, Mapping)],
+                    "summary": (f"Physical restore {outcome.get('status')}; "
+                                f"physical_transmission={bool(outcome.get('physical_transmission'))}"),
+                    "display_label": ("Physical restore verified"
+                                      if outcome.get("executed") else
+                                      "Physical restore refused/failed"),
+                    "physical_transmission": False,
+                })
+                return {**outcome, "state": self.state(device_id)}
             result = {
                 "request_status": "failure",
                 "error_category": "physical_execution_restricted",
@@ -2487,7 +3315,8 @@ def control_events(runtime, device_id: str, *, start: str | None = None,
         "device_id": device.id,
         "start": start, "end": end,
         "events": events,
-        "physical_transmission": False,
+        "physical_transmission": any(bool(item.get("physical_transmission"))
+                                     for item in events),
         "note": ("Command/session events are separate audit markers, not "
                  "measurements; electrical measurements remain unchanged."),
     }

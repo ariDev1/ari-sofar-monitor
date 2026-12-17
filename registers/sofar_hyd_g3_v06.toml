@@ -1,0 +1,81 @@
+# Live electrical catalogue extension for signed AC LOAD/EPS active power.
+# Inherits every sofar_hyd_g3_v05 definition unchanged and adds only the four
+# reviewed AC LOAD/EPS active-power registers. These addresses are requested
+# only after the 0x0500/4 capability mask has been successfully read and
+# declares the address supported.
+catalogue_id = "sofar_hyd_g3_v06"
+version = "0.6.0"
+extends = "sofar_hyd_g3_v05.toml"
+description = "G3 electrical definitions plus signed AC LOAD/EPS active-power measurements."
+
+[compatibility]
+models = ["*"]
+firmware = ["*"]
+
+[[register]]
+id = "load_active_power_total"
+address = 0x0504
+function_code = 3
+count = 1
+data_type = "I16"
+byte_order = "big"
+word_order = "high_first"
+scale = 10
+unit = "W"
+location = "AC load/EPS total"
+description = "Signed AC LOAD/EPS active power total; documented consumption positive / feedback (reverse) negative; signed I16 x0.01 kW = 10 W/LSB"
+documentation_source = "SOFAR G3 2021 PDF AC LOAD/EPS 0x0504; V1.22 sheet 3; V1.41/V1.43 AC LOAD active power"
+accessibility = "read_verified"
+semantic_status = "provisional"
+sign_status = "unvalidated_preserved"
+
+[[register]]
+id = "load_active_power_l1"
+address = 0x050C
+function_code = 3
+count = 1
+data_type = "I16"
+byte_order = "big"
+word_order = "high_first"
+scale = 10
+unit = "W"
+location = "AC load/EPS L1"
+description = "Signed AC LOAD/EPS active power L1; documented consumption positive / feedback (reverse) negative; signed I16 x0.01 kW = 10 W/LSB"
+documentation_source = "SOFAR G3 2021 PDF AC LOAD/EPS 0x050C; V1.22 sheet 3; V1.41/V1.43 AC LOAD active power"
+accessibility = "read_verified"
+semantic_status = "provisional"
+sign_status = "unvalidated_preserved"
+
+[[register]]
+id = "load_active_power_l2"
+address = 0x0514
+function_code = 3
+count = 1
+data_type = "I16"
+byte_order = "big"
+word_order = "high_first"
+scale = 10
+unit = "W"
+location = "AC load/EPS L2"
+description = "Signed AC LOAD/EPS active power L2; documented consumption positive / feedback (reverse) negative; signed I16 x0.01 kW = 10 W/LSB"
+documentation_source = "SOFAR G3 2021 PDF AC LOAD/EPS 0x0514; V1.22 sheet 3; V1.41/V1.43 AC LOAD active power"
+accessibility = "read_verified"
+semantic_status = "provisional"
+sign_status = "unvalidated_preserved"
+
+[[register]]
+id = "load_active_power_l3"
+address = 0x051C
+function_code = 3
+count = 1
+data_type = "I16"
+byte_order = "big"
+word_order = "high_first"
+scale = 10
+unit = "W"
+location = "AC load/EPS L3"
+description = "Signed AC LOAD/EPS active power L3; documented consumption positive / feedback (reverse) negative; signed I16 x0.01 kW = 10 W/LSB"
+documentation_source = "SOFAR G3 2021 PDF AC LOAD/EPS 0x051C; V1.22 sheet 3; V1.41/V1.43 AC LOAD active power"
+accessibility = "read_verified"
+semantic_status = "provisional"
+sign_status = "unvalidated_preserved"

@@ -14,7 +14,8 @@ import sqlite3
 from typing import Any
 
 from ari_sofar.calculations import CALCULATION_VERSION, integrate_signed_energy
-from ari_sofar.capability import annotate_ac_measurements
+from ari_sofar.capability import (annotate_ac_measurements,
+                                  annotate_load_measurements)
 from ari_sofar.counters import COUNTER_FIELDS, interpret_counter_series
 from ari_sofar.derived import (DIRECT_PCC_VOLTAGE_PATTERNS, derived,
                                is_calculated_channel,
@@ -185,6 +186,7 @@ def _reconstruct_calculated_blocks(db, device_id, name, selected):
             invalid_source_count += 1
     valid_items = [item for group in valid_by_cycle.values() for item in group]
     annotate_ac_measurements(db, valid_items)
+    annotate_load_measurements(db, valid_items)
     samples = []
     for row in selected:
         block_id = row["block_id"]
@@ -1093,6 +1095,7 @@ class EvidenceQueries:
                     WHERE m.device_id=? AND m.cycle_id=? ORDER BY m.measurement_id""",
                 (device_id, cycle["cycle_id"]))]
             annotate_ac_measurements(db, measurements)
+            annotate_load_measurements(db, measurements)
             blocks = [_block(r) for r in db.execute(
                 "SELECT * FROM blocks INDEXED BY blocks_cycle WHERE device_id=? AND cycle_id=? ORDER BY block_id",
                 (device_id, cycle["cycle_id"]))]
@@ -1120,6 +1123,7 @@ class EvidenceQueries:
               (device_id, name, start, end, cursor, limit + 1)).fetchall()
             page = [_measurement(r) for r in rows[:limit]]
             annotate_ac_measurements(db, page)
+            annotate_load_measurements(db, page)
             return {"device_id": device_id, "channel": name, "samples": page,
                     "next_cursor": page[-1]["measurement_id"] if len(rows) > limit else None,
                     "limit": limit}
@@ -1142,6 +1146,7 @@ class EvidenceQueries:
                 (*args, limit + 1)).fetchall()
             items = [_measurement(r) for r in rows[:limit]]
             annotate_ac_measurements(db, items)
+            annotate_load_measurements(db, items)
             items.sort(key=lambda m: (m["response_received_at"], m["measurement_id"]))
             return {"device_id": device_id, "channel": name, "samples": items,
                     "has_more": len(rows) > limit, "limit": limit,
@@ -1259,6 +1264,7 @@ class EvidenceQueries:
             if row:
                 item = _measurement(row)
                 annotate_ac_measurements(db, [item])
+                annotate_load_measurements(db, [item])
                 return item
             return None
 
@@ -1279,6 +1285,7 @@ class EvidenceQueries:
                 WHERE m.device_id=? AND m.cycle_id=? ORDER BY m.measurement_id""",
                 (device_id, cycle_id))]
             annotate_ac_measurements(db, measurements)
+            annotate_load_measurements(db, measurements)
             reference_time = cycle["completed_at"] or cycle["started_at"]
             state = _operating_state_at_or_before(db, device_id, reference_time)
             calculation_rows = list(measurements)
@@ -1389,6 +1396,7 @@ class EvidenceQueries:
                       "response_received_at": row["response_received_at"]}
                      for row in rows]
             annotate_ac_measurements(db, items)
+            annotate_load_measurements(db, items)
             eligible = [item for item in items
                         if item.get("capability_status") != "unsupported"]
             unsupported = [item for item in items

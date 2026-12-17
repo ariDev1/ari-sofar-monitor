@@ -118,6 +118,36 @@ class ControlAuditStore:
           );
           CREATE INDEX IF NOT EXISTS control_commands_session
             ON control_commands(session_id, command_audit_id);
+          CREATE TABLE IF NOT EXISTS physical_audit_events(
+            event_id INTEGER PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES control_sessions(session_id) ON DELETE CASCADE,
+            sequence INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            previous_hash TEXT NOT NULL,
+            entry_hash TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS physical_audit_events_session
+            ON physical_audit_events(session_id, sequence);
+          CREATE TABLE IF NOT EXISTS physical_commands(
+            command_audit_id INTEGER PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES control_sessions(session_id) ON DELETE CASCADE,
+            recorded_at TEXT NOT NULL,
+            command_id TEXT NOT NULL,
+            command_type TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            firmware TEXT,
+            payload_json TEXT NOT NULL,
+            validation_result_json TEXT,
+            transmission_result_json TEXT,
+            readback_json TEXT,
+            electrical_before_json TEXT,
+            electrical_after_json TEXT,
+            restoration_outcome_json TEXT,
+            physical_transmission INTEGER NOT NULL CHECK(physical_transmission IN (0,1)),
+            execution_classification TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS physical_commands_session
+            ON physical_commands(session_id, command_audit_id);
         """)
         row = self.db.execute(
             "SELECT version FROM control_audit_schema_info LIMIT 1").fetchone()
@@ -254,6 +284,143 @@ class ControlAuditStore:
         self.db.commit()
         return int(cursor.lastrowid)
 
+    def _physical_last_hash(self, session_id: str) -> tuple[int, str]:
+        row = self.db.execute(
+            """SELECT sequence,entry_hash FROM physical_audit_events
+               WHERE session_id=? ORDER BY sequence DESC LIMIT 1""",
+            (session_id,)).fetchone()
+        return (0, "GENESIS") if row is None else (int(row[0]), str(row[1]))
+
+    def record_physical_event(self, session_id: str, event_type: str,
+                              payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Record truthful physical-commissioning events in the additive chain."""
+        clean = _redact(dict(payload or {}))
+        clean["record_kind"] = clean.get(
+            "record_kind", "physical_commissioning_audit")
+        clean["execution_classification"] = clean.get(
+            "execution_classification", "physical_inverter_commissioning")
+        if clean["execution_classification"] != "physical_inverter_commissioning":
+            raise ValueError(
+                "Physical audit events require physical_inverter_commissioning")
+        clean["physical_transmission"] = bool(
+            clean.get("physical_transmission", False))
+        with self._lock:
+            sequence, previous_hash = self._physical_last_hash(session_id)
+            sequence += 1
+            created_at = iso_now()
+            record = {
+                "session_id": session_id, "sequence": sequence,
+                "created_at": created_at, "event_type": event_type,
+                "payload": clean, "previous_hash": previous_hash,
+            }
+            entry_hash = _hash_entry(previous_hash, record)
+            self.db.execute(
+                """INSERT INTO physical_audit_events(session_id,sequence,
+                   created_at,event_type,payload_json,previous_hash,entry_hash)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (session_id, sequence, created_at, event_type,
+                 _canonical(clean), previous_hash, entry_hash))
+            self.db.commit()
+            return {**record, "entry_hash": entry_hash}
+
+    def physical_events(self, session_id: str) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            """SELECT sequence,created_at,event_type,payload_json,previous_hash,
+                      entry_hash FROM physical_audit_events
+               WHERE session_id=? ORDER BY sequence""", (session_id,)).fetchall()
+        return [{
+            "sequence": row[0], "created_at": row[1], "event_type": row[2],
+            "payload": json.loads(row[3]), "previous_hash": row[4],
+            "entry_hash": row[5],
+        } for row in rows]
+
+    def record_physical_command(
+        self, session_id: str, *, command: Any,
+        validation_result: Mapping[str, Any] | None = None,
+        transmission_result: Mapping[str, Any] | None = None,
+        readback: Mapping[str, Any] | None = None,
+        electrical_before: Mapping[str, Any] | None = None,
+        electrical_after: Mapping[str, Any] | None = None,
+        restoration_outcome: Mapping[str, Any] | None = None,
+        physical_transmission: bool = False,
+        execution_classification: str = "physical_inverter_commissioning",
+    ) -> int:
+        if execution_classification != "physical_inverter_commissioning":
+            raise ValueError(
+                "Physical commands require physical_inverter_commissioning")
+        data = command.to_dict() if hasattr(command, "to_dict") else dict(command)
+        data["execution_classification"] = execution_classification
+        data["physical_transmission"] = bool(physical_transmission)
+        data = _redact(data)
+        cursor = self.db.execute(
+            """INSERT INTO physical_commands(session_id,recorded_at,command_id,
+               command_type,device_id,firmware,payload_json,validation_result_json,
+               transmission_result_json,readback_json,electrical_before_json,
+               electrical_after_json,restoration_outcome_json,physical_transmission,
+               execution_classification)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (session_id, iso_now(), data.get("command_id", str(uuid.uuid4())),
+             data.get("command_type", "unknown"), data.get("device_id", "unknown"),
+             data.get("firmware"), _canonical(data),
+             _canonical(_redact(dict(validation_result or {}))),
+             _canonical(_redact(dict(transmission_result or {}))),
+             _canonical(_redact(dict(readback or {}))),
+             _canonical(_redact(dict(electrical_before or {}))),
+             _canonical(_redact(dict(electrical_after or {}))),
+             _canonical(_redact(dict(restoration_outcome or {}))),
+             1 if physical_transmission else 0, execution_classification))
+        self.db.commit()
+        return int(cursor.lastrowid)
+
+    def physical_commands(self, session_id: str) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            """SELECT command_audit_id,recorded_at,command_id,command_type,
+                      device_id,firmware,payload_json,validation_result_json,
+                      transmission_result_json,readback_json,
+                      electrical_before_json,electrical_after_json,
+                      restoration_outcome_json,physical_transmission,
+                      execution_classification
+               FROM physical_commands WHERE session_id=?
+               ORDER BY command_audit_id""", (session_id,)).fetchall()
+        return [{
+            "command_audit_id": row[0], "recorded_at": row[1],
+            "command_id": row[2], "command_type": row[3], "device_id": row[4],
+            "firmware": row[5], "payload": json.loads(row[6]),
+            "validation_result": json.loads(row[7]),
+            "simulated_transmission_result": json.loads(row[8]),
+            "transmission_result": json.loads(row[8]),
+            "simulated_readback": json.loads(row[9]),
+            "readback": json.loads(row[9]),
+            "electrical_before": json.loads(row[10]),
+            "electrical_after": json.loads(row[11]),
+            "restoration_outcome": json.loads(row[12]),
+            "state_transitions": None, "watchdog_events": None,
+            "abort_events": None, "encoded_words": json.loads(row[6]).get(
+                "raw_encoded_words"),
+            "physical_transmission": bool(row[13]),
+            "execution_classification": row[14],
+            "bench_transaction": None,
+        } for row in rows]
+
+    def verify_physical_chain(self, session_id: str) -> bool:
+        previous = "GENESIS"
+        events = self.physical_events(session_id)
+        for expected_sequence, event in enumerate(events, start=1):
+            if event["sequence"] != expected_sequence:
+                return False
+            if event["previous_hash"] != previous:
+                return False
+            record = {
+                "session_id": session_id, "sequence": event["sequence"],
+                "created_at": event["created_at"],
+                "event_type": event["event_type"],
+                "payload": event["payload"], "previous_hash": previous,
+            }
+            if _hash_entry(previous, record) != event["entry_hash"]:
+                return False
+            previous = event["entry_hash"]
+        return True
+
     def finish_session(self, session_id: str, *, status: str,
                        finished_at: str | None = None) -> None:
         self.db.execute(
@@ -276,6 +443,8 @@ class ControlAuditStore:
                       end_at: str | None = None,
                       limit: int = 500) -> list[dict[str, Any]]:
         """Bounded event markers for one device, chronological order."""
+        bound = max(1, min(int(limit), 2000))
+        events = []
         with self._lock:
             rows = self.db.execute(
                 """SELECT e.event_id,e.session_id,e.sequence,e.created_at,
@@ -285,26 +454,39 @@ class ControlAuditStore:
                    WHERE s.device_id=?
                      AND (? IS NULL OR e.created_at>=?)
                      AND (? IS NULL OR e.created_at<=?)
-                   ORDER BY e.created_at,e.sequence LIMIT ?""",
-                (device_id, start_at, start_at, end_at, end_at,
-                 max(1, min(int(limit), 2000)))).fetchall()
-        events = []
-        for row in rows:
-            try:
-                payload = json.loads(row[5])
-            except (TypeError, ValueError):
-                payload = {}
-            label = payload.get("display_label") or payload.get("summary") or row[4]
-            events.append({
-                "event_id": row[0], "session_id": row[1], "sequence": row[2],
-                "created_at": row[3], "event_type": row[4],
-                "payload": payload, "label": label,
-                "summary": payload.get("summary") or label,
-                "device_id": device_id, "firmware": row[6], "operator": row[7],
-                "physical_transmission": False,
-                "marker": True,
-            })
-        return events
+                   ORDER BY e.created_at,e.sequence""",
+                (device_id, start_at, start_at, end_at, end_at)).fetchall()
+            physical_rows = self.db.execute(
+                """SELECT e.event_id,e.session_id,e.sequence,e.created_at,
+                          e.event_type,e.payload_json,s.firmware,s.operator
+                   FROM physical_audit_events e
+                   JOIN control_sessions s ON s.session_id=e.session_id
+                   WHERE s.device_id=?
+                     AND (? IS NULL OR e.created_at>=?)
+                     AND (? IS NULL OR e.created_at<=?)
+                   ORDER BY e.created_at,e.sequence""",
+                (device_id, start_at, start_at, end_at, end_at)).fetchall()
+        for source, rows_in in (("control", rows), ("physical", physical_rows)):
+            for row in rows_in:
+                try:
+                    payload = json.loads(row[5])
+                except (TypeError, ValueError):
+                    payload = {}
+                label = payload.get("display_label") or payload.get("summary") or row[4]
+                events.append({
+                    "event_id": row[0], "session_id": row[1],
+                    "sequence": row[2], "created_at": row[3],
+                    "event_type": row[4], "payload": payload, "label": label,
+                    "summary": payload.get("summary") or label,
+                    "device_id": device_id, "firmware": row[6],
+                    "operator": row[7],
+                    "physical_transmission": bool(payload.get(
+                        "physical_transmission", False)),
+                    "event_chain": source, "marker": True,
+                })
+        events.sort(key=lambda item: (item["created_at"] or "",
+                                      item["event_chain"], item["sequence"]))
+        return events[:bound]
 
     def commands(self, session_id: str) -> list[dict[str, Any]]:
         rows = self.db.execute(
@@ -332,7 +514,7 @@ class ControlAuditStore:
             "execution_classification": json.loads(row[6]).get(
                 "execution_classification", "unit_simulation"),
             "bench_transaction": json.loads(row[6]).get("bench_transaction"),
-        } for row in rows]
+        } for row in rows] + self.physical_commands(session_id)
 
     def verify_chain(self, session_id: str) -> bool:
         previous = "GENESIS"
@@ -351,7 +533,7 @@ class ControlAuditStore:
             if _hash_entry(previous, record) != event["entry_hash"]:
                 return False
             previous = event["entry_hash"]
-        return True
+        return self.verify_physical_chain(session_id)
 
     def session(self, session_id: str) -> dict[str, Any] | None:
         row = self.db.execute(

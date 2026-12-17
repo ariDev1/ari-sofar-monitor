@@ -54,22 +54,25 @@ def load_catalogue(path: str | Path) -> Catalogue:
     path = Path(path)
     with path.open("rb") as stream:
         data = tomllib.load(stream)
-    base = data.get("extends")
-    if base:
+    def rows_from(document, current_path: Path, seen: tuple[str, ...]):
+        base = document.get("extends")
+        own = document.get("register", [])
+        if not base:
+            if "register" not in document:
+                raise ValueError("Catalogue requires a register array")
+            return list(own)
         # A new identity/version can add definitions without editing or copying
         # immutable historical definitions. No arbitrary path traversal/includes.
         if (not isinstance(base, str) or not base.endswith(".toml") or
                 not base.removesuffix(".toml").replace("_", "").isalnum() or
-                base == path.name):
+                base == current_path.name or base in seen or len(seen) > 8):
             raise ValueError("Invalid catalogue base")
-        parent = path.parent / base
+        parent = current_path.parent / base
         with parent.open("rb") as stream:
             inherited = tomllib.load(stream)
-        if "extends" in inherited:
-            raise ValueError("Nested catalogue inheritance is not supported")
-        rows = inherited["register"] + data.get("register", [])
-    else:
-        rows = data["register"]
+        return rows_from(inherited, parent, seen + (base,)) + list(own)
+
+    rows = rows_from(data, path, (path.name,))
     definitions = tuple(RegisterDefinition(**row) for row in rows)
     ids = [d.id for d in definitions]
     if len(set(ids)) != len(ids):

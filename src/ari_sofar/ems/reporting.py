@@ -56,6 +56,11 @@ def frame_metrics(frame: MeasurementFrame, *, noise_threshold_w: float = 10.0) -
         "battery_charge_power_w": (max(battery, 0.0) if battery is not None else None),
         "battery_discharge_power_w": (max(-battery, 0.0) if battery is not None else None),
         "pv_power_w": pv,
+        "load_power_w": _value(frame, "load_power_w"),
+        "load_active_power_total_w": _value(frame, "load_active_power_total_w"),
+        "load_l1_active_power_w": _value(frame, "load_l1_active_power_w"),
+        "load_l2_active_power_w": _value(frame, "load_l2_active_power_w"),
+        "load_l3_active_power_w": _value(frame, "load_l3_active_power_w"),
         "dc_bus_voltage_v": _value(frame, "dc_bus_voltage_v"),
         "battery_soc_pct": _value(frame, "battery_soc_pct"),
         "battery_temperature_c": _value(frame, "battery_temperature_c"),
@@ -139,7 +144,9 @@ COMPACT_METRIC_KEYS = (
     "battery_power_w", "battery_charge_power_w", "battery_discharge_power_w",
     "pv_power_w", "dc_bus_voltage_v", "battery_soc_pct",
     "battery_temperature_c", "inverter_operating_state",
-    "energy_management_mode",
+    "energy_management_mode", "load_power_w",
+    "load_active_power_total_w", "load_l1_active_power_w",
+    "load_l2_active_power_w", "load_l3_active_power_w",
 )
 
 
@@ -169,6 +176,9 @@ _METRIC_NAMES = (
     "phase_cancellation", "battery_power_w", "battery_charge_power_w",
     "battery_discharge_power_w", "pv_power_w", "dc_bus_voltage_v",
     "battery_soc_pct", "battery_temperature_c",
+    "load_power_w", "load_active_power_total_w",
+    "load_l1_active_power_w", "load_l2_active_power_w",
+    "load_l3_active_power_w",
 )
 
 

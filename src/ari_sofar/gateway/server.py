@@ -22,11 +22,16 @@ from .protocol import (
     ERROR_RESPONSE_STATUS,
     PROTOCOL_VERSION,
     READ_ENDPOINT,
+    READBACK_ENDPOINT,
     STATUS_ENDPOINT,
+    WRITE_ENDPOINT,
     GatewayProtocolError,
+    command_payload_fingerprint,
     failure_envelope,
     payload_fingerprint,
     success_envelope,
+    validate_command_readback_request,
+    validate_command_write_request,
     validate_request,
 )
 
@@ -168,6 +173,7 @@ def _status_for_envelope(envelope: dict) -> int:
 
 
 def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
+                       command_token: str | None = None,
                        channel_manager: GatewayChannelManager | None = None,
                        serial_factories: dict | None = None) -> web.Application:
     if config.server.protocol_version != PROTOCOL_VERSION:
@@ -175,6 +181,17 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
     auth_token = token if token is not None else load_gateway_token(config.server.token_file)
     if not isinstance(auth_token, str) or not auth_token:
         raise GatewayConfigurationError("Gateway authentication token must be non-empty")
+    command_config = getattr(config, "command", None)
+    resolved_command_token = None
+    if command_config is not None:
+        resolved_command_token = (command_token if command_token is not None
+                                  else load_gateway_token(command_config.token_file))
+        if not isinstance(resolved_command_token, str) or not resolved_command_token:
+            raise GatewayConfigurationError(
+                "Gateway command write token must be non-empty")
+        if hmac.compare_digest(resolved_command_token, auth_token):
+            raise GatewayConfigurationError(
+                "Gateway command write token must be distinct from the read token")
     gateway_session_id = __import__("uuid").uuid4().hex
     manager = channel_manager or GatewayChannelManager(
         config, serial_factories=serial_factories)
@@ -183,6 +200,24 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
         max_entries=config.server.duplicate_cache_max_entries)
     limiter = RateLimiter(rate_per_second=config.server.rate_limit_per_second,
                           burst=config.server.rate_limit_burst)
+    command_registry = RequestRegistry(
+        ttl_s=config.server.duplicate_cache_ttl_s,
+        max_entries=config.server.duplicate_cache_max_entries)
+    nonce_lock = threading.Lock()
+    used_nonces: OrderedDict[str, float] = OrderedDict()
+
+    def reserve_nonce(nonce: str) -> bool:
+        now = time.monotonic()
+        with nonce_lock:
+            expired = [key for key, expiry in used_nonces.items() if now >= expiry]
+            for key in expired:
+                used_nonces.pop(key, None)
+            if nonce in used_nonces:
+                return False
+            used_nonces[nonce] = now + config.server.duplicate_cache_ttl_s
+            while len(used_nonces) > max(1024, config.server.duplicate_cache_max_entries):
+                used_nonces.popitem(last=False)
+            return True
     allowed_networks = _allowed_clients(config)
     active_tasks: set[asyncio.Task] = set()
     state = {"active_requests": 0}
@@ -203,7 +238,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             status = ERROR_RESPONSE_STATUS.get(category, 400)
         return web.json_response(envelope, status=status)
 
-    def check_client_and_auth(request):
+    def check_client_and_token(request, expected_token, *, event: str):
         if not _client_allowed(request.remote, allowed_networks):
             return failure_response(
                 request_id=None, category="forbidden_client",
@@ -211,12 +246,21 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
         header = request.headers.get("Authorization", "")
         scheme, _, supplied = header.partition(" ")
         if scheme.lower() != "bearer" or not supplied or \
-                not hmac.compare_digest(supplied, auth_token):
-            _LOGGER.warning("event=gateway_auth_failure remote=%s", request.remote)
+                not hmac.compare_digest(supplied, expected_token):
+            _LOGGER.warning("event=%s remote=%s", event, request.remote)
             return failure_response(
                 request_id=None, category="authentication_error",
                 message="Gateway authentication required or invalid")
         return None
+
+    def check_client_and_auth(request):
+        return check_client_and_token(request, auth_token,
+                                      event="gateway_auth_failure")
+
+    def check_command_client_and_auth(request):
+        return check_client_and_token(
+            request, resolved_command_token or "",
+            event="gateway_command_auth_failure")
 
     def build_envelope(request_payload: dict, result: dict) -> dict:
         request_id = request_payload["request_id"]
@@ -254,6 +298,370 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             category=result.get("error_category", "gateway_internal_error"),
             message=result.get("error_message", "Gateway communication failure"),
             **extra)
+
+    async def read_json_body(request):
+        content_length = request.headers.get("Content-Length")
+        if content_length is not None:
+            try:
+                declared = int(content_length)
+            except ValueError:
+                return None, failure_response(
+                    request_id=None, category="invalid_request",
+                    message="Invalid Content-Length")
+            if declared > config.server.max_request_bytes:
+                return None, failure_response(
+                    request_id=None, category="payload_too_large",
+                    message="Request body exceeds configured maximum")
+        try:
+            raw_body = await request.read()
+        except web.HTTPRequestEntityTooLarge:
+            return None, failure_response(
+                request_id=None, category="payload_too_large",
+                message="Request body exceeds configured maximum")
+        if len(raw_body) > config.server.max_request_bytes:
+            return None, failure_response(
+                request_id=None, category="payload_too_large",
+                message="Request body exceeds configured maximum")
+        try:
+            return json.loads(raw_body.decode("utf-8")), None
+        except (UnicodeDecodeError, ValueError):
+            return None, failure_response(
+                request_id=None, category="invalid_json",
+                message="Request body must be valid UTF-8 JSON")
+
+    def command_identity_failure(request_payload, parsed):
+        if command_config is None:
+            return ("command_not_configured",
+                    "Gateway command endpoint is not configured")
+        checks = (
+            ("device_id", command_config.device_id, "device_not_allowed",
+             "Device identity is not authorized for the physical command"),
+            ("firmware", command_config.firmware, "firmware_not_allowed",
+             "Firmware identity is not authorized for the physical command"),
+            ("protocol_version", command_config.protocol_version,
+             "protocol_not_allowed", "Protocol version is not authorized"),
+            ("channel", command_config.channel, "channel_not_allowed",
+             "Channel is not authorized for the physical command"),
+            ("slave_id", command_config.slave_id, "slave_not_allowed",
+             "Slave is not authorized for the physical command"),
+            ("register_address", command_config.rule.register_address,
+             "register_not_allowed", "Register is outside the exact command allowlist"),
+            ("quantity", command_config.rule.width, "register_not_allowed",
+             "Register width is outside the exact command allowlist"),
+        )
+        for key, expected, category, message in checks:
+            if parsed.get(key) != expected:
+                return category, message
+        return None
+
+    def build_command_envelope(request_payload, result, operation: str) -> dict:
+        request_id = request_payload["request_id"]
+        timing = result.get("timing") if isinstance(result.get("timing"), dict) else {}
+        common = {
+            "operation": operation,
+            "device_id": request_payload["device_id"],
+            "firmware": request_payload["firmware"],
+            "protocol_version": request_payload["protocol_version"],
+            "channel": request_payload["channel"],
+            "slave_id": request_payload["slave_id"],
+            "register_address": request_payload["register_address"],
+            "quantity": request_payload["quantity"],
+            "execution_classification": "physical_inverter_commissioning",
+            "timing": timing,
+            "serial_parameters": result.get("serial_parameters"),
+        }
+        if result.get("request_status") == "success":
+            envelope = {
+                "protocol": PROTOCOL_VERSION,
+                "request_id": request_id,
+                "gateway_session_id": gateway_session_id,
+                "request_status": "success",
+                "communication_outcome": "success",
+                **common,
+            }
+            if operation == "readback":
+                envelope.update({
+                    "raw_words": list(result.get("raw_words") or []),
+                    "serial_transmission": True,
+                    "physical_transmission": False,
+                })
+            else:
+                envelope.update({
+                    "function_code": result.get("function_code", 16),
+                    "words": list(result.get("words") or []),
+                    "outcome": result.get("outcome"),
+                    "outcome_unknown": bool(result.get("outcome_unknown")),
+                    "write_acknowledged": bool(result.get("write_acknowledged")),
+                    "applied": bool(result.get("applied")),
+                    "raw_request_hex": result.get("raw_request_hex"),
+                    "raw_response_hex": result.get("raw_response_hex"),
+                    "readback_address": result.get("readback_address"),
+                    "readback_quantity": result.get("readback_quantity"),
+                    "readback_raw_words": list(result.get("readback_raw_words") or []),
+                    "readback_match": bool(result.get("readback_match")),
+                    "serial_transmission": bool(result.get("serial_transmission")),
+                    "physical_transmission": bool(result.get("physical_transmission")),
+                })
+            return envelope
+        extra = {
+            **common,
+            "outcome": result.get("outcome", "not_transmitted"),
+            "outcome_unknown": bool(result.get("outcome_unknown")),
+            "write_acknowledged": bool(result.get("write_acknowledged")),
+            "serial_transmission": bool(result.get("serial_transmission")),
+            "physical_transmission": bool(result.get("physical_transmission")),
+            "quarantined": bool(result.get("quarantined")),
+        }
+        for key in ("raw_request_hex", "raw_response_hex", "raw_bytes_hex",
+                    "modbus_exception_code", "recovery_remaining_ms"):
+            if key in result and result[key] is not None:
+                extra[key] = result[key]
+        if operation == "write":
+            extra["words"] = request_payload.get("words")
+            extra["function_code"] = request_payload.get("function_code")
+        return failure_envelope(
+            request_id=request_id, gateway_session_id=gateway_session_id,
+            category=result.get("error_category", "gateway_internal_error"),
+            message=result.get("error_message", "Gateway command failure"),
+            **extra)
+
+    async def execute_command(request_payload: dict, operation: str,
+                              registry: RequestRegistry):
+        key = request_payload["request_id"]
+        try:
+            loop = asyncio.get_running_loop()
+            try:
+                if operation == "readback":
+                    result = await loop.run_in_executor(
+                        executor, lambda: manager.execute_command_readback(
+                            channel_id=request_payload["channel"],
+                            slave_id=request_payload["slave_id"],
+                            register_address=request_payload["register_address"],
+                            quantity=request_payload["quantity"]))
+                else:
+                    result = await loop.run_in_executor(
+                        executor, lambda: manager.execute_command_write(
+                            channel_id=request_payload["channel"],
+                            slave_id=request_payload["slave_id"],
+                            register_address=request_payload["register_address"],
+                            function_code=request_payload["function_code"],
+                            words=request_payload["words"],
+                            readback_address=command_config.rule.register_address,
+                            readback_quantity=command_config.rule.width))
+            except GatewayChannelManagerClosed:
+                envelope = failure_envelope(
+                    request_id=key, gateway_session_id=gateway_session_id,
+                    category="gateway_unavailable",
+                    message="Gateway is shutting down",
+                    physical_transmission=False, serial_transmission=False,
+                    outcome_unknown=False, write_acknowledged=False,
+                    operation=operation)
+                registry.complete(key, (envelope, 503))
+                return envelope, 503
+            except Exception as exc:
+                _LOGGER.error(
+                    "event=gateway_command_internal_error request_id=%s operation=%s "
+                    "error_class=%s", key, operation, type(exc).__name__)
+                envelope = failure_envelope(
+                    request_id=key, gateway_session_id=gateway_session_id,
+                    category="gateway_internal_error",
+                    message=f"Gateway internal error: {type(exc).__name__}",
+                    physical_transmission=False, serial_transmission=False,
+                    outcome_unknown=False, write_acknowledged=False,
+                    operation=operation)
+                registry.complete(key, (envelope, 500))
+                return envelope, 500
+            envelope = build_command_envelope(request_payload, result, operation)
+            status = _status_for_envelope(envelope)
+            registry.complete(key, (envelope, status))
+            _LOGGER.info(
+                "event=gateway_command_done request_id=%s operation=%s channel=%s "
+                "slave=%s address=%s outcome=%s category=%s "
+                "physical_transmission=%s",
+                key, operation, request_payload["channel"],
+                request_payload["slave_id"], request_payload["register_address"],
+                envelope.get("outcome", envelope.get("request_status")),
+                envelope.get("error_category"),
+                envelope.get("physical_transmission"))
+            return envelope, status
+        finally:
+            state["active_requests"] = max(0, state["active_requests"] - 1)
+
+    async def command_readback(request: web.Request):
+        if command_config is None:
+            return failure_response(
+                request_id=None, category="command_not_configured",
+                message="Gateway command endpoint is not configured")
+        denied = check_command_client_and_auth(request)
+        if denied is not None:
+            return denied
+        if manager._closed:
+            return failure_response(
+                request_id=None, category="gateway_busy",
+                message="Gateway is shutting down")
+        raw_payload, error = await read_json_body(request)
+        if error is not None:
+            return error
+        try:
+            payload = validate_command_readback_request(raw_payload)
+        except GatewayProtocolError as exc:
+            return failure_response(
+                request_id=exc.request_id, category=exc.category,
+                message=str(exc))
+        identity = command_identity_failure(payload, payload)
+        if identity is not None:
+            return failure_response(
+                request_id=payload["request_id"], category=identity[0],
+                message=identity[1])
+        if not limiter.allow(request.remote or "unknown"):
+            return failure_response(
+                request_id=payload["request_id"], category="rate_limited",
+                message="Gateway rate limit exceeded")
+        if state["active_requests"] >= config.server.max_concurrent_requests:
+            return failure_response(
+                request_id=payload["request_id"], category="gateway_busy",
+                message="Maximum concurrent gateway requests reached")
+        action, cached = command_registry.reserve(
+            payload["request_id"], command_payload_fingerprint(payload))
+        if action == "conflict":
+            return failure_response(
+                request_id=payload["request_id"], category="request_id_conflict",
+                message="request_id was already used with a different payload")
+        if action == "in_flight":
+            return failure_response(
+                request_id=payload["request_id"], category="duplicate_in_flight",
+                message="Identical request is already in flight; not executed twice",
+                status=409)
+        if action == "completed":
+            envelope, status = cached
+            duplicate = dict(envelope)
+            duplicate["duplicate_of_cached"] = True
+            return web.json_response(duplicate, status=status)
+        if action == "capacity":
+            return failure_response(
+                request_id=payload["request_id"], category="gateway_busy",
+                message="Gateway duplicate-suppression cache is full")
+        state["active_requests"] += 1
+        task = asyncio.create_task(
+            execute_command(payload, "readback", command_registry))
+        active_tasks.add(task)
+        task.add_done_callback(active_tasks.discard)
+        try:
+            envelope, status = await asyncio.wait_for(
+                asyncio.shield(task), timeout=config.server.request_timeout_s)
+            return web.json_response(envelope, status=status)
+        except asyncio.TimeoutError:
+            envelope = failure_envelope(
+                request_id=payload["request_id"],
+                gateway_session_id=gateway_session_id,
+                category="gateway_timeout",
+                message=("Gateway processing exceeded request_timeout_s; "
+                         "command outcome is uncertain and was not retried"),
+                physical_transmission=False, serial_transmission=False,
+                outcome_unknown=True, write_acknowledged=False,
+                operation="readback")
+            return web.json_response(envelope, status=504)
+
+    async def command_write(request: web.Request):
+        if command_config is None:
+            return failure_response(
+                request_id=None, category="command_not_configured",
+                message="Gateway command endpoint is not configured")
+        denied = check_command_client_and_auth(request)
+        if denied is not None:
+            return denied
+        if manager._closed:
+            return failure_response(
+                request_id=None, category="gateway_busy",
+                message="Gateway is shutting down")
+        raw_payload, error = await read_json_body(request)
+        if error is not None:
+            return error
+        try:
+            payload = validate_command_write_request(raw_payload)
+        except GatewayProtocolError as exc:
+            return failure_response(
+                request_id=exc.request_id, category=exc.category,
+                message=str(exc))
+        identity = command_identity_failure(payload, payload)
+        if identity is not None:
+            return failure_response(
+                request_id=payload["request_id"], category=identity[0],
+                message=identity[1])
+        if payload.get("function_code") != command_config.rule.function_code:
+            return failure_response(
+                request_id=payload["request_id"], category="function_not_allowed",
+                message="Only reviewed FC16 is permitted")
+        if any(word not in command_config.rule.allowed_values
+               for word in payload.get("words", [])):
+            return failure_response(
+                request_id=payload["request_id"], category="value_not_allowed",
+                message="FC16 value is outside the exact {0, 1} allowlist")
+        if not limiter.allow(request.remote or "unknown"):
+            return failure_response(
+                request_id=payload["request_id"], category="rate_limited",
+                message="Gateway rate limit exceeded")
+        if state["active_requests"] >= config.server.max_concurrent_requests:
+            return failure_response(
+                request_id=payload["request_id"], category="gateway_busy",
+                message="Maximum concurrent gateway requests reached")
+        action, cached = command_registry.reserve(
+            payload["request_id"], command_payload_fingerprint(payload))
+        if action == "conflict":
+            return failure_response(
+                request_id=payload["request_id"], category="request_id_conflict",
+                message="request_id was already used with a different payload")
+        if action == "in_flight":
+            return failure_response(
+                request_id=payload["request_id"], category="duplicate_in_flight",
+                message="Identical request is already in flight; not executed twice",
+                status=409)
+        if action == "completed":
+            envelope, status = cached
+            duplicate = dict(envelope)
+            duplicate["duplicate_of_cached"] = True
+            return web.json_response(duplicate, status=status)
+        if action == "capacity":
+            return failure_response(
+                request_id=payload["request_id"], category="gateway_busy",
+                message="Gateway duplicate-suppression cache is full")
+        if not reserve_nonce(payload["nonce"]):
+            envelope = failure_envelope(
+                request_id=payload["request_id"],
+                gateway_session_id=gateway_session_id,
+                category="replay_nonce_detected",
+                message="write nonce was already used; no command was transmitted",
+                physical_transmission=False, serial_transmission=False,
+                outcome_unknown=False, write_acknowledged=False,
+                operation="write")
+            command_registry.complete(payload["request_id"], (envelope, 409))
+            return web.json_response(envelope, status=409)
+        state["active_requests"] += 1
+        task = asyncio.create_task(
+            execute_command(payload, "write", command_registry))
+        active_tasks.add(task)
+        task.add_done_callback(active_tasks.discard)
+        try:
+            envelope, status = await asyncio.wait_for(
+                asyncio.shield(task), timeout=config.server.request_timeout_s)
+            return web.json_response(envelope, status=status)
+        except asyncio.TimeoutError:
+            envelope = failure_envelope(
+                request_id=payload["request_id"],
+                gateway_session_id=gateway_session_id,
+                category="gateway_timeout",
+                message=("Gateway processing exceeded request_timeout_s; physical "
+                         "write outcome is uncertain and was not retried"),
+                device_id=payload["device_id"], firmware=payload["firmware"],
+                protocol_version=payload["protocol_version"],
+                channel=payload["channel"], slave_id=payload["slave_id"],
+                register_address=payload["register_address"],
+                quantity=payload["quantity"], words=payload["words"],
+                function_code=payload["function_code"],
+                physical_transmission=False, serial_transmission=False,
+                outcome_unknown=True, write_acknowledged=False,
+                operation="write")
+            return web.json_response(envelope, status=504)
 
     async def execute_and_cache(request_payload: dict, channel_id: str):
         key = request_payload["request_id"]
@@ -425,6 +833,19 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             "gateway_status": "reachable",
             "channels": manager.status(),
             "registry": registry.snapshot(),
+            "command": ({
+                "configured": True,
+                "device_id": command_config.device_id,
+                "firmware": command_config.firmware,
+                "protocol_version": command_config.protocol_version,
+                "channel": command_config.channel,
+                "slave_id": command_config.slave_id,
+                "register_address": command_config.rule.register_address,
+                "width": command_config.rule.width,
+                "function_code": command_config.rule.function_code,
+                "allowed_values": list(command_config.rule.allowed_values),
+                "registry": command_registry.snapshot(),
+            } if command_config is not None else {"configured": False}),
             "note": ("Gateway health/status does not initiate physical inverter "
                      "register reads; a reachable gateway does not prove inverter "
                      "responsiveness"),
@@ -433,6 +854,9 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
 
     app.router.add_post(READ_ENDPOINT, read_holding_registers)
     app.router.add_get(STATUS_ENDPOINT, status)
+    if command_config is not None:
+        app.router.add_post(READBACK_ENDPOINT, command_readback)
+        app.router.add_post(WRITE_ENDPOINT, command_write)
 
     async def cleanup(_app):
         # Stop accepting work first, wait for bounded in-flight serial operations

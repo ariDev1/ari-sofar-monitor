@@ -181,6 +181,46 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                 "validation_status": measurement.get("validation_status"),
                 "sign_status": measurement.get("sign_status"),
             }
+        # Signed AC LOAD/EPS capability gating: when the same cycle's valid
+        # load_mask block declares an address unsupported and no measurement
+        # exists, expose it explicitly as unavailable rather than zero/missing.
+        load_mask_block = next(
+            (block for block in (snapshot.get("blocks") or [])
+             if block.get("name") == "load_mask" and
+             block.get("outcome") == "success" and
+             isinstance(block.get("raw_words"), list) and
+             len(block.get("raw_words")) == 4), None)
+        if load_mask_block is not None:
+            words = tuple(load_mask_block["raw_words"])
+            try:
+                usable_mask = mask_self_bits_set(words, 0x0500)
+            except ValueError:
+                usable_mask = False
+            if usable_mask:
+                for source_name, address in (
+                        ("load_active_power_total", 0x0504),
+                        ("load_active_power_l1", 0x050C),
+                        ("load_active_power_l2", 0x0514),
+                        ("load_active_power_l3", 0x051C)):
+                    if source_name in channels:
+                        continue
+                    try:
+                        supported = mask_supports(words, 0x0500, address)
+                    except ValueError:
+                        supported = True  # unknown range remains missing
+                    if not supported:
+                        channels[source_name] = {
+                            "value": None, "unit": "W",
+                            "observed_at": load_mask_block.get("response_received_at"),
+                            "cycle_id": cycle.get("cycle_id"),
+                            "block_id": load_mask_block.get("block_id"),
+                            "quality": "unsupported",
+                            "capability_status": "unsupported",
+                            "source": "production_load_capability_mask",
+                            "raw_address": address,
+                            "raw_words": None,
+                            "semantic_status": "provisional",
+                        }
         # Independent latest-success DC bus / state evidence keeps its own
         # timestamp; stale evidence is not relabelled as same-cycle data.
         for source_name, key in (("dc_bus_voltage", "bus"),

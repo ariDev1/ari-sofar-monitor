@@ -90,6 +90,10 @@ CATEGORY_BY_MEASUREMENT: dict[str, str] = {
     "l3_active_power_w": "fast_electrical",
     "pv_power_w": "fast_electrical",
     "load_power_w": "fast_electrical",
+    "load_active_power_total_w": "fast_electrical",
+    "load_l1_active_power_w": "fast_electrical",
+    "load_l2_active_power_w": "fast_electrical",
+    "load_l3_active_power_w": "fast_electrical",
 }
 
 STATIC_IDENTITY_FIELDS = frozenset({

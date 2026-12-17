@@ -15,6 +15,7 @@ import time
 import uuid
 
 from .acquisition_control import AcquisitionPaused
+from .auxiliary import mask_self_bits_set, mask_supports
 from .decoder import DECODER_VERSION, decode_block
 from .devices import (active_communication_interface,
                       configured_interfaces, device_has_active_interface)
@@ -34,6 +35,17 @@ _LOGGER = logging.getLogger("ari_sofar.acquisition")
 # the request count and 1 s schedule unchanged while preserving the mask words.
 BLOCKS = (("ac", 0x0480, 62), ("pv", 0x0584, 6), ("battery", 0x0604, 6))
 STATE_BLOCK = ("state", 0x0404, 1)
+# Reviewed signed AC LOAD/EPS active-power extension (catalogue v06 only).
+# The capability mask is requested first; each load address is requested only
+# when the valid mask declares that exact address supported. Missing mask or
+# clear self-bits means capability unknown, never "nothing supported".
+LOAD_MASK_BLOCK = ("load_mask", 0x0500, 4)
+LOAD_REGISTERS = (
+    ("load_active_power_total", 0x0504, "load_total"),
+    ("load_active_power_l1", 0x050C, "load_l1"),
+    ("load_active_power_l2", 0x0514, "load_l2"),
+    ("load_active_power_l3", 0x051C, "load_l3"),
+)
 _channel_locks_guard = threading.Lock()
 _channel_locks: dict[tuple, threading.Lock] = {}
 LOCK_TIMEOUT = 5.0
@@ -43,9 +55,29 @@ class ChannelLockError(RuntimeError):
     """Local channel-lock failure; never report it as device communication."""
 
 
+def _load_registers_for_catalogue(catalogue):
+    """Return reviewed LOAD blocks only when the catalogue defines all four."""
+    definitions = {definition.id: definition for definition in catalogue.definitions}
+    for definition_id, address, _block_name in LOAD_REGISTERS:
+        definition = definitions.get(definition_id)
+        if (definition is None or definition.address != address or
+                definition.count != 1 or definition.data_type != "I16" or
+                definition.function_code != 3):
+            return ()
+    return LOAD_REGISTERS
+
+
 def acquisition_plan(catalogue):
     """The reviewed request plan for a catalogue identity; no dynamic scan."""
-    return BLOCKS + (STATE_BLOCK,) if catalogue.id == "sofar_hyd_g3_v03" else BLOCKS
+    plan = BLOCKS
+    if catalogue.id == "sofar_hyd_g3_v03":
+        plan = plan + (STATE_BLOCK,)
+    load_registers = _load_registers_for_catalogue(catalogue)
+    if load_registers:
+        plan = plan + (LOAD_MASK_BLOCK,) + tuple(
+            (block_name, address, 1)
+            for _definition_id, address, block_name in load_registers)
+    return plan
 
 
 def next_electrical_deadline(deadline, poll_interval):
@@ -204,7 +236,10 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
 
     if optional_schedulers is None and state_scheduler is not None:
         optional_schedulers = [state_scheduler]
-    plan = acquisition_plan(catalogue) if optional_schedulers is None else BLOCKS
+    if optional_schedulers is None:
+        plan = BLOCKS + ((STATE_BLOCK,) if catalogue.id == "sofar_hyd_g3_v03" else ())
+    else:
+        plan = BLOCKS
 
     def persist_cycle_and_raw(entries):
         with store.transaction():
@@ -297,6 +332,45 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
             if communication.error_category == "connection_lost":
                 connection_lost = True
                 break
+        # Signed AC LOAD/EPS extension: mask first, exact per-address gating.
+        # This never changes the essential AC/PV/battery request sequence.
+        load_registers = _load_registers_for_catalogue(catalogue)
+        if load_registers and not connection_lost and not pause_observed and \
+                not (control is not None and not control.requested):
+            mask_block = _read_block(device, transport, *LOAD_MASK_BLOCK)
+            if mask_block is None:
+                pause_observed = True
+            else:
+                pending.append({"block": mask_block})
+                if mask_block.error_category == "connection_lost":
+                    connection_lost = True
+                elif (mask_block.outcome == "success" and
+                      mask_block.raw is not None and len(mask_block.raw) == 4):
+                    words = tuple(mask_block.raw)
+                    try:
+                        usable_mask = mask_self_bits_set(words, 0x0500)
+                    except ValueError:
+                        usable_mask = False
+                    if usable_mask:
+                        for _definition_id, address, block_name in load_registers:
+                            if control is not None and not control.requested:
+                                pause_observed = True
+                                break
+                            try:
+                                supported = mask_supports(words, 0x0500, address)
+                            except ValueError:
+                                supported = False
+                            if not supported:
+                                continue
+                            communication = _read_block(
+                                device, transport, block_name, address, 1)
+                            if communication is None:
+                                pause_observed = True
+                                break
+                            pending.append({"block": communication})
+                            if communication.error_category == "connection_lost":
+                                connection_lost = True
+                                break
     except ChannelLockError:
         # Preserve any raw blocks already read, then record coordination_failure.
         try:

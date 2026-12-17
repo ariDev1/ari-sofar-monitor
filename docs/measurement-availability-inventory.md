@@ -15,6 +15,7 @@ qualified or calculation-eligible by itself.
 | Operating state `0x0404/1` | `inverter_operating_state` | Live, provisional | Code 2 documented grid-connected; other codes numeric; no transition instant inferred |
 | Internal DC bus `0x06CC/1` | `dc_bus_voltage` in `sofar_hyd_g3_v05` | **Active**, read-verified | Capability bit `0x06C0` bit 12 set on both installations; adaptive acquisition activated after integrated acceptance; main workspace now shows the latest successful observation independently of the latest electrical cycle; physical semantics still provisional and not calculation-eligible |
 | Internal mask `0x06C0/4` | raw capability words | Read-verified | Mask `[0,504,1,65535]` observed on both; raw block preserved; not a normal measurement |
+| AC LOAD/EPS `0x0500/4` mask + `0x0504/1`, `0x050C/1`, `0x0514/1`, `0x051C/1` | `load_active_power_total` / `load_active_power_l1` / `load_active_power_l2` / `load_active_power_l3` in `sofar_hyd_g3_v06` | **Active**, mask-gated read-verified | Signed I16 ×0.01 kW (10 W/LSB) consumption-positive / feedback-negative; raw mask/words preserved; unsupported values explicit unavailable; normalized fields `load_active_power_*_w`; physical sign validation provisional |
 
 The v0.5.0 activation corrected the earlier inventory statement that the internal
 DC bus was inactive. DC-bus words and provenance are now stored under
@@ -91,3 +92,9 @@ physically validated or calculation-eligible. The state code is
 accessible/provisional and used only as a same-cycle classification, not as a
 qualified electrical value. CHINT observations are decodable from synthetic
 fixtures only; they are not physically validated or calculation-eligible.
+
+
+The v0.6.0 activation adds signed AC LOAD/EPS measurements under
+`sofar_hyd_g3_v06/0.6.0`, gated by the reviewed `0x0500/4` mask; unsupported
+values remain unavailable and the earlier reported system-load register
+`0x04AF` remains separately labelled `load_power_w`.

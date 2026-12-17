@@ -1,0 +1,589 @@
+"""Synthetic/offline tests for the exact restricted 0x1038 physical command."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import uuid
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from ari_sofar.acquisition import acquire_cycle
+from ari_sofar.catalogue import load_catalogue
+from ari_sofar.control.audit import ControlAuditStore
+from ari_sofar.devices import Settings, get_device, load_settings
+from ari_sofar.ems.config import EmsConfig, EmsDeviceConfig, EmsLimits
+from ari_sofar.gateway.config import GatewayConfigurationError, load_gateway_config
+from ari_sofar.gateway.protocol import (
+    PROTOCOL_VERSION, READBACK_ENDPOINT, READ_ENDPOINT, WRITE_ENDPOINT,
+)
+from ari_sofar.gateway.server import create_gateway_app
+from ari_sofar.storage import Store
+from ari_sofar.transport.modbus_rtu import crc16_modbus, reset_channel_timing_for_tests
+from ari_sofar.web.application import create_app
+from ari_sofar.web.keys import RUNTIME
+
+from test_ems_runtime import SyntheticBlockTransport
+from test_interactive_control import _add_aux, _seed_control_evidence
+from test_modbus_rtu import FakeSerial
+from test_load_acquisition import mask_words
+
+ROOT = Path(__file__).parents[1]
+V06 = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
+
+
+def _token(path: Path, value: str) -> Path:
+    path.write_text(value + "\n")
+    path.chmod(0o600)
+    return path
+
+
+def _gateway_config_files(tmp_path, *, register_address=0x1038,
+                          allowed_values=(0, 1), function_code=16,
+                          same_token=False):
+    read_token = _token(tmp_path / "read.token", "read-token")
+    command_token = read_token if same_token else _token(
+        tmp_path / "command.token", "write-token")
+    serial_path = "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0"
+    config = tmp_path / "gateway.toml"
+    values = ", ".join(str(v) for v in allowed_values)
+    config.write_text(f'''
+[server]
+bind_address = "127.0.0.1"
+port = 8080
+protocol = "{PROTOCOL_VERSION}"
+token_file = "{read_token}"
+allowed_clients = ["127.0.0.1/32", "::1/128"]
+request_timeout_s = 4.0
+
+[channels.inverter_1]
+serial_path = "{serial_path}"
+slave_id = 1
+serial_timeout_s = 0.2
+serial_min_gap_ms = 20.0
+recovery_window_s = 0.1
+
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x0404
+quantity = 1
+
+[command]
+token_file = "{command_token}"
+channel = "inverter_1"
+slave_id = 1
+device_id = "inverter_home"
+firmware = "V120005"
+protocol_version = "01.36"
+expected_serial_path = "{serial_path}"
+register_address = {register_address}
+width = 1
+function_code = {function_code}
+allowed_values = [{values}]
+''')
+    return config, read_token, command_token, serial_path
+
+
+class CommandSerial(FakeSerial):
+    def __init__(self, *, register_value=1, **kwargs):
+        super().__init__(**kwargs)
+        self.registers = {0x1038: register_value}
+        self.requests = []
+
+    def write(self, data):
+        request = bytes(data)
+        self.writes.append(request)
+        self.requests.append(request)
+        if self.write_error is not None:
+            raise self.write_error
+        if request[1] == 0x03:
+            address = int.from_bytes(request[2:4], "big")
+            quantity = int.from_bytes(request[4:6], "big")
+            words = [self.registers.get(address + i, 0) for i in range(quantity)]
+            body = bytes((request[0], 3, quantity * 2)) + b"".join(
+                word.to_bytes(2, "big") for word in words)
+            self.rx.extend(body + crc16_modbus(body).to_bytes(2, "little"))
+        elif request[1] == 0x10:
+            address = int.from_bytes(request[2:4], "big")
+            quantity = int.from_bytes(request[4:6], "big")
+            byte_count = request[6]
+            words = [int.from_bytes(request[7 + 2 * i:9 + 2 * i], "big")
+                     for i in range(quantity)]
+            assert byte_count == quantity * 2
+            for index, word in enumerate(words):
+                self.registers[address + index] = word
+            body = bytes((request[0], 0x10)) + request[2:6]
+            self.rx.extend(body + crc16_modbus(body).to_bytes(2, "little"))
+        else:
+            raise AssertionError(f"unexpected function code {request[1]:#x}")
+        return len(data)
+
+
+class CommandSerialFactory:
+    def __init__(self, serial):
+        self.serial = serial
+        self.instances = []
+
+    def __call__(self, **kwargs):
+        self.serial.kwargs.update(kwargs)
+        self.instances.append(self.serial)
+        return self.serial
+
+
+@pytest.fixture(autouse=True)
+def _reset_timing():
+    reset_channel_timing_for_tests()
+    yield
+    reset_channel_timing_for_tests()
+
+
+def test_gateway_command_config_is_exact_and_distinct_token(tmp_path):
+    config_path, read_token, command_token, serial = _gateway_config_files(tmp_path)
+    config = load_gateway_config(config_path)
+    assert config.command is not None
+    assert config.command.rule.register_address == 0x1038
+    assert config.command.rule.allowed_values == (0, 1)
+    assert Path(config.command.token_file) == command_token
+    for overrides, expected in (
+            ({"register_address": 0x1039}, "0x1038"),
+            ({"allowed_values": (0, 1, 2)}, "allowed_values"),
+            ({"allowed_values": (1,)}, "allowed_values"),
+            ({"function_code": 6}, "FC16"),
+            ({"same_token": True}, "separate")):
+        bad_dir = tmp_path / uuid.uuid4().hex
+        bad_dir.mkdir()
+        bad, _, _, _ = _gateway_config_files(bad_dir, **overrides)
+        with pytest.raises(GatewayConfigurationError):
+            load_gateway_config(bad)
+
+
+def _http(port, method, path, *, token, body=None):
+    import http.client
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    headers = {"Accept": "application/json"}
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    try:
+        connection.request(method, path, body=data, headers=headers)
+        response = connection.getresponse()
+        raw = response.read()
+        return response.status, json.loads(raw.decode())
+    finally:
+        connection.close()
+
+
+def test_gateway_command_endpoints_enforce_token_allowlist_replay_and_readback(tmp_path):
+    config_path, read_token_path, command_token_path, serial_path = \
+        _gateway_config_files(tmp_path)
+    config = load_gateway_config(config_path)
+    fake_serial = CommandSerial(register_value=1)
+    factory = CommandSerialFactory(fake_serial)
+    app = create_gateway_app(
+        config, token="read-token", command_token="write-token",
+        serial_factories={"inverter_1": factory})
+    loop = asyncio.new_event_loop()
+    ready = {}
+    import threading
+
+    def run():
+        asyncio.set_event_loop(loop)
+
+        async def start():
+            runner = TestServer(app)
+            await runner.start_server()
+            ready["port"] = runner.port
+            ready["runner"] = runner
+        loop.run_until_complete(start())
+        loop.run_forever()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if "port" in ready:
+            break
+        import time
+        time.sleep(0.02)
+    port = ready["port"]
+    base = {
+        "protocol": PROTOCOL_VERSION, "device_id": "inverter_home",
+        "firmware": "V120005", "protocol_version": "01.36",
+        "channel": "inverter_1", "slave_id": 1,
+        "register_address": 0x1038, "quantity": 1,
+    }
+    try:
+        # Read token cannot authorize command readback or write.
+        status, envelope = _http(port, "POST", READBACK_ENDPOINT, token="read-token",
+                                 body={**base, "request_id": "rb-bad"})
+        assert status == 401 and envelope["error_category"] == "authentication_error"
+        write_payload = {**base, "request_id": "w-1", "nonce": "n-1",
+                         "function_code": 16, "words": [0]}
+        status, envelope = _http(port, "POST", WRITE_ENDPOINT, token="read-token",
+                                 body=write_payload)
+        assert status == 401
+        assert fake_serial.writes == []
+
+        # Command token authorizes exact readback.
+        status, envelope = _http(port, "POST", READBACK_ENDPOINT,
+                                 token="write-token",
+                                 body={**base, "request_id": "rb-1"})
+        assert status == 200 and envelope["request_status"] == "success"
+        assert envelope["raw_words"] == [1]
+        assert envelope["physical_transmission"] is False
+
+        # Wrong value/address/device/firmware/channel/slave/function rejected.
+        for change, expected in (
+                ({"words": [2]}, "value_not_allowed"),
+                ({"register_address": 0x1039}, "register_not_allowed"),
+                ({"device_id": "inverter_lab"}, "device_not_allowed"),
+                ({"firmware": "V112351"}, "firmware_not_allowed"),
+                ({"channel": "inverter_2"}, "channel_not_allowed"),
+                ({"slave_id": 2}, "slave_not_allowed"),
+                ({"function_code": 6}, "invalid_request")):
+            candidate = {**write_payload, "request_id": f"bad-{expected}",
+                         "nonce": f"bad-n-{expected}", **change}
+            status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                     token="write-token", body=candidate)
+            assert envelope["request_status"] == "failure", (change, envelope)
+            assert envelope["error_category"] == expected, (change, envelope)
+        assert len(fake_serial.writes) == 1  # only the readback FC03 above
+
+        # Exact FC16 write 1 -> 0 and immediate FC03 readback 0.
+        status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                 token="write-token", body=write_payload)
+        assert status == 200 and envelope["request_status"] == "success"
+        assert envelope["physical_transmission"] is True
+        assert envelope["write_acknowledged"] is True
+        assert envelope["words"] == [0]
+        assert envelope["readback_raw_words"] == [0]
+        assert envelope["readback_match"] is True
+        assert envelope["function_code"] == 16
+        assert envelope["raw_request_hex"].startswith("01 10 10 38 00 01 02 00 00")
+        assert fake_serial.registers[0x1038] == 0
+        writes_after = len(fake_serial.writes)
+        # FC16 request + immediate FC03 readback; no retry.
+        assert writes_after == 3  # one readback + write + readback
+
+        # Duplicate request_id returns cached result, no serial retransmission.
+        status, duplicate = _http(port, "POST", WRITE_ENDPOINT,
+                                  token="write-token", body=write_payload)
+        assert status == 200 and duplicate.get("duplicate_of_cached") is True
+        assert len(fake_serial.writes) == writes_after
+        # Reused nonce with new request_id rejected before serial.
+        status, replay = _http(port, "POST", WRITE_ENDPOINT, token="write-token",
+                               body={**write_payload, "request_id": "w-2"})
+        assert status == 409 and replay["error_category"] == "replay_nonce_detected"
+        assert replay["physical_transmission"] is False
+        assert len(fake_serial.writes) == writes_after
+
+        # Read endpoint still requires read token; command token rejected there.
+        status, _ = _http(port, "POST", READ_ENDPOINT, token="write-token",
+                          body={"protocol": PROTOCOL_VERSION, "request_id": "r-1",
+                                "channel": "inverter_1", "slave_id": 1,
+                                "register_address": 0x0404, "quantity": 1})
+        assert status == 401
+        status, envelope = _http(port, "POST", READ_ENDPOINT, token="read-token",
+                                 body={"protocol": PROTOCOL_VERSION, "request_id": "r-2",
+                                       "channel": "inverter_1", "slave_id": 1,
+                                       "register_address": 0x0404, "quantity": 1})
+        assert status == 200 and envelope["request_status"] == "success"
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.run_until_complete(ready["runner"].close())
+        loop.close()
+
+
+# ---- Viewer apply/restore through injected restricted client ---------------
+
+class LoadSyntheticTransport(SyntheticBlockTransport):
+    def read_holding_registers(self, address, count):
+        if address == 0x0500:
+            return list(mask_words(0x0500, [0x0500, 0x0501, 0x0502, 0x0503,
+                                             0x0504, 0x050C, 0x0514, 0x051C]))
+        if address in (0x0504, 0x050C, 0x0514, 0x051C):
+            return [{0x0504: 7, 0x050C: 3, 0x0514: 0, 0x051C: -4}[address] & 0xFFFF]
+        if address == 0x06C0:
+            return [0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF]
+        if address == 0x06CC:
+            return [6743]
+        if address == 0x0404:
+            return [2]
+        return super().read_holding_registers(address, count)
+
+
+def _make_physical_service(tmp_path):
+    home = get_device(load_settings(ROOT / "config.example.toml"), "inverter_home")
+    home = replace(home, id="inverter_home", name="ARI synthetic",
+                   model="HYD 10KTL-3PH", firmware="V120005",
+                   address="127.0.0.1", port=18080, use_tls=False,
+                   gateway_channel="inverter_1", slave_id=1,
+                   token_file=str(tmp_path / "read.token"),
+                   catalogue="sofar_hyd_g3_v06",
+                   state_policy="adaptive", dc_bus_policy="adaptive",
+                   diagnostics_policy="disabled")
+    lab = replace(home, id="inverter_lab", name="Labor synthetic",
+                  firmware="V112351", address="192.0.2.10", port=8899,
+                  token_file=None)
+    _token(tmp_path / "read.token", "read-token")
+    _token(tmp_path / "command.token", "write-token")
+    production = tmp_path / "production.sqlite"
+    now = datetime.now(timezone.utc)
+    store = Store(production)
+    try:
+        # ess ARI/lab cycles with signed LOAD measurements for ARI.
+        from ari_sofar.acquisition import run_worker
+        run_worker(home, lambda _device: LoadSyntheticTransport(), V06, store,
+                   cycles=1)
+        cycle_id = store.db.execute(
+            "SELECT cycle_id FROM cycles WHERE device_id=? ORDER BY started_at DESC LIMIT 1",
+            (home.id,)).fetchone()[0]
+        with store.db:
+            at = (now - timedelta(seconds=2)).isoformat()
+            store.db.execute("UPDATE cycles SET started_at=?,completed_at=? WHERE cycle_id=?",
+                             (at, at, cycle_id))
+            store.db.execute("UPDATE blocks SET request_started_at=?,response_received_at=? "
+                             "WHERE cycle_id=?", (at, at, cycle_id))
+            store.db.execute("UPDATE measurements SET request_started_at=?,"
+                             "response_received_at=? WHERE cycle_id=?", (at, at, cycle_id))
+        # A synthetic lab cycle (not controllable).
+        acquire_cycle(lab, SyntheticBlockTransport(), V06, store)
+        _seed_control_evidence(production, home, now - timedelta(seconds=1))
+        _seed_control_evidence(production, lab,
+                               now - timedelta(seconds=1, milliseconds=1))
+        _add_aux(store, home.id, now - timedelta(seconds=1),
+                 "diagnostics_fault_status", [
+                     ("fault_words_1_18_0405", 0x0405, 12, (0,) * 12,
+                      {"faults": {"active": [], "unknown_active": [],
+                                  "read_word_count": 12}}, "success"),
+                     ("fault_words_19_30", 0x0432, 12, (0,) * 12,
+                      {"faults": {"active": [], "unknown_active": [],
+                                  "read_word_count": 12}}, "success"),
+                 ])
+        _add_aux(store, home.id, now - timedelta(seconds=1),
+                 "diagnostics_bms", [
+                     ("bms_realtime", 0x900E, 8, (0,) * 8,
+                      {"fields": {
+                          "bms_protection_0": {"raw_words": [0], "value": 0},
+                          "bms_protection_1": {"raw_words": [0], "value": 0}}},
+                      "success"),
+                     ("bms_alarms", 0x9016, 2, (0x1000, 0),
+                      {"fields": {"bms_alarms": {"raw_words": [4096, 0],
+                                                  "value": 268435456}}},
+                      "success"),
+                 ])
+    finally:
+        store.close()
+    config = EmsConfig(
+        enabled=True, mode="shadow", decision_interval_s=1.0,
+        database=str(tmp_path / "ems.sqlite"), retention_hours=24,
+        limits=EmsLimits(max_charge_w=500, max_discharge_w=500,
+                         max_grid_import_w=500, max_grid_export_w=500,
+                         soc_min_pct=10, soc_max_pct=95,
+                         battery_min_temperature_c=0,
+                         battery_max_temperature_c=45),
+        devices={d.id: EmsDeviceConfig(d.id, True, ("observe_autonomous",))
+                 for d in (home, lab)},
+        strategies={"observe_autonomous": {}})
+    settings = Settings(str(production),
+                        str(ROOT / "registers/sofar_hyd_g3.toml"), (home, lab))
+    app = create_app(settings, {home.id: V06, lab.id: V06},
+                     str(production), start_workers=False, ems_config=config)
+    return app, home, lab, production
+
+
+def _write_authorization(tmp_path):
+    path = tmp_path / "physical-authorization.json"
+    now = datetime.now(timezone.utc)
+    authorization = {
+        "authorization_id": "test-auth-1",
+        "operator": "test-operator",
+        "experiment_id": "unbalanced-support-commissioning",
+        "device_id": "inverter_home",
+        "firmware": "V120005",
+        "protocol_version": "01.36",
+        "gateway_channel": "inverter_1",
+        "gateway_address": "127.0.0.1",
+        "gateway_port": 18080,
+        "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+        "command_token_file": str(tmp_path / "command.token"),
+        "issued_at": (now - timedelta(seconds=5)).isoformat(),
+        "expires_at": (now + timedelta(minutes=5)).isoformat(),
+        "max_commands": 4,
+        "max_session_duration_s": 120,
+        "operator_on_site": True,
+        "independent_shutdown_ready": True,
+        "explicit_write_authorization": True,
+        "allowed_register_address": 0x1038,
+        "allowed_values": [0, 1],
+        "function_code": 16,
+    }
+    path.write_text(json.dumps(authorization))
+    path.chmod(0o600)
+    return path
+
+
+class FakePhysicalClient:
+    def __init__(self, value=1):
+        self.value = value
+        self.writes = []
+        self.readbacks = 0
+
+    def readback(self, **kwargs):
+        self.readbacks += 1
+        return {
+            "request_status": "success", "operation": "readback",
+            "raw_words": [self.value], "physical_transmission": False,
+        }
+
+    def write(self, value, *, nonce=None, request_id=None):
+        assert value in (0, 1)
+        self.writes.append(value)
+        self.value = value
+        return {
+            "request_status": "success", "operation": "write",
+            "request_id": request_id, "gateway_session_id": "fake",
+            "device_id": "inverter_home", "firmware": "V120005",
+            "protocol_version": "01.36", "channel": "inverter_1",
+            "slave_id": 1, "register_address": 0x1038, "quantity": 1,
+            "function_code": 16, "words": [value],
+            "write_acknowledged": True, "applied": True,
+            "physical_transmission": True, "serial_transmission": True,
+            "readback_address": 0x1038, "readback_quantity": 1,
+            "readback_raw_words": [value], "readback_match": True,
+            "outcome": "write_acknowledged_readback_verified",
+            "outcome_unknown": False,
+        }
+
+
+def test_viewer_apply_and_restore_execute_only_exact_authorized_0x1038(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    auth_path = _write_authorization(tmp_path)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakePhysicalClient(value=1)
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["physical_write_authorized"] is True
+            assert state["physical_command"]["authorized"] is True
+            assert state["physical_command"]["authorization_error"] is None
+            assert state["physical_command"]["allowed_command"][
+                "register_address"] == 0x1038
+
+            # Other target remains forbidden.
+            lab_state = await (await client.get(
+                f"/api/v1/ems/devices/{lab.id}/control")).json()
+            assert lab_state["control_allowed"] is False
+            assert lab_state["physical_write_authorized"] is False
+
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "synthetic"})).json()
+            assert session["request_status"] == "success"
+            audit_id = session["session"]["audit_session_id"]
+
+            # Changing another parameter with 0x1038 must refuse transmission.
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"unbalanced_support": 0, "gdes_w": 10}})).json()
+            assert proposed["request_status"] == "success"
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/review",
+                              json={})
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert refused["request_status"] == "failure"
+            assert refused["executed"] is False
+            assert refused["physical_transmission"] is False
+            assert "only_unbalanced_support_change_permitted" in {
+                b["code"] for b in refused["blockers"]}
+            assert fake_client.writes == []
+
+            # Exact 0x1038 change is authorized and executed with readback/audit.
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"gdes_w": 0}})).json()
+            assert proposed["request_status"] == "success"
+            review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert review["request_status"] == "success"
+            apply = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert apply["request_status"] == "success", apply
+            assert apply["status"] == "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED"
+            assert apply["executed"] is True and apply["physical_transmission"] is True
+            assert apply["readback"]["value"] == 0 and apply["readback"]["match"] is True
+            assert fake_client.writes == [0]
+            assert "load_active_power_total_w" in apply["electrical_before"]["normalized"]
+            assert "load_active_power_total_w" in apply["electrical_after"]["normalized"]
+            assert apply["electrical_after"]["normalized"]["load_active_power_total_w"][
+                "value"] == 70.0
+
+            restore = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore", json={})).json()
+            assert restore["request_status"] == "success", restore
+            assert restore["status"] == (
+                "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED")
+            assert restore["executed"] is True and restore["physical_transmission"] is True
+            assert restore["readback"]["value"] == 1
+            assert fake_client.writes == [0, 1]
+
+            events = await (await client.get(
+                f"/api/v1/devices/{home.id}/control-events")).json()
+            assert any(e["physical_transmission"] is True for e in events["events"])
+            audit = ControlAuditStore(tmp_path / "ari-sofar-control-audit.sqlite")
+            try:
+                assert audit.verify_chain(audit_id) is True
+                physical_commands = audit.physical_commands(audit_id)
+                assert [item["readback"]["value"] for item in physical_commands] == [0, 1]
+                assert all(item["physical_transmission"] is True
+                           for item in physical_commands)
+                assert audit.physical_events(audit_id)
+                assert all(event["payload"].get("execution_classification") ==
+                           "physical_inverter_commissioning"
+                           for event in audit.physical_events(audit_id))
+            finally:
+                audit.close()
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_viewer_without_authorization_remains_refused(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    manager = app[RUNTIME].interactive_control
+    manager.physical_authorization_path = tmp_path / "missing-auth.json"
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["physical_write_authorized"] is False
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session", json={})).json()
+            assert session["request_status"] == "success"
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/propose",
+                              json={"values": {"unbalanced_support": 0}})
+            apply = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert apply["request_status"] == "failure"
+            assert apply["physical_transmission"] is False
+            assert apply["executed"] is False
+        finally:
+            await client.close()
+    asyncio.run(run())

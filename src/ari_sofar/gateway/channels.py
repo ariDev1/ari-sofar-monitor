@@ -9,7 +9,8 @@ from __future__ import annotations
 import threading
 import time
 
-from ..transport.errors import TransportCancelledError, TransportError
+from ..transport.errors import (TransportCancelledError,
+                                TransportModbusExceptionError, TransportError)
 from ..transport.modbus_rtu import ModbusRtuTransport, RECOVERY_WINDOW_S
 from ..transport.errors import classify_transport_exception
 from .config import GatewayChannelConfig
@@ -22,10 +23,11 @@ class GatewayChannelManagerClosed(RuntimeError):
 class GatewayChannel:
     def __init__(self, config: GatewayChannelConfig, *,
                  channel_wait_timeout_s: float = 0.0,
-                 serial_factory=None):
+                 serial_factory=None, write_rule=None):
         self.config = config
         self.channel_wait_timeout_s = float(channel_wait_timeout_s)
         self._serial_factory = serial_factory
+        self._write_rule = write_rule
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._transport: ModbusRtuTransport | None = None
@@ -41,6 +43,12 @@ class GatewayChannel:
             "failed": 0,
             "busy_rejections": 0,
             "recovery_rejections": 0,
+            "command_write_requests": 0,
+            "command_write_acknowledged": 0,
+            "command_write_failed": 0,
+            "command_readback_requests": 0,
+            "command_readback_successful": 0,
+            "command_readback_failed": 0,
         }
 
     def _timing_base(self, *, serial_call_ms: float | None = None,
@@ -65,6 +73,67 @@ class GatewayChannel:
                 round(max(0.0, processing_ms - (serial_call_ms or 0.0)
                           - channel_wait_ms), 3)),
         }
+
+    def _new_transport(self) -> ModbusRtuTransport:
+        write_allowlist = ()
+        allow_writes = False
+        if self._write_rule is not None:
+            allow_writes = True
+            write_allowlist = (self._write_rule.range_key,)
+        return ModbusRtuTransport(
+            self.config.serial_path,
+            slave_id=self.config.slave_id,
+            serial_baud=self.config.serial_baud,
+            serial_bytesize=self.config.serial_bytesize,
+            serial_parity=self.config.serial_parity,
+            serial_stopbits=self.config.serial_stopbits,
+            serial_timeout_s=self.config.serial_timeout_s,
+            serial_min_gap_ms=self.config.serial_min_gap_ms,
+            serial_xonxoff=self.config.serial_xonxoff,
+            serial_rtscts=self.config.serial_rtscts,
+            serial_dsrdtr=self.config.serial_dsrdtr,
+            allow_writes=allow_writes,
+            write_allowlist=write_allowlist,
+            allow_fc06=False,
+            serial_factory=self._serial_factory)
+
+    def _command_failure(self, category: str, message: str, *, timing: dict,
+                         physical_transmission: bool = False,
+                         serial_transmission: bool = False,
+                         write_acknowledged: bool = False,
+                         outcome_unknown: bool = False,
+                         outcome: str = "not_transmitted",
+                         raw_bytes_hex: str | None = None,
+                         raw_request_hex: str | None = None,
+                         raw_response_hex: str | None = None,
+                         modbus_exception_code: int | None = None,
+                         quarantined: bool = False,
+                         recovery_remaining_ms: float | None = None) -> dict:
+        result = {
+            "request_status": "failure",
+            "error_category": category,
+            "error_message": message,
+            "outcome": outcome,
+            "outcome_unknown": bool(outcome_unknown),
+            "write_acknowledged": bool(write_acknowledged),
+            "applied": False,
+            "physical_transmission": bool(physical_transmission),
+            "serial_transmission": bool(serial_transmission),
+            "quarantined": bool(quarantined),
+            "timing": timing,
+            "serial_parameters": self.config.serial_parameters(),
+        }
+        for key, value in (
+                ("raw_bytes_hex", raw_bytes_hex),
+                ("raw_request_hex", raw_request_hex),
+                ("raw_response_hex", raw_response_hex),
+                ("modbus_exception_code", modbus_exception_code)):
+            if value is not None:
+                result[key] = value
+        if recovery_remaining_ms is not None:
+            result["recovery_remaining_ms"] = round(
+                max(0.0, recovery_remaining_ms), 3)
+        return result
 
     def _failure(self, category: str, message: str, *, timing: dict,
                  error_category: str | None = None, raw_bytes_hex: str | None = None,
@@ -158,19 +227,7 @@ class GatewayChannel:
             diagnostics = None
             if self._transport is None:
                 try:
-                    self._transport = ModbusRtuTransport(
-                        self.config.serial_path,
-                        slave_id=self.config.slave_id,
-                        serial_baud=self.config.serial_baud,
-                        serial_bytesize=self.config.serial_bytesize,
-                        serial_parity=self.config.serial_parity,
-                        serial_stopbits=self.config.serial_stopbits,
-                        serial_timeout_s=self.config.serial_timeout_s,
-                        serial_min_gap_ms=self.config.serial_min_gap_ms,
-                        serial_xonxoff=self.config.serial_xonxoff,
-                        serial_rtscts=self.config.serial_rtscts,
-                        serial_dsrdtr=self.config.serial_dsrdtr,
-                        serial_factory=self._serial_factory)
+                    self._transport = self._new_transport()
                 except Exception as exc:
                     category, message, raw_hex, code = \
                         self._map_transport_exception(exc)
@@ -245,6 +302,313 @@ class GatewayChannel:
         finally:
             self._lock.release()
 
+    def _validate_command_request(self, *, slave_id: int, register_address: int,
+                                  width: int, function_code: int | None = None,
+                                  words=None):
+        if self._write_rule is None:
+            return "command_not_configured", "Command channel is not configured"
+        if slave_id != self.config.slave_id or slave_id != 1:
+            return "slave_not_allowed", "Command slave is not authorized"
+        if register_address != self._write_rule.register_address or \
+                width != self._write_rule.width:
+            return "register_not_allowed", "Command register/width is outside the exact allowlist"
+        if function_code is not None:
+            if function_code != self._write_rule.function_code or function_code != 16:
+                return "function_not_allowed", "Only reviewed FC16 is permitted"
+            if not isinstance(words, (list, tuple)) or len(words) != width:
+                return "invalid_request", "FC16 words must match exact width"
+            if any(isinstance(word, bool) or not isinstance(word, int) or
+                   word not in self._write_rule.allowed_values for word in words):
+                return "value_not_allowed", "FC16 value is outside the exact {0, 1} allowlist"
+        return None
+
+    def _command_lock(self, started: float):
+        wait_started = time.monotonic()
+        if self.channel_wait_timeout_s <= 0:
+            acquired = self._lock.acquire(blocking=False)
+        else:
+            acquired = self._lock.acquire(timeout=self.channel_wait_timeout_s)
+        wait_ms = (time.monotonic() - wait_started) * 1000.0
+        if not acquired:
+            return None, wait_ms
+        return True, wait_ms
+
+    def _command_common_failure(self, started: float, wait_ms: float,
+                                *, operation: str):
+        with self._state_lock:
+            if self._closed:
+                return self._command_failure(
+                    "gateway_unavailable", "Gateway channel is shutting down",
+                    timing=self._timing_base(
+                        channel_wait_ms=wait_ms,
+                        processing_ms=(time.monotonic() - started) * 1000.0))
+            now = time.monotonic()
+            if now < self._recovery_until:
+                self.statistics["recovery_rejections"] += 1
+                remaining_ms = (self._recovery_until - now) * 1000.0
+                return self._command_failure(
+                    "gateway_busy",
+                    "Serial channel is quarantined for conservative recovery; "
+                    "no command request was transmitted",
+                    timing=self._timing_base(
+                        channel_wait_ms=wait_ms,
+                        processing_ms=(now - started) * 1000.0),
+                    quarantined=True, recovery_remaining_ms=remaining_ms)
+        return None
+
+    def _quarantine_after_command_failure(self, exc: BaseException,
+                                          failure_at: float) -> bool:
+        diagnostics = self._transport.diagnostics() if self._transport else {}
+        quarantined = (not isinstance(exc, TransportModbusExceptionError) or
+                       isinstance(exc, TransportCancelledError) or
+                       diagnostics.get("quarantined", False))
+        if quarantined and self._transport is not None:
+            try:
+                self._transport.disconnect()
+            except Exception:
+                pass
+            self._transport = None
+            self._recovery_until = failure_at + max(
+                self.config.effective_min_gap_s,
+                self.config.recovery_window_s, RECOVERY_WINDOW_S)
+        return quarantined
+
+    def execute_command_readback(self, *, slave_id: int,
+                                 register_address: int, quantity: int) -> dict:
+        started = time.monotonic()
+        invalid = self._validate_command_request(
+            slave_id=slave_id, register_address=register_address, width=quantity)
+        if invalid is not None:
+            category, message = invalid
+            return self._command_failure(
+                category, message,
+                timing=self._timing_base(
+                    processing_ms=(time.monotonic() - started) * 1000.0))
+        acquired, wait_ms = self._command_lock(started)
+        if not acquired:
+            with self._state_lock:
+                self.statistics["busy_rejections"] += 1
+            return self._command_failure(
+                "gateway_busy", "Serial channel has an active transaction",
+                timing=self._timing_base(
+                    channel_wait_ms=wait_ms,
+                    processing_ms=(time.monotonic() - started) * 1000.0))
+        try:
+            common = self._command_common_failure(started, wait_ms, operation="readback")
+            if common is not None:
+                return common
+            with self._state_lock:
+                self.statistics["command_readback_requests"] += 1
+            try:
+                if self._transport is None:
+                    self._transport = self._new_transport()
+                serial_started = time.monotonic()
+                words = self._transport.read_holding_registers(register_address, quantity)
+            except Exception as exc:
+                failure_at = time.monotonic()
+                diagnostics = (self._transport.diagnostics()
+                               if self._transport is not None else {})
+                category, message, raw_hex, code = self._map_transport_exception(exc)
+                quarantined = self._quarantine_after_command_failure(exc, failure_at)
+                with self._state_lock:
+                    self.statistics["command_readback_failed"] += 1
+                    self._last_failure_category = category
+                    self._last_failure_message = message
+                remaining = max(0.0, self._recovery_until - failure_at) * 1000.0 \
+                    if quarantined else None
+                return self._command_failure(
+                    category, message,
+                    timing=self._timing_base(
+                        channel_wait_ms=wait_ms,
+                        processing_ms=(failure_at - started) * 1000.0,
+                        diagnostics=diagnostics),
+                    serial_transmission=True, outcome="readback_failed",
+                    outcome_unknown=quarantined, raw_bytes_hex=raw_hex,
+                    modbus_exception_code=code, quarantined=quarantined,
+                    recovery_remaining_ms=remaining)
+            completed = time.monotonic()
+            diagnostics = self._transport.diagnostics()
+            with self._state_lock:
+                self.statistics["command_readback_successful"] += 1
+                self._last_success_at = completed
+                self._recovery_until = 0.0
+            return {
+                "request_status": "success",
+                "communication_outcome": "success",
+                "raw_words": list(words),
+                "serial_transmission": True,
+                "physical_transmission": False,
+                "timing": self._timing_base(
+                    serial_call_ms=(completed - serial_started) * 1000.0,
+                    channel_wait_ms=wait_ms,
+                    processing_ms=(completed - started) * 1000.0,
+                    diagnostics=diagnostics),
+                "serial_parameters": self.config.serial_parameters(),
+            }
+        finally:
+            self._lock.release()
+
+    def execute_command_write(self, *, slave_id: int, register_address: int,
+                              function_code: int, words: list[int],
+                              readback_address: int,
+                              readback_quantity: int = 1) -> dict:
+        started = time.monotonic()
+        invalid = self._validate_command_request(
+            slave_id=slave_id, register_address=register_address,
+            width=len(words) if isinstance(words, (list, tuple)) else -1,
+            function_code=function_code, words=words)
+        if invalid is not None:
+            category, message = invalid
+            return self._command_failure(
+                category, message,
+                timing=self._timing_base(
+                    processing_ms=(time.monotonic() - started) * 1000.0))
+        # Readback is the same exact command register; no arbitrary read address.
+        invalid_readback = self._validate_command_request(
+            slave_id=slave_id, register_address=readback_address,
+            width=readback_quantity)
+        if invalid_readback is not None:
+            category, message = invalid_readback
+            return self._command_failure(
+                category, message,
+                timing=self._timing_base(
+                    processing_ms=(time.monotonic() - started) * 1000.0))
+        acquired, wait_ms = self._command_lock(started)
+        if not acquired:
+            with self._state_lock:
+                self.statistics["busy_rejections"] += 1
+            return self._command_failure(
+                "gateway_busy", "Serial channel has an active transaction",
+                timing=self._timing_base(
+                    channel_wait_ms=wait_ms,
+                    processing_ms=(time.monotonic() - started) * 1000.0))
+        try:
+            common = self._command_common_failure(started, wait_ms, operation="write")
+            if common is not None:
+                return common
+            with self._state_lock:
+                self.statistics["command_write_requests"] += 1
+            serial_started = time.monotonic()
+            try:
+                if self._transport is None:
+                    self._transport = self._new_transport()
+                serial_started = time.monotonic()
+                write_result = self._transport.write_multiple_registers(
+                    register_address, list(words))
+            except Exception as exc:
+                failure_at = time.monotonic()
+                diagnostics = (self._transport.diagnostics()
+                               if self._transport is not None else {})
+                category, message, raw_hex, code = self._map_transport_exception(exc)
+                serial_attempted = bool(getattr(exc, "serial_write_attempted", False))
+                raw_request_hex = getattr(exc, "raw_request_hex", None)
+                raw_response_hex = getattr(exc, "raw_response_hex", None)
+                if raw_response_hex is None and isinstance(
+                        getattr(exc, "raw_bytes", None), (bytes, bytearray)):
+                    raw_response_hex = bytes(exc.raw_bytes).hex(" ").upper()
+                quarantined = self._quarantine_after_command_failure(exc, failure_at)
+                modbus_exception = isinstance(exc, TransportModbusExceptionError)
+                if modbus_exception:
+                    outcome = "modbus_exception"
+                    outcome_unknown = False
+                elif serial_attempted:
+                    outcome = "unknown_execution_outcome"
+                    outcome_unknown = True
+                else:
+                    outcome = "not_transmitted"
+                    outcome_unknown = False
+                with self._state_lock:
+                    self.statistics["command_write_failed"] += 1
+                    self._last_failure_category = category
+                    self._last_failure_message = message
+                    self._last_failure_at = failure_at
+                remaining = max(0.0, self._recovery_until - failure_at) * 1000.0 \
+                    if quarantined else None
+                return self._command_failure(
+                    category, message,
+                    timing=self._timing_base(
+                        serial_call_ms=(failure_at - serial_started) * 1000.0,
+                        channel_wait_ms=wait_ms,
+                        processing_ms=(failure_at - started) * 1000.0,
+                        diagnostics=diagnostics),
+                    physical_transmission=serial_attempted,
+                    serial_transmission=serial_attempted,
+                    outcome=outcome, outcome_unknown=outcome_unknown,
+                    raw_request_hex=raw_request_hex,
+                    raw_response_hex=raw_response_hex,
+                    raw_bytes_hex=raw_hex,
+                    modbus_exception_code=code, quarantined=quarantined,
+                    recovery_remaining_ms=remaining)
+            write_at = time.monotonic()
+            write_diag = self._transport.diagnostics()
+            with self._state_lock:
+                self.statistics["command_write_acknowledged"] += 1
+            # Immediate exact-register readback under the same channel lock.
+            try:
+                readback_words = self._transport.read_holding_registers(
+                    readback_address, readback_quantity)
+            except Exception as exc:
+                failure_at = time.monotonic()
+                diagnostics = (self._transport.diagnostics()
+                               if self._transport is not None else {})
+                category, message, raw_hex, code = self._map_transport_exception(exc)
+                self._quarantine_after_command_failure(exc, failure_at)
+                with self._state_lock:
+                    self.statistics["command_readback_failed"] += 1
+                    self._last_failure_category = category
+                    self._last_failure_message = message
+                    self._last_failure_at = failure_at
+                return self._command_failure(
+                    category, f"Write acknowledged but readback failed: {message}",
+                    timing=self._timing_base(
+                        serial_call_ms=(failure_at - started) * 1000.0,
+                        channel_wait_ms=wait_ms,
+                        processing_ms=(failure_at - started) * 1000.0,
+                        diagnostics=diagnostics),
+                    physical_transmission=True, serial_transmission=True,
+                    write_acknowledged=True, outcome="readback_failed",
+                    outcome_unknown=True,
+                    raw_request_hex=write_result.get("raw_request_hex"),
+                    raw_response_hex=write_result.get("raw_response_hex"),
+                    raw_bytes_hex=raw_hex, modbus_exception_code=code,
+                    quarantined=True)
+            completed = time.monotonic()
+            diagnostics = self._transport.diagnostics()
+            with self._state_lock:
+                self.statistics["command_readback_successful"] += 1
+                self._last_success_at = completed
+                self._last_failure_category = None
+                self._last_failure_message = None
+                self._recovery_until = 0.0
+            return {
+                "request_status": "success",
+                "communication_outcome": "success",
+                "outcome": "write_acknowledged_readback_verified",
+                "outcome_unknown": False,
+                "write_acknowledged": True,
+                "applied": True,
+                "function_code": 16,
+                "register_address": register_address,
+                "quantity": len(words),
+                "words": list(words),
+                "raw_request_hex": write_result.get("raw_request_hex"),
+                "raw_response_hex": write_result.get("raw_response_hex"),
+                "readback_address": readback_address,
+                "readback_quantity": readback_quantity,
+                "readback_raw_words": list(readback_words),
+                "readback_match": list(readback_words) == list(words),
+                "physical_transmission": True,
+                "serial_transmission": True,
+                "timing": self._timing_base(
+                    serial_call_ms=(completed - serial_started) * 1000.0,
+                    channel_wait_ms=wait_ms,
+                    processing_ms=(completed - started) * 1000.0,
+                    diagnostics=diagnostics),
+                "serial_parameters": self.config.serial_parameters(),
+            }
+        finally:
+            self._lock.release()
+
     def cancel_current(self) -> None:
         transport = self._transport
         if transport is not None:
@@ -283,6 +647,12 @@ class GatewayChannel:
                 "serial_parameters": self.config.serial_parameters(),
                 "authorized_slave_ids": list(self.config.slave_ids),
                 "allowlist_interval_count": len(self.config.allowlist),
+                "command_write_rule": (
+                    {"register_address": self._write_rule.register_address,
+                     "width": self._write_rule.width,
+                     "function_code": self._write_rule.function_code,
+                     "allowed_values": list(self._write_rule.allowed_values)}
+                    if self._write_rule is not None else None),
                 "session_active": transport is not None,
                 "busy": busy,
                 "recovering": recover_remaining > 0,
@@ -305,10 +675,14 @@ class GatewayChannelManager:
     def __init__(self, config, *, serial_factories: dict | None = None):
         self.config = config
         factories = serial_factories or {}
+        command = getattr(config, "command", None)
         self.channels = {
             channel_id: GatewayChannel(
                 channel, channel_wait_timeout_s=config.server.channel_wait_timeout_s,
-                serial_factory=factories.get(channel_id))
+                serial_factory=factories.get(channel_id),
+                write_rule=(command.rule
+                            if command is not None and command.channel == channel_id
+                            else None))
             for channel_id, channel in config.channels.items()
         }
         self._closed = False
@@ -326,6 +700,31 @@ class GatewayChannelManager:
         return channel.execute(slave_id=slave_id,
                                register_address=register_address,
                                quantity=quantity)
+
+    def execute_command_readback(self, *, channel_id: str, slave_id: int,
+                                 register_address: int, quantity: int) -> dict:
+        if self._closed:
+            raise GatewayChannelManagerClosed("Gateway channel manager is closed")
+        channel = self.channels.get(channel_id)
+        if channel is None:
+            raise KeyError(channel_id)
+        return channel.execute_command_readback(
+            slave_id=slave_id, register_address=register_address, quantity=quantity)
+
+    def execute_command_write(self, *, channel_id: str, slave_id: int,
+                              register_address: int, function_code: int,
+                              words: list[int], readback_address: int,
+                              readback_quantity: int = 1) -> dict:
+        if self._closed:
+            raise GatewayChannelManagerClosed("Gateway channel manager is closed")
+        channel = self.channels.get(channel_id)
+        if channel is None:
+            raise KeyError(channel_id)
+        return channel.execute_command_write(
+            slave_id=slave_id, register_address=register_address,
+            function_code=function_code, words=words,
+            readback_address=readback_address,
+            readback_quantity=readback_quantity)
 
     def status(self) -> list[dict]:
         return [channel.status_snapshot() for channel in self.channels.values()]

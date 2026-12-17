@@ -10,7 +10,7 @@ import json
 import sqlite3
 from typing import Any
 
-from .capability import annotate_ac_measurements
+from .capability import annotate_ac_measurements, annotate_load_measurements
 from .derived import _as_datetime
 
 MEASUREMENT_COLUMNS = """m.measurement_id,m.device_id,m.cycle_id,m.block_id,m.name,
@@ -54,6 +54,7 @@ def calculation_inputs(db: sqlite3.Connection,
     """Copy rows and annotate their own response mask before any derivation."""
     inputs = [dict(item) for item in measurements]
     annotate_ac_measurements(db, inputs)
+    annotate_load_measurements(db, inputs)
     return inputs
 
 

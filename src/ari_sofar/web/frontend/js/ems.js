@@ -28,6 +28,11 @@ const CONTROL_LIVE_FIELDS = [
   ["battery_current_a", "Battery current", "A"],
   ["battery_power_w", "Battery active power", "W"],
   ["pv_power_w", "PV active power", "W"],
+  ["load_power_w", "Reported system load power", "W"],
+  ["load_active_power_total_w", "AC LOAD/EPS active power total", "W"],
+  ["load_l1_active_power_w", "AC LOAD/EPS active power L1", "W"],
+  ["load_l2_active_power_w", "AC LOAD/EPS active power L2", "W"],
+  ["load_l3_active_power_w", "AC LOAD/EPS active power L3", "W"],
   ["dc_bus_voltage_v", "Internal DC bus voltage", "V"],
   ["pcc_opposing_power_w", "Opposing phase power", "W"],
   ["pcc_negative_phase_power_w", "Total negative phase power", "W"],
@@ -203,6 +208,15 @@ const CONDITION_GROUPS = [
       ["battery_temperature_c", "Battery temperature", "temperature", "°C", false],
     ],
   },
+  {
+    title: "AC LOAD/EPS active power · signed (+ consumption / − feedback)",
+    fields: [
+      ["load_active_power_total_w", "AC LOAD total", "pcc", "W", true],
+      ["load_l1_active_power_w", "AC LOAD L1", "pcc", "W", true],
+      ["load_l2_active_power_w", "AC LOAD L2", "pcc", "W", true],
+      ["load_l3_active_power_w", "AC LOAD L3", "pcc", "W", true],
+    ],
+  },
 ];
 
 const COMPARISON_METRICS = [
@@ -214,6 +228,8 @@ const COMPARISON_METRICS = [
   "inverter_l3_active_power_w", "battery_power_w", "battery_charge_power_w",
   "battery_discharge_power_w", "pv_power_w", "battery_soc_pct",
   "battery_temperature_c", "dc_bus_voltage_v",
+  "load_power_w", "load_active_power_total_w", "load_l1_active_power_w",
+  "load_l2_active_power_w", "load_l3_active_power_w",
 ];
 const METRIC_LABELS = Object.freeze({
   pcc_total_w: "PCC total",
@@ -233,6 +249,11 @@ const METRIC_LABELS = Object.freeze({
   battery_charge_power_w: "Battery charging",
   battery_discharge_power_w: "Battery discharging",
   pv_power_w: "PV power",
+  load_power_w: "Reported system load power",
+  load_active_power_total_w: "AC LOAD total",
+  load_l1_active_power_w: "AC LOAD L1",
+  load_l2_active_power_w: "AC LOAD L2",
+  load_l3_active_power_w: "AC LOAD L3",
   battery_soc_pct: "Battery SOC",
   battery_temperature_c: "Battery temperature",
   dc_bus_voltage_v: "DC bus voltage",
@@ -2199,11 +2220,16 @@ function renderControl() {
   const allowed = Boolean(payload.control_allowed);
   const active = Boolean(payload.session_active);
   const session = payload.session;
+  const physicalAuthorized = Boolean(payload.physical_write_authorized);
   sameText(e.controlBanner, !allowed
     ? "Labor reference — physical control forbidden"
-    : "Physical execution restricted — preparation/review only (exact blockers below)");
+    : physicalAuthorized
+      ? "Exact 0x1038 FC16 {0,1} owner-authorized — command-specific preflight required; all other commands refused"
+      : "Physical execution restricted — preparation/review only (exact blockers below)");
   e.controlBanner.title = payload.control_forbidden_reason ||
-    "No physical Modbus write is available; session, proposal, review and audit preparation work.";
+    (physicalAuthorized
+      ? "Only the exact short-lived authorized Unbalanced Support command can execute; other commands remain prepared-only/refused."
+      : "No physical Modbus write is available; session, proposal, review and audit preparation work.");
   e.controlBanner.dataset.allowed = String(allowed);
   const sessionText = session
     ? `Active session ${session.session_id.slice(0, 8)}… · ${session.status} · operator ${session.operator} · ` +
@@ -2262,7 +2288,9 @@ function renderControl() {
         lines.push(`Blockers: ${session.last_apply.blockers.map(item => item.code).join(", ")}`);
     }
     if (session.last_restore) {
-      lines.push("", `Last restore preview: ${session.last_restore.status} · executed=${session.last_restore.executed}`);
+      lines.push("", `Last restore preview: ${session.last_restore.status} · executed=${session.last_restore.executed} · physical_transmission=${session.last_restore.physical_transmission}`);
+      if (session.last_restore.message) lines.push(`Message: ${session.last_restore.message}`);
+      if (session.last_restore.readback) lines.push(`Readback: ${JSON.stringify(session.last_restore.readback)}`);
       lines.push(`Restoration plan: ${JSON.stringify(session.last_restore.restoration_plan)}`);
     } else if (session.restoration_plan_preview) {
       lines.push("", `Restoration plan preview: ${JSON.stringify(session.restoration_plan_preview)}`);
@@ -2347,7 +2375,9 @@ async function runControlAction(action) {
           ? `Command reviewed (${result.review?.status || "reviewed"}) — no physical command transmitted.`
           : action === "end"
             ? "Control session ended; no physical command transmitted."
-            : `Action ${action} completed.`;
+            : result?.physical_transmission
+              ? `${result.status || `Action ${action} completed`} — 0x1038 readback ${result.readback?.value} (match=${result.readback?.match}).`
+              : `Action ${action} completed.`;
     } else {
       const blockers = (result?.blockers || []).map(item => item.code).filter(Boolean);
       state.controlMessage = `${result?.error_category || "restricted"}: ` +

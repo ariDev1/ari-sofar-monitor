@@ -4,7 +4,8 @@ Normalized conventions (documented, not physically validated for every source):
 * PCC active power: positive = grid import, negative = export.
 * Battery power: positive = charging, negative = discharging.
 * PV power: positive = generation.
-* Load power: positive = consumption.
+* Load power: positive = consumption; signed AC LOAD/EPS registers preserve
+  documented consumption-positive / feedback-negative sign (not inverted).
 * Inverter AC active power: positive = delivered towards the AC system.
 
 SOFAR telemetry sign status is provisional/unvalidated in the production
@@ -143,6 +144,23 @@ SOURCE_MAP: dict[str, tuple[str, str, int, str]] = {
         "load_power_w", "W", 1,
         "reported system load power; normalized consumption-positive assumption "
         "not physically validated"),
+    "load_active_power_total": (
+        "load_active_power_total_w", "W", 1,
+        "signed AC LOAD/EPS active power total (I16 x0.01 kW = 10 W/LSB; "
+        "documented consumption positive / feedback negative; sign preserved, "
+        "not independently validated locally)"),
+    "load_active_power_l1": (
+        "load_l1_active_power_w", "W", 1,
+        "signed AC LOAD/EPS active power L1 (I16 x0.01 kW = 10 W/LSB; "
+        "documented consumption positive / feedback negative; sign preserved)"),
+    "load_active_power_l2": (
+        "load_l2_active_power_w", "W", 1,
+        "signed AC LOAD/EPS active power L2 (I16 x0.01 kW = 10 W/LSB; "
+        "documented consumption positive / feedback negative; sign preserved)"),
+    "load_active_power_l3": (
+        "load_l3_active_power_w", "W", 1,
+        "signed AC LOAD/EPS active power L3 (I16 x0.01 kW = 10 W/LSB; "
+        "documented consumption positive / feedback negative; sign preserved)"),
     "active_power_external_generation_reported": (
         "external_generation_power_w", "W", 1,
         "reported external generation power; does not establish solar origin"),

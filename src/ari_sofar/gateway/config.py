@@ -108,9 +108,39 @@ class GatewayServerConfig:
 
 
 @dataclass(frozen=True)
+class GatewayCommandRule:
+    register_address: int
+    width: int
+    function_code: int
+    allowed_values: tuple[int, ...]
+
+    @property
+    def range_key(self) -> tuple[int, int]:
+        return (self.register_address, self.width)
+
+
+@dataclass(frozen=True)
+class GatewayCommandConfig:
+    """Separate owner-only write-token command binding for exact ARI 0x1038.
+
+    This is not a generic write endpoint: only the reviewed single-word FC16
+    Unbalanced Support command with values {0, 1} is representable.
+    """
+    token_file: str
+    channel: str
+    slave_id: int
+    device_id: str
+    firmware: str
+    protocol_version: str
+    expected_serial_path: str
+    rule: GatewayCommandRule
+
+
+@dataclass(frozen=True)
 class GatewayConfig:
     server: GatewayServerConfig
     channels: dict[str, GatewayChannelConfig]
+    command: GatewayCommandConfig | None = None
 
 
 def _path(config_path: Path, value):
@@ -257,11 +287,71 @@ def _parse_channel(channel_id, raw, config_path: Path) -> GatewayChannelConfig:
     )
 
 
+def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayCommandConfig:
+    if not isinstance(raw, dict):
+        raise GatewayConfigurationError("gateway command configuration must be a table")
+    allowed = {
+        "token_file", "channel", "slave_id", "device_id", "firmware",
+        "protocol_version", "expected_serial_path", "register_address",
+        "width", "function_code", "allowed_values",
+    }
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise GatewayConfigurationError(
+            "Unsupported [command] field(s): " + ", ".join(unknown))
+    token_raw = raw.get("token_file")
+    if not isinstance(token_raw, str) or not token_raw.strip():
+        raise GatewayConfigurationError("command.token_file is required")
+    token_file = _path(config_path, token_raw)
+    if Path(token_file).resolve() == Path(server.token_file).resolve():
+        raise GatewayConfigurationError(
+            "command.token_file must be a separate owner-only write credential file")
+    channel_id = raw.get("channel")
+    if not isinstance(channel_id, str) or channel_id not in channels:
+        raise GatewayConfigurationError("command.channel must name an existing read channel")
+    channel = channels[channel_id]
+    slave_id = _positive_int(raw.get("slave_id"), "command.slave_id",
+                             minimum=1, maximum=247)
+    if slave_id != 1 or channel.slave_ids != (1,):
+        raise GatewayConfigurationError("command.slave_id must be the exact authorized slave 1")
+    if raw.get("device_id") != "inverter_home":
+        raise GatewayConfigurationError("command.device_id must be 'inverter_home'")
+    if raw.get("firmware") != "V120005":
+        raise GatewayConfigurationError("command.firmware must be 'V120005'")
+    if raw.get("protocol_version") != "01.36":
+        raise GatewayConfigurationError("command.protocol_version must be '01.36'")
+    expected_serial_path = raw.get("expected_serial_path")
+    if not isinstance(expected_serial_path, str) or             expected_serial_path != channel.serial_path:
+        raise GatewayConfigurationError(
+            "command.expected_serial_path must exactly match the configured channel serial path")
+    address = raw.get("register_address")
+    if isinstance(address, bool) or not isinstance(address, int) or address != 0x1038:
+        raise GatewayConfigurationError(
+            "command.register_address is restricted to exact 0x1038")
+    width = raw.get("width")
+    if isinstance(width, bool) or width != 1:
+        raise GatewayConfigurationError("command.width is restricted to exact 1")
+    function_code = raw.get("function_code")
+    if isinstance(function_code, bool) or function_code != 16:
+        raise GatewayConfigurationError("command.function_code is restricted to FC16 only")
+    values = raw.get("allowed_values")
+    if (not isinstance(values, list) or any(isinstance(v, bool) or not isinstance(v, int)
+                                            for v in values) or
+            sorted(values) != [0, 1] or len(values) != 2):
+        raise GatewayConfigurationError(
+            "command.allowed_values is restricted to exact {0, 1}")
+    return GatewayCommandConfig(
+        token_file=token_file, channel=channel_id, slave_id=slave_id,
+        device_id="inverter_home", firmware="V120005",
+        protocol_version="01.36", expected_serial_path=expected_serial_path,
+        rule=GatewayCommandRule(address, width, function_code, (0, 1)))
+
+
 def load_gateway_config(path: str | Path) -> GatewayConfig:
     config_path = Path(path).expanduser().resolve()
     with config_path.open("rb") as stream:
         data = tomllib.load(stream)
-    unknown_top = sorted(set(data) - {"server", "channels"})
+    unknown_top = sorted(set(data) - {"server", "channels", "command"})
     if unknown_top:
         raise GatewayConfigurationError(
             "Unsupported top-level gateway config field(s): " + ", ".join(unknown_top))
@@ -408,4 +498,8 @@ def load_gateway_config(path: str | Path) -> GatewayConfig:
         duplicate_cache_ttl_s=cache_ttl,
         duplicate_cache_max_entries=cache_max,
     )
-    return GatewayConfig(server=server, channels=channels)
+    command = None
+    if "command" in data:
+        command = _parse_command(data.get("command"), config_path=config_path,
+                                 server=server, channels=channels)
+    return GatewayConfig(server=server, channels=channels, command=command)

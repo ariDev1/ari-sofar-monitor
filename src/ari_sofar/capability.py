@@ -9,10 +9,12 @@ from datetime import datetime, timezone
 import json
 
 AC_MASK_ADDRESS = 0x0480
+LOAD_MASK_ADDRESS = 0x0500
 INTERNAL_MASK_ADDRESS = 0x06C0
 DC_BUS_ADDRESS = 0x06CC
 AC_MASK_WORDS = 4
 AC_MASK_SPAN = 64
+LOAD_MASK_SPAN = 64
 DIAGNOSTIC_PHASE_ACTIVE_POWER_NAMES = frozenset({
     "inverter_active_power_l1", "inverter_active_power_l2",
     "inverter_active_power_l3",
@@ -91,6 +93,57 @@ def annotate_ac_measurements(db, items):
                 "mask_unsupported_phase_active_power; "
                 "diagnostic arithmetic only, not independently validated")
     return items
+
+def load_mask_applicable(item) -> bool:
+    """True when a measurement address lies in the 0x0500 LOAD mask span."""
+    address = item.get("raw_address")
+    return (isinstance(address, int) and not isinstance(address, bool)
+            and LOAD_MASK_ADDRESS <= address < LOAD_MASK_ADDRESS + LOAD_MASK_SPAN)
+
+
+def annotate_load_measurements(db, items):
+    """Capability-annotate LOAD rows using their own cycle's load_mask block."""
+    applicable = [item for item in items if load_mask_applicable(item)]
+    if not applicable:
+        return items
+    cycles = sorted({item.get("cycle_id") for item in applicable
+                     if item.get("cycle_id") is not None})
+    devices = sorted({item.get("device_id") for item in applicable
+                      if item.get("device_id") is not None})
+    masks = {}
+    if cycles and devices:
+        cycle_ph = ",".join("?" for _ in cycles)
+        device_ph = ",".join("?" for _ in devices)
+        for row in db.execute(
+                f"""SELECT cycle_id,device_id,block_id,raw_words_json,response_received_at
+                    FROM blocks WHERE name='load_mask' AND outcome='success'
+                    AND cycle_id IN ({cycle_ph}) AND device_id IN ({device_ph})
+                    ORDER BY block_id""", (*cycles, *devices)):
+            if row[3] is None:
+                continue
+            try:
+                words = json.loads(row[3])
+            except (TypeError, ValueError):
+                continue
+            masks[(row[0], row[1])] = (row[2], words, row[4])
+    for item in applicable:
+        item["capability_status"] = "unknown"
+        mask = masks.get((item.get("cycle_id"), item.get("device_id")))
+        if mask is None:
+            continue
+        _block_id, words, _observed = mask
+        if not _valid_mask_words(words):
+            continue
+        try:
+            usable = mask_self_bits_set(tuple(words), LOAD_MASK_ADDRESS)
+            supported = usable and mask_supports(
+                tuple(words), LOAD_MASK_ADDRESS, item.get("raw_address"))
+        except (TypeError, ValueError):
+            continue
+        item["capability_status"] = (
+            ("supported" if supported else "unsupported") if usable else "unknown")
+    return items
+
 
 STATE_INTERPRETATIONS = {
     2: "grid-connected (documented for the applicable G3 register map)",

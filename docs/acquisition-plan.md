@@ -180,3 +180,18 @@ in the [physical acceptance evidence](diagnostics-physical-evidence.md). See
 [diagnostics acquisition](diagnostics-acquisition.md) and
 [physical acceptance evidence](diagnostics-physical-evidence.md); detailed
 procedure remains in Git history at tag `v0.6.4`.
+
+
+## v0.6.0 signed AC LOAD/EPS integration
+
+`sofar_hyd_g3_v06/0.6.0` extends v0.5.0 with the four reviewed signed I16
+AC LOAD/EPS active-power registers `0x0504/1` total and `0x050C/1`,
+`0x0514/1`, `0x051C/1` phases (×0.01 kW = 10 W/LSB; consumption positive /
+feedback negative). Each cycle reads the reviewed `0x0500/4` capability mask
+after the unchanged AC/PV/battery essentials and requests only addresses whose
+self bits are valid and whose exact mask bit is set. Raw mask and raw register
+words are stored before decoding; unsupported values are exposed as unavailable,
+never zero. Normalized signed values (`load_active_power_total_w`,
+`load_l1_active_power_w`, `load_l2_active_power_w`, `load_l3_active_power_w`)
+feed live/control views and historical series; legacy reported system load
+`0x04AF` remains separate as `load_power_w`.

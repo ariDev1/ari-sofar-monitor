@@ -475,3 +475,19 @@ physical LAN, TLS handshake, pyserial/USB or electrical serial performance.
   bind/firewall, TLS cert/token or authenticated SSH tunnel, explicit reviewed
   allowlist, temporary schema-v9 test DB on main host, separate authorization
   before any hardware/production operation; never expose gateway publicly.
+
+
+## Restricted physical command endpoint (exact ARI 0x1038 only)
+
+An optional `[command]` configuration adds a separate owner-only command write
+token file and exact command binding: channel `inverter_1`, slave 1, device
+`inverter_home`, firmware `V120005`, protocol `01.36`, exact serial path,
+register `0x1038`, width 1, FC16 only, allowed values `{0, 1}`. The read token
+is rejected on command endpoints and the command token is rejected on the read
+endpoint. `POST /v1/command/readback` performs exact-register FC03; `POST
+/v1/command/write` performs one FC16 write under the existing single channel
+lock and immediately reads back `0x1038`. Request-id duplicate caching and a
+one-time nonce registry prevent duplicate/replayed writes; no automatic retries,
+broadcasts, FC06, addresses outside `0x1038` or unrestricted writes exist. The
+existing read-only allowlist contract is unchanged except for the five reviewed
+LOAD intervals (`0x0500/4`, `0x0504/1`, `0x050C/1`, `0x0514/1`, `0x051C/1`).

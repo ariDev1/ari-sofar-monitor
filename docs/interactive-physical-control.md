@@ -208,3 +208,32 @@ Automated coverage added:
    single-owner physical command gateway path; then enable physical apply/
    restore and test restoration under supervision. Until then all controls
    remain review/preparation-only.
+
+
+## 9. Restricted authorized execution for exact 0x1038 (deployed 2026-12-17)
+
+The physical command gateway is deployed on Omarchy and the viewer apply/
+restore path is wired only for the exact reviewed Unbalanced Support command
+`0x1038/1` FC16 `{0, 1}` on ARI (`inverter_home`, `V120005`, protocol `01.36`,
+channel `inverter_1`, slave 1). A short-lived owner-only authorization file
+(default `~/.config/ari-sofar-monitor/physical-command-authorization.json`,
+`0600`, absent unless explicitly confirmed) must contain exact scope,
+timestamps, separate command-token path, max commands/session duration and
+`explicit_write_authorization`, `operator_on_site`,
+`independent_shutdown_ready` all true. Without it, apply/restore remain
+restricted preparation/refusal only.
+
+Authorized execution is command-specific: other proposed changes are refused;
+preflight requires fresh electrical telemetry including signed AC LOAD, grid
+state 2, mode self-use/Passive, mask-supported `0x1038`, Parallel Control
+`0x1035=0`, complete supported fault words with no active/unmapped bits and
+zero BMS protection-word bits. Unresolved BMS alarm bit 28 is preserved as a
+warning, not an unconditional charging prohibition; Passive/watchdog, Emonio
+validation and unknown BMS charge-permission registers are not unrelated
+prerequisites for this command. Acquisition is briefly paused/drained before
+fresh pre-write readback and write+readback, then resumed; readback must match
+the proposed value. Other commands remain prepared-only/refused. Physical
+audit/command evidence is hash-chained separately with truthful
+`physical_transmission` flags; software restoration is the exact inverse
+`0x1038` write and is not an independent electrical shutdown. The first
+physical write remains pending separate explicit owner confirmation.
