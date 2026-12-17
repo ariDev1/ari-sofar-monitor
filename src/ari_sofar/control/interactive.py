@@ -7,10 +7,11 @@ audit store.  No transport is opened and no physical command is transmitted.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import threading
 import time
@@ -1768,6 +1769,7 @@ class InteractiveControlManager:
         self._lock = threading.RLock()
         self._sessions: dict[str, dict[str, Any]] = {}
         self.physical_authorization_path = physical_authorization_path
+        self.physical_authorization_template_path = None
         self.physical_client_factory = physical_client_factory
         self.physical_post_write_wait_s = max(
             0.0, float(physical_post_write_wait_s))
@@ -2106,6 +2108,259 @@ class InteractiveControlManager:
             ],
         }
 
+    def _restoration_differences(self, session: Mapping[str, Any]) -> dict[str, Any]:
+        original = session.get("original") or {}
+        current = session.get("current_verified") or original
+        tracked = ("energy_storage_mode", "timeout_s", "timeout_action",
+                   "gdes_w", "blo_w", "bup_w", "allowed_feed_in_w",
+                   "allowed_grid_import_w", "unbalanced_support",
+                   "feed_in_limitation_mode", "feed_in_power_limit_w")
+        return {key: {"original": original.get(key),
+                      "current_verified": current.get(key)}
+                for key in tracked
+                if original.get(key) != current.get(key)}
+
+    def _authorization_template_file(self) -> Path:
+        if self.physical_authorization_template_path is not None:
+            return Path(self.physical_authorization_template_path).expanduser()
+        auth_path = authorization_path(self.physical_authorization_path)
+        return auth_path.with_name("physical-authorization-template.json")
+
+    def _load_authorization_template(self) -> dict[str, Any]:
+        path = self._authorization_template_file()
+        if not path.is_file():
+            raise PhysicalCommandError(
+                "Physical authorization template is not configured on this workstation")
+        try:
+            info = path.stat()
+            if info.st_mode & 0o077:
+                raise PhysicalCommandError(
+                    "Physical authorization template permissions must be owner-only")
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except PhysicalCommandError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise PhysicalCommandError(
+                f"Cannot read physical authorization template: {exc}") from exc
+        if not isinstance(data, Mapping):
+            raise PhysicalCommandError(
+                "Physical authorization template must be a JSON object")
+        allowed = {"gateway_channel", "gateway_address", "gateway_port",
+                   "expected_serial_path", "command_token_file"}
+        unknown = sorted(set(data) - allowed)
+        if unknown:
+            raise PhysicalCommandError(
+                "Physical authorization template has unsupported field(s): " +
+                ", ".join(unknown))
+        serial = data.get("expected_serial_path")
+        token = data.get("command_token_file")
+        if not isinstance(serial, str) or not serial.startswith("/dev/serial/by-id/"):
+            raise PhysicalCommandError(
+                "Physical authorization template requires exact persistent serial path")
+        if not isinstance(token, str) or not token.strip():
+            raise PhysicalCommandError(
+                "Physical authorization template requires command_token_file")
+        return dict(data)
+
+    def _authorization_setup_status(self) -> dict[str, Any]:
+        limits = {
+            "max_commands": MAX_SESSION_COMMANDS,
+            "max_session_duration_s": MAX_SESSION_DURATION_S,
+            "max_validity_s": MAX_AUTHORIZATION_VALIDITY_S,
+        }
+        defaults = {
+            "operator": "owner-on-site",
+            "experiment_id": "manual-research-control",
+            "max_commands": MAX_SESSION_COMMANDS,
+            "max_session_duration_s": MAX_SESSION_DURATION_S,
+            "validity_s": int(MAX_AUTHORIZATION_VALIDITY_S),
+        }
+        scopes = [
+            {"kind": "operating_mode", "register_hex": "0x1110", "width": 1,
+             "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES)},
+            {"kind": "passive_schedule", "register_hex": "0x1187", "width": 6,
+             "bounds": {"gdes_w": [0, 0], "blo_w": [0, 0],
+                        "bup_w": [0, REVIEWED_BUP_MAX_CHARGE_W]},
+             "require_blo_le_bup": True},
+        ]
+        try:
+            self._load_authorization_template()
+            configured = True
+            error = None
+        except PhysicalCommandError as exc:
+            configured = False
+            error = str(exc)
+        return {
+            "configured": configured,
+            "error": error,
+            "limits": limits,
+            "defaults": defaults,
+            "scopes": scopes,
+            "safety_requirements": [
+                "operator_on_site", "independent_shutdown_ready",
+                "explicit_write_authorization",
+            ],
+        }
+
+    def create_physical_authorization(self, device_id: str,
+                                      body: Mapping[str, Any] | None = None
+                                      ) -> dict[str, Any]:
+        """Create the short-lived owner-only authorization from explicit operator confirmations."""
+        try:
+            device = self._device(device_id)
+        except ValueError as exc:
+            return {"request_status": "failure", "error_category": "unknown_device",
+                    "error_message": str(exc)}
+        forbidden = self._forbidden(device)
+        if forbidden:
+            return {"request_status": "failure", "error_category": "control_forbidden",
+                    "error_message": forbidden["reason"], "state": self.state(device_id)}
+        body = dict(body or {})
+        allowed = {"operator", "experiment_id", "max_commands",
+                   "max_session_duration_s", "validity_s",
+                   "operator_on_site", "independent_shutdown_ready",
+                   "explicit_write_authorization"}
+        unknown = sorted(set(body) - allowed)
+        if unknown:
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error_message": "Unknown authorization field(s): " + ", ".join(unknown),
+                    "state": self.state(device_id)}
+        for key in ("operator_on_site", "independent_shutdown_ready",
+                    "explicit_write_authorization"):
+            if body.get(key) is not True:
+                return {"request_status": "failure", "error_category": "invalid_request",
+                        "error_message": f"Explicit {key}=true confirmation is required",
+                        "state": self.state(device_id)}
+        operator = body.get("operator") or "owner-on-site"
+        experiment_id = body.get("experiment_id") or "manual-research-control"
+        for key, value in (("operator", operator), ("experiment_id", experiment_id)):
+            if not isinstance(value, str) or not value.strip() or len(value) > 200:
+                return {"request_status": "failure", "error_category": "invalid_request",
+                        "error_message": f"{key} must be bounded non-empty text",
+                        "state": self.state(device_id)}
+        def bounded_int(key, minimum, maximum, default):
+            raw = body.get(key, default)
+            if isinstance(raw, bool) or not isinstance(raw, int) or not minimum <= raw <= maximum:
+                raise ValueError(f"{key} must be an integer within {minimum}..{maximum}")
+            return raw
+        try:
+            max_commands = bounded_int("max_commands", 1, MAX_SESSION_COMMANDS,
+                                       MAX_SESSION_COMMANDS)
+            max_session_duration_s = bounded_int(
+                "max_session_duration_s", 1, MAX_SESSION_DURATION_S,
+                MAX_SESSION_DURATION_S)
+            raw_validity = body.get("validity_s", MAX_AUTHORIZATION_VALIDITY_S)
+            if isinstance(raw_validity, bool) or not isinstance(raw_validity, (int, float)) or                     not math.isfinite(float(raw_validity)) or not 1 <= float(raw_validity) <= MAX_AUTHORIZATION_VALIDITY_S:
+                raise ValueError("validity_s must be within 1..900 seconds")
+            validity_s = float(raw_validity)
+        except ValueError as exc:
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error_message": str(exc), "state": self.state(device_id)}
+        with self._lock:
+            if device.id in self._sessions:
+                return {"request_status": "failure", "error_category": "session_active",
+                        "error_message": "Finish the active session before replacing authorization",
+                        "state": self.state(device_id)}
+            try:
+                template = self._load_authorization_template()
+                validate_command_token_file(template["command_token_file"])
+            except PhysicalCommandError as exc:
+                return {"request_status": "failure",
+                        "error_category": "authorization_template_unavailable",
+                        "error_message": str(exc), "state": self.state(device_id)}
+            path = authorization_path(self.physical_authorization_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            now = datetime.now(timezone.utc)
+            issued_at = now.isoformat()
+            expires_at = (now + timedelta(seconds=validity_s)).isoformat()
+            authorization = {
+                "authorization_id": f"manual-control-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}",
+                "operator": operator.strip(),
+                "experiment_id": experiment_id.strip(),
+                "device_id": PHYSICAL_DEVICE_ID,
+                "firmware": PHYSICAL_FIRMWARE,
+                "protocol_version": PHYSICAL_PROTOCOL_VERSION,
+                "gateway_channel": template.get("gateway_channel", PHYSICAL_CHANNEL),
+                "gateway_address": template.get("gateway_address", "127.0.0.1"),
+                "gateway_port": template.get("gateway_port", 18080),
+                "expected_serial_path": template["expected_serial_path"],
+                "command_token_file": str(Path(template["command_token_file"]).expanduser()),
+                "issued_at": issued_at,
+                "expires_at": expires_at,
+                "max_commands": max_commands,
+                "max_session_duration_s": max_session_duration_s,
+                "operator_on_site": True,
+                "independent_shutdown_ready": True,
+                "explicit_write_authorization": True,
+                "function_code": COMMAND_FUNCTION_CODE,
+                "allowed_commands": [
+                    {"kind": "operating_mode",
+                     "register_address": OPERATING_MODE_REGISTER_ADDRESS,
+                     "width": OPERATING_MODE_REGISTER_WIDTH,
+                     "function_code": COMMAND_FUNCTION_CODE,
+                     "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES)},
+                    {"kind": "passive_schedule",
+                     "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                     "width": PASSIVE_SCHEDULE_REGISTER_WIDTH,
+                     "function_code": COMMAND_FUNCTION_CODE,
+                     "gdes_min_w": 0, "gdes_max_w": 0,
+                     "blo_min_w": 0, "blo_max_w": 0,
+                     "bup_min_w": 0, "bup_max_w": REVIEWED_BUP_MAX_CHARGE_W,
+                     "require_blo_le_bup": True},
+                ],
+            }
+            temp_path = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
+            try:
+                fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(authorization, handle, indent=2)
+                    handle.write("\n")
+                validated = load_physical_command_authorization(temp_path, now=now)
+                if validated is None:
+                    raise PhysicalCommandError("Authorization validation failed")
+                os.replace(temp_path, path)
+                os.chmod(path, 0o600)
+                public = validated.to_public_dict()
+            except (OSError, PhysicalCommandError) as exc:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return {"request_status": "failure",
+                        "error_category": "authorization_create_failed",
+                        "error_message": str(exc), "state": self.state(device_id)}
+        return {"request_status": "success", "authorization": public,
+                "authorization_setup": self._authorization_setup_status(),
+                "state": self.state(device_id)}
+
+    def revoke_physical_authorization(self, device_id: str) -> dict[str, Any]:
+        try:
+            device = self._device(device_id)
+        except ValueError as exc:
+            return {"request_status": "failure", "error_category": "unknown_device",
+                    "error_message": str(exc)}
+        forbidden = self._forbidden(device)
+        if forbidden:
+            return {"request_status": "failure", "error_category": "control_forbidden",
+                    "error_message": forbidden["reason"], "state": self.state(device_id)}
+        with self._lock:
+            if device.id in self._sessions:
+                return {"request_status": "failure", "error_category": "session_active",
+                        "error_message": "Use Restore and finish to end the active session",
+                        "state": self.state(device_id)}
+            path = authorization_path(self.physical_authorization_path)
+            removed = False
+            try:
+                if path.exists():
+                    path.unlink()
+                    removed = True
+            except OSError as exc:
+                return {"request_status": "failure",
+                        "error_category": "authorization_revoke_failed",
+                        "error_message": str(exc), "state": self.state(device_id)}
+        return {"request_status": "success", "removed": removed,
+                "state": self.state(device_id)}
+
     def _ensure_session_continuous_hold(self, device, session: dict[str, Any]):
         """Start/keep the deadline-aware control hold for an authorized session."""
         authorization, _ = self._physical_authorization_for(device)
@@ -2202,9 +2457,12 @@ class InteractiveControlManager:
                 "session_duration_limit_s": session_limit,
                 "session_remaining_s": session_remaining,
                 "session_authorization_bound": (
-                    bool(session and session.get("physical_execution") and
-                         session["physical_execution"].get("authorization_id") ==
-                         authorization.authorization_id) if session else None),
+                    (lambda execution: (
+                        True if not execution.get("authorization_id") else
+                        execution.get("authorization_id") ==
+                        authorization.authorization_id))(
+                        session.get("physical_execution") or {})
+                    if session else None),
             })
         values = _research_values_from_live(live)
         envelope = None
@@ -2227,14 +2485,7 @@ class InteractiveControlManager:
                 session.get("research_window_samples") or [])
             original = session.get("original") or {}
             current = session.get("current_verified") or original
-            tracked = ("energy_storage_mode", "timeout_s", "timeout_action",
-                       "gdes_w", "blo_w", "bup_w", "allowed_feed_in_w",
-                       "allowed_grid_import_w", "unbalanced_support",
-                       "feed_in_limitation_mode", "feed_in_power_limit_w")
-            differences = {key: {"original": original.get(key),
-                                 "current_verified": current.get(key)}
-                           for key in tracked
-                           if original.get(key) != current.get(key)}
+            differences = self._restoration_differences(session)
             last_restore = session.get("last_restore") or {}
             restoration = {
                 "required": bool(differences),
@@ -2262,6 +2513,7 @@ class InteractiveControlManager:
             "session_id": session.get("session_id") if session else None,
             "physical_write_authorized": authorization is not None,
             "authorization": authorization_payload,
+            "authorization_setup": self._authorization_setup_status(),
             "continuous_acquisition": {
                 "available": control is not None,
                 "active": bool(hold and hold.get("active")),
@@ -5074,14 +5326,27 @@ class InteractiveControlManager:
             "restoration_results": restoration_results,
         }
 
-    def end_session(self, device_id: str) -> dict[str, Any]:
+    def end_session(self, device_id: str,
+                    body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             device = self._device(device_id)
-            session = self._sessions.pop(device.id, None)
+            session = self._sessions.get(device.id)
             if session is None:
                 return {"request_status": "failure", "error_category": "session_not_active",
                         "error_message": "No active interactive control session",
                         "state": self.state(device_id)}
+            differences = self._restoration_differences(session)
+            if differences:
+                return {
+                    "request_status": "failure",
+                    "error_category": "unrestored_settings",
+                    "status": "REFUSED_UNRESTORED_SETTINGS",
+                    "error_message": ("Original configuration is not restored; "
+                                      "use Restore and finish before ending the session"),
+                    "differences": differences,
+                    "state": self.state(device_id),
+                }
+            self._sessions.pop(device.id, None)
             session["status"] = "ended"
             generation = session.get("continuous_hold_generation")
             control = (getattr(self.runtime, "controls", {}) or {}).get(device.id)
@@ -5114,6 +5379,15 @@ class InteractiveControlManager:
                     store.close()
             result = {"request_status": "success", "session": self._session_public(session),
                       "physical_transmission": False}
+            if isinstance(body, Mapping) and body.get("revoke_authorization") is True:
+                path = authorization_path(self.physical_authorization_path)
+                try:
+                    removed = path.exists()
+                    if removed:
+                        path.unlink()
+                    result["authorization_revoked"] = removed
+                except OSError as exc:
+                    result["authorization_revoke_error"] = str(exc)
         return {**result, "state": self.state(device_id)}
 
 

@@ -1,208 +1,288 @@
-"""Browser acceptance for the restricted interactive inverter control panel."""
+"""Browser acceptance for the dedicated Inverter Control operator workspace."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import threading
 
 import pytest
+from aiohttp import web
 
-from test_ems_browser import _new_harness_page, _open_populated_workspace, _start_service
-from test_interactive_control import _seed_control_evidence
+from ari_sofar.web.keys import RUNTIME
+from test_unbalanced_support_physical import (
+    DummyOwnership, FakeSchedulePhysicalClient, RecordingAcquisitionControl,
+    _make_physical_service, _seed_zero_schedule,
+)
 
 
-def test_interactive_control_browser_session_review_apply_restore_and_end(tmp_path):
+def _start_control_service(tmp_path, *, with_template=True):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    auth_path = tmp_path / "physical-command-authorization.json"
+    template_path = tmp_path / "physical-authorization-template.json"
+    if with_template:
+        template_path.write_text(json.dumps({
+            "gateway_channel": "inverter_1",
+            "gateway_address": "127.0.0.1",
+            "gateway_port": 18080,
+            "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+            "command_token_file": str(tmp_path / "command.token"),
+        }))
+        template_path.chmod(0o600)
+    manager.physical_authorization_path = auth_path
+    manager.physical_authorization_template_path = template_path
+    manager.physical_post_write_wait_s = 0.0
+    fake_client = FakeSchedulePhysicalClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
+
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    result = {}
+
+    def run():
+        asyncio.set_event_loop(loop)
+
+        async def start():
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            result.update(runner=runner,
+                          port=site._server.sockets[0].getsockname()[1])
+
+        loop.run_until_complete(start())
+        ready.set()
+        loop.run_forever()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert ready.wait(10)
+
+    def stop():
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.run_until_complete(result["runner"].cleanup())
+        loop.close()
+
+    return {
+        "url": f"http://127.0.0.1:{result['port']}/",
+        "stop": stop,
+        "home": home, "lab": lab, "production": production,
+        "runtime": runtime, "manager": manager,
+        "auth_path": auth_path, "fake_client": fake_client,
+        "acquisition_control": acquisition_control,
+    }
+
+
+def _open_control_workspace(page, service):
+    page.goto(service["url"])
+    page.locator("#device-select option").nth(1).wait_for(state="attached", timeout=20000)
+    page.locator("#control-open").wait_for(state="visible", timeout=10000)
+    page.locator("#control-open").click()
+    drawer = page.locator('[data-drawer="control"]')
+    drawer.wait_for(state="visible", timeout=10000)
+    page.locator("#control-settings-card").wait_for(state="visible", timeout=10000)
+    page.wait_for_function(
+        "() => !['Loading', 'Loading…'].includes(document.getElementById('control-status-badge')?.textContent?.trim())",
+        timeout=15000)
+    return drawer
+
+
+def test_inverter_control_workspace_layout_no_duplicate_controls_and_advanced(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
-    service = _start_service(tmp_path, enabled=True)
+    service = _start_control_service(tmp_path, with_template=True)
     try:
-        now = datetime.now(timezone.utc)
-        _seed_control_evidence(service["production"], service["home"],
-                               now - timedelta(seconds=1))
-        _seed_control_evidence(service["production"], service["lab"],
-                               now - timedelta(seconds=1, milliseconds=1))
         with playwright.sync_playwright() as tool:
             browser = tool.chromium.launch()
-            context, page, errors = _new_harness_page(
-                browser, service, viewport={"width": 1520, "height": 940})
+            context = browser.new_context(viewport={"width": 1600, "height": 950})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
             try:
-                page.locator("#device-select").select_option(service["home"].id)
+                drawer = _open_control_workspace(page, service)
+                # Dedicated button + full-width workspace.
+                assert page.locator("#control-open").is_visible()
+                box = drawer.bounding_box()
+                assert box["width"] >= 1500
+                # Clean primary controls: large slider, numeric input, Apply buttons.
+                slider = page.locator("#control-bup-slider")
+                assert slider.get_attribute("type") == "range"
+                assert slider.get_attribute("min") == "0"
+                assert slider.get_attribute("max") == "400"
+                assert slider.is_disabled()
+                number = page.locator("#control-bup-number")
+                assert number.get_attribute("max") == "400"
+                assert number.is_disabled()
+                assert page.locator("#control-bup-apply").is_disabled()
+                assert page.locator("#control-mode-apply").is_disabled()
+                assert page.locator("#control-restore-finish").is_disabled()
+                assert page.locator("#control-authorize-start").is_disabled()
+                # Actual settings alongside adjustable values.
+                main_text = page.locator("#control-body").inner_text().lower()
+                for expected in ("actual physical mode", "verified setting",
+                                 "actual inverter bup", "gdes (fixed 0 w)",
+                                 "blo (fixed 0 w)"):
+                    assert expected in main_text
+                # Live measurements and graphs alongside controls.
+                assert page.locator("#control-live-grid [data-control-live]").count() >= 15
+                assert page.locator("#control-power-plot").is_visible()
+                assert page.locator("#control-phase-plot").is_visible()
+                page.wait_for_function("""() => document.querySelectorAll(
+                    '#control-power-plot path.control-chart-series, #control-power-plot circle').length > 0""",
+                    timeout=8000)
+                # Advanced content is moved into one separate collapsible section.
+                advanced = page.locator("#control-advanced")
+                assert advanced.count() == 1
+                assert page.locator("#control-advanced-parameter-table").is_hidden()
+                advanced.locator("summary").click()
+                page.locator("#control-advanced-parameter-body "
+                             'tr[data-control-parameter="bup_w"]').wait_for(
+                    state="visible", timeout=10000)
+                readiness = page.locator("#control-advanced-readiness").inner_text()
+                assert "Overall readiness" in readiness
+                assert "Command-specific" not in readiness or "operating_mode_selection" in readiness
+                restrictions = page.locator("#control-advanced-restrictions").inner_text()
+                assert "Exact unresolved restrictions" in restrictions
+                assert page.locator("#control-advanced-event-table").count() == 1
+                assert "protocol" in page.locator("#control-advanced-session").inner_text().lower()
+                # Advanced raw register readback is present for actual parameters.
+                bup_row = page.locator('#control-advanced-parameter-body '
+                                       'tr[data-control-parameter="bup_w"]')
+                assert "raw" in bup_row.inner_text().lower()
+                # EMS research workspace no longer duplicates control workflows.
+                page.locator('[data-drawer="control"] [data-close]').click()
                 page.locator("#ems-open").click()
-                drawer = page.locator('[data-drawer="ems"]')
-                drawer.wait_for(state="visible", timeout=10000)
-                page.locator("#ems-control-parameter-body "
-                             'tr[data-control-parameter="gdes_w"]').wait_for(
-                    timeout=10000)
-                page.locator('#ems-ac-regulation-body '
-                             'tr[data-ac-parameter="feed_in_limitation_mode"]').wait_for(
-                    timeout=10000)
-                assert "AC Power Regulation" in \
-                    page.locator("#ems-ac-regulation-heading").inner_text()
-                # AC Power Regulation compact section: actual ARI/Labor readbacks,
-                # documented meanings and command availability.
-                feed_mode_row = page.locator(
-                    '#ems-ac-regulation-body '
-                    'tr[data-ac-parameter="feed_in_limitation_mode"]')
-                assert "0 mode" in feed_mode_row.inner_text()
-                assert "0x0000" in feed_mode_row.inner_text()
-                unbal_row = page.locator(
-                    '#ems-ac-regulation-body '
-                    'tr[data-ac-parameter="unbalanced_support"]')
-                assert "1 mode" in unbal_row.inner_text()
-                bias_row = page.locator(
-                    '#ems-ac-regulation-body '
-                    'tr[data-ac-parameter="pcc_power_bias_w"]')
-                assert "Read-only" in bias_row.inner_text()
-                assert "falsify PCC measurements" in bias_row.inner_text()
-                peak_row = page.locator(
-                    '#ems-ac-regulation-body '
-                    'tr[data-ac-parameter="peak_shaving_max_import_power_w"]')
-                assert "Read-only" in peak_row.inner_text()
-                assert "—" in peak_row.inner_text()
-                mode_select = page.locator(
-                    '#ems-control-parameter-body '
-                    'tr[data-control-parameter="energy_storage_mode"] select')
-                assert mode_select.locator('option[value="4"]').count() == 1
-                assert "Peak Shaving" in mode_select.locator(
-                    'option[value="4"]').inner_text()
-                page.locator("#ems-control-readiness-details summary").click()
-                readiness_text = page.locator("#ems-control-readiness-body").inner_text()
-                for category in ("operating_mode_selection", "passive_scheduling",
-                                 "ac_power_regulation", "configuration_restoration"):
-                    assert category in readiness_text
-                assert "firmware_write_width_unverified" not in \
-                    readiness_text.split("Operating-mode selection", 1)[1].split(
-                        "Passive scheduling", 1)[0]
-                assert "Physical execution restricted" in \
-                    page.locator("#ems-control-banner").inner_text()
-                assert "preparation/review only" in \
-                    page.locator("#ems-control-banner").inner_text()
-                # Actual physical values and read-only extended fields are shown.
-                gdes_row = page.locator(
-                    '#ems-control-parameter-body tr[data-control-parameter="gdes_w"]')
-                assert "0 W" in gdes_row.inner_text()
-                ext_row = page.locator(
-                    '#ems-control-parameter-body '
-                    'tr[data-control-parameter="allowed_feed_in_w"]')
-                assert "0 W" in ext_row.inner_text()
-                assert "Read-only" in ext_row.inner_text()
-                ext_action = page.locator(
-                    '#ems-control-parameter-body '
-                    'tr[data-control-parameter="timeout_action"]')
-                assert "Read-only" in ext_action.inner_text()
-                # Proposed editing is disabled until a session is requested.
-                gdes_input = gdes_row.locator("input")
-                assert gdes_input.is_disabled()
-                manual_slider = page.locator("#manual-bup-slider")
-                assert manual_slider.count() == 1
-                assert manual_slider.get_attribute("min") == "0"
-                assert manual_slider.get_attribute("max") == "400"
-                assert manual_slider.get_attribute("type") == "range"
-                assert page.locator("#manual-bup-number").get_attribute("max") == "400"
-                assert page.locator("#manual-live-fields, #manual-energy").count() >= 1
-                manual_live_text = page.locator(
-                    '[data-ems-section="manual-research"]').inner_text().lower()
-                assert "battery charging power" in manual_live_text
-                assert "inverter l2 active power" in manual_live_text
-                assert "pcc l1 active power" in manual_live_text
-                assert "integrated" in manual_live_text
-                assert "grid-import" in manual_live_text
+                page.locator('[data-drawer="ems"]').wait_for(state="visible", timeout=10000)
+                ems = page.locator('[data-drawer="ems"]')
+                assert ems.locator("input[type=range]").count() == 0
+                assert page.locator("#manual-bup-slider").count() == 0
+                assert page.locator("#ems-control-parameter-body").count() == 0
+                assert page.locator("#ems-readiness-state").count() == 0
+                assert not errors, errors
+                page.screenshot(path="/tmp/opencode/inverter-control-synthetic.png", full_page=True)
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
 
-                page.locator("#ems-control-session").click()
-                page.locator("#ems-control-session-state").get_by_text(
-                    "Active session", exact=False).wait_for(timeout=10000)
-                assert "no physical command transmitted" in \
-                    page.locator("#ems-control-message").inner_text().lower()
-                assert not gdes_input.is_disabled()
 
-                # Direct prepared charging-window selection (Gdes=0, Blo=0).
-                window_select = page.locator("#ems-control-charging-window")
-                assert window_select.is_enabled()
-                assert window_select.locator('option[value="400"]').count() == 1
-                window_select.select_option("200")
-                page.locator("#ems-control-message").get_by_text(
-                    "Proposal updated: 0/0/200 W", exact=False).wait_for(timeout=10000)
-                assert page.locator(
-                    '#ems-control-parameter-body tr[data-control-parameter="bup_w"] input'
-                ).input_value() == "200"
+def test_inverter_control_browser_authorized_manual_workflow_simulated(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1600, "height": 950})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                assert not service["auth_path"].exists()
+                # Operator independently authorizes bounded session in the UI.
+                page.locator("#control-confirm-onsite").check()
+                page.locator("#control-confirm-shutdown").check()
+                page.locator("#control-confirm-write").check()
+                page.locator("#control-auth-max-commands").fill("8")
+                page.locator("#control-auth-duration").fill("600")
+                page.locator("#control-auth-validity").fill("300")
+                assert page.locator("#control-authorize-start").is_enabled()
+                page.locator("#control-authorize-start").click()
+                page.wait_for_function("""() => {
+                  const badge = document.getElementById('control-status-badge');
+                  const state = document.getElementById('control-session-state');
+                  return badge?.textContent?.trim() === 'Session active' &&
+                         /Session: active/.test(state?.textContent || '');
+                }""", timeout=20000)
+                assert service["auth_path"].exists()
+                assert service["auth_path"].stat().st_mode & 0o077 == 0
+                assert service["acquisition_control"].control_hold["active"] is True
+                assert service["fake_client"].writes == []
+                # Controls become active; live refresh continues.
+                assert page.locator("#control-mode-select").is_enabled()
+                assert page.locator("#control-bup-slider").is_enabled()
+                assert page.locator("#control-bup-apply").is_enabled()
+                assert page.locator("#control-restore-finish").is_enabled()
+                assert "Authorization ACTIVE" in page.locator(
+                    "#control-authorization-summary").inner_text()
+                assert "1/8" not in page.locator("#control-budget-state").inner_text()
 
-                # Editing a proposal never transmits and triggers validation/review data.
-                bup_input = page.locator(
-                    '#ems-control-parameter-body tr[data-control-parameter="bup_w"] input')
-                bup_input.fill("150")
-                bup_input.dispatch_event("change")
-                page.locator("#ems-control-message").get_by_text(
-                    "Proposal updated — no physical command transmitted.",
-                    exact=False).wait_for(timeout=10000)
-                page.wait_for_function(
-                    "() => !document.querySelector("
-                    "'#ems-ac-regulation-body tr[data-ac-parameter=\"feed_in_power_limit_w\"] input')"
-                    ".disabled")
-                # Read-only fields have no editable input.
-                assert ext_row.locator("input").count() == 0
-                assert bias_row.locator("input").count() == 0
-                # Editing AC Power Regulation proposal never transmits either.
-                feed_power_input = page.locator(
-                    '#ems-ac-regulation-body '
-                    'tr[data-ac-parameter="feed_in_power_limit_w"] input')
-                assert feed_power_input.is_enabled()
-                feed_power_input.fill("200")
-                feed_power_input.dispatch_event("change")
-                page.wait_for_function(
-                    "() => !document.querySelector("
-                    "'#ems-ac-regulation-body tr[data-ac-parameter=\"unbalanced_support\"] select')"
-                    ".disabled")
-                unbal_select = page.locator(
-                    '#ems-ac-regulation-body '
-                    'tr[data-ac-parameter="unbalanced_support"] select')
-                unbal_select.select_option("0")
-                page.locator("#ems-control-message").get_by_text(
-                    "Proposal updated", exact=False).wait_for(timeout=10000)
+                # Apply Passive mode.
+                page.locator("#control-mode-select").select_option("3")
+                page.locator("#control-mode-apply").click()
+                page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                assert service["fake_client"].writes == [(0x1110, [3])]
+                assert "3" in page.locator("#control-mode-verified").inner_text()
+                assert "2/8" not in page.locator("#control-budget-state").inner_text()
 
-                page.locator("#ems-control-review").click()
-                page.locator("#ems-control-message").get_by_text(
-                    "Command reviewed", exact=False).wait_for(timeout=10000)
-                page.locator("#ems-control-review-details summary").click()
-                review_text = page.locator("#ems-control-review-body").inner_text()
-                assert "six_word_v122_community" in review_text
-                assert "ten_word_v141_v143" in review_text
-                assert "two_word_feed_in_limit_block_fc16" in review_text
-                assert "prepare_unbalanced_support_mode" in review_text
-                assert "firmware_write_applicability=unverified" in review_text
-                assert "executable=false" in review_text
+                # Apply Bup 120 W via large slider/numeric input + Apply.
+                page.locator("#control-bup-number").fill("120")
+                page.locator("#control-bup-number").dispatch_event("input")
+                assert page.locator("#control-bup-slider").input_value() == "120"
+                page.locator("#control-bup-apply").click()
+                page.wait_for_function("""() => /Bup 120 W applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                assert service["fake_client"].writes == [
+                    (0x1110, [3]), (0x1187, [0, 0, 0, 0, 0, 120])]
+                assert "120" in page.locator("#control-bup-verified").inner_text()
+                assert "Restoration REQUIRED" in page.locator(
+                    "#control-restoration-state").inner_text()
+                # Live values and graphs update after the command.
+                assert page.locator("#control-live-grid [data-control-live]").count() >= 15
+                # Session termination with unrestored settings is refused.
+                refused = page.evaluate("""async () => {
+                  const response = await fetch('/api/v1/ems/devices/inverter_home/control/session/end',
+                    {method:'POST', credentials:'same-origin',
+                     headers:{'Content-Type':'application/json'}, body:'{}'});
+                  return await response.json();
+                }""")
+                assert refused["request_status"] == "failure"
+                assert refused["error_category"] == "unrestored_settings"
+                assert service["acquisition_control"].control_hold["active"] is True
 
-                page.locator("#ems-control-apply").click()
-                page.locator("#ems-control-message").get_by_text(
-                    "physical_execution_restricted", exact=False).wait_for(timeout=10000)
-                review_text = page.locator("#ems-control-review-body").inner_text()
-                assert "Last apply: REFUSED_PRECONDITIONS_NOT_SATISFIED" in review_text
-                assert "firmware_write_width_unverified" in review_text
-                assert "physical_transmission=false" in review_text
-
-                page.locator("#ems-control-restore").click()
-                page.locator("#ems-control-message").get_by_text(
-                    "PREPARED_RESTORATION_NOT_EXECUTED", exact=False).wait_for(
-                    timeout=10000)
-                review_text = page.locator("#ems-control-review-body").inner_text()
-                assert "Last restore preview: PREPARED_RESTORATION_NOT_EXECUTED" in review_text
-                assert "Restoration plan:" in review_text
-                assert "restore_feed_in_limitation_block_0x1023" in review_text
-                assert "restore_unbalanced_support_0x1038" in review_text
-
-                page.locator("#ems-control-end").click()
-                page.locator("#ems-control-message").get_by_text(
-                    "Control session ended", exact=False).wait_for(timeout=10000)
-                page.locator("#ems-control-session-state").get_by_text(
-                    "No active control session", exact=False).wait_for(timeout=10000)
-                assert page.locator("#ems-control-session").is_enabled()
-                assert page.locator("#ems-control-apply").is_disabled()
-
-                # Command/session events become non-measurement markers in the
-                # existing measurement history chart.
-                page.locator('[data-drawer="ems"] [data-close]').click()
-                page.locator("#history-plot .history-command-event").first.wait_for(
-                    state="attached", timeout=12000)
-                assert page.locator("#history-plot .history-command-event").count() >= 2
-                # Capture private deployment evidence outside Git.
-                page.screenshot(path="/tmp/opencode/arisoft-interactive-control.png",
-                                full_page=True)
+                # One Restore and finish button restores, verifies, ends and revokes.
+                page.locator("#control-restore-finish").click()
+                page.wait_for_function("""() => /restored and verified/.test(
+                    document.getElementById('control-message')?.textContent || '') &&
+                    /session finished/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert service["fake_client"].writes[-2:] == [
+                    (0x1187, [0, 0, 0, 0, 0, 0]), (0x1110, [0])]
+                assert not service["auth_path"].exists()
+                assert service["acquisition_control"].control_hold["active"] is False
+                page.wait_for_function("""() => {
+                  const badge = document.getElementById('control-status-badge');
+                  return badge?.textContent?.trim() === 'Locked';
+                }""", timeout=15000)
+                assert page.locator("#control-authorize-start").is_visible()
+                assert page.locator("#control-authorize-start").is_disabled()
+                assert page.locator("#control-auth-form").is_visible()
+                assert page.locator("#control-bup-slider").is_disabled()
+                assert page.locator("#control-restore-finish").is_disabled()
+                # Audit markers are available in the advanced section only.
+                page.locator("#control-advanced summary").click()
+                events_text = page.locator("#control-advanced-event-body").inner_text()
+                assert "physical_command_completed" in events_text
+                assert "session" in events_text.lower()
+                # Authorization confirmations must be checked again for a new session.
+                assert not page.locator("#control-confirm-onsite").is_checked()
                 assert not errors, errors
             finally:
                 page.close()

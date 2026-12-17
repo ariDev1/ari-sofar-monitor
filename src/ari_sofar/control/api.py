@@ -146,8 +146,24 @@ async def control_restore(request):
 
 async def control_session_end(request):
     device = _device(request)
+    body = await _json_object(request)
     result = await asyncio.to_thread(
-        _manager(request).end_session, device.id)
+        _manager(request).end_session, device.id, body)
+    return web.json_response(result)
+
+
+async def control_authorization_create(request):
+    device = _device(request)
+    body = await _json_object(request)
+    result = await asyncio.to_thread(
+        _manager(request).create_physical_authorization, device.id, body)
+    return web.json_response(result)
+
+
+async def control_authorization_revoke(request):
+    device = _device(request)
+    result = await asyncio.to_thread(
+        _manager(request).revoke_physical_authorization, device.id)
     return web.json_response(result)
 
 
@@ -221,6 +237,11 @@ def register_control_routes(app):
                         control_restore)
     app.router.add_post("/api/v1/ems/devices/{device_id}/control/session/end",
                         control_session_end)
+    app.router.add_post("/api/v1/ems/devices/{device_id}/control/authorization",
+                        control_authorization_create)
+    app.router.add_post(
+        "/api/v1/ems/devices/{device_id}/control/authorization/revoke",
+        control_authorization_revoke)
     app.router.add_post(
         "/api/v1/ems/devices/{device_id}/control/preflight-verification",
         control_preflight_verification)

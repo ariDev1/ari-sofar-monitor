@@ -138,34 +138,25 @@ def test_ems_workspace_visible_enabled_readonly_sections_and_chart(ems_service):
         drawer = page.locator('[data-drawer="ems"]')
         drawer.wait_for(state="visible", timeout=10000)
         page.get_by_text("Shadow mode — no physical control", exact=True).wait_for(timeout=10000)
-        # All required workspace sections are present.
+        # All required read-only research sections are present.
         for heading in ("Research status", "Electrical operating conditions",
-                        "Control readiness", "Manual Research Control",
-                        "Interactive physical control",
                         "Strategy comparison", "Historical analysis", "ARI versus Labor"):
             page.get_by_text(heading, exact=False).first.wait_for(timeout=10000)
-        page.locator("#ems-readiness-state").get_by_text(
-            "Read-only readiness from persisted evidence", exact=False).wait_for(timeout=10000)
         workspace_text = drawer.inner_text()
-        assert "Physical control locked" in workspace_text
-        assert "Not granted — physical control locked" in workspace_text
         assert "ARI synthetic" in workspace_text
-        assert "self-use" not in workspace_text or True  # mode unavailable if state missing
         assert "Zero PCC" in workspace_text
         assert "Autonomous reference" in workspace_text
         assert "Phase-aware analysis" in workspace_text
         assert "Phase cancellation" in workspace_text
         assert "Feasibility unknown" in workspace_text
-        # Manual Research Control exposes the commissioned Bup slider 0–400 W.
-        sliders = page.locator('[data-drawer="ems"] input[type="range"]')
-        assert sliders.count() == 1
-        assert page.locator('#manual-bup-slider').get_attribute("max") == "400"
-        assert page.locator('#manual-bup-number').get_attribute("max") == "400"
-        assert page.locator("#ems-control-session").count() == 1
-        assert page.locator("#ems-control-review").count() == 1
-        assert page.locator("#ems-control-apply").count() == 1
-        assert page.locator("#ems-control-restore").count() == 1
-        assert page.locator("#ems-control-end").count() == 1
+        # The dedicated Inverter Control button owns control workflows; the EMS
+        # research workspace no longer duplicates sliders, controls or readiness.
+        assert page.locator("#control-open").is_visible()
+        assert page.locator('[data-drawer="control"]').is_hidden()
+        assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
+        assert page.locator("#manual-bup-slider").count() == 0
+        assert page.locator("#ems-control-session").count() == 0
+        assert page.locator("#ems-readiness-state").count() == 0
         assert page.locator('[data-drawer="ems"]').get_by_text(
             "Shadow mode — no physical control", exact=True).is_visible()
         # Strategy table has hypothetical targets and analysis-only status.
@@ -245,7 +236,8 @@ def test_ems_workspace_hidden_by_default_and_theme_compatible(ems_disabled_servi
                 " border: getComputedStyle(e.querySelector('.ems-section')).borderTopColor})")
             assert style["color"] == color, (theme, style)
             assert page.locator("#ems-strategy-table tr[data-strategy=zero_pcc]").count() == 1
-            assert page.get_by_text("Physical control locked", exact=True).is_visible()
+            assert page.locator("#control-open").is_visible()
+            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
             assert not errors, (theme, errors)
             page.close()
             context.close()
@@ -379,8 +371,6 @@ def _open_populated_workspace(page, service):
         state="visible", timeout=10000)
     page.locator("#ems-history-plot path.ems-series").first.wait_for(timeout=10000)
     page.locator("#ems-comparison-body tr[data-metric]").first.wait_for(timeout=10000)
-    page.locator("#ems-readiness-state").get_by_text(
-        "Read-only readiness from persisted evidence", exact=False).wait_for(timeout=10000)
     page.locator("#ems-body").get_by_text("Zero PCC", exact=True).first.wait_for(timeout=5000)
     return drawer
 
@@ -397,7 +387,7 @@ def _observer_summary(page):
       const host = document.getElementById("ems-body");
       return {
         sample_count: obs.samples.length,
-        blank_samples: obs.samples.filter(s => s.sections < 7 || s.rows < 3 ||
+        blank_samples: obs.samples.filter(s => s.sections < 5 || s.rows < 3 ||
           s.paths < 1 || s.comparisonRows < 1 || s.loading).length,
         min_sections: Math.min(...obs.samples.map(s => s.sections)),
         min_rows: Math.min(...obs.samples.map(s => s.rows)),
@@ -509,7 +499,7 @@ def test_ems_workspace_continuous_refresh_keeps_dom_visible_and_selections(ems_s
             assert summary["sample_count"] >= 20
             assert summary["blank_samples"] == 0, summary
             assert summary["loading_samples"] == 0, summary
-            assert summary["min_sections"] == 8, summary
+            assert summary["min_sections"] == 5, summary
             assert summary["min_rows"] >= 3, summary
             assert summary["removed"] == 0, summary
             assert summary["removed_sections"] == 0, summary
@@ -709,8 +699,8 @@ def test_ems_workspace_device_switches_range_pending_close_reopen_and_cleanup(em
                       if item["start"] >= reopen_mark and _resource(item).startswith("latest:")]
             assert 2 <= len(recent) <= 4, len(recent)
             _assert_no_overlaps(_ems_logs(page))
-            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 1
-            assert page.locator('#manual-bup-slider').get_attribute("max") == "400"
+            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
+            assert page.locator("#control-open").is_visible()
             assert not errors, errors
         finally:
             page.close()
@@ -718,41 +708,31 @@ def test_ems_workspace_device_switches_range_pending_close_reopen_and_cleanup(em
             browser.close()
 
 
-def test_control_readiness_persistent_refresh_and_error_retention(ems_service):
+def test_control_workspace_refresh_and_error_retention(ems_service):
     playwright = pytest.importorskip("playwright.sync_api")
     with playwright.sync_playwright() as tool:
         browser = tool.chromium.launch()
         context, page, errors = _new_harness_page(browser, ems_service)
         try:
-            _open_populated_workspace(page, ems_service)
-            _install_observer(page)
-            initial = page.locator('[data-ems-field="overall_status"]').inner_text()
-            assert initial and initial != "—"
-            assert page.locator("#ems-readiness-banner").inner_text() == "Physical control locked"
-            # Delayed readiness response must not clear the populated section.
-            _configure_rules(page, delay={"match": "/control-readiness",
-                                          "delayMs": 700, "times": 1})
-            page.wait_for_function("""() => window.__emsTest.logs.some(entry =>
-              entry.url.includes('/control-readiness') && entry.delayed)""",
-              timeout=8000)
-            assert page.locator("#ems-readiness-banner").inner_text() == "Physical control locked"
-            assert page.locator('[data-ems-field="overall_status"]').inner_text() not in ("", "—")
-            page.wait_for_timeout(5200)
-            # A readiness failure retains last valid values and marks stale.
-            _configure_rules(page, fail={"match": "/control-readiness", "fail": True,
-                                         "times": 1, "delayMs": 20})
-            page.get_by_text("Temporary API failure — showing last valid control readiness",
-                             exact=False).wait_for(timeout=8000)
-            assert page.locator('[data-ems-field="overall_status"]').inner_text() not in ("", "—")
-            assert page.locator("#ems-readiness-banner").inner_text() == "Physical control locked"
-            assert page.locator("#ems-readiness-blockers").inner_text().strip()
-            summary = _observer_summary(page)
-            assert summary["blank_samples"] == 0, summary
-            assert summary["removed"] == 0, summary
-            assert summary["same_readiness"] and summary["same_readiness_field"]
-            assert page.locator("#ems-control-session").count() == 1
-            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 1
-            assert page.locator('#manual-bup-slider').get_attribute("max") == "400"
+            page.locator("#control-open").click()
+            page.locator('[data-drawer="control"]').wait_for(state="visible", timeout=10000)
+            page.wait_for_function("""() => !['Loading', 'Loading…'].includes(
+                document.getElementById('control-status-badge')?.textContent?.trim())""",
+                timeout=12000)
+            initial = page.locator("#control-status-text").inner_text()
+            assert initial and "inverter control workspace" in initial
+            # A temporary state API failure retains the last valid workspace.
+            _configure_rules(page, fail={
+                "match": "/api/v1/ems/devices/inverter_home/control",
+                "fail": True, "times": 1, "delayMs": 20})
+            page.wait_for_function("""() => /Temporary API failure/.test(
+                document.getElementById('control-message')?.textContent || '')""",
+                timeout=10000)
+            assert page.locator("#control-status-text").inner_text() == initial
+            page.locator("#control-advanced summary").click()
+            page.locator("#control-advanced-parameter-body "
+                         'tr[data-control-parameter="energy_storage_mode"]').wait_for(
+                state="visible", timeout=10000)
             assert not errors, errors
         finally:
             page.close()
@@ -760,32 +740,26 @@ def test_control_readiness_persistent_refresh_and_error_retention(ems_service):
             browser.close()
 
 
-def test_control_readiness_workspace_shows_limits_watchdog_and_details(ems_service):
+def test_control_workspace_advanced_shows_limits_readiness_and_details(ems_service):
     playwright = pytest.importorskip("playwright.sync_api")
     with playwright.sync_playwright() as tool:
         browser = tool.chromium.launch()
         context, page, errors = _new_harness_page(browser, ems_service)
         try:
-            _open_populated_workspace(page, ems_service)
-            for field in ("configured_battery_limits", "pack_current_limits",
-                          "watchdog_configuration", "overall_status",
-                          "operating_mode", "fault_status", "bms_alarm_status"):
-                assert page.locator(f'[data-ems-field="{field}"]').count() == 1
-            details = page.locator("#ems-readiness-details")
-            assert details.count() == 1
-            details.locator("summary").click()
-            body = page.locator("#ems-readiness-details-body")
-            body.wait_for(state="visible", timeout=5000)
-            text = body.inner_text()
-            assert "Capability masks" in text
-            assert "Unresolved manufacturer semantics" in text
-            assert "candidate battery power limits" not in page.locator(
-                "#ems-body").inner_text().lower().replace("research candidate", "")
-            assert page.locator("#ems-readiness-banner").inner_text() == "Physical control locked"
-            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 1
-            assert page.locator('#manual-bup-slider').get_attribute("max") == "400"
-            assert page.locator("#ems-control-session").count() == 1
-            assert page.locator("#ems-control-banner").inner_text().startswith("Physical execution restricted")
+            page.locator("#control-open").click()
+            page.locator('[data-drawer="control"]').wait_for(state="visible", timeout=10000)
+            page.locator("#control-advanced summary").click()
+            readiness = page.locator("#control-advanced-readiness")
+            readiness.get_by_text("Overall readiness", exact=False).wait_for(timeout=10000)
+            text = readiness.inner_text()
+            assert "Blockers" in text
+            assert "operating_mode_selection" in text or "Passive" in text
+            restrictions = page.locator("#control-advanced-restrictions").inner_text()
+            assert "Exact unresolved restrictions" in restrictions
+            assert "protocol" in page.locator("#control-advanced-session").inner_text().lower()
+            rows = page.locator("#control-advanced-parameter-body tr[data-control-parameter]")
+            assert rows.count() >= 8
+            assert page.locator("#control-advanced-ac-table").count() == 1
             assert not errors, errors
         finally:
             page.close()

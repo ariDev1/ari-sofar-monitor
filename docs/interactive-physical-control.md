@@ -390,3 +390,42 @@ step:
 - Read-only/control API additions: `POST .../control/research-envelope` and the
   existing `POST .../control/observation-acquisition` endpoint; no new physical
   register writes or gateway changes were introduced during development.
+
+
+## 15. Dedicated Inverter Control workspace redesign (2026-12-17)
+
+The operator control workflow now lives in a dedicated full-width **Inverter
+Control** workspace opened from the main viewer button (`#control-open`). The
+EMS research workspace is read-only research only; the old in-EMS manual and
+restricted-control panels are no longer rendered, removing duplicate workflows.
+
+- Primary controls: large operating-mode selector with explicit Apply and a
+  `0–400 W` Bup slider synchronized with a precise integer input and Apply.
+  Gdes=0 W and Blo=0 W are fixed; actual physical register values, raw
+  readbacks, verified session settings and latest readback are shown beside
+  the adjustable values.
+- Live electrical measurements and two live SVG trend graphs (power and PCC
+  phases) are shown beside the controls, with session/current-setting
+  integrated energy from the existing sample integration.
+- Authorization is integrated into the workspace: explicit on-site,
+  independent-shutdown-ready and explicit-write confirmations plus bounded
+  command/session/validity limits call `POST .../control/authorization`, which
+  writes the existing owner-only short-lived authorization file atomically
+  using a local owner-only workstation template (serial/token paths are not
+  committed or returned in public payloads). `POST
+  .../control/authorization/revoke` removes an unused authorization.
+- **Restore original configuration & finish** is the single completion action:
+  it verifies restoration, ends the session, stops the continuous acquisition
+  hold and removes the authorization file (`revoke_authorization=true`).
+  Backend `end_session` refuses `unrestored_settings` while verified current
+  values differ from the captured original, and keeps the session/hold active.
+- Diagnostics, raw parameter readbacks, protocol/authorization/session details,
+  restrictions, review/restoration evidence and hash-chained audit events are
+  collapsed into one separate **Advanced** section. Existing electrical
+  protections, BMS/freshness preflight, exact reviewed scopes, gateway
+  restrictions, no-retry behavior and Labor prohibition are unchanged.
+- Verified with synthetic/simulated hardware in backend and browser tests,
+  including operator authorization, Passive mode apply, Bup apply, refused
+  unrestored termination, ordered restore verification, session end and
+  authorization cleanup. No physical writes were transmitted during development
+  or deployment.

@@ -2011,11 +2011,27 @@ def test_manual_research_control_state_envelope_energy_and_change_markers(tmp_pa
                 {"from": 0, "to": 3}
                 for marker in markers), markers
 
-            # Ending the session stops the continuous observation hold.
-            ended = await (await client.post(
+            # Ending is refused while verified settings differ from original.
+            refused_end = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/session/end",
                 json={})).json()
-            assert ended["request_status"] == "success"
+            assert refused_end["request_status"] == "failure"
+            assert refused_end["error_category"] == "unrestored_settings"
+            assert refused_end["state"]["session_active"] is True
+            assert acquisition_control.control_hold["active"] is True
+
+            # Restore original configuration, then finish and revoke authorization.
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+            assert ended["authorization_revoked"] is True
+            assert not auth_path.exists()
             assert acquisition_control.control_hold["active"] is False
             assert acquisition_control.hold_requests[-1][0] == "stop"
         finally:
@@ -2048,3 +2064,158 @@ def test_research_energy_integration_is_trapezoidal_and_gap_aware():
     gap_result = _integrate_research_samples(gapped)
     assert gap_result["covered_s"] == 0.0
     assert gap_result["energy_wh"]["battery_charge_power_w"] == 0.0
+
+
+def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    auth_path = tmp_path / "operator-physical-authorization.json"
+    template_path = tmp_path / "physical-authorization-template.json"
+    template_path.write_text(json.dumps({
+        "gateway_channel": "inverter_1",
+        "gateway_address": "127.0.0.1",
+        "gateway_port": 18080,
+        "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+        "command_token_file": str(tmp_path / "command.token"),
+    }))
+    template_path.chmod(0o600)
+    manager.physical_authorization_path = auth_path
+    manager.physical_authorization_template_path = template_path
+    fake_client = FakeSchedulePhysicalClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            setup = state["manual_research"]["authorization_setup"]
+            assert setup["configured"] is True
+            assert setup["limits"]["max_commands"] == 8
+            assert "expected_serial_path" not in json.dumps(setup)
+
+            # Explicit on-site confirmations are mandatory.
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={"operator_on_site": True})).json()
+            assert refused["request_status"] == "failure"
+            assert "independent_shutdown_ready" in refused["error_message"]
+            assert not auth_path.exists()
+
+            # Labor can never be authorized.
+            lab_refused = await (await client.post(
+                f"/api/v1/ems/devices/{lab.id}/control/authorization",
+                json={"operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert lab_refused["request_status"] == "failure"
+            assert lab_refused["error_category"] == "control_forbidden"
+
+            created = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={"operator": "owner-on-site",
+                      "experiment_id": "manual-control",
+                      "max_commands": 6,
+                      "max_session_duration_s": 300,
+                      "validity_s": 120,
+                      "operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert created["request_status"] == "success", created
+            assert auth_path.exists()
+            assert auth_path.stat().st_mode & 0o077 == 0
+            public = created["authorization"]
+            assert public["max_commands"] == 6
+            assert public["max_session_duration_s"] == 300
+            assert public["operator_on_site"] is True
+            assert public["independent_shutdown_ready"] is True
+            assert public["explicit_write_authorization"] is True
+            assert {scope["kind"] for scope in public["allowed_commands"]} == {
+                "operating_mode", "passive_schedule"}
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            manual = state["manual_research"]
+            assert manual["authorization"]["granted"] is True
+            assert manual["authorization"]["max_commands"] == 6
+            assert manual["authorization"]["commands_remaining"] == 6
+            assert "creation_token" not in json.dumps(created)
+
+            # A prepared authorization can be cancelled before session start.
+            revoked = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
+                json={})).json()
+            assert revoked["request_status"] == "success"
+            assert revoked["removed"] is True
+            assert not auth_path.exists()
+
+            # Re-authorize and start session through the same operator workflow.
+            created = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={"operator": "owner-on-site",
+                      "experiment_id": "manual-control",
+                      "max_commands": 8,
+                      "max_session_duration_s": 600,
+                      "validity_s": 300,
+                      "operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert created["request_status"] == "success", created
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "owner-on-site",
+                      "experiment_id": "manual-control"})).json()
+            assert session["request_status"] == "success", session
+            assert acquisition_control.control_hold["active"] is True
+
+            # Apply Passive 3 and Bup 120 through existing propose/review/apply.
+            for values in ({"energy_storage_mode": 3},
+                           {"gdes_w": 0, "blo_w": 0, "bup_w": 120}):
+                proposed = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/propose",
+                    json={"values": values})).json()
+                assert proposed["request_status"] == "success", proposed
+                await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/review", json={})
+                applied = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/apply",
+                    json={})).json()
+                assert applied["request_status"] == "success", applied
+            assert fake_client.writes == [(0x1110, [3]), (0x1187, [0, 0, 0, 0, 0, 120])]
+
+            # Session termination is refused until original configuration is restored.
+            end_refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert end_refused["request_status"] == "failure"
+            assert end_refused["error_category"] == "unrestored_settings"
+            assert auth_path.exists()
+            assert acquisition_control.control_hold["active"] is True
+
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert fake_client.writes[-2:] == [
+                (0x1187, [0, 0, 0, 0, 0, 0]), (0x1110, [0])]
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+            assert ended["authorization_revoked"] is True
+            assert not auth_path.exists()
+            assert acquisition_control.control_hold["active"] is False
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["session_active"] is False
+            assert state["manual_research"]["authorization"]["granted"] is False
+        finally:
+            await client.close()
+    asyncio.run(run())

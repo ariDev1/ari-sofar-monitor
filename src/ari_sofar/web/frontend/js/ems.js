@@ -850,8 +850,10 @@ function mountSkeleton() {
     controlParamTable, acRegulationHeading, acRegulationTable, acRegulationNote,
     controlReadinessDetails, controlReviewDetails, controlRestrictionsDetails);
 
-  host.append(statusSection, conditionsSection, readinessSection, manualSection,
-              controlSection, strategySection, historySection, comparisonSection);
+  // The dedicated Inverter Control workspace owns all control/authorization
+  // workflows; this EMS research workspace remains read-only research only.
+  host.append(statusSection, conditionsSection, strategySection,
+              historySection, comparisonSection);
 
   state.elements = {
     authorityNote, latestState, statusFields: statusList.map,
@@ -1007,12 +1009,6 @@ function startTimers() {
   state.timers.comparison = setInterval(() => {
     if (state.active && !state.inFlight.comparison) refreshComparison();
   }, REFRESH_COMPARISON_MS);
-  state.timers.readiness = setInterval(() => {
-    if (state.active && !state.inFlight.readiness) refreshReadiness();
-  }, REFRESH_READINESS_MS);
-  state.timers.control = setInterval(() => {
-    if (state.active && !state.inFlight.control) refreshControl();
-  }, REFRESH_CONTROL_MS);
 }
 
 export function updateEmsVisibility(status) {
@@ -3215,16 +3211,12 @@ export async function loadEmsWorkspace(deviceId) {
     // DOM visible and refresh resources independently.
     renderAuthority();
     renderLatest();
-    renderReadiness();
-    renderControl();
     renderHistory();
     renderComparison();
   }
   if (refreshNow) {
     refreshStatus();
     refreshLatest();
-    refreshReadiness();
-    refreshControl();
     refreshHistory({reset: changed || state.historyDeviceId !== deviceId});
     refreshComparison();
   }

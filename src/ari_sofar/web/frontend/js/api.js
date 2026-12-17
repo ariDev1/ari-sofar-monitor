@@ -102,8 +102,12 @@ async function postJson(path, body = undefined) {
 }
 const controlPath = id => `/api/v1/ems/devices/${encodeURIComponent(id)}/control`;
 export const interactiveControlState = (id, signal) => get(controlPath(id), signal);
-export const interactiveControlSession = id =>
-  postJson(`${controlPath(id)}/session`, {});
+export const interactiveControlSession = (id, body = {}) =>
+  postJson(`${controlPath(id)}/session`, body);
+export const interactiveControlAuthorization = (id, body) =>
+  postJson(`${controlPath(id)}/authorization`, body);
+export const interactiveControlAuthorizationRevoke = id =>
+  postJson(`${controlPath(id)}/authorization/revoke`, {});
 export const interactiveControlPropose = (id, values) =>
   postJson(`${controlPath(id)}/propose`, {values});
 export const interactiveControlReview = id =>
@@ -112,8 +116,8 @@ export const interactiveControlApply = id =>
   postJson(`${controlPath(id)}/apply`, {});
 export const interactiveControlRestore = id =>
   postJson(`${controlPath(id)}/restore`, {});
-export const interactiveControlEnd = id =>
-  postJson(`${controlPath(id)}/session/end`, {});
+export const interactiveControlEnd = (id, body = {}) =>
+  postJson(`${controlPath(id)}/session/end`, body);
 export const interactiveControlResearchEnvelope = (id, body) =>
   postJson(`${controlPath(id)}/research-envelope`, body);
 export const controlEvents = (id, start, end, signal) => get(
