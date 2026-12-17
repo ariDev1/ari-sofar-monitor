@@ -121,10 +121,11 @@ class GatewayCommandRule:
 
 @dataclass(frozen=True)
 class GatewayCommandConfig:
-    """Separate owner-only write-token command binding for exact ARI 0x1038.
+    """Separate owner-only write-token binding for exact reviewed commands.
 
     This is not a generic write endpoint: only the reviewed single-word FC16
-    Unbalanced Support command with values {0, 1} is representable.
+    commands are representable: 0x1038 Unbalanced Support {0,1} and 0x1110
+    Energy Storage Mode {0,3}.
     """
     token_file: str
     channel: str
@@ -133,7 +134,18 @@ class GatewayCommandConfig:
     firmware: str
     protocol_version: str
     expected_serial_path: str
-    rule: GatewayCommandRule
+    rules: tuple[GatewayCommandRule, ...]
+
+    @property
+    def rule(self) -> GatewayCommandRule:
+        """Backward-compatible accessor for a single configured rule."""
+        return self.rules[0]
+
+    def rule_for(self, register_address: int, width: int):
+        for rule in self.rules:
+            if rule.register_address == register_address and rule.width == width:
+                return rule
+        return None
 
 
 @dataclass(frozen=True)
@@ -287,13 +299,52 @@ def _parse_channel(channel_id, raw, config_path: Path) -> GatewayChannelConfig:
     )
 
 
+REVIEWED_COMMAND_RULES = {
+    (0x1038, 1, 16): (0, 1),
+    (0x1110, 1, 16): (0, 3),
+}
+
+
+def _validate_command_rule(raw_rule, *, prefix: str) -> GatewayCommandRule:
+    if not isinstance(raw_rule, dict):
+        raise GatewayConfigurationError(f"{prefix} must be a table")
+    allowed = {"register_address", "width", "function_code", "allowed_values"}
+    unknown = sorted(set(raw_rule) - allowed)
+    if unknown:
+        raise GatewayConfigurationError(
+            f"Unsupported {prefix} field(s): " + ", ".join(unknown))
+    address = raw_rule.get("register_address")
+    if isinstance(address, bool) or not isinstance(address, int):
+        raise GatewayConfigurationError(
+            f"{prefix}.register_address must be an integer")
+    width = raw_rule.get("width")
+    if isinstance(width, bool) or width != 1:
+        raise GatewayConfigurationError(f"{prefix}.width is restricted to exact 1")
+    function_code = raw_rule.get("function_code")
+    if isinstance(function_code, bool) or function_code != 16:
+        raise GatewayConfigurationError(f"{prefix}.function_code is restricted to FC16 only")
+    key = (address, width, function_code)
+    if key not in REVIEWED_COMMAND_RULES:
+        raise GatewayConfigurationError(
+            f"{prefix}.register_address is restricted to exact 0x1038 or 0x1110")
+    expected = REVIEWED_COMMAND_RULES[key]
+    values = raw_rule.get("allowed_values")
+    if (not isinstance(values, list) or len(values) != len(expected) or
+            any(isinstance(v, bool) or not isinstance(v, int) for v in values) or
+            sorted(values) != sorted(expected)):
+        raise GatewayConfigurationError(
+            f"{prefix}.allowed_values for 0x{address:04X} is restricted to exact "
+            f"{set(expected)}")
+    return GatewayCommandRule(address, width, function_code, expected)
+
+
 def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayCommandConfig:
     if not isinstance(raw, dict):
         raise GatewayConfigurationError("gateway command configuration must be a table")
     allowed = {
         "token_file", "channel", "slave_id", "device_id", "firmware",
         "protocol_version", "expected_serial_path", "register_address",
-        "width", "function_code", "allowed_values",
+        "width", "function_code", "allowed_values", "rules",
     }
     unknown = sorted(set(raw) - allowed)
     if unknown:
@@ -324,27 +375,36 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
     if not isinstance(expected_serial_path, str) or             expected_serial_path != channel.serial_path:
         raise GatewayConfigurationError(
             "command.expected_serial_path must exactly match the configured channel serial path")
-    address = raw.get("register_address")
-    if isinstance(address, bool) or not isinstance(address, int) or address != 0x1038:
+    legacy_fields = {"register_address", "width", "function_code", "allowed_values"}
+    has_legacy = any(field in raw for field in legacy_fields)
+    has_rules = "rules" in raw
+    if has_legacy and has_rules:
         raise GatewayConfigurationError(
-            "command.register_address is restricted to exact 0x1038")
-    width = raw.get("width")
-    if isinstance(width, bool) or width != 1:
-        raise GatewayConfigurationError("command.width is restricted to exact 1")
-    function_code = raw.get("function_code")
-    if isinstance(function_code, bool) or function_code != 16:
-        raise GatewayConfigurationError("command.function_code is restricted to FC16 only")
-    values = raw.get("allowed_values")
-    if (not isinstance(values, list) or any(isinstance(v, bool) or not isinstance(v, int)
-                                            for v in values) or
-            sorted(values) != [0, 1] or len(values) != 2):
-        raise GatewayConfigurationError(
-            "command.allowed_values is restricted to exact {0, 1}")
+            "command must use either legacy flat rule fields or rules list, not both")
+    if has_rules:
+        rules_raw = raw.get("rules")
+        if not isinstance(rules_raw, list) or not rules_raw:
+            raise GatewayConfigurationError(
+                "command.rules must be a non-empty array of exact command rules")
+        rules = tuple(
+            _validate_command_rule(item, prefix=f"command.rules[{index}]")
+            for index, item in enumerate(rules_raw))
+        addresses = [rule.register_address for rule in rules]
+        if len(set(addresses)) != len(addresses):
+            raise GatewayConfigurationError("command.rules contains duplicate register_address")
+    else:
+        if not all(field in raw for field in legacy_fields):
+            raise GatewayConfigurationError(
+                "command requires register_address, width, function_code and allowed_values "
+                "or a rules list")
+        rules = (_validate_command_rule(
+            {field: raw.get(field) for field in legacy_fields},
+            prefix="command"),)
     return GatewayCommandConfig(
         token_file=token_file, channel=channel_id, slave_id=slave_id,
         device_id="inverter_home", firmware="V120005",
         protocol_version="01.36", expected_serial_path=expected_serial_path,
-        rule=GatewayCommandRule(address, width, function_code, (0, 1)))
+        rules=tuple(sorted(rules, key=lambda rule: rule.register_address)))
 
 
 def load_gateway_config(path: str | Path) -> GatewayConfig:

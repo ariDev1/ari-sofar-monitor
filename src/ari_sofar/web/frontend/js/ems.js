@@ -2221,14 +2221,18 @@ function renderControl() {
   const active = Boolean(payload.session_active);
   const session = payload.session;
   const physicalAuthorized = Boolean(payload.physical_write_authorized);
+  const allowedCommand = payload.physical_command?.allowed_command || {};
+  const authorizedLabel = allowedCommand.register_hex && allowedCommand.allowed_values
+    ? `Exact ${allowedCommand.register_hex} FC16 {${allowedCommand.allowed_values.join(",")}}`
+    : "Exact authorized command";
   sameText(e.controlBanner, !allowed
     ? "Labor reference — physical control forbidden"
     : physicalAuthorized
-      ? "Exact 0x1038 FC16 {0,1} owner-authorized — command-specific preflight required; all other commands refused"
+      ? `${authorizedLabel} owner-authorized — command-specific preflight required; all other commands refused`
       : "Physical execution restricted — preparation/review only (exact blockers below)");
   e.controlBanner.title = payload.control_forbidden_reason ||
     (physicalAuthorized
-      ? "Only the exact short-lived authorized Unbalanced Support command can execute; other commands remain prepared-only/refused."
+      ? `Only ${authorizedLabel} can execute; other commands remain prepared-only/refused.`
       : "No physical Modbus write is available; session, proposal, review and audit preparation work.");
   e.controlBanner.dataset.allowed = String(allowed);
   const sessionText = session
@@ -2376,7 +2380,9 @@ async function runControlAction(action) {
           : action === "end"
             ? "Control session ended; no physical command transmitted."
             : result?.physical_transmission
-              ? `${result.status || `Action ${action} completed`} — 0x1038 readback ${result.readback?.value} (match=${result.readback?.match}).`
+              ? `${result.status || `Action ${action} completed`} — ` +
+                `${result.readback?.register_address != null ? "0x" + Number(result.readback.register_address).toString(16).toUpperCase() : "register"} ` +
+                `readback ${result.readback?.value} (match=${result.readback?.match}).`
               : `Action ${action} completed.`;
     } else {
       const blockers = (result?.blockers || []).map(item => item.code).filter(Boolean);

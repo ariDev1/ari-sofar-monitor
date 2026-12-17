@@ -242,3 +242,30 @@ with Modbus exception 0x04 (server device failure); fresh readback remained `1`,
 restore returned `ALREADY_ORIGINAL_NO_WRITE` without transmitting, the session
 ended, and the temporary authorization was removed. No retry or additional
 register write occurred.
+
+
+## 10. Restricted authorized execution for exact 0x1110 operating mode
+
+The same deployed physical gateway/authorization/readback/restoration/audit
+path now supports the exact single-register FC16 command `0x1110/1` with values
+`{0, 3}` (0 Self-use, 3 Passive), in addition to the exact `0x1038/1` `{0, 1}`
+command. Gateway config accepts exact reviewed single-word rules only; the
+viewer authorization file scope is either `0x1038`/`[0,1]` or `0x1110`/`[0,3]`
+and cannot cross-execute the other command. The operator selects `3 · Passive`
+or `0 · Self-use` in the existing viewer, reviews the exact FC16 candidate,
+applies once with fresh pre-write readback, immediate post-write readback and
+audit, and restores the captured original mode through the same path.
+
+Mode preflight requires masks supporting `0x1110` and the stored Passive
+schedule, fresh stored schedule/timeout readbacks, captured original mode,
+operating state 2, fresh electrical telemetry, complete supported fault words
+with no active/unknown bits, and zero BMS protection bits. Stored zero
+schedule parameters are explicitly reported as active non-neutral setpoints
+(zero grid target, zero battery power window, ambiguous zero grid bounds);
+`timeout=0` means no automatic fallback; restoration is an explicit inverse
+`0x1110=0` write and not an independent electrical shutdown. Unresolved BMS
+alarm bit 28 is preserved as a warning. The unrelated rejected `0x1038`
+installer-configuration write is not a prerequisite. No physical write or
+authorization file exists yet; see
+[operating-mode-0x1110-commissioning](research/operating-mode-0x1110-commissioning.md)
+for exact deployment and operator authorization prerequisites.

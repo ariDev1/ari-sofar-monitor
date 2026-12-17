@@ -24,13 +24,15 @@ from ari_sofar.command.physical import (
 from ari_sofar.command.unbalanced_support import (
     COMMAND_ALLOWED_VALUES, COMMAND_EXECUTION_CLASSIFICATION,
     COMMAND_FUNCTION_CODE, COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
-    MAX_SESSION_COMMANDS, MAX_SESSION_DURATION_S, PHYSICAL_CHANNEL,
+    MAX_SESSION_COMMANDS, MAX_SESSION_DURATION_S,
+    OPERATING_MODE_ALLOWED_VALUES, OPERATING_MODE_REGISTER_ADDRESS,
+    OPERATING_MODE_REGISTER_WIDTH, PHYSICAL_CHANNEL,
     PHYSICAL_DEVICE_ID, PHYSICAL_FIRMWARE, PHYSICAL_PROTOCOL_VERSION,
-    PHYSICAL_SLAVE_ID, PhysicalCommandClient, PhysicalCommandError,
-    PhysicalCommandTransportError, authorization_path,
-    build_physical_command_plan, evaluate_unbalanced_support_preflight,
-    exact_changes_summary, load_physical_command_authorization,
-    validate_command_token_file,
+    PHYSICAL_SLAVE_ID, SUPPORTED_COMMAND_POLICIES, PhysicalCommandClient,
+    PhysicalCommandError, PhysicalCommandTransportError, authorization_path,
+    build_physical_command_plan, evaluate_operating_mode_preflight,
+    evaluate_unbalanced_support_preflight, exact_changes_summary,
+    load_physical_command_authorization, validate_command_token_file,
 )
 from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.control.commands import prepare_command_plan
@@ -54,6 +56,28 @@ CONTROL_FORBIDDEN_REASON = (
     "Labor is the autonomous reference installation; physical control of "
     "Labor is forbidden")
 EXECUTION_CLASSIFICATION = "physical_inverter_preparation"
+PHYSICAL_COMMAND_POLICIES = (
+    {
+        "command_type": "prepare_unbalanced_support_mode",
+        "parameter": "unbalanced_support",
+        "register_address": COMMAND_REGISTER_ADDRESS,
+        "register_hex": "0x1038",
+        "width": COMMAND_REGISTER_WIDTH,
+        "function_code": COMMAND_FUNCTION_CODE,
+        "allowed_values": list(COMMAND_ALLOWED_VALUES),
+        "command_category": "ac_power_regulation",
+    },
+    {
+        "command_type": "prepare_operating_mode_transition",
+        "parameter": "energy_storage_mode",
+        "register_address": OPERATING_MODE_REGISTER_ADDRESS,
+        "register_hex": "0x1110",
+        "width": OPERATING_MODE_REGISTER_WIDTH,
+        "function_code": COMMAND_FUNCTION_CODE,
+        "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES),
+        "command_category": "operating_mode_selection",
+    },
+)
 
 PARAMETERS = (
     {
@@ -1486,12 +1510,15 @@ class InteractiveControlManager:
             if session is not None:
                 proposed_values = dict(session["proposed"])
                 if physical_authorization is not None:
+                    auth_hex = f"0x{physical_authorization.allowed_register_address:04X}"
+                    auth_values = set(physical_authorization.allowed_values)
                     session["physical_authorization_public"] = {
                         "granted": True,
                         "physical_write_authorized": True,
                         "authorization": physical_authorization.to_public_dict(),
                         "reason": ("Short-lived owner-only explicit physical "
-                                   "authorization is active for exact 0x1038 {0,1}"),
+                                   f"authorization is active for exact {auth_hex} "
+                                   f"{auth_values}"),
                     }
                 else:
                     session.pop("physical_authorization_public", None)
@@ -1530,6 +1557,20 @@ class InteractiveControlManager:
             "cycle_id": live["cycle_id"],
             "metrics": summary_metrics,
         }
+        if physical_authorization is not None:
+            active_policy = SUPPORTED_COMMAND_POLICIES[
+                physical_authorization.allowed_register_address]
+            active_address = physical_authorization.allowed_register_address
+            active_values = list(physical_authorization.allowed_values)
+            active_parameter = active_policy["parameter"]
+            active_category = ("ac_power_regulation"
+                               if active_address == COMMAND_REGISTER_ADDRESS
+                               else "operating_mode_selection")
+        else:
+            active_address = COMMAND_REGISTER_ADDRESS
+            active_values = list(COMMAND_ALLOWED_VALUES)
+            active_parameter = "unbalanced_support"
+            active_category = "ac_power_regulation"
         return {
             "contract": INTERACTIVE_CONTRACT,
             "research_only": True,
@@ -1548,11 +1589,23 @@ class InteractiveControlManager:
                     "protocol_version": PHYSICAL_PROTOCOL_VERSION,
                     "gateway_channel": PHYSICAL_CHANNEL,
                     "slave_id": PHYSICAL_SLAVE_ID,
-                    "register_address": COMMAND_REGISTER_ADDRESS,
-                    "width": COMMAND_REGISTER_WIDTH,
+                    "register_address": active_address,
+                    "register_hex": f"0x{active_address:04X}",
+                    "parameter": active_parameter,
+                    "command_category": active_category,
+                    "width": 1,
                     "function_code": COMMAND_FUNCTION_CODE,
-                    "allowed_values": list(COMMAND_ALLOWED_VALUES),
+                    "allowed_values": active_values,
                 },
+                "allowed_commands": [
+                    {**policy,
+                     "device_id": PHYSICAL_DEVICE_ID,
+                     "firmware": PHYSICAL_FIRMWARE,
+                     "protocol_version": PHYSICAL_PROTOCOL_VERSION,
+                     "gateway_channel": PHYSICAL_CHANNEL,
+                     "slave_id": PHYSICAL_SLAVE_ID}
+                    for policy in PHYSICAL_COMMAND_POLICIES
+                ],
                 "other_commands": "prepared_only_or_refused",
                 "session_execution": (session.get("physical_execution")
                                       if session else None),
@@ -1586,6 +1639,12 @@ class InteractiveControlManager:
                     "read raw [1] enabled on ARI and Labor; Parallel Control "
                     "0x1035=0 on both; effective individual-phase behavior in "
                     "Self-use/Passive/Peak Shaving is unverified"),
+                "operating_mode_0x1110": (
+                    "ARI reads 0 Self-use; restricted physical command policy is "
+                    "FC16 0x1110 values {0,3}; entering Passive uses the stored "
+                    "schedule (zeros are active setpoints, not neutral), timeout=0 "
+                    "disables automatic fallback, restoration to 0 is an explicit "
+                    "inverse write, and BMS/fault protections remain required"),
                 "delta_capacitors": "permanently connected; do not disconnect",
                 "battery_charging_while_alarm_bit28_set_observed": True,
                 "battery_charging_while_alarm_bit28_set_note": (
@@ -2258,26 +2317,59 @@ class InteractiveControlManager:
             add_plan(command, width_candidate="single_register_fc16",
                      command_category="ac_power_regulation")
         only_unbalanced = set(changes) == {"unbalanced_support"}
-        physical_executable = bool(
+        only_mode = set(changes) == {"energy_storage_mode"}
+        auth_address = (physical_authorization.allowed_register_address
+                        if physical_authorization is not None else None)
+        auth_values = (set(physical_authorization.allowed_values)
+                       if physical_authorization is not None else set())
+        exact_unbalanced = bool(
             physical_authorization is not None and only_unbalanced and
+            auth_address == COMMAND_REGISTER_ADDRESS and
+            auth_values == set(COMMAND_ALLOWED_VALUES) and
             len(commands) == 1 and
             commands[0].get("command_type") == "prepare_unbalanced_support_mode" and
             commands[0].get("function_code") == COMMAND_FUNCTION_CODE and
             commands[0].get("register_address") == COMMAND_REGISTER_ADDRESS and
             commands[0].get("register_width") == COMMAND_REGISTER_WIDTH and
             commands[0].get("raw_encoded_words") in ([0], [1]))
+        exact_mode = bool(
+            physical_authorization is not None and only_mode and
+            auth_address == OPERATING_MODE_REGISTER_ADDRESS and
+            auth_values == set(OPERATING_MODE_ALLOWED_VALUES) and
+            len(commands) == 1 and
+            commands[0].get("command_type") == "prepare_operating_mode_transition" and
+            commands[0].get("function_code") == COMMAND_FUNCTION_CODE and
+            commands[0].get("register_address") == OPERATING_MODE_REGISTER_ADDRESS and
+            commands[0].get("register_width") == OPERATING_MODE_REGISTER_WIDTH and
+            commands[0].get("raw_encoded_words") in ([0], [3]))
+        physical_executable = bool(exact_unbalanced or exact_mode)
         if physical_executable:
             commands[0]["executable"] = True
             commands[0]["physical_transmission"] = False
             commands[0]["physical_execution_available"] = True
-            commands[0]["restrictions"] = [
-                code for code in commands[0].get("restrictions", [])
-                if code != "unbalanced_support_effectiveness_unverified"
-            ]
-            commands[0]["command_specific_note"] = (
-                "Exact authorized physical command candidate: FC16 0x1038 {0,1}; "
-                "requires active owner-only authorization, fresh pre-write readback, "
-                "command-specific safety preflight and immediate readback verification.")
+            if exact_unbalanced:
+                commands[0]["restrictions"] = [
+                    code for code in commands[0].get("restrictions", [])
+                    if code != "unbalanced_support_effectiveness_unverified"
+                ]
+                commands[0]["command_specific_note"] = (
+                    "Exact authorized physical command candidate: FC16 0x1038 {0,1}; "
+                    "requires active owner-only authorization, fresh pre-write readback, "
+                    "command-specific safety preflight and immediate readback verification.")
+            else:
+                commands[0]["restrictions"] = [
+                    code for code in commands[0].get("restrictions", [])
+                    if code not in (
+                        "mode_write_function_code_and_transition_semantics_unverified",
+                        "mode_peak_shaving_behavior_unverified",
+                        "watchdog_not_verified",
+                    )
+                ]
+                commands[0]["command_specific_note"] = (
+                    "Exact authorized physical command candidate: FC16 0x1110 {0,3}; "
+                    "stored Passive schedule/timeout/fallback/restoration and BMS/fault "
+                    "preflight, fresh pre-write 0x1110 readback and immediate readback "
+                    "verification are required; 0x1038 acceptance is not a prerequisite.")
         status = "no_changes" if not commands else (
             "authorized_review_available" if physical_executable else
             "prepared_review_only")
@@ -2315,9 +2407,9 @@ class InteractiveControlManager:
             "no_automatic_retry": True,
             "note": ("Review only. There is no unrestricted write interface and no "
                      "physical command is transmitted by review. Only the exact "
-                     "authorized 0x1038/1 FC16 {0,1} command can be executable; "
-                     "six-word and ten-word Passive scheduling and grouped "
-                     "AC-regulation writes remain prepared-only/refused. "
+                     "authorized 0x1038/1 FC16 {0,1} or 0x1110/1 FC16 {0,3} command "
+                     "can be executable; six-word and ten-word Passive scheduling and "
+                     "grouped AC-regulation writes remain prepared-only/refused. "
                      "Command-specific prerequisites are in command_readiness."),
         }
         return review
@@ -2436,6 +2528,10 @@ class InteractiveControlManager:
             firmware=PHYSICAL_FIRMWARE,
             protocol_version=PHYSICAL_PROTOCOL_VERSION,
             token_file=authorization.command_token_file,
+            register_address=authorization.allowed_register_address,
+            allowed_values=authorization.allowed_values,
+            register_width=SUPPORTED_COMMAND_POLICIES[
+                authorization.allowed_register_address]["width"],
             use_tls=bool(getattr(device, "use_tls", False)),
             ca_file=getattr(device, "ca_file", None),
             network_timeout_s=max(4.0, float(getattr(device, "network_timeout_s", 4.0))),
@@ -2500,37 +2596,66 @@ class InteractiveControlManager:
         }
 
     def _physical_preflight(self, device, session, authorization, *,
-                            original_value, proposed_value, changes):
+                            original_value, proposed_value, changes,
+                            action: str = "apply",
+                            register_address: int | None = None):
         frame = self._fresh_frame_for_physical(device)
         evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
-        preflight = evaluate_unbalanced_support_preflight(
-            frame=frame, evidence=evidence, device_id=device.id,
-            firmware=getattr(device, "firmware", "") or "",
-            authorization=authorization, original_value=original_value,
-            proposed_value=proposed_value, changes=changes)
+        register = (register_address if register_address is not None else
+                    (authorization.allowed_register_address
+                     if authorization is not None else COMMAND_REGISTER_ADDRESS))
+        if register == OPERATING_MODE_REGISTER_ADDRESS:
+            preflight = evaluate_operating_mode_preflight(
+                frame=frame, evidence=evidence, device_id=device.id,
+                firmware=getattr(device, "firmware", "") or "",
+                authorization=authorization, original_value=original_value,
+                proposed_value=proposed_value, changes=changes, action=action)
+        else:
+            preflight = evaluate_unbalanced_support_preflight(
+                frame=frame, evidence=evidence, device_id=device.id,
+                firmware=getattr(device, "firmware", "") or "",
+                authorization=authorization, original_value=original_value,
+                proposed_value=proposed_value, changes=changes)
         return preflight, frame
 
-    def _execute_physical_unbalanced_support(
+    def _execute_physical_command(
         self, device, session, authorization, *, proposed_value: int,
         action: str, changes: Mapping[str, Any], review=None,
+        register_address: int | None = None,
     ) -> dict[str, Any]:
         requested_at = iso_now()
-        original_value = session["original"].get("unbalanced_support")
+        register = (register_address if register_address is not None else
+                    authorization.allowed_register_address)
+        policy = SUPPORTED_COMMAND_POLICIES[register]
+        parameter = policy["parameter"]
+        allowed_values = policy["allowed_values"]
+        register_hex = policy["hex"]
+        width = policy["width"]
+        command_type = ("prepare_unbalanced_support_mode"
+                        if register == COMMAND_REGISTER_ADDRESS else
+                        "prepare_operating_mode_transition")
+        apply_category = ("ac_power_regulation"
+                          if register == COMMAND_REGISTER_ADDRESS else
+                          "operating_mode_selection")
+        outcome_category = apply_category if action == "apply" else "configuration_restoration"
+        original_value = session["original"].get(parameter)
         try:
             plan = build_physical_command_plan(
                 device.id, getattr(device, "firmware", ""),
-                value=proposed_value, original_value=original_value)
+                value=proposed_value, original_value=original_value,
+                register_address=register)
         except PhysicalCommandError as exc:
             plan = {
-                "command_type": "prepare_unbalanced_support_mode",
+                "command_id": str(uuid.uuid4()),
+                "command_type": command_type,
                 "device_id": device.id,
                 "firmware": getattr(device, "firmware", ""),
-                "register_address": COMMAND_REGISTER_ADDRESS,
-                "register_width": COMMAND_REGISTER_WIDTH,
+                "register_address": register,
+                "register_width": width,
                 "function_code": COMMAND_FUNCTION_CODE,
                 "raw_encoded_words": [proposed_value],
-                "proposed_value": {"unbalanced_support": proposed_value},
-                "original_value": {"unbalanced_support": original_value},
+                "proposed_value": {parameter: proposed_value},
+                "original_value": {parameter: original_value},
                 "prepared_only": True,
                 "executable": False,
                 "physical_transmission": False,
@@ -2539,10 +2664,10 @@ class InteractiveControlManager:
             }
         if review is not None:
             matching = [item for item in review.get("commands") or []
-                        if item.get("command_type") == "prepare_unbalanced_support_mode"]
+                        if item.get("command_type") == command_type]
             if len(matching) == 1 and matching[0].get("function_code") == COMMAND_FUNCTION_CODE \
-                    and matching[0].get("register_address") == COMMAND_REGISTER_ADDRESS \
-                    and matching[0].get("register_width") == COMMAND_REGISTER_WIDTH:
+                    and matching[0].get("register_address") == register \
+                    and matching[0].get("register_width") == width:
                 plan["command_id"] = matching[0].get("command_id", plan["command_id"])
         live_before = _live_payload(self.runtime, device)
         electrical_before = self._electrical_snapshot(live_before)
@@ -2558,7 +2683,7 @@ class InteractiveControlManager:
                 "applied": False,
                 "physical_transmission": False,
                 "physical_write_authorized": False,
-                "command_category": "ac_power_regulation",
+                "command_category": outcome_category,
                 "command": plan,
                 "preflight": preflight,
                 "blockers": list(blockers),
@@ -2609,6 +2734,14 @@ class InteractiveControlManager:
                 blockers=[{"code": "physical_authorization_changed",
                            "detail": "Authorization must remain unchanged for the session"}])
         authorization = reloaded
+        if authorization.allowed_register_address != register:
+            return refused(
+                "REFUSED_AUTHORIZATION_INVALID",
+                "physical_authorization_rejected",
+                f"Active authorization scope 0x{authorization.allowed_register_address:04X} "
+                f"does not match command register {register_hex}",
+                blockers=[{"code": "physical_authorization_scope_mismatch",
+                           "detail": "Authorization register/value scope mismatch"}])
 
         physical_state = session.setdefault("physical_execution", {
             "authorization_id": authorization.authorization_id,
@@ -2647,7 +2780,8 @@ class InteractiveControlManager:
 
         preflight, _frame = self._physical_preflight(
             device, session, authorization, original_value=original_value,
-            proposed_value=proposed_value, changes=changes)
+            proposed_value=proposed_value, changes=changes, action=action,
+            register_address=register)
         if not preflight["ready"]:
             return refused(
                 "REFUSED_PRECONDITIONS_NOT_SATISFIED",
@@ -2685,7 +2819,7 @@ class InteractiveControlManager:
                 return refused(
                     "REFUSED_PREWRITE_READBACK_FAILED",
                     "prewrite_readback_failed",
-                    f"Fresh pre-write 0x1038 readback failed: {exc}",
+                    f"Fresh pre-write {register_hex} readback failed: {exc}",
                     blockers=[{"code": "prewrite_readback_failed",
                                "detail": str(exc)}], preflight=preflight,
                     extra={"readback_error_category": getattr(exc, "category", None)})
@@ -2694,13 +2828,14 @@ class InteractiveControlManager:
             raise
         current_words = pre_readback.get("raw_words")
         current_value = current_words[0] if isinstance(current_words, list) and \
-            len(current_words) == 1 else None
-        if current_value not in COMMAND_ALLOWED_VALUES:
+            len(current_words) == width else None
+        if current_value not in allowed_values:
             release_gate()
             return refused(
                 "REFUSED_PREWRITE_READBACK_FAILED",
                 "prewrite_readback_invalid",
-                f"Fresh pre-write 0x1038 value {current_value!r} is outside {{0, 1}}",
+                f"Fresh pre-write {register_hex} value {current_value!r} is outside "
+                f"{set(allowed_values)}",
                 blockers=[{"code": "prewrite_readback_invalid",
                            "detail": "Pre-write readback not in exact allowlist"}],
                 preflight=preflight)
@@ -2709,7 +2844,8 @@ class InteractiveControlManager:
             return refused(
                 "REFUSED_PREWRITE_READBACK_MISMATCH",
                 "prewrite_readback_mismatch",
-                f"Pre-write 0x1038 readback {current_value} != captured original {original_value}",
+                f"Pre-write {register_hex} readback {current_value} != captured original "
+                f"{original_value}",
                 blockers=[{"code": "prewrite_readback_mismatch",
                            "detail": "Device value changed since session snapshot"}],
                 preflight=preflight,
@@ -2726,15 +2862,15 @@ class InteractiveControlManager:
                 "applied": False,
                 "physical_transmission": False,
                 "physical_write_authorized": True,
-                "command_category": "configuration_restoration",
+                "command_category": outcome_category,
                 "command": plan,
                 "preflight": preflight,
                 "pre_write_readback": {
                     "raw_words": list(current_words), "value": current_value},
                 "electrical_before": electrical_before,
                 "electrical_after": electrical_before,
-                "message": ("Fresh readback already equals the captured original 1; "
-                            "no restoration write was needed or transmitted."),
+                "message": (f"Fresh readback already equals captured original "
+                            f"{original_value}; no restoration write was needed or transmitted."),
                 "no_automatic_retry": True,
             }
             return outcome
@@ -2754,7 +2890,7 @@ class InteractiveControlManager:
                 "raw_words": list(current_words), "value": current_value},
             "electrical_before": attempt_before,
             "acquisition_gate": gate_note,
-            "summary": (f"Physical {action} prepared for 0x1038: "
+            "summary": (f"Physical {action} prepared for {register_hex}: "
                         f"{current_value} -> {proposed_value}"),
             "display_label": "Physical write prepared",
             "physical_transmission": False,
@@ -2802,7 +2938,7 @@ class InteractiveControlManager:
                 "outcome_unknown": bool(error.outcome_unknown),
                 "write_acknowledged": bool(error.write_acknowledged),
                 "physical_write_authorized": True,
-                "command_category": "ac_power_regulation",
+                "command_category": outcome_category,
                 "command": plan,
                 "preflight": preflight,
                 "pre_write_readback": {
@@ -2835,7 +2971,7 @@ class InteractiveControlManager:
         readback_words = envelope.get("readback_raw_words")
         readback_value = (readback_words[0]
                           if isinstance(readback_words, list) and
-                          len(readback_words) == COMMAND_REGISTER_WIDTH else None)
+                          len(readback_words) == width else None)
         readback_match = bool(envelope.get("readback_match")) and \
             readback_words == [proposed_value] and readback_value == proposed_value
         # Resume polling only after the acquisition gate has been released.
@@ -2843,7 +2979,7 @@ class InteractiveControlManager:
             device, live_before.get("cycle_id"))
         electrical_after = self._electrical_snapshot(live_after)
         readback = {
-            "register_address": COMMAND_REGISTER_ADDRESS,
+            "register_address": register,
             "raw_words": list(readback_words) if isinstance(readback_words, list) else None,
             "value": readback_value,
             "expected_value": proposed_value,
@@ -2866,7 +3002,7 @@ class InteractiveControlManager:
                 "write_acknowledged": True,
                 "physical_transmission": True,
                 "physical_write_authorized": True,
-                "command_category": "ac_power_regulation",
+                "command_category": outcome_category,
                 "command": plan,
                 "preflight": preflight,
                 "pre_write_readback": {
@@ -2902,8 +3038,7 @@ class InteractiveControlManager:
             "write_acknowledged": True,
             "physical_transmission": True,
             "physical_write_authorized": True,
-            "command_category": ("ac_power_regulation" if action == "apply"
-                                 else "configuration_restoration"),
+            "command_category": outcome_category,
             "command": plan,
             "preflight": preflight,
             "pre_write_readback": {
@@ -2914,7 +3049,7 @@ class InteractiveControlManager:
             "electrical_after": electrical_after,
             "new_cycle_observed_after_write": new_cycle_observed,
             "authorization": authorization.to_public_dict(),
-            "message": (f"FC16 write 0x1038 {current_value} -> {proposed_value} "
+            "message": (f"FC16 write {register_hex} {current_value} -> {proposed_value} "
                         "acknowledged and immediate readback verified."),
             "no_automatic_retry": True,
         }
@@ -2924,13 +3059,23 @@ class InteractiveControlManager:
             "write_acknowledged": True, "readback": readback,
             "electrical_after": electrical_after,
             "authorization": authorization.to_public_dict(),
-            "summary": (f"Physical {action} 0x1038 {current_value} -> "
+            "summary": (f"Physical {action} {register_hex} {current_value} -> "
                         f"{proposed_value} acknowledged and verified"),
             "display_label": ("Physical apply verified" if action == "apply"
                               else "Physical restore verified"),
             "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
         })
         return outcome
+
+    def _execute_physical_unbalanced_support(
+        self, device, session, authorization, *, proposed_value: int,
+        action: str, changes: Mapping[str, Any], review=None,
+    ) -> dict[str, Any]:
+        """Backward-compatible wrapper for exact 0x1038 execution."""
+        return self._execute_physical_command(
+            device, session, authorization, proposed_value=proposed_value,
+            action=action, changes=changes, review=review,
+            register_address=COMMAND_REGISTER_ADDRESS)
 
     def _record_physical_command_audit(self, session, plan, preflight,
                                        transmission, readback,
@@ -3015,10 +3160,25 @@ class InteractiveControlManager:
                         "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
                     })
                 else:
-                    outcome = self._execute_physical_unbalanced_support(
-                        device, session, authorization,
-                        proposed_value=session["proposed"].get("unbalanced_support"),
-                        action="apply", changes=changes, review=review)
+                    if authorization.allowed_register_address == \
+                            OPERATING_MODE_REGISTER_ADDRESS:
+                        outcome = self._execute_physical_command(
+                            device, session, authorization,
+                            proposed_value=session["proposed"].get("energy_storage_mode"),
+                            action="apply", changes=changes, review=review,
+                            register_address=OPERATING_MODE_REGISTER_ADDRESS)
+                    elif authorization.allowed_register_address == \
+                            COMMAND_REGISTER_ADDRESS:
+                        outcome = self._execute_physical_command(
+                            device, session, authorization,
+                            proposed_value=session["proposed"].get("unbalanced_support"),
+                            action="apply", changes=changes, review=review,
+                            register_address=COMMAND_REGISTER_ADDRESS)
+                    else:
+                        outcome = self._execute_physical_command(
+                            device, session, authorization,
+                            proposed_value=session["proposed"].get("unbalanced_support"),
+                            action="apply", changes=changes, review=review)
                 session["last_apply"] = outcome
                 self._record_event(session, "interactive_control_apply_requested", {
                     "review_id": review.get("review_id"),
@@ -3165,7 +3325,16 @@ class InteractiveControlManager:
                 }
             authorization, auth_error = self._physical_authorization_for(device)
             if authorization is not None or auth_error is not None:
-                original_unbalanced = session["original"].get("unbalanced_support")
+                restore_register = (authorization.allowed_register_address
+                                    if authorization is not None else None)
+                restore_parameter = (
+                    SUPPORTED_COMMAND_POLICIES[restore_register]["parameter"]
+                    if restore_register in SUPPORTED_COMMAND_POLICIES else None)
+                original_value = (session["original"].get(restore_parameter)
+                                  if restore_parameter else None)
+                allowed_restore_values = (
+                    SUPPORTED_COMMAND_POLICIES[restore_register]["allowed_values"]
+                    if restore_register in SUPPORTED_COMMAND_POLICIES else ())
                 if authorization is None:
                     outcome = {
                         "request_status": "failure",
@@ -3192,8 +3361,16 @@ class InteractiveControlManager:
                         "display_label": "Physical command refused",
                         "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
                     })
-                elif isinstance(original_unbalanced, bool) or \
-                        original_unbalanced not in COMMAND_ALLOWED_VALUES:
+                elif restore_register not in SUPPORTED_COMMAND_POLICIES or \
+                        isinstance(original_value, bool) or \
+                        original_value not in allowed_restore_values:
+                    code = ("original_operating_mode_unavailable"
+                            if restore_register == OPERATING_MODE_REGISTER_ADDRESS
+                            else "original_unbalanced_support_unavailable")
+                    detail = (
+                        "Captured original 0x1110 mode is missing/outside {0,3}"
+                        if restore_register == OPERATING_MODE_REGISTER_ADDRESS else
+                        "Captured original 0x1038 value is missing/outside {0,1}")
                     outcome = {
                         "request_status": "failure",
                         "error_category": "physical_execution_restricted",
@@ -3205,20 +3382,19 @@ class InteractiveControlManager:
                         "physical_write_authorized": False,
                         "command_category": "configuration_restoration",
                         "restoration_plan": plan,
-                        "blockers": [{
-                            "code": "original_unbalanced_support_unavailable",
-                            "detail": "Captured original 0x1038 value is missing/outside {0,1}"}],
+                        "blockers": [{"code": code, "detail": detail}],
                         "message": "No restoration write was transmitted.",
                         "no_automatic_retry": True,
                     }
                 else:
-                    changes = {"unbalanced_support": {
-                        "original": session["proposed"].get("unbalanced_support"),
-                        "proposed": original_unbalanced}}
-                    outcome = self._execute_physical_unbalanced_support(
+                    changes = {restore_parameter: {
+                        "original": session["proposed"].get(restore_parameter),
+                        "proposed": original_value}}
+                    outcome = self._execute_physical_command(
                         device, session, authorization,
-                        proposed_value=original_unbalanced,
-                        action="restore", changes=changes, review=None)
+                        proposed_value=original_value,
+                        action="restore", changes=changes, review=None,
+                        register_address=restore_register)
                     outcome["restoration_plan"] = plan
                 session["last_restore"] = outcome
                 self._record_event(session, "interactive_control_restore_requested", {

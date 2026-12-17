@@ -344,15 +344,21 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
              "Channel is not authorized for the physical command"),
             ("slave_id", command_config.slave_id, "slave_not_allowed",
              "Slave is not authorized for the physical command"),
-            ("register_address", command_config.rule.register_address,
-             "register_not_allowed", "Register is outside the exact command allowlist"),
-            ("quantity", command_config.rule.width, "register_not_allowed",
-             "Register width is outside the exact command allowlist"),
         )
         for key, expected, category, message in checks:
             if parsed.get(key) != expected:
                 return category, message
+        if command_config.rule_for(parsed.get("register_address"),
+                                   parsed.get("quantity")) is None:
+            return ("register_not_allowed",
+                    "Register/width is outside the exact command allowlist")
         return None
+
+    def command_rule_for(parsed):
+        if command_config is None:
+            return None
+        return command_config.rule_for(parsed.get("register_address"),
+                                       parsed.get("quantity"))
 
     def build_command_envelope(request_payload, result, operation: str) -> dict:
         request_id = request_payload["request_id"]
@@ -439,6 +445,9 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                             register_address=request_payload["register_address"],
                             quantity=request_payload["quantity"]))
                 else:
+                    rule = command_config.rule_for(
+                        request_payload["register_address"],
+                        request_payload["quantity"])
                     result = await loop.run_in_executor(
                         executor, lambda: manager.execute_command_write(
                             channel_id=request_payload["channel"],
@@ -446,8 +455,8 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                             register_address=request_payload["register_address"],
                             function_code=request_payload["function_code"],
                             words=request_payload["words"],
-                            readback_address=command_config.rule.register_address,
-                            readback_quantity=command_config.rule.width))
+                            readback_address=rule.register_address,
+                            readback_quantity=rule.width))
             except GatewayChannelManagerClosed:
                 envelope = failure_envelope(
                     request_id=key, gateway_session_id=gateway_session_id,
@@ -588,15 +597,18 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=payload["request_id"], category=identity[0],
                 message=identity[1])
-        if payload.get("function_code") != command_config.rule.function_code:
+        rule = command_rule_for(payload)
+        if payload.get("function_code") != rule.function_code:
             return failure_response(
                 request_id=payload["request_id"], category="function_not_allowed",
                 message="Only reviewed FC16 is permitted")
-        if any(word not in command_config.rule.allowed_values
+        if any(word not in rule.allowed_values
                for word in payload.get("words", [])):
             return failure_response(
                 request_id=payload["request_id"], category="value_not_allowed",
-                message="FC16 value is outside the exact {0, 1} allowlist")
+                message=(f"FC16 value is outside the exact "
+                         f"{set(rule.allowed_values)} allowlist for "
+                         f"0x{rule.register_address:04X}"))
         if not limiter.allow(request.remote or "unknown"):
             return failure_response(
                 request_id=payload["request_id"], category="rate_limited",
@@ -844,6 +856,12 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                 "width": command_config.rule.width,
                 "function_code": command_config.rule.function_code,
                 "allowed_values": list(command_config.rule.allowed_values),
+                "rules": [
+                    {"register_address": rule.register_address,
+                     "width": rule.width,
+                     "function_code": rule.function_code,
+                     "allowed_values": list(rule.allowed_values)}
+                    for rule in command_config.rules],
                 "registry": command_registry.snapshot(),
             } if command_config is not None else {"configured": False}),
             "note": ("Gateway health/status does not initiate physical inverter "

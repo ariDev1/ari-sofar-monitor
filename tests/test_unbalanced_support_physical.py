@@ -43,13 +43,29 @@ def _token(path: Path, value: str) -> Path:
 
 def _gateway_config_files(tmp_path, *, register_address=0x1038,
                           allowed_values=(0, 1), function_code=16,
-                          same_token=False):
+                          same_token=False, rules=None):
     read_token = _token(tmp_path / "read.token", "read-token")
     command_token = read_token if same_token else _token(
         tmp_path / "command.token", "write-token")
     serial_path = "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0"
     config = tmp_path / "gateway.toml"
     values = ", ".join(str(v) for v in allowed_values)
+    if rules is None:
+        rule_lines = f"""register_address = {register_address}
+width = 1
+function_code = {function_code}
+allowed_values = [{values}]"""
+    else:
+        pieces = []
+        for rule in rules:
+            rule_values = ", ".join(str(v) for v in rule["allowed_values"])
+            pieces.append(f"""[[command.rules]]
+register_address = {rule["register_address"]}
+width = 1
+function_code = {rule.get("function_code", 16)}
+allowed_values = [{rule_values}]
+""")
+        rule_lines = "\n".join(pieces)
     config.write_text(f'''
 [server]
 bind_address = "127.0.0.1"
@@ -79,18 +95,15 @@ device_id = "inverter_home"
 firmware = "V120005"
 protocol_version = "01.36"
 expected_serial_path = "{serial_path}"
-register_address = {register_address}
-width = 1
-function_code = {function_code}
-allowed_values = [{values}]
+{rule_lines}
 ''')
     return config, read_token, command_token, serial_path
 
 
 class CommandSerial(FakeSerial):
-    def __init__(self, *, register_value=1, **kwargs):
+    def __init__(self, *, register_value=1, mode_value=0, **kwargs):
         super().__init__(**kwargs)
-        self.registers = {0x1038: register_value}
+        self.registers = {0x1038: register_value, 0x1110: mode_value}
         self.requests = []
 
     def write(self, data):
@@ -158,6 +171,49 @@ def test_gateway_command_config_is_exact_and_distinct_token(tmp_path):
         bad, _, _, _ = _gateway_config_files(bad_dir, **overrides)
         with pytest.raises(GatewayConfigurationError):
             load_gateway_config(bad)
+
+
+def test_gateway_command_config_supports_exact_0x1110_and_both_rules(tmp_path):
+    config_path, _, command_token, serial = _gateway_config_files(
+        tmp_path, register_address=0x1110, allowed_values=(0, 3))
+    config = load_gateway_config(config_path)
+    assert config.command is not None
+    assert config.command.rule.register_address == 0x1110
+    assert config.command.rule.allowed_values == (0, 3)
+    for overrides, expected in (
+            ({"allowed_values": (0, 1)}, "allowed_values"),
+            ({"allowed_values": (0, 3, 4)}, "allowed_values"),
+            ({"allowed_values": (3,)}, "allowed_values"),
+            ({"function_code": 6}, "FC16")):
+        bad_dir = tmp_path / uuid.uuid4().hex
+        bad_dir.mkdir()
+        bad, _, _, _ = _gateway_config_files(
+            bad_dir, register_address=0x1110, **overrides)
+        with pytest.raises(GatewayConfigurationError):
+            load_gateway_config(bad)
+    both_dir = tmp_path / "both"
+    both_dir.mkdir()
+    both, _, both_token, both_serial = _gateway_config_files(
+        both_dir, rules=[
+            {"register_address": 0x1038, "allowed_values": [0, 1]},
+            {"register_address": 0x1110, "allowed_values": [0, 3]},
+        ])
+    both_config = load_gateway_config(both)
+    assert [(r.register_address, r.allowed_values)
+            for r in both_config.command.rules] == [
+        (0x1038, (0, 1)), (0x1110, (0, 3))]
+    assert both_config.command.rule_for(0x1110, 1).allowed_values == (0, 3)
+    assert both_config.command.rule_for(0x1111, 1) is None
+    # Duplicate exact rules rejected.
+    dup_dir = tmp_path / "dup"
+    dup_dir.mkdir()
+    dup, _, _, _ = _gateway_config_files(
+        dup_dir, rules=[
+            {"register_address": 0x1110, "allowed_values": [0, 3]},
+            {"register_address": 0x1110, "allowed_values": [0, 3]},
+        ])
+    with pytest.raises(GatewayConfigurationError):
+        load_gateway_config(dup)
 
 
 def _http(port, method, path, *, token, body=None):
@@ -300,6 +356,90 @@ def test_gateway_command_endpoints_enforce_token_allowlist_replay_and_readback(t
         loop.close()
 
 
+def test_gateway_command_endpoints_allow_exact_0x1110_values_and_reject_others(tmp_path):
+    config_path, _, _, _ = _gateway_config_files(
+        tmp_path, register_address=0x1110, allowed_values=(0, 3))
+    config = load_gateway_config(config_path)
+    fake_serial = CommandSerial(mode_value=0)
+    factory = CommandSerialFactory(fake_serial)
+    app = create_gateway_app(
+        config, token="read-token", command_token="write-token",
+        serial_factories={"inverter_1": factory})
+    loop = asyncio.new_event_loop()
+    ready = {}
+    import threading
+    import time
+
+    def run():
+        asyncio.set_event_loop(loop)
+
+        async def start():
+            runner = TestServer(app)
+            await runner.start_server()
+            ready["port"] = runner.port
+            ready["runner"] = runner
+        loop.run_until_complete(start())
+        loop.run_forever()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if "port" in ready:
+            break
+        time.sleep(0.02)
+    port = ready["port"]
+    base = {
+        "protocol": PROTOCOL_VERSION, "device_id": "inverter_home",
+        "firmware": "V120005", "protocol_version": "01.36",
+        "channel": "inverter_1", "slave_id": 1,
+        "register_address": 0x1110, "quantity": 1,
+    }
+    try:
+        status, envelope = _http(port, "POST", READBACK_ENDPOINT,
+                                 token="write-token",
+                                 body={**base, "request_id": "mode-rb-1"})
+        assert status == 200 and envelope["raw_words"] == [0]
+        write_payload = {**base, "request_id": "mode-w-1", "nonce": "mode-n-1",
+                         "function_code": 16, "words": [3]}
+        # Value outside {0,3} and wrong register rejected before serial.
+        for change, expected in (
+                ({"words": [2]}, "value_not_allowed"),
+                ({"words": [1]}, "value_not_allowed"),
+                ({"register_address": 0x1038}, "register_not_allowed"),
+                ({"register_address": 0x1111}, "register_not_allowed"),
+                ({"function_code": 6}, "invalid_request")):
+            candidate = {**write_payload, "request_id": f"mode-bad-{expected}",
+                         "nonce": f"mode-bad-n-{expected}", **change}
+            status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                     token="write-token", body=candidate)
+            assert envelope["request_status"] == "failure", (change, envelope)
+            assert envelope["error_category"] == expected, (change, envelope)
+        assert len(fake_serial.writes) == 1  # readback only
+        status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                 token="write-token", body=write_payload)
+        assert status == 200 and envelope["request_status"] == "success"
+        assert envelope["physical_transmission"] is True
+        assert envelope["write_acknowledged"] is True
+        assert envelope["register_address"] == 0x1110
+        assert envelope["words"] == [3]
+        assert envelope["readback_raw_words"] == [3]
+        assert envelope["readback_match"] is True
+        assert envelope["raw_request_hex"].startswith("01 10 11 10 00 01 02 00 03")
+        assert fake_serial.registers[0x1110] == 3
+        # Restore exact 0 through same endpoint.
+        restore_payload = {**write_payload, "request_id": "mode-w-2",
+                           "nonce": "mode-n-2", "words": [0]}
+        status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                 token="write-token", body=restore_payload)
+        assert status == 200 and envelope["readback_raw_words"] == [0]
+        assert fake_serial.registers[0x1110] == 0
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.run_until_complete(ready["runner"].close())
+        loop.close()
+
+
 # ---- Viewer apply/restore through injected restricted client ---------------
 
 class LoadSyntheticTransport(SyntheticBlockTransport):
@@ -398,13 +538,16 @@ def _make_physical_service(tmp_path):
     return app, home, lab, production
 
 
-def _write_authorization(tmp_path):
+def _write_authorization(tmp_path, *, register_address=0x1038,
+                         allowed_values=(0, 1), authorization_id="test-auth-1"):
     path = tmp_path / "physical-authorization.json"
     now = datetime.now(timezone.utc)
     authorization = {
-        "authorization_id": "test-auth-1",
+        "authorization_id": authorization_id,
         "operator": "test-operator",
-        "experiment_id": "unbalanced-support-commissioning",
+        "experiment_id": ("unbalanced-support-commissioning"
+                          if register_address == 0x1038 else
+                          "operating-mode-commissioning"),
         "device_id": "inverter_home",
         "firmware": "V120005",
         "protocol_version": "01.36",
@@ -420,8 +563,8 @@ def _write_authorization(tmp_path):
         "operator_on_site": True,
         "independent_shutdown_ready": True,
         "explicit_write_authorization": True,
-        "allowed_register_address": 0x1038,
-        "allowed_values": [0, 1],
+        "allowed_register_address": register_address,
+        "allowed_values": list(allowed_values),
         "function_code": 16,
     }
     path.write_text(json.dumps(authorization))
@@ -430,8 +573,11 @@ def _write_authorization(tmp_path):
 
 
 class FakePhysicalClient:
-    def __init__(self, value=1):
+    def __init__(self, value=1, *, register_address=0x1038,
+                 allowed_values=(0, 1)):
         self.value = value
+        self.register_address = register_address
+        self.allowed_values = tuple(allowed_values)
         self.writes = []
         self.readbacks = 0
 
@@ -439,11 +585,12 @@ class FakePhysicalClient:
         self.readbacks += 1
         return {
             "request_status": "success", "operation": "readback",
+            "register_address": self.register_address,
             "raw_words": [self.value], "physical_transmission": False,
         }
 
     def write(self, value, *, nonce=None, request_id=None):
-        assert value in (0, 1)
+        assert value in self.allowed_values
         self.writes.append(value)
         self.value = value
         return {
@@ -451,11 +598,12 @@ class FakePhysicalClient:
             "request_id": request_id, "gateway_session_id": "fake",
             "device_id": "inverter_home", "firmware": "V120005",
             "protocol_version": "01.36", "channel": "inverter_1",
-            "slave_id": 1, "register_address": 0x1038, "quantity": 1,
+            "slave_id": 1, "register_address": self.register_address,
+            "quantity": 1,
             "function_code": 16, "words": [value],
             "write_acknowledged": True, "applied": True,
             "physical_transmission": True, "serial_transmission": True,
-            "readback_address": 0x1038, "readback_quantity": 1,
+            "readback_address": self.register_address, "readback_quantity": 1,
             "readback_raw_words": [value], "readback_match": True,
             "outcome": "write_acknowledged_readback_verified",
             "outcome_unknown": False,
@@ -587,3 +735,144 @@ def test_viewer_without_authorization_remains_refused(tmp_path):
         finally:
             await client.close()
     asyncio.run(run())
+
+
+def test_viewer_apply_and_restore_execute_only_exact_authorized_0x1110(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    auth_path = _write_authorization(
+        tmp_path, register_address=0x1110, allowed_values=(0, 3),
+        authorization_id="test-mode-auth-1")
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakePhysicalClient(value=0, register_address=0x1110,
+                                     allowed_values=(0, 3))
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["physical_write_authorized"] is True
+            assert state["physical_command"]["allowed_command"][
+                "register_address"] == 0x1110
+            assert state["physical_command"]["allowed_command"][
+                "allowed_values"] == [0, 3]
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "mode-test"})).json()
+            assert session["request_status"] == "success"
+            audit_id = session["session"]["audit_session_id"]
+
+            # Mixed change or unsupported mode 4 refuses transmission.
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 4}})).json()
+            assert proposed["request_status"] == "success"
+            review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert review["review"]["physical_execution_available"] is False
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert refused["request_status"] == "failure"
+            assert refused["executed"] is False
+            assert refused["physical_transmission"] is False
+            assert fake_client.writes == []
+
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 0}})).json()
+            assert proposed["request_status"] == "success"
+
+            # Exact 0x1110 0 -> 3 apply executes once with readback/audit.
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})).json()
+            assert proposed["request_status"] == "success"
+            review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert review["request_status"] == "success"
+            assert review["review"]["status"] == "authorized_review_available"
+            assert review["review"]["executable"] is True
+            command = review["review"]["commands"][0]
+            assert command["command_type"] == "prepare_operating_mode_transition"
+            assert command["register_address"] == 0x1110
+            assert command["raw_encoded_words"] == [3]
+            apply_result = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert apply_result["request_status"] == "success", apply_result
+            assert apply_result["status"] == (
+                "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED")
+            assert apply_result["executed"] is True
+            assert apply_result["physical_transmission"] is True
+            assert apply_result["readback"]["register_address"] == 0x1110
+            assert apply_result["readback"]["value"] == 3
+            assert apply_result["readback"]["match"] is True
+            assert fake_client.writes == [3]
+            assert apply_result["preflight"]["command_scope"] ==                 "0x1110/1 FC16 values {0,3}"
+            assert any(item["code"] ==
+                       "passive_mode_stored_schedule_not_assumed_neutral"
+                       for item in apply_result["preflight"]["warnings"])
+            assert apply_result["preflight"]["schedule_electrically_neutral"] is False
+            assert apply_result["preflight"]["stored_passive_schedule"]
+            assert apply_result["preflight"]["timeout_fallback_restoration"][
+                "timeout_disabled"] is True
+
+            # Restore exact 3 -> 0 through the same authorization.
+            restore = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore", json={})).json()
+            assert restore["request_status"] == "success", restore
+            assert restore["status"] == (
+                "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED")
+            assert restore["executed"] is True
+            assert restore["readback"]["value"] == 0
+            assert fake_client.writes == [3, 0]
+
+            events = await (await client.get(
+                f"/api/v1/devices/{home.id}/control-events")).json()
+            assert any(e["physical_transmission"] is True for e in events["events"])
+            audit = ControlAuditStore(tmp_path / "ari-sofar-control-audit.sqlite")
+            try:
+                assert audit.verify_chain(audit_id) is True
+                physical_commands = audit.physical_commands(audit_id)
+                assert [item["readback"]["value"] for item in physical_commands] == [3, 0]
+                assert all(item["payload"]["register_address"] == 0x1110
+                           for item in physical_commands)
+            finally:
+                audit.close()
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_operating_mode_preflight_reports_zero_schedule_as_non_neutral(tmp_path):
+    # Synthetic unit-level check with explicit zero schedule and no authorization.
+    from ari_sofar.command.unbalanced_support import (
+        evaluate_operating_mode_preflight,
+    )
+    app, home, lab, production = _make_physical_service(tmp_path)
+    # Existing seeded schedule has timeout 0 / action 0 and zero Gdes/feed/import;
+    # run preflight without authorization to verify non-neutral warnings and
+    # authorization-only blocker.
+    runtime = app[RUNTIME]
+    from ari_sofar.control.evidence import read_persisted_control_evidence
+    manager = runtime.interactive_control
+    frame = manager._fresh_frame_for_physical(home)
+    evidence = read_persisted_control_evidence(production, home.id)
+    result = evaluate_operating_mode_preflight(
+        frame=frame, evidence=evidence, device_id=home.id,
+        firmware="V120005", authorization=None, original_value=0,
+        proposed_value=3, changes={"energy_storage_mode": {
+            "original": 0, "proposed": 3}})
+    codes = result["blocker_codes"]
+    assert "physical_authorization_missing" in codes
+    assert result["schedule_electrically_neutral"] is False
+    warning_codes = {item["code"] for item in result["warnings"]}
+    assert "passive_mode_stored_schedule_not_assumed_neutral" in warning_codes
+    assert "passive_timeout_disabled_no_automatic_fallback" in warning_codes
+    assert result["timeout_fallback_restoration"]["timeout_disabled"] is True
+    assert result["timeout_fallback_restoration"][
+        "restoration_is_independent_electrical_shutdown"] is False

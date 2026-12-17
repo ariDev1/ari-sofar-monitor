@@ -23,11 +23,17 @@ class GatewayChannelManagerClosed(RuntimeError):
 class GatewayChannel:
     def __init__(self, config: GatewayChannelConfig, *,
                  channel_wait_timeout_s: float = 0.0,
-                 serial_factory=None, write_rule=None):
+                 serial_factory=None, write_rule=None, write_rules=None):
         self.config = config
         self.channel_wait_timeout_s = float(channel_wait_timeout_s)
         self._serial_factory = serial_factory
-        self._write_rule = write_rule
+        if write_rules is not None:
+            self._write_rules = tuple(write_rules)
+        elif write_rule is not None:
+            self._write_rules = (write_rule,)
+        else:
+            self._write_rules = ()
+        self._write_rule = self._write_rules[0] if self._write_rules else None
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._transport: ModbusRtuTransport | None = None
@@ -77,9 +83,9 @@ class GatewayChannel:
     def _new_transport(self) -> ModbusRtuTransport:
         write_allowlist = ()
         allow_writes = False
-        if self._write_rule is not None:
+        if self._write_rules:
             allow_writes = True
-            write_allowlist = (self._write_rule.range_key,)
+            write_allowlist = tuple(rule.range_key for rule in self._write_rules)
         return ModbusRtuTransport(
             self.config.serial_path,
             slave_id=self.config.slave_id,
@@ -302,24 +308,33 @@ class GatewayChannel:
         finally:
             self._lock.release()
 
+    def _rule_for(self, register_address: int, width: int):
+        for rule in self._write_rules:
+            if rule.register_address == register_address and rule.width == width:
+                return rule
+        return None
+
     def _validate_command_request(self, *, slave_id: int, register_address: int,
                                   width: int, function_code: int | None = None,
                                   words=None):
-        if self._write_rule is None:
+        if not self._write_rules:
             return "command_not_configured", "Command channel is not configured"
         if slave_id != self.config.slave_id or slave_id != 1:
             return "slave_not_allowed", "Command slave is not authorized"
-        if register_address != self._write_rule.register_address or \
-                width != self._write_rule.width:
+        rule = self._rule_for(register_address, width)
+        if rule is None:
             return "register_not_allowed", "Command register/width is outside the exact allowlist"
         if function_code is not None:
-            if function_code != self._write_rule.function_code or function_code != 16:
+            if function_code != rule.function_code or function_code != 16:
                 return "function_not_allowed", "Only reviewed FC16 is permitted"
             if not isinstance(words, (list, tuple)) or len(words) != width:
                 return "invalid_request", "FC16 words must match exact width"
             if any(isinstance(word, bool) or not isinstance(word, int) or
-                   word not in self._write_rule.allowed_values for word in words):
-                return "value_not_allowed", "FC16 value is outside the exact {0, 1} allowlist"
+                   word not in rule.allowed_values for word in words):
+                return "value_not_allowed", (
+                    f"FC16 value is outside the exact "
+                    f"{set(rule.allowed_values)} allowlist for "
+                    f"0x{register_address:04X}")
         return None
 
     def _command_lock(self, started: float):
@@ -653,6 +668,13 @@ class GatewayChannel:
                      "function_code": self._write_rule.function_code,
                      "allowed_values": list(self._write_rule.allowed_values)}
                     if self._write_rule is not None else None),
+                "command_write_rules": [
+                    {"register_address": rule.register_address,
+                     "width": rule.width,
+                     "function_code": rule.function_code,
+                     "allowed_values": list(rule.allowed_values)}
+                    for rule in self._write_rules],
+                "command_write_rule_count": len(self._write_rules),
                 "session_active": transport is not None,
                 "busy": busy,
                 "recovering": recover_remaining > 0,
@@ -680,9 +702,9 @@ class GatewayChannelManager:
             channel_id: GatewayChannel(
                 channel, channel_wait_timeout_s=config.server.channel_wait_timeout_s,
                 serial_factory=factories.get(channel_id),
-                write_rule=(command.rule
-                            if command is not None and command.channel == channel_id
-                            else None))
+                write_rules=(command.rules
+                             if command is not None and command.channel == channel_id
+                             else None))
             for channel_id, channel in config.channels.items()
         }
         self._closed = False
