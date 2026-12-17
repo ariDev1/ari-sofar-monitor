@@ -533,8 +533,14 @@ def evaluate_control_readiness(
               "BMS protection state indicates active protection")
     elif bms_alarm["status"] == "unknown":
         block("bms_alarm_status_unknown", "BLOCKED_BY_BMS", "bms_alarm",
-              "BMS alarm/protection status is unknown or unresolved",
-              reasons=bms_alarm["reasons"])
+              "BMS alarm/protection status is unknown or unresolved; raw alarm "
+              "bits are preserved and not suppressed. Observed battery charging "
+              "while alarm bit 28 is set shows that bit is not an established "
+              "unconditional charging prohibition, but its meaning and external-"
+              "control permission remain unverified.",
+              reasons=bms_alarm["reasons"],
+              not_established_unconditional_charging_prohibition=True,
+              observed_charging_while_bit28_set=True)
     elif bms_alarm["status"] == "stale":
         block("bms_alarm_status_stale", "STALE", "bms_alarm",
               "BMS alarm/protection evidence is not control-fresh")

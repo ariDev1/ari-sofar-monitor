@@ -91,3 +91,30 @@ export const emsAnnotations = id => get(
   `/api/v1/ems/devices/${encodeURIComponent(id)}/annotations`);
 export const controlReadiness = (id, signal) => get(
   `/api/v1/ems/devices/${encodeURIComponent(id)}/control-readiness`, signal);
+async function postJson(path, body = undefined) {
+  const response = await fetch(path, {
+    method: "POST", credentials: "same-origin",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body || {}),
+  });
+  if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
+  return response.json();
+}
+const controlPath = id => `/api/v1/ems/devices/${encodeURIComponent(id)}/control`;
+export const interactiveControlState = (id, signal) => get(controlPath(id), signal);
+export const interactiveControlSession = id =>
+  postJson(`${controlPath(id)}/session`, {});
+export const interactiveControlPropose = (id, values) =>
+  postJson(`${controlPath(id)}/propose`, {values});
+export const interactiveControlReview = id =>
+  postJson(`${controlPath(id)}/review`, {});
+export const interactiveControlApply = id =>
+  postJson(`${controlPath(id)}/apply`, {});
+export const interactiveControlRestore = id =>
+  postJson(`${controlPath(id)}/restore`, {});
+export const interactiveControlEnd = id =>
+  postJson(`${controlPath(id)}/session/end`, {});
+export const controlEvents = (id, start, end, signal) => get(
+  `/api/v1/devices/${encodeURIComponent(id)}/control-events?${new URLSearchParams({
+    ...(start ? {start} : {}), ...(end ? {end} : {}), limit: 500,
+  })}`, signal);

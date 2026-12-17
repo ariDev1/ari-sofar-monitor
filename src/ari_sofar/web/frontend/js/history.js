@@ -1,7 +1,8 @@
 import {series as querySeries, sample as querySample, cycle as queryCycle,
   energy as queryEnergy, diagnosticHistory as queryDiagnosticHistory,
   calculatedSample as queryCalculatedSample,
-  extendedDiagnostics as queryExtendedDiagnostics} from "./api.js";
+  extendedDiagnostics as queryExtendedDiagnostics,
+  controlEvents as queryControlEvents} from "./api.js";
 import {formatValue} from "./formatting.js";
 import {powerSignClass} from "./color-semantics.js";
 import {FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
@@ -117,7 +118,7 @@ export const state = {
   trendWindow: 15, trendMethod: "mean", counterMode: "cumulative",
   diagnosticFields: null, diagnosticIntervals: new Map(),
   counterInterpretations: new Map(), diagnosticError: null,
-  availabilityController: null,
+  controlEvents: [], availabilityController: null,
 };
 function layersText() {
   const counter = isCounterGroup(state.group);
@@ -469,10 +470,17 @@ export async function refreshHistory(force = false) {
   const incremental = !force && state.follow && state.pages.size > 0 &&
     !isDiagnosticGroup(state.group);
   try {
+    const eventsPromise = queryControlEvents(deviceId, startISO, endISO,
+      controller.signal).catch(() => null);
     const result = await Promise.all(state.series.map(async series => ({
       channel: series.channel, ...(await loadChannel(series, startISO, endISO,
         incremental, controller.signal))})));
+    const eventsPayload = await eventsPromise;
     if (generation !== state.generation || deviceId !== state.deviceId) return;
+    if (eventsPayload && eventsPayload.device_id === deviceId &&
+        Array.isArray(eventsPayload.events)) {
+      state.controlEvents = eventsPayload.events;
+    }
     state.pages = new Map(result.map(r => [r.channel, r.samples]));
     state.failures = new Map(result.map(r => [r.channel, r.failures]));
     for (const item of result) {
@@ -774,6 +782,27 @@ export function renderPlot() {
     label(svg, dims.plotLeft + fraction * dims.plotWidth,
       dims.plotBottom + (dims.focused ? 20 : 26), text, anchor);
   }
+  const commandEvents = (state.controlEvents || []).filter(event => {
+    const time = Date.parse(event.created_at);
+    return Number.isFinite(time) && time >= start && time <= end;
+  });
+  for (const event of commandEvents) {
+    const eventTime = Date.parse(event.created_at);
+    const eventX = x(eventTime);
+    const marker = node("line", {x1: eventX, x2: eventX, y1: dims.plotTop,
+      y2: dims.plotBottom, class: "history-command-event",
+      "data-event-type": event.event_type || "control_event",
+      "data-event-id": event.event_id || ""});
+    const title = node("title");
+    title.textContent = `${event.label || event.event_type || "control event"} · ` +
+      `${event.summary || ""} · ${event.created_at}`;
+    marker.append(title);
+    svg.append(marker);
+    const eventLabel = node("text", {x: eventX + 3, y: dims.plotTop + 10,
+      class: "history-command-label"});
+    eventLabel.textContent = (event.label || "command").slice(0, 28);
+    svg.append(eventLabel);
+  }
   element("chart-title").textContent = groupTitle() + (incrementMode ? " · derived increment" : "");
   const diagnosticPower = state.group === "ac" && state.field === "P" &&
     state.samples.some(s => s.capability_status === "unsupported");
@@ -793,6 +822,14 @@ export function renderPlot() {
   layerLegend.title = "Only the stored samples are measurements; the step trace " +
     "and trend are derived display geometry.";
   legend.append(layerLegend);
+  if (commandEvents.length) {
+    const eventLegend = document.createElement("span");
+    eventLegend.className = "history-command-legend";
+    eventLegend.textContent = `┆ command/session events (${commandEvents.length})`;
+    eventLegend.title = commandEvents.map(event =>
+      `${event.created_at} · ${event.label || event.event_type}`).join("\n");
+    legend.append(eventLegend);
+  }
   for (const s of state.series.filter(s => state.visible.has(s.phase) || diagnostic)) {
     const segment = document.createElement("span");
     segment.style.color = seriesColor(state.group, state.field, s.phase, s.channel);

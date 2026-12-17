@@ -1,7 +1,10 @@
 // Persistent, read-only Energy Management research workspace (shadow only).
 // Mounted once per open; periodic refreshes update existing elements instead of
 // replacing the workspace. No physical control buttons, sliders or write API.
-import {emsStatus, emsLatest, emsHistory, emsComparison, controlReadiness, registry} from "./api.js";
+import {emsStatus, emsLatest, emsHistory, emsComparison, controlReadiness,
+  interactiveControlState, interactiveControlSession, interactiveControlPropose,
+  interactiveControlReview, interactiveControlApply, interactiveControlRestore,
+  interactiveControlEnd, registry} from "./api.js";
 import {formatValue} from "./formatting.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -10,6 +13,27 @@ const REFRESH_STATUS_MS = 4000;
 const REFRESH_HISTORY_MS = 5000;
 const REFRESH_COMPARISON_MS = 20000;
 const REFRESH_READINESS_MS = 5000;
+const REFRESH_CONTROL_MS = 1500;
+
+const CONTROL_LIVE_FIELDS = [
+  ["pcc_l1_active_power_w", "PCC L1", "W"],
+  ["pcc_l2_active_power_w", "PCC L2", "W"],
+  ["pcc_l3_active_power_w", "PCC L3", "W"],
+  ["pcc_total_w", "PCC total", "W"],
+  ["inverter_l1_active_power_w", "Inverter L1", "W"],
+  ["inverter_l2_active_power_w", "Inverter L2", "W"],
+  ["inverter_l3_active_power_w", "Inverter L3", "W"],
+  ["inverter_active_power_total_w", "Inverter total", "W"],
+  ["battery_voltage_v", "Battery voltage", "V"],
+  ["battery_current_a", "Battery current", "A"],
+  ["battery_power_w", "Battery active power", "W"],
+  ["pv_power_w", "PV active power", "W"],
+  ["dc_bus_voltage_v", "Internal DC bus voltage", "V"],
+  ["pcc_opposing_power_w", "Opposing phase power", "W"],
+  ["pcc_negative_phase_power_w", "Total negative phase power", "W"],
+  ["inverter_operating_state", "Operating state", "code"],
+  ["energy_management_mode", "Actual energy storage mode", "mode"],
+];
 
 const STRATEGY_LABELS = Object.freeze({
   observe_autonomous: "Autonomous reference",
@@ -252,6 +276,17 @@ const state = {
   readinessDeviceId: null,
   readinessUpdatedAt: null,
   readinessError: false,
+  control: null,
+  controlDeviceId: null,
+  controlUpdatedAt: null,
+  controlError: false,
+  controlBusy: false,
+  controlMessage: "",
+  controlReview: null,
+  controlRestore: null,
+  controlRows: new Map(),
+  controlLiveRows: new Map(),
+  updatingControlInputs: false,
   devices: null,
   historyLoading: false,
   chartZoom: null,
@@ -261,9 +296,9 @@ const state = {
   chartNodes: null,
   chartMarkerCount: 0,
   chartDecimated: false,
-  timers: {latest: null, status: null, history: null, comparison: null, readiness: null},
-  inFlight: {latest: false, status: false, history: false, comparison: false, readiness: false},
-  controllers: {latest: null, status: null, history: null, comparison: null, readiness: null},
+  timers: {latest: null, status: null, history: null, comparison: null, readiness: null, control: null},
+  inFlight: {latest: false, status: false, history: false, comparison: false, readiness: false, control: false},
+  controllers: {latest: null, status: null, history: null, comparison: null, readiness: null, control: null},
   elements: {},
   legendKey: null,
   strategyRows: new Map(),
@@ -596,14 +631,81 @@ function mountSkeleton() {
   readinessSection.append(readinessBanner, readinessList.dl, readinessState,
     readinessBlockers, readinessDetails);
 
-  host.append(statusSection, conditionsSection, readinessSection, strategySection,
-              historySection, comparisonSection);
+  const controlSection = buildSection("interactive-control",
+    "Interactive physical control · ARI only · restricted");
+  const controlBanner = el("div", {className: "ems-control-banner",
+    id: "ems-control-banner"}, "Physical execution restricted — preparation/review only");
+  const controlSessionState = el("p", {className: "ems-note",
+    id: "ems-control-session-state"}, "Loading interactive control state…");
+  const controlButtons = el("div", {className: "ems-control-buttons",
+    id: "ems-control-buttons"});
+  const buttonDefs = [
+    ["session", "Request control session", "ems-control-session"],
+    ["review", "Review proposed command", "ems-control-review"],
+    ["apply", "Apply authorized settings", "ems-control-apply"],
+    ["restore", "Restore original configuration", "ems-control-restore"],
+    ["end", "End control session", "ems-control-end"],
+  ];
+  const controlButtonNodes = {};
+  for (const [action, label, id] of buttonDefs) {
+    const button = el("button", {type: "button", id, dataset: {controlAction: action}}, label);
+    controlButtonNodes[action] = button;
+    controlButtons.append(button);
+  }
+  const controlMessage = el("p", {className: "ems-control-message",
+    id: "ems-control-message", role: "status", "aria-live": "polite"}, "");
+  const controlLiveHeading = el("div", {className: "ems-subhead"},
+    "Live electrical response · normalized and raw separate · Δ vs session baseline");
+  const controlLiveTable = el("table", {className: "ems-table ems-control-live-table",
+    id: "ems-control-live-table"});
+  const controlLiveHead = el("tr");
+  for (const title of ["Measurement", "Live (normalized)", "Δ vs baseline", "Raw evidence"]) {
+    controlLiveHead.append(el("th", {className: title.startsWith("Live") || title.startsWith("Δ") ? "numeric" : ""}, title));
+  }
+  const controlLiveBody = el("tbody", {id: "ems-control-live-body"});
+  controlLiveTable.append(controlLiveHead, controlLiveBody);
+  const controlParamHeading = el("div", {className: "ems-subhead"},
+    "Supported inverter parameters · edit proposal only (never transmits)");
+  const controlParamTable = el("table", {className: "ems-table ems-control-param-table",
+    id: "ems-control-parameter-table"});
+  const controlParamHead = el("tr");
+  for (const title of ["Parameter / register", "Actual physical register",
+                       "Proposed operator value", "Unit / sign convention",
+                       "Supported range / evidence", "Command availability / restriction",
+                       "Latest verified readback"]) {
+    controlParamHead.append(el("th", {}, title));
+  }
+  const controlParamBody = el("tbody", {id: "ems-control-parameter-body"});
+  controlParamTable.append(controlParamHead, controlParamBody);
+  const controlReviewDetails = el("details", {className: "ems-control-details",
+    id: "ems-control-review-details"});
+  controlReviewDetails.append(el("summary", {}, "Proposed command review, restoration preview and live blockers"));
+  const controlReviewBody = el("pre", {className: "ems-control-review-body",
+    id: "ems-control-review-body"}, "No command reviewed yet.");
+  controlReviewDetails.append(controlReviewBody);
+  const controlRestrictionsDetails = el("details", {className: "ems-control-details",
+    id: "ems-control-restrictions-details"});
+  controlRestrictionsDetails.append(el("summary", {},
+    "Exact unresolved restrictions grouped by category"));
+  const controlRestrictionsBody = el("div", {className: "ems-control-restrictions-body",
+    id: "ems-control-restrictions-body"}, "Loading restrictions…");
+  controlRestrictionsDetails.append(controlRestrictionsBody);
+  controlSection.append(controlBanner, controlSessionState, controlButtons,
+    controlMessage, controlLiveHeading, controlLiveTable, controlParamHeading,
+    controlParamTable, controlReviewDetails, controlRestrictionsDetails);
+
+  host.append(statusSection, conditionsSection, readinessSection, controlSection,
+              strategySection, historySection, comparisonSection);
 
   state.elements = {
     authorityNote, latestState, statusFields: statusList.map,
     conditionGroups: conditionFields, conditionsNote,
     readinessBanner, readinessState, readinessBlockers,
     readinessFields: readinessList.map, readinessDetailsBody,
+    controlBanner, controlSessionState, controlButtons, controlButtonNodes,
+    controlMessage, controlLiveBody, controlParamBody,
+    controlReviewDetails, controlReviewBody, controlRestrictionsDetails,
+    controlRestrictionsBody,
     strategyBody: tbody, strategyDetailsBody, strategyTable,
     historyState, metricSelect, rangeSelect, strategySelect, chartSvg: svg,
     chartData, chartCursor, legend, historyEmpty,
@@ -678,6 +780,9 @@ function mountSkeleton() {
     state.chartZoom = null;
     renderChartData();
   });
+  for (const [action, button] of Object.entries(controlButtonNodes)) {
+    button.addEventListener("click", () => runControlAction(action));
+  }
 }
 
 function cancelResource(name) {
@@ -713,6 +818,9 @@ function startTimers() {
   state.timers.readiness = setInterval(() => {
     if (state.active && !state.inFlight.readiness) refreshReadiness();
   }, REFRESH_READINESS_MS);
+  state.timers.control = setInterval(() => {
+    if (state.active && !state.inFlight.control) refreshControl();
+  }, REFRESH_CONTROL_MS);
 }
 
 export function updateEmsVisibility(status) {
@@ -799,6 +907,18 @@ function renderPlaceholders() {
   }
   if (e.readinessState) sameText(e.readinessState, "Loading read-only control readiness…");
   if (e.readinessBlockers) sameText(e.readinessBlockers, "");
+  if (e.controlBanner) sameText(e.controlBanner, "Physical execution restricted — preparation/review only");
+  if (e.controlSessionState) sameText(e.controlSessionState, "Loading interactive control state…");
+  if (e.controlMessage) sameText(e.controlMessage, "");
+  if (e.controlReviewBody) sameText(e.controlReviewBody, "No command reviewed yet.");
+  if (e.controlRestrictionsBody) sameText(e.controlRestrictionsBody, "Loading restrictions…");
+  state.control = null;
+  state.controlDeviceId = null;
+  state.controlUpdatedAt = null;
+  state.controlError = false;
+  state.controlMessage = "";
+  state.controlReview = null;
+  state.controlRestore = null;
   state.legendKey = null;
   state.historyLoading = false;
   state.chartZoom = null;
@@ -1721,6 +1841,372 @@ async function refreshReadiness() {
   }
 }
 
+
+function controlMetricValue(payload, key) {
+  const computed = payload?.live?.computed || {};
+  if (computed[key] !== null && computed[key] !== undefined) return computed[key];
+  const normalized = payload?.live?.normalized?.[key];
+  return normalized?.value ?? null;
+}
+
+function controlRawText(payload, key) {
+  const raw = payload?.live?.raw?.[key];
+  if (!raw) return "derived / unavailable";
+  const words = Array.isArray(raw.raw_words) ? raw.raw_words.join(", ") : "—";
+  const address = raw.raw_address != null ? `0x${Number(raw.raw_address).toString(16).toUpperCase()}` : "—";
+  const observed = raw.observed_at ? formatTimestamp(raw.observed_at) : "—";
+  return `raw ${words} @ ${address} · ${observed}`;
+}
+
+function ensureControlLiveRows() {
+  const body = state.elements.controlLiveBody;
+  if (!body) return;
+  for (const [key, labelText, unit] of CONTROL_LIVE_FIELDS) {
+    let entry = state.controlLiveRows.get(key);
+    if (!entry) {
+      const row = el("tr", {dataset: {controlLive: key}});
+      const label = el("td", {}, labelText);
+      const live = el("td", {className: "numeric"});
+      const delta = el("td", {className: "numeric"});
+      const raw = el("td", {className: "ems-control-raw-cell"});
+      row.append(label, live, delta, raw);
+      body.append(row);
+      entry = {row, label, live, delta, raw};
+      state.controlLiveRows.set(key, entry);
+    }
+    sameText(entry.label, labelText);
+    entry.unit = unit;
+  }
+}
+
+function renderControlLive(payload) {
+  ensureControlLiveRows();
+  if (!payload) return;
+  const baseline = payload.session?.baseline_metrics || {};
+  for (const [key, labelText, unit] of CONTROL_LIVE_FIELDS) {
+    const entry = state.controlLiveRows.get(key);
+    if (!entry) continue;
+    const value = controlMetricValue(payload, key);
+    const numeric = value !== null && value !== undefined && Number.isFinite(Number(value));
+    const text = numeric ? `${display(Number(value), key, unit, true)}` : "—";
+    sameText(entry.live, text);
+    entry.live.classList.toggle("unavailable", !numeric);
+    const base = baseline[key];
+    let deltaText = "—";
+    if (numeric && base !== null && base !== undefined && Number.isFinite(Number(base))) {
+      const delta = Number(value) - Number(base);
+      deltaText = `${delta >= 0 ? "+" : ""}${display(delta, key, unit, true)}`;
+    }
+    sameText(entry.delta, deltaText);
+    entry.delta.classList.toggle("unavailable", deltaText === "—");
+    const rawText = controlRawText(payload, key);
+    sameText(entry.raw, rawText);
+    entry.raw.title = rawText;
+    entry.live.title = `${text} · ${unit} · observed ${payload.live?.timestamp || "—"}`;
+  }
+}
+
+function controlInputForParameter(spec, value) {
+  if (!spec.proposal_editable) return el("span", {className: "ems-control-readonly"}, "Read-only");
+  if (spec.proposal_kind === "select") {
+    const select = el("select", {});
+    for (const choice of spec.choices || []) {
+      select.append(el("option", {value: String(choice.value)}, choice.label));
+    }
+    select.value = value === null || value === undefined ? "" : String(value);
+    return select;
+  }
+  const input = el("input", {type: "number", step: "1", inputmode: "numeric"});
+  input.value = value === null || value === undefined ? "" : String(value);
+  return input;
+}
+
+async function submitControlProposal(key, rawValue) {
+  if (state.updatingControlInputs || !state.deviceId) return;
+  const value = Number(rawValue);
+  if (!Number.isInteger(value)) {
+    state.controlMessage = `Proposal rejected: ${key} must be an integer`;
+    renderControl();
+    return;
+  }
+  state.controlBusy = true;
+  renderControl();
+  try {
+    const result = await interactiveControlPropose(state.deviceId, {[key]: value});
+    if (result.state) {
+      state.control = result.state;
+      state.controlDeviceId = state.deviceId;
+      state.controlUpdatedAt = new Date().toISOString();
+      state.controlError = false;
+    }
+    state.controlMessage = result.request_status === "success"
+      ? "Proposal updated — no physical command transmitted."
+      : `Proposal rejected: ${result.error_message || result.error_category}`;
+  } catch (error) {
+    state.controlMessage = `Proposal failed: ${error?.message || error}`;
+  } finally {
+    state.controlBusy = false;
+    renderControl();
+  }
+}
+
+function ensureControlParameterRows(payload) {
+  const body = state.elements.controlParamBody;
+  if (!body || !payload) return;
+  for (const spec of payload.parameters || []) {
+    let entry = state.controlRows.get(spec.key);
+    if (!entry) {
+      const row = el("tr", {dataset: {controlParameter: spec.key}});
+      const name = el("td", {});
+      const actual = el("td", {});
+      const proposedCell = el("td", {});
+      const control = controlInputForParameter(spec, spec.proposed_value);
+      const unit = el("td", {});
+      const range = el("td", {});
+      const availability = el("td", {});
+      const badge = el("span", {className: "ems-badge"}, "—");
+      const restriction = el("div", {className: "ems-control-restriction"});
+      availability.append(badge, restriction);
+      const readback = el("td", {});
+      proposedCell.append(control);
+      row.append(name, actual, proposedCell, unit, range, availability, readback);
+      body.append(row);
+      entry = {row, name, actual, proposedCell, control, unit, range,
+               availability, badge, restriction, readback, key: spec.key};
+      if (spec.proposal_editable) {
+        const handler = () => submitControlProposal(spec.key, control.value);
+        control.addEventListener("change", handler);
+      }
+      state.controlRows.set(spec.key, entry);
+    }
+    const active = Boolean(payload.session_active);
+    sameText(entry.name, `${spec.label} · ${spec.register}`);
+    entry.name.title = `${spec.data_type} · ${spec.evidence_source}`;
+    const actualValue = spec.actual_physical_value;
+    const actualText = actualValue === null || actualValue === undefined
+      ? "—" : `${actualValue} ${spec.unit}`;
+    sameText(entry.actual, actualText);
+    entry.actual.title = `raw ${JSON.stringify(spec.actual_raw_words)} (${(spec.actual_raw_hex || []).join(" ") || "—"}) · observed ${spec.actual_observed_at || "—"} · ${spec.actual_source || "—"} · ${spec.actual_semantic_status || "—"}`;
+    entry.actual.classList.toggle("unavailable", actualText === "—");
+    sameText(entry.unit, `${spec.unit} · ${spec.sign_convention}`);
+    entry.unit.title = spec.sign_convention;
+    const dRange = spec.documented_range || {};
+    sameText(entry.range, `${dRange.min ?? "—"} … ${dRange.max ?? "—"} · ${spec.range_evidence}`);
+    entry.range.title = `${spec.evidence_source} · ${spec.range_evidence}`;
+    const availability = spec.command_availability || {};
+    const badgeText = spec.read_only ? "Read-only" : "Restricted · prep only";
+    updateBadge(entry.badge, badgeText, spec.read_only ? "unavailable" : "analysis_only",
+      spec.restriction || "");
+    sameText(entry.restriction, spec.restriction || "—");
+    entry.restriction.title = spec.restriction || "";
+    const rb = spec.latest_verified_readback || {};
+    const rbText = rb.value === null || rb.value === undefined
+      ? "—" : `${rb.value} ${spec.unit} · ${formatTimestamp(rb.observed_at)}`;
+    sameText(entry.readback, rbText);
+    entry.readback.title = `raw ${JSON.stringify(rb.raw_words)} (${(rb.raw_hex || []).join(" ") || "—"}) · ${rb.source || "—"} · ${rb.freshness_note || ""}`;
+    entry.readback.classList.toggle("unavailable", rbText === "—");
+    if (spec.proposal_editable) {
+      const control = entry.control;
+      const disabled = !active || state.controlBusy;
+      if ("disabled" in control) control.disabled = disabled;
+      control.title = spec.restriction || "";
+      state.updatingControlInputs = true;
+      const desired = spec.proposed_value === null || spec.proposed_value === undefined
+        ? "" : String(spec.proposed_value);
+      if (control.value !== desired) control.value = desired;
+      if (control.tagName === "INPUT") {
+        control.min = String(dRange.min ?? "");
+        control.max = String(dRange.max ?? "");
+      }
+      state.updatingControlInputs = false;
+    }
+  }
+}
+
+function renderControl() {
+  if (!state.mounted) return;
+  const e = state.elements;
+  if (!e.controlBanner) return;
+  const payload = state.control && state.controlDeviceId === state.deviceId
+    ? state.control : null;
+  if (!payload) {
+    sameText(e.controlBanner, state.controlError
+      ? "Interactive control state temporarily unavailable — showing last valid state"
+      : "Physical execution restricted — preparation/review only");
+    sameText(e.controlSessionState, state.controlError
+      ? "Temporary API failure — no interactive control state for selected device yet"
+      : "Loading interactive control state…");
+    sameText(e.controlMessage, state.controlMessage || "");
+    sameText(e.controlReviewBody, "No command reviewed yet.");
+    sameText(e.controlRestrictionsBody, "Loading restrictions…");
+    for (const button of Object.values(e.controlButtonNodes || {})) button.disabled = true;
+    return;
+  }
+  const allowed = Boolean(payload.control_allowed);
+  const active = Boolean(payload.session_active);
+  const session = payload.session;
+  sameText(e.controlBanner, !allowed
+    ? "Labor reference — physical control forbidden"
+    : "Physical execution restricted — preparation/review only (exact blockers below)");
+  e.controlBanner.title = payload.control_forbidden_reason ||
+    "No physical Modbus write is available; session, proposal, review and audit preparation work.";
+  e.controlBanner.dataset.allowed = String(allowed);
+  const sessionText = session
+    ? `Active session ${session.session_id.slice(0, 8)}… · ${session.status} · operator ${session.operator} · ` +
+      `experiment ${session.experiment_id} · snapshot ${session.snapshot_complete ? "captured" : "incomplete"}` +
+      (session.snapshot_integrity_sha256 ? ` · sha256 ${session.snapshot_integrity_sha256.slice(0, 12)}…` : "") +
+      ` · baseline ${formatTimestamp(session.baseline?.captured_at || session.baseline?.timestamp)}`
+    : (allowed ? "No active control session — request a control session to edit proposals."
+              : payload.control_forbidden_reason || "Physical control unavailable");
+  sameText(e.controlSessionState, sessionText + (state.controlError
+    ? " · temporary API failure, showing last valid state" : ""));
+  e.controlSessionState.title = session?.audit_session_id
+    ? `Audit session ${session.audit_session_id}` : "";
+  const busy = state.controlBusy;
+  if (e.controlButtonNodes) {
+    e.controlButtonNodes.session.disabled = !allowed || active || busy;
+    e.controlButtonNodes.review.disabled = !active || busy;
+    e.controlButtonNodes.apply.disabled = !active || busy;
+    e.controlButtonNodes.restore.disabled = !active || busy;
+    e.controlButtonNodes.end.disabled = !active || busy;
+  }
+  sameText(e.controlMessage, state.controlMessage || (allowed
+    ? "Review and apply are preparation/audit only while physical execution is restricted."
+    : payload.control_forbidden_reason || ""));
+  renderControlLive(payload);
+  ensureControlParameterRows(payload);
+  const lines = [];
+  if (session) {
+    lines.push(`Session: ${session.session_id} · ${session.status}`);
+    lines.push(`Original values: ${JSON.stringify(session.original_values)}`);
+    lines.push(`Proposed values: ${JSON.stringify(session.proposed_values)}`);
+    lines.push(`Ownership: ${JSON.stringify(session.ownership)}`);
+    lines.push(`Authorization: ${JSON.stringify(session.authorization)}`);
+    let review = session.last_review;
+    if (review) {
+      lines.push("", `Review: ${review.status} · ${review.reviewed_at} · commands ${review.command_count} · executable ${review.executable}`);
+      if (review.changes && Object.keys(review.changes).length)
+        lines.push(`Changes: ${JSON.stringify(review.changes)}`);
+      for (const command of review.commands || []) {
+        lines.push(`  [${command.width_candidate || "n/a"}] ${command.command_type || "unknown"} ` +
+          `0x${Number(command.register_address || 0).toString(16).toUpperCase()}/${command.register_width} ` +
+          `raw=${JSON.stringify(command.raw_encoded_words)} ` +
+          `firmware_write_applicability=${command.firmware_write_applicability || "unverified"} ` +
+          `executable=${command.executable}`);
+        if (command.restrictions?.length)
+          lines.push(`    restrictions: ${command.restrictions.join(", ")}`);
+      }
+    } else {
+      lines.push("", "Review: not yet requested for this session.");
+    }
+    if (session.last_apply) {
+      lines.push("", `Last apply: ${session.last_apply.status} · executed=${session.last_apply.executed} · physical_transmission=${session.last_apply.physical_transmission}`);
+      lines.push(`Message: ${session.last_apply.message || ""}`);
+      if (session.last_apply.blockers?.length)
+        lines.push(`Blockers: ${session.last_apply.blockers.map(item => item.code).join(", ")}`);
+    }
+    if (session.last_restore) {
+      lines.push("", `Last restore preview: ${session.last_restore.status} · executed=${session.last_restore.executed}`);
+      lines.push(`Restoration plan: ${JSON.stringify(session.last_restore.restoration_plan)}`);
+    } else if (session.restoration_plan_preview) {
+      lines.push("", `Restoration plan preview: ${JSON.stringify(session.restoration_plan_preview)}`);
+    }
+    const notes = payload.confirmations || {};
+    if (notes.delta_capacitors)
+      lines.push("", `Delta capacitors: ${notes.delta_capacitors}`);
+    if (notes.unbalanced_support_0x1038)
+      lines.push(`Unbalanced Support: ${notes.unbalanced_support_0x1038}`);
+    lines.push(`${notes.battery_charging_while_alarm_bit28_set_note || ""}`);
+    if (notes.energy_origin_note) lines.push(`Energy-origin rule: ${notes.energy_origin_note}`);
+    if (notes.confirmed_electrical_restrictions?.length)
+      lines.push(`Confirmed electrical restrictions: ${notes.confirmed_electrical_restrictions.join(" · ")}`);
+  } else {
+    lines.push("No active session. Request a control session to capture an immutable original snapshot and begin proposal review.");
+  }
+  const restrictionLines = ["Restrictions (exact unresolved prerequisites):"];
+  for (const item of payload.restrictions || []) {
+    const label = (payload.categories || []).find(cat => cat.key === item.category)?.label || item.category;
+    restrictionLines.push(`[${label}] ${item.code}: ${item.detail}`);
+  }
+  if (restrictionLines.length === 1) restrictionLines.push("(none reported)");
+  sameText(e.controlRestrictionsBody, restrictionLines.join("\n"));
+  sameText(e.controlReviewBody, lines.join("\n"));
+}
+
+async function refreshControl() {
+  if (!state.active || !state.deviceId || state.inFlight.control) return;
+  const generation = state.generation;
+  const deviceId = state.deviceId;
+  state.inFlight.control = true;
+  const controller = new AbortController();
+  state.controllers.control = controller;
+  try {
+    const data = await interactiveControlState(deviceId, controller.signal);
+    if (generation !== state.generation || deviceId !== state.deviceId || !state.active) return;
+    if (!data || data.contract !== "interactive_physical_control_v1" ||
+        data.device_id !== deviceId || !Array.isArray(data.parameters)) {
+      throw new Error("Invalid or mismatched interactive control response");
+    }
+    state.control = data;
+    state.controlDeviceId = deviceId;
+    state.controlUpdatedAt = new Date().toISOString();
+    state.controlError = false;
+    renderControl();
+  } catch (error) {
+    if (error?.name === "AbortError" || generation !== state.generation ||
+        deviceId !== state.deviceId) return;
+    state.controlError = true;
+    renderControl();
+  } finally {
+    if (state.controllers.control === controller) {
+      state.inFlight.control = false;
+      state.controllers.control = null;
+    }
+  }
+}
+
+async function runControlAction(action) {
+  if (!state.active || !state.deviceId || state.controlBusy) return;
+  const deviceId = state.deviceId;
+  state.controlBusy = true;
+  state.controlMessage = `Control action: ${action}…`;
+  renderControl();
+  try {
+    let result;
+    if (action === "session") result = await interactiveControlSession(deviceId);
+    else if (action === "review") result = await interactiveControlReview(deviceId);
+    else if (action === "apply") result = await interactiveControlApply(deviceId);
+    else if (action === "restore") result = await interactiveControlRestore(deviceId);
+    else if (action === "end") result = await interactiveControlEnd(deviceId);
+    if (result?.state) {
+      state.control = result.state;
+      state.controlDeviceId = deviceId;
+      state.controlUpdatedAt = new Date().toISOString();
+      state.controlError = false;
+    }
+    if (result?.request_status === "success") {
+      state.controlMessage = action === "session"
+        ? "Control session requested — preparation/review only, no physical command transmitted."
+        : action === "review"
+          ? `Command reviewed (${result.review?.status || "reviewed"}) — no physical command transmitted.`
+          : action === "end"
+            ? "Control session ended; no physical command transmitted."
+            : `Action ${action} completed.`;
+    } else {
+      const blockers = (result?.blockers || []).map(item => item.code).filter(Boolean);
+      state.controlMessage = `${result?.error_category || "restricted"}: ` +
+        `${result?.status ? result.status + " — " : ""}` +
+        `${result?.message || result?.error_message || "action not executed"}` +
+        (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "");
+    }
+  } catch (error) {
+    state.controlMessage = `Control action failed: ${error?.message || error}`;
+  } finally {
+    state.controlBusy = false;
+    if (state.active && state.deviceId === deviceId) renderControl();
+  }
+}
+
 async function loadDevices(signal = undefined) {
   if (state.devices) return state.devices;
   const result = await registry(signal);
@@ -1913,7 +2399,7 @@ async function refreshComparison() {
 }
 
 function switchDevice(deviceId) {
-  for (const name of ["latest", "status", "history", "comparison", "readiness"])
+  for (const name of ["latest", "status", "history", "comparison", "readiness", "control"])
     cancelResource(name);
   state.generation++;
   state.deviceId = deviceId;
@@ -1939,6 +2425,13 @@ function switchDevice(deviceId) {
   state.readinessDeviceId = null;
   state.readinessUpdatedAt = null;
   state.readinessError = false;
+  state.control = null;
+  state.controlDeviceId = null;
+  state.controlUpdatedAt = null;
+  state.controlError = false;
+  state.controlMessage = "";
+  state.controlReview = null;
+  state.controlRestore = null;
   renderPlaceholders();
 }
 
@@ -1964,6 +2457,7 @@ export async function loadEmsWorkspace(deviceId) {
     renderAuthority();
     renderLatest();
     renderReadiness();
+    renderControl();
     renderHistory();
     renderComparison();
   }
@@ -1971,6 +2465,7 @@ export async function loadEmsWorkspace(deviceId) {
     refreshStatus();
     refreshLatest();
     refreshReadiness();
+    refreshControl();
     refreshHistory({reset: changed || state.historyDeviceId !== deviceId});
     refreshComparison();
   }

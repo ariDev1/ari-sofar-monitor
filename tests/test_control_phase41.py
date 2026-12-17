@@ -720,7 +720,15 @@ def test_no_physical_write_endpoint_or_command_executor_is_added():
         assert "write_holding" not in text
         assert "/write" not in text
     assert "register_control_routes" in control_api
-    assert "add_get" in control_api and "add_post" not in control_api
+    assert "add_get" in control_api
+    # Interactive control routes are exact preparation/review endpoints, never
+    # a generic write or arbitrary register endpoint.
+    for path in ("/control/session", "/control/propose", "/control/review",
+                 "/control/apply", "/control/restore",
+                 "/control/session/end"):
+        assert path in control_api
+    assert "/write" not in control_api
+    assert "write_holding" not in control_api
     assert "add_put" not in control_api
     assert "SimulatedControlSession" in control_init
     assert "write_holding" not in control_init

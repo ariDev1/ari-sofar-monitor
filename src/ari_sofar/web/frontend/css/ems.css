@@ -84,3 +84,23 @@
 .ems-readiness-details { margin-top: 6px; }
 .ems-readiness-details summary { cursor: pointer; color: var(--accent); font: .56rem var(--mono); }
 .ems-readiness-details-body { margin: 5px 0 0; padding: 6px; border: 1px solid var(--border); background: var(--inset); color: var(--muted); font: .52rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow: auto; }
+
+/* Interactive restricted physical-control panel. */
+.ems-control-banner { display: inline-block; margin-bottom: 5px; padding: 4px 8px; border: 1px solid var(--warning); background: var(--warn-soft); color: var(--text); font: 800 .62rem var(--mono); letter-spacing: .04em; }
+.ems-control-banner[data-allowed="false"] { border-color: var(--danger); }
+.ems-control-buttons { display: flex; flex-wrap: wrap; gap: 5px; margin: 5px 0; }
+.ems-control-buttons button { min-height: 25px; padding: 3px 8px; font: .57rem var(--mono); border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); cursor: pointer; }
+.ems-control-buttons button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.ems-control-buttons button:disabled { opacity: .45; cursor: not-allowed; }
+.ems-control-message { margin: 4px 0 7px; padding: 4px 6px; border-left: 2px solid var(--warning); background: var(--inset); color: var(--text); font: .55rem/1.45 var(--mono); white-space: pre-line; overflow-wrap: anywhere; }
+.ems-control-live-table, .ems-control-param-table { table-layout: auto; }
+.ems-control-live-table td, .ems-control-live-table th,
+.ems-control-param-table td, .ems-control-param-table th { font-size: .54rem; }
+.ems-control-raw-cell { color: var(--muted); font-size: .50rem; overflow-wrap: anywhere; }
+.ems-control-param-table input, .ems-control-param-table select { width: 100%; min-width: 68px; min-height: 24px; padding: 2px 4px; font: .56rem var(--mono); background: var(--surface); color: var(--text); border: 1px solid var(--border-strong); }
+.ems-control-param-table input:disabled, .ems-control-param-table select:disabled { opacity: .55; }
+.ems-control-readonly { color: var(--muted); font-size: .53rem; }
+.ems-control-restriction { margin-top: 2px; color: var(--muted); font: .50rem/1.35 var(--mono); overflow-wrap: anywhere; }
+.ems-control-details { margin-top: 6px; }
+.ems-control-details summary { cursor: pointer; color: var(--accent); font: .56rem var(--mono); }
+.ems-control-review-body, .ems-control-restrictions-body { margin: 5px 0 0; padding: 6px; border: 1px solid var(--border); background: var(--inset); color: var(--muted); font: .51rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }

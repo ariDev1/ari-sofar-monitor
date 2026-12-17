@@ -248,3 +248,8 @@
     border-top: 1px solid var(--border);
   }
 }
+
+/* Command/session event markers overlaid on exact stored measurement history. */
+#history-plot .history-command-event { stroke: var(--warning); stroke-width: 1.2; stroke-dasharray: 4 3; }
+#history-plot .history-command-label { fill: var(--warning); font: 8px var(--mono); pointer-events: none; }
+.history-command-legend { color: var(--warning); }

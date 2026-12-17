@@ -1,0 +1,186 @@
+# Interactive physical inverter control (restricted preparation/review)
+
+Status: 2026-12-17. Branch `research/external-energy-management`. The
+interactive panel is integrated into the existing EMS workspace and deployed
+in the running monitor service in its restricted preparation/review state. No
+physical Modbus write, physical Passive activation or Labor control was
+performed or enabled.
+
+## 1. Implemented operator controls and workflow
+
+Opening the viewer → selecting ARI (`inverter_home`) → opening the EMS workspace
+shows **Interactive physical control · ARI only · restricted**:
+
+* **Request control session** creates a short-lived in-memory preparation
+  session, captures an immutable original configuration snapshot (verified
+  SHA-256) from persisted physical FC03 readbacks, records the live baseline,
+  and opens a hash-chained control-audit session.
+* **Proposed operator values** for the eight reviewed parameters. Editing calls
+  a validation endpoint only; it never transmits a physical command.
+* **Review proposed command** validates changes and produces exact FC16
+  candidate encodings, expected readbacks, changed values and the ordered
+  restoration preview. Passive scheduling changes show *both* the legacy
+  six-word `0x1187/6` and the V1.41/V1.43 ten-word `0x1187/10` candidates,
+  both explicitly marked `firmware_write_applicability = unverified for
+  V120005/01.36`; neither width is assumed executable.
+* **Apply authorized settings** re-runs readiness/restriction evaluation and
+  records the request in the audit chain. Because the exact unresolved
+  prerequisites below are not satisfied, it returns `REFUSED_PRECONDITIONS_
+  NOT_SATISFIED` with `executed=false`, `physical_transmission=false` and the
+  full categorised blocker list; no transport/coordinator call is made.
+* **Restore original configuration** prepares the ordered restoration plan
+  (timeout/action → Passive scheduling block → energy-storage mode, plus the
+  ten-word extended-schedule candidate) from the captured snapshot and returns
+  `PREPARED_RESTORATION_NOT_EXECUTED`; it never writes.
+* **End control session** closes the session, finishes the audit session and
+  releases session state.
+
+A proposal is rejected for unknown fields, non-integers, out-of-range values,
+`Blo > Bup`, or edits to read-only parameters.
+
+## 2. Parameters, evidence and editability
+
+| Parameter | Register | Type / unit / sign | Proposal | Current physical readback |
+|---|---:|---|---|---|
+| Energy storage operating mode | `0x1110/1` | U16 enum 0 self-use, 1 TOU, 2 timed, 3 Passive, 4 peak-shaving | Editable proposal 0 or 3 | 0 self-use |
+| Communication timeout | `0x1184/1` | U16 s, 0 disables timeout | Editable proposal 0..65535 | 0 s |
+| Timeout fallback action | `0x1185/1` | U16 enum; 0 Standby, 1 conflicts V1.22 restore previous vs V1.41/V1.43 Hold last state | **Read-only** (conflicting semantics) | 0 |
+| Desired grid power — Gdes | `0x1187/2` | I32 W, high-word-first, + import / − export | Editable proposal within configured EMS research envelope | 0 W raw `[0,0]` |
+| Lower battery power bound — Blo | `0x1189/2` | I32 W, + charging / − discharging; 2021 row conflict preserved | Editable proposal; `Blo <= Bup` | 0 W raw `[0,0]` |
+| Upper battery power bound — Bup | `0x118B/2` | I32 W, + charging / − discharging | Editable proposal | 0 W raw `[0,0]` |
+| Allowed feed-in power | `0x118D/2` | I32 W; V1.41/V1.43 labels/sign conflict with 2021/community | **Read-only** (semantics conflict) | 0 W raw `[0,0]` |
+| Allowed grid import power | `0x118F/2` | I32 W; V1.41/V1.43 labels/sign conflict with 2021/community | **Read-only** (semantics conflict) | 0 W raw `[0,0]` |
+
+Each row displays the actual physical register value/raw hex/timestamp, proposed
+operator value, unit/sign convention, documented range and evidence source,
+command availability, latest verified persisted readback, and its specific
+restriction. Only parameters with established semantics for the reviewed field
+are editable proposals; all physical execution remains restricted.
+
+## 3. Live electrical response and history correlation
+
+The panel places live measurements directly next to the controls and shows
+normalized values, delta versus the session baseline, and separate raw words/
+address/timestamp sources for: PCC L1/L2/L3 and total active power, inverter L1/
+L2/L3 and total active power, battery voltage/current/active power, PV active
+power, internal DC bus voltage, opposing phase power, total negative phase
+power, operating state and actual energy storage mode.
+
+Normalized values and raw original words are returned in separate
+`live.normalized` and `live.raw` objects; no source value is silently replaced.
+The panel confirmation states that negative phase power is descriptive, that
+energy origin must be evaluated from the complete measured balance (PCC,
+experimental load/DC input, inverter AC, PV and battery DC), and that ordinary
+grid-powered battery charging is not a successful experimental energy-transfer
+result.
+
+Session/command events are persisted in the separate hash-chained control audit
+store (never production measurements) and exposed as non-measurement vertical
+markers in the existing Measurement history chart through
+`GET /api/v1/devices/{device_id}/control-events`. The chart, sample/trace/trend
+layers and raw evidence remain unchanged; no database schema migration was
+required.
+
+## 4. Physical communication and safety boundary
+
+The physical architecture remains single-owner:
+
+`viewer → EMS control controller → authenticated SSH tunnel → existing Omarchy
+read-only gateway → FTDI RS485 → ARI`.
+
+No second Modbus master, serial port open, write credential or gateway write
+endpoint was introduced. The production read-only acquisition remains active;
+during preparation review it continues normally. `inverter_lab` (Labor) is
+explicitly forbidden from interactive control (`control_allowed=false`,
+`control_forbidden_reason` explains autonomous reference status). Delta
+capacitors remain permanently connected; no configuration is offered to
+disconnect them.
+
+## 5. Exact unresolved restrictions and physical executability
+
+The panel returns granular blocker codes grouped by category rather than a
+generic `physical_execution_disabled` or `BLOCKED_BY_BMS` message:
+
+* **Confirmed electrical restrictions:** none confirmed in the latest physical
+  snapshot (24/24 mask-supported fault words read zero, state on-grid `2`);
+  unresolved BMS alarm bit 28 is preserved as unknown and is **not** treated as
+  an established unconditional charging prohibition because +90…+140 W charging
+  is observed while it is set.
+* **Missing firmware/protocol documentation:** V120005/01.36 applicability of
+  six-word vs ten-word Passive write width/FC16 grouping/order; timeout action
+  1 conflict; `0x118D`/`0x118F` naming/sign/order conflict.
+* **Unverified command semantics:** watchdog reset/fallback physical behavior,
+  Passive retention of Unbalanced Support individual-phase behavior, register
+  persistence/write endurance, restoration order physical verification.
+* **Unverified battery permission:** no validated BMS charge/discharge
+  permission/enable register; dynamic `0x0644/0x0645` authority/units/boundary
+  and configured limits are not verified external-control permission.
+* **Missing diagnostic documentation:** `0x9016` bit 28/BMS protection bit
+  meanings, V1.22 fault-map applicability to V120005/01.36 and mask-unsupported
+  fault words.
+* **Missing implementation:** write-capable physical command gateway endpoint/
+  credential and integrated single-owner coordinator handover are not deployed;
+  interactive apply/restore has no physical transport path.
+* **Missing operator authorization / validation:** no short-lived ARI-only
+  operator authorization/grant, approved power envelope, independent shutdown
+  confirmation or completed Emonio PCC sign/phase/CT validation.
+
+**Which controls are physically executable now: none.** Session request,
+proposal editing, review, audit and restoration preview are functional.
+`Apply authorized settings` and `Restore original configuration` are
+deliberately restricted and return exact blocker codes; no physical write is
+sent. No battery/grid protection setting is exposed or changed.
+
+## 6. API routes
+
+* `GET /api/v1/ems/devices/{device_id}/control` — panel state, parameters,
+  live normalized/raw measurements, restrictions, session, recent events.
+* `POST /api/v1/ems/devices/{device_id}/control/session` — request session.
+* `POST /api/v1/ems/devices/{device_id}/control/propose` — validate/store
+  proposed values only.
+* `POST /api/v1/ems/devices/{device_id}/control/review` — exact candidate review.
+* `POST /api/v1/ems/devices/{device_id}/control/apply` — restricted apply
+  request with structured refusal/blockers and audit.
+* `POST /api/v1/ems/devices/{device_id}/control/restore` — restoration preview
+  with structured refusal/audit.
+* `POST /api/v1/ems/devices/{device_id}/control/session/end` — end session.
+* `GET /api/v1/devices/{device_id}/control-events` — bounded command/session
+  event markers for measurement history.
+* Existing readiness routes remain GET-only; no generic raw-register or `/write`
+  endpoint exists.
+
+## 7. Deployment and verification
+
+The updated monitor service was restarted in a controlled way (only the
+monitor service; tunnel/gateway unchanged) and the panel is live at the local
+viewer. Production read-only acquisition remained successful for ARI and
+Labor. Private browser evidence was captured outside Git
+(`/tmp/opencode/arisoft-interactive-control-live.png` and the synthetic
+workflow screenshot from tests).
+
+Automated coverage added:
+* `tests/test_interactive_control.py`: session/snapshot/audit, proposal
+  validation and read-only rejection, exact six/ten-word review candidates,
+  firmware-unverified labels, structured apply/restore refusal, Labor
+  forbidden, event markers, audit-chain/physical-transmission invariants.
+* `tests/test_interactive_control_browser.py`: real browser session request,
+  proposed edit without transmission, review, refused apply, restoration
+  preview, end session and history command markers.
+* Existing control/EMS/command/history/browser tests updated only for the new
+  section/buttons and route contract, with no physical write tests against
+  hardware.
+
+## 8. Operator next steps
+
+1. Inspect the deployed restricted panel and use session/review to prepare
+   bounded parameter investigations; use exact blocker codes to drive the
+   remaining work.
+2. Obtain manufacturer confirmation for V120005/01.36 write width/grouping/
+   order, fallback/watchdog semantics, `0x118D`/`0x118F` signs, BMS permission/
+   alarm definitions and fault-map applicability.
+3. Complete independent Emonio PCC sign/phase/CT validation and an approved
+   ARI-only operating envelope with independent electrical shutdown.
+4. Only after those prerequisites, separately authorize and deploy the guarded
+   single-owner physical command gateway path; then enable physical apply/
+   restore and test restoration under supervision. Until then all controls
+   remain review/preparation-only.

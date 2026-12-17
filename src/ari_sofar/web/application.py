@@ -128,6 +128,8 @@ class MonitorRuntime:
                 if self.acquisition_store is not None else True)
             for device in settings.devices
         }
+        from ari_sofar.control.interactive import InteractiveControlManager
+        self.interactive_control = InteractiveControlManager(self)
 
     def publish(self, device_id, cycle_id, **errors):
         if errors:

@@ -90,7 +90,7 @@ def _start_service(tmp_path, *, enabled):
     return {
         "url": f"http://127.0.0.1:{result['port']}/",
         "stop": lambda: _stop(loop, thread, result),
-        "home": home, "lab": lab,
+        "home": home, "lab": lab, "production": production,
     }
 
 
@@ -140,8 +140,8 @@ def test_ems_workspace_visible_enabled_readonly_sections_and_chart(ems_service):
         page.get_by_text("Shadow mode — no physical control", exact=True).wait_for(timeout=10000)
         # All required workspace sections are present.
         for heading in ("Research status", "Electrical operating conditions",
-                        "Control readiness", "Strategy comparison",
-                        "Historical analysis", "ARI versus Labor"):
+                        "Control readiness", "Interactive physical control",
+                        "Strategy comparison", "Historical analysis", "ARI versus Labor"):
             page.get_by_text(heading, exact=False).first.wait_for(timeout=10000)
         page.locator("#ems-readiness-state").get_by_text(
             "Read-only readiness from persisted evidence", exact=False).wait_for(timeout=10000)
@@ -155,9 +155,14 @@ def test_ems_workspace_visible_enabled_readonly_sections_and_chart(ems_service):
         assert "Phase-aware analysis" in workspace_text
         assert "Phase cancellation" in workspace_text
         assert "Feasibility unknown" in workspace_text
-        # No physical control buttons/sliders in the workspace.
+        # Interactive physical-control panel is deployed restricted: explicit
+        # operator controls exist, but no range sliders or physical write route.
         assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
-        assert page.locator('[data-drawer="ems"] button').count() == 1  # header close only
+        assert page.locator("#ems-control-session").count() == 1
+        assert page.locator("#ems-control-review").count() == 1
+        assert page.locator("#ems-control-apply").count() == 1
+        assert page.locator("#ems-control-restore").count() == 1
+        assert page.locator("#ems-control-end").count() == 1
         assert page.locator('[data-drawer="ems"]').get_by_text(
             "Shadow mode — no physical control", exact=True).is_visible()
         # Strategy table has hypothetical targets and analysis-only status.
@@ -389,7 +394,7 @@ def _observer_summary(page):
       const host = document.getElementById("ems-body");
       return {
         sample_count: obs.samples.length,
-        blank_samples: obs.samples.filter(s => s.sections < 6 || s.rows < 3 ||
+        blank_samples: obs.samples.filter(s => s.sections < 7 || s.rows < 3 ||
           s.paths < 1 || s.comparisonRows < 1 || s.loading).length,
         min_sections: Math.min(...obs.samples.map(s => s.sections)),
         min_rows: Math.min(...obs.samples.map(s => s.rows)),
@@ -501,7 +506,7 @@ def test_ems_workspace_continuous_refresh_keeps_dom_visible_and_selections(ems_s
             assert summary["sample_count"] >= 20
             assert summary["blank_samples"] == 0, summary
             assert summary["loading_samples"] == 0, summary
-            assert summary["min_sections"] == 6, summary
+            assert summary["min_sections"] == 7, summary
             assert summary["min_rows"] >= 3, summary
             assert summary["removed"] == 0, summary
             assert summary["removed_sections"] == 0, summary
@@ -741,7 +746,8 @@ def test_control_readiness_persistent_refresh_and_error_retention(ems_service):
             assert summary["blank_samples"] == 0, summary
             assert summary["removed"] == 0, summary
             assert summary["same_readiness"] and summary["same_readiness_field"]
-            assert page.locator('[data-drawer="ems"] button').count() == 1
+            assert page.locator("#ems-control-session").count() == 1
+            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
             assert not errors, errors
         finally:
             page.close()
@@ -772,7 +778,8 @@ def test_control_readiness_workspace_shows_limits_watchdog_and_details(ems_servi
                 "#ems-body").inner_text().lower().replace("research candidate", "")
             assert page.locator("#ems-readiness-banner").inner_text() == "Physical control locked"
             assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
-            assert page.locator('[data-drawer="ems"] button').count() == 1
+            assert page.locator("#ems-control-session").count() == 1
+            assert page.locator("#ems-control-banner").inner_text().startswith("Physical execution restricted")
             assert not errors, errors
         finally:
             page.close()

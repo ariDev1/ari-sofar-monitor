@@ -272,6 +272,40 @@ class ControlAuditStore:
             "entry_hash": row[5],
         } for row in rows]
 
+    def device_events(self, device_id: str, *, start_at: str | None = None,
+                      end_at: str | None = None,
+                      limit: int = 500) -> list[dict[str, Any]]:
+        """Bounded event markers for one device, chronological order."""
+        with self._lock:
+            rows = self.db.execute(
+                """SELECT e.event_id,e.session_id,e.sequence,e.created_at,
+                          e.event_type,e.payload_json,s.firmware,s.operator
+                   FROM control_audit_events e
+                   JOIN control_sessions s ON s.session_id=e.session_id
+                   WHERE s.device_id=?
+                     AND (? IS NULL OR e.created_at>=?)
+                     AND (? IS NULL OR e.created_at<=?)
+                   ORDER BY e.created_at,e.sequence LIMIT ?""",
+                (device_id, start_at, start_at, end_at, end_at,
+                 max(1, min(int(limit), 2000)))).fetchall()
+        events = []
+        for row in rows:
+            try:
+                payload = json.loads(row[5])
+            except (TypeError, ValueError):
+                payload = {}
+            label = payload.get("display_label") or payload.get("summary") or row[4]
+            events.append({
+                "event_id": row[0], "session_id": row[1], "sequence": row[2],
+                "created_at": row[3], "event_type": row[4],
+                "payload": payload, "label": label,
+                "summary": payload.get("summary") or label,
+                "device_id": device_id, "firmware": row[6], "operator": row[7],
+                "physical_transmission": False,
+                "marker": True,
+            })
+        return events
+
     def commands(self, session_id: str) -> list[dict[str, Any]]:
         rows = self.db.execute(
             """SELECT command_audit_id,recorded_at,command_id,command_type,

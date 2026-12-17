@@ -183,6 +183,25 @@ def read_persisted_control_evidence(database: str | Path, device_id: str
         "note": ("Persisted read-only evidence only; missing masks remain "
                  "missing/unverified, not zero or supported"),
     }
+    try:
+        db = sqlite3.connect(uri, uri=True, timeout=10)
+        db.execute("PRAGMA query_only=ON")
+        extended = {
+            "passive_allowed_feed_in": _latest_field(
+                db, device_id, "passive_allowed_feed_in",
+                ("passive_scheduling_block", "passive_allowed_feed_in")),
+            "passive_allowed_grid_import": _latest_field(
+                db, device_id, "passive_allowed_grid_import",
+                ("passive_scheduling_block", "passive_allowed_grid_import")),
+        }
+    except sqlite3.Error:
+        extended = {}
+    finally:
+        if 'db' in locals():
+            db.close()
+    for name, record in extended.items():
+        if record is not None and name not in fields:
+            fields[name] = record
     configuration: dict[str, Any] = {}
     for source, tool_key in (
             ("energy_management_mode", "energy_storage_mode"),
