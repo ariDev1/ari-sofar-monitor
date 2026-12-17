@@ -2,12 +2,12 @@
 
 Status: 2026-12-17, branch `research/external-energy-management`. The exact
 restricted physical command path for register `0x1110` (FC16, width 1, values
-`{0, 3}`) is implemented and covered by synthetic/offline tests. **No physical
-Modbus write, authorization file creation, production service restart, Omarchy
-gateway deployment/restart or Labor change was performed.** The deployed live
-gateway still reports its prior `0x1038`-only command rule and the running
-monitor service still has the prior code until the separately authorized
-deployment described below.
+`{0, 3}`) is implemented, tested and now deployed under separate explicit owner
+deployment authorization. **No physical Modbus write, authorization file
+creation or Labor change was performed.** The Omarchy gateway was restarted
+with exact `0x1038` and `0x1110` command rules and the monitor service was
+restarted; both installations continue acquiring measurements and read-only
+command readback of `0x1110` returned `[0]`.
 
 ## 1. Exact command policy
 
@@ -90,11 +90,12 @@ below is a local diagnostic object, **not** a file or physical authorization):
 
 ## 4. Exact outstanding prerequisites before any physical write
 
-1. **Deployment authorization / deployment preparation:** update the Omarchy
-   gateway binary/config with the exact `0x1110`/`{0,3}` rule above and
-   restart that gateway under explicit owner authorization; restart the monitor
-   service to load the updated viewer/controller code. Neither production
-   service nor Omarchy was touched by this preparation.
+1. **Deployment (completed 2026-12-17):** the Omarchy gateway source/config
+   was updated with exact reviewed rules `0x1038/1 FC16 {0,1}` and
+   `0x1110/1 FC16 {0,3}` (private config/source backup retained) and restarted;
+   the monitor service was restarted. Gateway status reports both rules; the
+   command readback endpoint physically read `0x1110 = [0]`; viewer state
+   exposes `0x1110 {0,3}`; ARI and Labor cycles continue advancing.
 2. **Separate explicit operator authorization:** after deployment and
    read-only viewer preflight, create the short-lived owner-only file (default
    `~/.config/ari-sofar-monitor/physical-command-authorization.json`, mode
