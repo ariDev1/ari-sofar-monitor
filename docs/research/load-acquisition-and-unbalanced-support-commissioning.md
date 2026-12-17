@@ -166,3 +166,8 @@ Executed through the deployed viewer (`POST .../control/apply`):
 The device rejection establishes that V120005/01.36 did **not** accept this
 FC16 write attempt; the previously unverified command semantics/write
 acquisition remain unresolved. No additional write attempts are authorized.
+
+Follow-up read-only analysis of the rejection hypotheses, the distinct
+volatile `0x1105–0x110B` power-control block and the signed LOAD/battery/PV
+correlation is in
+[unbalanced-support-rejection-power-control-and-signed-load-analysis](unbalanced-support-rejection-power-control-and-signed-load-analysis.md).
