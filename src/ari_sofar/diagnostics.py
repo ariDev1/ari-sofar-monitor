@@ -32,8 +32,12 @@ DIAGNOSTIC_DECODER_VERSION = "ari-sofar-diagnostics/0.1.0"
 DIAGNOSTIC_CATALOGUE_ID = "sofar_g3_aux_122_research"
 DIAGNOSTIC_CATALOGUE_VERSION = "0.5.0-candidate6"
 CONTROL_DIAGNOSTIC_CATALOGUE_VERSION = "0.7.0-candidate8"
+EXTENDED_SCHEDULING_CATALOGUE_VERSION = "0.8.0-candidate9"
 SUPPORTED_DIAGNOSTIC_CATALOGUE_VERSIONS = (
-    DIAGNOSTIC_CATALOGUE_VERSION, CONTROL_DIAGNOSTIC_CATALOGUE_VERSION)
+    DIAGNOSTIC_CATALOGUE_VERSION, CONTROL_DIAGNOSTIC_CATALOGUE_VERSION,
+    EXTENDED_SCHEDULING_CATALOGUE_VERSION)
+CONTROL_CATALOGUE_VERSIONS = (
+    CONTROL_DIAGNOSTIC_CATALOGUE_VERSION, EXTENDED_SCHEDULING_CATALOGUE_VERSION)
 CONTROL_MASK_REVALIDATE_S = 300.0
 
 FALLBACK_LATENCY_S = 0.15
@@ -269,11 +273,33 @@ CONTROL_PLANS = (
                          mask_exception=True)),
         "PCC sample mode and CT ratio; 0x1060 requires an explicit mask exception"),
 )
+# Candidate9 adds only the V1.41/V1.43 extended Passive scheduling read-only
+# intervals. Existing candidate8 plans remain unchanged.
+EXTENDED_PASSIVE_PLAN = DiagnosticPlan(
+    "passive_scheduling", 10.0,
+    (DiagnosticBlock("passive_scheduling_block", 0x1187, 10,
+                     ("passive_manual_gdes", "passive_battery_min",
+                      "passive_battery_max", "passive_allowed_feed_in",
+                      "passive_allowed_grid_import"), 0x1180, "passive_mode"),
+     DiagnosticBlock("passive_allowed_feed_in", 0x118D, 2,
+                     ("passive_allowed_feed_in",), 0x1180, "passive_mode"),
+     DiagnosticBlock("passive_allowed_grid_import", 0x118F, 2,
+                     ("passive_allowed_grid_import",), 0x1180, "passive_mode")),
+    "V1.41/V1.43 Passive scheduling block 0x1187/10 and extended field reads")
+# Place the extended scheduling plan before the long-interval tail plans so it
+# receives a normal cycle slot (a deferred tail plan stays active and blocks
+# later plans in tuple order).
+CONTROL_PLANS_CANDIDATE9 = (
+    *CONTROL_PLANS[:5], EXTENDED_PASSIVE_PLAN, *CONTROL_PLANS[5:])
 PLAN_BY_NAME = {plan.name: plan for plan in PLANS}
 CONTROL_PLAN_BY_NAME = {plan.name: plan for plan in CONTROL_PLANS}
+CONTROL_PLAN_BY_NAME_CANDIDATE9 = {
+    plan.name: plan for plan in CONTROL_PLANS_CANDIDATE9}
 
 
 def plans_for_catalogue(catalogue):
+    if catalogue.version == EXTENDED_SCHEDULING_CATALOGUE_VERSION:
+        return CONTROL_PLANS_CANDIDATE9
     if catalogue.version == CONTROL_DIAGNOSTIC_CATALOGUE_VERSION:
         return CONTROL_PLANS
     if catalogue.version == DIAGNOSTIC_CATALOGUE_VERSION:
@@ -283,6 +309,9 @@ def plans_for_catalogue(catalogue):
 
 
 def plan_for_version(catalogue_version, plan_name):
+    if catalogue_version == EXTENDED_SCHEDULING_CATALOGUE_VERSION:
+        return (CONTROL_PLAN_BY_NAME_CANDIDATE9.get(plan_name) or
+                PLAN_BY_NAME.get(plan_name))
     if catalogue_version == CONTROL_DIAGNOSTIC_CATALOGUE_VERSION:
         return CONTROL_PLAN_BY_NAME.get(plan_name) or PLAN_BY_NAME.get(plan_name)
     return PLAN_BY_NAME.get(plan_name)
@@ -297,7 +326,7 @@ HISTORY_FIELDS = {
 CONTROL_HISTORY_FIELDS = {
     f"diagnostics_{plan.name}": tuple(sorted({
         field for block in plan.blocks for field in block.definition_ids}))
-    for plan in CONTROL_PLANS
+    for plan in CONTROL_PLANS_CANDIDATE9
 }
 MASK_DEFINITIONS = {
     0x0400: "realtime_sysinfo_mask",
@@ -595,7 +624,7 @@ class DiagnosticsJob:
         if mask_revalidate_s is None:
             mask_revalidate_s = (
                 CONTROL_MASK_REVALIDATE_S
-                if catalogue.version == CONTROL_DIAGNOSTIC_CATALOGUE_VERSION
+                if catalogue.version in CONTROL_CATALOGUE_VERSIONS
                 else None)
         if mask_revalidate_s is not None and (
                 isinstance(mask_revalidate_s, bool) or

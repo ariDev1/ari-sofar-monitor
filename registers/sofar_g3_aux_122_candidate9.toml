@@ -1,0 +1,38 @@
+# Additive read-only acquisition definitions over candidate8.
+# A catalogue is not a request list: diagnostics.py contains the reviewed
+# extended-scheduling plan and every block still requires its capability mask.
+# Sources: SOFAR V1.41 (2025-08) and V1.43 (2026-07) section 5.12 Passive Mode
+# Scheduling Parameter; 2021-10-14 PDF legacy Gdzup/Gdzlo definitions.
+# RW labels document manufacturer register attributes; this project implements
+# FC03 reads only and no write authorization.
+catalogue_id = "sofar_g3_aux_122_research"
+version = "0.8.0-candidate9"
+extends = "sofar_g3_aux_122_candidate8.toml"
+
+[[register]]
+id = "passive_allowed_feed_in"
+category = "passive_mode"
+address = 0x118D
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "SOFAR V1.41/V1.43 section 5.12 row 4 Allowed feed-in power (0x118D); 2021-10-14 PDF row 118D legacy Passive_Manual_Gdzup"
+applicability = "V1.41/V1.43 label Allowed feed-in power with generic scope + = Grid import, - = Grid export; conflicts with 2021 Gdzup description and community upper-bound usage; sign/ordering unverified; V120005/01.36 applicability unverified; RW documentation only, FC03 read only"
+
+[[register]]
+id = "passive_allowed_grid_import"
+category = "passive_mode"
+address = 0x118F
+count = 2
+data_type = "I32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "SOFAR V1.41/V1.43 section 5.12 row 5 Allowed grid import power (0x118F); 2021-10-14 PDF row 118F legacy Passive_Manual_Gdzlo"
+applicability = "V1.41/V1.43 label Allowed grid import power with generic scope + = Grid import, - = Grid export; conflicts with 2021 Gdzlo description and community lower-bound usage; sign/ordering unverified; V120005/01.36 applicability unverified; RW documentation only, FC03 read only"

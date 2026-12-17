@@ -280,3 +280,13 @@ because the production allowlist covers `0x1187/6` only. Details, fresh
 snapshot, 100 W candidate and bench evidence are in
 [ari-v141-100w-commissioning-preparation](ari-v141-100w-commissioning-preparation.md)
 and [phase6-100w-operator-commissioning-sheet](phase6-100w-operator-commissioning-sheet.md).
+
+## Extended-field physical readback (2026-12-17)
+
+With operator-authorized read-only allowlist deployment, the existing ARI
+communication owner acquired the complete `0x1187/10` block and individual
+`0x118D/2` and `0x118F/2` reads through the authenticated gateway: all returned
+raw `0x0000` words, signed I32 `0 W` (block/field timestamps 07:08:26–28Z,
+snapshot `53f09f0a-0c38-4a8a-9c83-07a6516a40f5`). This replaces capability-mask
+inference with actual physical values; see
+[phase7-extended-acquisition-and-sofar-modbus-review](phase7-extended-acquisition-and-sofar-modbus-review.md).

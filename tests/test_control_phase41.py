@@ -724,3 +724,86 @@ def test_no_physical_write_endpoint_or_command_executor_is_added():
     assert "add_put" not in control_api
     assert "SimulatedControlSession" in control_init
     assert "write_holding" not in control_init
+
+
+def test_candidate9_extended_passive_scheduling_read_only_acquisition(tmp_path):
+    from ari_sofar.diagnostics import EXTENDED_SCHEDULING_CATALOGUE_VERSION
+    candidate9 = ROOT / "registers/sofar_g3_aux_122_candidate9.toml"
+    c8 = load_auxiliary(CANDIDATE8)
+    c9 = load_diagnostic_catalogue(candidate9)
+    assert c9.version == EXTENDED_SCHEDULING_CATALOGUE_VERSION
+    assert c9.definitions[:len(c8.definitions)] == c8.definitions
+    new = {item.id: item for item in c9.definitions[len(c8.definitions):]}
+    assert set(new) == {"passive_allowed_feed_in",
+                        "passive_allowed_grid_import"}
+    for definition_id, address in (
+            ("passive_allowed_feed_in", 0x118D),
+            ("passive_allowed_grid_import", 0x118F)):
+        definition = new[definition_id]
+        assert (definition.address, definition.count, definition.data_type,
+                definition.unit, definition.word_order) == (
+                    address, 2, "I32", "W", "high_first")
+    job = DiagnosticsJob(c9)
+    plan = next(p for p in job.plans if p.name == "passive_scheduling")
+    assert plan.interval_s == 10.0
+    assert [(block.address, block.count)
+            for block in plan.blocks] == [
+                (0x1187, 10), (0x118D, 2), (0x118F, 2)]
+    assert "passive_allowed_feed_in" in CONTROL_HISTORY_FIELDS[
+        "diagnostics_passive_scheduling"]
+    assert "passive_allowed_grid_import" in CONTROL_HISTORY_FIELDS[
+        "diagnostics_passive_scheduling"]
+
+    class SchedulingTransport(FakeControlTransport):
+        def __init__(self):
+            super().__init__()
+            self.scheduling_words = [0, 0, 0xFFFF, 0xFF9C, 0, 100,
+                                     0xFFFF, 0xFF9C, 0, 200]
+
+        def read_holding_registers(self, address, count):
+            if address == 0x1187 and count == 10:
+                self.calls.append((address, count))
+                return list(self.scheduling_words)
+            if address == 0x118D and count == 2:
+                self.calls.append((address, count))
+                return [0xFFFF, 0xFF9C]
+            if address == 0x118F and count == 2:
+                self.calls.append((address, count))
+                return [0, 200]
+            return super().read_holding_registers(address, count)
+
+    transport = SchedulingTransport()
+    store = Store(tmp_path / "candidate9.sqlite")
+    try:
+        now = [100.0]
+        job = DiagnosticsJob(c9, plan_names=("passive_scheduling",),
+                             mask_revalidate_s=600.0)
+        for _ in range(120):
+            job.clock = lambda current=now[0]: current
+            job.step(DEVICE, transport, store,
+                     next_deadline=now[0] + 10.0)
+            now[0] += 0.05
+        calls = transport.calls
+        assert (0x1187, 10) in calls
+        assert (0x118D, 2) in calls
+        assert (0x118F, 2) in calls
+        values = {}
+        for row in store.db.execute(
+                "SELECT b.parameter_id,v.value_json FROM auxiliary_values v "
+                "JOIN auxiliary_blocks b ON b.block_id=v.block_id"):
+            values[row[0]] = json.loads(row[1])
+        block = values["passive_scheduling_block"]["fields"]
+        assert block["passive_manual_gdes"]["value"] == 0
+        assert block["passive_battery_min"]["value"] == -100
+        assert block["passive_battery_max"]["value"] == 100
+        assert block["passive_allowed_feed_in"]["raw_words"] == [0xFFFF, 0xFF9C]
+        assert block["passive_allowed_feed_in"]["value"] == -100
+        assert block["passive_allowed_grid_import"]["raw_words"] == [0, 200]
+        assert block["passive_allowed_grid_import"]["value"] == 200
+        feed = values["passive_allowed_feed_in"]["fields"][
+            "passive_allowed_feed_in"]
+        assert feed["raw_words"] == [0xFFFF, 0xFF9C]
+        assert feed["value"] == -100
+        assert feed["sign_status"] == "unresolved"
+    finally:
+        store.close()
