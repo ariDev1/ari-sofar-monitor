@@ -402,16 +402,29 @@ remain intact for retained historical evidence. The viewer now exposes
 electrical monitoring and physical inverter control as its two primary
 functions.
 
-- Primary controls: large operating-mode selector with explicit Apply and a
-  `0–400 W` Bup slider synchronized with a precise integer input and Apply.
-  Gdes=0 W and Blo=0 W are fixed; actual physical register values, raw
-  readbacks, verified session settings and latest readback are shown beside
-  the adjustable values. Bup Apply is gated on the verified actual operating
-  mode from the control-state endpoint (`mode_control.current_verified_mode`,
-  with `actual_physical_mode`/readback fallback), never on the UI selection or
-  an un-applied draft; Self-use disables Apply with an explicit Passive Mode
-  (mode 3) readback-verification message while the backend Passive preflight
-  refusal remains intact.
+- Primary controls: operating-mode selector with explicit Apply and compact
+  Gdes/Blo/Bup controls (slider + precise integer input each) showing actual,
+  proposed and verified readback for every schedule word. One explicit **Apply
+  schedule** sends only the exact six-word FC16 `0x1187/6` block in verified
+  Passive Mode. Reviewed manual bounds are Gdes `-200..+400 W`
+  (`+` grid import / `−` export), Blo `-200..+400 W` (`+` battery charging /
+  `−` discharging) and Bup `0..400 W` (positive maximum charging), clipped by
+  configured EMS limits with `Blo <= Bup` enforced and updated in both the
+  authorization envelope and restoration tracking. Apply is gated on the
+  verified actual operating mode from the control-state endpoint
+  (`mode_control.current_verified_mode`, with `actual_physical_mode`/readback
+  fallback), never on the UI selection or an un-applied draft; Self-use
+  disables Apply with an explicit Passive Mode (mode 3) readback-verification
+  message while the backend Passive preflight refusal remains intact. Every
+  other disable reason (missing/expired authorization, bounds/Blo-Bup
+  validation, or a grid-import-criteria breach blocking an increase) is named
+  in the visible schedule hint, never a silent disable.
+- Unbalanced Support (`0x1038`) remains grid-current imbalance compensation,
+  not a per-phase active-power setpoint; `0x10EB–0x10EE` calibration registers
+  are never exposed or written. No verified per-phase active-power setpoint
+  register exists for V120005/01.36 in the reviewed evidence, so per-phase
+  active-power control is unavailable; only the aggregate three-phase Passive
+  Gdes/Blo/Bup targets are exposed.
 - Live electrical measurements (battery, PV, DC bus, PCC, inverter AC phases/
   total and signed LOAD) and two live SVG trend graphs (power and PCC phases)
   are shown beside the controls, with session/current-setting integrated
@@ -437,6 +450,21 @@ functions.
   updates chart paths/axes and audit event rows in place and coalesces poll
   renders, while preserving freshness, preflight, readback verification,
   counters, session limits, restoration reserve and authorised write scope.
+- With a valid short-lived owner authorization present, review/apply/restore
+  suppress the pre-deployment placeholder restrictions
+  (`physical_command_gateway_not_deployed`,
+  `interactive_transport_execution_not_implemented`,
+  `operator_authorization_not_granted`) so an exact authorized six-word
+  schedule review is `authorized_review_available`; any remaining
+  non-executable reason (for example values outside the active authorization
+  bounds) is returned in `non_executable_reasons` and shown in the UI instead
+  of a bare `prepared_review_only`. BMS charge/discharge permission and
+  dynamic-limit uncertainty remain explicit diagnostics; passive schedule
+  preflight still enforces BMS protection words/bits, alarm warnings, fault,
+  electrical and freshness protections. Post-write telemetry refresh is
+  requested asynchronously through the single-owner worker so the apply
+  response does not block waiting for every diagnostics plan; the next
+  preflight/restore still requires fresh telemetry with unchanged thresholds.
 - Authorization is a compact dialog opened from the workspace status strip when
   needed: explicit on-site, independent-shutdown-ready and explicit-write
   confirmations plus bounded command/session/validity limits call

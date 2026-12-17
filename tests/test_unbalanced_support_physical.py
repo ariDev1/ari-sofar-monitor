@@ -1807,9 +1807,10 @@ def test_viewer_explicit_charging_windows_and_observation_hold_are_read_only(tmp
             assert windows["reviewed_bup_max_w"] == 400
             assert [item["bup_w"] for item in windows["windows"]] == [
                 100, 200, 300, 400]
-            bup_parameter = next(
-                item for item in state["parameters"] if item["key"] == "bup_w")
-            assert bup_parameter["proposal_bounds"] == {"min": -500, "max": 400}
+            parameters = {item["key"]: item for item in state["parameters"]}
+            assert parameters["gdes_w"]["proposal_bounds"] == {"min": -200, "max": 400}
+            assert parameters["blo_w"]["proposal_bounds"] == {"min": -200, "max": 400}
+            assert parameters["bup_w"]["proposal_bounds"] == {"min": 0, "max": 400}
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/session",
                 json={"operator": "test-op", "experiment_id": "windows"})
@@ -1912,6 +1913,44 @@ def test_control_state_is_not_blocked_by_command_refresh_wait(tmp_path):
     assert acquisition_control.control_hold["active"] is True
     manager.end_session(home.id, {})
     assert acquisition_control.control_hold["active"] is False
+
+
+def test_gateway_command_config_supports_expanded_gdes_blo_bup_bounds(tmp_path):
+    rule = {
+        "register_address": 0x1187, "width": 6, "function_code": 16,
+        "gdes_min_w": -200, "gdes_max_w": 400,
+        "blo_min_w": -200, "blo_max_w": 400,
+        "bup_min_w": 0, "bup_max_w": 400,
+        "require_blo_le_bup": True,
+    }
+    config_path, _, _, _ = _gateway_config_files(tmp_path, rules=[rule])
+    config = load_gateway_config(config_path)
+    schedule_rule = config.command.rule_for(0x1187, 6)
+    assert schedule_rule is not None
+    assert schedule_rule.schedule_bounds_dict == {
+        "gdes_w": (-200, 400), "blo_w": (-200, 400), "bup_w": (0, 400)}
+    assert schedule_rule.validate_words(
+        encode_passive_setpoints(400, 400, 400)) is True
+    assert schedule_rule.validate_words(
+        encode_passive_setpoints(-200, -200, 0)) is True
+    assert schedule_rule.validate_words(
+        encode_passive_setpoints(150, 100, 250)) is True
+    assert schedule_rule.validate_words(
+        encode_passive_setpoints(401, 0, 0)) is False
+    assert schedule_rule.validate_words(
+        encode_passive_setpoints(-201, 0, 0)) is False
+    assert schedule_rule.validate_words(
+        encode_passive_setpoints(0, 401, 400)) is False
+    assert schedule_rule.validate_words(
+        encode_passive_setpoints(0, -201, 0)) is False
+    assert schedule_rule.validate_words(
+        encode_passive_setpoints(0, 0, 401)) is False
+    assert schedule_rule.validate_words(
+        encode_passive_setpoints(0, 100, 50)) is False
+    public = schedule_rule.to_public_dict()
+    assert (public["gdes_min_w"], public["gdes_max_w"],
+            public["blo_min_w"], public["blo_max_w"],
+            public["bup_min_w"], public["bup_max_w"]) == (-200, 400, -200, 400, 0, 400)
 
 
 def test_gateway_command_config_supports_expanded_bup_400_bounds(tmp_path):
@@ -2136,6 +2175,160 @@ def test_research_energy_integration_is_trapezoidal_and_gap_aware():
     gap_result = _integrate_research_samples(gapped)
     assert gap_result["covered_s"] == 0.0
     assert gap_result["energy_wh"]["battery_charge_power_w"] == 0.0
+
+
+def test_expanded_gdes_blo_bup_scope_apply_restore_simulated(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    auth_path = tmp_path / "expanded-scope-authorization.json"
+    template_path = tmp_path / "physical-authorization-template.json"
+    template_path.write_text(json.dumps({
+        "gateway_channel": "inverter_1",
+        "gateway_address": "127.0.0.1",
+        "gateway_port": 18080,
+        "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+        "command_token_file": str(tmp_path / "command.token"),
+    }))
+    template_path.chmod(0o600)
+    manager.physical_authorization_path = auth_path
+    manager.physical_authorization_template_path = template_path
+    fake_client = FakeSchedulePhysicalClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            bounds = {scope["kind"]: scope.get("bounds")
+                      for scope in state["manual_research"]["authorization_setup"]["scopes"]}
+            assert bounds["passive_schedule"] == {
+                "gdes_w": [-200, 400], "blo_w": [-200, 400], "bup_w": [0, 400]}
+            created = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={"operator": "owner-on-site",
+                      "experiment_id": "expanded-gdes-blo-bup",
+                      "max_commands": 8,
+                      "max_session_duration_s": 600,
+                      "validity_s": 300,
+                      "operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert created["request_status"] == "success", created
+            schedule_scope = next(
+                scope for scope in created["authorization"]["allowed_commands"]
+                if scope["kind"] == "passive_schedule")
+            assert (
+                schedule_scope["gdes_min_w"], schedule_scope["gdes_max_w"],
+                schedule_scope["blo_min_w"], schedule_scope["blo_max_w"],
+                schedule_scope["bup_min_w"], schedule_scope["bup_max_w"],
+                schedule_scope["require_blo_le_bup"]) == (-200, 400, -200, 400, 0, 400, True)
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "owner-on-site",
+                      "experiment_id": "expanded-gdes-blo-bup"})).json()
+            assert started["request_status"] == "success", started
+            assert acquisition_control.control_hold["active"] is True
+            # Passive Mode is required before the schedule write.
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})).json()
+            assert proposed["request_status"] == "success"
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            applied_mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert applied_mode["request_status"] == "success", applied_mode
+            # Signed bounds: negative Gdes/Blo proposals are accepted in bounds;
+            # out-of-range values and Blo > Bup are rejected.
+            for values in (
+                    {"gdes_w": -200, "blo_w": -200, "bup_w": 0},
+                    {"gdes_w": 400, "blo_w": 400, "bup_w": 400}):
+                proposed = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/propose",
+                    json={"values": values})).json()
+                assert proposed["request_status"] == "success", proposed
+            for key, bad in (("gdes_w", 401), ("gdes_w", -201),
+                             ("blo_w", 401), ("blo_w", -201),
+                             ("bup_w", 401), ("bup_w", -1)):
+                proposed = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/propose",
+                    json={"values": {key: bad}})).json()
+                assert proposed["request_status"] == "failure", (key, bad, proposed)
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"gdes_w": 200, "blo_w": -200,
+                                 "bup_w": 200}})).json()
+            assert proposed["request_status"] == "success", proposed
+            review_started = time.perf_counter()
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            review_elapsed = time.perf_counter() - review_started
+            assert review_elapsed < 1.0, review_elapsed
+            assert reviewed["request_status"] == "success", reviewed
+            review = reviewed["review"]
+            assert review["status"] == "authorized_review_available", review
+            assert review["executable"] is True
+            assert review["physical_transmission"] is False
+            assert review["non_executable_reasons"] == []
+            for code in ("physical_command_gateway_not_deployed",
+                         "interactive_transport_execution_not_implemented"):
+                assert code not in review["blocker_codes"]
+                assert code not in review["applicable_blocker_codes"]
+            # BMS permission/dynamic-limit uncertainty is a diagnostic warning,
+            # not a schedule preflight blocker: protection words/alarm handling
+            # remain enforced by evaluate_passive_schedule_preflight.
+            assert reviewed["state"]["readiness"]["overall_status"] == "BLOCKED_BY_BMS"
+            assert "bms_charge_permission_unknown" in {
+                item["code"] for item in reviewed["state"]["readiness"]["blockers"]}
+            schedule_command = next(
+                item for item in review["commands"]
+                if item["command_type"] == "prepare_combined_passive_target")
+            assert schedule_command["executable"] is True
+            assert schedule_command["raw_encoded_words"] == encode_passive_setpoints(
+                200, -200, 200)
+            apply_started = time.perf_counter()
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            apply_elapsed = time.perf_counter() - apply_started
+            assert apply_elapsed < 2.0, apply_elapsed
+            assert applied["request_status"] == "success", applied
+            assert applied["physical_transmission"] is True
+            assert fake_client.writes == [
+                (0x1110, [3]), (0x1187, encode_passive_setpoints(200, -200, 200))]
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            manual = state["manual_research"]
+            assert manual["schedule_control"]["current_verified"] == {
+                "gdes_w": 200, "blo_w": -200, "bup_w": 200}
+            assert manual["restoration"]["required"] is True
+            assert set(manual["restoration"]["differences"]) == {
+                "energy_storage_mode", "gdes_w", "blo_w", "bup_w"}
+            # Restoration writes original Gdes/Blo/Bup while Passive remains active,
+            # then restores original Self-use mode.
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert restored["restoration_steps"][0]["kind"] == "passive_schedule"
+            assert restored["restoration_steps"][1]["kind"] == "operating_mode"
+            assert fake_client.writes[-2:] == [
+                (0x1187, [0, 0, 0, 0, 0, 0]), (0x1110, [0])]
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+            assert acquisition_control.control_hold["active"] is False
+        finally:
+            await client.close()
+    asyncio.run(run())
 
 
 def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path):

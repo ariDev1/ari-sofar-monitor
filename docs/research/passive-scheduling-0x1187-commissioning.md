@@ -139,20 +139,26 @@ allowed_values = [0, 3]
 register_address = 0x1187
 width = 6
 function_code = 16
-gdes_min_w = 0
-gdes_max_w = 0
-blo_min_w = 0
-blo_max_w = 0
+gdes_min_w = -200
+gdes_max_w = 400
+blo_min_w = -200
+blo_max_w = 400
 bup_min_w = 0
-bup_max_w = 100
+bup_max_w = 400
 require_blo_le_bup = true
 ```
 
 Gateway independently decodes the three high-word-first I32 fields, enforces
 the exact bounds and `Blo <= Bup`, rejects every other address/width/function/
 value/block before serial transmission, and still requires the separate
-write credential. Deployment has not yet been performed; monitor service must
-also be restarted to load the viewer/controller changes.
+write credential. Gdes positive means grid import / negative export; Blo
+positive means battery charging / negative discharging; Bup is the positive
+maximum charge bound `0..400 W`. The viewer authorization envelope and
+restoration tracking cover all three schedule words; restoration writes the
+original Gdes/Blo/Bup block while Passive Mode remains active and then restores
+the original operating mode. Deployment/restart of the Omarchy gateway rule
+and monitor service is required before physical commissioning; no physical
+writes were performed by this code change.
 
 ## 5. Explicit authorization requested
 
@@ -161,8 +167,8 @@ Separate explicit owner authorization is requested for:
 1. **Deployment:** update the Omarchy gateway rules/config with the exact
    schedule rule above and restart the gateway; restart the monitor service.
 2. **Supervised physical scheduling experiment:** exact scope `0x1187/6` bounds
-   `Gdes [0,0] W`, `Blo [0,0] W`, `Bup [0,100] W`, `Blo <= Bup`, plus existing
-   `0x1110/1 FC16 {0,3}`, with short-lived owner-only authorization file
+   `Gdes [-200,+400] W`, `Blo [-200,+400] W`, `Bup [0,400] W`, `Blo <= Bup`,
+   plus existing `0x1110/1 FC16 {0,3}`, with short-lived owner-only authorization file
    (`operator_on_site=true`, `independent_shutdown_ready=true`,
    `explicit_write_authorization=true`, max commands covering 4 writes/restore,
    bounded validity/session). Corrected sequence: activate Passive 3 → verify

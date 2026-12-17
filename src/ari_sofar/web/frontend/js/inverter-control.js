@@ -47,6 +47,14 @@ const PHASE_SERIES = [
   ["pcc_l3_active_power_w", "PCC L3", "l3"],
   ["pcc_total_w", "PCC total", "total"],
 ];
+const SCHEDULE_FIELDS = [
+  {key: "gdes_w", short: "gdes", title: "Gdes",
+   semantics: "+ grid import / − grid export"},
+  {key: "blo_w", short: "blo", title: "Blo",
+   semantics: "+ battery charging / − discharging"},
+  {key: "bup_w", short: "bup", title: "Bup",
+   semantics: "+ maximum battery charging"},
+];
 
 const state = {
   host: null,
@@ -60,7 +68,7 @@ const state = {
   error: false,
   busy: false,
   message: "",
-  bupDraft: null,
+  scheduleDrafts: {gdes_w: null, blo_w: null, bup_w: null},
   modeDraft: null,
   criteriaDirty: false,
   authFormInitialized: false,
@@ -184,6 +192,130 @@ function modeLabel(value) {
   return `other (${number})`;
 }
 
+function clearScheduleDrafts() {
+  state.scheduleDrafts = {gdes_w: null, blo_w: null, bup_w: null};
+}
+
+function scheduleBoundsFromSetup(setup) {
+  const scope = (setup?.scopes || []).find(item => item.kind === "passive_schedule");
+  const bounds = scope?.bounds || {};
+  return {
+    gdes_w: bounds.gdes_w || [-200, 400],
+    blo_w: bounds.blo_w || [-200, 400],
+    bup_w: bounds.bup_w || [0, 400],
+  };
+}
+
+function scheduleBoundsText(bounds) {
+  return `Gdes ${bounds.gdes_w[0]}..${bounds.gdes_w[1]} W, ` +
+    `Blo ${bounds.blo_w[0]}..${bounds.blo_w[1]} W, ` +
+    `Bup ${bounds.bup_w[0]}..${bounds.bup_w[1]} W, Blo<=Bup`;
+}
+
+function scheduleProposalBounds(payload, manual, key) {
+  const parameter = parameterByKey(payload, key);
+  const fromParameter = parameter?.proposal_bounds;
+  if (fromParameter && Number.isFinite(Number(fromParameter.min)) &&
+      Number.isFinite(Number(fromParameter.max))) {
+    return [Number(fromParameter.min), Number(fromParameter.max)];
+  }
+  const fromControl = manual?.schedule_control?.bounds?.[key];
+  if (Array.isArray(fromControl) && fromControl.length === 2) {
+    return [Number(fromControl[0]), Number(fromControl[1])];
+  }
+  return {gdes_w: [-200, 400], blo_w: [-200, 400], bup_w: [0, 400]}[key];
+}
+
+function scheduleVerifiedValues(manual, session) {
+  const fromSession = session?.current_verified_values;
+  const fromControl = manual?.schedule_control?.current_verified;
+  const values = {};
+  for (const {key} of SCHEDULE_FIELDS) {
+    let value = fromSession?.[key];
+    if (value === null || value === undefined) value = fromControl?.[key];
+    if (key === "bup_w" && (value === null || value === undefined)) {
+      value = manual?.bup_control?.current_verified_bup_w;
+    }
+    values[key] = value === null || value === undefined || !Number.isFinite(Number(value))
+      ? null : Number(value);
+  }
+  return values;
+}
+
+function scheduleControlValues(payload, manual, session, {clamp = false} = {}) {
+  const verified = scheduleVerifiedValues(manual, session);
+  const values = {};
+  for (const {key} of SCHEDULE_FIELDS) {
+    const parameter = parameterByKey(payload, key);
+    const [min, max] = scheduleProposalBounds(payload, manual, key);
+    let value = state.scheduleDrafts[key];
+    if (value === null || value === undefined) value = verified[key];
+    if (value === null || value === undefined) value = parameter.proposed_value;
+    if (value === null || value === undefined) value = parameter.actual_physical_value;
+    if (value === null || value === undefined) value = 0;
+    let number = Number(value);
+    if (!Number.isFinite(number)) number = 0;
+    values[key] = clamp ? Math.min(max, Math.max(min, number)) : number;
+  }
+  return values;
+}
+
+function scheduleApplyReason(payload, manual, session, values) {
+  if (!payload?.control_allowed) {
+    return payload?.control_forbidden_reason || "Control forbidden for this device.";
+  }
+  if (!session) return "No active session — start an authorized session to enable Apply controls.";
+  const auth = manual?.authorization || {};
+  const authorized = Boolean(auth.granted && payload.physical_write_authorized &&
+    auth.session_authorization_bound !== false);
+  if (!authorized) {
+    return "Physical authorization missing, expired or not bound to this session — Apply disabled.";
+  }
+  if (state.busy) return "Command in progress — waiting for authoritative readback…";
+  if (verifiedActualMode(payload, manual) !== 3) return PASSIVE_REQUIRED_MESSAGE;
+  for (const spec of SCHEDULE_FIELDS) {
+    const value = values[spec.key];
+    const [min, max] = scheduleProposalBounds(payload, manual, spec.key);
+    if (!Number.isInteger(value) || value < min || value > max) {
+      return `${spec.title} must be an integer within ${min}..${max} W.`;
+    }
+    const active = manual?.schedule_control?.authorized_bounds?.[spec.key];
+    if (Array.isArray(active) && active.length === 2 &&
+        (value < Number(active[0]) || value > Number(active[1]))) {
+      return `${spec.title} ${value} W is outside the active authorization bounds ` +
+        `${active[0]}..${active[1]} W.`;
+    }
+  }
+  if (values.blo_w > values.bup_w) {
+    return `Blo ${values.blo_w} W must be <= Bup ${values.bup_w} W.`;
+  }
+  const evaluation = manual?.grid_import_criteria?.evaluation || {};
+  if (evaluation.breach) {
+    const current = scheduleVerifiedValues(manual, session);
+    const increased = SCHEDULE_FIELDS.filter(spec =>
+      current[spec.key] !== null && values[spec.key] > current[spec.key]);
+    if (increased.length) {
+      const names = increased.map(spec =>
+        `${spec.title} ${values[spec.key]} > ${current[spec.key]} W`).join(", ");
+      const details = (evaluation.breaches || []).map(item => item.detail)
+        .filter(Boolean).join("; ");
+      return `Grid-import criteria BREACH — increase blocked (${names})` +
+        `${details ? `: ${details}` : ""}. Reduce requested values or restore original configuration.`;
+    }
+  }
+  return "";
+}
+
+function scheduleChangeLabel(values, current) {
+  const changed = SCHEDULE_FIELDS.filter(spec =>
+    current[spec.key] === null || values[spec.key] !== current[spec.key]);
+  const chosen = changed.length ? changed : SCHEDULE_FIELDS;
+  if (chosen.length === 1) {
+    return `${chosen[0].title} ${values[chosen[0].key]} W`;
+  }
+  return chosen.map(spec => `${spec.title} ${values[spec.key]} W`).join(", ");
+}
+
 function metricCard(key, label, unit) {
   const card = el("div", {className: "control-metric", dataset: {controlLive: key}});
   card.append(el("span", {className: "control-metric-label"}, label));
@@ -265,13 +397,17 @@ function mountSkeleton() {
   const confirmOnsite = el("input", {type: "checkbox", id: "control-confirm-onsite"});
   const confirmShutdown = el("input", {type: "checkbox", id: "control-confirm-shutdown"});
   const confirmWrite = el("input", {type: "checkbox", id: "control-confirm-write"});
+  const confirmWriteText = el("span", {},
+    "I explicitly authorize bounded physical writes for 0x1110/1 {0,3} and 0x1187/6 " +
+    "Gdes=-200..+400 W, Blo=-200..+400 W, Bup=0..400 W, Blo<=Bup. " +
+    "No physical write is sent until I press Apply.");
   for (const [input, text] of [
     [confirmOnsite, "I am on site at the ARI inverter installation."],
     [confirmShutdown, "An independent electrical shutdown is ready and immediately accessible."],
-    [confirmWrite, "I explicitly authorize bounded physical writes for 0x1110/1 {0,3} and 0x1187/6 Gdes=0, Blo=0, Bup=0..400 W, Blo<=Bup. No physical write is sent until I press Apply."],
+    [confirmWrite, confirmWriteText],
   ]) {
     const label = el("label", {className: "control-check", for: input.id});
-    label.append(input, el("span", {}, text));
+    label.append(input, typeof text === "string" ? el("span", {}, text) : text);
     checks.append(label);
   }
   const authButtons = el("div", {className: "control-button-row"});
@@ -304,37 +440,48 @@ function mountSkeleton() {
   modeBlock.append(modeHeading, modeRow, modeVerified,
     el("p", {className: "control-note"}, "Passive mode uses the stored Passive schedule; timeout fallback remains disabled (0/0)."));
 
-  const bupBlock = el("div", {className: "control-setting-block"});
-  const bupHeading = el("div", {className: "control-setting-heading"});
-  bupHeading.append(el("h4", {}, "Battery charging upper bound — Bup"),
-    el("span", {className: "control-actual-line", id: "control-bup-actual"}, "Actual: —"));
-  const fixedRow = el("div", {className: "control-fixed-grid"});
-  const gdesActual = el("span", {id: "control-gdes-actual"}, "—");
-  const bloActual = el("span", {id: "control-blo-actual"}, "—");
-  const bupActualValue = el("span", {id: "control-bup-actual-value"}, "—");
-  for (const [label, node] of [["Gdes (fixed 0 W)", gdesActual],
-                               ["Blo (fixed 0 W)", bloActual],
-                               ["Actual inverter Bup", bupActualValue]]) {
-    const item = el("div", {className: "control-fixed-item"});
-    item.append(el("span", {}, label), el("strong", {}, ""), );
-    item.lastChild.replaceWith(node);
-    fixedRow.append(item);
+  const scheduleBlock = el("div", {className: "control-setting-block", id: "control-schedule-block"});
+  const scheduleHeading = el("div", {className: "control-setting-heading"});
+  scheduleHeading.append(el("h4", {}, "Passive schedule targets — Gdes / Blo / Bup"),
+    el("span", {className: "control-actual-line"}, "exact six-word FC16 0x1187/6"));
+  scheduleBlock.append(scheduleHeading);
+  const scheduleRows = {};
+  for (const spec of SCHEDULE_FIELDS) {
+    const actual = el("span", {
+      id: spec.key === "bup_w" ? "control-bup-actual-value" : `control-${spec.short}-actual`,
+    }, "Actual: —");
+    const proposed = el("span", {id: `control-${spec.short}-proposed`}, "Proposed: —");
+    const verified = el("span", {id: `control-${spec.short}-verified`}, "Verified: —");
+    const stats = el("div", {className: "control-schedule-stats", id: `control-${spec.short}-stats`});
+    stats.append(actual, proposed, verified);
+    const title = el("div", {className: "control-schedule-title"});
+    title.append(el("strong", {}, spec.title), el("span", {}, spec.semantics));
+    const head = el("div", {className: "control-schedule-head"});
+    head.append(title, stats);
+    const slider = el("input", {type: "range", id: `control-${spec.short}-slider`,
+      step: "1", value: "0", "aria-label": `${spec.title} slider watts`});
+    const number = el("input", {type: "number", id: `control-${spec.short}-number`,
+      step: "1", value: "0", "aria-label": `${spec.title} precise watts`});
+    const row = el("div", {className: "control-schedule-row", dataset: {schedule: spec.key}});
+    const inputRow = el("div", {className: "control-slider-row control-schedule-input"});
+    inputRow.append(slider, number, el("span", {className: "control-unit"}, "W"));
+    row.append(head, inputRow);
+    scheduleBlock.append(row);
+    scheduleRows[spec.key] = {actual, proposed, verified, slider, number, row};
   }
-  const bupRow = el("div", {className: "control-slider-row"});
-  const bupSlider = el("input", {type: "range", id: "control-bup-slider", min: "0", max: "400",
-    step: "1", value: "0", "aria-label": "Bup charging upper bound slider 0 to 400 watts"});
-  const bupNumber = el("input", {type: "number", id: "control-bup-number", min: "0", max: "400",
-    step: "1", value: "0", "aria-label": "Bup charging upper bound precise watts"});
-  const bupUnit = el("span", {className: "control-unit"}, "W");
-  const bupApply = el("button", {type: "button", className: "control-apply", id: "control-bup-apply"}, "Apply Bup");
-  bupRow.append(bupSlider, bupNumber, bupUnit, bupApply);
-  const bupVerified = el("span", {className: "control-verified", id: "control-bup-verified"}, "Verified: —");
-  const bupReadback = el("span", {className: "control-verified", id: "control-bup-readback"}, "Readback: —");
+  const bupApply = el("button", {type: "button", className: "control-apply",
+    id: "control-bup-apply"}, "Apply schedule");
   const bupModeHint = el("span", {className: "control-verified control-mode-required",
     id: "control-bup-mode-hint"}, "");
-  bupBlock.append(bupHeading, fixedRow,
-    el("p", {className: "control-note"}, "Six-word FC16 0x1187/6: Gdes=0 W, Blo=0 W, Bup 0–400 W. Blo<=Bup is enforced."),
-    bupRow, bupModeHint, bupVerified, bupReadback);
+  const scheduleActions = el("div", {className: "control-schedule-actions"});
+  scheduleActions.append(bupApply, bupModeHint);
+  const bupReadback = el("span", {className: "control-verified", id: "control-bup-readback"},
+    "Latest readback: —");
+  scheduleBlock.append(
+    el("p", {className: "control-note"},
+      "One exact six-word FC16 0x1187/6 block: Gdes + import / − export, Blo + charge / − discharge, " +
+      "Bup 0–400 W max charge. Blo <= Bup is enforced; Passive Mode must be verified first."),
+    scheduleActions, bupReadback);
 
   const restoreRow = el("div", {className: "control-restore-row"});
   const restorationState = el("p", {className: "control-note", id: "control-restoration-state"}, "—");
@@ -342,7 +489,7 @@ function mountSkeleton() {
     id: "control-restore-finish"}, "Restore original configuration & finish");
   restoreRow.append(restorationState, restoreFinish);
   const gridBreach = el("p", {className: "control-breach", id: "control-grid-breach"}, "");
-  settingsCard.append(modeBlock, bupBlock, gridBreach, restoreRow);
+  settingsCard.append(modeBlock, scheduleBlock, gridBreach, restoreRow);
 
   controlsColumn.append(settingsCard);
 
@@ -486,13 +633,13 @@ function mountSkeleton() {
     authOpen, authModal, authClose, authCard,
     authSummary, authForm, authSetupNote, operatorInput, experimentInput,
     maxCommandsInput, durationInput, validityInput,
-    confirmOnsite, confirmShutdown, confirmWrite,
+    confirmOnsite, confirmShutdown, confirmWrite, confirmWriteText,
     authorizeStart, startSession, cancelAuth, authStatusDetail,
     settingsStatus, modeHeading, modeActual: modeHeading.querySelector("#control-mode-actual") || document.getElementById("control-mode-actual"),
     modeSelect, modeApply, modeVerified,
-    bupActual: document.getElementById("control-bup-actual"),
-    gdesActual, bloActual, bupActualValue, bupSlider, bupNumber, bupApply,
-    bupModeHint, bupVerified, bupReadback, restorationState, restoreFinish, gridBreach,
+    scheduleRows, bupSlider: scheduleRows.bup_w.slider,
+    bupNumber: scheduleRows.bup_w.number, bupApply,
+    bupModeHint, bupReadback, restorationState, restoreFinish, gridBreach,
     energyOne, energyTwo, powerPlot, phasePlot,
     readinessPre, restrictionsPre, reviewPre, sessionPre,
     paramBody, acBody, criteriaInputs, criteriaSave, baselineRecapture,
@@ -502,17 +649,23 @@ function mountSkeleton() {
   state.elements.modeActual = document.getElementById("control-mode-actual");
 
   // Listeners
-  bupSlider.addEventListener("input", () => {
-    state.bupDraft = Number(bupSlider.value);
-    bupNumber.value = String(state.bupDraft);
-  });
-  bupNumber.addEventListener("input", () => {
-    const value = Number(bupNumber.value);
-    if (Number.isFinite(value)) {
-      state.bupDraft = value;
-      bupSlider.value = String(Math.min(400, Math.max(0, value)));
-    }
-  });
+  for (const spec of SCHEDULE_FIELDS) {
+    const row = scheduleRows[spec.key];
+    row.slider.addEventListener("input", () => {
+      state.scheduleDrafts[spec.key] = Number(row.slider.value);
+      row.number.value = String(state.scheduleDrafts[spec.key]);
+      sameText(row.proposed, `Proposed: ${state.scheduleDrafts[spec.key]} W`);
+    });
+    row.number.addEventListener("input", () => {
+      const value = Number(row.number.value);
+      if (!Number.isFinite(value)) return;
+      state.scheduleDrafts[spec.key] = value;
+      const min = Number(row.slider.min);
+      const max = Number(row.slider.max);
+      row.slider.value = String(Math.min(max, Math.max(min, value)));
+      sameText(row.proposed, `Proposed: ${value} W`);
+    });
+  }
   modeSelect.addEventListener("change", () => { state.modeDraft = Number(modeSelect.value); });
   bupApply.addEventListener("click", () => applyBup());
   modeApply.addEventListener("click", () => applyMode());
@@ -554,7 +707,7 @@ function resetWorkspaceForDevice(deviceId) {
   state.error = false;
   state.busy = false;
   state.message = "";
-  state.bupDraft = null;
+  clearScheduleDrafts();
   state.modeDraft = null;
   state.criteriaDirty = false;
   state.authFormInitialized = false;
@@ -612,14 +765,18 @@ function renderAuthorization(payload, manual, session) {
     state.authFormInitialized = true;
   }
   const limits = setup.limits || {};
+  const setupBounds = scheduleBoundsFromSetup(setup);
   e.maxCommandsInput.max = String(limits.max_commands ?? 8);
   e.durationInput.max = String(limits.max_session_duration_s ?? 600);
   e.validityInput.max = String(limits.max_validity_s ?? 900);
   sameText(e.authSetupNote, setup.configured
     ? `Server-enforced bounds: up to ${limits.max_commands ?? 8} commands total (including restoration), ` +
       `${limits.max_session_duration_s ?? 600} s session, ${limits.max_validity_s ?? 900} s validity. ` +
-      "Exact reviewed scopes: mode 0x1110/1 {0,3} and schedule 0x1187/6 Gdes=0, Blo=0, Bup=0..400 W, Blo<=Bup."
+      `Exact reviewed scopes: mode 0x1110/1 {0,3} and schedule 0x1187/6 ${scheduleBoundsText(setupBounds)}.`
     : `Authorization setup unavailable: ${setup.error || "server template not configured"}`);
+  sameText(e.confirmWriteText,
+    "I explicitly authorize bounded physical writes for 0x1110/1 {0,3} and 0x1187/6 " +
+    `${scheduleBoundsText(setupBounds)}. No physical write is sent until I press Apply.`);
   sameText(e.authSummary, auth.granted
     ? `Authorization ACTIVE · ${auth.authorization_id || "—"} · remaining ${formatRemaining(auth.remaining_s)} · ` +
       `expires ${formatTimestamp(auth.expires_at)}`
@@ -726,47 +883,66 @@ function renderSettings(payload, manual, session) {
   e.modeApply.disabled = !canControl;
   sameText(e.modeActual, `Actual physical mode: ${displayedActualMode ?? "—"} (${modeLabel(displayedActualMode)})`);
   sameText(e.modeVerified, `Verified setting: ${verifiedMode ?? "—"} · options 0 Self-use / 3 Passive`);
-  // Gate Bup on the control state endpoint's verified actual mode, never on
-  // the UI selection or an un-applied draft.
-  const verifiedActual = verifiedActualMode(payload, manual);
-  const passiveReady = verifiedActual !== null && verifiedActual === 3;
-  const bup = manual.bup_control || {};
-  const maxBup = Number.isFinite(Number(bup.max_w)) ? Number(bup.max_w) : 400;
-  const draft = state.bupDraft !== null ? state.bupDraft : (bup.current_verified_bup_w ?? 0);
-  const clamped = Math.min(maxBup, Math.max(0, Number(draft) || 0));
-  e.bupSlider.min = "0";
-  e.bupSlider.max = String(maxBup);
-  e.bupNumber.min = "0";
-  e.bupNumber.max = String(maxBup);
-  e.bupSlider.value = String(Math.round(clamped));
-  e.bupNumber.value = String(clamped);
-  e.bupSlider.disabled = !canControl;
-  e.bupNumber.disabled = !canControl;
+  // Gate the six-word schedule apply on verified actual mode, authorization,
+  // bounds, Blo<=Bup and the experimental grid-import criteria. The exact
+  // blocking reason is always rendered in the hint, never a silent disable.
+  const displayValues = scheduleControlValues(payload, manual, session, {clamp: true});
+  const rawValues = scheduleControlValues(payload, manual, session);
+  const verifiedValues = scheduleVerifiedValues(manual, session);
   const evaluation = manual.grid_import_criteria?.evaluation || {};
-  const breachBlockedIncrease = Boolean(evaluation.breach &&
-    Number(clamped) > Number(bup.current_verified_bup_w ?? 0));
-  e.bupApply.disabled = !canControl || !passiveReady || breachBlockedIncrease;
-  e.bupApply.title = !passiveReady
-    ? PASSIVE_REQUIRED_MESSAGE
-    : breachBlockedIncrease
-      ? "Grid-import criteria breached: reduce Bup or restore original configuration"
-      : "";
-  sameText(e.bupModeHint, !passiveReady
-    ? PASSIVE_REQUIRED_MESSAGE
-    : (breachBlockedIncrease
-      ? "Grid-import criteria breached: reduce Bup or restore original configuration."
-      : ""));
-  e.bupModeHint.dataset.required = String(!passiveReady);
-  const gdes = parameterByKey(payload, "gdes_w");
-  const blo = parameterByKey(payload, "blo_w");
-  const bupParam = parameterByKey(payload, "bup_w");
-  sameText(e.gdesActual, formatNumber(gdes.actual_physical_value, "W"));
-  sameText(e.bloActual, formatNumber(blo.actual_physical_value, "W"));
-  sameText(e.bupActualValue, formatNumber(bupParam.actual_physical_value, "W"));
-  sameText(e.bupActual, `Actual raw: ${Array.isArray(bupParam.actual_raw_hex) ? bupParam.actual_raw_hex.join(" ") : "—"} · observed ${formatTimestamp(bupParam.actual_observed_at)}`);
-  sameText(e.bupVerified, `Verified setting: ${bup.current_verified_bup_w ?? "—"} W · Gdes=0 W, Blo=0 W`);
+  for (const spec of SCHEDULE_FIELDS) {
+    const row = e.scheduleRows[spec.key];
+    const [min, max] = scheduleProposalBounds(payload, manual, spec.key);
+    const parameter = parameterByKey(payload, spec.key);
+    const value = displayValues[spec.key];
+    row.slider.min = String(min);
+    row.slider.max = String(max);
+    row.number.min = String(min);
+    row.number.max = String(max);
+    row.slider.value = String(Math.round(value));
+    row.number.value = String(value);
+    row.slider.disabled = !canControl;
+    row.number.disabled = !canControl;
+    const actualText = formatNumber(parameter.actual_physical_value, "W");
+    sameText(row.actual, `Actual: ${actualText}`);
+    const rawHex = Array.isArray(parameter.actual_raw_hex)
+      ? parameter.actual_raw_hex.join(" ") : "—";
+    const verifiedReadback = parameter.latest_verified_readback || {};
+    const readbackHex = Array.isArray(verifiedReadback.raw_hex) && verifiedReadback.raw_hex.length
+      ? verifiedReadback.raw_hex.join(" ") : rawHex;
+    row.actual.title = `Latest physical FC03 readback: ${actualText} · raw ${rawHex} · ` +
+      `observed ${formatTimestamp(parameter.actual_observed_at)} · ` +
+      `latest verified readback ${formatNumber(verifiedReadback.value, "W")} raw ${readbackHex} ` +
+      `${formatTimestamp(verifiedReadback.observed_at)}`;
+    sameText(row.proposed, `Proposed: ${value} W`);
+    const verifiedValue = verifiedValues[spec.key];
+    sameText(row.verified,
+      `Verified: ${verifiedValue === null || verifiedValue === undefined ? "—" : `${verifiedValue} W`}`);
+    row.row.dataset.proposed = String(value);
+    row.row.dataset.verified = verifiedValue === null ? "" : String(verifiedValue);
+  }
+  const scheduleReason = scheduleApplyReason(payload, manual, session, rawValues);
+  e.bupApply.disabled = Boolean(scheduleReason);
+  e.bupApply.title = scheduleReason;
+  sameText(e.bupModeHint, scheduleReason);
+  e.bupModeHint.dataset.required = String(Boolean(scheduleReason));
   const lastApply = session?.last_apply || {};
-  sameText(e.bupReadback, `Latest readback: ${lastApply.readback ? JSON.stringify(lastApply.readback.decoded ?? lastApply.readback.value) + " (match=" + lastApply.readback.match + ")" : readbackText(bupParam)}`);
+  if (lastApply.readback) {
+    const readbackValue = lastApply.readback.decoded ?? lastApply.readback.value;
+    sameText(e.bupReadback,
+      `Latest command readback: ${typeof readbackValue === "object" ? JSON.stringify(readbackValue) : readbackValue} ` +
+      `(match=${lastApply.readback.match})`);
+  } else {
+    sameText(e.bupReadback, "Latest verified readback: " + SCHEDULE_FIELDS.map(spec => {
+      const rb = parameterByKey(payload, spec.key).latest_verified_readback || {};
+      return `${spec.title} ${formatNumber(rb.value, "W")}`;
+    }).join(" · "));
+  }
+  e.bupReadback.title = SCHEDULE_FIELDS.map(spec => {
+    const rb = parameterByKey(payload, spec.key).latest_verified_readback || {};
+    const raw = Array.isArray(rb.raw_hex) && rb.raw_hex.length ? rb.raw_hex.join(" ") : "—";
+    return `${spec.title}: ${rb.value ?? "—"} W raw ${raw} observed ${formatTimestamp(rb.observed_at)} source ${rb.source || "—"}`;
+  }).join(" | ");
   const restoration = manual.restoration || {};
   sameText(e.restorationState, restoration.required
     ? `Restoration REQUIRED · ${JSON.stringify(restoration.differences)}` +
@@ -1076,6 +1252,10 @@ function render() {
                        "modeApply", "bupSlider", "bupNumber", "bupApply", "restoreFinish"]) {
       if (e[key]) e[key].disabled = true;
     }
+    for (const row of Object.values(e.scheduleRows || {})) {
+      row.slider.disabled = true;
+      row.number.disabled = true;
+    }
     return;
   }
   const manual = payload.manual_research || {};
@@ -1177,7 +1357,7 @@ async function authorizeAndStart() {
       }
       return;
     }
-    state.bupDraft = null;
+    clearScheduleDrafts();
     state.modeDraft = null;
     state.authDialogOpen = false;
     state.authDialogDismissed = false;
@@ -1236,13 +1416,15 @@ async function runPhysicalSequence(values, label) {
     const reviewed = await interactiveControlReview(deviceId);
     applyControlResult(reviewed);
     if (reviewed.review?.executable !== true) {
-      state.message = `${label} review not executable: ${reviewed.review?.status || "review only"}`;
+      const reasons = (reviewed.review?.non_executable_reasons || []).filter(Boolean);
+      state.message = `${label} review not executable: ${reviewed.review?.status || "review only"}` +
+        (reasons.length ? ` — ${reasons.join(" ")}` : "");
       return;
     }
     const applied = await interactiveControlApply(deviceId);
     applyControlResult(applied);
     if (applied.request_status === "success" && applied.physical_transmission === true) {
-      state.bupDraft = null;
+      clearScheduleDrafts();
       state.modeDraft = null;
       const readback = applied.readback || {};
       const value = readback.decoded !== undefined ? readback.decoded : readback.value;
@@ -1275,31 +1457,23 @@ async function applyMode() {
 }
 
 async function applyBup() {
-  const e = state.elements;
   const payload = currentPayload();
   const manual = payload?.manual_research || {};
-  const raw = state.bupDraft !== null ? state.bupDraft : Number(e.bupNumber.value);
-  if (!Number.isInteger(raw) || raw < 0 || raw > 400) {
-    state.message = "Bup rejected: enter an integer within 0–400 W.";
+  const session = payload?.session || null;
+  const values = scheduleControlValues(payload, manual, session);
+  const reason = scheduleApplyReason(payload, manual, session, values);
+  if (reason) {
+    state.message = reason;
     render();
     return;
   }
-  // Defensive client-side gate in addition to the disabled button and the
-  // backend Passive-Mode preflight refusal: use verified actual mode from the
-  // control state endpoint, never the UI selection or an un-applied draft.
-  if (verifiedActualMode(payload, manual) !== 3) {
-    state.message = PASSIVE_REQUIRED_MESSAGE;
-    render();
-    return;
-  }
-  const evaluation = manual.grid_import_criteria?.evaluation || {};
-  const currentBup = Number(manual.bup_control?.current_verified_bup_w ?? 0);
-  if (evaluation.breach && raw > currentBup) {
-    state.message = "Grid-import criteria breached: reduce Bup or restore original configuration.";
-    render();
-    return;
-  }
-  await runPhysicalSequence({gdes_w: 0, blo_w: 0, bup_w: raw}, `Bup ${raw} W`);
+  const current = scheduleVerifiedValues(manual, session);
+  const label = scheduleChangeLabel(values, current);
+  await runPhysicalSequence({
+    gdes_w: values.gdes_w,
+    blo_w: values.blo_w,
+    bup_w: values.bup_w,
+  }, label);
 }
 
 async function restoreAndFinish() {
@@ -1325,7 +1499,7 @@ async function restoreAndFinish() {
       state.message = `Restoration verified but session end refused: ${ended.error_message || ended.error_category || ended.status || "failure"}`;
       return;
     }
-    state.bupDraft = null;
+    clearScheduleDrafts();
     state.modeDraft = null;
     state.samples = [];
     state.lastSampleKey = null;

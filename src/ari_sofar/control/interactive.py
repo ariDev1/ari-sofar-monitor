@@ -105,6 +105,34 @@ CONTROL_ACQUISITION_DIAGNOSTICS = (
 POST_WRITE_REFRESH_OPTIONAL = CONTROL_ACQUISITION_OPTIONAL
 POST_WRITE_REFRESH_DIAGNOSTICS = CONTROL_ACQUISITION_DIAGNOSTICS
 REVIEWED_BUP_MAX_CHARGE_W = 400
+# Reviewed manual Passive schedule envelope for ARI delta-capacitor/LOAD
+# charging experiments. Gdes: + import / - export; Blo: + charge / - discharge;
+# Bup: 0..400 W maximum charging (Blo <= Bup enforced everywhere).
+REVIEWED_SCHEDULE_BOUNDS = {
+    "gdes_w": (-200, 400),
+    "blo_w": (-200, 400),
+    "bup_w": (0, REVIEWED_BUP_MAX_CHARGE_W),
+}
+
+
+def _schedule_bounds(limits: Mapping[str, int]) -> dict[str, tuple[int, int]]:
+    """Clipped reviewed schedule bounds subject to configured EMS limits."""
+    gdes_low, gdes_high = REVIEWED_SCHEDULE_BOUNDS["gdes_w"]
+    blo_low, blo_high = REVIEWED_SCHEDULE_BOUNDS["blo_w"]
+    bup_low, bup_high = REVIEWED_SCHEDULE_BOUNDS["bup_w"]
+    return {
+        "gdes_w": (
+            max(-int(limits["max_grid_export_w"]), gdes_low),
+            min(int(limits["max_grid_import_w"]), gdes_high)),
+        "blo_w": (
+            max(-int(limits["max_discharge_w"]), blo_low),
+            min(int(limits["max_charge_w"]), blo_high)),
+        "bup_w": (
+            bup_low,
+            min(int(limits["max_charge_w"]), bup_high)),
+    }
+
+
 REVIEWED_PASSIVE_CHARGING_WINDOWS = (
     {"id": "0_0_100", "label": "0/0/100 W",
      "gdes_w": 0, "blo_w": 0, "bup_w": 100},
@@ -190,9 +218,11 @@ PARAMETERS = (
         "proposal_editable": True, "proposal_kind": "integer",
         "evidence_key": "passive_manual_gdes",
         "restriction": ("Restricted: reviewed physical scheduling uses six-word FC16 0x1187/6 "
-                        "Gdes/Blo/Bup within explicit authorization bounds; ten-word 0x118D-0x1190 "
-                        "extension is not written; Gdes=0 targets zero grid exchange but does not "
-                        "guarantee zero actual grid import."),
+                        "Gdes (+ grid import / − export), Blo (+ charge / − discharge), Bup "
+                        "(0..400 W maximum charge) within explicit authorization bounds "
+                        "(-200..+400 W Gdes/Blo reviewed); ten-word 0x118D-0x1190 extension is "
+                        "not written; Gdes targets grid exchange but does not guarantee actual "
+                        "zero import/export."),
     },
     {
         "key": "blo_w",
@@ -206,7 +236,8 @@ PARAMETERS = (
         "proposal_editable": True, "proposal_kind": "integer",
         "evidence_key": "passive_battery_min",
         "restriction": ("Restricted: reviewed six-word FC16 0x1187/6 block writes Gdes/Blo/Bup "
-                        "within explicit authorization bounds and preserves Blo <= Bup; "
+                        "within explicit authorization bounds and preserves Blo <= Bup; Blo "
+                        "positive charges / negative discharges (reviewed -200..+400 W); "
                         "watchdog remains 0/0 disabled and restoration preserves original block."),
     },
     {
@@ -221,8 +252,9 @@ PARAMETERS = (
         "proposal_editable": True, "proposal_kind": "integer",
         "evidence_key": "passive_battery_max",
         "restriction": ("Restricted: reviewed six-word FC16 0x1187/6 block writes Gdes/Blo/Bup "
-                        "within explicit authorization bounds and preserves Blo <= Bup; "
-                        "watchdog remains 0/0 disabled and restoration preserves original block."),
+                        "within explicit authorization bounds and preserves Blo <= Bup; Bup "
+                        "positive = maximum charging (reviewed 0..400 W); watchdog remains 0/0 "
+                        "disabled and restoration preserves original block."),
     },
     {
         "key": "allowed_feed_in_w",
@@ -1258,6 +1290,23 @@ def _public_ac_regulation(spec: Mapping[str, Any], record: Mapping[str, Any] | N
     }
 
 
+AUTHORIZATION_SUPERSEDED_RESTRICTION_CODES = (
+    "physical_command_gateway_not_deployed",
+    "interactive_transport_execution_not_implemented",
+    "operator_authorization_not_granted",
+)
+
+
+def _filter_restrictions_for_authorization(
+        restrictions: list[dict[str, Any]], physical_authorization
+) -> list[dict[str, Any]]:
+    """Remove pre-deployment restriction placeholders once owner authorization exists."""
+    if physical_authorization is None:
+        return restrictions
+    return [item for item in restrictions
+            if item.get("code") not in AUTHORIZATION_SUPERSEDED_RESTRICTION_CODES]
+
+
 def _restriction_entries(readiness: Mapping[str, Any]) -> list[dict[str, Any]]:
     entries = [
         {
@@ -1583,13 +1632,8 @@ def _proposal_bounds(spec: Mapping[str, Any], limits: Mapping[str, int]) -> tupl
         return 0, 65535
     if key == "timeout_action":
         return 0, 1
-    if key == "gdes_w":
-        return -limits["max_grid_export_w"], limits["max_grid_import_w"]
-    if key == "bup_w":
-        return (-limits["max_discharge_w"],
-                min(limits["max_charge_w"], REVIEWED_BUP_MAX_CHARGE_W))
-    if key == "blo_w":
-        return -limits["max_discharge_w"], limits["max_charge_w"]
+    if key in REVIEWED_SCHEDULE_BOUNDS:
+        return _schedule_bounds(limits)[key]
     return spec["documented_range"]["min"], spec["documented_range"]["max"]
 
 
@@ -1895,15 +1939,10 @@ class InteractiveControlManager:
         live = _live_payload(self.runtime, device, frame=frame)
         restrictions = _restriction_entries(readiness)
         limits = _theme_limit_values(getattr(self.runtime, "ems_config", None))
+        schedule_bounds = _schedule_bounds(limits)
         physical_authorization, physical_auth_error = self._physical_authorization_for(device)
-        if physical_authorization is not None:
-            restrictions = [
-                item for item in restrictions
-                if item.get("code") not in (
-                    "physical_command_gateway_not_deployed",
-                    "interactive_transport_execution_not_implemented",
-                    "operator_authorization_not_granted")
-            ]
+        restrictions = _filter_restrictions_for_authorization(
+            restrictions, physical_authorization)
         manual_research = None
         with self._lock:
             session = self._sessions.get(device.id)
@@ -2036,13 +2075,20 @@ class InteractiveControlManager:
             "passive_charging_windows": {
                 "gdes_w": 0,
                 "blo_w": 0,
-                "reviewed_bup_min_w": 0,
-                "reviewed_bup_max_w": REVIEWED_BUP_MAX_CHARGE_W,
+                "gdes_min_w": schedule_bounds["gdes_w"][0],
+                "gdes_max_w": schedule_bounds["gdes_w"][1],
+                "blo_min_w": schedule_bounds["blo_w"][0],
+                "blo_max_w": schedule_bounds["blo_w"][1],
+                "reviewed_bup_min_w": schedule_bounds["bup_w"][0],
+                "reviewed_bup_max_w": schedule_bounds["bup_w"][1],
                 "windows": [dict(item) for item in REVIEWED_PASSIVE_CHARGING_WINDOWS],
                 "note": ("Prepared progressive Passive charging windows keep Gdes=0 W "
-                         "and Blo=0 W; Bup is reviewed to 0..400 W subject to current "
-                         "authorization bounds, BMS/current limits and unchanged "
-                         "electrical protections."),
+                         "and Blo=0 W; manual six-word 0x1187/6 controls expose Gdes "
+                         f"{schedule_bounds['gdes_w'][0]}..{schedule_bounds['gdes_w'][1]} W, "
+                         f"Blo {schedule_bounds['blo_w'][0]}..{schedule_bounds['blo_w'][1]} W and "
+                         f"Bup {schedule_bounds['bup_w'][0]}..{schedule_bounds['bup_w'][1]} W "
+                         "(Blo <= Bup) subject to active authorization bounds, BMS/current "
+                         "limits and unchanged electrical protections."),
             },
             "manual_research": manual_research,
             "physical_control_locked": physical_authorization is None,
@@ -2226,12 +2272,14 @@ class InteractiveControlManager:
             "max_session_duration_s": MAX_SESSION_DURATION_S,
             "validity_s": int(MAX_AUTHORIZATION_VALIDITY_S),
         }
+        schedule_bounds = _schedule_bounds(_theme_limit_values(
+            getattr(self.runtime, "ems_config", None)))
         scopes = [
             {"kind": "operating_mode", "register_hex": "0x1110", "width": 1,
              "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES)},
             {"kind": "passive_schedule", "register_hex": "0x1187", "width": 6,
-             "bounds": {"gdes_w": [0, 0], "blo_w": [0, 0],
-                        "bup_w": [0, REVIEWED_BUP_MAX_CHARGE_W]},
+             "bounds": {field: list(schedule_bounds[field])
+                        for field in PASSIVE_SCHEDULE_FIELDS},
              "require_blo_le_bup": True},
         ]
         try:
@@ -2324,6 +2372,8 @@ class InteractiveControlManager:
             now = datetime.now(timezone.utc)
             issued_at = now.isoformat()
             expires_at = (now + timedelta(seconds=validity_s)).isoformat()
+            schedule_bounds = _schedule_bounds(_theme_limit_values(
+                getattr(self.runtime, "ems_config", None)))
             authorization = {
                 "authorization_id": f"manual-control-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}",
                 "operator": operator.strip(),
@@ -2354,9 +2404,12 @@ class InteractiveControlManager:
                      "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
                      "width": PASSIVE_SCHEDULE_REGISTER_WIDTH,
                      "function_code": COMMAND_FUNCTION_CODE,
-                     "gdes_min_w": 0, "gdes_max_w": 0,
-                     "blo_min_w": 0, "blo_max_w": 0,
-                     "bup_min_w": 0, "bup_max_w": REVIEWED_BUP_MAX_CHARGE_W,
+                     "gdes_min_w": schedule_bounds["gdes_w"][0],
+                     "gdes_max_w": schedule_bounds["gdes_w"][1],
+                     "blo_min_w": schedule_bounds["blo_w"][0],
+                     "blo_max_w": schedule_bounds["blo_w"][1],
+                     "bup_min_w": schedule_bounds["bup_w"][0],
+                     "bup_max_w": schedule_bounds["bup_w"][1],
                      "require_blo_le_bup": True},
                 ],
             }
@@ -2518,6 +2571,17 @@ class InteractiveControlManager:
                     if session else None),
             })
         values = _research_values_from_live(live)
+        schedule_bounds = _schedule_bounds(_theme_limit_values(
+            getattr(self.runtime, "ems_config", None)))
+        active_schedule_scope = (
+            authorization.scope_for(PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                                    PASSIVE_SCHEDULE_REGISTER_WIDTH)
+            if authorization is not None else None)
+        authorized_schedule_bounds = (
+            {field: list(active_schedule_scope.bounds_dict[field])
+             for field in PASSIVE_SCHEDULE_FIELDS}
+            if active_schedule_scope is not None and
+            active_schedule_scope.kind == "passive_schedule" else None)
         envelope = None
         evaluation = None
         session_energy = None
@@ -2578,11 +2642,29 @@ class InteractiveControlManager:
                          "protections and freshness thresholds remain unchanged."),
             },
             "bup_control": {
-                "min_w": 0, "max_w": REVIEWED_BUP_MAX_CHARGE_W,
+                "min_w": schedule_bounds["bup_w"][0],
+                "max_w": schedule_bounds["bup_w"][1],
                 "step_w": 1, "gdes_w": 0, "blo_w": 0,
                 "current_verified_bup_w": (
                     ((session or {}).get("current_verified") or {}).get("bup_w")
                     if session else None),
+            },
+            "schedule_control": {
+                "step_w": 1,
+                "fields": list(PASSIVE_SCHEDULE_FIELDS),
+                "bounds": {field: list(schedule_bounds[field])
+                           for field in PASSIVE_SCHEDULE_FIELDS},
+                "authorized_bounds": authorized_schedule_bounds,
+                "current_verified": {
+                    field: (((session or {}).get("current_verified") or {})
+                            .get(field) if session else None)
+                    for field in PASSIVE_SCHEDULE_FIELDS},
+                "semantics": {
+                    "gdes_w": "positive = grid import / negative = grid export",
+                    "blo_w": "positive = battery charging / negative = discharging",
+                    "bup_w": "positive = maximum battery charging (0..400 W reviewed)",
+                    "ordering": "Blo <= Bup enforced; exact six-word FC16 0x1187/6 only",
+                },
             },
             "mode_control": {
                 "options": [{"value": 0, "label": "Self-use"},
@@ -3316,15 +3398,47 @@ class InteractiveControlManager:
         proposed_schedule = {field: proposed.get(field)
                              for field in PASSIVE_SCHEDULE_FIELDS}
         schedule_bounds_ok = False
+        schedule_bounds_reason = None
         if schedule_scope is not None:
-            schedule_bounds_ok, _reason = schedule_scope.validate_schedule_values(
-                proposed_schedule)
+            schedule_bounds_ok, schedule_bounds_reason = \
+                schedule_scope.validate_schedule_values(proposed_schedule)
         exact_schedule = bool(
             physical_authorization is not None and only_schedule and
             schedule_scope is not None and schedule_scope.kind == "passive_schedule" and
             schedule_bounds_ok and len(schedule_commands) == 1 and
             schedule_commands[0].get("function_code") == COMMAND_FUNCTION_CODE)
         physical_executable = bool(exact_unbalanced or exact_mode or exact_schedule)
+        non_executable_reasons = []
+        if not physical_executable:
+            if physical_authorization is None:
+                non_executable_reasons.append(
+                    "No active short-lived physical authorization file is present or valid.")
+            elif only_schedule:
+                if schedule_scope is None or schedule_scope.kind != "passive_schedule":
+                    non_executable_reasons.append(
+                        "Active authorization lacks the exact 0x1187/6 passive schedule scope.")
+                elif not schedule_bounds_ok:
+                    non_executable_reasons.append(
+                        "Proposed Gdes/Blo/Bup values are outside the active authorization "
+                        f"bounds ({schedule_bounds_reason}).")
+                elif len(schedule_commands) != 1:
+                    non_executable_reasons.append(
+                        "Proposal did not resolve to one exact six-word 0x1187/6 command.")
+                else:
+                    non_executable_reasons.append(
+                        "Passive schedule command is not in the exact reviewed executable scope.")
+            elif only_mode:
+                non_executable_reasons.append(
+                    "Operating-mode command is outside the active authorization scope.")
+            elif only_unbalanced:
+                non_executable_reasons.append(
+                    "Unbalanced Support command is outside the active authorization scope.")
+            else:
+                non_executable_reasons.append(
+                    "Proposal must contain exactly one reviewed command: Passive schedule, "
+                    "operating mode, or Unbalanced Support.")
+            if not commands:
+                non_executable_reasons.append("No changed command was generated.")
         if physical_executable:
             target_command = (schedule_commands[0] if exact_schedule else commands[0])
             target_command["executable"] = True
@@ -3406,6 +3520,9 @@ class InteractiveControlManager:
             "physical_execution_available": physical_executable,
             "physical_transmission": False,
             "executable": physical_executable,
+            "non_executable_reasons": non_executable_reasons,
+            "status_reason": ("; ".join(non_executable_reasons)
+                              if non_executable_reasons else None),
             "no_automatic_retry": True,
             "note": ("Review only. There is no unrestricted write interface and no "
                      "physical command is transmitted by review. Only the exact "
@@ -3432,8 +3549,9 @@ class InteractiveControlManager:
             evidence = read_persisted_control_evidence(
                 self.runtime.queries.path, device.id)
             readiness = _build_readiness(self.runtime, device, evidence=evidence)
-            restrictions = _restriction_entries(readiness)
             physical_authorization, _ = self._physical_authorization_for(device)
+            restrictions = _filter_restrictions_for_authorization(
+                _restriction_entries(readiness), physical_authorization)
             review = self._command_review(
                 device, session, restrictions,
                 physical_authorization=physical_authorization)
@@ -3657,9 +3775,52 @@ class InteractiveControlManager:
             control, reason=reason, wait_s=wait_s)
 
     def _request_post_write_telemetry_refresh(self, control):
-        """Prioritize fresh control telemetry after a verified physical write."""
-        return self._request_control_acquisition(
-            control, reason="post_write", wait_s=self.physical_refresh_wait_s)
+        """Prioritize fresh control telemetry after a verified physical write.
+
+        Request through the single-owner worker without blocking the physical
+        apply response for the full diagnostics refresh budget. The worker
+        continues the priority refresh asynchronously; every subsequent
+        preflight/restore still requests and enforces fresh telemetry with
+        unchanged thresholds and protections.
+        """
+        result = {
+            "requested": False,
+            "reason": "post_write",
+            "completed": False,
+            "timed_out": False,
+            "requested_optional": list(CONTROL_ACQUISITION_OPTIONAL),
+            "requested_diagnostics": list(CONTROL_ACQUISITION_DIAGNOSTICS),
+            "waited_s": 0.0,
+            "pending_optional": [],
+            "pending_diagnostics": [],
+            "note": "No active monitor acquisition control; refresh not requested",
+        }
+        if control is None or not hasattr(control, "request_priority_refresh"):
+            return result
+        req = control.request_priority_refresh(
+            force_optional=CONTROL_ACQUISITION_OPTIONAL,
+            diagnostics_plans=CONTROL_ACQUISITION_DIAGNOSTICS,
+            reason="post_write")
+        current = (control.priority_refresh_snapshot()
+                   if hasattr(control, "priority_refresh_snapshot") else {})
+        pending = bool(current.get("pending"))
+        return {
+            "requested": True,
+            "reason": "post_write",
+            "generation": req.get("generation"),
+            "completed": not pending,
+            "timed_out": False,
+            "requested_optional": list(CONTROL_ACQUISITION_OPTIONAL),
+            "requested_diagnostics": list(CONTROL_ACQUISITION_DIAGNOSTICS),
+            "waited_s": 0.0,
+            "pending_optional": list(current.get("remaining_optional") or []),
+            "pending_diagnostics": list(current.get("remaining_diagnostics") or []),
+            "requested_at": req.get("requested_at"),
+            "completed_at": current.get("completed_at"),
+            "note": ("Fresh acquisition requested asynchronously via existing "
+                     "single-owner worker; protections and freshness thresholds "
+                     "remain unchanged"),
+        }
 
     def _wait_for_post_write_cycle(self, device, previous_cycle_id):
         wait_s = self.physical_post_write_wait_s
@@ -4493,7 +4654,8 @@ class InteractiveControlManager:
                     wait_s=self.physical_refresh_wait_s)
             evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
             readiness = _build_readiness(self.runtime, device, evidence=evidence)
-            restrictions = _restriction_entries(readiness)
+            restrictions = _filter_restrictions_for_authorization(
+                _restriction_entries(readiness), _auth_probe)
             records = _actual_records(evidence)
             ac_records = _ac_records(evidence)
             command_readiness = _command_readiness(
@@ -4738,7 +4900,8 @@ class InteractiveControlManager:
                     wait_s=self.physical_refresh_wait_s)
             evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
             readiness = _build_readiness(self.runtime, device, evidence=evidence)
-            restrictions = _restriction_entries(readiness)
+            restrictions = _filter_restrictions_for_authorization(
+                _restriction_entries(readiness), _auth_probe)
             records = _actual_records(evidence)
             ac_records = _ac_records(evidence)
             command_readiness = _command_readiness(

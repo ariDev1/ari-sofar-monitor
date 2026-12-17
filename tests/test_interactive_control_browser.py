@@ -5,11 +5,13 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import sqlite3
 import threading
 
 import pytest
 from aiohttp import web
 
+from ari_sofar.ems.simulator import encode_passive_setpoints
 from ari_sofar.web.keys import RUNTIME
 from test_unbalanced_support_physical import (
     DummyOwnership, FakeSchedulePhysicalClient, RecordingAcquisitionControl,
@@ -113,25 +115,35 @@ def test_inverter_control_workspace_layout_no_duplicate_controls_and_advanced(tm
                 assert page.locator("#control-open").is_visible()
                 box = drawer.bounding_box()
                 assert box["width"] >= 1500
-                # Clean primary controls: large slider, numeric input, Apply buttons.
-                slider = page.locator("#control-bup-slider")
-                assert slider.get_attribute("type") == "range"
-                assert slider.get_attribute("min") == "0"
-                assert slider.get_attribute("max") == "400"
-                assert slider.is_disabled()
-                number = page.locator("#control-bup-number")
-                assert number.get_attribute("max") == "400"
-                assert number.is_disabled()
+                # Clean primary controls: Gdes/Blo/Bup sliders + numeric inputs
+                # synchronized with one exact six-word schedule Apply.
+                for short, minimum, maximum in (("gdes", "-200", "400"),
+                                                ("blo", "-200", "400"),
+                                                ("bup", "0", "400")):
+                    slider = page.locator(f"#control-{short}-slider")
+                    assert slider.get_attribute("type") == "range"
+                    assert slider.get_attribute("min") == minimum
+                    assert slider.get_attribute("max") == maximum
+                    assert slider.is_disabled()
+                    number = page.locator(f"#control-{short}-number")
+                    assert number.get_attribute("min") == minimum
+                    assert number.get_attribute("max") == maximum
+                    assert number.is_disabled()
                 assert page.locator("#control-bup-apply").is_disabled()
                 assert page.locator("#control-mode-apply").is_disabled()
                 assert page.locator("#control-restore-finish").is_disabled()
                 assert page.locator("#control-authorize-start").is_disabled()
-                # Actual settings alongside adjustable values.
+                # Actual, proposed and verified values are shown alongside controls.
                 main_text = page.locator("#control-body").inner_text().lower()
                 for expected in ("actual physical mode", "verified setting",
-                                 "actual inverter bup", "gdes (fixed 0 w)",
-                                 "blo (fixed 0 w)"):
+                                 "gdes", "blo", "bup", "actual:", "proposed:",
+                                 "verified:"):
                     assert expected in main_text
+                for short in ("gdes", "blo", "bup"):
+                    assert page.locator(f"#control-{short}-actual").is_visible() \
+                        if short != "bup" else page.locator("#control-bup-actual-value").is_visible()
+                    assert page.locator(f"#control-{short}-proposed").is_visible()
+                    assert page.locator(f"#control-{short}-verified").is_visible()
                 # Live measurements and graphs alongside controls.
                 assert page.locator("#control-live-grid [data-control-live]").count() >= 15
                 page.wait_for_function("""() => [...document.querySelectorAll(
@@ -214,6 +226,126 @@ def test_inverter_control_workspace_layout_no_duplicate_controls_and_advanced(tm
                 assert page.locator("#ems-strategy-table").count() == 0
                 assert not errors, errors
                 page.screenshot(path="/tmp/opencode/inverter-control-synthetic.png", full_page=True)
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_inverter_control_browser_expanded_schedule_and_breach_reason_simulated(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 768})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                page.locator("#control-confirm-onsite").check()
+                page.locator("#control-confirm-shutdown").check()
+                page.locator("#control-confirm-write").check()
+                assert "Gdes -200..400 W" in page.locator("#control-auth-form").inner_text()
+                assert "Blo -200..400 W" in page.locator("#control-auth-form").inner_text()
+                assert page.locator("#control-authorize-start").is_enabled()
+                page.locator("#control-authorize-start").click()
+                page.wait_for_function("""() => document.getElementById(
+                    'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                    timeout=20000)
+                # Passive prerequisite still gates all three schedule controls.
+                assert page.locator("#control-bup-apply").is_disabled()
+                assert "Passive Mode (mode 3)" in page.locator(
+                    "#control-bup-mode-hint").inner_text()
+                assert page.locator("#control-gdes-slider").get_attribute("min") == "-200"
+                assert page.locator("#control-gdes-slider").get_attribute("max") == "400"
+                assert page.locator("#control-blo-slider").get_attribute("min") == "-200"
+                assert page.locator("#control-blo-slider").get_attribute("max") == "400"
+                page.locator("#control-mode-select").select_option("3")
+                page.locator("#control-mode-apply").click()
+                page.wait_for_function("""() => !document.getElementById(
+                    'control-bup-apply').disabled && !document.getElementById(
+                    'control-bup-mode-hint').textContent.trim()""", timeout=25000)
+                assert service["fake_client"].writes == [(0x1110, [3])]
+                # Set positive Gdes (grid import), Blo (charge lower bound) and
+                # Bup (max charge) in one exact six-word block.
+                for short, value in (("gdes", "150"), ("blo", "100"), ("bup", "250")):
+                    page.locator(f"#control-{short}-number").fill(value)
+                    page.locator(f"#control-{short}-number").dispatch_event("input")
+                    assert value in page.locator(f"#control-{short}-proposed").inner_text()
+                page.locator("#control-bup-apply").click()
+                page.wait_for_function("""() => /Gdes 150 W, Blo 100 W, Bup 250 W applied and verified/
+                    .test(document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                assert service["fake_client"].writes == [
+                    (0x1110, [3]), (0x1187, encode_passive_setpoints(150, 100, 250))]
+                assert "150" in page.locator("#control-gdes-verified").inner_text()
+                assert "100" in page.locator("#control-blo-verified").inner_text()
+                assert "250" in page.locator("#control-bup-verified").inner_text()
+                assert "Restoration REQUIRED" in page.locator(
+                    "#control-restoration-state").inner_text()
+                # Simulate an experimental grid-import breach in this active
+                # session. An increase must be blocked with an explicit reason.
+                manager = service["manager"]
+                with manager._lock:
+                    session = manager._sessions[service["home"].id]
+                    when = datetime.now(timezone.utc)
+                    session["research_window_samples"] = [{
+                        "at": (when + timedelta(seconds=index)).isoformat(),
+                        "cycle_id": f"breach-{index}",
+                        "values": {"pcc_total_w": 500.0, "pcc_l1_active_power_w": 200.0,
+                                   "pcc_l2_active_power_w": 200.0,
+                                   "pcc_l3_active_power_w": 100.0},
+                    } for index in range(3)]
+                page.wait_for_function("""() => /GRID-IMPORT CRITERIA BREACH/.test(
+                    document.getElementById('control-grid-breach')?.textContent || '')""",
+                    timeout=10000)
+                page.locator("#control-bup-number").fill("300")
+                page.locator("#control-bup-number").dispatch_event("input")
+                page.wait_for_function("""() => document.getElementById(
+                    'control-bup-apply').disabled && /Grid-import criteria BREACH/.test(
+                    document.getElementById('control-bup-mode-hint')?.textContent || '') &&
+                    /increase blocked/.test(
+                    document.getElementById('control-bup-mode-hint')?.textContent || '')""",
+                    timeout=10000)
+                reason = page.locator("#control-bup-mode-hint").inner_text()
+                assert "Bup 300 > 250 W" in reason
+                assert "restore original configuration" in reason
+                # Simulated hardware does not write fresh measurements; refresh
+                # their timestamps so the restore preflight checks freshness.
+                now = datetime.now(timezone.utc).isoformat()
+                with sqlite3.connect(service["production"]) as db:
+                    db.execute(
+                        "UPDATE cycles SET started_at=?,completed_at=? WHERE device_id=?",
+                        (now, now, service["home"].id))
+                    for table in ("blocks", "measurements"):
+                        db.execute(
+                            f"UPDATE {table} SET request_started_at=?,response_received_at=? "
+                            "WHERE device_id=?", (now, now, service["home"].id))
+                    db.execute(
+                        "UPDATE auxiliary_blocks SET response_received_at=? "
+                        "WHERE snapshot_id IN (SELECT snapshot_id FROM auxiliary_snapshots "
+                        "WHERE device_id=?)", (now, service["home"].id))
+                    db.commit()
+                # Restore still works under breach and restores all three words
+                # in Passive Mode before Self-use.
+                page.locator("#control-restore-finish").click()
+                page.wait_for_function("""() => /restored and verified/.test(
+                    document.getElementById('control-message')?.textContent || '') &&
+                    /session finished/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert service["fake_client"].writes[-2:] == [
+                    (0x1187, [0, 0, 0, 0, 0, 0]), (0x1110, [0])]
+                assert not service["auth_path"].exists()
+                assert not errors, errors
             finally:
                 page.close()
                 context.close()

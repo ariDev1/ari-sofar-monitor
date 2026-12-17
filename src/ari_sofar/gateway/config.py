@@ -158,8 +158,9 @@ class GatewayCommandRule:
         }
         if self.kind == "passive_schedule":
             for field, (low, high) in self.schedule_bounds_dict.items():
-                data[f"{field}_min_w"] = low
-                data[f"{field}_max_w"] = high
+                base = field[:-2] if field.endswith("_w") else field
+                data[f"{base}_min_w"] = low
+                data[f"{base}_max_w"] = high
             data["require_blo_le_bup"] = True
         return data
 
