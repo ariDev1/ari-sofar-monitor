@@ -108,6 +108,21 @@ readback and ordered restoration.
   freshness thresholds; stale-evidence tests still exercise the bounded
   worker-refresh path and confirm protections are never bypassed.
 
+### Deployed read-only verification (commit d681f29)
+
+After deploying commits `6bd480d` and `d681f29`: 12 local `GET /control`
+requests median **98.9 ms**, p95 **110.4 ms**, max **111.0 ms**, response
+**353,150 bytes**; 12 `latest?compact=1` requests median **6.3 ms**, p95
+**7.6 ms**. Chromium (1024x768) against live read-only production data:
+click `control-open` to settings visible **173.8 ms**; in-page `GET /control`
+median **109.4 ms**, p95 **202.1 ms**; two animation frames **28.4 ms**.
+The browser verified badge `LOCKED`, no active session, “Original
+configuration verified”, live measurement values, zero console/page errors,
+and 18 AC Power Regulation evidence rows including the seven new read-only
+remote power-scheduling entries. `/control` payload grew from 323,439 to
+353,150 bytes for the added evidence rows; it remains fast and live rendering
+uses the existing WebSocket-triggered refresh. No physical write occurred.
+
 ### Session bounds
 
 Reviewed experimental authorization maxima are now **30 commands**, **1800 s
