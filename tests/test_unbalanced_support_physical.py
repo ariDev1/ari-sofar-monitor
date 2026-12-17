@@ -696,6 +696,7 @@ class RecordingAcquisitionControl:
         self.requested = True
         self.actual = "online"
         self.refresh_requests = []
+        self.refresh_request_details = []
         self.refresh_reasons = []
         self.hold_requests = []
         self.control_hold = {
@@ -728,26 +729,39 @@ class RecordingAcquisitionControl:
         return {
             "pending": False,
             "generation": self._generation,
+            "reason": "synthetic",
             "requested_at": "synthetic",
             "requested_monotonic": 0.0,
             "force_optional": [],
             "diagnostics_plans": [],
+            "diagnostic_blocks": {},
             "remaining_optional": [],
             "remaining_diagnostics": [],
             "completed_at": self._completed_at,
         }
 
     def request_priority_refresh(self, *, force_optional=(),
-                                 diagnostics_plans=(), reason="priority"):
+                                 diagnostics_plans=(), reason="priority",
+                                 diagnostic_blocks=None):
         self._generation += 1
         self._completed_at = f"synthetic-{self._generation}"
+        blocks = {str(plan): list(names)
+                  for plan, names in (diagnostic_blocks or {}).items()}
         self.refresh_requests.append(
             (tuple(force_optional), tuple(diagnostics_plans)))
+        self.refresh_request_details.append({
+            "force_optional": tuple(force_optional),
+            "diagnostics_plans": tuple(diagnostics_plans),
+            "diagnostic_blocks": blocks,
+            "reason": reason,
+            "generation": self._generation,
+        })
         self.refresh_reasons.append(reason)
         return {
             **self.priority_refresh_snapshot(),
             "force_optional": list(force_optional),
             "diagnostics_plans": list(diagnostics_plans),
+            "diagnostic_blocks": blocks,
             "requested_at": self._completed_at,
         }
 
@@ -1437,11 +1451,53 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
                 "passive_configuration", "passive_scheduling",
                 "battery_limits"}
             assert fake_client.writes == [(0x1110, [3])]
-            assert len(acquisition_control.refresh_requests) == 5
-            assert "command_request" in acquisition_control.refresh_reasons
+            assert len(acquisition_control.refresh_requests) == 3
+            assert "command_request" not in acquisition_control.refresh_reasons
             assert "preflight:apply" in acquisition_control.refresh_reasons
             assert "post_write" in acquisition_control.refresh_reasons
+            details = acquisition_control.refresh_request_details
+            assert [item["reason"] for item in details] == [
+                "preflight:apply", "preflight:apply", "post_write"]
+            # Refused schedule preflight (Self-use) and mode preflight are
+            # scoped to their command-specific reviewed plans/blocks.
+            assert details[0]["diagnostics_plans"] == (
+                "fault_status", "bms", "passive_configuration")
+            assert details[0]["diagnostic_blocks"] == {}
+            assert details[1]["diagnostics_plans"] == (
+                "fault_status", "bms", "energy_storage_mode",
+                "passive_configuration", "passive_scheduling")
+            assert details[1]["diagnostic_blocks"] == {
+                "passive_configuration": ["passive_timeout_group"],
+                "passive_scheduling": ["passive_scheduling_block"],
+            }
+            assert "battery_limits" not in details[1]["diagnostics_plans"]
+            # Post-write refresh remains asynchronous through the worker and
+            # keeps the full reviewed control plan set.
+            assert details[2]["diagnostics_plans"] == (
+                "fault_status", "bms", "energy_storage_mode",
+                "passive_configuration", "passive_scheduling",
+                "battery_limits")
             assert acquisition_control.requested is True
+            timing = apply_mode["timing"]
+            assert timing["contract"] == "physical_command_timing_v1"
+            assert timing["action"] == "apply"
+            assert timing["register_hex"] == "0x1110"
+            assert timing["review_s"] is not None and timing["review_s"] >= 0
+            for key in ("preflight_s", "preflight_waits", "pre_write_readback_s",
+                        "write_s", "readback_s", "post_write_refresh_s",
+                        "post_write_cycle_wait_s", "total_s"):
+                assert key in timing, key
+            wait = timing["preflight_waits"][0]
+            assert wait["check"] == "preflight_acquisition:apply"
+            assert wait["requested_diagnostics"] == list(
+                details[1]["diagnostics_plans"])
+            assert wait["requested_diagnostic_blocks"] == {
+                "passive_configuration": ["passive_timeout_group"],
+                "passive_scheduling": ["passive_scheduling_block"]}
+            assert wait["waited_s"] >= 0 and wait["ready"] is True
+            assert wait["blocker_codes"] == []
+            assert timing["readback_s"] >= 0
+            assert timing["post_write_refresh_requested"] is True
             state_after_mode = await (await client.get(
                 f"/api/v1/ems/devices/{home.id}/control")).json()
             assert state_after_mode["session"]["current_verified_values"][
@@ -1479,7 +1535,28 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
             assert apply_sched["readback"]["match"] is True
             assert apply_sched["telemetry_refresh"]["requested"] is True
             assert apply_sched["telemetry_refresh"]["completed"] is True
-            assert len(acquisition_control.refresh_requests) == 8
+            assert len(acquisition_control.refresh_requests) == 5
+            details = acquisition_control.refresh_request_details
+            assert [item["reason"] for item in details[3:]] == [
+                "preflight:apply", "post_write"]
+            assert details[3]["diagnostics_plans"] == (
+                "fault_status", "bms", "passive_configuration")
+            assert details[3]["diagnostic_blocks"] == {}
+            assert "passive_scheduling" not in details[3]["diagnostics_plans"]
+            assert "battery_limits" not in details[3]["diagnostics_plans"]
+            assert "energy_storage_mode" not in details[3]["diagnostics_plans"]
+            sched_timing = apply_sched["timing"]
+            assert sched_timing["register_hex"] == "0x1187"
+            assert sched_timing["review_s"] is not None
+            assert sched_timing["preflight_waits"][0][
+                "requested_diagnostics"] == [
+                "fault_status", "bms", "passive_configuration"]
+            assert sched_timing["preflight_waits"][0][
+                "requested_diagnostic_blocks"] == {}
+            assert sched_timing["write_s"] >= 0
+            assert sched_timing["readback_s"] >= 0
+            assert sched_timing["post_write_refresh_s"] >= 0
+            assert sched_timing["post_write_refresh_requested"] is True
             assert acquisition_control.requested is True
             assert apply_sched["preflight"]["block_width_resolution"][
                 "selected_width"] == 6
@@ -1513,8 +1590,24 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
             assert restore["current_verified_values"]["bup_w"] == 0
             assert restore["current_verified_values"]["energy_storage_mode"] == 0
             assert restore["restored_original_values"]["bup_w"] == 0
-            assert len(acquisition_control.refresh_requests) == 13
+            assert len(acquisition_control.refresh_requests) == 9
             assert "preflight:restore" in acquisition_control.refresh_reasons
+            restore_details = acquisition_control.refresh_request_details[5:]
+            assert [item["reason"] for item in restore_details] == [
+                "preflight:restore", "post_write",
+                "preflight:restore", "post_write"]
+            assert restore_details[0]["diagnostics_plans"] == (
+                "fault_status", "bms", "passive_configuration")
+            assert restore_details[2]["diagnostics_plans"] == (
+                "fault_status", "bms", "energy_storage_mode",
+                "passive_configuration", "passive_scheduling")
+            for step in restore["restoration_steps"]:
+                step_timing = step["timing"]
+                assert step_timing["contract"] == "physical_command_timing_v1"
+                assert step_timing["action"] == "restore"
+                assert step_timing["preflight_waits"]
+                assert step_timing["write_s"] >= 0
+                assert step_timing["readback_s"] >= 0
             audit = ControlAuditStore(tmp_path / "ari-sofar-control-audit.sqlite")
             try:
                 assert audit.verify_chain(audit_id) is True
@@ -1867,11 +1960,6 @@ def test_control_state_is_not_blocked_by_command_refresh_wait(tmp_path):
     entered = threading.Event()
     release = threading.Event()
 
-    def slow_refresh(device, *, reason, wait_s=None):
-        entered.set()
-        release.wait(3.0)
-        return {"requested": False, "reason": reason}
-
     def refused_outcome(*_args, **_kwargs):
         return {
             "request_status": "failure", "error_category": "test_refusal",
@@ -1881,8 +1969,12 @@ def test_control_state_is_not_blocked_by_command_refresh_wait(tmp_path):
             "no_automatic_retry": True,
         }
 
-    manager._refresh_control_acquisition_for_device = slow_refresh
-    manager._execute_physical_command = refused_outcome
+    def slow_command(*args, **kwargs):
+        entered.set()
+        release.wait(3.0)
+        return refused_outcome()
+
+    manager._execute_physical_command = slow_command
     session = manager.request_session(home.id, {
         "operator": "lock-test", "experiment_id": "lock-scope"})
     assert session["request_status"] == "success", session
@@ -2542,8 +2634,235 @@ def test_research_grid_import_criteria_baseline_not_accumulated_as_observation(t
     assert experimental["observation"]["active"] is True
     assert experimental["observation"]["observation_sample_count"] == 3
     assert experimental["breach"] is True
+    assert experimental["not_an_inverter_protection"] is True
+    assert "experimental abort criteria relative to the captured baseline" in \
+        experimental["explanation"].lower()
+    assert "not an inverter protection" in experimental["explanation"].lower()
+    assert "bounded envelope in Advanced before the next session" in \
+        experimental["explanation"]
     codes = {item["code"] for item in experimental["breaches"]}
     assert "grid_import_total_threshold" in codes
     assert "grid_import_phase_l1_threshold" in codes
     assert "grid_import_total_rolling3" in codes
     assert "grid_import_energy_threshold" in codes
+
+
+def test_apply_timing_breakdown_records_preflight_waits_review_write_readback_refresh(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(
+        tmp_path, register_address=0x1110, allowed_values=(0, 3),
+        authorization_id="timing-breakdown-auth")
+    manager = app[RUNTIME].interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakePhysicalClient(value=0, register_address=0x1110,
+                                     allowed_values=(0, 3))
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 5.0  # must not block apply response
+    runtime = app[RUNTIME]
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
+    original_request = manager._request_control_acquisition
+
+    def slow_request(*args, **kwargs):
+        time.sleep(0.06)
+        return original_request(*args, **kwargs)
+
+    manager._request_control_acquisition = slow_request
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "timing-op", "experiment_id": "timing"})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})
+            review_started = time.perf_counter()
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            review_elapsed = time.perf_counter() - review_started
+            assert reviewed["request_status"] == "success", reviewed
+            review_timing = reviewed["review"]["timing"]
+            assert review_timing["review_s"] >= 0
+            assert review_timing["review_s"] <= review_elapsed + 0.05
+            apply_started = time.perf_counter()
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={})).json()
+            apply_elapsed = time.perf_counter() - apply_started
+            assert applied["request_status"] == "success", applied
+            # Post-write refresh is asynchronous and does not block the response.
+            assert apply_elapsed < 1.0, apply_elapsed
+            timing = applied["timing"]
+            assert timing["contract"] == "physical_command_timing_v1"
+            assert timing["review_s"] == review_timing["review_s"]
+            assert timing["preflight_s"] >= 0.055, timing
+            assert len(timing["preflight_waits"]) == 1
+            wait = timing["preflight_waits"][0]
+            assert wait["attempt"] == 1
+            assert wait["check"] == "preflight_acquisition:apply"
+            assert wait["requested_diagnostics"] == [
+                "fault_status", "bms", "energy_storage_mode",
+                "passive_configuration", "passive_scheduling"]
+            assert wait["requested_diagnostic_blocks"] == {
+                "passive_configuration": ["passive_timeout_group"],
+                "passive_scheduling": ["passive_scheduling_block"]}
+            assert wait["waited_s"] >= 0.055
+            assert wait["preflight_evaluation_s"] >= 0
+            assert wait["ready"] is True
+            assert wait["blocker_codes"] == []
+            assert timing["write_s"] >= 0
+            assert timing["readback_s"] >= 0
+            assert timing["pre_write_readback_s"] >= 0
+            assert timing["post_write_refresh_s"] >= 0
+            assert timing["post_write_refresh_requested"] is True
+            assert timing["post_write_cycle_wait_s"] < 0.1
+            assert timing["total_s"] >= timing["preflight_s"]
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            stored = state["session"]["last_apply"]["timing"]
+            assert stored["preflight_waits"][0]["waited_s"] >= 0.055
+            assert state["session"]["last_review"]["timing"]["review_s"] >= 0
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="blo100-bup200-auth",
+        allowed_commands=[
+            {"kind": "passive_schedule", "register_address": 0x1187,
+             "width": 6, "function_code": 16,
+             "gdes_min_w": -200, "gdes_max_w": 400,
+             "blo_min_w": -200, "blo_max_w": 400,
+             "bup_min_w": 0, "bup_max_w": 400,
+             "require_blo_le_bup": True},
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+        ])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 8
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeSchedulePhysicalClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "blo100-bup200"})).json()
+            assert session["request_status"] == "success", session
+            assert acquisition_control.control_hold["active"] is True
+            # Passive Mode first.
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})
+            review_mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert review_mode["review"]["executable"] is True
+            applied_mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={})).json()
+            assert applied_mode["request_status"] == "success", applied_mode
+            assert fake_client.writes == [(0x1110, [3])]
+            # Schedule Blo=100, Bup=200, Gdes=0 in Passive Mode.
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"gdes_w": 0, "blo_w": 100, "bup_w": 200}})
+            review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert review["review"]["executable"] is True
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={})).json()
+            assert applied["request_status"] == "success", applied
+            assert applied["readback"]["match"] is True
+            assert applied["readback"]["decoded"] == {
+                "gdes_w": 0, "blo_w": 100, "bup_w": 200}
+            assert fake_client.writes[-1] == (
+                0x1187, encode_passive_setpoints(0, 100, 200))
+            assert applied["timing"]["preflight_waits"][0][
+                "requested_diagnostics"] == [
+                "fault_status", "bms", "passive_configuration"]
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            manual = state["manual_research"]
+            assert manual["restoration"]["required"] is True
+            assert set(manual["restoration"]["differences"]) == {
+                "energy_storage_mode", "blo_w", "bup_w"}
+            assert manual["schedule_control"]["current_verified"] == {
+                "gdes_w": 0, "blo_w": 100, "bup_w": 200}
+            # Simulated hardware evidence reflects the verified new schedule
+            # before restoration readback preflight.
+            _seed_zero_schedule(production, home.id, gdes=0, blo=100, bup=200)
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert [step["kind"] for step in restored["restoration_steps"]] == [
+                "passive_schedule", "operating_mode"]
+            assert fake_client.writes[-2:] == [
+                (0x1187, encode_passive_setpoints(0, 0, 0)), (0x1110, [0])]
+            assert restored["current_verified_values"]["energy_storage_mode"] == 0
+            assert restored["current_verified_values"]["gdes_w"] == 0
+            assert restored["current_verified_values"]["blo_w"] == 0
+            assert restored["current_verified_values"]["bup_w"] == 0
+            assert all(step["timing"]["action"] == "restore"
+                       for step in restored["restoration_steps"])
+            assert restored["restoration_steps"][0]["timing"][
+                "preflight_waits"][0]["requested_diagnostics"] == [
+                "fault_status", "bms", "passive_configuration"]
+            assert restored["restoration_steps"][1]["timing"][
+                "preflight_waits"][0]["requested_diagnostics"] == [
+                "fault_status", "bms", "energy_storage_mode",
+                "passive_configuration", "passive_scheduling"]
+            # Protections/freshness remain enforced: a stale/faulted frame
+            # still refuses rather than skipping checks.
+            original_preflight = manager._physical_preflight
+            manager._physical_preflight = lambda *args, **kwargs: (
+                {"status": "BLOCKED", "ready": False,
+                 "physical_execution_available": False,
+                 "blockers": [{"code": "confirmed_or_unknown_fault_active",
+                               "detail": "synthetic active fault"}],
+                 "blocker_codes": ["confirmed_or_unknown_fault_active"]},
+                None)
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 1})).json()
+            manager._physical_preflight = original_preflight
+            assert refused["request_status"] == "failure"
+            assert refused["physical_transmission"] is False
+            assert "confirmed_or_unknown_fault_active" in {
+                item["code"] for item in refused["blockers"]}
+            assert refused["timing"]["preflight_waits"][-1]["blocker_codes"] == [
+                "confirmed_or_unknown_fault_active"]
+        finally:
+            await client.close()
+    asyncio.run(run())

@@ -815,3 +815,41 @@ def test_candidate9_extended_passive_scheduling_read_only_acquisition(tmp_path):
         assert feed["sign_status"] == "unresolved"
     finally:
         store.close()
+
+
+def test_priority_refresh_block_filter_reads_only_reviewed_requested_blocks(tmp_path):
+    candidate9 = ROOT / "registers/sofar_g3_aux_122_candidate9.toml"
+    catalogue = load_diagnostic_catalogue(candidate9)
+
+    class FilterTransport(FakeControlTransport):
+        def read_holding_registers(self, address, count):
+            if address == 0x1187 and count == 10:
+                self.calls.append((address, count))
+                return [0, 0, 0, 100, 0, 200, 0, 0, 0, 0]
+            return super().read_holding_registers(address, count)
+
+    transport = FilterTransport()
+    store = Store(tmp_path / "block-filter.sqlite")
+    try:
+        now = 100.0
+        job = DiagnosticsJob(
+            catalogue,
+            plan_names=("fault_status", "bms", "energy_storage_mode",
+                        "passive_configuration", "passive_scheduling"),
+            mask_revalidate_s=600.0)
+        job.request_priority_refresh(
+            ("passive_scheduling",), generation=7,
+            block_names={"passive_scheduling": ("passive_scheduling_block",)})
+        for _ in range(20):
+            job.clock = lambda current=now: current
+            job.step(DEVICE, transport, store,
+                     next_deadline=now + 10.0)
+            now += 0.05
+        assert job.priority_pending_names() == []
+        assert (0x1187, 10) in transport.calls
+        assert (0x118D, 2) not in transport.calls
+        assert (0x118F, 2) not in transport.calls
+        job.clear_priority_refresh()
+        assert job.priority_blocks == {}
+    finally:
+        store.close()

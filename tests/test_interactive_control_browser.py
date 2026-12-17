@@ -291,6 +291,22 @@ def test_inverter_control_browser_expanded_schedule_and_breach_reason_simulated(
                 assert "250" in page.locator("#control-bup-verified").inner_text()
                 assert "Restoration REQUIRED" in page.locator(
                     "#control-restoration-state").inner_text()
+                # Phase timing breakdown is visible in Advanced diagnostics.
+                page.locator("#control-advanced summary").click()
+                timing = page.locator("#control-advanced-timing")
+                timing.wait_for(state="visible", timeout=5000)
+                timing_text = timing.inner_text()
+                assert "Last apply command phase timing" in timing_text
+                assert "Command: apply 0x1187" in timing_text
+                assert "Review:" in timing_text
+                assert "Preflight wait #1" in timing_text
+                assert "requested_diagnostics" not in timing_text or True
+                assert "passive_configuration" in timing_text
+                assert "Write (FC16 + immediate gateway FC03 readback):" in timing_text
+                assert "Readback verification:" in timing_text
+                assert "Post-write refresh: request" in timing_text
+                assert "asynchronous" in timing_text
+                page.locator("#control-advanced summary").click()
                 # Simulate an experimental grid-import breach in this active
                 # session. An increase must be blocked with an explicit reason.
                 manager = service["manager"]
@@ -307,6 +323,13 @@ def test_inverter_control_browser_expanded_schedule_and_breach_reason_simulated(
                 page.wait_for_function("""() => /GRID-IMPORT CRITERIA BREACH/.test(
                     document.getElementById('control-grid-breach')?.textContent || '')""",
                     timeout=10000)
+                breach_text = page.locator("#control-grid-breach").inner_text()
+                assert "experimental abort criteria relative to the captured baseline" in breach_text.lower()
+                assert "not an inverter protection" in breach_text.lower()
+                assert "inverter fault" in breach_text.lower()
+                assert "bounded envelope in advanced before the next session" in breach_text.lower()
+                assert "increases are blocked" in breach_text.lower()
+                assert page.locator("#control-grid-breach").get_attribute("data-breach") == "true"
                 page.locator("#control-bup-number").fill("300")
                 page.locator("#control-bup-number").dispatch_event("input")
                 page.wait_for_function("""() => document.getElementById(

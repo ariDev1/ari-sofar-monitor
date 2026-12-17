@@ -589,3 +589,36 @@ def test_optional_scheduler_refreshes_ahead_of_freshness_deadline():
     assert scheduler.control_refresh_due(5.0) is False
     clock[0] = 102.0
     assert scheduler.control_refresh_due(5.0) is True
+
+
+def test_priority_refresh_diagnostic_blocks_are_scoped_and_pruned():
+    control = AcquisitionControl("dev")
+    requested = control.request_priority_refresh(
+        force_optional=("state",),
+        diagnostics_plans=("passive_configuration", "passive_scheduling"),
+        diagnostic_blocks={
+            "passive_configuration": ["passive_timeout_group"],
+            "passive_scheduling": ["passive_scheduling_block"],
+            "not_a_plan": ["ignored"],
+        },
+        reason="preflight:apply")
+    assert requested["pending"] is True
+    assert requested["diagnostic_blocks"] == {
+        "passive_configuration": ["passive_timeout_group"],
+        "passive_scheduling": ["passive_scheduling_block"],
+    }
+    snapshot = control.priority_refresh_snapshot()
+    snapshot["diagnostic_blocks"]["passive_scheduling"].append("mutated")
+    assert control.priority_refresh_snapshot()["diagnostic_blocks"] == {
+        "passive_configuration": ["passive_timeout_group"],
+        "passive_scheduling": ["passive_scheduling_block"],
+    }
+    updated = control.update_priority_refresh(
+        completed_optional=("state",),
+        remaining_diagnostics=("passive_scheduling",))
+    assert updated["pending"] is True
+    assert updated["diagnostic_blocks"] == {
+        "passive_scheduling": ["passive_scheduling_block"]}
+    cleared = control.clear_priority_refresh(updated["generation"])
+    assert cleared["pending"] is False
+    assert cleared["diagnostic_blocks"] == {}

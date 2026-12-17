@@ -17,6 +17,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import time
+from typing import Mapping
 import uuid
 
 from .acquisition import _serialized_channel
@@ -672,6 +673,7 @@ class DiagnosticsJob:
         self.priority_generation = None
         self.priority_plans = ()
         self.priority_pending = []
+        self.priority_blocks = {}
         self.control_hold_plans = ()
         self.plan_last_completed = {plan.name: 0.0 for plan in self.plans}
         self.plan_latencies = {plan.name: deque(maxlen=LATENCY_HISTORY)
@@ -680,8 +682,15 @@ class DiagnosticsJob:
         self.direct_mode_last_completed = 0.0
         self.direct_mode_latencies = deque(maxlen=LATENCY_HISTORY)
 
-    def request_priority_refresh(self, plan_names, generation=None):
-        """Prioritize reviewed diagnostics plans after a physical write."""
+    def request_priority_refresh(self, plan_names, generation=None,
+                                block_names=None):
+        """Prioritize reviewed diagnostics plans after a physical request.
+
+        ``block_names`` optionally restricts a selected plan to the named
+        reviewed blocks, for example only ``passive_scheduling_block`` when a
+        preflight needs 0x1187/10 plus 0x1184/2. Requests are still limited to
+        the fixed reviewed plan/block allowlist; no address is introduced.
+        """
         names = tuple(name for name in plan_names or ()
                       if name in self.plan_by_name)
         if generation is not None and self.priority_generation == generation:
@@ -689,6 +698,26 @@ class DiagnosticsJob:
         self.priority_generation = generation
         self.priority_plans = names
         self.priority_pending = list(names)
+        selected_blocks = {}
+        if isinstance(block_names, Mapping):
+            for name in names:
+                raw = block_names.get(name)
+                if raw is None:
+                    continue
+                requested = ((raw,) if isinstance(raw, str) else
+                             tuple(raw) if isinstance(raw, (list, tuple))
+                             else ())
+                available = {block.name for block in
+                             self.plan_by_name[name].blocks}
+                allowed = []
+                for block_name in requested:
+                    if (isinstance(block_name, str) and
+                            block_name in available and
+                            block_name not in allowed):
+                        allowed.append(block_name)
+                if allowed:
+                    selected_blocks[name] = tuple(allowed)
+        self.priority_blocks = selected_blocks
         for name in names:
             self.next_due[name] = 0.0
         return list(self.priority_pending)
@@ -700,6 +729,7 @@ class DiagnosticsJob:
         """Return to normal adaptive scheduling after an on-demand request."""
         self.priority_pending = []
         self.priority_plans = ()
+        self.priority_blocks = {}
 
     def set_control_hold(self, plan_names):
         """Keep reviewed plans non-deferred during a bounded control hold."""
@@ -843,8 +873,14 @@ class DiagnosticsJob:
             self.catalogue.id, self.catalogue.version,
             DIAGNOSTIC_DECODER_VERSION,
             compatibility_status="documented_unverified", status="in_progress")
+        blocks = plan.blocks
+        if plan.name in self.priority_pending and plan.name in self.priority_blocks:
+            allowed = set(self.priority_blocks[plan.name])
+            filtered = [block for block in blocks if block.name in allowed]
+            if filtered:
+                blocks = tuple(filtered)
         self.queue = []
-        for block in plan.blocks:
+        for block in blocks:
             self.queue.append(block)
         self.index = 0
         self.plan_failed = False
@@ -979,6 +1015,16 @@ class DiagnosticsJob:
               self.plan.name not in self.control_hold_plans):
             # A control observation hold preempts unrelated optional plans.
             self._finish(store, "interrupted")
+        if (self.snapshot_id is not None and self.plan is not None and
+                self.plan.name in self.priority_pending and
+                self.plan.name in self.priority_blocks):
+            allowed = set(self.priority_blocks[self.plan.name])
+            expected = tuple(block.name for block in self.plan.blocks
+                             if block.name in allowed)
+            if tuple(block.name for block in self.queue) != expected:
+                # A newer priority request narrowed the block subset; restart
+                # the plan so stale unfiltered blocks are never requested.
+                self._finish(store, "interrupted")
         if self.snapshot_id is None:
             plan = self._next_plan(now)
             if plan is None:

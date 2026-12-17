@@ -104,6 +104,32 @@ CONTROL_ACQUISITION_DIAGNOSTICS = (
     "passive_configuration", "passive_scheduling", "battery_limits")
 POST_WRITE_REFRESH_OPTIONAL = CONTROL_ACQUISITION_OPTIONAL
 POST_WRITE_REFRESH_DIAGNOSTICS = CONTROL_ACQUISITION_DIAGNOSTICS
+# Command-specific minimal preflight diagnostics. Each entry is restricted to
+# already-reviewed plans/blocks; no register or write scope is expanded.
+# Schedule preflight needs fresh electrical/fault/BMS protection evidence plus
+# the Passive timeout/action and 0x1187/6 readback (passive_configuration).
+# Mode preflight additionally needs fresh 0x1110 plus stored Passive schedule
+# fields; passive_scheduling_block (0x1187/10) already carries Gdes/Blo/Bup and
+# the preserved read-only 0x118D/0x118F fields, so duplicate blocks are omitted.
+COMMAND_PREFLIGHT_ACQUISITION = {
+    PASSIVE_SCHEDULE_REGISTER_ADDRESS: {
+        "diagnostics_plans": ("fault_status", "bms", "passive_configuration"),
+        "diagnostic_blocks": {},
+    },
+    OPERATING_MODE_REGISTER_ADDRESS: {
+        "diagnostics_plans": (
+            "fault_status", "bms", "energy_storage_mode",
+            "passive_configuration", "passive_scheduling"),
+        "diagnostic_blocks": {
+            "passive_configuration": ("passive_timeout_group",),
+            "passive_scheduling": ("passive_scheduling_block",),
+        },
+    },
+    COMMAND_REGISTER_ADDRESS: {
+        "diagnostics_plans": ("fault_status", "bms", "energy_storage_mode"),
+        "diagnostic_blocks": {},
+    },
+}
 REVIEWED_BUP_MAX_CHARGE_W = 400
 # Reviewed manual Passive schedule envelope for ARI delta-capacitor/LOAD
 # charging experiments. Gdes: + import / - export; Blo: + charge / - discharge;
@@ -1090,6 +1116,13 @@ def _evaluate_research_grid_import(session: Mapping[str, Any],
         },
         "breach": bool(breaches),
         "breaches": breaches,
+        "explanation": (
+            "These are experimental abort criteria relative to the captured "
+            "baseline, not an inverter protection or inverter fault. If the "
+            "experiment intentionally imports from the grid, the operator can "
+            "adjust them within the bounded envelope in Advanced before the "
+            "next session."),
+        "not_an_inverter_protection": True,
         "criteria": {
             "total_margin_w": total_margin,
             "phase_margin_w": phase_margin,
@@ -3523,6 +3556,7 @@ class InteractiveControlManager:
         return review
 
     def review(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        review_started = time.perf_counter()
         with self._command_lock:
             error = None
             with self._lock:
@@ -3542,6 +3576,12 @@ class InteractiveControlManager:
             review = self._command_review(
                 device, session, restrictions,
                 physical_authorization=physical_authorization)
+            review["timing"] = {
+                "review_s": round(time.perf_counter() - review_started, 3),
+                "completed_at": iso_now(),
+                "scope": ("persisted evidence read, readiness/restriction "
+                          "evaluation and command review; no transport I/O"),
+            }
             with self._lock:
                 session["last_review"] = review
             self._record_event(session, "interactive_control_command_reviewed", {
@@ -3699,29 +3739,66 @@ class InteractiveControlManager:
         return control
 
     def _request_control_acquisition(self, control, *, reason: str,
-                                     wait_s: float | None = None):
-        """Actively acquire all control-required telemetry via the worker."""
+                                     wait_s: float | None = None,
+                                     diagnostics_plans: Sequence[str] | None = None,
+                                     diagnostic_blocks: Mapping[str, Sequence[str]] | None = None,
+                                     force_optional: Sequence[str] | None = None):
+        """Actively acquire control-required telemetry via the worker.
+
+        ``diagnostics_plans``/``diagnostic_blocks`` allow command-specific
+        preflight scope while preserving the single-owner priority-refresh
+        protocol and all freshness/protection checks.
+        """
         wait = self.physical_refresh_wait_s if wait_s is None else max(
             0.0, min(float(wait_s), MAX_RECOVERY_WAIT_S))
+        plans = tuple(CONTROL_ACQUISITION_DIAGNOSTICS
+                      if diagnostics_plans is None else diagnostics_plans)
+        optional = tuple(CONTROL_ACQUISITION_OPTIONAL
+                         if force_optional is None else force_optional)
+        blocks = {str(plan): list(names)
+                  for plan, names in (diagnostic_blocks or {}).items()
+                  if isinstance(plan, str) and names}
         result = {
             "requested": False,
             "reason": reason,
             "completed": False,
             "timed_out": False,
-            "requested_optional": list(CONTROL_ACQUISITION_OPTIONAL),
-            "requested_diagnostics": list(CONTROL_ACQUISITION_DIAGNOSTICS),
+            "requested_optional": list(optional),
+            "requested_diagnostics": list(plans),
+            "requested_diagnostic_blocks": blocks,
             "waited_s": 0.0,
             "pending_optional": [],
             "pending_diagnostics": [],
+            "pending_diagnostic_blocks": {},
             "note": "No active monitor acquisition control; refresh not requested",
         }
         if control is None or not hasattr(control, "request_priority_refresh"):
             return result
+        # A previous asynchronous post-write refresh must never inflate or
+        # delay the next command preflight's narrower diagnostic request.
+        if reason.startswith("preflight:") and hasattr(
+                control, "priority_refresh_snapshot") and hasattr(
+                control, "clear_priority_refresh"):
+            try:
+                existing = control.priority_refresh_snapshot()
+                if existing.get("pending") and existing.get("reason") == "post_write":
+                    control.clear_priority_refresh(existing.get("generation"))
+            except Exception:
+                pass
         started = time.monotonic()
-        req = control.request_priority_refresh(
-            force_optional=CONTROL_ACQUISITION_OPTIONAL,
-            diagnostics_plans=CONTROL_ACQUISITION_DIAGNOSTICS,
-            reason=reason)
+        request_kwargs = {
+            "force_optional": optional,
+            "diagnostics_plans": plans,
+            "reason": reason,
+        }
+        if blocks:
+            request_kwargs["diagnostic_blocks"] = blocks
+        try:
+            req = control.request_priority_refresh(**request_kwargs)
+        except TypeError:
+            # Backward compatibility with minimal acquisition-control doubles.
+            request_kwargs.pop("diagnostic_blocks", None)
+            req = control.request_priority_refresh(**request_kwargs)
         generation = req.get("generation")
         if hasattr(control, "wait_for_priority_refresh"):
             current = control.wait_for_priority_refresh(generation, wait)
@@ -3744,11 +3821,13 @@ class InteractiveControlManager:
             "generation": generation,
             "completed": not pending,
             "timed_out": pending,
-            "requested_optional": list(CONTROL_ACQUISITION_OPTIONAL),
-            "requested_diagnostics": list(CONTROL_ACQUISITION_DIAGNOSTICS),
+            "requested_optional": list(optional),
+            "requested_diagnostics": list(plans),
+            "requested_diagnostic_blocks": blocks,
             "waited_s": round(waited, 3),
             "pending_optional": list(current.get("remaining_optional") or []),
             "pending_diagnostics": list(current.get("remaining_diagnostics") or []),
+            "pending_diagnostic_blocks": current.get("diagnostic_blocks") or {},
             "requested_at": req.get("requested_at"),
             "completed_at": current.get("completed_at"),
             "note": ("Fresh acquisition via existing single-owner worker was "
@@ -3784,6 +3863,7 @@ class InteractiveControlManager:
         }
         if control is None or not hasattr(control, "request_priority_refresh"):
             return result
+        started = time.monotonic()
         req = control.request_priority_refresh(
             force_optional=CONTROL_ACQUISITION_OPTIONAL,
             diagnostics_plans=CONTROL_ACQUISITION_DIAGNOSTICS,
@@ -3799,7 +3879,7 @@ class InteractiveControlManager:
             "timed_out": False,
             "requested_optional": list(CONTROL_ACQUISITION_OPTIONAL),
             "requested_diagnostics": list(CONTROL_ACQUISITION_DIAGNOSTICS),
-            "waited_s": 0.0,
+            "waited_s": round(time.monotonic() - started, 3),
             "pending_optional": list(current.get("remaining_optional") or []),
             "pending_diagnostics": list(current.get("remaining_diagnostics") or []),
             "requested_at": req.get("requested_at"),
@@ -3810,16 +3890,17 @@ class InteractiveControlManager:
         }
 
     def _wait_for_post_write_cycle(self, device, previous_cycle_id):
-        wait_s = self.physical_post_write_wait_s
-        if wait_s <= 0:
-            return _live_payload(self.runtime, device), False
-        deadline = time.monotonic() + wait_s
-        while time.monotonic() < deadline:
-            live = _live_payload(self.runtime, device)
-            if live.get("cycle_id") and live.get("cycle_id") != previous_cycle_id:
-                return live, True
-            time.sleep(0.1)
-        return _live_payload(self.runtime, device), False
+        """Return immediately after verified readback; never block on telemetry.
+
+        The post-write refresh is prioritized asynchronously through the
+        single-owner worker. The apply/restore response reports the immediate
+        persisted snapshot and whether a new cycle was already visible without
+        waiting for acquisition to finish.
+        """
+        live = _live_payload(self.runtime, device)
+        new_cycle = bool(live.get("cycle_id") and
+                         live.get("cycle_id") != previous_cycle_id)
+        return live, new_cycle
 
     @staticmethod
     def _electrical_snapshot(live: Mapping[str, Any]) -> dict[str, Any]:
@@ -3891,6 +3972,41 @@ class InteractiveControlManager:
         action: str, changes: Mapping[str, Any], review=None,
         register_address: int | None = None,
         recovery_wait_s: float = 0.0,
+        review_timing_s: float | None = None,
+        request_preparation_s: float = 0.0,
+    ) -> dict[str, Any]:
+        started = time.perf_counter()
+        timing: dict[str, Any] = {
+            "contract": "physical_command_timing_v1",
+            "action": action,
+            "review_s": (None if review_timing_s is None
+                         else round(float(review_timing_s), 3)),
+            "request_preparation_s": round(
+                max(0.0, float(request_preparation_s or 0.0)), 3),
+            "preflight_waits": [],
+            "preflight_s": 0.0,
+            "pre_write_readback_s": 0.0,
+            "write_s": 0.0,
+            "readback_s": 0.0,
+            "post_write_refresh_s": 0.0,
+            "post_write_cycle_wait_s": 0.0,
+        }
+        outcome = self._execute_physical_command_body(
+            device, session, authorization, proposed_value=proposed_value,
+            action=action, changes=changes, review=review,
+            register_address=register_address,
+            recovery_wait_s=recovery_wait_s, timing=timing)
+        timing["total_s"] = round(time.perf_counter() - started, 3)
+        outcome = dict(outcome)
+        outcome["timing"] = timing
+        return outcome
+
+    def _execute_physical_command_body(
+        self, device, session, authorization, *, proposed_value,
+        action: str, changes: Mapping[str, Any], review=None,
+        register_address: int | None = None,
+        recovery_wait_s: float = 0.0,
+        timing: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         requested_at = iso_now()
         if register_address is not None:
@@ -3916,6 +4032,13 @@ class InteractiveControlManager:
             PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
         }[register]
         outcome_category = apply_category if action == "apply" else "configuration_restoration"
+        if timing is not None:
+            timing.update({
+                "command_type": command_type,
+                "register_hex": register_hex,
+                "register_width": width,
+                "command_category": apply_category,
+            })
         with self._lock:
             current_verified = dict(
                 session.get("current_verified") or session["original"])
@@ -4088,16 +4211,22 @@ class InteractiveControlManager:
         recovery_wait_requested = max(0.0, min(float(recovery_wait_s or 0.0),
                                                MAX_RECOVERY_WAIT_S))
         wait_started = time.monotonic()
+        preflight_started = time.perf_counter()
         attempts = 0
         initial_blocker_codes = None
         preflight = None
         frame = None
         acquisition_control = self._active_acquisition_control(device.id)
         last_control_acquisition = None
+        preflight_spec = COMMAND_PREFLIGHT_ACQUISITION.get(
+            register, {"diagnostics_plans": CONTROL_ACQUISITION_DIAGNOSTICS,
+                       "diagnostic_blocks": {}})
+        preflight_plans = tuple(preflight_spec.get("diagnostics_plans") or ())
+        preflight_blocks = dict(preflight_spec.get("diagnostic_blocks") or {})
         while True:
-            # Actively request fresh control telemetry through the existing
-            # single-owner worker before every preflight evaluation.  Never
-            # merely poll the database while an adaptive scheduler defers.
+            # Actively request fresh command-required telemetry through the
+            # existing single-owner worker before every preflight evaluation.
+            # Never merely poll the database while an adaptive scheduler defers.
             remaining_budget = recovery_wait_requested - (
                 time.monotonic() - wait_started)
             if attempts > 0 and recovery_wait_requested > 0 and \
@@ -4107,19 +4236,45 @@ class InteractiveControlManager:
                                 max(0.0, remaining_budget))
                             if recovery_wait_requested > 0 else
                             self.physical_refresh_wait_s)
+            refresh_started = time.perf_counter()
             last_control_acquisition = self._request_control_acquisition(
                 acquisition_control, reason=f"preflight:{action}",
-                wait_s=refresh_wait)
+                wait_s=refresh_wait, diagnostics_plans=preflight_plans,
+                diagnostic_blocks=preflight_blocks)
+            refresh_elapsed = time.perf_counter() - refresh_started
+            evaluation_started = time.perf_counter()
             preflight, frame = self._physical_preflight(
                 device, session, authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
                 current_value=current_value,
                 current_mode=current_verified.get("energy_storage_mode"),
                 action=action, register_address=register)
+            evaluation_elapsed = time.perf_counter() - evaluation_started
             attempts += 1
+            blocker_codes = [item.get("code") for item in preflight.get("blockers") or []]
+            if timing is not None:
+                timing["preflight_waits"].append({
+                    "attempt": attempts,
+                    "check": f"preflight_acquisition:{action}",
+                    "acquisition_reason": f"preflight:{action}",
+                    "requested_diagnostics": list(
+                        last_control_acquisition.get("requested_diagnostics") or []),
+                    "requested_diagnostic_blocks": dict(
+                        last_control_acquisition.get(
+                            "requested_diagnostic_blocks") or {}),
+                    "requested_optional": list(
+                        last_control_acquisition.get("requested_optional") or []),
+                    "waited_s": round(refresh_elapsed, 3),
+                    "acquisition_reported_waited_s": (
+                        last_control_acquisition.get("waited_s")),
+                    "completed": bool(last_control_acquisition.get("completed")),
+                    "timed_out": bool(last_control_acquisition.get("timed_out")),
+                    "preflight_evaluation_s": round(evaluation_elapsed, 3),
+                    "ready": bool(preflight.get("ready")),
+                    "blocker_codes": blocker_codes,
+                })
             if preflight.get("ready"):
                 break
-            blocker_codes = [item.get("code") for item in preflight.get("blockers") or []]
             if initial_blocker_codes is None:
                 initial_blocker_codes = blocker_codes
             if recovery_wait_requested <= 0 or not blocker_codes or \
@@ -4134,6 +4289,9 @@ class InteractiveControlManager:
                 time.sleep(min(max(0.01, self.physical_recovery_poll_s), remaining))
             else:
                 time.sleep(min(0.05, remaining))
+        if timing is not None:
+            timing["preflight_s"] = round(
+                time.perf_counter() - preflight_started, 3)
         recovery_wait_info = {
             "requested_s": recovery_wait_requested,
             "waited_s": round(max(0.0, time.monotonic() - wait_started), 3),
@@ -4154,20 +4312,31 @@ class InteractiveControlManager:
                 blockers=preflight["blockers"], preflight=preflight,
                 extra={"recovery_wait": recovery_wait_info})
 
+        client_setup_started = time.perf_counter()
         try:
             client = self._physical_client_for(device, authorization)
         except (PhysicalCommandError, OSError, ValueError) as exc:
+            if timing is not None:
+                timing["client_setup_s"] = round(
+                    time.perf_counter() - client_setup_started, 3)
             return refused(
                 "REFUSED_GATEWAY_CLIENT_UNAVAILABLE",
                 "physical_command_client_unavailable", str(exc),
                 blockers=[{"code": "physical_command_client_unavailable",
                            "detail": str(exc)}], preflight=preflight,
                 extra={"recovery_wait": recovery_wait_info})
+        if timing is not None:
+            timing["client_setup_s"] = round(
+                time.perf_counter() - client_setup_started, 3)
 
         # Pause/drain monitoring before the fresh pre-write readback and keep
         # the single serial owner quiet until write+readback finishes. This
         # avoids gateway_busy races and preserves exact channel ownership.
+        gate_pause_started = time.perf_counter()
         control, should_resume, gate_note = self._acquire_acquisition_gate(device.id)
+        if timing is not None:
+            timing["gate_pause_s"] = round(
+                time.perf_counter() - gate_pause_started, 3)
         gate_released = False
 
         def release_gate():
@@ -4178,9 +4347,13 @@ class InteractiveControlManager:
 
         try:
             # Fresh live readback immediately before transmission. No write yet.
+            pre_readback_started = time.perf_counter()
             try:
                 pre_readback = self._readback_with_scope(client, register, width)
             except (PhysicalCommandTransportError, PhysicalCommandError) as exc:
+                if timing is not None:
+                    timing["pre_write_readback_s"] = round(
+                        time.perf_counter() - pre_readback_started, 3)
                 release_gate()
                 return refused(
                     "REFUSED_PREWRITE_READBACK_FAILED",
@@ -4190,6 +4363,12 @@ class InteractiveControlManager:
                                "detail": str(exc)}], preflight=preflight,
                     extra={"readback_error_category": getattr(exc, "category", None),
                            "recovery_wait": recovery_wait_info})
+            if timing is not None:
+                timing["pre_write_readback_s"] = round(
+                    time.perf_counter() - pre_readback_started, 3)
+                timing["pre_write_readback_raw_words"] = (
+                    list(pre_readback.get("raw_words") or [])
+                    if isinstance(pre_readback, Mapping) else [])
         except BaseException:
             release_gate()
             raise
@@ -4348,6 +4527,7 @@ class InteractiveControlManager:
             physical_state["command_count"] = count + 1
         envelope = None
         error = None
+        write_started = time.perf_counter()
         try:
             try:
                 if hasattr(client, "write_words"):
@@ -4368,6 +4548,11 @@ class InteractiveControlManager:
                     physical_transmission=False, outcome_unknown=False,
                     write_acknowledged=False)
         finally:
+            if timing is not None:
+                timing["write_s"] = round(time.perf_counter() - write_started, 3)
+                if isinstance(envelope, Mapping) and isinstance(
+                        envelope.get("timing"), Mapping):
+                    timing["gateway_timing"] = dict(envelope.get("timing"))
             release_gate()
 
         if error is not None:
@@ -4428,7 +4613,19 @@ class InteractiveControlManager:
             })
             return outcome
 
+        post_refresh_started = time.perf_counter()
         telemetry_refresh = self._request_post_write_telemetry_refresh(control)
+        if timing is not None:
+            timing["post_write_refresh_s"] = round(
+                time.perf_counter() - post_refresh_started, 3)
+            timing["post_write_refresh_requested"] = bool(
+                telemetry_refresh.get("requested"))
+            timing["post_write_refresh_pending"] = bool(
+                telemetry_refresh.get("requested") and
+                not telemetry_refresh.get("completed"))
+            timing["post_write_refresh_pending_diagnostics"] = list(
+                telemetry_refresh.get("pending_diagnostics") or [])
+        readback_verify_started = time.perf_counter()
         readback_words = envelope.get("readback_raw_words")
         readback_valid = (isinstance(readback_words, list) and
                           len(readback_words) == width and
@@ -4450,9 +4647,22 @@ class InteractiveControlManager:
             readback_match = bool(envelope.get("readback_match")) and \
                 readback_words == desired_words and readback_scalar == proposed_value
             readback_value = readback_scalar
+        if timing is not None:
+            timing["readback_s"] = round(
+                time.perf_counter() - readback_verify_started, 3)
+            timing["readback_verification_s"] = timing["readback_s"]
+            timing["readback_timing_note"] = (
+                "The gateway executes FC16 write and immediate FC03 readback "
+                "atomically in the write HTTP call; write_s includes that "
+                "combined gateway call and readback_s is local response "
+                "decode/verification.")
         # Resume polling only after the acquisition gate has been released.
+        cycle_wait_started = time.perf_counter()
         live_after, new_cycle_observed = self._wait_for_post_write_cycle(
             device, live_before.get("cycle_id"))
+        if timing is not None:
+            timing["post_write_cycle_wait_s"] = round(
+                time.perf_counter() - cycle_wait_started, 3)
         electrical_after = self._electrical_snapshot(live_after)
         readback = {
             "register_address": register,
@@ -4622,6 +4832,7 @@ class InteractiveControlManager:
             store.close()
 
     def apply(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        apply_started = time.perf_counter()
         with self._command_lock:
             error = None
             with self._lock:
@@ -4632,13 +4843,10 @@ class InteractiveControlManager:
             if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
                         "error_message": str(error), "state": self.state(device_id)}
-            # If a valid physical authorization exists, acquire fresh control
-            # telemetry before evaluating any readiness/preflight state.
+            # Fresh command-specific telemetry is acquired inside the physical
+            # command preflight loop. Do not issue a redundant full-plan
+            # refresh here before evaluating readiness/review state.
             _auth_probe, _ = self._physical_authorization_for(device)
-            if _auth_probe is not None:
-                self._refresh_control_acquisition_for_device(
-                    device, reason="command_request",
-                    wait_s=self.physical_refresh_wait_s)
             evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
             readiness = _build_readiness(self.runtime, device, evidence=evidence)
             restrictions = _filter_restrictions_for_authorization(
@@ -4649,11 +4857,26 @@ class InteractiveControlManager:
                 restrictions, session, records, ac_records)
             with self._lock:
                 review = session.get("last_review")
+            review_timing_s = None
+            if isinstance(review, Mapping) and isinstance(
+                    review.get("timing"), Mapping):
+                raw_review_s = review["timing"].get("review_s")
+                if isinstance(raw_review_s, (int, float)) and not isinstance(
+                        raw_review_s, bool):
+                    review_timing_s = float(raw_review_s)
             if review is None or review.get("status") == "no_changes":
+                fallback_review_started = time.perf_counter()
                 fallback_authorization, _ = self._physical_authorization_for(device)
                 review = self._command_review(
                     device, session, restrictions,
                     physical_authorization=fallback_authorization)
+                review_timing_s = time.perf_counter() - fallback_review_started
+                review["timing"] = {
+                    "review_s": round(review_timing_s, 3),
+                    "completed_at": iso_now(),
+                    "scope": ("fallback review generated inside apply from "
+                              "persisted evidence; no transport I/O"),
+                }
                 with self._lock:
                     session["last_review"] = review
             applicable_codes = list(review.get("applicable_blocker_codes") or [])
@@ -4746,12 +4969,16 @@ class InteractiveControlManager:
                             recovery_wait = float(body.get("recovery_wait_s"))
                         except (TypeError, ValueError):
                             recovery_wait = self.physical_apply_recovery_wait_s
+                    execute_started = time.perf_counter()
                     outcome = self._execute_physical_command(
                         device, session, authorization,
                         proposed_value=proposed_payload,
                         action="apply", changes=changes, review=review,
                         register_address=register,
-                        recovery_wait_s=recovery_wait)
+                        recovery_wait_s=recovery_wait,
+                        review_timing_s=review_timing_s,
+                        request_preparation_s=(
+                            execute_started - apply_started))
                 with self._lock:
                     session["last_apply"] = outcome
                 self._record_event(session, "interactive_control_apply_requested", {
@@ -4868,6 +5095,7 @@ class InteractiveControlManager:
         return {**outcome, "state": self.state(device_id)}
 
     def restore(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        restore_started = time.perf_counter()
         with self._command_lock:
             error = None
             with self._lock:
@@ -4878,13 +5106,9 @@ class InteractiveControlManager:
             if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
                         "error_message": str(error), "state": self.state(device_id)}
-            # If a valid physical authorization exists, acquire fresh control
-            # telemetry before evaluating any readiness/preflight state.
+            # Fresh command-specific telemetry is acquired inside each
+            # restoration step preflight; no redundant full-plan refresh here.
             _auth_probe, _ = self._physical_authorization_for(device)
-            if _auth_probe is not None:
-                self._refresh_control_acquisition_for_device(
-                    device, reason="command_request",
-                    wait_s=self.physical_refresh_wait_s)
             evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
             readiness = _build_readiness(self.runtime, device, evidence=evidence)
             restrictions = _filter_restrictions_for_authorization(
@@ -5114,12 +5338,16 @@ class InteractiveControlManager:
                         changes = {parameter: {
                             "original": current_verified.get(parameter),
                             "proposed": proposed_value}}
+                    step_execute_started = time.perf_counter()
                     step_outcome = self._execute_physical_command(
                         device, session, authorization,
                         proposed_value=proposed_value,
                         action="restore", changes=changes, review=None,
                         register_address=register,
-                        recovery_wait_s=recovery_wait_s)
+                        recovery_wait_s=recovery_wait_s,
+                        review_timing_s=None,
+                        request_preparation_s=(
+                            step_execute_started - restore_started))
                     step_outcomes.append({
                         "kind": step["kind"],
                         "register_address": register,
@@ -5140,6 +5368,10 @@ class InteractiveControlManager:
                         "transmission_result": step_outcome.get("transmission_result"),
                         "blockers": step_outcome.get("blockers") or [],
                         "recovery_wait": step_outcome.get("recovery_wait"),
+                        "timing": step_outcome.get("timing"),
+                        "telemetry_refresh": step_outcome.get("telemetry_refresh"),
+                        "new_cycle_observed_after_write": step_outcome.get(
+                            "new_cycle_observed_after_write"),
                     })
                     if step_outcome.get("request_status") != "success":
                         # Stop on the first refused/failed/uncertain step; no blind retry.
@@ -5468,11 +5700,16 @@ class InteractiveControlManager:
                 "read_only": True,
             }
 
+        mode_spec = COMMAND_PREFLIGHT_ACQUISITION[
+            OPERATING_MODE_REGISTER_ADDRESS]
+
         def evaluate_once(kind: str, *, action: str, original: int,
                           proposed: int, current_value: int) -> dict[str, Any]:
             started = time.monotonic()
             acquisition = self._request_control_acquisition(
-                control, reason=f"verify:{kind}", wait_s=wait_s)
+                control, reason=f"verify:{kind}", wait_s=wait_s,
+                diagnostics_plans=tuple(mode_spec["diagnostics_plans"]),
+                diagnostic_blocks=dict(mode_spec["diagnostic_blocks"]))
             frame = self._fresh_frame_for_physical(device)
             evidence = read_persisted_control_evidence(
                 self.runtime.queries.path, device.id)

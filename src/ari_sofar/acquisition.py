@@ -724,11 +724,13 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     if diagnostics_job is not None:
                         diagnostics_job.request_priority_refresh(
                             priority.get("diagnostics_plans") or (),
-                            generation=priority.get("generation"))
+                            generation=priority.get("generation"),
+                            block_names=priority.get("diagnostic_blocks") or None)
                     else:
                         control.update_priority_refresh(
                             completed_optional=completed_optional,
-                            remaining_diagnostics=[])
+                            remaining_diagnostics=[],
+                            generation=priority.get("generation"))
                 if (hold_active and electrical_ok and active and
                         diagnostics_job is not None and
                         hasattr(diagnostics_job, "step_control_mode")):
@@ -749,6 +751,40 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                             cycle_elapsed=time.monotonic() - cycle_started,
                             next_deadline=next_deadline,
                             metadata_reserve=metadata_reserve)
+                        # An explicit on-demand priority request drains its
+                        # bounded reviewed plan/block subset in this cycle
+                        # instead of spending one electrical cycle per block.
+                        # Periodic/adaptive diagnostics still execute at most
+                        # one reviewed request per cycle; each drained request
+                        # still goes through the same serialized transport and
+                        # mask/allowlist checks, and a newer priority generation
+                        # or pause stops the drain immediately.
+                        if priority_active and control is not None:
+                            priority_generation = priority.get("generation")
+                            drained = 0
+                            while drained < 24:
+                                current_priority = (
+                                    control.priority_refresh_snapshot()
+                                    if hasattr(control,
+                                               "priority_refresh_snapshot")
+                                    else {})
+                                if (not current_priority.get("pending") or
+                                        current_priority.get("generation") !=
+                                        priority_generation or
+                                        not control.requested):
+                                    break
+                                if not (hasattr(
+                                        diagnostics_job,
+                                        "priority_pending_names") and
+                                        diagnostics_job.priority_pending_names()):
+                                    break
+                                diagnostics_job.step(
+                                    device, transport, store,
+                                    cycle_elapsed=(
+                                        time.monotonic() - cycle_started),
+                                    next_deadline=next_deadline,
+                                    metadata_reserve=metadata_reserve)
+                                drained += 1
                     except AcquisitionPaused:
                         pass
                     except Exception as exc:
@@ -764,7 +800,8 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                             completed_optional=completed_optional,
                             remaining_diagnostics=(
                                 diagnostics_job.priority_pending_names()
-                                if ancillary_ok and active else None))
+                                if ancillary_ok and active else None),
+                            generation=priority.get("generation"))
                     # else already updated above
                 wait = 0.0
                 if transport_lost:

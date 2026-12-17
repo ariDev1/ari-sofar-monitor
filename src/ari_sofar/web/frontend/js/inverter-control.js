@@ -541,11 +541,13 @@ function mountSkeleton() {
   const restrictionsPre = el("pre", {className: "control-pre", id: "control-advanced-restrictions"}, "No restriction data.");
   const reviewPre = el("pre", {className: "control-pre", id: "control-advanced-review"}, "No review data.");
   const sessionPre = el("pre", {className: "control-pre", id: "control-advanced-session"}, "No session data.");
+  const timingPre = el("pre", {className: "control-pre", id: "control-advanced-timing"}, "No command timing data.");
   for (const [title, node] of [
     ["Command-specific readiness & diagnostics", readinessPre],
     ["Exact restrictions", restrictionsPre],
     ["Proposal review, restoration plan & last command details", reviewPre],
     ["Session, authorization & protocol details", sessionPre],
+    ["Apply / mode change phase timing breakdown", timingPre],
   ]) {
     const box = el("section", {className: "control-advanced-box"});
     box.append(el("h4", {}, title), node);
@@ -641,7 +643,7 @@ function mountSkeleton() {
     bupNumber: scheduleRows.bup_w.number, bupApply,
     bupModeHint, bupReadback, restorationState, restoreFinish, gridBreach,
     energyOne, energyTwo, powerPlot, phasePlot,
-    readinessPre, restrictionsPre, reviewPre, sessionPre,
+    readinessPre, restrictionsPre, reviewPre, sessionPre, timingPre,
     paramBody, acBody, criteriaInputs, criteriaSave, baselineRecapture,
     gridEvaluation, eventBody, advanced,
   };
@@ -954,8 +956,16 @@ function renderSettings(payload, manual, session) {
     ? (restoration.required ? "Restore original schedule and mode, verify readback, then end session and remove authorization" : "Verify restoration, end session and remove authorization")
     : "No active session";
   const breach = evaluation.breach;
+  const breachExplanation = evaluation.explanation ||
+    "These are experimental abort criteria relative to the captured baseline, " +
+    "not an inverter protection or inverter fault. If the experiment intentionally " +
+    "imports from the grid, the operator can adjust them within the bounded " +
+    "envelope in Advanced before the next session.";
   sameText(e.gridBreach, breach
-    ? "GRID-IMPORT CRITERIA BREACH — STOP/ABORT: " + (evaluation.breaches || []).map(item => item.detail).join("; ")
+    ? "GRID-IMPORT CRITERIA BREACH — STOP/ABORT — " + breachExplanation +
+      " Current: " + (evaluation.breaches || []).map(item => item.detail).join("; ") +
+      ". Further Gdes/Blo/Bup increases are blocked while this is active; " +
+      "reduce values or restore original configuration."
     : "");
   e.gridBreach.dataset.breach = String(Boolean(breach));
   renderLiveValues(manual);
@@ -1046,6 +1056,45 @@ function renderCharts(payload) {
   drawChart(e.phasePlot, PHASE_SERIES, state.samples, events);
 }
 
+function formatTimingSeconds(value) {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
+  return `${Number(value).toFixed(3)} s`;
+}
+
+function formatCommandTiming(timing) {
+  if (!timing || typeof timing !== "object") return ["No timing data."];
+  const lines = [];
+  const commandLabel = `${timing.action || "command"} ${timing.register_hex || ""} ${timing.command_type || ""}`.trim();
+  lines.push(`Command: ${commandLabel} · total ${formatTimingSeconds(timing.total_s)}`);
+  lines.push(`Review: ${formatTimingSeconds(timing.review_s)} · request preparation: ${formatTimingSeconds(timing.request_preparation_s)} · preflight total: ${formatTimingSeconds(timing.preflight_s)}`);
+  const waits = timing.preflight_waits || [];
+  if (!waits.length) {
+    lines.push("Preflight waits: none recorded.");
+  } else {
+    for (const wait of waits) {
+      const blockers = (wait.blocker_codes || []).join(", ") || "(none)";
+      lines.push(`  Preflight wait #${wait.attempt ?? "?"} (${wait.check || "preflight"}): ` +
+        `waited ${formatTimingSeconds(wait.waited_s)} · evaluation ${formatTimingSeconds(wait.preflight_evaluation_s)} · ` +
+        `ready=${wait.ready} · blockers=${blockers} · ` +
+        `diagnostics=${JSON.stringify(wait.requested_diagnostics || [])} · ` +
+        `blocks=${JSON.stringify(wait.requested_diagnostic_blocks || {})} · ` +
+        `optional=${JSON.stringify(wait.requested_optional || [])}`);
+    }
+  }
+  lines.push(`Pre-write readback: ${formatTimingSeconds(timing.pre_write_readback_s)} · ` +
+    `gate pause: ${formatTimingSeconds(timing.gate_pause_s)} · ` +
+    `Write (FC16 + immediate gateway FC03 readback): ${formatTimingSeconds(timing.write_s)} · ` +
+    `Readback verification: ${formatTimingSeconds(timing.readback_s)}`);
+  lines.push(`Post-write refresh: request ${formatTimingSeconds(timing.post_write_refresh_s)} ` +
+    `(asynchronous; requested=${timing.post_write_refresh_requested}, pending=${timing.post_write_refresh_pending}) · ` +
+    `post-write cycle wait: ${formatTimingSeconds(timing.post_write_cycle_wait_s)}`);
+  if (timing.gateway_timing) {
+    lines.push(`Gateway reported timing: ${JSON.stringify(timing.gateway_timing)}`);
+  }
+  if (timing.readback_timing_note) lines.push(`Timing note: ${timing.readback_timing_note}`);
+  return lines;
+}
+
 function renderAdvanced(payload, manual, session) {
   const e = state.elements;
   const lines = [];
@@ -1100,6 +1149,7 @@ function renderAdvanced(payload, manual, session) {
     if (session.last_review) {
       const review = session.last_review;
       reviewLines.push(`Review: ${review.status} · executed=${review.executable} · commands=${review.command_count}`);
+      if (review.timing) reviewLines.push(`Review timing: ${formatTimingSeconds(review.timing.review_s)} (${review.timing.scope || "persisted evidence only"})`);
       reviewLines.push(`Changes: ${JSON.stringify(review.changes)}`);
       for (const command of review.commands || []) {
         reviewLines.push(`  [${command.width_candidate || "n/a"}] ${command.command_type || "unknown"} ` +
@@ -1129,6 +1179,31 @@ function renderAdvanced(payload, manual, session) {
     reviewLines.push("No active session review.");
   }
   sameText(e.reviewPre, reviewLines.join("\n"));
+
+  const timingLines = [];
+  if (session?.last_review?.timing) {
+    timingLines.push(`Last review: ${formatTimingSeconds(session.last_review.timing.review_s)} · ` +
+      `${session.last_review.timing.scope || "persisted evidence only"}`);
+  } else {
+    timingLines.push("Last review timing: no review recorded in this session.");
+  }
+  if (session?.last_apply?.timing) {
+    timingLines.push("", "Last apply command phase timing:", ...formatCommandTiming(session.last_apply.timing));
+  } else {
+    timingLines.push("", "Last apply timing: no apply recorded in this session.");
+  }
+  const restoreSteps = session?.last_restore?.restoration_steps || [];
+  if (restoreSteps.length) {
+    for (const step of restoreSteps) {
+      if (!step.timing) continue;
+      timingLines.push("", `Restore step ${step.kind} phase timing:`,
+        ...formatCommandTiming(step.timing));
+    }
+  } else if (session?.last_restore?.timing) {
+    timingLines.push("", "Last restore command phase timing:",
+      ...formatCommandTiming(session.last_restore.timing));
+  }
+  sameText(e.timingPre, timingLines.join("\n"));
 
   // Parameter table
   for (const spec of payload.parameters || []) {
@@ -1193,14 +1268,15 @@ function renderAdvanced(payload, manual, session) {
     const observation = evaluation.observation || {};
     const active = Boolean(observation.active);
     sameText(e.gridEvaluation,
-      `Experimental grid-import criteria: ${active ? (evaluation.breach ? "BREACH — STOP/ABORT" : "OK") : "baseline phase — not evaluated (no verified physical change yet)"} · ` +
+      `Experimental grid-import criteria (experimental abort criteria relative to the captured baseline, not an inverter protection or fault): ${active ? (evaluation.breach ? "BREACH — STOP/ABORT" : "OK") : "baseline phase — not evaluated (no verified physical change yet)"} · ` +
       `phase ${observation.phase || "baseline"} (baseline samples ${observation.baseline_sample_count ?? 0}, observation samples ${observation.observation_sample_count ?? 0}) · ` +
       `relative to captured baseline total ${evaluation.baseline_total_import_w ?? "—"} W, phases ${JSON.stringify(evaluation.baseline_phase_import_w || [])} W · ` +
       `limits total ≤ ${thresholds.total_import_w} W, ` +
       `phases ≤ ${JSON.stringify(thresholds.phase_import_w)} W, rolling total ≤ ${thresholds.rolling_total_import_w} W, ` +
       `rolling phases ≤ ${JSON.stringify(thresholds.rolling_phase_import_w)} W, window import ≤ ${thresholds.window_import_energy_wh} Wh · ` +
       `current total ${current.pcc_total_w ?? "—"} W, phases ${JSON.stringify(current.pcc_phase_w || [])} W, window import ${current.window_grid_import_wh} Wh` +
-      (evaluation.breaches?.length ? ` · ${evaluation.breaches.map(item => item.detail).join("; ")}` : ""));
+      (evaluation.breaches?.length ? ` · ${evaluation.breaches.map(item => item.detail).join("; ")}` : "") +
+      (active && evaluation.breach ? ` · ${evaluation.explanation || breachExplanation}` : ""));
     e.gridEvaluation.dataset.breach = String(Boolean(evaluation.breach));
     e.gridEvaluation.dataset.phase = observation.phase || "baseline";
   } else {

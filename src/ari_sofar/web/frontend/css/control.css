@@ -194,7 +194,11 @@
 }
 .control-restore-button:hover:not(:disabled) { border-color: var(--danger); color: var(--text); }
 #control-restoration-state[data-required="true"] { color: var(--warning); font-weight: 700; }
-.control-breach { margin: 0; color: var(--danger); font: 800 .58rem/1.35 var(--mono); }
+.control-breach {
+  margin: 0; padding: 4px 6px; border: 1px solid var(--warning);
+  color: var(--warning); background: var(--warn-soft);
+  font: 700 .56rem/1.35 var(--mono);
+}
 .control-breach:empty { display: none; }
 
 /* Compact live measurements and graphs */

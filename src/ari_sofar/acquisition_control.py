@@ -12,6 +12,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from typing import Mapping
 
 
 class AcquisitionPaused(RuntimeError):
@@ -24,6 +25,34 @@ class AcquisitionControlError(RuntimeError):
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _normalize_diagnostic_blocks(value):
+    """Copy an optional reviewed plan -> block-name restriction mapping."""
+    result = {}
+    if not isinstance(value, Mapping):
+        return result
+    for plan_name, raw_blocks in value.items():
+        if not isinstance(plan_name, str) or not plan_name:
+            continue
+        if isinstance(raw_blocks, str):
+            requested = (raw_blocks,)
+        elif isinstance(raw_blocks, (list, tuple)):
+            requested = tuple(raw_blocks)
+        else:
+            continue
+        blocks = []
+        for block_name in requested:
+            if (isinstance(block_name, str) and block_name and
+                    block_name not in blocks):
+                blocks.append(block_name)
+        if blocks:
+            result[plan_name] = blocks
+    return result
+
+
+def _copy_diagnostic_blocks(value):
+    return {name: list(blocks) for name, blocks in value.items()}
 
 
 class AcquisitionStateStore:
@@ -115,6 +144,7 @@ class AcquisitionControl:
             "requested_monotonic": None,
             "force_optional": [],
             "diagnostics_plans": [],
+            "diagnostic_blocks": {},
             "remaining_optional": [],
             "remaining_diagnostics": [],
             "completed_at": None,
@@ -153,6 +183,8 @@ class AcquisitionControl:
                     **self._priority_refresh,
                     "force_optional": list(self._priority_refresh["force_optional"]),
                     "diagnostics_plans": list(self._priority_refresh["diagnostics_plans"]),
+                    "diagnostic_blocks": _copy_diagnostic_blocks(
+                        self._priority_refresh["diagnostic_blocks"]),
                     "remaining_optional": list(self._priority_refresh["remaining_optional"]),
                     "remaining_diagnostics": list(self._priority_refresh["remaining_diagnostics"]),
                 },
@@ -307,14 +339,17 @@ class AcquisitionControl:
             return bool(self._prune_control_hold_locked()["active"])
 
     def request_priority_refresh(self, *, force_optional=(),
-                                 diagnostics_plans=(), reason="priority"):
+                                 diagnostics_plans=(), reason="priority",
+                                 diagnostic_blocks=None):
         """Request on-demand control acquisition through the existing worker.
 
         The worker executes the requested optional reads and reviewed
         diagnostics plans regardless of adaptive deferral windows.  Physical
         preflight calls this before every readiness evaluation so required
         control telemetry is actively acquired instead of waiting on a
-        scheduler that may be deferring it.
+        scheduler that may be deferring it.  ``diagnostic_blocks`` optionally
+        narrows a requested plan to already-reviewed blocks for tighter
+        command-specific preflight scope.
         """
         with self._condition:
             current = self._priority_refresh
@@ -323,10 +358,25 @@ class AcquisitionControl:
             for name in force_optional or ():
                 if isinstance(name, str) and name and name not in optional:
                     optional.append(name)
-            plans = list(current["diagnostics_plans"] if pending else [])
+            existing_plans = list(current["diagnostics_plans"] if pending else [])
+            requested_new = []
             for name in diagnostics_plans or ():
-                if isinstance(name, str) and name and name not in plans:
-                    plans.append(name)
+                if isinstance(name, str) and name:
+                    if name not in requested_new:
+                        requested_new.append(name)
+                    if name not in existing_plans:
+                        existing_plans.append(name)
+            plans = existing_plans
+            blocks = (_copy_diagnostic_blocks(current.get("diagnostic_blocks", {}))
+                      if pending else {})
+            new_blocks = _normalize_diagnostic_blocks(diagnostic_blocks)
+            for name in requested_new:
+                if name in new_blocks:
+                    blocks[name] = new_blocks[name]
+                else:
+                    blocks.pop(name, None)
+            blocks = {name: blocks[name] for name in plans
+                      if name in blocks and blocks[name]}
             generation = int(current["generation"]) + 1
             now_mono = time.monotonic()
             self._priority_refresh = {
@@ -337,6 +387,7 @@ class AcquisitionControl:
                 "requested_monotonic": now_mono,
                 "force_optional": optional,
                 "diagnostics_plans": plans,
+                "diagnostic_blocks": blocks,
                 "remaining_optional": list(optional),
                 "remaining_diagnostics": list(plans),
                 "completed_at": None,
@@ -351,6 +402,8 @@ class AcquisitionControl:
             for key in ("force_optional", "diagnostics_plans",
                         "remaining_optional", "remaining_diagnostics"):
                 value[key] = list(value[key])
+            value["diagnostic_blocks"] = _copy_diagnostic_blocks(
+                value.get("diagnostic_blocks", {}))
             return value
 
     def priority_refresh_pending(self):
@@ -375,6 +428,8 @@ class AcquisitionControl:
             for key in ("force_optional", "diagnostics_plans",
                         "remaining_optional", "remaining_diagnostics"):
                 value[key] = list(value[key])
+            value["diagnostic_blocks"] = _copy_diagnostic_blocks(
+                value.get("diagnostic_blocks", {}))
             return value
 
     def clear_priority_refresh(self, generation=None):
@@ -384,15 +439,19 @@ class AcquisitionControl:
                 return self.priority_refresh_snapshot()
             if self._priority_refresh["pending"]:
                 self._priority_refresh["pending"] = False
+                self._priority_refresh["diagnostic_blocks"] = {}
                 self._priority_refresh["completed_at"] = _now()
                 self._updated_at = _now()
                 self._condition.notify_all()
             return self.priority_refresh_snapshot()
 
     def update_priority_refresh(self, *, completed_optional=(),
-                                remaining_diagnostics=None):
+                                remaining_diagnostics=None, generation=None):
         with self._condition:
             state = self._priority_refresh
+            if (generation is not None and
+                    state["generation"] != generation):
+                return self.priority_refresh_snapshot()
             if not state["pending"]:
                 return self.priority_refresh_snapshot()
             done = set(completed_optional or ())
@@ -402,8 +461,14 @@ class AcquisitionControl:
                 allowed = set(state["diagnostics_plans"])
                 state["remaining_diagnostics"] = [
                     name for name in remaining_diagnostics if name in allowed]
+            remaining_set = set(state["remaining_diagnostics"])
+            state["diagnostic_blocks"] = {
+                name: blocks for name, blocks in
+                state.get("diagnostic_blocks", {}).items()
+                if name in remaining_set}
             if not state["remaining_optional"] and not state["remaining_diagnostics"]:
                 state["pending"] = False
+                state["diagnostic_blocks"] = {}
                 state["completed_at"] = _now()
             self._updated_at = _now()
             self._condition.notify_all()
@@ -411,6 +476,8 @@ class AcquisitionControl:
             for key in ("force_optional", "diagnostics_plans",
                         "remaining_optional", "remaining_diagnostics"):
                 value[key] = list(value[key])
+            value["diagnostic_blocks"] = _copy_diagnostic_blocks(
+                value.get("diagnostic_blocks", {}))
             return value
 
     def begin_request(self):

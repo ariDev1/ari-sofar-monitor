@@ -299,21 +299,45 @@ window and the state read was deferred for the exact 119.8 s window duration.
 The previous priority-refresh path was only triggered after a physical write,
 so it was never activated before the first preflight/readiness evaluation.
 
-The viewer now actively requests fresh acquisition of all control-required
-telemetry through the existing single-owner worker **before every physical
-preflight evaluation**: before the first command, between consecutive commands
-(including before readiness/review) and for every restoration step. The worker
-forces optional `state` (`inverter_operating_state`) and `dc_bus_voltage` reads
-regardless of adaptive deferral, skips metadata reserve for the bounded
-on-demand interval, and executes reviewed diagnostics plans required by control
-preflight (`fault_status`, `bms`, `energy_storage_mode`,
-`passive_configuration`, `passive_scheduling`, `battery_limits`). After each
-acknowledged write it resumes acquisition immediately and requests the same
-bounded refresh. Freshness thresholds, gateway bounds and electrical
-protections are unchanged; an inactive/operator-paused gate is never resumed
-silently. Apply keeps its bounded freshness-only recovery wait (default 20 s);
-restore keeps the default 90 s bounded freshness-only wait (maximum 120 s). Any
-non-freshness blocker still refuses immediately without transmission.
+The viewer now actively requests fresh acquisition through the existing
+single-owner worker **inside each physical preflight evaluation**, scoped to
+the minimum reviewed evidence the command requires. The worker forces optional
+`state` (`inverter_operating_state`) and `dc_bus_voltage` reads regardless of
+adaptive deferral, skips metadata reserve for the bounded on-demand interval,
+and executes only the command-specific reviewed diagnostics plans/blocks:
+schedule `0x1187/6` preflight refreshes `fault_status`, `bms` and
+`passive_configuration` (`passive_timeout_group` + `passive_setpoints` for
+0x1184/2 and 0x1187/6); mode `0x1110` preflight refreshes `fault_status`, `bms`,
+`energy_storage_mode`, `passive_configuration.passive_timeout_group` and
+`passive_scheduling.passive_scheduling_block` (0x1187/10 already carries
+Gdes/Blo/Bup and the preserved read-only 0x118D/0x118F fields, avoiding
+duplicate reads); Unbalanced Support refreshes `fault_status`, `bms` and
+`energy_storage_mode`. During an explicit on-demand priority request the
+worker drains that bounded requested block subset in the same electrical cycle
+through the same serialized mask/allowlist transport path (a newer priority
+generation, pause, or serial/transport error stops the drain); periodic and
+continuous-hold diagnostics still execute at most one reviewed request per
+cycle. No redundant full-plan `command_request` refresh runs
+before preflight, and a previous asynchronous `post_write` priority request is
+cleared before the next command's narrower preflight so it cannot inflate or
+delay that wait. Freshness thresholds, gateway bounds, exact pre-write gateway
+readback and electrical/protection checks are unchanged; stale values still
+refuse fail-closed rather than being skipped. An inactive/operator-paused gate
+is never resumed silently. Apply keeps its bounded freshness-only recovery wait
+(default 20 s); restore keeps the default 90 s bounded freshness-only wait
+(maximum 120 s). Any non-freshness blocker still refuses immediately without
+transmission.
+
+After a verified physical write the immediate gateway FC16+FC03 readback is
+verified in the command response, and the full post-write telemetry refresh is
+requested asynchronously through the same single-owner worker (never awaited by
+apply/restore). The apply/mode-change response also returns a
+`timing` (`physical_command_timing_v1`) breakdown: review time, preparation
+time, each preflight acquisition wait (requested plans/blocks, waited seconds,
+evaluation seconds, blockers), pre-write readback, write call (FC16 plus
+immediate gateway FC03 readback), readback verification, asynchronous
+post-write refresh request and total time. The same breakdown is shown per
+command/restoration step in the workspace Advanced diagnostics view.
 
 For production verification without physical writes, the read-only endpoint
 `POST /api/v1/ems/devices/{device_id}/control/preflight-verification` actively
@@ -385,8 +409,12 @@ step:
   active session within bounded hard limits (total/phase/rolling margins and
   window energy margin) and can recapture the live PCC baseline. Browser
   evaluation reports OK/BREACH with thresholds and current values and blocks
-  increasing Bup while breached; mandatory electrical, BMS, freshness and
-  preflight protections are unchanged.
+  increasing Bup while breached; the warning explicitly states these are
+  experimental abort criteria relative to the captured baseline, not an
+  inverter protection or fault, and can be adjusted within the bounded envelope
+  in Advanced before the next session if the experiment intentionally imports
+  from the grid; mandatory electrical, BMS, freshness and preflight protections
+  are unchanged.
 - Read-only/control API additions: `POST .../control/research-envelope` and the
   existing `POST .../control/observation-acquisition` endpoint; no new physical
   register writes or gateway changes were introduced during development.
