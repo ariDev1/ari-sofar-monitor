@@ -396,8 +396,11 @@ step:
 
 The operator control workflow now lives in a dedicated full-width **Inverter
 Control** workspace opened from the main viewer button (`#control-open`). The
-EMS research workspace is read-only research only; the old in-EMS manual and
-restricted-control panels are no longer rendered, removing duplicate workflows.
+EMS shadow research workspace, its navigation button, duplicated panels and
+frontend module were removed from the viewer UI; EMS backend/history data
+remain intact for retained historical evidence. The viewer now exposes
+electrical monitoring and physical inverter control as its two primary
+functions.
 
 - Primary controls: large operating-mode selector with explicit Apply and a
   `0–400 W` Bup slider synchronized with a precise integer input and Apply.

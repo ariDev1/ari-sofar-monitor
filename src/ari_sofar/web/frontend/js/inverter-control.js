@@ -85,13 +85,14 @@ function el(tag, attrs = {}, text = null) {
   return node;
 }
 
-function svgEl(tag, attrs = {}) {
+function svgEl(tag, attrs = {}, text = null) {
   const node = document.createElementNS(SVG_NS, tag);
   for (const [key, value] of Object.entries(attrs)) {
     if (value === undefined || value === null) continue;
     if (key === "className") node.setAttribute("class", value);
     else node.setAttribute(key, String(value));
   }
+  if (text !== null && text !== undefined) node.textContent = String(text);
   return node;
 }
 
@@ -271,9 +272,11 @@ function mountSkeleton() {
   bupRow.append(bupSlider, bupNumber, bupUnit, bupApply);
   const bupVerified = el("span", {className: "control-verified", id: "control-bup-verified"}, "Verified: —");
   const bupReadback = el("span", {className: "control-verified", id: "control-bup-readback"}, "Readback: —");
+  const bupModeHint = el("span", {className: "control-verified control-mode-required",
+    id: "control-bup-mode-hint"}, "");
   bupBlock.append(bupHeading, fixedRow,
     el("p", {className: "control-note"}, "Six-word FC16 0x1187/6: Gdes=0 W, Blo=0 W, Bup 0–400 W. Blo<=Bup is enforced."),
-    bupRow, bupVerified, bupReadback);
+    bupRow, bupModeHint, bupVerified, bupReadback);
 
   const restoreRow = el("div", {className: "control-restore-row"});
   const restorationState = el("p", {className: "control-note", id: "control-restoration-state"}, "—");
@@ -354,7 +357,9 @@ function mountSkeleton() {
     paramHead.append(el("th", {}, title));
   }
   const paramBody = el("tbody", {id: "control-advanced-parameter-body"});
-  paramTable.append(el("thead", {}, paramHead), paramBody);
+  const paramThead = el("thead");
+  paramThead.append(paramHead);
+  paramTable.append(paramThead, paramBody);
   paramBox.append(paramTable);
   advancedBody.append(paramBox);
 
@@ -367,7 +372,9 @@ function mountSkeleton() {
     acHead.append(el("th", {}, title));
   }
   const acBody = el("tbody", {id: "control-advanced-ac-body"});
-  acTable.append(el("thead", {}, acHead), acBody);
+  const acThead = el("thead");
+  acThead.append(acHead);
+  acTable.append(acThead, acBody);
   acBox.append(acTable);
   advancedBody.append(acBox);
 
@@ -405,7 +412,9 @@ function mountSkeleton() {
     eventHead.append(el("th", {}, title));
   }
   const eventBody = el("tbody", {id: "control-advanced-event-body"});
-  eventTable.append(el("thead", {}, eventHead), eventBody);
+  const eventThead = el("thead");
+  eventThead.append(eventHead);
+  eventTable.append(eventThead, eventBody);
   eventBox.append(eventTable);
   advancedBody.append(eventBox);
 
@@ -424,7 +433,7 @@ function mountSkeleton() {
     modeSelect, modeApply, modeVerified,
     bupActual: document.getElementById("control-bup-actual"),
     gdesActual, bloActual, bupActualValue, bupSlider, bupNumber, bupApply,
-    bupVerified, bupReadback, restorationState, restoreFinish, gridBreach,
+    bupModeHint, bupVerified, bupReadback, restorationState, restoreFinish, gridBreach,
     energyOne, energyTwo, powerPlot, phasePlot,
     readinessPre, restrictionsPre, reviewPre, sessionPre,
     paramBody, acBody, criteriaInputs, criteriaSave, baselineRecapture,
@@ -479,9 +488,8 @@ function resetWorkspaceForDevice(deviceId) {
   state.authFormInitialized = false;
   state.samples = [];
   state.lastSampleKey = null;
-  state.liveNodes.clear();
-  state.parameterRows.clear();
-  state.acRows.clear();
+  // Live metric nodes and advanced table row maps are populated once by
+  // mountSkeleton() and updated in place; never clear them on device switches.
 }
 
 function applyControlResult(result) {
@@ -636,6 +644,9 @@ function renderSettings(payload, manual, session) {
   e.modeApply.disabled = !canControl;
   sameText(e.modeActual, `Actual physical mode: ${actualMode ?? "—"} (${Number(actualMode) === 3 ? "Passive" : Number(actualMode) === 0 ? "Self-use" : "other"})`);
   sameText(e.modeVerified, `Verified setting: ${verifiedMode ?? "—"} · options 0 Self-use / 3 Passive`);
+  const effectiveMode = verifiedMode !== null && verifiedMode !== undefined
+    ? Number(verifiedMode) : Number(actualMode);
+  const passiveReady = effectiveMode === 3;
   const bup = manual.bup_control || {};
   const maxBup = Number.isFinite(Number(bup.max_w)) ? Number(bup.max_w) : 400;
   const draft = state.bupDraft !== null ? state.bupDraft : (bup.current_verified_bup_w ?? 0);
@@ -651,10 +662,18 @@ function renderSettings(payload, manual, session) {
   const evaluation = manual.grid_import_criteria?.evaluation || {};
   const breachBlockedIncrease = Boolean(evaluation.breach &&
     Number(clamped) > Number(bup.current_verified_bup_w ?? 0));
-  e.bupApply.disabled = !canControl || breachBlockedIncrease;
-  e.bupApply.title = breachBlockedIncrease
-    ? "Grid-import criteria breached: reduce Bup or restore original configuration"
-    : "";
+  e.bupApply.disabled = !canControl || !passiveReady || breachBlockedIncrease;
+  e.bupApply.title = !passiveReady
+    ? "Select Passive Mode first."
+    : breachBlockedIncrease
+      ? "Grid-import criteria breached: reduce Bup or restore original configuration"
+      : "";
+  sameText(e.bupModeHint, !passiveReady
+    ? "Select Passive Mode first."
+    : (breachBlockedIncrease
+      ? "Grid-import criteria breached: reduce Bup or restore original configuration."
+      : ""));
+  e.bupModeHint.dataset.required = String(!passiveReady);
   const gdes = parameterByKey(payload, "gdes_w");
   const blo = parameterByKey(payload, "blo_w");
   const bupParam = parameterByKey(payload, "bup_w");
@@ -723,7 +742,7 @@ function drawChart(svg, specs, samples) {
   if (!svg) return;
   svg.replaceChildren();
   const width = 640, height = 220;
-  const left = 44, right = 12, top = 14, bottom = 24;
+  const left = 62, right = 16, top = 18, bottom = 32;
   const plotW = width - left - right, plotH = height - top - bottom;
   const series = specs.map(([key, label, cls]) => ({
     key, label, cls,
@@ -743,19 +762,33 @@ function drawChart(svg, specs, samples) {
   let min = Math.min(0, ...all);
   let max = Math.max(0, ...all);
   if (min === max) { min -= 1; max += 1; }
-  const pad = (max - min) * 0.08;
+  const pad = (max - min) * 0.1;
   min -= pad; max += pad;
   const xMin = samples[0].at;
   const xMax = samples.length > 1 ? samples[samples.length - 1].at : xMin + 1000;
   const xAt = at => left + ((at - xMin) / Math.max(1, xMax - xMin)) * plotW;
   const yAt = value => top + (1 - (value - min) / (max - min)) * plotH;
-  for (let i = 0; i <= 4; i++) {
-    const y = top + (i / 4) * plotH;
+  const yTicks = 4;
+  for (let i = 0; i <= yTicks; i++) {
+    const y = top + (i / yTicks) * plotH;
+    const value = max - (i / yTicks) * (max - min);
     svg.append(svgEl("line", {x1: left, y1: y, x2: left + plotW, y2: y,
-      className: i === 4 ? "control-chart-axis" : "control-chart-grid"}));
-    const value = max - (i / 4) * (max - min);
-    svg.append(svgEl("text", {x: left - 5, y: y + 3, "text-anchor": "end",
-      className: "control-chart-label"}, value.toFixed(0)));
+      className: i === yTicks ? "control-chart-axis" : "control-chart-grid"}));
+    svg.append(svgEl("text", {x: left - 6, y: y + 4, "text-anchor": "end",
+      className: "control-chart-label"}, `${value.toFixed(0)} W`));
+  }
+  const xTicks = 4;
+  for (let i = 0; i <= xTicks; i++) {
+    const x = left + (i / xTicks) * plotW;
+    const at = xMin + (i / xTicks) * (xMax - xMin);
+    if (i > 0 && i < xTicks) {
+      svg.append(svgEl("line", {x1: x, y1: top, x2: x, y2: top + plotH,
+        className: "control-chart-grid"}));
+    }
+    const label = new Date(at).toISOString().slice(11, 19);
+    svg.append(svgEl("text", {x, y: height - 9,
+      "text-anchor": i === 0 ? "start" : i === xTicks ? "end" : "middle",
+      className: "control-chart-label"}, label));
   }
   svg.append(svgEl("line", {x1: left, y1: top, x2: left, y2: top + plotH,
     className: "control-chart-axis"}));
@@ -776,18 +809,17 @@ function drawChart(svg, specs, samples) {
       single = {x, y};
     }
     if (d) {
-      svg.append(svgEl("path", {d: d.trim(), className: `control-chart-series control-series-${item.cls}`}));
+      svg.append(svgEl("path", {d: d.trim(),
+        className: `control-chart-series control-series-${item.cls}`}));
     }
     if (item.points.filter(point => point.value !== null).length === 1 && single) {
-      svg.append(svgEl("circle", {cx: single.x, cy: single.y, r: 2.5,
+      svg.append(svgEl("circle", {cx: single.x, cy: single.y, r: 3,
         className: `control-chart-point control-series-${item.cls}`}));
     }
   }
-  const firstLabel = new Date(xMin).toISOString().slice(11, 19);
-  const lastLabel = new Date(xMax).toISOString().slice(11, 19);
-  svg.append(svgEl("text", {x: left, y: height - 6, className: "control-chart-label"}, firstLabel));
-  svg.append(svgEl("text", {x: left + plotW, y: height - 6, "text-anchor": "end",
-    className: "control-chart-label"}, lastLabel));
+  svg.append(svgEl("text", {x: 4, y: top - 5, className: "control-chart-axis-label"}, "W"));
+  svg.append(svgEl("text", {x: left + plotW, y: top - 5, "text-anchor": "end",
+    className: "control-chart-axis-label"}, "UTC"));
 }
 
 function renderCharts() {
@@ -940,8 +972,11 @@ function renderAdvanced(payload, manual, session) {
   if (evaluation.thresholds) {
     const thresholds = evaluation.thresholds;
     const current = evaluation.current || {};
+    const observation = evaluation.observation || {};
     sameText(e.gridEvaluation,
-      `Grid-import criteria: ${evaluation.breach ? "BREACH — STOP/ABORT" : "OK"} · limits total ≤ ${thresholds.total_import_w} W, ` +
+      `Grid-import criteria: ${evaluation.breach ? "BREACH — STOP/ABORT" : "OK"} · ` +
+      `phase ${observation.phase || "baseline"} (baseline samples ${observation.baseline_sample_count ?? 0}, observation samples ${observation.observation_sample_count ?? 0}) · ` +
+      `limits total ≤ ${thresholds.total_import_w} W, ` +
       `phases ≤ ${JSON.stringify(thresholds.phase_import_w)} W, rolling total ≤ ${thresholds.rolling_total_import_w} W, ` +
       `rolling phases ≤ ${JSON.stringify(thresholds.rolling_phase_import_w)} W, window import ≤ ${thresholds.window_import_energy_wh} Wh · ` +
       `current total ${current.pcc_total_w ?? "—"} W, phases ${JSON.stringify(current.pcc_phase_w || [])} W, window import ${current.window_grid_import_wh} Wh` +
@@ -1263,9 +1298,9 @@ export async function loadControlWorkspace(deviceId) {
     state.host = document.getElementById("control-body");
     if (!state.host) return;
   }
-  if (!state.mounted) mountSkeleton();
   const changed = state.deviceId !== deviceId;
   if (changed) resetWorkspaceForDevice(deviceId);
+  if (!state.mounted) mountSkeleton();
   state.active = true;
   if (changed) state.generation++;
   if (state.timers.refresh === null) {

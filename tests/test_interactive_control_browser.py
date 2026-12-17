@@ -134,11 +134,33 @@ def test_inverter_control_workspace_layout_no_duplicate_controls_and_advanced(tm
                     assert expected in main_text
                 # Live measurements and graphs alongside controls.
                 assert page.locator("#control-live-grid [data-control-live]").count() >= 15
+                page.wait_for_function("""() => [...document.querySelectorAll(
+                    '#control-live-grid [data-control-live] strong')].some(
+                    node => node.textContent.trim() !== '—')""", timeout=5000)
                 assert page.locator("#control-power-plot").is_visible()
                 assert page.locator("#control-phase-plot").is_visible()
                 page.wait_for_function("""() => document.querySelectorAll(
                     '#control-power-plot path.control-chart-series, #control-power-plot circle').length > 0""",
                     timeout=8000)
+                path_style = page.locator(
+                    "#control-power-plot path.control-chart-series").first.evaluate(
+                    "e => ({fill: getComputedStyle(e).fill, stroke: getComputedStyle(e).stroke,"
+                    " width: getComputedStyle(e).strokeWidth})")
+                assert path_style["fill"] in ("none", "rgba(0, 0, 0, 0)"), path_style
+                assert path_style["stroke"] not in ("none", "rgba(0, 0, 0, 0)"), path_style
+                assert float(path_style["width"].replace("px", "")) >= 1.5, path_style
+                labels = page.locator("#control-power-plot text.control-chart-label").all_text_contents()
+                assert any("W" in item for item in labels), labels
+                assert any(":" in item for item in labels), labels
+                # At 1024 px width the live measurements remain beside the controls.
+                page.set_viewport_size({"width": 1024, "height": 850})
+                page.wait_for_timeout(200)
+                controls_box = page.locator("#control-settings-card").bounding_box()
+                live_box = page.locator("#control-live-card").bounding_box()
+                assert live_box["x"] > controls_box["x"] + 100
+                assert live_box["y"] < controls_box["y"] + controls_box["height"]
+                assert live_box["width"] > 250
+                page.set_viewport_size({"width": 1600, "height": 950})
                 # Advanced content is moved into one separate collapsible section.
                 advanced = page.locator("#control-advanced")
                 assert advanced.count() == 1
@@ -158,15 +180,19 @@ def test_inverter_control_workspace_layout_no_duplicate_controls_and_advanced(tm
                 bup_row = page.locator('#control-advanced-parameter-body '
                                        'tr[data-control-parameter="bup_w"]')
                 assert "raw" in bup_row.inner_text().lower()
-                # EMS research workspace no longer duplicates control workflows.
-                page.locator('[data-drawer="control"] [data-close]').click()
-                page.locator("#ems-open").click()
-                page.locator('[data-drawer="ems"]').wait_for(state="visible", timeout=10000)
-                ems = page.locator('[data-drawer="ems"]')
-                assert ems.locator("input[type=range]").count() == 0
+                advanced_text = page.locator("#control-advanced").inner_text()
+                assert "[object HTMLTableRowElement]" not in advanced_text
+                assert page.locator("#control-advanced-parameter-table thead th").count() == 6
+                assert page.locator("#control-advanced-ac-table thead th").count() == 6
+                assert page.locator("#control-advanced-event-table thead th").count() == 5
+                # EMS shadow research workspace is removed entirely; the
+                # dedicated Inverter Control workspace is the only control UI.
+                assert page.locator("#ems-open").count() == 0
+                assert page.locator('[data-drawer="ems"]').count() == 0
                 assert page.locator("#manual-bup-slider").count() == 0
                 assert page.locator("#ems-control-parameter-body").count() == 0
                 assert page.locator("#ems-readiness-state").count() == 0
+                assert page.locator("#ems-strategy-table").count() == 0
                 assert not errors, errors
                 page.screenshot(path="/tmp/opencode/inverter-control-synthetic.png", full_page=True)
             finally:
@@ -211,10 +237,12 @@ def test_inverter_control_browser_authorized_manual_workflow_simulated(tmp_path)
                 assert service["auth_path"].stat().st_mode & 0o077 == 0
                 assert service["acquisition_control"].control_hold["active"] is True
                 assert service["fake_client"].writes == []
-                # Controls become active; live refresh continues.
+                # Controls become active; Bup stays blocked until Passive Mode.
                 assert page.locator("#control-mode-select").is_enabled()
                 assert page.locator("#control-bup-slider").is_enabled()
-                assert page.locator("#control-bup-apply").is_enabled()
+                assert page.locator("#control-bup-apply").is_disabled()
+                assert "Select Passive Mode first." in page.locator(
+                    "#control-bup-mode-hint").inner_text()
                 assert page.locator("#control-restore-finish").is_enabled()
                 assert "Authorization ACTIVE" in page.locator(
                     "#control-authorization-summary").inner_text()
@@ -229,6 +257,9 @@ def test_inverter_control_browser_authorized_manual_workflow_simulated(tmp_path)
                 assert service["fake_client"].writes == [(0x1110, [3])]
                 assert "3" in page.locator("#control-mode-verified").inner_text()
                 assert "2/8" not in page.locator("#control-budget-state").inner_text()
+                page.wait_for_function("""() => !document.getElementById(
+                    'control-bup-apply').disabled && !document.getElementById(
+                    'control-bup-mode-hint').textContent.trim()""", timeout=10000)
 
                 # Apply Bup 120 W via large slider/numeric input + Apply.
                 page.locator("#control-bup-number").fill("120")

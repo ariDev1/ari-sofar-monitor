@@ -10,7 +10,6 @@
   <link rel="stylesheet" href="/static/css/layout.css">
   <link rel="stylesheet" href="/static/css/measurements.css">
   <link rel="stylesheet" href="/static/css/science.css">
-  <link rel="stylesheet" href="/static/css/ems.css">
   <link rel="stylesheet" href="/static/css/control.css">
   <script type="module" src="/static/js/app.js"></script>
 </head>
@@ -37,7 +36,6 @@
     </div>
     <nav class="utility-controls" aria-label="Evidence utilities">
       <button type="button" class="utility-button control-open-button" data-open="control" id="control-open" title="Inverter Control workspace — bounded authorized manual control for ARI"><small>Inverter Control</small><strong id="control-summary">ARI · manual</strong></button>
-      <button type="button" class="utility-button" data-open="ems" id="ems-open" hidden title="Energy management research workspace: shadow mode — no physical control"><small>EMS research</small><strong id="ems-summary">Shadow</strong></button>
       <button type="button" class="utility-button" data-open="diagnostics" title="Communication and acquisition diagnostics"><small>Diagnostics</small><strong id="diag-summary">No data</strong></button>
       <button type="button" class="utility-button" data-open="raw" title="Original stored register words"><small>Raw registers</small><strong id="raw-summary">No block</strong></button>
       <button type="button" class="utility-button" data-open="export" title="Export stored raw, decoded or calculated measurements"><small>Data export</small><strong>CSV / JSONL</strong></button>
@@ -192,6 +190,5 @@
 <aside class="drawer" data-drawer="energy-counters" hidden aria-label="Stored energy counters"><header><span>Energy counters</span><button data-close type="button">Close</button></header><div class="drawer-controls"><button id="energy-refresh" type="button" title="Reload stored data only; no device request">Reload counters</button></div><div id="energy-counters-body" class="drawer-body"></div></aside>
 <aside class="drawer" data-drawer="meter" hidden aria-label="CHINT meter evidence"><header><span>CHINT DTSU666 · passive evidence</span><button data-close type="button">Close</button></header><div id="meter-body" class="drawer-body"></div></aside>
 <aside class="drawer control-drawer" data-drawer="control" hidden aria-label="Inverter Control workspace"><header><span>Inverter Control · operator workspace</span><button data-close type="button">Close</button></header><div id="control-body" class="drawer-body control-workspace" aria-live="polite"></div></aside>
-<aside class="drawer ems-drawer" data-drawer="ems" hidden aria-label="Energy management research workspace"><header><span>Energy management research · shadow mode</span><button data-close type="button">Close</button></header><div id="ems-body" class="drawer-body ems-workspace" aria-live="polite"></div></aside>
 </body>
 </html>

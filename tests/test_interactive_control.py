@@ -15,6 +15,7 @@ from ari_sofar.devices import Settings, get_device, load_settings
 from ari_sofar.measurements import BlockResult
 from ari_sofar.storage import Store
 from ari_sofar.web.application import create_app
+from ari_sofar.web.keys import RUNTIME
 
 from test_ems_runtime import (CATALOGUE, build_production_db, make_config,
                               synthetic_device)
@@ -184,6 +185,12 @@ def _service(tmp_path):
                         (home, lab))
     app = create_app(settings, {home.id: CATALOGUE, lab.id: CATALOGUE},
                      str(production), start_workers=False, ems_config=config)
+    # Keep these restricted/no-authorization tests hermetic from workstation
+    # owner authorization/template files and any live operator session.
+    app[RUNTIME].interactive_control.physical_authorization_path = (
+        tmp_path / "absent-physical-authorization.json")
+    app[RUNTIME].interactive_control.physical_authorization_template_path = (
+        tmp_path / "absent-physical-authorization-template.json")
     return app, home, lab, production
 
 

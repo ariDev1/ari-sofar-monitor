@@ -71,26 +71,6 @@ export const meterComparison = (id, start, end, tolerance = 2) => get(
   `/api/v1/meters/comparison?${new URLSearchParams({meter_id: id, start, end,
     tolerance_s: tolerance})}`);
 
-export const emsStatus = signal => get("/api/v1/ems/status", signal);
-export const emsLatest = (id, signal, {compact = false} = {}) => get(
-  `/api/v1/ems/devices/${encodeURIComponent(id)}/latest${compact ? "?compact=1" : ""}`,
-  signal);
-export const emsHistory = (id, start, end, {
-  limit = 600, strategy = null, signal = undefined, afterFrameId = null,
-} = {}) => get(
-  `/api/v1/ems/devices/${encodeURIComponent(id)}/history?${new URLSearchParams({
-    start, end, limit, compact: 1, ...(strategy ? {strategy} : {}),
-    ...(afterFrameId != null ? {after_frame_id: afterFrameId} : {}),
-  })}`, signal);
-export const emsComparison = (deviceA, deviceB, start = null, end = null,
-  signal = undefined) => get(
-  `/api/v1/ems/comparison?${new URLSearchParams({
-    device_a: deviceA, device_b: deviceB,
-    ...(start ? {start} : {}), ...(end ? {end} : {})})}`, signal);
-export const emsAnnotations = id => get(
-  `/api/v1/ems/devices/${encodeURIComponent(id)}/annotations`);
-export const controlReadiness = (id, signal) => get(
-  `/api/v1/ems/devices/${encodeURIComponent(id)}/control-readiness`, signal);
 async function postJson(path, body = undefined) {
   const response = await fetch(path, {
     method: "POST", credentials: "same-origin",

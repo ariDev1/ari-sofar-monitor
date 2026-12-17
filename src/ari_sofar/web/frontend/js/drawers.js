@@ -3,7 +3,6 @@ import {diagnostic, raw, catalogue, cycle, latest as latestSnapshot, auxiliarySn
   extendedDiagnostics} from "./api.js";
 import {displayUnit, hexWord, onlineGroups, setBitList, packLayoutText} from "./measurements.js";
 import {loadMeterDrawer} from "./meter.js";
-import {loadEmsWorkspace, pauseEmsWorkspace} from "./ems.js";
 import {loadControlWorkspace, pauseControlWorkspace} from "./inverter-control.js";
 let currentDevice = null, currentCycle = null, lastRaw = null;
 // A drawer render is superseded only by another drawer render or by a device
@@ -901,10 +900,6 @@ async function loadDrawer(name, deviceId, cycleId) {
     await loadMeterDrawer(deviceId);
     return;
   }
-  if (name === "ems") {
-    await loadEmsWorkspace(deviceId);
-    return;
-  }
   if (name === "control") {
     await loadControlWorkspace(deviceId);
     return;
@@ -1426,7 +1421,6 @@ function showError(error) {
 function close() {
   const open = document.querySelector(".drawer:not([hidden])");
   const wasOpen = Boolean(open);
-  if (open?.dataset.drawer === "ems") pauseEmsWorkspace();
   if (open?.dataset.drawer === "control") pauseControlWorkspace();
   for (const drawer of document.querySelectorAll(".drawer")) drawer.hidden = true;
   for (const button of document.querySelectorAll("[data-open]")) button.setAttribute("aria-expanded", "false");

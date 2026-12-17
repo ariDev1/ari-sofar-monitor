@@ -933,6 +933,22 @@ def _ensure_research_envelope(session: dict[str, Any]) -> dict[str, Any]:
     return envelope
 
 
+RESEARCH_RESTORATION_TRACKED_KEYS = (
+    "energy_storage_mode", "timeout_s", "timeout_action",
+    "gdes_w", "blo_w", "bup_w", "allowed_feed_in_w",
+    "allowed_grid_import_w", "unbalanced_support",
+    "feed_in_limitation_mode", "feed_in_power_limit_w",
+)
+
+
+def _research_observation_active(session: Mapping[str, Any]) -> bool:
+    """True only after a verified physical setting differs from original."""
+    original = session.get("original") or {}
+    current = session.get("current_verified") or original
+    return any(original.get(key) != current.get(key)
+               for key in RESEARCH_RESTORATION_TRACKED_KEYS)
+
+
 def _evaluate_research_grid_import(session: Mapping[str, Any],
                                    live: Mapping[str, Any],
                                    live_values: Mapping[str, Any]) -> dict[str, Any]:
@@ -967,9 +983,11 @@ def _evaluate_research_grid_import(session: Mapping[str, Any],
                 "limit_w": round(phase_limits[index], 3),
                 "detail": f"PCC L{index + 1} import {value:.1f} W exceeds "
                           f"{phase_limits[index]:.1f} W"})
-    samples = session.get("research_energy_samples") or []
-    if len(samples) >= 3:
-        last_three = samples[-3:]
+    observation_active = _research_observation_active(session)
+    window_samples = ((session.get("research_window_samples") or [])
+                      if observation_active else [])
+    if observation_active and len(window_samples) >= 3:
+        last_three = window_samples[-3:]
         totals = [_finite_number_or_none((item.get("values") or {}).get("pcc_total_w"))
                   for item in last_three]
         if all(value is not None for value in totals):
@@ -993,12 +1011,12 @@ def _evaluate_research_grid_import(session: Mapping[str, Any],
                         "limit_w": round(rolling_phase_limits[index], 3),
                         "detail": f"3-sample mean PCC L{index + 1} import "
                                   f"{mean:.1f} W exceeds {rolling_phase_limits[index]:.1f} W"})
-    window_samples = session.get("research_window_samples") or []
     window_energy = _integrate_research_samples(window_samples)
     window_import_wh = window_energy["energy_wh"]["grid_import_power_w"]
     baseline_equiv_wh = baseline_total * window_energy["duration_s"] / 3600.0
     energy_limit_wh = round(baseline_equiv_wh + energy_margin_wh, 6)
-    if window_energy["covered_s"] > 0.0 and window_import_wh > energy_limit_wh:
+    if observation_active and window_energy["covered_s"] > 0.0 and \
+            window_import_wh > energy_limit_wh:
         breaches.append({
             "code": "grid_import_energy_threshold",
             "value_wh": window_import_wh, "limit_wh": energy_limit_wh,
@@ -1021,6 +1039,13 @@ def _evaluate_research_grid_import(session: Mapping[str, Any],
             "pcc_phase_w": phases,
             "window_grid_import_wh": window_import_wh,
             "window_duration_s": window_energy["duration_s"],
+        },
+        "observation": {
+            "active": observation_active,
+            "phase": "experimental" if observation_active else "baseline",
+            "baseline_sample_count": len(session.get("research_baseline_samples") or []),
+            "observation_sample_count": len(window_samples),
+            "observation_started_at": session.get("research_window_started_at"),
         },
         "breach": bool(breaches),
         "breaches": breaches,
@@ -1864,10 +1889,16 @@ class InteractiveControlManager:
             session = self._sessions.get(device.id)
             if session is not None:
                 _ensure_research_envelope(session)
-                _append_research_sample(
-                    session, live, list_key="research_energy_samples")
-                _append_research_sample(
-                    session, live, list_key="research_window_samples")
+                if _research_observation_active(session):
+                    _append_research_sample(
+                        session, live, list_key="research_energy_samples")
+                    _append_research_sample(
+                        session, live, list_key="research_window_samples")
+                else:
+                    # Baseline acquisition is separate from experimental
+                    # observation and never accumulates into abort windows.
+                    _append_research_sample(
+                        session, live, list_key="research_baseline_samples")
                 self._ensure_session_continuous_hold(device, session)
                 manual_research = self._manual_research_payload(
                     device, session, live, physical_authorization,
@@ -2111,13 +2142,9 @@ class InteractiveControlManager:
     def _restoration_differences(self, session: Mapping[str, Any]) -> dict[str, Any]:
         original = session.get("original") or {}
         current = session.get("current_verified") or original
-        tracked = ("energy_storage_mode", "timeout_s", "timeout_action",
-                   "gdes_w", "blo_w", "bup_w", "allowed_feed_in_w",
-                   "allowed_grid_import_w", "unbalanced_support",
-                   "feed_in_limitation_mode", "feed_in_power_limit_w")
         return {key: {"original": original.get(key),
                       "current_verified": current.get(key)}
-                for key in tracked
+                for key in RESEARCH_RESTORATION_TRACKED_KEYS
                 if original.get(key) != current.get(key)}
 
     def _authorization_template_file(self) -> Path:
@@ -2874,9 +2901,10 @@ class InteractiveControlManager:
             session["research_envelope"] = _default_research_envelope(session)
             initial_sample = _new_research_energy_sample(
                 live, at=started_at, cycle_id=live.get("cycle_id"))
-            session["research_energy_samples"] = [dict(initial_sample)]
-            session["research_window_samples"] = [dict(initial_sample)]
-            session["research_window_started_at"] = started_at
+            session["research_baseline_samples"] = [dict(initial_sample)]
+            session["research_energy_samples"] = []
+            session["research_window_samples"] = []
+            session["research_window_started_at"] = None
             self._sessions[device.id] = session
             self._ensure_session_continuous_hold(device, session)
         return {"request_status": "success", "session": self._session_public(session),

@@ -1941,6 +1941,13 @@ def test_manual_research_control_state_envelope_energy_and_change_markers(tmp_pa
             criteria = manual["grid_import_criteria"]
             assert criteria["envelope"]["total_margin_w"] == 60.0
             assert criteria["evaluation"]["breach"] is False
+            assert criteria["evaluation"]["observation"]["phase"] == "baseline"
+            assert criteria["evaluation"]["observation"]["observation_sample_count"] == 0
+            assert criteria["evaluation"]["current"]["window_grid_import_wh"] == 0.0
+            session_obj = manager._sessions[home.id]
+            assert session_obj["research_energy_samples"] == []
+            assert session_obj["research_window_samples"] == []
+            assert session_obj["research_baseline_samples"]
 
             # Bounded configurable grid-import criteria + baseline recapture.
             updated = await (await client.post(
@@ -1993,6 +2000,8 @@ def test_manual_research_control_state_envelope_energy_and_change_markers(tmp_pa
             assert manual["restoration"]["differences"]["bup_w"] == {
                 "original": 0, "current_verified": 120}
             assert manual["integrated_energy"]["current_setting"]["sample_count"] >= 1
+            assert manual["grid_import_criteria"]["evaluation"]["observation"]["phase"] == "experimental"
+            assert manual["grid_import_criteria"]["evaluation"]["observation"]["observation_sample_count"] >= 1
             assert acquisition_control.control_hold["active"] is True
 
             # Explicit parameter-change marker is visible in historical traces.
@@ -2219,3 +2228,60 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
         finally:
             await client.close()
     asyncio.run(run())
+
+
+def test_research_grid_import_criteria_baseline_not_accumulated_as_observation(tmp_path):
+    from ari_sofar.control.interactive import (
+        _evaluate_research_grid_import, _research_values_from_live,
+    )
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    baseline_now = datetime.now(timezone.utc).isoformat()
+    samples = []
+    for index in range(3):
+        at = (datetime.now(timezone.utc) + timedelta(seconds=index)).isoformat()
+        samples.append({"at": at, "cycle_id": f"self-use-{index}", "values": {
+            "pcc_total_w": 500.0, "battery_power_w": 0.0, "pv_power_w": 190.0,
+            "inverter_active_power_total_w": 0.0,
+            "load_active_power_total_w": 0.0,
+        }})
+    session = {
+        "original": {"energy_storage_mode": 0, "timeout_s": 0,
+                     "timeout_action": 0, "gdes_w": 0, "blo_w": 0,
+                     "bup_w": 0, "allowed_feed_in_w": 0,
+                     "allowed_grid_import_w": 0, "unbalanced_support": 1,
+                     "feed_in_limitation_mode": 0,
+                     "feed_in_power_limit_w": 0},
+        "current_verified": None,
+        "baseline_metrics": {"pcc_total_w": 0.0,
+                             "pcc_l1_active_power_w": 0.0,
+                             "pcc_l2_active_power_w": 0.0,
+                             "pcc_l3_active_power_w": 0.0},
+        "baseline": {"captured_at": baseline_now},
+        "research_baseline_samples": [samples[0]],
+        "research_window_samples": list(samples),
+        "research_energy_samples": [],
+    }
+    session["current_verified"] = dict(session["original"])
+    live = {"timestamp": baseline_now}
+    values = _research_values_from_live(live)
+    values.update({"pcc_total_w": 0.0, "pcc_l1_active_power_w": 0.0,
+                   "pcc_l2_active_power_w": 0.0, "pcc_l3_active_power_w": 0.0})
+    baseline = _evaluate_research_grid_import(session, live, values)
+    assert baseline["observation"]["phase"] == "baseline"
+    assert baseline["observation"]["active"] is False
+    assert baseline["observation"]["observation_sample_count"] == 0
+    assert baseline["current"]["window_grid_import_wh"] == 0.0
+    assert baseline["current"]["window_duration_s"] == 0.0
+    assert baseline["breach"] is False
+    # Once a verified physical change activates experimental observation, the
+    # same high-import window is evaluated and protections trigger.
+    session["current_verified"]["energy_storage_mode"] = 3
+    experimental = _evaluate_research_grid_import(session, live, values)
+    assert experimental["observation"]["phase"] == "experimental"
+    assert experimental["observation"]["active"] is True
+    assert experimental["observation"]["observation_sample_count"] == 3
+    assert experimental["breach"] is True
+    codes = {item["code"] for item in experimental["breaches"]}
+    assert "grid_import_total_rolling3" in codes
+    assert "grid_import_energy_threshold" in codes
