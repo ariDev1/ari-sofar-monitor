@@ -352,6 +352,7 @@ function connect() {
   socket.onmessage = event => {
     lastSocketMessageAt = Date.now();
     const payload = JSON.parse(event.data);
+    window.dispatchEvent(new CustomEvent("ari:measurement-cycle", {detail: payload}));
     if (payload.device_id === selected) {
       refresh(selected, generation).catch(showError);
     } else {

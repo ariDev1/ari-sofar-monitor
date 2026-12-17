@@ -78,7 +78,8 @@ const state = {
   samples: [],
   lastSampleKey: null,
   eventSignature: null,
-  timers: {refresh: null},
+  chartSignature: null,
+  timers: {refresh: null, measurement: null},
   inFlight: false,
   controller: null,
   elements: {},
@@ -723,6 +724,7 @@ function resetWorkspaceForDevice(deviceId) {
   state.samples = [];
   state.lastSampleKey = null;
   state.eventSignature = null;
+  state.chartSignature = null;
   // Live metric nodes and advanced table row maps are populated once by
   // mountSkeleton() and updated in place; never clear them on device switches.
 }
@@ -1142,6 +1144,9 @@ function verifiedChangeEvents(payload) {
 function renderCharts(payload) {
   const e = state.elements;
   const events = verifiedChangeEvents(payload);
+  const signature = `${state.lastSampleKey || ""}:${events.map(event => event.eventId).join(",")}`;
+  if (state.chartSignature === signature) return;
+  state.chartSignature = signature;
   drawChart(e.powerPlot, POWER_SERIES, state.samples, events);
   drawChart(e.phasePlot, PHASE_SERIES, state.samples, events);
 }
@@ -1164,6 +1169,7 @@ function formatCommandTiming(timing) {
     for (const wait of waits) {
       const blockers = (wait.blocker_codes || []).join(", ") || "(none)";
       lines.push(`  Preflight wait #${wait.attempt ?? "?"} (${wait.check || "preflight"}): ` +
+        `evidence=${wait.evidence_source || "acquisition"} · requested=${Boolean(wait.acquisition_requested)} · ` +
         `waited ${formatTimingSeconds(wait.waited_s)} · evaluation ${formatTimingSeconds(wait.preflight_evaluation_s)} · ` +
         `ready=${wait.ready} · blockers=${blockers} · ` +
         `diagnostics=${JSON.stringify(wait.requested_diagnostics || [])} · ` +
@@ -1180,6 +1186,14 @@ function formatCommandTiming(timing) {
     `post-write cycle wait: ${formatTimingSeconds(timing.post_write_cycle_wait_s)}`);
   if (timing.gateway_timing) {
     lines.push(`Gateway reported timing: ${JSON.stringify(timing.gateway_timing)}`);
+    const gateway = timing.gateway_timing;
+    if (gateway.write_transmission_ack_ms !== undefined ||
+        gateway.readback_verified_ms !== undefined) {
+      lines.push(`Gateway write acknowledgement: ${formatTimingSeconds(
+        (gateway.write_transmission_ack_ms ?? 0) / 1000)} · ` +
+        `verified register readback: ${formatTimingSeconds(
+          (gateway.readback_verified_ms ?? 0) / 1000)}`);
+    }
   }
   if (timing.readback_timing_note) lines.push(`Timing note: ${timing.readback_timing_note}`);
   return lines;
@@ -1772,6 +1786,25 @@ async function saveResearchEnvelope(recaptureBaseline) {
   }
 }
 
+function onMeasurementCycle(event) {
+  const deviceId = event?.detail?.device_id;
+  if (!state.active || !deviceId || deviceId !== state.deviceId) return;
+  if (state.timers.measurement !== null) return;
+  state.timers.measurement = setTimeout(() => {
+    state.timers.measurement = null;
+    if (!state.active || !state.deviceId || state.deviceId !== deviceId) return;
+    if (state.inFlight) {
+      onMeasurementCycle(event);
+      return;
+    }
+    refresh();
+  }, 25);
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("ari:measurement-cycle", onMeasurementCycle);
+}
+
 export async function loadControlWorkspace(deviceId) {
   if (!state.host) {
     state.host = document.getElementById("control-body");
@@ -1802,6 +1835,10 @@ export function pauseControlWorkspace() {
   if (state.timers.refresh !== null) {
     clearInterval(state.timers.refresh);
     state.timers.refresh = null;
+  }
+  if (state.timers.measurement !== null) {
+    clearTimeout(state.timers.measurement);
+    state.timers.measurement = null;
   }
   if (state.controller) state.controller.abort();
   state.controller = null;

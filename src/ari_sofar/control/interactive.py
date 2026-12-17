@@ -118,7 +118,8 @@ POST_WRITE_REFRESH_DIAGNOSTICS = CONTROL_ACQUISITION_DIAGNOSTICS
 # the preserved read-only 0x118D/0x118F fields, so duplicate blocks are omitted.
 COMMAND_PREFLIGHT_ACQUISITION = {
     PASSIVE_SCHEDULE_REGISTER_ADDRESS: {
-        "diagnostics_plans": ("fault_status", "bms", "passive_configuration"),
+        "diagnostics_plans": ("fault_status", "bms", "passive_configuration",
+                              "battery_limits", "battery_configured_limits"),
         "diagnostic_blocks": {},
     },
     OPERATING_MODE_REGISTER_ADDRESS: {
@@ -187,6 +188,8 @@ RETRYABLE_FRESHNESS_BLOCKER_CODES = frozenset({
     "required_measurement_not_control_fresh",
     "passive_schedule_readback_stale",
     "persisted_passive_schedule_mismatch",
+    "battery_limit_voltage_unavailable",
+    "battery_current_limit_missing_or_stale",
 })
 
 PARAMETERS = (
@@ -4582,11 +4585,17 @@ class InteractiveControlManager:
             register, {"diagnostics_plans": CONTROL_ACQUISITION_DIAGNOSTICS,
                        "diagnostic_blocks": {}})
         preflight_plans = tuple(preflight_spec.get("diagnostics_plans") or ())
+        if action == "restore" and register == PASSIVE_SCHEDULE_REGISTER_ADDRESS:
+            preflight_plans = tuple(
+                name for name in preflight_plans
+                if name not in ("battery_limits", "battery_configured_limits"))
         preflight_blocks = dict(preflight_spec.get("diagnostic_blocks") or {})
+        initial_evidence_source = None
         while True:
-            # Actively request fresh command-required telemetry through the
-            # existing single-owner worker before every preflight evaluation.
-            # Never merely poll the database while an adaptive scheduler defers.
+            # First evaluate the already persisted telemetry through the
+            # unchanged fail-closed freshness/protection policy. Only when
+            # command-required evidence is missing or stale request fresh
+            # acquisition through the existing single-owner worker.
             remaining_budget = recovery_wait_requested - (
                 time.monotonic() - wait_started)
             if attempts > 0 and recovery_wait_requested > 0 and \
@@ -4596,12 +4605,27 @@ class InteractiveControlManager:
                                 max(0.0, remaining_budget))
                             if recovery_wait_requested > 0 else
                             self.physical_refresh_wait_s)
-            refresh_started = time.perf_counter()
-            last_control_acquisition = self._request_control_acquisition(
-                acquisition_control, reason=f"preflight:{action}",
-                wait_s=refresh_wait, diagnostics_plans=preflight_plans,
-                diagnostic_blocks=preflight_blocks)
-            refresh_elapsed = time.perf_counter() - refresh_started
+            refresh_elapsed = 0.0
+            if attempts == 0:
+                last_control_acquisition = {
+                    "requested": False,
+                    "reason": "preflight_existing_fresh_evidence",
+                    "completed": True,
+                    "timed_out": False,
+                    "requested_diagnostics": list(preflight_plans),
+                    "requested_diagnostic_blocks": dict(preflight_blocks),
+                    "requested_optional": list(CONTROL_ACQUISITION_OPTIONAL),
+                    "waited_s": 0.0,
+                }
+                evidence_source = "existing_fresh_persisted_evidence"
+            else:
+                refresh_started = time.perf_counter()
+                last_control_acquisition = self._request_control_acquisition(
+                    acquisition_control, reason=f"preflight:{action}",
+                    wait_s=refresh_wait, diagnostics_plans=preflight_plans,
+                    diagnostic_blocks=preflight_blocks)
+                refresh_elapsed = time.perf_counter() - refresh_started
+                evidence_source = "fresh_priority_acquisition"
             evaluation_started = time.perf_counter()
             preflight, frame = self._physical_preflight(
                 device, session, authorization, original_value=original_value,
@@ -4611,12 +4635,19 @@ class InteractiveControlManager:
                 action=action, register_address=register)
             evaluation_elapsed = time.perf_counter() - evaluation_started
             attempts += 1
+            if initial_evidence_source is None:
+                initial_evidence_source = evidence_source
             blocker_codes = [item.get("code") for item in preflight.get("blockers") or []]
             if timing is not None:
                 timing["preflight_waits"].append({
                     "attempt": attempts,
                     "check": f"preflight_acquisition:{action}",
-                    "acquisition_reason": f"preflight:{action}",
+                    "evidence_source": evidence_source,
+                    "acquisition_requested": bool(
+                        last_control_acquisition.get("requested")),
+                    "acquisition_reason": (
+                        f"preflight:{action}"
+                        if last_control_acquisition.get("requested") else None),
                     "requested_diagnostics": list(
                         last_control_acquisition.get("requested_diagnostics") or []),
                     "requested_diagnostic_blocks": dict(
@@ -4637,25 +4668,31 @@ class InteractiveControlManager:
                 break
             if initial_blocker_codes is None:
                 initial_blocker_codes = blocker_codes
-            if recovery_wait_requested <= 0 or not blocker_codes or \
-                    any(code not in RETRYABLE_FRESHNESS_BLOCKER_CODES
-                        for code in blocker_codes):
+            if not blocker_codes or any(
+                    code not in RETRYABLE_FRESHNESS_BLOCKER_CODES
+                    for code in blocker_codes):
                 break
-            remaining = recovery_wait_requested - (time.monotonic() - wait_started)
-            if remaining <= 0:
-                break
-            if acquisition_control is None or not last_control_acquisition.get(
-                    "requested"):
-                time.sleep(min(max(0.01, self.physical_recovery_poll_s), remaining))
-            else:
-                time.sleep(min(0.05, remaining))
+            if attempts >= 2:
+                if recovery_wait_requested <= 0:
+                    break
+                remaining = (recovery_wait_requested -
+                             (time.monotonic() - wait_started))
+                if remaining <= 0:
+                    break
+                if acquisition_control is None or not last_control_acquisition.get(
+                        "requested"):
+                    time.sleep(min(max(0.01, self.physical_recovery_poll_s), remaining))
+                else:
+                    time.sleep(min(0.05, remaining))
         if timing is not None:
             timing["preflight_s"] = round(
                 time.perf_counter() - preflight_started, 3)
+            timing["preflight_initial_evidence_source"] = initial_evidence_source
         recovery_wait_info = {
             "requested_s": recovery_wait_requested,
             "waited_s": round(max(0.0, time.monotonic() - wait_started), 3),
             "attempts": attempts,
+            "initial_evidence_source": initial_evidence_source,
             "initial_blocker_codes": initial_blocker_codes or [],
             "only_freshness_blockers_retried": bool(
                 initial_blocker_codes and all(

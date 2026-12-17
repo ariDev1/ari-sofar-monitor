@@ -389,7 +389,8 @@ class RemoteRtuTransport(RegisterTransport):
                 "configured_min_gap_ms", "effective_min_gap_ms",
                 "observed_host_gap_ms", "serial_latency_ms",
                 "serial_response_latency_ms", "gateway_processing_ms",
-                "gateway_handling_ms", "channel_wait_ms"):
+                "gateway_handling_ms", "channel_wait_ms",
+                "write_transmission_ack_ms", "readback_verified_ms"):
             value = timing.get(key)
             if value is not None and (isinstance(value, bool) or
                                       not isinstance(value, (int, float))):

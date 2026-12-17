@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -1530,6 +1531,59 @@ def _schedule_values_from_block(block: Mapping[str, Any]) -> dict[str, int]:
     return values
 
 
+def _check_passive_battery_currents(frame, freshness, schedule, block):
+    """Compare proposed signed battery power to fresh measured A limits."""
+    voltage = frame.measurements.get("battery_voltage_v")
+    voltage_state = freshness.get("battery_voltage_v")
+    volts = (voltage.value if voltage is not None and voltage_state is not None
+             and voltage_state.usable_for_control and
+             isinstance(voltage.value, (int, float)) and
+             not isinstance(voltage.value, bool) and
+             math.isfinite(voltage.value) and voltage.value > 0 else None)
+    if volts is None:
+        block("battery_limit_voltage_unavailable",
+              "Fresh positive battery voltage is required to evaluate proposed current")
+    result = {}
+    for direction, watts, names in (
+            ("charge", max(0, schedule["blo_w"], schedule["bup_w"]),
+             ("battery_charge_limit_a", "battery_configured_charge_limit_a")),
+            ("discharge", max(0, -schedule["blo_w"]),
+             ("battery_discharge_limit_a", "battery_configured_discharge_limit_a"))):
+        if not watts:
+            continue
+        limits = {}
+        for name in names:
+            measurement = frame.measurements.get(name)
+            classification = freshness.get(name)
+            value = (measurement.value if measurement is not None and
+                     classification is not None and
+                     classification.usable_for_control and
+                     measurement.unit == "A" and
+                     isinstance(measurement.value, (int, float)) and
+                     not isinstance(measurement.value, bool) and
+                     math.isfinite(measurement.value) and
+                     measurement.value > 0 else None)
+            if value is None:
+                block("battery_current_limit_missing_or_stale",
+                      f"Fresh positive {name} in A is required for {direction}",
+                      measurement=name)
+            else:
+                limits[name] = value
+        amps = watts / volts if volts is not None else None
+        result[direction] = {
+            "proposed_max_w": watts, "battery_voltage_v": volts,
+            "approximate_current_a": amps, "limits_a": limits,
+            "basis": "P/V estimate at measured battery voltage; not BMS permission"}
+        if amps is not None:
+            for name, value in limits.items():
+                if amps > value:
+                    block("proposed_battery_current_exceeds_limit",
+                          f"Proposed {direction} {amps:.3f} A exceeds {name} "
+                          f"{value:.3f} A", measurement=name,
+                          approximate_current_a=amps, limit_a=value)
+    return result
+
+
 def evaluate_passive_schedule_preflight(
     *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
     authorization: PhysicalCommandAuthorization | None,
@@ -1764,6 +1818,12 @@ def evaluate_passive_schedule_preflight(
              "Signed AC LOAD total is declared unsupported by the 0x0500 mask; unavailable")
     freshness = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
         frame, reference_time=frame.reference_time)
+    # 0x0644/0x0645 are measured pack limits; 0x104B/0x104C are
+    # independently held configuration. Never substitute one for the other.
+    # Restoration stays available if limits fall below an earlier setpoint.
+    numerical_limits = (_check_passive_battery_currents(
+        frame, freshness, proposed_schedule, block)
+        if action != "restore" and proposed_schedule is not None else {})
     for name in required:
         measurement = frame.measurements.get(name)
         evaluation = freshness.get(name)
@@ -1866,6 +1926,7 @@ def evaluate_passive_schedule_preflight(
         "ready": not blockers,
         "physical_execution_available": not blockers,
         "command_scope": "0x1187/6 FC16 Gdes/Blo/Bup six-word passive schedule",
+        "numerical_battery_limits": numerical_limits,
         "block_width_resolution": {
             "selected_width": 6,
             "selected_registers": "0x1187-0x118C (Gdes, Blo, Bup high-word-first I32 W)",

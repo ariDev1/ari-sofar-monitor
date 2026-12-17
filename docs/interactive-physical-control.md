@@ -490,10 +490,22 @@ functions.
   of a bare `prepared_review_only`. BMS charge/discharge permission and
   dynamic-limit uncertainty remain explicit diagnostics; passive schedule
   preflight still enforces BMS protection words/bits, alarm warnings, fault,
-  electrical and freshness protections. Post-write telemetry refresh is
-  requested asynchronously through the single-owner worker so the apply
-  response does not block waiting for every diagnostics plan; the next
-  preflight/restore still requires fresh telemetry with unchanged thresholds.
+  electrical and freshness protections. Command preflight first evaluates the
+  already persisted telemetry through the same fail-closed freshness and
+  protection policy; only missing or stale required evidence triggers a
+  bounded priority refresh through the existing single-owner worker. A stale
+  or missing numerical battery pack/configured current limit is treated as a
+  freshness blocker and retried only within the bounded window; a real safety
+  blocker stops without waiting or bypassing. Passive schedule preflight
+  requests both `battery_limits` and `battery_configured_limits` (and
+  restoration excludes both so restoration remains available if limits change
+  or become stale). Post-write telemetry refresh is requested asynchronously
+  through the single-owner worker so the apply response does not block waiting
+  for every diagnostics plan; the next preflight/restore still requires fresh
+  telemetry with unchanged thresholds. The viewer subscribes to the existing
+  measurement WebSocket cycle events so live electrical cards refresh while a
+  command is in flight, without a second acquisition worker; chart redraws are
+  skipped when the sample/event signature is unchanged.
 - Authorization is a compact dialog opened from the workspace status strip when
   needed: explicit on-site, independent-shutdown-ready and explicit-write
   confirmations plus bounded command/session/validity limits call

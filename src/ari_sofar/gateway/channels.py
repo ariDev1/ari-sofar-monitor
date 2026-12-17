@@ -598,6 +598,17 @@ class GatewayChannel:
                 self._last_failure_category = None
                 self._last_failure_message = None
                 self._recovery_until = 0.0
+            timing = self._timing_base(
+                serial_call_ms=(completed - serial_started) * 1000.0,
+                channel_wait_ms=wait_ms,
+                processing_ms=(completed - started) * 1000.0,
+                diagnostics=diagnostics)
+            timing.update({
+                "write_transmission_ack_ms": round(
+                    (write_at - serial_started) * 1000.0, 3),
+                "readback_verified_ms": round(
+                    (completed - write_at) * 1000.0, 3),
+            })
             return {
                 "request_status": "success",
                 "communication_outcome": "success",
@@ -617,11 +628,7 @@ class GatewayChannel:
                 "readback_match": list(readback_words) == list(words),
                 "physical_transmission": True,
                 "serial_transmission": True,
-                "timing": self._timing_base(
-                    serial_call_ms=(completed - serial_started) * 1000.0,
-                    channel_wait_ms=wait_ms,
-                    processing_ms=(completed - started) * 1000.0,
-                    diagnostics=diagnostics),
+                "timing": timing,
                 "serial_parameters": self.config.serial_parameters(),
             }
         finally:

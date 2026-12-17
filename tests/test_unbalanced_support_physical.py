@@ -9,6 +9,7 @@ from pathlib import Path
 import threading
 import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -16,6 +17,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from ari_sofar.acquisition import acquire_cycle
 from ari_sofar.catalogue import load_catalogue
 from ari_sofar.control.audit import ControlAuditStore
+from ari_sofar.command.unbalanced_support import _check_passive_battery_currents
 from ari_sofar.devices import Settings, get_device, load_settings
 from ari_sofar.ems.config import EmsConfig, EmsDeviceConfig, EmsLimits
 from ari_sofar.ems.simulator import encode_passive_setpoints
@@ -36,6 +38,32 @@ from test_load_acquisition import mask_words
 
 ROOT = Path(__file__).parents[1]
 V06 = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
+
+
+def test_passive_proposed_current_enforces_fresh_numeric_limits():
+    names = ("battery_voltage_v", "battery_charge_limit_a",
+             "battery_configured_charge_limit_a")
+    values = (400.0, 0.4, 35.0)
+    frame = SimpleNamespace(measurements={
+        name: SimpleNamespace(value=value, unit="V" if name == names[0] else "A")
+        for name, value in zip(names, values)})
+    freshness = {name: SimpleNamespace(usable_for_control=True) for name in names}
+    blockers = []
+    result = _check_passive_battery_currents(
+        frame, freshness, {"blo_w": 100, "bup_w": 200},
+        lambda code, detail, **extra: blockers.append({"code": code, **extra}))
+    assert result["charge"]["approximate_current_a"] == 0.5
+    assert blockers == [{
+        "code": "proposed_battery_current_exceeds_limit",
+        "measurement": "battery_charge_limit_a",
+        "approximate_current_a": 0.5, "limit_a": 0.4}]
+    freshness["battery_charge_limit_a"].usable_for_control = False
+    blockers.clear()
+    _check_passive_battery_currents(
+        frame, freshness, {"blo_w": 100, "bup_w": 200},
+        lambda code, detail, **extra: blockers.append({"code": code, **extra}))
+    assert any(item["code"] == "battery_current_limit_missing_or_stale"
+               for item in blockers)
 
 
 def _token(path: Path, value: str) -> Path:
@@ -528,6 +556,24 @@ def _make_physical_service(tmp_path):
                                                   "value": 268435456}}},
                       "success"),
                  ])
+        _add_aux(store, home.id, now - timedelta(seconds=1),
+                 "diagnostics_battery_limits", [
+                     ("battery_current_limits", 0x0644, 2, (1000, 1333), {
+                         "fields": {
+                             "battery_charge_current_limit": {
+                                 "value": 10.0, "unit": "A", "raw_words": [1000]},
+                             "battery_discharge_current_limit": {
+                                 "value": 13.33, "unit": "A", "raw_words": [1333]}}},
+                      "success")])
+        _add_aux(store, home.id, now - timedelta(seconds=1),
+                 "diagnostics_battery_configured_limits", [
+                     ("battery_configured_limits", 0x104B, 2, (3500, 3500), {
+                         "fields": {
+                             "battery_max_charge_current": {
+                                 "value": 35.0, "unit": "A", "raw_words": [3500]},
+                             "battery_max_discharge_current": {
+                                 "value": 35.0, "unit": "A", "raw_words": [3500]}}},
+                      "success")])
     finally:
         store.close()
     config = EmsConfig(
@@ -1298,6 +1344,8 @@ def test_gateway_command_endpoints_exact_six_word_schedule_and_reject_outside(tm
         assert envelope["words"] == [0, 0, 0, 0, 0, 100]
         assert envelope["readback_raw_words"] == [0, 0, 0, 0, 0, 100]
         assert envelope["readback_match"] is True
+        assert envelope["timing"]["write_transmission_ack_ms"] >= 0
+        assert envelope["timing"]["readback_verified_ms"] >= 0
         assert envelope["raw_request_hex"].startswith("01 10 11 87 00 06 0C")
         assert [fake_serial.registers[0x1187 + i] for i in range(6)] == [
             0, 0, 0, 0, 0, 100]
@@ -1451,29 +1499,17 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
                 "passive_configuration", "passive_scheduling",
                 "battery_limits"}
             assert fake_client.writes == [(0x1110, [3])]
-            assert len(acquisition_control.refresh_requests) == 3
+            # Fresh persisted evidence satisfies preflight without a redundant
+            # forced acquisition; only the asynchronous post-write refresh is
+            # requested. Stale/missing evidence still uses the bounded worker
+            # refresh path (covered separately).
+            assert len(acquisition_control.refresh_requests) == 1
             assert "command_request" not in acquisition_control.refresh_reasons
-            assert "preflight:apply" in acquisition_control.refresh_reasons
-            assert "post_write" in acquisition_control.refresh_reasons
+            assert "preflight:apply" not in acquisition_control.refresh_reasons
+            assert acquisition_control.refresh_reasons == ["post_write"]
             details = acquisition_control.refresh_request_details
-            assert [item["reason"] for item in details] == [
-                "preflight:apply", "preflight:apply", "post_write"]
-            # Refused schedule preflight (Self-use) and mode preflight are
-            # scoped to their command-specific reviewed plans/blocks.
+            assert [item["reason"] for item in details] == ["post_write"]
             assert details[0]["diagnostics_plans"] == (
-                "fault_status", "bms", "passive_configuration")
-            assert details[0]["diagnostic_blocks"] == {}
-            assert details[1]["diagnostics_plans"] == (
-                "fault_status", "bms", "energy_storage_mode",
-                "passive_configuration", "passive_scheduling")
-            assert details[1]["diagnostic_blocks"] == {
-                "passive_configuration": ["passive_timeout_group"],
-                "passive_scheduling": ["passive_scheduling_block"],
-            }
-            assert "battery_limits" not in details[1]["diagnostics_plans"]
-            # Post-write refresh remains asynchronous through the worker and
-            # keeps the full reviewed control plan set.
-            assert details[2]["diagnostics_plans"] == (
                 "fault_status", "bms", "energy_storage_mode",
                 "passive_configuration", "passive_scheduling",
                 "battery_limits")
@@ -1489,13 +1525,19 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
                 assert key in timing, key
             wait = timing["preflight_waits"][0]
             assert wait["check"] == "preflight_acquisition:apply"
-            assert wait["requested_diagnostics"] == list(
-                details[1]["diagnostics_plans"])
+            assert wait["evidence_source"] == \
+                "existing_fresh_persisted_evidence"
+            assert wait["acquisition_requested"] is False
+            assert wait["requested_diagnostics"] == [
+                "fault_status", "bms", "energy_storage_mode",
+                "passive_configuration", "passive_scheduling"]
             assert wait["requested_diagnostic_blocks"] == {
                 "passive_configuration": ["passive_timeout_group"],
                 "passive_scheduling": ["passive_scheduling_block"]}
-            assert wait["waited_s"] >= 0 and wait["ready"] is True
+            assert wait["waited_s"] == 0 and wait["ready"] is True
             assert wait["blocker_codes"] == []
+            assert timing["preflight_initial_evidence_source"] == \
+                "existing_fresh_persisted_evidence"
             assert timing["readback_s"] >= 0
             assert timing["post_write_refresh_requested"] is True
             state_after_mode = await (await client.get(
@@ -1535,22 +1577,23 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
             assert apply_sched["readback"]["match"] is True
             assert apply_sched["telemetry_refresh"]["requested"] is True
             assert apply_sched["telemetry_refresh"]["completed"] is True
-            assert len(acquisition_control.refresh_requests) == 5
+            assert len(acquisition_control.refresh_requests) == 2
             details = acquisition_control.refresh_request_details
-            assert [item["reason"] for item in details[3:]] == [
-                "preflight:apply", "post_write"]
-            assert details[3]["diagnostics_plans"] == (
-                "fault_status", "bms", "passive_configuration")
-            assert details[3]["diagnostic_blocks"] == {}
-            assert "passive_scheduling" not in details[3]["diagnostics_plans"]
-            assert "battery_limits" not in details[3]["diagnostics_plans"]
-            assert "energy_storage_mode" not in details[3]["diagnostics_plans"]
+            assert [item["reason"] for item in details] == [
+                "post_write", "post_write"]
+            assert details[1]["diagnostics_plans"] == (
+                "fault_status", "bms", "energy_storage_mode",
+                "passive_configuration", "passive_scheduling",
+                "battery_limits")
             sched_timing = apply_sched["timing"]
             assert sched_timing["register_hex"] == "0x1187"
             assert sched_timing["review_s"] is not None
+            assert sched_timing["preflight_initial_evidence_source"] == \
+                "existing_fresh_persisted_evidence"
             assert sched_timing["preflight_waits"][0][
                 "requested_diagnostics"] == [
-                "fault_status", "bms", "passive_configuration"]
+                "fault_status", "bms", "passive_configuration",
+                "battery_limits", "battery_configured_limits"]
             assert sched_timing["preflight_waits"][0][
                 "requested_diagnostic_blocks"] == {}
             assert sched_timing["write_s"] >= 0
@@ -1590,17 +1633,20 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
             assert restore["current_verified_values"]["bup_w"] == 0
             assert restore["current_verified_values"]["energy_storage_mode"] == 0
             assert restore["restored_original_values"]["bup_w"] == 0
-            assert len(acquisition_control.refresh_requests) == 9
-            assert "preflight:restore" in acquisition_control.refresh_reasons
-            restore_details = acquisition_control.refresh_request_details[5:]
+            assert len(acquisition_control.refresh_requests) == 4
+            restore_details = acquisition_control.refresh_request_details[2:]
             assert [item["reason"] for item in restore_details] == [
-                "preflight:restore", "post_write",
-                "preflight:restore", "post_write"]
+                "post_write", "post_write"]
             assert restore_details[0]["diagnostics_plans"] == (
-                "fault_status", "bms", "passive_configuration")
-            assert restore_details[2]["diagnostics_plans"] == (
                 "fault_status", "bms", "energy_storage_mode",
-                "passive_configuration", "passive_scheduling")
+                "passive_configuration", "passive_scheduling",
+                "battery_limits")
+            assert restore["restoration_steps"][0]["timing"][
+                "preflight_initial_evidence_source"] == \
+                "existing_fresh_persisted_evidence"
+            assert restore["restoration_steps"][1]["timing"][
+                "preflight_initial_evidence_source"] == \
+                "existing_fresh_persisted_evidence"
             for step in restore["restoration_steps"]:
                 step_timing = step["timing"]
                 assert step_timing["contract"] == "physical_command_timing_v1"
@@ -2709,6 +2755,25 @@ def test_apply_timing_breakdown_records_preflight_waits_review_write_readback_re
         return original_request(*args, **kwargs)
 
     manager._request_control_acquisition = slow_request
+    original_preflight = manager._physical_preflight
+    preflight_calls = {"count": 0}
+
+    def stale_first_preflight(device, session, authorization, **kwargs):
+        result, frame = original_preflight(
+            device, session, authorization, **kwargs)
+        preflight_calls["count"] += 1
+        if preflight_calls["count"] == 1:
+            return {
+                **result, "status": "BLOCKED", "ready": False,
+                "physical_execution_available": False,
+                "blockers": [{
+                    "code": "required_measurement_not_control_fresh",
+                    "detail": "synthetic stale telemetry"}],
+                "blocker_codes": ["required_measurement_not_control_fresh"],
+            }, frame
+        return result, frame
+
+    manager._physical_preflight = stale_first_preflight
 
     async def run():
         client = TestClient(TestServer(app))
@@ -2741,10 +2806,22 @@ def test_apply_timing_breakdown_records_preflight_waits_review_write_readback_re
             assert timing["contract"] == "physical_command_timing_v1"
             assert timing["review_s"] == review_timing["review_s"]
             assert timing["preflight_s"] >= 0.055, timing
-            assert len(timing["preflight_waits"]) == 1
-            wait = timing["preflight_waits"][0]
-            assert wait["attempt"] == 1
+            assert timing["preflight_initial_evidence_source"] == \
+                "existing_fresh_persisted_evidence"
+            assert len(timing["preflight_waits"]) == 2
+            first = timing["preflight_waits"][0]
+            assert first["attempt"] == 1
+            assert first["evidence_source"] == \
+                "existing_fresh_persisted_evidence"
+            assert first["acquisition_requested"] is False
+            assert first["ready"] is False
+            assert first["blocker_codes"] == [
+                "required_measurement_not_control_fresh"]
+            wait = timing["preflight_waits"][1]
+            assert wait["attempt"] == 2
             assert wait["check"] == "preflight_acquisition:apply"
+            assert wait["evidence_source"] == "fresh_priority_acquisition"
+            assert wait["acquisition_requested"] is True
             assert wait["requested_diagnostics"] == [
                 "fault_status", "bms", "energy_storage_mode",
                 "passive_configuration", "passive_scheduling"]
@@ -2755,6 +2832,10 @@ def test_apply_timing_breakdown_records_preflight_waits_review_write_readback_re
             assert wait["preflight_evaluation_s"] >= 0
             assert wait["ready"] is True
             assert wait["blocker_codes"] == []
+            assert applied["recovery_wait"]["only_freshness_blockers_retried"] is True
+            assert applied["recovery_wait"]["attempts"] == 2
+            assert applied["recovery_wait"]["initial_blocker_codes"] == [
+                "required_measurement_not_control_fresh"]
             assert timing["write_s"] >= 0
             assert timing["readback_s"] >= 0
             assert timing["pre_write_readback_s"] >= 0
@@ -2765,7 +2846,7 @@ def test_apply_timing_breakdown_records_preflight_waits_review_write_readback_re
             state = await (await client.get(
                 f"/api/v1/ems/devices/{home.id}/control")).json()
             stored = state["session"]["last_apply"]["timing"]
-            assert stored["preflight_waits"][0]["waited_s"] >= 0.055
+            assert stored["preflight_waits"][1]["waited_s"] >= 0.055
             assert state["session"]["last_review"]["timing"]["review_s"] >= 0
         finally:
             await client.close()
@@ -2843,7 +2924,8 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
                 0x1187, encode_passive_setpoints(0, 100, 200))
             assert applied["timing"]["preflight_waits"][0][
                 "requested_diagnostics"] == [
-                "fault_status", "bms", "passive_configuration"]
+                "fault_status", "bms", "passive_configuration",
+                "battery_limits", "battery_configured_limits"]
             state = await (await client.get(
                 f"/api/v1/ems/devices/{home.id}/control")).json()
             manual = state["manual_research"]
@@ -3292,6 +3374,80 @@ def test_partial_restoration_and_failed_readback_require_explicit_renewal(tmp_pa
                 f"/api/v1/ems/devices/{home.id}/control/session/end",
                 json={"revoke_authorization": True})).json()
             assert ended["request_status"] == "success"
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_stale_numeric_battery_limits_trigger_refresh_and_block_schedule_write(tmp_path):
+    service = _recovery_service(tmp_path, max_commands=6,
+                                max_session_duration_s=600)
+    app, home, production = service["app"], service["home"], service["production"]
+    fake_client, acquisition_control = (
+        service["fake_client"], service["runtime"].controls[home.id])
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "battery-limits"})).json()
+            assert started["request_status"] == "success", started
+            for values in ({"energy_storage_mode": 3},
+                           {"gdes_w": 0, "blo_w": 100, "bup_w": 200}):
+                proposed = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/propose",
+                    json={"values": values})).json()
+                assert proposed["request_status"] == "success", proposed
+                reviewed = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/review",
+                    json={})).json()
+                assert reviewed["review"]["executable"] is True, reviewed
+                if "blo_w" in values:
+                    store = Store(production)
+                    try:
+                        stale = (datetime.now(timezone.utc) -
+                                 timedelta(seconds=60)).isoformat()
+                        with store.db:
+                            store.db.execute(
+                                """UPDATE auxiliary_blocks
+                                   SET request_started_at=?, response_received_at=?
+                                   WHERE parameter_id='battery_current_limits'""",
+                                (stale, stale))
+                    finally:
+                        store.close()
+                applied = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/apply",
+                    json={"recovery_wait_s": 0})).json()
+                if "energy_storage_mode" in values:
+                    assert applied["request_status"] == "success", applied
+                else:
+                    assert applied["request_status"] == "failure", applied
+                    assert applied["physical_transmission"] is False
+                    codes = {item["code"] for item in applied["blockers"]}
+                    assert "battery_current_limit_missing_or_stale" in codes
+                    assert fake_client.writes == [(0x1110, [3])]
+                    timing = applied["timing"]
+                    assert len(timing["preflight_waits"]) == 2
+                    assert timing["preflight_waits"][0]["evidence_source"] == \
+                        "existing_fresh_persisted_evidence"
+                    assert timing["preflight_waits"][0]["ready"] is False
+                    wait = timing["preflight_waits"][1]
+                    assert wait["evidence_source"] == \
+                        "fresh_priority_acquisition"
+                    assert wait["acquisition_requested"] is True
+                    assert wait["requested_diagnostics"] == [
+                        "fault_status", "bms", "passive_configuration",
+                        "battery_limits", "battery_configured_limits"]
+                    assert applied["recovery_wait"][
+                        "only_freshness_blockers_retried"] is True
+                    assert applied["recovery_wait"]["protections_bypassed"] is False
+                    assert any(
+                        detail["diagnostics_plans"] == (
+                            "fault_status", "bms", "passive_configuration",
+                            "battery_limits", "battery_configured_limits")
+                        for detail in acquisition_control.refresh_request_details)
         finally:
             await client.close()
     asyncio.run(run())

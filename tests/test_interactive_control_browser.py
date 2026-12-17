@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 import threading
+import time
 
 import pytest
 from aiohttp import web
@@ -614,6 +615,76 @@ def test_browser_disconnect_and_expired_grant_restore_finish_workflow(tmp_path):
                     '/api/v1/ems/devices/inverter_home/control')).json()""")
                 assert state["session"] is None
                 assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_browser_live_measurement_websocket_event_refreshes_during_apply(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    original_write = service["fake_client"].write_words
+
+    def slow_write(*args, **kwargs):
+        time.sleep(0.6)
+        return original_write(*args, **kwargs)
+
+    service["fake_client"].write_words = slow_write
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1600, "height": 950})
+            page = context.new_page()
+            control_requests = []
+            apply_requested = threading.Event()
+            page.on("request", lambda request: control_requests.append(time.monotonic())
+                    if request.method == "GET" and request.url.endswith(
+                        f"/ems/devices/{service['home'].id}/control") else None)
+            page.on("request", lambda request: apply_requested.set()
+                    if request.method == "POST" and request.url.endswith(
+                        f"/ems/devices/{service['home'].id}/control/apply") else None)
+            try:
+                _open_control_workspace(page, service)
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                page.locator("#control-confirm-onsite").check()
+                page.locator("#control-confirm-shutdown").check()
+                page.locator("#control-confirm-write").check()
+                page.locator("#control-authorize-start").click()
+                page.wait_for_function("""() => document.getElementById(
+                    'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                    timeout=20000)
+                page.locator("#control-mode-select").select_option("3")
+                _seed_zero_schedule(service["production"], service["home"].id)
+                before = len(control_requests)
+                page.locator("#control-mode-apply").click()
+                for _ in range(100):
+                    if apply_requested.is_set():
+                        break
+                    page.wait_for_timeout(25)
+                assert apply_requested.is_set()
+                page.evaluate("""id => window.dispatchEvent(new CustomEvent(
+                    'ari:measurement-cycle', {detail: {device_id: id}}))""",
+                    service["home"].id)
+                page.wait_for_timeout(100)
+                assert len(control_requests) > before
+                # The live measurement cards remain rendered during the command.
+                assert page.locator("#control-live-grid [data-control-live] strong").first.inner_text() != "—"
+                try:
+                    page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
+                        document.getElementById('control-message')?.textContent || '')""",
+                        timeout=5000)
+                except Exception:
+                    raise AssertionError((
+                        page.locator("#control-message").inner_text(),
+                        page.locator("#control-status-badge").inner_text(),
+                        service["fake_client"].writes,
+                        page.locator("#control-settings-status").inner_text(),
+                    ))
+                assert service["fake_client"].writes == [(0x1110, [3])]
             finally:
                 page.close()
                 context.close()
