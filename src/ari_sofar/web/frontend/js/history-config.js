@@ -45,6 +45,7 @@ export const GROUPS = Object.freeze({
   ac: "Inverter AC / Grid (PCC)",
   pv: "DC input",
   battery: "Battery (inverter-reported)",
+  load: "Signed AC LOAD",
   internal: "Internal (live)",
   bms: "Battery / BMS diagnostics",
   diag_internal: "Internal diagnostics",
@@ -61,6 +62,7 @@ export const FIELDS = Object.freeze({
   ac: ["P", "Q", "Q_EST", "U", "I", "S", "N", "PF", "f"],
   pv: ["P", "U", "I"],
   battery: ["P", "U", "I", "SOC", "SOH", "TEMP"],
+  load: ["P"],
   internal: ["STATE", "BUS"],
   bms: ["SOC", "SOH", "U", "I", "CAP", "TEMP", "CLIMIT", "DLIMIT"],
   diag_internal: ["LEAK", "BAL", "IDC_R", "IDC_S", "IDC_T", "UDC_R", "UDC_S",
@@ -216,6 +218,11 @@ export function channelFor(group, location, field, phase) {
     if (phase !== "total") return null;
     return `battery1_${{P: "power", U: "voltage", I: "current",
       SOC: "soc", SOH: "soh", TEMP: "temperature"}[field]}`;
+  }
+  if (group === "load") {
+    if (field !== "P") return null;
+    return phase === "total" ? "load_active_power_total" :
+      `load_active_power_${phase}`;
   }
   if (group === "internal") {
     if (phase !== "total") return null;

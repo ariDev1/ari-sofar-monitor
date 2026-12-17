@@ -3,7 +3,7 @@ import {diagnostic, raw, catalogue, cycle, latest as latestSnapshot, auxiliarySn
   extendedDiagnostics} from "./api.js";
 import {displayUnit, hexWord, onlineGroups, setBitList, packLayoutText} from "./measurements.js";
 import {loadMeterDrawer} from "./meter.js";
-import {loadControlWorkspace, pauseControlWorkspace} from "./inverter-control.js";
+import {loadControlTechnicalDiagnostics} from "./inverter-control.js";
 let currentDevice = null, currentCycle = null, lastRaw = null;
 // A drawer render is superseded only by another drawer render or by a device
 // change. Background measurement refreshes advance their own context counter
@@ -900,10 +900,6 @@ async function loadDrawer(name, deviceId, cycleId) {
     await loadMeterDrawer(deviceId);
     return;
   }
-  if (name === "control") {
-    await loadControlWorkspace(deviceId);
-    return;
-  }
   if (name === "device") {
     const host = body(name);
     host.replaceChildren();
@@ -1322,6 +1318,10 @@ async function loadDrawer(name, deviceId, cycleId) {
       body(name).append(communicationCard(payload.communication, currentDevice));
     }
     for (const block of payload.blocks) body(name).append(card(`Block ${block.name.toUpperCase()}`, block));
+    const controlHost = document.createElement("div");
+    controlHost.id = "control-technical-diagnostics";
+    body(name).append(controlHost);
+    loadControlTechnicalDiagnostics(deviceId, controlHost).catch(() => {});
   } else if (name === "raw") {
     const blockFilter = document.getElementById("raw-block").value;
     const rawHost = body(name);
@@ -1421,7 +1421,6 @@ function showError(error) {
 function close() {
   const open = document.querySelector(".drawer:not([hidden])");
   const wasOpen = Boolean(open);
-  if (open?.dataset.drawer === "control") pauseControlWorkspace();
   for (const drawer of document.querySelectorAll(".drawer")) drawer.hidden = true;
   for (const button of document.querySelectorAll("[data-open]")) button.setAttribute("aria-expanded", "false");
   if (wasOpen && returnFocus?.isConnected) returnFocus.focus();

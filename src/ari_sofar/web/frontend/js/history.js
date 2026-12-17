@@ -11,6 +11,7 @@ import {FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
 import {isPanelCollapsed, isPanelContentHidden, isPanelFocused,
   isPanelHiddenByFocus, onPanelExpanded, onFocusChange, setPanelSummary} from "./workspace.js";
 import {rollingTrend, stepPath, monotonePath} from "./trend.js";
+import {getBaselineState} from "./baseline.js";
 import {niceTickValues} from "./chart.js";
 import {applyMeasurementIndicator, measurementIndicator,
   qualificationDescription} from "./measurement-presentation.js";
@@ -651,6 +652,7 @@ function groupTitle() {
   return `${fieldLabel(state.field)}(t) · ${
     state.group === "ac" ? state.location === "pcc" ? "Grid (PCC)" : "Inverter AC" :
       state.group === "pv" ? "DC input" :
+      state.group === "load" ? "Signed AC LOAD" :
       state.group === "internal" ? "Internal" : "Battery"}`;
 }
 function plotDimensions(svg) {
@@ -790,6 +792,29 @@ export function renderPlot() {
       class: "history-command-label"});
     eventLabel.textContent = (event.label || "command").slice(0, 28);
     svg.append(eventLabel);
+  }
+  const baseline = getBaselineState();
+  const baselineTime = baseline?.captured_at ? Date.parse(baseline.captured_at) : NaN;
+  if (baseline && Number.isFinite(baselineTime) && baselineTime >= start && baselineTime <= end) {
+    const bx = x(baselineTime);
+    const marker = node("line", {x1: bx, x2: bx, y1: dims.plotTop, y2: dims.plotBottom,
+      class: "history-baseline-marker", "data-baseline-at": baseline.captured_at});
+    const title = node("title");
+    title.textContent = `Baseline captured · ${baseline.window_ended_at || baseline.captured_at} · ` +
+      `${baseline.sample_count} samples / ${Number(baseline.window_seconds || 0).toFixed(1)} s window`;
+    marker.append(title);
+    svg.append(marker);
+    label(svg, Math.min(dims.plotRight - 4, bx + 3), dims.plotBottom - 5,
+      "baseline", "start", "history-baseline-label");
+  }
+  for (const s of state.series.filter(s => state.visible.has(s.phase) || diagnostic)) {
+    const reference = baseline?.values?.[s.channel];
+    if (!Number.isFinite(Number(reference))) continue;
+    const ry = y(Number(reference));
+    if (ry < dims.plotTop || ry > dims.plotBottom) continue;
+    svg.append(node("line", {x1: dims.plotLeft, x2: dims.plotRight, y1: ry, y2: ry,
+      class: "history-baseline-reference", "data-baseline-channel": s.channel,
+      "data-baseline-value": Number(reference)}));
   }
   element("chart-title").textContent = groupTitle() + (incrementMode ? " · derived increment" : "");
   const diagnosticPower = state.group === "ac" && state.field === "P" &&

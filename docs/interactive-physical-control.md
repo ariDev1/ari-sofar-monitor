@@ -650,3 +650,36 @@ while old captures remain compatible. No physical write was transmitted during
 development; see
 [remote-power-block-0x1105-commissioning](research/remote-power-block-0x1105-commissioning.md)
 for the exact supervised first-command procedure and evidence gaps.
+
+## 17. Integrated instrument control panel (unified workspace)
+
+The separate full-screen Inverter Control drawer is removed. The existing
+**Inverter Control** button now toggles a compact, collapsible control panel
+inside the main electrical instrument; closing it restores the unchanged
+monitoring view. The main instrument's animated AC bars, phase/PCC/DC/battery
+measurements, internal measurements, four-quadrant diagram and history charts
+remain visible and are reused without duplicated measurement cards or charts.
+
+Controls are grouped by electrical function: operating mode (commissioned
+Self-use/Passive); Passive battery/grid scheduling (Gdes/Blo/Bup with Blo≤Bup,
+shown only when Passive is verified); and AC power regulation. Reactive power
+target is the physically commissioned `0x1105/5` command; Power factor and
+active input/output limits are visibly marked prepared/not commissioned and are
+not executable. Reactive command values (percent/raw) are visually distinct
+from measured inverter Q in var; the 10 kVA approximate conversion is labelled
+assumed/unverified. Self-use hides Passive scheduling unobtrusively without
+warning banners. A compact session toolbar keeps session state, remaining time/
+commands, Restore & finish and a compact authorization dialog; emergency
+breach/restoration warnings remain prominent.
+
+The existing measurement section includes a timestamped baseline comparison
+(captured from a recent window of persisted snapshots; baseline mean, current,
+observation mean and Δ for battery, PV, inverter P/Q, phase powers, PCC P/Q,
+signed LOAD and DC bus). Baselines persist locally until explicitly
+recalculated or cleared and are never silently recaptured. The existing history
+chart adds a Signed AC LOAD group, baseline reference markers and uses existing
+gap-aware samples, auto/manual scaling, zero reference, event markers and
+30 s/1 min/5 min windows. Technical control diagnostics, timing and audit
+details are rendered only in the existing Diagnostics utility. No gateway
+permission, physical command scope, acquisition owner or backend control contract
+was changed.

@@ -295,3 +295,86 @@
   .control-schedule-input { grid-template-columns: 1fr; }
   .control-form-grid { grid-template-columns: 1fr; }
 }
+
+/* Integrated collapsible control panel inside the main instrument. */
+.inverter-control-panel {
+  border: 1px solid var(--border-strong); border-radius: var(--radius-panel);
+  background: var(--surface); min-width: 0; padding: 5px 8px 6px;
+}
+.inverter-control-panel[hidden] { display: none; }
+.control-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.control-panel-head strong { color: var(--accent); font: 800 .64rem var(--mono); letter-spacing: .07em; text-transform: uppercase; }
+.control-panel-subtitle { margin-left: 8px; color: var(--muted); font: .54rem var(--mono); }
+.control-close { padding: 2px 7px; font: .56rem var(--mono); border: 1px solid var(--border); background: var(--inset); color: var(--text); }
+.control-inline { gap: 5px; }
+.control-inline .control-toolbar { padding: 4px 7px; gap: 3px; background: var(--surface-2); }
+.control-inline .control-status-head { gap: 6px; }
+.control-inline .control-status-badge { min-width: 76px; padding: 2px 5px; font-size: .52rem; }
+.control-inline .control-status-text { font-size: .60rem; }
+.control-inline .control-session-grid { font-size: .50rem; gap: 1px 10px; }
+.control-inline .control-auth-open { min-height: 23px; padding: 2px 6px; font-size: .52rem; }
+.control-inline .control-restore-compact { width: auto; min-height: 24px; padding: 2px 7px; font-size: .54rem; }
+.control-inline .control-message { min-height: 0; padding: 2px 6px; font-size: .54rem; border-left-width: 2px; }
+.control-inline .control-message:empty { display: none; }
+.control-inline .control-restoration-note { margin: 0; font-size: .50rem; }
+.control-inline .control-restoration-note[data-required="true"] { color: var(--warning); font-weight: 700; }
+.control-inline .control-break { padding: 3px 6px; font-size: .54rem; }
+.control-inline .control-break:empty, .control-inline #control-grid-breach:empty { display: none; }
+.control-inline .control-inline-status { margin: 0; font-size: .50rem; }
+.control-inline-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(272px, 1fr)); gap: 6px; align-items: start; }
+.control-inline-grid .control-card { padding: 5px 7px; background: var(--surface-2); }
+.control-inline-grid .control-card h3 { margin: 0 0 3px; font-size: .58rem; }
+.control-inline-grid .control-card h4 { font-size: .55rem; margin: 0 0 2px; }
+.control-inline-grid .control-setting-heading { margin-bottom: 2px; }
+.control-inline-grid .control-actual-line { font-size: .50rem; }
+.control-inline-grid .control-setting-row select { min-height: 29px; padding: 3px 6px; font-size: .64rem; }
+.control-inline-grid .control-apply { min-height: 28px; padding: 3px 7px; font-size: .54rem; }
+.control-inline-grid .control-verified { margin-top: 1px; font-size: .49rem; }
+.control-inline-grid .control-note-compact { margin: 1px 0 0; font-size: .49rem; }
+.control-inline-grid .control-schedule-row { padding: 3px 0; gap: 1px; }
+.control-inline-grid .control-schedule-title strong { font-size: .58rem; }
+.control-inline-grid .control-schedule-title span { font-size: .44rem; }
+.control-inline-grid .control-schedule-stats { font-size: .48rem; gap: 0 6px; }
+.control-inline-grid .control-slider-row { margin-top: 2px; gap: 4px; grid-template-columns: minmax(0, 1fr) 66px auto auto; }
+.control-inline-grid .control-schedule-input { grid-template-columns: minmax(0, 1fr) 66px auto; }
+.control-inline-grid .control-reaction-row .control-schedule-input { grid-template-columns: minmax(0, 1fr) 66px auto auto; }
+.control-inline-grid .control-slider-row input[type="range"] { height: 22px; }
+.control-inline-grid .control-slider-row input[type="number"] { min-height: 28px; padding: 1px 4px; font-size: .68rem; }
+.control-inline-grid .control-schedule-actions { margin-top: 3px; }
+.control-inline-grid .control-mode-required:empty { display: none; }
+.control-inline-grid .control-breach { border-color: var(--warning); }
+.control-inline-grid .control-mode-required { color: var(--warning); font-weight: 400; font-size: .48rem; }
+.control-commission-tag { display: inline-block; margin-left: 3px; padding: 0 3px; border: 1px solid var(--border); color: var(--muted); font: .44rem var(--mono); text-transform: uppercase; letter-spacing: .02em; }
+.control-commission-tag.control-commissioned { color: var(--good); border-color: var(--good); }
+.control-verified-command { color: var(--accent); }
+.control-verified-measurement { color: var(--phase-total); }
+.control-prepared-grid { margin-top: 3px; padding-top: 3px; border-top: 1px solid var(--row-divider); display: grid; gap: 1px; }
+.control-prepared-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: baseline; gap: 4px; color: var(--muted); font: .49rem var(--mono); }
+.control-prepared-value { color: var(--muted); font-weight: 400; }
+.control-prepared-row .control-commission-tag { margin-left: 0; }
+.control-energy-row { display: flex; flex-wrap: wrap; gap: 1px 12px; color: var(--muted); font: .48rem/1.3 var(--mono); }
+.control-energy-compact:empty { display: none; }
+.control-technical-diagnostics { margin-top: 8px; }
+.control-inline-grid #control-schedule-block[data-applicable="false"] #control-schedule-body { display: none; }
+.control-inline-grid #control-remote-block .control-verified-measurement { margin-top: 2px; }
+
+/* Compact timestamped baseline comparison inside the main measurement section. */
+.baseline-strip { margin: 3px 0 4px; padding: 3px 6px; border: 1px solid var(--border); background: var(--inset); }
+.baseline-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; font: .52rem/1.3 var(--mono); }
+.baseline-toolbar button { padding: 2px 6px; font: .52rem var(--mono); border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); }
+.baseline-toolbar button#baseline-capture { border-color: var(--accent); color: var(--accent); }
+.baseline-toolbar button:disabled { opacity: .45; cursor: not-allowed; }
+#baseline-status { color: var(--muted); }
+.baseline-comparison { display: flex; gap: 4px; overflow-x: auto; padding-top: 3px; }
+.baseline-empty { color: var(--muted); font: .50rem var(--mono); }
+.baseline-card { flex: 0 0 auto; min-width: 128px; padding: 2px 4px; border: 1px solid var(--border); background: var(--surface); font: .46rem/1.25 var(--mono); }
+.baseline-label { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px; }
+.baseline-values { display: grid; grid-template-columns: 1fr 1fr; gap: 0 5px; }
+.baseline-values > span { display: flex; gap: 3px; align-items: baseline; white-space: nowrap; }
+.baseline-values small { color: var(--muted); font-size: .42rem; text-transform: uppercase; }
+.baseline-values strong { color: var(--text); font-weight: 700; font-size: .50rem; font-variant-numeric: tabular-nums; }
+.baseline-up strong { color: var(--warning); }
+.baseline-down strong { color: var(--good); }
+.history-baseline-marker { stroke: var(--accent); stroke-width: 1.3; stroke-dasharray: 5 3; vector-effect: non-scaling-stroke; }
+.history-baseline-label { fill: var(--accent); font: 9px var(--mono); }
+.history-baseline-reference { stroke: var(--accent); stroke-width: 1; stroke-dasharray: 3 3; opacity: .75; vector-effect: non-scaling-stroke; }

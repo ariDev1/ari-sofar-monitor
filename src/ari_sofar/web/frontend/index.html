@@ -35,7 +35,7 @@
       </details>
     </div>
     <nav class="utility-controls" aria-label="Evidence utilities">
-      <button type="button" class="utility-button control-open-button" data-open="control" id="control-open" title="Inverter Control workspace — bounded authorized manual control for ARI"><small>Inverter Control</small><strong id="control-summary">ARI · manual</strong></button>
+      <button type="button" class="utility-button control-open-button" id="control-open" aria-expanded="false" aria-controls="inverter-control-panel" title="Toggle integrated inverter control panel"><small>Inverter Control</small><strong id="control-summary">ARI · manual</strong></button>
       <button type="button" class="utility-button" data-open="diagnostics" title="Communication and acquisition diagnostics"><small>Diagnostics</small><strong id="diag-summary">No data</strong></button>
       <button type="button" class="utility-button" data-open="raw" title="Original stored register words"><small>Raw registers</small><strong id="raw-summary">No block</strong></button>
       <button type="button" class="utility-button" data-open="export" title="Export stored raw, decoded or calculated measurements"><small>Data export</small><strong>CSV / JSONL</strong></button>
@@ -58,6 +58,13 @@
     <div id="device-chips" class="device-chips" aria-label="Configured inverter states"></div>
     <span class="strip-state" id="strip-state" role="status" aria-live="polite"></span>
   </section>
+  <section class="inverter-control-panel" id="inverter-control-panel" hidden aria-label="Integrated inverter control panel">
+    <div class="control-panel-head">
+      <div><strong>Inverter Control</strong><span id="control-panel-subtitle" class="control-panel-subtitle">ARI · integrated operator panel</span></div>
+      <button type="button" id="control-close" class="control-close" aria-label="Close inverter control panel">Close</button>
+    </div>
+    <div id="control-body" class="control-workspace" aria-live="polite"></div>
+  </section>
   <section class="ac-section" aria-label="Three-phase electrical measurements">
     <div class="ac-header">
       <div id="ac-keys" class="ac-keys" aria-label="Key reported totals"></div>
@@ -72,6 +79,14 @@
               title="Phase sums and differences; reported totals are independent">Σ / Δ</button>
     </div>
     <div id="measurement-indicator-legend" class="measurement-indicator-legend" role="note"></div>
+    <section class="baseline-strip" id="baseline-strip" aria-label="Timestamped baseline comparison">
+      <div class="baseline-toolbar">
+        <button type="button" id="baseline-capture">Capture baseline</button>
+        <button type="button" id="baseline-clear" disabled>Clear baseline</button>
+        <span id="baseline-status" role="status" aria-live="polite">Baseline not captured.</span>
+      </div>
+      <div id="baseline-comparison" class="baseline-comparison"></div>
+    </section>
     <div id="ac-matrices" class="ac-matrices"></div>
     <div id="ac-consistency" class="ac-consistency" hidden>
       <div id="phase-sums" class="derived-values" aria-label="Calculated phase-sum comparisons"></div>
@@ -138,7 +153,7 @@
        <div class="history-meta"><span>Plotted points<strong id="history-count" title="Individual stored points across all visible series, not acquisition cycles">0</strong></span><span>Latest sample (UTC)<strong id="history-last">—</strong></span><span>Display mode<strong id="history-display-mode">Samples + step trace</strong></span></div>
        <div class="history-controls" id="history-controls" data-measurement-kind="instantaneous">
          <div class="history-row">
-           <div class="history-control-group history-context"><label for="history-group">Group</label><select id="history-group" aria-label="History measurement group"><option value="ac">AC</option><option value="pv">DC input</option><option value="battery">Battery (live)</option><option value="internal">Internal (live)</option><option value="bms">Battery / BMS diagnostics</option><option value="diag_internal">Internal diagnostics</option><option value="diag_system">System diagnostics</option><option value="counters">Device energy counters</option></select>
+           <div class="history-control-group history-context"><label for="history-group">Group</label><select id="history-group" aria-label="History measurement group"><option value="ac">AC</option><option value="pv">DC input</option><option value="battery">Battery (live)</option><option value="load">Signed AC LOAD</option><option value="internal">Internal (live)</option><option value="bms">Battery / BMS diagnostics</option><option value="diag_internal">Internal diagnostics</option><option value="diag_system">System diagnostics</option><option value="counters">Device energy counters</option></select>
            <select id="history-location" aria-label="Measurement point"><option value="inverter">Inverter AC</option><option value="pcc">Grid (PCC)</option></select></div>
            <div id="history-fields" class="history-control-group history-field-buttons" aria-label="Electrical quantity"></div>
            <div id="history-phases" class="history-control-group history-phase-controls" aria-label="Phase visibility"></div>
@@ -189,6 +204,5 @@
 <aside class="drawer" data-drawer="settings" hidden aria-label="Storage and stored settings"><header><span>Settings</span><button data-close type="button">Close</button></header><div id="storage-settings" class="storage-settings" aria-label="Measurement storage"></div><div class="drawer-controls"><button id="settings-refresh" type="button" title="Reload stored data only; no device request">Reload snapshots</button><button id="settings-compare" type="button">Compare devices</button><select id="settings-filter" aria-label="Comparison filter"><option value="all">All parameters</option><option value="different">Confirmed differences</option><option value="observed_raw">Different words · unverified</option><option value="identical">Identical</option><option value="unavailable">Unavailable</option><option value="semantics_unverified">Unverified</option><option value="firmware">Firmware</option><option value="regulation">Regulation</option><option value="battery">Battery</option><option value="internal">Internal</option></select></div><div class="drawer-controls"><button id="settings-copy" type="button" disabled>Copy snapshot</button><button id="settings-export" type="button" disabled>Export JSON</button><span id="settings-action-feedback" class="action-feedback" role="status" aria-live="polite"></span></div><div id="settings-body" class="drawer-body"></div></aside>
 <aside class="drawer" data-drawer="energy-counters" hidden aria-label="Stored energy counters"><header><span>Energy counters</span><button data-close type="button">Close</button></header><div class="drawer-controls"><button id="energy-refresh" type="button" title="Reload stored data only; no device request">Reload counters</button></div><div id="energy-counters-body" class="drawer-body"></div></aside>
 <aside class="drawer" data-drawer="meter" hidden aria-label="CHINT meter evidence"><header><span>CHINT DTSU666 · passive evidence</span><button data-close type="button">Close</button></header><div id="meter-body" class="drawer-body"></div></aside>
-<aside class="drawer control-drawer" data-drawer="control" hidden aria-label="Inverter Control workspace"><header><span>Inverter Control · operator workspace</span><button data-close type="button">Close</button></header><div id="control-body" class="drawer-body control-workspace" aria-live="polite"></div></aside>
 </body>
 </html>

@@ -8,10 +8,10 @@ import {
   interactiveControlResearchEnvelope,
   interactiveControlRestorationAuthorization, interactiveControlReconcile,
 } from "./api.js";
-import {renderTimeSeriesChart} from "./chart.js";
+import {baselineForField, getBaselineState} from "./baseline.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const REFRESH_MS = 1500;
+const REFRESH_MS = 5000;
 const MAX_SAMPLES = 240;
 const PASSIVE_REQUIRED_MESSAGE =
   "Passive Mode (mode 3) is required: apply Passive Mode and wait for verified readback before Apply Bup.";
@@ -423,30 +423,31 @@ function readbackText(parameter) {
 function mountSkeleton() {
   const host = state.host;
   host.replaceChildren();
-  const shell = el("div", {className: "control-shell"});
+  const shell = el("div", {className: "control-shell control-inline"});
 
-  // Status strip
-  const statusBand = el("section", {className: "control-status-band"});
+  const statusBand = el("section", {className: "control-status-band control-toolbar"});
   const statusLeft = el("div", {className: "control-status-head"});
   const statusBadge = el("span", {className: "control-status-badge", id: "control-status-badge"}, "Loading");
-  const statusText = el("span", {className: "control-status-text", id: "control-status-text"}, "Loading inverter control state…");
+  const statusText = el("span", {className: "control-status-text", id: "control-status-text"}, "Loading inverter control…");
   const authOpen = el("button", {type: "button", className: "control-auth-open",
-    id: "control-authorize-open", "aria-expanded": "false"}, "Authorize session…");
-  statusLeft.append(statusBadge, statusText, authOpen);
+    id: "control-authorize-open", "aria-expanded": "false"}, "Session…");
+  const restoreFinish = el("button", {type: "button", className: "control-restore-button control-restore-compact",
+    id: "control-restore-finish"}, "Restore & finish");
+  statusLeft.append(statusBadge, statusText, authOpen, restoreFinish);
   const statusHints = el("div", {className: "control-session-grid"});
-  const sessionState = el("span", {id: "control-session-state"}, "Session: —");
-  const authorizationState = el("span", {id: "control-authorization-state"}, "Authorization: —");
-  const budgetState = el("span", {id: "control-budget-state"}, "Command budget: —");
-  const acquisitionState = el("span", {id: "control-acquisition-state"}, "Acquisition: —");
-  const liveTimestamp = el("span", {id: "control-live-timestamp"}, "Live frame: —");
-  statusHints.append(sessionState, authorizationState, budgetState, acquisitionState, liveTimestamp);
+  const sessionState = el("span", {id: "control-session-state"}, "Session: inactive");
+  const authorizationState = el("span", {id: "control-authorization-state"}, "Authorization: none");
+  const budgetState = el("span", {id: "control-budget-state"}, "Remaining: —");
+  statusHints.append(sessionState, authorizationState, budgetState);
   const message = el("p", {className: "control-message", id: "control-message",
     role: "status", "aria-live": "polite"}, "");
-  statusBand.append(statusLeft, statusHints, message);
-
-  const layout = el("div", {className: "control-layout"});
-  const controlsColumn = el("div", {className: "control-column"});
-  const liveColumn = el("div", {className: "control-column"});
+  const gridBreach = el("p", {className: "control-breach", id: "control-grid-breach"}, "");
+  const restorationState = el("p", {className: "control-note control-restoration-note",
+    id: "control-restoration-state"}, "Original configuration verified");
+  const energySession = el("span", {className: "control-energy-compact", id: "control-energy-session"}, "");
+  const energyWindow = el("span", {className: "control-energy-compact", id: "control-energy-window"}, "");
+  statusBand.append(statusLeft, statusHints, message, gridBreach, restorationState,
+    el("div", {className: "control-energy-row"}, energySession, energyWindow));
 
   // Session authorization stays a compact dialog opened only when needed.
   const authModal = el("div", {className: "control-auth-modal", id: "control-auth-modal"});
@@ -509,15 +510,16 @@ function mountSkeleton() {
   authModal.append(authCard);
   authModal.hidden = true;
 
-  // Settings card
-  const settingsCard = el("section", {className: "control-card", id: "control-settings-card"});
-  settingsCard.append(el("h3", {}, "Manual inverter settings"));
-  const settingsStatus = el("p", {className: "control-note", id: "control-settings-status"}, "—");
-  settingsCard.append(settingsStatus);
+  const settingsGrid = el("div", {className: "control-inline-grid"});
+  const settingsStatus = el("p", {className: "control-note control-inline-status",
+    id: "control-settings-status"}, "—");
 
-  const modeBlock = el("div", {className: "control-setting-block"});
+  // Operating mode
+  const settingsCard = el("section", {className: "control-card", id: "control-settings-card"});
+  settingsCard.append(el("h3", {}, "Operating mode"));
   const modeHeading = el("div", {className: "control-setting-heading"});
-  modeHeading.append(el("h4", {}, "Operating mode"), el("span", {className: "control-actual-line", id: "control-mode-actual"}, "Actual: —"));
+  modeHeading.append(el("h4", {}, "Operating mode"),
+    el("span", {className: "control-actual-line", id: "control-mode-actual"}, "Actual: —"));
   const modeRow = el("div", {className: "control-setting-row"});
   const modeSelect = el("select", {id: "control-mode-select", "aria-label": "Inverter operating mode"});
   modeSelect.append(el("option", {value: "0"}, "0 · Self-use"),
@@ -525,14 +527,16 @@ function mountSkeleton() {
   const modeApply = el("button", {type: "button", className: "control-apply", id: "control-mode-apply"}, "Apply mode");
   const modeVerified = el("span", {className: "control-verified", id: "control-mode-verified"}, "Verified: —");
   modeRow.append(modeSelect, modeApply);
-  modeBlock.append(modeHeading, modeRow, modeVerified,
-    el("p", {className: "control-note"}, "Passive mode uses the stored Passive schedule; timeout fallback remains disabled (0/0)."));
+  settingsCard.append(modeHeading, modeRow, modeVerified,
+    el("p", {className: "control-note control-note-compact"}, "Modes beyond Self-use/Passive remain uncommissioned."));
 
-  const scheduleBlock = el("div", {className: "control-setting-block", id: "control-schedule-block"});
+  // Battery and grid scheduling (Passive)
+  const scheduleBlock = el("section", {className: "control-card control-setting-block", id: "control-schedule-block"});
   const scheduleHeading = el("div", {className: "control-setting-heading"});
-  scheduleHeading.append(el("h4", {}, "Passive schedule targets — Gdes / Blo / Bup"),
-    el("span", {className: "control-actual-line"}, "exact six-word FC16 0x1187/6"));
+  scheduleHeading.append(el("h4", {}, "Battery & grid scheduling"),
+    el("span", {className: "control-actual-line", id: "control-schedule-hint"}, ""));
   scheduleBlock.append(scheduleHeading);
+  const scheduleBody = el("div", {id: "control-schedule-body"});
   const scheduleRows = {};
   for (const spec of SCHEDULE_FIELDS) {
     const actual = el("span", {
@@ -554,7 +558,7 @@ function mountSkeleton() {
     const inputRow = el("div", {className: "control-slider-row control-schedule-input"});
     inputRow.append(slider, number, el("span", {className: "control-unit"}, "W"));
     row.append(head, inputRow);
-    scheduleBlock.append(row);
+    scheduleBody.append(row);
     scheduleRows[spec.key] = {actual, proposed, verified, slider, number, row};
   }
   const bupApply = el("button", {type: "button", className: "control-apply",
@@ -565,205 +569,73 @@ function mountSkeleton() {
   scheduleActions.append(bupApply, bupModeHint);
   const bupReadback = el("span", {className: "control-verified", id: "control-bup-readback"},
     "Latest readback: —");
-  scheduleBlock.append(
-    el("p", {className: "control-note"},
-      "One exact six-word FC16 0x1187/6 block: Gdes + import / − export, Blo + charge / − discharge, " +
-      "Bup 0–400 W max charge. Blo <= Bup is enforced; Passive Mode must be verified first."),
-    scheduleActions, bupReadback);
+  scheduleBody.append(scheduleActions, bupReadback);
+  scheduleBlock.append(scheduleBody);
 
-  const remoteBlock = el("section", {className: "control-advanced-box control-remote-block", id: "control-remote-block"});
+  // AC power regulation grouped by electrical function
+  const remoteBlock = el("section", {className: "control-card control-remote-block", id: "control-remote-block"});
   const remoteHeading = el("div", {className: "control-setting-heading"});
-  remoteHeading.append(el("h4", {}, "Real-time AC regulation — 0x1105/5"),
-    el("span", {className: "control-actual-line"}, "single contiguous five-word FC16 block"));
-  const remoteRow = el("div", {className: "control-setting-row"});
-  const remoteMode = el("select", {id: "control-remote-mode", "aria-label": "Remote power target"});
-  remoteMode.append(
-    el("option", {value: "reactive_q"}, "Reactive Q target (flags bit1)"),
-    el("option", {value: "power_factor"}, "Power factor target (flags bit1+bit2)"),
-    el("option", {value: "import_limit"}, "Active input limit (flags bit0)"));
+  remoteHeading.append(el("h4", {}, "AC power regulation"),
+    el("span", {className: "control-actual-line", id: "control-remote-state"}, "flags —"));
+  const reactiveRow = el("div", {className: "control-reaction-row"});
+  const reactiveTitle = el("div", {className: "control-schedule-title"});
+  reactiveTitle.append(el("strong", {}, "Reactive power target"),
+    el("span", {className: "control-commission-tag control-commissioned"}, "commissioned 0x1105/5"));
+  const remoteVerified = el("span", {className: "control-verified control-verified-command",
+    id: "control-remote-verified"}, "Verified command target: —");
+  const remoteSlider = el("input", {type: "range", id: "control-reactive-slider",
+    step: "0.1", value: "0", "aria-label": "Reactive power target slider percent"});
   const remoteValue = el("input", {type: "number", id: "control-remote-value",
-    step: "0.1", value: "0", "aria-label": "Remote AC regulation target value"});
+    step: "0.1", value: "0", "aria-label": "Reactive power target precise percent"});
   const remoteUnit = el("span", {className: "control-unit", id: "control-remote-unit"}, "%");
   const remoteApply = el("button", {type: "button", className: "control-apply",
-    id: "control-remote-apply"}, "Apply AC regulation");
-  remoteRow.append(remoteMode, remoteValue, remoteUnit, remoteApply);
-  const remoteVerified = el("span", {className: "control-verified", id: "control-remote-verified"},
-    "Verified block: —");
-  const remoteNote = el("p", {className: "control-note", id: "control-remote-note"},
-    "One atomic block write; flags are derived for the selected target and other setpoints preserved from verified state. " +
-    "Self-use/on-grid only for first commissioning; exact original five-word restore on Restore and finish. 0x110A/0x110B remain read-only.");
-  remoteBlock.append(remoteHeading, remoteRow, remoteVerified, remoteNote);
-  settingsCard.append(modeBlock, scheduleBlock);
-
-  const restoreRow = el("div", {className: "control-restore-row"});
-  const restorationState = el("p", {className: "control-note", id: "control-restoration-state"}, "—");
-  const restoreFinish = el("button", {type: "button", className: "control-restore-button",
-    id: "control-restore-finish"}, "Restore original configuration & finish");
-  restoreRow.append(restorationState, restoreFinish);
-  const gridBreach = el("p", {className: "control-breach", id: "control-grid-breach"}, "");
-  settingsCard.append(gridBreach, restoreRow);
-
-  controlsColumn.append(settingsCard);
-
-  // Live measurements card
-  const liveCard = el("section", {className: "control-card", id: "control-live-card"});
-  liveCard.append(el("h3", {}, "Live electrical measurements"));
-  const liveGrid = el("div", {className: "control-live-grid", id: "control-live-grid"});
-  for (const [key, label, unit] of LIVE_FIELDS) liveGrid.append(metricCard(key, label, unit));
-  const energyOne = el("p", {className: "control-note", id: "control-energy-session"}, "Session energy: —");
-  const energyTwo = el("p", {className: "control-note", id: "control-energy-window"}, "Current setting energy: —");
-  const reactiveObservation = el("p", {className: "control-note", id: "control-reactive-observation"},
-    "Reactive observation: —");
-  liveCard.append(liveGrid, energyOne, energyTwo, reactiveObservation);
-
-  // Graphs card
-  const graphCard = el("section", {className: "control-card", id: "control-graphs-card"});
-  graphCard.append(el("h3", {}, "Live response graphs"));
-  const graphWrap = el("div", {className: "control-graph-grid"});
-  const powerPlot = svgEl("svg", {className: "control-chart", id: "control-power-plot",
-    viewBox: "0 0 640 220", role: "img", "aria-label": "Live battery, PV, PCC and inverter power trend"});
-  const phasePlot = svgEl("svg", {className: "control-chart", id: "control-phase-plot",
-    viewBox: "0 0 640 220", role: "img", "aria-label": "Live PCC phase active power trend"});
-  const powerLegend = el("div", {className: "control-chart-legend", id: "control-power-legend"});
-  for (const [, label, cls] of POWER_SERIES) {
-    const item = el("span", {className: `control-legend-${cls}`});
-    item.append(el("i", {}), el("span", {}, label));
-    powerLegend.append(item);
+    id: "control-remote-apply"}, "Apply reactive Q");
+  const reactiveInputRow = el("div", {className: "control-slider-row control-schedule-input"});
+  reactiveInputRow.append(remoteSlider, remoteValue, remoteUnit, remoteApply);
+  const remoteActual = el("span", {className: "control-verified control-verified-measurement",
+    id: "control-remote-actual"}, "Measured inverter Q: —");
+  const remoteNote = el("p", {className: "control-note control-note-compact", id: "control-remote-note"}, "");
+  const preparedRows = el("div", {className: "control-prepared-grid"});
+  const preparedSpecs = [
+    ["control-pf", "Power factor target", "p.u."],
+    ["control-import", "Active input limit", "%"],
+    ["control-export", "Active output limit", "%"],
+  ];
+  const preparedInputs = {};
+  for (const [id, label, unit] of preparedSpecs) {
+    const row = el("div", {className: "control-prepared-row"});
+    const name = el("span", {className: "control-prepared-label"}, label);
+    const value = el("strong", {className: "control-prepared-value", id: `${id}-value`}, "—");
+    const tag = el("span", {className: "control-commission-tag"}, "prepared · not commissioned");
+    row.append(name, value, el("span", {className: "control-unit"}, unit), tag);
+    preparedRows.append(row);
+    preparedInputs[id] = value;
   }
-  const phaseLegend = el("div", {className: "control-chart-legend", id: "control-phase-legend"});
-  for (const [, label, cls] of PHASE_SERIES) {
-    const item = el("span", {className: `control-legend-${cls}`});
-    item.append(el("i", {}), el("span", {}, label));
-    phaseLegend.append(item);
-  }
-  const powerFigure = el("figure", {className: "control-chart-figure"});
-  powerFigure.append(el("figcaption", {}, "Power trend (W)"), powerPlot, powerLegend);
-  const phaseFigure = el("figure", {className: "control-chart-figure"});
-  phaseFigure.append(el("figcaption", {}, "PCC phase trend (W)"), phasePlot, phaseLegend);
-  graphWrap.append(powerFigure, phaseFigure);
-  graphCard.append(graphWrap);
+  remoteBlock.append(remoteHeading, reactiveTitle, remoteVerified, reactiveInputRow,
+    remoteActual, remoteNote, preparedRows);
 
-  liveColumn.append(liveCard, graphCard);
-  layout.append(controlsColumn, liveColumn);
-
-  // Advanced section
-  const advanced = el("details", {className: "control-advanced", id: "control-advanced"});
-  advanced.append(el("summary", {}, "Advanced · diagnostics, raw registers, protocol information & audit"));
-  const advancedBody = el("div", {className: "control-advanced-body"});
-  const advancedTop = el("div", {className: "control-advanced-grid"});
-  const readinessPre = el("pre", {className: "control-pre", id: "control-advanced-readiness"}, "No readiness data.");
-  const restrictionsPre = el("pre", {className: "control-pre", id: "control-advanced-restrictions"}, "No restriction data.");
-  const reviewPre = el("pre", {className: "control-pre", id: "control-advanced-review"}, "No review data.");
-  const sessionPre = el("pre", {className: "control-pre", id: "control-advanced-session"}, "No session data.");
-  const timingPre = el("pre", {className: "control-pre", id: "control-advanced-timing"}, "No command timing data.");
-  for (const [title, node] of [
-    ["Command-specific readiness & diagnostics", readinessPre],
-    ["Exact restrictions", restrictionsPre],
-    ["Proposal review, restoration plan & last command details", reviewPre],
-    ["Session, authorization & protocol details", sessionPre],
-    ["Apply / mode change phase timing breakdown", timingPre],
-  ]) {
-    const box = el("section", {className: "control-advanced-box"});
-    box.append(el("h4", {}, title), node);
-    advancedTop.append(box);
-  }
-  advancedBody.append(advancedTop);
-  advancedBody.append(remoteBlock);
-
-  const paramBox = el("section", {className: "control-advanced-box"});
-  paramBox.append(el("h4", {}, "Inverter parameters, actual raw readbacks & provenance"));
-  const paramTable = el("table", {className: "control-table", id: "control-advanced-parameter-table"});
-  const paramHead = el("tr");
-  for (const title of ["Parameter / register", "Actual physical readback", "Proposed",
-                       "Range / sign / evidence", "Availability / restriction", "Latest verified readback"]) {
-    paramHead.append(el("th", {}, title));
-  }
-  const paramBody = el("tbody", {id: "control-advanced-parameter-body"});
-  const paramThead = el("thead");
-  paramThead.append(paramHead);
-  paramTable.append(paramThead, paramBody);
-  paramBox.append(paramTable);
-  advancedBody.append(paramBox);
-
-  const acBox = el("section", {className: "control-advanced-box"});
-  acBox.append(el("h4", {}, "AC Power Regulation evidence — ARI and Labor actual readbacks"));
-  const acTable = el("table", {className: "control-table", id: "control-advanced-ac-table"});
-  const acHead = el("tr");
-  for (const title of ["Setting / register", "ARI actual", "Labor actual",
-                       "Documented meaning / range", "Proposal", "Availability / restriction"]) {
-    acHead.append(el("th", {}, title));
-  }
-  const acBody = el("tbody", {id: "control-advanced-ac-body"});
-  const acThead = el("thead");
-  acThead.append(acHead);
-  acTable.append(acThead, acBody);
-  acBox.append(acTable);
-  advancedBody.append(acBox);
-
-  const criteriaBox = el("section", {className: "control-advanced-box"});
-  criteriaBox.append(el("h4", {}, "Experimental grid-import criteria (bounded session envelope)"));
-  const criteriaRow = el("div", {className: "control-criteria-grid", id: "control-criteria-row"});
-  const criteriaInputs = {};
-  for (const [key, label] of [
-    ["total_margin_w", "Total margin (W)"],
-    ["phase_margin_w", "Phase margin (W)"],
-    ["rolling_total_margin_w", "Rolling total margin (W)"],
-    ["rolling_phase_margin_w", "Rolling phase margin (W)"],
-    ["energy_margin_wh", "Window energy margin (Wh)"],
-  ]) {
-    const input = el("input", {type: "number", id: `control-criteria-${key}`,
-      step: key === "energy_margin_wh" ? "0.05" : "1"});
-    criteriaInputs[key] = input;
-    const labelNode = el("label", {className: "control-field", for: input.id});
-    labelNode.append(el("span", {}, label), input);
-    criteriaRow.append(labelNode);
-  }
-  const criteriaButtons = el("div", {className: "control-button-row"});
-  const criteriaSave = el("button", {type: "button", id: "control-criteria-save"}, "Update criteria");
-  const baselineRecapture = el("button", {type: "button", id: "control-baseline-recapture"}, "Recapture baseline");
-  criteriaButtons.append(criteriaSave, baselineRecapture);
-  const gridEvaluation = el("p", {className: "control-note", id: "control-grid-evaluation"}, "—");
-  criteriaBox.append(criteriaRow, criteriaButtons, gridEvaluation);
-  advancedBody.append(criteriaBox);
-
-  const eventBox = el("section", {className: "control-advanced-box"});
-  eventBox.append(el("h4", {}, "Audit & command event markers"));
-  const eventTable = el("table", {className: "control-table", id: "control-advanced-event-table"});
-  const eventHead = el("tr");
-  for (const title of ["Time", "Event", "Label", "Physical transmission", "Details"]) {
-    eventHead.append(el("th", {}, title));
-  }
-  const eventBody = el("tbody", {id: "control-advanced-event-body"});
-  const eventThead = el("thead");
-  eventThead.append(eventHead);
-  eventTable.append(eventThead, eventBody);
-  eventBox.append(eventTable);
-  advancedBody.append(eventBox);
-
-  advanced.append(advancedBody);
-  shell.append(statusBand, layout, advanced, authModal);
+  settingsGrid.append(settingsCard, scheduleBlock, remoteBlock);
+  shell.append(settingsStatus, statusBand, settingsGrid, authModal);
   host.append(shell);
 
   state.elements = {
-    statusBadge, statusText, sessionState, authorizationState, budgetState,
-    acquisitionState, liveTimestamp, message,
-    authOpen, authModal, authClose, authCard,
+    statusBadge, statusText, authOpen, authModal, authClose, authCard,
     authSummary, authForm, authSetupNote, operatorInput, experimentInput,
     maxCommandsInput, durationInput, validityInput,
     confirmOnsite, confirmShutdown, confirmWrite, confirmWriteText,
     authorizeStart, authorizeRestore, startSession, cancelAuth, authStatusDetail,
     settingsStatus, modeHeading, modeActual: modeHeading.querySelector("#control-mode-actual") || document.getElementById("control-mode-actual"),
     modeSelect, modeApply, modeVerified,
-    remoteMode, remoteValue, remoteUnit, remoteApply, remoteVerified,
-    scheduleRows, bupSlider: scheduleRows.bup_w.slider,
-    bupNumber: scheduleRows.bup_w.number, bupApply,
-    bupModeHint, bupReadback, restorationState, restoreFinish, gridBreach,
-    energyOne, energyTwo, reactiveObservation, powerPlot, phasePlot,
-    readinessPre, restrictionsPre, reviewPre, sessionPre, timingPre,
-    paramBody, acBody, criteriaInputs, criteriaSave, baselineRecapture,
-    gridEvaluation, eventBody, advanced,
+    scheduleBlock, scheduleBody, scheduleRows,
+    bupApply, bupModeHint, bupReadback,
+    remoteBlock, remoteSlider, remoteValue, remoteUnit, remoteApply, remoteVerified,
+    remoteActual, remoteNote, remoteState: document.getElementById("control-remote-state"),
+    preparedInputs,
+    restorationState, restoreFinish, gridBreach,
+    energySession, energyWindow, message,
+    sessionState, authorizationState, budgetState,
+    authStatusDetail,
   };
-  // The compact actual line is stored by id; assign directly for robustness.
   state.elements.modeActual = document.getElementById("control-mode-actual");
 
   // Listeners
@@ -785,20 +657,24 @@ function mountSkeleton() {
     });
   }
   modeSelect.addEventListener("change", () => { state.modeDraft = Number(modeSelect.value); });
-  remoteMode.addEventListener("change", () => {
-    state.remoteDraftMode = remoteMode.value;
-    state.remoteDraftValue = null;
-    render();
+  remoteSlider.addEventListener("input", () => {
+    const value = Number(remoteSlider.value);
+    if (!Number.isFinite(value)) return;
+    state.remoteDraftValue = value;
+    remoteValue.value = String(value);
   });
   remoteValue.addEventListener("input", () => {
     const value = Number(remoteValue.value);
-    state.remoteDraftValue = Number.isFinite(value) ? value : null;
+    if (!Number.isFinite(value)) return;
+    state.remoteDraftValue = value;
+    remoteSlider.value = String(Math.min(Number(remoteSlider.max),
+      Math.max(Number(remoteSlider.min), value)));
   });
   remoteApply.addEventListener("click", () => applyRemotePower());
   bupApply.addEventListener("click", () => applyBup());
   modeApply.addEventListener("click", () => applyMode());
   authOpen.addEventListener("click", () => {
-    state.authDialogOpen = true;
+    state.authDialogOpen = !state.authDialogOpen;
     state.authDialogDismissed = false;
     render();
   });
@@ -817,14 +693,6 @@ function mountSkeleton() {
                        confirmShutdown, confirmWrite]) {
     input.addEventListener("input", () => updateAuthorizationButtons());
     input.addEventListener("change", () => updateAuthorizationButtons());
-  }
-  advanced.addEventListener("toggle", () => {
-    if (advanced.open) render();
-  });
-  criteriaSave.addEventListener("click", () => saveResearchEnvelope(false));
-  baselineRecapture.addEventListener("click", () => saveResearchEnvelope(true));
-  for (const input of Object.values(criteriaInputs)) {
-    input.addEventListener("input", () => { state.criteriaDirty = true; });
   }
   state.mounted = true;
 }
@@ -912,16 +780,18 @@ function renderAuthorization(payload, manual, session) {
       "restoration authorization below. This authorization permits only restoration " +
       "of the exact captured original settings; no experimental changes are allowed."
     : setup.configured
-      ? `Server-enforced bounds: up to ${limits.max_commands ?? 30} commands total (including restoration), ` +
+      ? `Bounded session: up to ${limits.max_commands ?? 30} commands (including restoration), ` +
         `${limits.max_session_duration_s ?? 1800} s session, ${limits.max_validity_s ?? 2700} s validity. ` +
-        `Exact reviewed scopes: mode 0x1110/1 {0,3} and schedule 0x1187/6 ${scheduleBoundsText(setupBounds)}.`
+        `Operating mode, Passive scheduling ${scheduleBoundsText(setupBounds)}, and commissioned AC regulation.`
       : `Authorization setup unavailable: ${setup.error || "server template not configured"}`);
   sameText(e.confirmWriteText,
     manual.restoration_renewal_available
       ? "I explicitly authorize restoration ONLY of this session's immutable captured " +
-        "original six-word scheduling block and operating mode. No experimental adjustments."
-      : "I explicitly authorize bounded physical writes for 0x1110/1 {0,3} and 0x1187/6 " +
-        `${scheduleBoundsText(setupBounds)}. No physical write is sent until I press Apply.`);
+        "original settings, including mode, scheduling and the AC regulation block. " +
+        "No experimental adjustments are permitted."
+      : "I explicitly authorize bounded physical writes for operating mode, Passive " +
+        `scheduling (${scheduleBoundsText(setupBounds)}) and AC regulation within the ` +
+        "active reviewed authorization. No physical write is sent until I press Apply.");
   sameText(e.authSummary, auth.granted
     ? `${auth.purpose === "restore_only" ? "RESTORATION ONLY" : "Authorization ACTIVE"} · ` +
       `${auth.authorization_id || "—"} · remaining ${formatRemaining(auth.remaining_s)} · ` +
@@ -976,60 +846,73 @@ function renderStatus(payload, manual, session) {
   const restoration = manual.restoration || {};
   const hold = manual.continuous_acquisition || {};
   const allowed = Boolean(payload.control_allowed);
-  let badgeText = "Loading";
+  let badgeText = "Locked";
   let badgeState = "idle";
-  if (!allowed) {
-    badgeText = "Forbidden";
-    badgeState = "danger";
-  } else if (session && restoration.required) {
-    badgeText = "Unrestored changes";
-    badgeState = "warning";
-  } else if (session && auth.granted) {
-    badgeText = "Session active";
-    badgeState = "good";
-  } else if (auth.granted) {
-    badgeText = "Authorized";
-    badgeState = "accent";
-  } else if (state.error) {
-    badgeText = "Unavailable";
-    badgeState = "danger";
-  } else {
-    badgeText = "Locked";
-    badgeState = "idle";
-  }
+  if (!allowed) { badgeText = "Forbidden"; badgeState = "danger"; }
+  else if (session && restoration.required) { badgeText = "Restore required"; badgeState = "warning"; }
+  else if (session && auth.granted) { badgeText = "Session active"; badgeState = "good"; }
+  else if (auth.granted) { badgeText = "Authorized"; badgeState = "accent"; }
+  else if (state.error) { badgeText = "Unavailable"; badgeState = "danger"; }
   sameText(e.statusBadge, badgeText);
   e.statusBadge.dataset.state = badgeState;
   sameText(e.statusText, payload.control_allowed
-    ? `${payload.device_name || payload.device_id} · inverter control workspace`
-    : (payload.control_forbidden_reason || "Physical control unavailable for this device"));
-  sameText(e.sessionState, session
-    ? `Session: active ${session.session_id?.slice(0, 8) || ""}… · ${session.operator} · ${session.experiment_id}`
-    : "Session: no active session");
+    ? `${payload.device_name || payload.device_id} · ${modeLabel(payload.manual_research?.mode_control?.actual_physical_mode ?? payload.manual_research?.live?.values?.energy_management_mode)}`
+    : (payload.control_forbidden_reason || "Physical control unavailable"));
+  const sessionActive = Boolean(session);
+  const sessionSeconds = auth.session_remaining_s === null || auth.session_remaining_s === undefined
+    ? null : Number(auth.session_remaining_s);
+  sameText(e.sessionState, sessionActive
+    ? `Session active · ${formatRemaining(sessionSeconds)}`
+    : "Session inactive");
   sameText(e.authorizationState, auth.granted
-    ? `${auth.purpose === "restore_only" ? "Restoration authorization" : "Authorization"}: active · ${formatRemaining(auth.remaining_s)} remaining`
-    : (manual.restoration_renewal_available
-      ? "Authorization: expired/unavailable — restoration required"
-      : "Authorization: not granted"));
-  const sessionTime = auth.granted && auth.session_remaining_s !== null &&
-    auth.session_remaining_s !== undefined ? Number(auth.session_remaining_s) : null;
-  const budgetWarning = Boolean(
-    (manual.restoration_renewal_available && session) ||
-    (session && auth.granted && sessionTime !== null && sessionTime < 120));
+    ? `${auth.purpose === "restore_only" ? "Restoration only" : "Authorized"} · ${formatRemaining(auth.remaining_s)}`
+    : "No authorization");
   sameText(e.budgetState, auth.granted
-    ? `Command budget: ${auth.commands_used}/${auth.max_commands} used · ${auth.commands_remaining} remaining (restoration reserve included) · session time ${formatRemaining(auth.session_remaining_s)}`
-    : (session && manual.restoration_renewal_available
-      ? "Experimental session time exhausted or authorization expired · restoration still available"
-      : (session ? `Session active · ${restoration.required ? "original settings not restored" : "original settings verified"}`
-        : "Command budget: unavailable without authorization")));
-  e.budgetState.dataset.warning = String(budgetWarning);
-  sameText(e.acquisitionState, hold.active
-    ? `Fresh acquisition: active · ${formatRemaining(hold.remaining_s)} remaining`
-    : `Fresh acquisition: ${hold.available ? "standby (starts with session)" : "unavailable"}`);
-  sameText(e.liveTimestamp, `Live frame: ${formatTimestamp(payload.live?.timestamp)}`);
-  sameText(e.message, state.message || (payload.control_allowed
-    ? "No physical command is sent by opening this workspace or editing values."
+    ? `${auth.commands_remaining ?? 0}/${auth.max_commands ?? 0} commands · ${formatRemaining(sessionSeconds)}`
+    : (manual.restoration_renewal_available
+      ? "Restoration authorization available"
+      : "Remaining capacity —"));
+  e.budgetState.dataset.warning = String(Boolean(
+    (session && auth.granted && sessionSeconds !== null && sessionSeconds < 120) ||
+    (auth.granted && auth.remaining_s !== null && auth.remaining_s < 120 && session)));
+  sameText(e.message, state.message || (allowed
+    ? (sessionActive ? "Ready — observe the instrument and apply one reviewed command at a time."
+      : auth.granted ? "Authorization active — start a session to enable controls." : "")
     : payload.control_forbidden_reason || ""));
   if (state.error) sameText(e.message, `${state.message || ""} Temporary API failure — showing last valid state.`.trim());
+  const breach = manual.grid_import_criteria?.evaluation?.breach;
+  sameText(e.gridBreach, breach
+    ? "Grid-import criteria exceeded — stop/abort, restore original configuration."
+    : "");
+  e.gridBreach.hidden = !breach;
+  const restorationDiff = restoration.differences || {};
+  const restorationText = restoration.required
+    ? `Original configuration differs (${Object.keys(restorationDiff).join(", ")}) — use Restore & finish.`
+    : session?.recovery_requires_reconciliation
+      ? "Original configuration verified — use Restore & finish to reconcile and close the session."
+      : "Original configuration verified";
+  sameText(e.restorationState, restorationText);
+  e.restorationState.dataset.required = String(Boolean(restoration.required));
+  e.restorationState.dataset.renewal = String(Boolean(manual.restoration_renewal_available));
+  e.restoreFinish.disabled = Boolean(!allowed || !session || state.busy);
+  e.restoreFinish.title = session
+    ? (restoration.required
+      ? (manual.restoration_renewal_available
+        ? "Confirm restoration-only authorization, restore exact original settings and close the session"
+        : "Restore exact original settings, verify readback and close the session")
+      : "Verify original configuration, end session and remove authorization")
+    : "No active session";
+  // Compact session energy remains visible for the experiment.
+  const energy = manual.integrated_energy || {};
+  const energyText = (label, item) => {
+    if (!item) return `${label}: —`;
+    const wh = item.energy_wh || {};
+    return `${label}: grid import ${formatWh(wh.grid_import_power_w)} · export ${formatWh(wh.grid_export_power_w)} · ` +
+      `battery ${formatWh(wh.battery_charge_power_w)} · PV ${formatWh(wh.pv_power_w)} · ` +
+      `inverter ${formatWh(wh.inverter_ac_power_w)} · load ${formatWh(wh.load_power_w)}`;
+  };
+  sameText(e.energySession, energyText("Session", energy.session));
+  sameText(e.energyWindow, energyText("Since setting", energy.current_setting));
 }
 
 function renderSettings(payload, manual, session) {
@@ -1042,14 +925,14 @@ function renderSettings(payload, manual, session) {
     auth.session_authorization_bound !== false);
   const canControl = Boolean(allowed && session && authorized && !busy);
   sameText(e.settingsStatus, !allowed
-    ? (payload.control_forbidden_reason || "Control forbidden for this device")
+    ? (payload.control_forbidden_reason || "Control forbidden")
     : !session
-      ? "Start an authorized session to enable Apply controls."
+      ? "Start an authorized session to enable controls."
       : !authorized
-        ? "Physical authorization missing, expired or not bound to this session — Apply disabled."
+        ? "Authorization unavailable for this session."
         : busy
-          ? "Command in progress — waiting for authoritative readback…"
-          : "Session active. Apply transmits one exact authorized command after fresh preflight.");
+          ? "Command in progress — waiting for verified readback…"
+          : "Ready — apply one reviewed command at a time.");
   const mode = manual.mode_control || {};
   const liveValues = manual.live?.values || {};
   const liveMode = liveValues.energy_management_mode;
@@ -1060,15 +943,17 @@ function renderSettings(payload, manual, session) {
   e.modeSelect.value = String([0, 3].includes(Number(modeDraft)) ? Number(modeDraft) : 0);
   e.modeSelect.disabled = !canControl;
   e.modeApply.disabled = !canControl;
-  sameText(e.modeActual, `Actual physical mode: ${displayedActualMode ?? "—"} (${modeLabel(displayedActualMode)})`);
-  sameText(e.modeVerified, `Verified setting: ${verifiedMode ?? "—"} · options 0 Self-use / 3 Passive`);
-  // Gate the six-word schedule apply on verified actual mode, authorization,
-  // bounds, Blo<=Bup and the experimental grid-import criteria. The exact
-  // blocking reason is always rendered in the hint, never a silent disable.
+  sameText(e.modeActual, `Actual: ${displayedActualMode ?? "—"} · ${modeLabel(displayedActualMode)}`);
+  sameText(e.modeVerified, `Verified: ${verifiedMode ?? "—"} · ${modeLabel(verifiedMode)}`);
+
+  const passiveActive = Number(verifiedActualMode(payload, manual)) === 3;
+  sameText(e.scheduleBlock.querySelector("#control-schedule-hint"),
+    passiveActive ? "Passive mode active" : "Only in Passive mode");
+  e.scheduleBlock.dataset.applicable = String(passiveActive);
+  if (e.scheduleBody) e.scheduleBody.hidden = !passiveActive;
   const displayValues = scheduleControlValues(payload, manual, session, {clamp: true});
   const rawValues = scheduleControlValues(payload, manual, session);
   const verifiedValues = scheduleVerifiedValues(manual, session);
-  const evaluation = manual.grid_import_criteria?.evaluation || {};
   for (const spec of SCHEDULE_FIELDS) {
     const row = e.scheduleRows[spec.key];
     const [min, max] = scheduleProposalBounds(payload, manual, spec.key);
@@ -1079,148 +964,99 @@ function renderSettings(payload, manual, session) {
     row.number.min = String(min);
     row.number.max = String(max);
     row.slider.value = String(Math.round(value));
-    row.number.value = String(value);
-    row.slider.disabled = !canControl;
-    row.number.disabled = !canControl;
-    const actualText = formatNumber(parameter.actual_physical_value, "W");
-    sameText(row.actual, `Actual: ${actualText}`);
-    const rawHex = Array.isArray(parameter.actual_raw_hex)
-      ? parameter.actual_raw_hex.join(" ") : "—";
-    const verifiedReadback = parameter.latest_verified_readback || {};
-    const readbackHex = Array.isArray(verifiedReadback.raw_hex) && verifiedReadback.raw_hex.length
-      ? verifiedReadback.raw_hex.join(" ") : rawHex;
-    row.actual.title = `Latest physical FC03 readback: ${actualText} · raw ${rawHex} · ` +
-      `observed ${formatTimestamp(parameter.actual_observed_at)} · ` +
-      `latest verified readback ${formatNumber(verifiedReadback.value, "W")} raw ${readbackHex} ` +
-      `${formatTimestamp(verifiedReadback.observed_at)}`;
-    sameText(row.proposed, `Proposed: ${value} W`);
+    if (document.activeElement !== row.number || state.scheduleDrafts[spec.key] !== null)
+      row.number.value = String(value);
+    row.slider.disabled = !canControl || !passiveActive;
+    row.number.disabled = !canControl || !passiveActive;
+    sameText(row.actual, `Actual ${formatNumber(parameter.actual_physical_value, "W")}`);
+    sameText(row.proposed, `Proposed ${value} W`);
     const verifiedValue = verifiedValues[spec.key];
     sameText(row.verified,
-      `Verified: ${verifiedValue === null || verifiedValue === undefined ? "—" : `${verifiedValue} W`}`);
+      `Verified ${verifiedValue === null || verifiedValue === undefined ? "—" : `${verifiedValue} W`}`);
     row.row.dataset.proposed = String(value);
     row.row.dataset.verified = verifiedValue === null ? "" : String(verifiedValue);
   }
-  const scheduleReason = scheduleApplyReason(payload, manual, session, rawValues);
-  e.bupApply.disabled = Boolean(scheduleReason);
+  const scheduleReason = !passiveActive
+    ? "Passive mode only — inactive in Self-use."
+    : scheduleApplyReason(payload, manual, session, rawValues);
+  e.bupApply.disabled = Boolean(scheduleReason || !canControl);
   e.bupApply.title = scheduleReason;
-  sameText(e.bupModeHint, scheduleReason);
-  e.bupModeHint.dataset.required = String(Boolean(scheduleReason));
+  sameText(e.bupModeHint, passiveActive ? scheduleReason : "");
+  e.bupModeHint.dataset.required = String(Boolean(passiveActive && scheduleReason));
   const lastApply = session?.last_apply || {};
   if (lastApply.readback) {
     const readbackValue = lastApply.readback.decoded ?? lastApply.readback.value;
     sameText(e.bupReadback,
-      `Latest command readback: ${typeof readbackValue === "object" ? JSON.stringify(readbackValue) : readbackValue} ` +
-      `(match=${lastApply.readback.match})`);
+      `Last readback: ${typeof readbackValue === "object" ? JSON.stringify(readbackValue) : readbackValue} · match=${lastApply.readback.match}`);
   } else {
-    sameText(e.bupReadback, "Latest verified readback: " + SCHEDULE_FIELDS.map(spec => {
+    sameText(e.bupReadback, "Verified: " + SCHEDULE_FIELDS.map(spec => {
       const rb = parameterByKey(payload, spec.key).latest_verified_readback || {};
       return `${spec.title} ${formatNumber(rb.value, "W")}`;
     }).join(" · "));
   }
-  e.bupReadback.title = SCHEDULE_FIELDS.map(spec => {
-    const rb = parameterByKey(payload, spec.key).latest_verified_readback || {};
-    const raw = Array.isArray(rb.raw_hex) && rb.raw_hex.length ? rb.raw_hex.join(" ") : "—";
-    return `${spec.title}: ${rb.value ?? "—"} W raw ${raw} observed ${formatTimestamp(rb.observed_at)} source ${rb.source || "—"}`;
-  }).join(" | ");
+
+  // AC power regulation: reactive Q is physically commissioned; other rows are prepared only.
   const remote = payload.remote_power_control || {};
   const remoteAuthReady = Boolean(
     auth.purpose !== "restore_only" && auth.granted &&
     payload.physical_write_authorized &&
     auth.session_authorization_bound !== false && remote.authorization_bounds);
-  const remoteMode = state.remoteDraftMode || "reactive_q";
-  e.remoteMode.value = remoteMode;
-  const remoteSpec = remoteModeSpec(payload, remoteMode);
-  const remoteCurrent = remoteEngineeringValue(payload, remoteSpec.key);
-  e.remoteUnit.textContent = remoteSpec.unit;
-  e.remoteValue.step = String(remoteSpec.step);
-  e.remoteValue.min = String(remoteSpec.min);
-  e.remoteValue.max = String(remoteSpec.max);
-  if (state.remoteDraftValue === null && document.activeElement !== e.remoteValue) {
-    e.remoteValue.value = remoteCurrent === null ? "" : String(remoteCurrent);
-  }
   const remoteComplete = Boolean(remote.physical_readback_complete);
-  const remoteReason = !allowed ? (payload.control_forbidden_reason || "Control forbidden")
-    : !session ? "Start an authorized session to enable AC regulation."
-    : !canControl || !remoteAuthReady
-      ? "Physical authorization with exact 0x1105/5 remote-power scope is required."
-      : !remoteComplete ? "Verified 0x1105–0x1109 readbacks are incomplete."
-      : "";
-  e.remoteMode.disabled = !canControl || !remoteAuthReady;
-  e.remoteValue.disabled = !canControl || !remoteAuthReady;
-  e.remoteApply.disabled = Boolean(remoteReason || !canControl || !remoteAuthReady);
-  e.remoteApply.title = remoteReason;
   const flags = remoteRawValue(payload, "power_control_flags");
+  const qRaw = remoteRawValue(payload, "reactive_power_setpoint_raw");
   const qValue = remoteEngineeringValue(payload, "reactive_power_setpoint_raw");
   const pfValue = remoteEngineeringValue(payload, "power_factor_setpoint_raw");
   const exportValue = remoteEngineeringValue(payload, "active_export_limit_raw");
   const importValue = remoteEngineeringValue(payload, "active_import_limit_raw");
+  const qField = remotePowerField(payload, "reactive_power_setpoint_raw");
+  const qBounds = Array.isArray(qField.bounds_raw) ? qField.bounds_raw : [-1000, 1000];
+  const qMin = Number(qBounds[0]) * 0.1, qMax = Number(qBounds[1]) * 0.1;
+  e.remoteSlider.min = String(qMin);
+  e.remoteSlider.max = String(qMax);
+  e.remoteSlider.step = "0.1";
+  e.remoteValue.min = String(qMin);
+  e.remoteValue.max = String(qMax);
+  e.remoteValue.step = "0.1";
+  const qDraft = state.remoteDraftValue !== null ? state.remoteDraftValue
+    : (document.activeElement === e.remoteValue ? Number(e.remoteValue.value) : qValue);
+  if (state.remoteDraftValue === null && document.activeElement !== e.remoteValue &&
+      document.activeElement !== e.remoteSlider) {
+    e.remoteValue.value = qValue === null ? "" : String(qValue);
+    e.remoteSlider.value = String(Math.min(qMax, Math.max(qMin, qValue ?? 0)));
+  } else if (Number.isFinite(Number(qDraft))) {
+    e.remoteSlider.value = String(Math.min(qMax, Math.max(qMin, Number(qDraft))));
+  }
+  const remoteReason = !allowed ? (payload.control_forbidden_reason || "Control forbidden")
+    : !session ? "Start a session to apply"
+    : !remoteAuthReady ? "No remote-power authorization"
+    : !remoteComplete ? "Verified readback incomplete"
+    : busy ? "Command in progress"
+    : "";
+  e.remoteSlider.disabled = !canControl || !remoteAuthReady || !remoteComplete;
+  e.remoteValue.disabled = !canControl || !remoteAuthReady || !remoteComplete;
+  e.remoteApply.disabled = Boolean(remoteReason || !canControl || !remoteAuthReady || !remoteComplete);
+  e.remoteApply.title = remoteReason;
+  sameText(e.remoteState, `Flags ${formatRemoteRaw(flags)} · ` +
+    `${(Number(flags) & 2) ? "reactive enabled" : "reactive inactive"}`);
   sameText(e.remoteVerified,
-    `Verified: flags ${formatRemoteRaw(flags)} · Q ${qValue ?? "—"}% · PF ${pfValue ?? "—"} p.u. · ` +
-    `export ${exportValue ?? "—"}% · import ${importValue ?? "—"}%`);
-  sameText(e.remoteNote, remoteReason || remote.note || "");
-  const restoration = manual.restoration || {};
-  const restorationDiff = restoration.differences || {};
-  const restorationCurrent = restoration.current_verified_values || {};
-  const restorationOriginal = restoration.original_values || {};
-  const restorationParts = [];
-  if (["gdes_w", "blo_w", "bup_w"].some(key => key in restorationDiff)) {
-    restorationParts.push(
-      `passive schedule currently Gdes/Blo/Bup ${restorationCurrent.gdes_w ?? "—"}/` +
-      `${restorationCurrent.blo_w ?? "—"}/${restorationCurrent.bup_w ?? "—"} W; ` +
-      `original ${restorationOriginal.gdes_w ?? "—"}/` +
-      `${restorationOriginal.blo_w ?? "—"}/${restorationOriginal.bup_w ?? "—"} W`);
+    `Verified target: Q ${qValue ?? "—"} % (raw ${qRaw ?? "—"}) · PF ${pfValue ?? "—"} p.u. · ` +
+    `export ${exportValue ?? "—"} % · import ${importValue ?? "—"} %`);
+  const measuredQ = manual.live?.values?.inverter_reactive_power_total_var;
+  const qBaseline = baselineForField("inverter_reactive_power_total");
+  const actualQText = measuredQ === null || measuredQ === undefined
+    ? "Measured inverter Q total: — (direct 0x0486 unavailable)"
+    : `Measured inverter Q total: ${formatNumber(measuredQ, "var")}` +
+      (qBaseline.baseline === null ? "" :
+        ` · baseline ${formatNumber(qBaseline.baseline, "var")} · Δ ${qBaseline.difference === null ? "—" :
+          `${qBaseline.difference > 0 ? "+" : ""}${formatNumber(qBaseline.difference, "var")}`}`) +
+      ` · -1 % assumes ~-100 var at a 10 kVA base (unverified)`;
+  sameText(e.remoteActual, actualQText);
+  sameText(e.remoteNote, remoteReason || "One atomic five-word write preserves unrelated fields; exact original restored first.");
+  if (e.preparedInputs) {
+    sameText(e.preparedInputs["control-pf"], pfValue === null ? "—" : pfValue.toFixed(2));
+    sameText(e.preparedInputs["control-import"], importValue === null ? "—" : String(importValue));
+    sameText(e.preparedInputs["control-export"], exportValue === null ? "—" : String(exportValue));
   }
-  if ("energy_storage_mode" in restorationDiff) {
-    restorationParts.push(
-      `mode ${modeLabel(restorationCurrent.energy_storage_mode)}; ` +
-      `original ${modeLabel(restorationOriginal.energy_storage_mode)}`);
-  }
-  const handledRestorationKeys = new Set([
-    "gdes_w", "blo_w", "bup_w", "energy_storage_mode"]);
-  for (const key of Object.keys(restorationDiff)) {
-    if (!handledRestorationKeys.has(key)) restorationParts.push(key.replaceAll("_", " "));
-  }
-  const reconciled = Boolean(session?.recovery_requires_reconciliation);
-  let restorationText;
-  if (restoration.required) {
-    restorationText = `Restoration REQUIRED: ${restorationParts.join("; ") || "captured settings differ"}`;
-    if (manual.restoration_renewal_available) {
-      restorationText += " · experimental authorization expired/unavailable · " +
-        "press Restore original configuration & finish to authorize restoration only";
-    }
-    if (restoration.last_restore_status) {
-      restorationText += ` · last restore ${restoration.last_restore_status}`;
-    }
-  } else if (reconciled) {
-    restorationText = "Original configuration verified · press Restore original configuration & finish to confirm by fresh read-only reconciliation and close the session";
-  } else {
-    restorationText = `Original configuration verified${restoration.last_restore_status ? " · last restore " + restoration.last_restore_status : ""}`;
-  }
-  sameText(e.restorationState, restorationText);
-  e.restorationState.dataset.required = String(Boolean(restoration.required));
-  e.restorationState.dataset.renewal = String(Boolean(manual.restoration_renewal_available));
-  e.restoreFinish.disabled = busy || !allowed || !session;
-  e.restoreFinish.title = session
-    ? (restoration.required
-      ? (manual.restoration_renewal_available
-        ? "Experimental authorization expired or exhausted: confirm restoration-only authorization, restore the exact captured original settings, verify readbacks, then close the session and remove authorization"
-        : "Restore original schedule and mode, verify readback, then end session and remove authorization")
-      : "Verify restoration by fresh read-only readback, end session and remove authorization")
-    : "No active session";
-  const breach = evaluation.breach;
-  const breachExplanation = evaluation.explanation ||
-    "These are experimental abort criteria relative to the captured baseline, " +
-    "not an inverter protection or inverter fault. If the experiment intentionally " +
-    "imports from the grid, the operator can adjust them within the bounded " +
-    "envelope in Advanced before the next session.";
-  sameText(e.gridBreach, breach
-    ? "GRID-IMPORT CRITERIA BREACH — STOP/ABORT — " + breachExplanation +
-      " Current: " + (evaluation.breaches || []).map(item => item.detail).join("; ") +
-      ". Further Gdes/Blo/Bup increases are blocked while this is active; " +
-      "reduce values or restore original configuration."
-    : "");
-  e.gridBreach.dataset.breach = String(Boolean(breach));
-  renderLiveValues(manual, payload);
 }
 
 function renderLiveValues(manual, payload = null) {
@@ -1596,12 +1432,14 @@ function render() {
     sameText(e.statusBadge, state.error ? "Unavailable" : "Loading");
     sameText(e.statusText, state.error
       ? "Inverter control state temporarily unavailable — showing last valid state."
-      : "Loading inverter control state…");
+      : "Loading inverter control…");
     sameText(e.message, state.message || "");
     for (const key of ["authorizeStart", "startSession", "cancelAuth", "modeSelect",
-                       "modeApply", "bupSlider", "bupNumber", "bupApply", "restoreFinish"]) {
+                       "modeApply", "bupApply", "restoreFinish", "remoteApply"]) {
       if (e[key]) e[key].disabled = true;
     }
+    if (e.remoteValue) e.remoteValue.disabled = true;
+    if (e.remoteSlider) e.remoteSlider.disabled = true;
     for (const row of Object.values(e.scheduleRows || {})) {
       row.slider.disabled = true;
       row.number.disabled = true;
@@ -1613,9 +1451,6 @@ function render() {
   renderStatus(payload, manual, session);
   renderAuthorization(payload, manual, session);
   renderSettings(payload, manual, session);
-  appendSample(payload, manual);
-  renderCharts(payload);
-  renderAdvanced(payload, manual, session);
 }
 
 async function refresh() {
@@ -1837,7 +1672,7 @@ async function applyRemotePower() {
   const payload = currentPayload();
   if (!payload) return;
   const e = state.elements;
-  const mode = state.remoteDraftMode || "reactive_q";
+  const mode = "reactive_q";
   const engineeringValue = Number(e.remoteValue.value);
   const spec = remoteModeSpec(payload, mode);
   if (!Number.isFinite(engineeringValue) ||
@@ -2041,4 +1876,85 @@ export function pauseControlWorkspace() {
   state.controller = null;
   state.inFlight = false;
   state.generation++;
+}
+
+export function setupInverterControl() {
+  const button = document.getElementById("control-open");
+  const panel = document.getElementById("inverter-control-panel");
+  const close = document.getElementById("control-close");
+  if (!button || !panel) return;
+  const setOpen = async open => {
+    panel.hidden = !open;
+    button.setAttribute("aria-expanded", String(open));
+    button.dataset.state = open ? "open" : "closed";
+    if (open) {
+      const deviceId = state.selectedDevice;
+      if (deviceId) loadControlWorkspace(deviceId).catch(console.error);
+    } else {
+      pauseControlWorkspace();
+    }
+  };
+  button.addEventListener("click", () => {
+    setOpen(panel.hidden).catch(console.error);
+  });
+  close?.addEventListener("click", () => setOpen(false).catch(console.error));
+  window.addEventListener("ari:selected-device", event => {
+    const deviceId = event?.detail?.deviceId || null;
+    if (!deviceId) return;
+    state.selectedDevice = deviceId;
+    if (!panel.hidden) loadControlWorkspace(deviceId).catch(console.error);
+  });
+  // Initialize device from the current selector if already populated.
+  const select = document.getElementById("device-select");
+  if (select?.value) state.selectedDevice = select.value;
+}
+
+export async function loadControlTechnicalDiagnostics(deviceId, host) {
+  if (!host) return;
+  const details = document.createElement("details");
+  details.className = "diagnostic-technical control-technical-diagnostics";
+  const summary = document.createElement("summary");
+  summary.textContent = "Inverter control technical diagnostics & audit";
+  const pre = document.createElement("pre");
+  pre.className = "control-pre";
+  pre.textContent = "Loading inverter control diagnostics…";
+  details.append(summary, pre);
+  host.append(details);
+  try {
+    const payload = await interactiveControlState(deviceId);
+    const manual = payload.manual_research || {};
+    const session = payload.session;
+    const lines = [];
+    lines.push(`Device: ${payload.device_id} · ${payload.device_name} · firmware ${payload.firmware || "—"} · protocol ${payload.protocol_version || "—"}`);
+    lines.push(`Control allowed: ${payload.control_allowed}${payload.control_forbidden_reason ? " · " + payload.control_forbidden_reason : ""}`);
+    lines.push(`Readiness: ${payload.readiness?.overall_status || "—"} · write authorized: ${payload.readiness?.physical_write_authorized}`);
+    lines.push(`Restrictions: ${(payload.restrictions || []).map(item => item.code).join(", ") || "(none)"}`);
+    if (session) {
+      lines.push(`Session: ${session.session_id} · audit ${session.audit_session_id || "—"} · ${session.status}`);
+      lines.push(`Operator: ${session.operator} · experiment: ${session.experiment_id}`);
+      lines.push(`Started: ${session.started_at} · baseline: ${session.baseline?.captured_at || session.baseline?.timestamp || "—"}`);
+      lines.push(`Original values: ${JSON.stringify(session.original_values)}`);
+      lines.push(`Current verified values: ${JSON.stringify(session.current_verified_values)}`);
+      lines.push(`Proposed values: ${JSON.stringify(session.proposed_values)}`);
+      if (session.last_apply) {
+        lines.push("", `Last apply: ${session.last_apply.status} · executed=${session.last_apply.executed} · physical_transmission=${session.last_apply.physical_transmission}`);
+        lines.push(`Message: ${session.last_apply.message || ""}`);
+        if (session.last_apply.readback) lines.push(`Readback: ${JSON.stringify(session.last_apply.readback)}`);
+        if (session.last_apply.timing) lines.push(...formatCommandTiming(session.last_apply.timing));
+      }
+      if (session.last_restore) {
+        lines.push("", `Last restore: ${session.last_restore.status} · executed=${session.last_restore.executed} · physical_transmission=${session.last_restore.physical_transmission}`);
+        if (session.last_restore.message) lines.push(`Message: ${session.last_restore.message}`);
+        if (session.last_restore.readback) lines.push(`Readback: ${JSON.stringify(session.last_restore.readback)}`);
+      }
+    } else {
+      lines.push("No active session.");
+    }
+    lines.push("", `Authorization: ${JSON.stringify(manual.authorization || {})}`);
+    lines.push(`Continuous acquisition: ${JSON.stringify(manual.continuous_acquisition || {})}`);
+    lines.push(`Recent events: ${JSON.stringify(payload.recent_events || [])}`);
+    pre.textContent = lines.join("\n");
+  } catch (error) {
+    pre.textContent = `Inverter control diagnostics unavailable: ${error?.message || error}`;
+  }
 }

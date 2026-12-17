@@ -134,8 +134,9 @@ def test_ems_shadow_research_workspace_removed_preserving_monitoring_and_control
             # Physical inverter control remains available as the dedicated button.
             assert page.locator("#control-open").is_visible()
             page.locator("#control-open").click()
-            page.locator('[data-drawer="control"]').wait_for(state="visible", timeout=10000)
+            page.locator("#inverter-control-panel").wait_for(state="visible", timeout=10000)
             page.locator("#control-settings-card").wait_for(state="visible", timeout=10000)
+            assert page.locator(".ac-section").is_visible()
             assert page.locator("#ems-strategy-table").count() == 0
             assert page.locator("#ems-comparison-table").count() == 0
             assert page.locator("#ems-readiness-state").count() == 0

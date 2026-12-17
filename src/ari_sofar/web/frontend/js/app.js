@@ -11,6 +11,8 @@ import {renderInternal, setupInternal} from "./internal.js";
 import {setupWorkspace, updateSummaries, isPanelContentHidden, isFocusMode,
   onPanelExpanded, onFocusChange} from "./workspace.js";
 import {setupMeasurementPresentation} from "./measurement-presentation.js";
+import {setupBaseline, recordSnapshot} from "./baseline.js";
+import {setupInverterControl} from "./inverter-control.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
 let selected = null, generation = 0, socket = null, snapshot = null;
@@ -222,6 +224,7 @@ async function refresh(id = selected, token = generation, options = {}) {
     if (snapshot?.cycle?.started_at && data.cycle?.started_at &&
         data.cycle.started_at < snapshot.cycle.started_at) return;
     snapshot = data;
+    recordSnapshot(data);
     // Focus mode hides the measurement workspace; do not redraw hidden tables
     // or animated bars while focused. Leaving focus re-renders this same data.
     if (!isFocusMode()) {
@@ -319,6 +322,7 @@ async function select(id) {
   selected = id;
   generation++;
   const token = generation;
+  window.dispatchEvent(new CustomEvent("ari:selected-device", {detail: {deviceId: id}}));
   document.getElementById("device-select").value = id;
   for (const chip of document.querySelectorAll(".device-chips button"))
     chip.classList.toggle("active", chip.dataset.id === id);
@@ -372,6 +376,8 @@ function showError(error) {
 async function init() {
   initializeThemeToggle();
   setupMeasurementPresentation();
+  setupBaseline();
+  setupInverterControl();
   setupWorkspace();
   setupDrawers();
   setupStorage();
