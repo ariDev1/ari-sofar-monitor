@@ -876,6 +876,12 @@ LIVE_NORMALIZED_NAMES = (
     "load_power_w", "load_active_power_total_w",
     "load_l1_active_power_w", "load_l2_active_power_w",
     "load_l3_active_power_w", "external_generation_power_w",
+    "inverter_reactive_power_total_var",
+    "l1_reactive_power_var", "l2_reactive_power_var",
+    "l3_reactive_power_var",
+    "pcc_reactive_power_total_var",
+    "pcc_l1_reactive_power_var", "pcc_l2_reactive_power_var",
+    "pcc_l3_reactive_power_var",
 )
 LIVE_METRIC_NAMES = (
     "pcc_l1_active_power_w", "pcc_l2_active_power_w",
@@ -1030,6 +1036,28 @@ def _live_payload(runtime, device, *, frame=None) -> dict[str, Any]:
         }
     computed = {name: metrics.get(name) for name in LIVE_METRIC_NAMES}
     computed["phase_analysis"] = metrics.get("phase_analysis")
+    derived_entries = {}
+    try:
+        latest = runtime.queries.latest(device.id)
+        source_derived = latest.get("derived") if isinstance(latest, Mapping) else {}
+    except Exception:
+        source_derived = {}
+    if isinstance(source_derived, Mapping):
+        for name in (
+                "inverter_estimated_reactive_power_l1",
+                "inverter_estimated_reactive_power_l2",
+                "inverter_estimated_reactive_power_l3",
+                "pcc_estimated_reactive_power_l1",
+                "pcc_estimated_reactive_power_l2",
+                "pcc_estimated_reactive_power_l3"):
+            entry = source_derived.get(name)
+            if isinstance(entry, Mapping):
+                derived_entries[name] = {
+                    key: entry.get(key) for key in
+                    ("value", "unit", "sign_status", "withheld",
+                     "withheld_reason", "estimate_status",
+                     "calculation_eligibility")
+                    if key in entry}
     return {
         "timestamp": frame.reference_time,
         "cycle_id": frame.cycle_id,
@@ -1039,6 +1067,7 @@ def _live_payload(runtime, device, *, frame=None) -> dict[str, Any]:
         "normalized": normalized,
         "raw": raw,
         "computed": computed,
+        "derived": derived_entries,
         "phase_analysis": metrics.get("phase_analysis"),
         "metadata": {
             "source": frame.source,
@@ -1076,6 +1105,12 @@ def _research_values_from_live(live: Mapping[str, Any]) -> dict[str, Any]:
 
     pcc_total = value("pcc_total_w", "pcc_active_power_total_w")
     battery = value("battery_power_w")
+    derived = live.get("derived") or {}
+
+    def derived_value(name):
+        entry = derived.get(name) if isinstance(derived, Mapping) else None
+        return _finite_number_or_none(entry.get("value")) if isinstance(entry, Mapping) else None
+
     return {
         "energy_management_mode": value("energy_management_mode"),
         "inverter_operating_state": value("inverter_operating_state"),
@@ -1096,7 +1131,30 @@ def _research_values_from_live(live: Mapping[str, Any]) -> dict[str, Any]:
         "inverter_l1_active_power_w": value("inverter_l1_active_power_w"),
         "inverter_l2_active_power_w": value("inverter_l2_active_power_w"),
         "inverter_l3_active_power_w": value("inverter_l3_active_power_w"),
+        "inverter_reactive_power_total_var": value("inverter_reactive_power_total_var"),
+        "l1_reactive_power_var": value("l1_reactive_power_var"),
+        "l2_reactive_power_var": value("l2_reactive_power_var"),
+        "l3_reactive_power_var": value("l3_reactive_power_var"),
+        "pcc_reactive_power_total_var": value("pcc_reactive_power_total_var"),
+        "pcc_l1_reactive_power_var": value("pcc_l1_reactive_power_var"),
+        "pcc_l2_reactive_power_var": value("pcc_l2_reactive_power_var"),
+        "pcc_l3_reactive_power_var": value("pcc_l3_reactive_power_var"),
+        "inverter_estimated_reactive_power_l1_var": derived_value(
+            "inverter_estimated_reactive_power_l1"),
+        "inverter_estimated_reactive_power_l2_var": derived_value(
+            "inverter_estimated_reactive_power_l2"),
+        "inverter_estimated_reactive_power_l3_var": derived_value(
+            "inverter_estimated_reactive_power_l3"),
+        "pcc_estimated_reactive_power_l1_var": derived_value(
+            "pcc_estimated_reactive_power_l1"),
+        "pcc_estimated_reactive_power_l2_var": derived_value(
+            "pcc_estimated_reactive_power_l2"),
+        "pcc_estimated_reactive_power_l3_var": derived_value(
+            "pcc_estimated_reactive_power_l3"),
         "load_active_power_total_w": value("load_active_power_total_w"),
+        "load_l1_active_power_w": value("load_l1_active_power_w"),
+        "load_l2_active_power_w": value("load_l2_active_power_w"),
+        "load_l3_active_power_w": value("load_l3_active_power_w"),
     }
 
 
@@ -3420,6 +3478,7 @@ class InteractiveControlManager:
                                          "inverter_l3_active_power_w",
                                          "battery_power_w", "pv_power_w",
                                          "dc_bus_voltage_v")},
+                "derived_reactive_estimates": live.get("derived") or {},
                 "timestamp": live.get("timestamp"),
                 "cycle_id": live.get("cycle_id"),
             },

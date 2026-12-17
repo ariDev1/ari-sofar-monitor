@@ -146,7 +146,18 @@ def test_inverter_control_workspace_layout_no_duplicate_controls_and_advanced(tm
                     assert page.locator(f"#control-{short}-proposed").is_visible()
                     assert page.locator(f"#control-{short}-verified").is_visible()
                 # Live measurements and graphs alongside controls.
-                assert page.locator("#control-live-grid [data-control-live]").count() >= 15
+                assert page.locator("#control-live-grid [data-control-live]").count() >= 29
+                assert page.locator(
+                    '#control-live-grid [data-control-live="inverter_reactive_power_total_var"]'
+                ).count() == 1
+                assert page.locator(
+                    '#control-live-grid [data-control-live="inverter_estimated_reactive_power_l1_var"]'
+                ).count() == 1
+                assert page.locator(
+                    '#control-live-grid [data-control-live="load_l1_active_power_w"]'
+                ).count() == 1
+                assert "per-phase Q/PCC direct Q registers are mask-unsupported" in \
+                    page.locator("#control-reactive-observation").inner_text()
                 page.wait_for_function("""() => [...document.querySelectorAll(
                     '#control-live-grid [data-control-live] strong')].some(
                     node => node.textContent.trim() !== '—')""", timeout=5000)
@@ -737,6 +748,10 @@ def test_browser_remote_power_block_q_pf_import_apply_and_restore(tmp_path):
                     (0x1105, [2, 1000, 1000, 0xFF9C, 100])]
                 assert "-10%" in page.locator(
                     "#control-remote-verified").inner_text()
+                observation = page.locator("#control-reactive-observation").inner_text()
+                assert "requested -10 %" in observation
+                assert "verified -10 %" in observation
+                assert "flags 0x0002" in observation
                 _seed_remote_power_evidence(
                     service["production"], service["home"].id,
                     words={0x1105: [2], 0x1106: [1000], 0x1107: [1000],

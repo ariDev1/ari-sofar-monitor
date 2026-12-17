@@ -18,6 +18,7 @@ const PASSIVE_REQUIRED_MESSAGE =
 
 const LIVE_FIELDS = [
   ["battery_power_w", "Battery power", "W"],
+  ["battery_charge_power_w", "Battery charge", "W"],
   ["pv_power_w", "PV input", "W"],
   ["dc_bus_voltage_v", "DC bus voltage", "V"],
   ["inverter_operating_state", "Operating state", ""],
@@ -25,15 +26,26 @@ const LIVE_FIELDS = [
   ["battery_soc_pct", "Battery SOC", "%"],
   ["battery_voltage_v", "Battery voltage", "V"],
   ["battery_current_a", "Battery current", "A"],
-  ["inverter_l1_active_power_w", "Inverter L1", "W"],
-  ["inverter_l2_active_power_w", "Inverter L2", "W"],
-  ["inverter_l3_active_power_w", "Inverter L3", "W"],
-  ["inverter_active_power_total_w", "Inverter total", "W"],
-  ["pcc_l1_active_power_w", "PCC L1", "W"],
-  ["pcc_l2_active_power_w", "PCC L2", "W"],
-  ["pcc_l3_active_power_w", "PCC L3", "W"],
-  ["pcc_total_w", "PCC total", "W"],
-  ["load_active_power_total_w", "Signed LOAD", "W"],
+  ["inverter_l1_active_power_w", "Inverter P L1", "W"],
+  ["inverter_l2_active_power_w", "Inverter P L2", "W"],
+  ["inverter_l3_active_power_w", "Inverter P L3", "W"],
+  ["inverter_active_power_total_w", "Inverter P total", "W"],
+  ["inverter_reactive_power_total_var", "Inverter Q total", "var"],
+  ["inverter_estimated_reactive_power_l1_var", "Inverter |Q| L1 est", "var"],
+  ["inverter_estimated_reactive_power_l2_var", "Inverter |Q| L2 est", "var"],
+  ["inverter_estimated_reactive_power_l3_var", "Inverter |Q| L3 est", "var"],
+  ["pcc_l1_active_power_w", "PCC P L1", "W"],
+  ["pcc_l2_active_power_w", "PCC P L2", "W"],
+  ["pcc_l3_active_power_w", "PCC P L3", "W"],
+  ["pcc_total_w", "PCC P total", "W"],
+  ["pcc_reactive_power_total_var", "PCC Q total", "var"],
+  ["pcc_estimated_reactive_power_l1_var", "PCC |Q| L1 est", "var"],
+  ["pcc_estimated_reactive_power_l2_var", "PCC |Q| L2 est", "var"],
+  ["pcc_estimated_reactive_power_l3_var", "PCC |Q| L3 est", "var"],
+  ["load_active_power_total_w", "Signed LOAD total", "W"],
+  ["load_l1_active_power_w", "Signed LOAD L1", "W"],
+  ["load_l2_active_power_w", "Signed LOAD L2", "W"],
+  ["load_l3_active_power_w", "Signed LOAD L3", "W"],
 ];
 
 const POWER_SERIES = [
@@ -600,7 +612,9 @@ function mountSkeleton() {
   for (const [key, label, unit] of LIVE_FIELDS) liveGrid.append(metricCard(key, label, unit));
   const energyOne = el("p", {className: "control-note", id: "control-energy-session"}, "Session energy: —");
   const energyTwo = el("p", {className: "control-note", id: "control-energy-window"}, "Current setting energy: —");
-  liveCard.append(liveGrid, energyOne, energyTwo);
+  const reactiveObservation = el("p", {className: "control-note", id: "control-reactive-observation"},
+    "Reactive observation: —");
+  liveCard.append(liveGrid, energyOne, energyTwo, reactiveObservation);
 
   // Graphs card
   const graphCard = el("section", {className: "control-card", id: "control-graphs-card"});
@@ -744,7 +758,7 @@ function mountSkeleton() {
     scheduleRows, bupSlider: scheduleRows.bup_w.slider,
     bupNumber: scheduleRows.bup_w.number, bupApply,
     bupModeHint, bupReadback, restorationState, restoreFinish, gridBreach,
-    energyOne, energyTwo, powerPlot, phasePlot,
+    energyOne, energyTwo, reactiveObservation, powerPlot, phasePlot,
     readinessPre, restrictionsPre, reviewPre, sessionPre, timingPre,
     paramBody, acBody, criteriaInputs, criteriaSave, baselineRecapture,
     gridEvaluation, eventBody, advanced,
@@ -1206,10 +1220,10 @@ function renderSettings(payload, manual, session) {
       "reduce values or restore original configuration."
     : "");
   e.gridBreach.dataset.breach = String(Boolean(breach));
-  renderLiveValues(manual);
+  renderLiveValues(manual, payload);
 }
 
-function renderLiveValues(manual) {
+function renderLiveValues(manual, payload = null) {
   const values = manual.live?.values || {};
   for (const [key, , unit] of LIVE_FIELDS) {
     const node = state.liveNodes.get(key);
@@ -1230,6 +1244,16 @@ function renderLiveValues(manual) {
   };
   sameText(state.elements.energyOne, `Session integrated energy: ${energyText(energy.session)}`);
   sameText(state.elements.energyTwo, `Current setting integrated energy: ${energyText(energy.current_setting)}`);
+  const remote = payload?.remote_power_control || {};
+  const qRaw = remoteRawValue(payload, "reactive_power_setpoint_raw");
+  const qVerified = remoteEngineeringValue(payload, "reactive_power_setpoint_raw");
+  const flags = remoteRawValue(payload, "power_control_flags");
+  const qRequested = state.remoteDraftMode === "reactive_q" && state.remoteDraftValue !== null
+    ? state.remoteDraftValue : qVerified;
+  sameText(state.elements.reactiveObservation,
+    `Q target requested ${qRequested ?? "—"} % · verified ${qVerified ?? "—"} % ` +
+    `(raw ${qRaw ?? "—"}) · flags ${formatRemoteRaw(flags)} · ` +
+    "direct per-phase Q/PCC direct Q registers are mask-unsupported (—); |Q|est are unsigned estimates");
 }
 
 function appendSample(payload, manual) {
