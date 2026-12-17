@@ -216,7 +216,7 @@ def _read_block(device, transport, name, address, count):
 
 def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
                   optional_schedulers=None, next_deadline=None,
-                  metadata_reserve=0.0, control=None):
+                  metadata_reserve=0.0, control=None, force_optional=()):
     """Acquire one cycle with raw-before-decode batching.
 
     Essential reads are collected sequentially, then all raw block evidence is
@@ -421,6 +421,11 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
             now = scheduler.clock()
             decision = scheduler.decide(
                 now, next_deadline, metadata_reserve=metadata_reserve)
+            if (scheduler.measurement.name in set(force_optional) and
+                    decision.get("status") in (
+                        "not_due", "deferred_for_electrical_priority")):
+                decision = {**decision, "status": "priority_refresh_requested",
+                            "request": True}
             if not decision["request"]:
                 continue
             scheduler.record_attempt(now)
@@ -581,8 +586,19 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     if diagnostics_job:
                         diagnostics_job.reconnect(store)
                 cycle_started = time.monotonic()
-                metadata_reserve = (metadata_job.reserve_seconds()
-                                    if metadata_job else 0.0)
+                priority = (control.priority_refresh_snapshot()
+                            if control is not None and
+                            hasattr(control, "priority_refresh_snapshot") else None)
+                priority_active = bool(priority and priority.get("pending"))
+                pending_optional = (tuple(priority.get("remaining_optional") or ())
+                                    if priority_active else ())
+                if (not priority_active and diagnostics_job is not None and
+                        hasattr(diagnostics_job, "priority_pending_names") and
+                        diagnostics_job.priority_pending_names()):
+                    diagnostics_job.clear_priority_refresh()
+                metadata_reserve = (
+                    0.0 if priority_active else
+                    (metadata_job.reserve_seconds() if metadata_job else 0.0))
                 next_deadline = next_electrical_deadline(
                     deadline, device.poll_interval)
                 cycle_id, blocks, overrun = acquire_cycle(
@@ -590,7 +606,8 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     optional_schedulers=optional_schedulers,
                     next_deadline=next_deadline,
                     metadata_reserve=metadata_reserve,
-                    control=control)
+                    control=control,
+                    force_optional=pending_optional)
                 attempts += 1
                 notify(cycle_id, blocks, overrun)
                 electrical_ok = all(block.outcome == "success" for block in blocks)
@@ -630,7 +647,31 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                         control.mark_offline(error, category)
                 ancillary_ok = electrical_ok
                 active = control is None or control.requested
-                if metadata_job and electrical_ok and active:
+                completed_optional = []
+                if priority_active and control is not None:
+                    requested_optional = list(pending_optional)
+                    known_optional = {
+                        optional.measurement.name for optional in optional_schedulers}
+                    for name in requested_optional:
+                        if name not in known_optional:
+                            completed_optional.append(name)
+                    for optional in optional_schedulers:
+                        name = optional.measurement.name
+                        if name not in requested_optional:
+                            continue
+                        decision = getattr(optional, "last_decision", None) or {}
+                        if not optional.enabled or decision.get("status") in (
+                                "disabled", "capability_unknown",
+                                "mask_declared_unsupported"):
+                            completed_optional.append(name)
+                            continue
+                        last = getattr(optional, "last_result", None)
+                        if (isinstance(last, dict) and
+                                last.get("status") == "acquired" and
+                                last.get("at", 0.0) >=
+                                float(priority.get("requested_monotonic") or 0.0)):
+                            completed_optional.append(name)
+                if metadata_job and electrical_ok and active and not priority_active:
                     try:
                         metadata_job.step(device, transport, store,
                                           cycle_elapsed=time.monotonic() - cycle_started)
@@ -643,6 +684,15 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                             "event=metadata_step_failure device=%s error_class=%s",
                             device.id, type(exc).__name__)
                         notify(None, (), False, metadata_error=type(exc).__name__)
+                if priority_active and control is not None:
+                    if diagnostics_job is not None:
+                        diagnostics_job.request_priority_refresh(
+                            priority.get("diagnostics_plans") or (),
+                            generation=priority.get("generation"))
+                    else:
+                        control.update_priority_refresh(
+                            completed_optional=completed_optional,
+                            remaining_diagnostics=[])
                 if diagnostics_job and ancillary_ok and active:
                     try:
                         diagnostics_job.step(
@@ -659,6 +709,14 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                             "event=diagnostics_step_failure device=%s error_class=%s",
                             device.id, type(exc).__name__)
                         notify(None, (), False, diagnostics_error=type(exc).__name__)
+                if priority_active and control is not None:
+                    if diagnostics_job is not None:
+                        control.update_priority_refresh(
+                            completed_optional=completed_optional,
+                            remaining_diagnostics=(
+                                diagnostics_job.priority_pending_names()
+                                if ancillary_ok and active else None))
+                    # else already updated above
                 wait = 0.0
                 if transport_lost:
                     release()
@@ -672,12 +730,18 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     backoff = min(backoff * 2, 60.0)
                 deadline = next_deadline
                 delay = deadline - time.monotonic()
-                if transport_lost or not any(block.outcome == "success"
-                                             for block in blocks):
+                healthy_cycle = (not transport_lost and
+                                 any(block.outcome == "success" for block in blocks))
+                if not healthy_cycle:
                     delay = max(delay, wait)
+                elif (delay > 0 and control is not None and
+                      hasattr(control, "priority_refresh_pending") and
+                      control.priority_refresh_pending()):
+                    delay = 0.0
                 if delay > 0 and (cycles is None or attempts < cycles):
                     if control is not None:
-                        control.wait(delay, stop_event)
+                        control.wait(delay, stop_event,
+                                     wake_on_priority=healthy_cycle)
                     elif stop_event:
                         stop_event.wait(delay)
                     else:
@@ -713,7 +777,7 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                 wait = min(backoff, 60.0)
                 backoff = min(backoff * 2, 60.0)
                 if control is not None:
-                    control.wait(wait, stop_event)
+                    control.wait(wait, stop_event, wake_on_priority=False)
                 elif stop_event:
                     stop_event.wait(wait)
                 else:
@@ -762,7 +826,7 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                 wait = min(backoff, 60.0)
                 backoff = min(backoff * 2, 60.0)
                 if control is not None:
-                    control.wait(wait, stop_event)
+                    control.wait(wait, stop_event, wake_on_priority=False)
                 elif stop_event:
                     stop_event.wait(wait)
                 else:

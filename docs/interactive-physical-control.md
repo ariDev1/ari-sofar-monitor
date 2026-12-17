@@ -287,3 +287,48 @@ problem, restore polls fresh acquisition for a bounded period only when all
 blockers are transient freshness blockers; any fault/BMS/authorization/protection
 blocker refuses immediately. See
 [passive-scheduling-0x1187-commissioning](research/passive-scheduling-0x1187-commissioning.md).
+
+
+## 12. Deterministic on-demand control acquisition and restoration state tracking
+
+The production operating-state starvation root cause was adaptive latency-window
+deferral: one slow `0x0404` read (389 ms at 10:30:53 UTC) raised the state
+scheduler's estimate above the remaining cycle margin; because deferred
+measurements make no new latency samples, the slow sample stayed in the 120 s
+window and the state read was deferred for the exact 119.8 s window duration.
+The previous priority-refresh path was only triggered after a physical write,
+so it was never activated before the first preflight/readiness evaluation.
+
+The viewer now actively requests fresh acquisition of all control-required
+telemetry through the existing single-owner worker **before every physical
+preflight evaluation**: before the first command, between consecutive commands
+(including before readiness/review) and for every restoration step. The worker
+forces optional `state` (`inverter_operating_state`) and `dc_bus_voltage` reads
+regardless of adaptive deferral, skips metadata reserve for the bounded
+on-demand interval, and executes reviewed diagnostics plans required by control
+preflight (`fault_status`, `bms`, `energy_storage_mode`,
+`passive_configuration`, `passive_scheduling`, `battery_limits`). After each
+acknowledged write it resumes acquisition immediately and requests the same
+bounded refresh. Freshness thresholds, gateway bounds and electrical
+protections are unchanged; an inactive/operator-paused gate is never resumed
+silently. Apply keeps its bounded freshness-only recovery wait (default 20 s);
+restore keeps the default 90 s bounded freshness-only wait (maximum 120 s). Any
+non-freshness blocker still refuses immediately without transmission.
+
+For production verification without physical writes, the read-only endpoint
+`POST /api/v1/ems/devices/{device_id}/control/preflight-verification` actively
+requests the same on-demand control acquisition and evaluates the operating-mode
+apply/restoration preflight functions without creating an authorization file or
+opening a physical command client. Its response reports per-evaluation and
+per-measurement acquisition timestamps, ages, thresholds, acquisition duration
+and preflight result, and confirms normal adaptive acquisition resumes.
+
+The viewer keeps four explicit states separate: immutable captured `original`
+configuration, last readback-verified applied `current_verified` configuration,
+current persisted/fresh physical readback, and `proposed` values. Apply and
+restore preflight report them in `state_tracking`. Restoration compares current
+physical readback against the last verified applied value (or the restoration
+target for an already-restored device), not against the immutable original, so
+restoration proceeds inside the original authorized session after successful
+parameter changes. An unexpected physical value blocks restore; exact pre-write
+gateway readback remains mandatory before any restoration write.

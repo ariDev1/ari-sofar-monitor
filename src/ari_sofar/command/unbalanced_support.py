@@ -824,6 +824,7 @@ def evaluate_unbalanced_support_preflight(
     *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
     authorization: PhysicalCommandAuthorization | None,
     original_value: Any, proposed_value: Any, changes: Mapping[str, Any],
+    current_value: Any = None, action: str = "apply",
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Command-specific safety/evidence preflight for ``0x1038`` only.
@@ -885,7 +886,10 @@ def evaluate_unbalanced_support_preflight(
     if "unbalanced_support" not in changes:
         block("no_unbalanced_support_change",
               "No proposed Unbalanced Support change is present")
-    for label, value in (("original", original_value), ("proposed", proposed_value)):
+    last_verified = original_value if current_value is None else current_value
+    for label, value in (("original", original_value),
+                         ("last_verified_applied", last_verified),
+                         ("proposed", proposed_value)):
         if isinstance(value, bool) or value not in COMMAND_ALLOWED_VALUES:
             block("unbalanced_support_value_not_allowed",
                   f"{label} value {value!r} is outside exact {{0, 1}}")
@@ -918,10 +922,20 @@ def evaluate_unbalanced_support_preflight(
     persisted_unbalanced = config.get("unbalanced_support")
     persisted_value = (persisted_unbalanced.get("value")
                        if isinstance(persisted_unbalanced, Mapping) else None)
-    if persisted_value != original_value:
+    if action == "restore":
+        if persisted_value not in (last_verified, proposed_value):
+            block("unexpected_physical_unbalanced_support_difference",
+                  "Current physical 0x1038 readback differs from last verified "
+                  "applied value and from restoration target",
+                  persisted=persisted_value,
+                  last_verified_applied=last_verified,
+                  restoration_target=proposed_value,
+                  snapshot_original=original_value)
+    elif persisted_value != last_verified:
         block("persisted_unbalanced_support_mismatch",
-              "Session snapshot original value does not match persisted 0x1038 readback",
-              persisted=persisted_value, snapshot_original=original_value)
+              "Current physical 0x1038 readback does not match last verified applied value",
+              persisted=persisted_value, last_verified_applied=last_verified,
+              snapshot_original=original_value)
 
     # Fresh electrical telemetry and protections from the read-only frame.
     validation = getattr(frame, "validation", None)
@@ -1029,6 +1043,13 @@ def evaluate_unbalanced_support_preflight(
         "warnings": warnings,
         "required_measurements": list(required),
         "checked_at": current.isoformat(),
+        "state_tracking": {
+            "immutable_original": original_value,
+            "last_verified_applied": last_verified,
+            "current_physical_observed": persisted_value,
+            "proposed": proposed_value,
+            "action": action,
+        },
         "note": ("Command-specific preflight for exact 0x1038/1 FC16 {0,1}. "
                  "Passive scheduling/watchdog uncertainties, Emonio validation and "
                  "unknown BMS charge-permission registers are not required for this "
@@ -1068,6 +1089,7 @@ def evaluate_operating_mode_preflight(
     *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
     authorization: PhysicalCommandAuthorization | None,
     original_value: Any, proposed_value: Any, changes: Mapping[str, Any],
+    current_value: Any = None,
     action: str = "apply", now: datetime | None = None,
 ) -> dict[str, Any]:
     """Command-specific safety/evidence preflight for exact ``0x1110/1`` FC16 {0,3}.
@@ -1132,13 +1154,16 @@ def evaluate_operating_mode_preflight(
     if "energy_storage_mode" not in changes:
         block("no_operating_mode_change",
               "No proposed energy storage operating-mode change is present")
-    for label, value in (("original", original_value), ("proposed", proposed_value)):
+    last_verified = original_value if current_value is None else current_value
+    for label, value in (("original", original_value),
+                         ("last_verified_applied", last_verified),
+                         ("proposed", proposed_value)):
         if isinstance(value, bool) or value not in OPERATING_MODE_ALLOWED_VALUES:
             block("operating_mode_value_not_allowed",
                   f"{label} value {value!r} is outside exact {{0, 3}}")
-    if action == "apply" and original_value == proposed_value:
+    if action == "apply" and last_verified == proposed_value:
         block("operating_mode_no_transition",
-              "Proposed mode equals captured original mode; no write is needed")
+              "Proposed mode equals last verified applied mode; no write is needed")
 
     # Capability evidence: remote1 mask gates 0x1110; remote3 mask gates the
     # stored Passive scheduling/timeout registers whose values apply on entry.
@@ -1160,10 +1185,20 @@ def evaluate_operating_mode_preflight(
     persisted_mode_record = (config.get("energy_storage_mode") or
                              config.get("energy_management_mode"))
     persisted_mode = _record_int(persisted_mode_record)
-    if persisted_mode != original_value:
+    if action == "restore":
+        if persisted_mode not in (last_verified, proposed_value):
+            block("unexpected_physical_operating_mode_difference",
+                  "Current physical 0x1110 readback differs from last verified "
+                  "applied mode and from restoration target",
+                  persisted=persisted_mode,
+                  last_verified_applied=last_verified,
+                  restoration_target=proposed_value,
+                  snapshot_original=original_value)
+    elif persisted_mode != last_verified:
         block("persisted_operating_mode_mismatch",
-              "Session snapshot original mode does not match persisted 0x1110 readback",
-              persisted=persisted_mode, snapshot_original=original_value)
+              "Current physical 0x1110 readback does not match last verified applied mode",
+              persisted=persisted_mode, last_verified_applied=last_verified,
+              snapshot_original=original_value)
 
     # Persisted stored Passive scheduling parameters: never assume zeros neutral.
     schedule_keys = {
@@ -1314,10 +1349,18 @@ def evaluate_operating_mode_preflight(
     if mode_value not in OPERATING_MODE_ALLOWED_VALUES:
         block("operating_mode_outside_command_scope",
               f"Energy storage mode {mode_value!r} is outside documented self-use/Passive scope")
-    elif action == "apply" and mode_value != original_value:
+    elif action == "apply" and mode_value != last_verified:
         block("current_operating_mode_mismatch",
-              f"Fresh frame mode {mode_value!r} does not match captured original "
-              f"{original_value!r}", observed=mode_value, expected=original_value)
+              f"Fresh frame mode {mode_value!r} does not match last verified applied "
+              f"mode {last_verified!r}", observed=mode_value,
+              expected=last_verified, snapshot_original=original_value)
+    elif action == "restore" and mode_value not in (last_verified, proposed_value):
+        block("unexpected_physical_operating_mode_difference",
+              "Fresh frame mode differs from last verified applied mode and "
+              "restoration target", observed=mode_value,
+              last_verified_applied=last_verified,
+              restoration_target=proposed_value,
+              snapshot_original=original_value)
     mode_freshness = freshness.get("energy_management_mode")
     if mode_freshness is not None and not mode_freshness.usable_for_control:
         warn("persisted_operating_mode_not_control_fresh",
@@ -1390,6 +1433,14 @@ def evaluate_operating_mode_preflight(
         "warnings": warnings,
         "required_measurements": list(required),
         "checked_at": current.isoformat(),
+        "state_tracking": {
+            "immutable_original": original_value,
+            "last_verified_applied": last_verified,
+            "current_physical_observed": mode_value,
+            "persisted_observed": persisted_mode,
+            "proposed": proposed_value,
+            "action": action,
+        },
         "stored_passive_schedule": schedule if schedule_fresh else None,
         "stored_passive_schedule_observed": schedule_observed,
         "schedule_electrically_neutral": schedule_neutral,
@@ -1433,6 +1484,7 @@ def evaluate_passive_schedule_preflight(
     current_value: Mapping[str, Any], proposed_value: Mapping[str, Any],
     changes: Mapping[str, Any], action: str = "apply",
     current_mode: int | None = None,
+    original_value: Mapping[str, Any] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Command-specific preflight for exact six-word FC16 0x1187/6 Gdes/Blo/Bup.
@@ -1467,6 +1519,12 @@ def evaluate_passive_schedule_preflight(
     except PhysicalCommandError as exc:
         proposed_schedule = None
         block("passive_schedule_proposed_invalid", str(exc))
+    try:
+        original_schedule = (_schedule_values_from_block(original_value)
+                             if original_value is not None else None)
+    except PhysicalCommandError as exc:
+        original_schedule = None
+        block("passive_schedule_original_invalid", str(exc))
 
     scope = None
     if authorization is None:
@@ -1568,9 +1626,19 @@ def evaluate_passive_schedule_preflight(
     if current_schedule is not None and all(
             persisted.get(field) is not None for field in PASSIVE_SCHEDULE_FIELDS):
         if persisted != current_schedule:
-            block("persisted_passive_schedule_mismatch",
-                  "Persisted 0x1187/6 readback does not match current verified "
-                  "schedule block", persisted=persisted, current=current_schedule)
+            if action == "restore" and proposed_schedule is not None and \
+                    persisted == proposed_schedule:
+                warn("passive_schedule_already_at_restoration_target",
+                     "Persisted 0x1187/6 readback already equals the restoration "
+                     "target; gateway pre-readback will confirm ALREADY_ORIGINAL_NO_WRITE",
+                     persisted=persisted, current=current_schedule)
+            else:
+                block("persisted_passive_schedule_mismatch",
+                      "Persisted 0x1187/6 readback does not match current verified "
+                      "schedule block", persisted=persisted,
+                      current=current_schedule,
+                      last_verified_applied=current_schedule,
+                      restoration_target=proposed_schedule)
 
     # Watchdog/fallback semantics: for this reviewed scheduling experiment the
     # stored watchdog remains disabled at exact 0/0 and is not written.
@@ -1764,6 +1832,15 @@ def evaluate_passive_schedule_preflight(
         "current_schedule": current_schedule,
         "proposed_schedule": proposed_schedule,
         "persisted_schedule": persisted,
+        "state_tracking": {
+            "action": action,
+            "immutable_original": original_schedule,
+            "last_verified_applied": current_schedule,
+            "current_physical_observed": persisted,
+            "proposed": proposed_schedule,
+            "restoration_target": proposed_schedule,
+            "current_verified_mode": current_mode,
+        },
         "persisted_schedule_observed": persisted_observed,
         "watchdog_policy": {
             "timeout_s": timeout_s,

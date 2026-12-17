@@ -1,4 +1,5 @@
 """Per-device pause/resume gate, persistence and request silence."""
+from dataclasses import replace
 import threading
 import time
 
@@ -184,3 +185,234 @@ def test_persistence_failure_raises_and_does_not_report_success(tmp_path, monkey
     with pytest.raises(AcquisitionControlError):
         store.set_requested("device-a", False)
     assert store.requested("device-a") is True
+
+
+class PriorityTransport:
+    """Synthetic transport supporting essential, optional and reviewed diagnostics."""
+
+    def __init__(self):
+        self.calls = []
+        self.lock = threading.Lock()
+
+    def read_holding_registers(self, address, count):
+        with self.lock:
+            self.calls.append((address, count))
+        if address in (0x0400, 0x06C0, 0x0640, 0x1100, 0x1180, 0x9000):
+            return [0xFFFF] * 4
+        if address == 0x0404:
+            return [2]
+        if address == 0x06CC:
+            return [6740]
+        if address == 0x1110:
+            return [3]
+        return [0] * count
+
+    def disconnect(self):
+        pass
+
+
+def test_priority_refresh_state_is_bounded_and_wakes_waits():
+    control = AcquisitionControl("dev")
+    assert control.priority_refresh_snapshot()["pending"] is False
+    snapshot = control.request_priority_refresh(
+        force_optional=("state", "dc_bus_voltage"),
+        diagnostics_plans=("fault_status", "bms"))
+    assert snapshot["pending"] is True
+    assert snapshot["generation"] == 1
+    assert snapshot["force_optional"] == ["state", "dc_bus_voltage"]
+    assert snapshot["remaining_optional"] == ["state", "dc_bus_voltage"]
+    assert snapshot["remaining_diagnostics"] == ["fault_status", "bms"]
+    started = time.monotonic()
+    assert control.wait(30.0) is True
+    assert time.monotonic() - started < 0.5
+    updated = control.update_priority_refresh(
+        completed_optional=("state",), remaining_diagnostics=("bms",))
+    assert updated["pending"] is True
+    assert updated["remaining_optional"] == ["dc_bus_voltage"]
+    assert updated["remaining_diagnostics"] == ["bms"]
+    completed = control.update_priority_refresh(
+        completed_optional=("dc_bus_voltage",), remaining_diagnostics=[])
+    assert completed["pending"] is False
+    assert completed["completed_at"]
+    changed = control.request_priority_refresh(force_optional=("state",))
+    assert changed["generation"] == 2
+    assert changed["pending"] is True
+    cleared = control.clear_priority_refresh(changed["generation"])
+    assert cleared["pending"] is False
+
+
+def test_worker_prioritizes_required_optional_and_diagnostics_after_request(tmp_path):
+    from ari_sofar.diagnostics import DiagnosticsJob, load_diagnostic_catalogue
+
+    device = get_device(load_settings(ROOT / "config.example.toml"), "inverter_lab")
+    device = replace(
+        device, id="inverter_priority", poll_interval=2.0,
+        state_policy="adaptive", state_interval_s=3600.0,
+        dc_bus_policy="adaptive", dc_bus_interval_s=3600.0,
+        diagnostics_policy="disabled")
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
+    diagnostics = DiagnosticsJob(
+        load_diagnostic_catalogue(
+            ROOT / "registers/sofar_g3_aux_122_candidate9.toml"),
+        plan_names=("energy_storage_mode",), interval_scale=10.0)
+    transport = PriorityTransport()
+    store = Store(tmp_path / "priority.sqlite")
+    control = AcquisitionControl(device.id, requested=True)
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=run_worker,
+        args=(device, lambda _d: transport, catalogue, store),
+        kwargs={"cycles": None, "stop_event": stop, "control": control,
+                "diagnostics_job": diagnostics},
+        daemon=True)
+    thread.start()
+    try:
+        # Initial essential + optional + first diagnostic cycle completes.
+        assert wait_for(lambda: control.snapshot()["actual"] == "online" and
+                        diagnostics.snapshot_id is None and
+                        any(addr == 0x1110 for addr, _ in transport.calls) and
+                        any(addr == 0x0404 for addr, _ in transport.calls) and
+                        any(addr == 0x06CC for addr, _ in transport.calls))
+        time.sleep(0.2)
+        before = list(transport.calls)
+        assert diagnostics.is_due() is False
+        # Requesting priority refresh must wake the worker wait and force fresh
+        # optional reads plus the reviewed diagnostics plan despite intervals.
+        started = time.monotonic()
+        requested = control.request_priority_refresh(
+            force_optional=("state", "dc_bus_voltage"),
+            diagnostics_plans=("energy_storage_mode",))
+        assert requested["pending"] is True
+        assert wait_for(
+            lambda: not control.priority_refresh_pending() and
+            sum(1 for addr, _ in transport.calls if addr == 0x0404) >
+            sum(1 for addr, _ in before if addr == 0x0404) and
+            sum(1 for addr, _ in transport.calls if addr == 0x06CC) >
+            sum(1 for addr, _ in before if addr == 0x06CC) and
+            sum(1 for addr, _ in transport.calls if addr == 0x1110) >
+            sum(1 for addr, _ in before if addr == 0x1110),
+            timeout=2.5)
+        assert time.monotonic() - started < 2.0
+        snapshot = control.priority_refresh_snapshot()
+        assert snapshot["pending"] is False
+        assert snapshot["completed_at"]
+    finally:
+        stop.set()
+        control.request_resume()
+        thread.join(5)
+        store.close()
+
+
+def test_worker_priority_refresh_resumes_immediately_from_pause(tmp_path):
+    device = get_device(load_settings(ROOT / "config.example.toml"), "inverter_lab")
+    device = replace(
+        device, id="inverter_priority_resume", poll_interval=2.0,
+        state_policy="adaptive", state_interval_s=3600.0,
+        dc_bus_policy="adaptive", dc_bus_interval_s=3600.0,
+        diagnostics_policy="disabled")
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
+    transport = PriorityTransport()
+    store = Store(tmp_path / "priority-resume.sqlite")
+    control = AcquisitionControl(device.id, requested=True)
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=run_worker,
+        args=(device, lambda _d: transport, catalogue, store),
+        kwargs={"cycles": None, "stop_event": stop, "control": control},
+        daemon=True)
+    thread.start()
+    try:
+        assert wait_for(lambda: control.snapshot()["actual"] == "online" and
+                        any(addr == 0x0404 for addr, _ in transport.calls) and
+                        any(addr == 0x06CC for addr, _ in transport.calls))
+        control.request_pause()
+        assert wait_for(lambda: control.snapshot()["actual"] == "paused")
+        before = list(transport.calls)
+        started = time.monotonic()
+        control.request_resume()
+        control.request_priority_refresh(
+            force_optional=("state", "dc_bus_voltage"))
+        assert wait_for(
+            lambda: not control.priority_refresh_pending() and
+            sum(1 for addr, _ in transport.calls if addr == 0x0404) >
+            sum(1 for addr, _ in before if addr == 0x0404) and
+            sum(1 for addr, _ in transport.calls if addr == 0x06CC) >
+            sum(1 for addr, _ in before if addr == 0x06CC),
+            timeout=2.5)
+        assert time.monotonic() - started < 2.0
+        assert control.snapshot()["actual"] in ("online", "resuming")
+    finally:
+        stop.set()
+        control.request_resume()
+        thread.join(5)
+        store.close()
+
+
+def test_on_demand_request_overrides_adaptive_latency_deferral(tmp_path):
+    """Regression for the production 120 s operating-state starvation gap."""
+    from ari_sofar.diagnostics import DiagnosticsJob, load_diagnostic_catalogue
+    from ari_sofar.scheduling import StateScheduler
+
+    device = get_device(load_settings(ROOT / "config.example.toml"), "inverter_lab")
+    device = replace(
+        device, id="inverter_latency", poll_interval=1.0,
+        state_policy="adaptive", state_interval_s=None, state_margin_s=0.05,
+        state_latency_factor=2.0, state_max_deferrals=5,
+        dc_bus_policy="disabled", diagnostics_policy="disabled")
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
+    scheduler = StateScheduler(device, catalogue)
+    # One slow sample inside the 120 s latency window makes the adaptive
+    # estimate exceed the remaining cycle margin indefinitely while deferred.
+    scheduler.latencies.append((time.monotonic(), 1.0))
+    diagnostics = DiagnosticsJob(
+        load_diagnostic_catalogue(
+            ROOT / "registers/sofar_g3_aux_122_candidate9.toml"),
+        plan_names=("energy_storage_mode",), interval_scale=10.0)
+    transport = PriorityTransport()
+    store = Store(tmp_path / "latency.sqlite")
+    control = AcquisitionControl(device.id, requested=True)
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=run_worker,
+        args=(device, lambda _d: transport, catalogue, store),
+        kwargs={"cycles": None, "stop_event": stop, "control": control,
+                "state_scheduler": scheduler,
+                "diagnostics_job": diagnostics},
+        daemon=True)
+    thread.start()
+    try:
+        assert wait_for(lambda: control.snapshot()["actual"] == "online")
+        # Let several normal cycles run: the state read is deferred every time.
+        deadline = time.monotonic() + 3.5
+        while time.monotonic() < deadline and scheduler.last_decision.get(
+                "status") != "deferred_for_electrical_priority":
+            time.sleep(0.05)
+        assert scheduler.last_decision.get("status") == \
+            "deferred_for_electrical_priority"
+        time.sleep(0.3)
+        assert store.db.execute(
+            "SELECT COUNT(*) FROM blocks WHERE device_id=? AND name='state'",
+            (device.id,)).fetchone()[0] == 0
+        assert not any(addr == 0x0404 for addr, _ in transport.calls)
+        # Active on-demand control acquisition must force state and diagnostics
+        # despite the adaptive deferral estimate, and complete the request.
+        requested = control.request_priority_refresh(
+            force_optional=("state",), diagnostics_plans=("energy_storage_mode",),
+            reason="preflight:apply")
+        finished = control.wait_for_priority_refresh(
+            requested["generation"], timeout_s=5.0)
+        assert finished["pending"] is False
+        assert not control.priority_refresh_pending()
+        assert store.db.execute(
+            "SELECT COUNT(*) FROM blocks WHERE device_id=? AND name='state'",
+            (device.id,)).fetchone()[0] >= 1
+        assert scheduler.last_result and scheduler.last_result["status"] == "acquired"
+        assert store.db.execute(
+            "SELECT COUNT(*) FROM auxiliary_snapshots WHERE device_id=? "
+            "AND kind='diagnostics_energy_storage_mode' AND discovery_status='completed'",
+            (device.id,)).fetchone()[0] >= 1
+    finally:
+        stop.set()
+        control.request_resume()
+        thread.join(5)
+        store.close()

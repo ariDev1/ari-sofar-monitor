@@ -90,7 +90,16 @@ stops for operator reconciliation.
   containing both exact schedule bounds and exact `0x1110 {0,3}` mode scope.
 * Session preserves immutable `original` values/raw snapshot (mode 0 and
   schedule 0/0/0) and tracks separately verified `current_verified` values
-  after each successful readback-verified apply.
+  after each successful readback-verified apply. Restoration compares the
+  current physical readback against `current_verified` (or the restoration
+  target), not against the immutable `original`; an unexpected physical
+  difference still blocks restore inside the original authorized session.
+* After each acknowledged, readback-verified write the viewer resumes the
+  single-owner acquisition gate and requests a bounded priority refresh of
+  required electrical and reviewed diagnostic measurements through the
+  existing worker; freshness thresholds and protections are unchanged. A
+  subsequent apply re-evaluates preflight after those measurements are fresh,
+  with bounded freshness-only recovery wait.
 * **Restoration recovery procedure:** `Restore original configuration` builds an
   ordered restoration plan from `current_verified` back to the captured
   original (schedule block then mode), requiring authorization for every needed

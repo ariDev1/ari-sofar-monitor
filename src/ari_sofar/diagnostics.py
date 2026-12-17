@@ -646,8 +646,37 @@ class DiagnosticsJob:
         self.last_result = None
         self.deferrals = 0
         self.plan_failed = False
+        self.priority_generation = None
+        self.priority_plans = ()
+        self.priority_pending = []
+
+    def request_priority_refresh(self, plan_names, generation=None):
+        """Prioritize reviewed diagnostics plans after a physical write."""
+        names = tuple(name for name in plan_names or ()
+                      if name in self.plan_by_name)
+        if generation is not None and self.priority_generation == generation:
+            return list(self.priority_pending)
+        self.priority_generation = generation
+        self.priority_plans = names
+        self.priority_pending = list(names)
+        for name in names:
+            self.next_due[name] = 0.0
+        return list(self.priority_pending)
+
+    def priority_pending_names(self):
+        return list(self.priority_pending)
+
+    def clear_priority_refresh(self):
+        """Return to normal adaptive scheduling after an on-demand request."""
+        self.priority_pending = []
+        self.priority_plans = ()
 
     def _next_plan(self, now):
+        if self.priority_pending:
+            for plan in self.plans:
+                if plan.name in self.priority_pending:
+                    return plan
+            return None
         due = [plan for plan in self.plans if now >= self.next_due[plan.name]]
         return due[0] if due else None
 
@@ -744,6 +773,8 @@ class DiagnosticsJob:
         self.index += 1
         if self.index >= len(self.queue):
             self._finish(store, "partial" if self.plan_failed else status)
+            if plan.name in self.priority_pending:
+                self.priority_pending.remove(plan.name)
             self.next_due[plan.name] = now + plan.interval_s * self.interval_scale
             return True
         return False
@@ -767,6 +798,10 @@ class DiagnosticsJob:
              next_deadline=None, metadata_reserve=0.0):
         """Attempt at most one reviewed request; defer rather than delay essentials."""
         now = self.clock()
+        if (self.priority_pending and self.plan is not None and
+                self.plan.name not in self.priority_pending):
+            # Preempt non-priority optional diagnostics for the bounded refresh.
+            self._finish(store, "interrupted")
         if self.snapshot_id is None:
             plan = self._next_plan(now)
             if plan is None:
@@ -776,12 +811,15 @@ class DiagnosticsJob:
         plan = self.plan
         if self.index >= len(self.queue):
             self._finish(store, "completed")
+            if plan.name in self.priority_pending:
+                self.priority_pending.remove(plan.name)
             self.next_due[plan.name] = now + plan.interval_s * self.interval_scale
             return None
         block = self.queue[self.index]
+        priority_plan = plan.name in self.priority_pending
         remaining = (next_deadline - now) if next_deadline is not None else None
         estimate = self._estimate(now) + max(0.0, metadata_reserve)
-        if remaining is not None and remaining <= estimate:
+        if remaining is not None and remaining <= estimate and not priority_plan:
             self.deferrals += 1
             self.last_decision = {
                 "status": "deferred_for_electrical_priority", "request": False,
@@ -806,6 +844,8 @@ class DiagnosticsJob:
                 "plan": plan.name, "block": block.name}
             if self.mask_only:
                 self._finish(store, "completed")
+                if plan.name in self.priority_pending:
+                    self.priority_pending.remove(plan.name)
                 self.next_due[plan.name] = now + plan.interval_s * self.interval_scale
             return None
         if self.mask_only:
@@ -813,6 +853,8 @@ class DiagnosticsJob:
                 "status": "capability_acquired", "request": True,
                 "plan": plan.name, "block": block.name}
             self._finish(store, "completed")
+            if plan.name in self.priority_pending:
+                self.priority_pending.remove(plan.name)
             self.next_due[plan.name] = now + plan.interval_s * self.interval_scale
             return None
         if block.single:

@@ -107,6 +107,18 @@ class AcquisitionControl:
             "detail": "Identity verification has not run yet",
         }
         self._transport_diagnostics = {}
+        self._priority_refresh = {
+            "pending": False,
+            "generation": 0,
+            "reason": None,
+            "requested_at": None,
+            "requested_monotonic": None,
+            "force_optional": [],
+            "diagnostics_plans": [],
+            "remaining_optional": [],
+            "remaining_diagnostics": [],
+            "completed_at": None,
+        }
 
     @property
     def requested(self):
@@ -125,6 +137,13 @@ class AcquisitionControl:
                 "error_category": self._error_category,
                 "identity_verification": dict(self._identity_verification),
                 "transport_diagnostics": dict(self._transport_diagnostics),
+                "priority_refresh": {
+                    **self._priority_refresh,
+                    "force_optional": list(self._priority_refresh["force_optional"]),
+                    "diagnostics_plans": list(self._priority_refresh["diagnostics_plans"]),
+                    "remaining_optional": list(self._priority_refresh["remaining_optional"]),
+                    "remaining_diagnostics": list(self._priority_refresh["remaining_diagnostics"]),
+                },
             }
 
     def request_pause(self):
@@ -196,6 +215,113 @@ class AcquisitionControl:
         if isinstance(diagnostics, dict):
             self._transport_diagnostics = dict(diagnostics)
 
+    def request_priority_refresh(self, *, force_optional=(),
+                                 diagnostics_plans=(), reason="priority"):
+        """Request on-demand control acquisition through the existing worker.
+
+        The worker executes the requested optional reads and reviewed
+        diagnostics plans regardless of adaptive deferral windows.  Physical
+        preflight calls this before every readiness evaluation so required
+        control telemetry is actively acquired instead of waiting on a
+        scheduler that may be deferring it.
+        """
+        with self._condition:
+            current = self._priority_refresh
+            pending = bool(current["pending"])
+            optional = list(current["force_optional"] if pending else [])
+            for name in force_optional or ():
+                if isinstance(name, str) and name and name not in optional:
+                    optional.append(name)
+            plans = list(current["diagnostics_plans"] if pending else [])
+            for name in diagnostics_plans or ():
+                if isinstance(name, str) and name and name not in plans:
+                    plans.append(name)
+            generation = int(current["generation"]) + 1
+            now_mono = time.monotonic()
+            self._priority_refresh = {
+                "pending": bool(optional or plans),
+                "generation": generation,
+                "reason": reason if isinstance(reason, str) else "priority",
+                "requested_at": _now(),
+                "requested_monotonic": now_mono,
+                "force_optional": optional,
+                "diagnostics_plans": plans,
+                "remaining_optional": list(optional),
+                "remaining_diagnostics": list(plans),
+                "completed_at": None,
+            }
+            self._updated_at = _now()
+            self._condition.notify_all()
+            return self.priority_refresh_snapshot()
+
+    def priority_refresh_snapshot(self):
+        with self._condition:
+            value = dict(self._priority_refresh)
+            for key in ("force_optional", "diagnostics_plans",
+                        "remaining_optional", "remaining_diagnostics"):
+                value[key] = list(value[key])
+            return value
+
+    def priority_refresh_pending(self):
+        with self._condition:
+            return bool(self._priority_refresh["pending"])
+
+    def wait_for_priority_refresh(self, generation=None, timeout_s=0.0):
+        """Wait on the control condition until the requested acquisition ends."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._condition:
+            while True:
+                state = self._priority_refresh
+                if generation is not None and state["generation"] != generation:
+                    break
+                if not state["pending"]:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._condition.wait(min(0.1, max(0.01, remaining)))
+            value = dict(state)
+            for key in ("force_optional", "diagnostics_plans",
+                        "remaining_optional", "remaining_diagnostics"):
+                value[key] = list(value[key])
+            return value
+
+    def clear_priority_refresh(self, generation=None):
+        with self._condition:
+            if (generation is not None and
+                    self._priority_refresh["generation"] != generation):
+                return self.priority_refresh_snapshot()
+            if self._priority_refresh["pending"]:
+                self._priority_refresh["pending"] = False
+                self._priority_refresh["completed_at"] = _now()
+                self._updated_at = _now()
+                self._condition.notify_all()
+            return self.priority_refresh_snapshot()
+
+    def update_priority_refresh(self, *, completed_optional=(),
+                                remaining_diagnostics=None):
+        with self._condition:
+            state = self._priority_refresh
+            if not state["pending"]:
+                return self.priority_refresh_snapshot()
+            done = set(completed_optional or ())
+            state["remaining_optional"] = [
+                name for name in state["remaining_optional"] if name not in done]
+            if remaining_diagnostics is not None:
+                allowed = set(state["diagnostics_plans"])
+                state["remaining_diagnostics"] = [
+                    name for name in remaining_diagnostics if name in allowed]
+            if not state["remaining_optional"] and not state["remaining_diagnostics"]:
+                state["pending"] = False
+                state["completed_at"] = _now()
+            self._updated_at = _now()
+            self._condition.notify_all()
+            value = dict(state)
+            for key in ("force_optional", "diagnostics_plans",
+                        "remaining_optional", "remaining_diagnostics"):
+                value[key] = list(value[key])
+            return value
+
     def begin_request(self):
         with self._condition:
             if not self._requested:
@@ -215,13 +341,15 @@ class AcquisitionControl:
                 self._condition.wait(1.0)
             return True
 
-    def wait(self, seconds, stop_event=None):
-        """Gate-aware wait; wakes immediately on pause/resume or stop."""
+    def wait(self, seconds, stop_event=None, *, wake_on_priority=True):
+        """Gate-aware wait; wakes on pause/resume/stop or priority refresh."""
         deadline = time.monotonic() + max(0.0, seconds)
         with self._condition:
             while True:
                 if stop_event is not None and stop_event.is_set():
                     return False
+                if wake_on_priority and self._priority_refresh["pending"]:
+                    return True
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return True

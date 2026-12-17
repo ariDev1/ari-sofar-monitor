@@ -682,6 +682,70 @@ class FakePhysicalClient:
         }
 
 
+class DummyOwnership:
+    def close(self):
+        pass
+
+
+class RecordingAcquisitionControl:
+    """Test double exposing the monitor acquisition gate and priority refresh."""
+
+    def __init__(self):
+        self.requested = True
+        self.actual = "online"
+        self.refresh_requests = []
+        self.refresh_reasons = []
+        self._generation = 0
+        self._completed_at = None
+
+    def snapshot(self):
+        return {
+            "device_id": "inverter_home", "requested": self.requested,
+            "actual": self.actual, "in_flight": 0,
+            "priority_refresh": self.priority_refresh_snapshot(),
+        }
+
+    def request_pause(self):
+        self.requested = False
+        self.actual = "paused"
+        return self.snapshot()
+
+    def request_resume(self):
+        self.requested = True
+        self.actual = "online"
+        return self.snapshot()
+
+    def priority_refresh_snapshot(self):
+        return {
+            "pending": False,
+            "generation": self._generation,
+            "requested_at": "synthetic",
+            "requested_monotonic": 0.0,
+            "force_optional": [],
+            "diagnostics_plans": [],
+            "remaining_optional": [],
+            "remaining_diagnostics": [],
+            "completed_at": self._completed_at,
+        }
+
+    def request_priority_refresh(self, *, force_optional=(),
+                                 diagnostics_plans=(), reason="priority"):
+        self._generation += 1
+        self._completed_at = f"synthetic-{self._generation}"
+        self.refresh_requests.append(
+            (tuple(force_optional), tuple(diagnostics_plans)))
+        self.refresh_reasons.append(reason)
+        return {
+            **self.priority_refresh_snapshot(),
+            "force_optional": list(force_optional),
+            "diagnostics_plans": list(diagnostics_plans),
+            "requested_at": self._completed_at,
+        }
+
+    def clear_priority_refresh(self, generation=None):
+        return self.priority_refresh_snapshot()
+
+
 def test_viewer_apply_and_restore_execute_only_exact_authorized_0x1038(tmp_path):
     app, home, lab, production = _make_physical_service(tmp_path)
     auth_path = _write_authorization(tmp_path)
@@ -920,6 +984,123 @@ def test_viewer_apply_and_restore_execute_only_exact_authorized_0x1110(tmp_path)
     asyncio.run(run())
 
 
+def _seed_energy_storage_mode(production, device_id, value, *, at=None):
+    at = at or datetime.now(timezone.utc)
+    store = Store(production)
+    try:
+        _add_aux(store, device_id, at, "diagnostics_passive_configuration", [
+            ("energy_storage_mode", 0x1110, 1, (int(value),), {
+                "fields": {"energy_storage_mode": {
+                    "parameter_id": "energy_storage_mode", "address": 0x1110,
+                    "raw_words": [int(value)], "value": int(value),
+                    "unit": "mode", "scale": 1, "data_type": "U16"}}},
+             "success"),
+        ])
+    finally:
+        store.close()
+
+
+def test_restore_within_original_session_uses_last_verified_mode_not_original(tmp_path):
+    """Regression: applied mode 3 persisted readback must not block restore to 0."""
+    app, home, lab, production = _make_physical_service(tmp_path)
+    auth_path = _write_authorization(
+        tmp_path, register_address=0x1110, allowed_values=(0, 3),
+        authorization_id="test-mode-restore-auth")
+    manager = app[RUNTIME].interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakePhysicalClient(value=0, register_address=0x1110,
+                                     allowed_values=(0, 3))
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "mode-restore"})).json()
+            assert session["request_status"] == "success"
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/propose",
+                              json={"values": {"energy_storage_mode": 3}})
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/review",
+                              json={})
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert applied["request_status"] == "success", applied
+            assert applied["readback"]["value"] == 3
+            # Simulate the post-write acquisition persisting physical readback 3
+            # while the immutable captured original remains 0.
+            _seed_energy_storage_mode(production, home.id, 3)
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore", json={})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["status"] == (
+                "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED")
+            assert restored["restoration_verified"] is True
+            assert restored["current_verified_values"]["energy_storage_mode"] == 0
+            assert restored["restored_original_values"]["energy_storage_mode"] == 0
+            tracking = restored["preflight"].get("state_tracking") or {}
+            assert tracking.get("action") == "restore"
+            assert tracking.get("last_verified_applied") == 3
+            assert tracking.get("proposed") == 0
+            assert fake_client.writes == [3, 0]
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_restore_blocks_unexpected_physical_mode_difference(tmp_path):
+    """Unexpected current readback must still block restore; prewrite mismatch too."""
+    app, home, lab, production = _make_physical_service(tmp_path)
+    auth_path = _write_authorization(
+        tmp_path, register_address=0x1110, allowed_values=(0, 3),
+        authorization_id="test-mode-unexpected-auth")
+    manager = app[RUNTIME].interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakePhysicalClient(value=0, register_address=0x1110,
+                                     allowed_values=(0, 3))
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/session",
+                              json={"operator": "test-op", "experiment_id": "unexpected"})
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/propose",
+                              json={"values": {"energy_storage_mode": 3}})
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/review",
+                              json={})
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert applied["request_status"] == "success", applied
+            # Unexpected persisted physical difference: mode 1 is neither last
+            # verified applied (3) nor restoration target (0).
+            _seed_energy_storage_mode(production, home.id, 1)
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore", json={})).json()
+            assert refused["request_status"] == "failure"
+            assert refused["physical_transmission"] is False
+            assert "unexpected_physical_operating_mode_difference" in {
+                item["code"] for item in refused["blockers"]}
+            assert fake_client.writes == [3]
+            # A device-side value outside the exact command scope also blocks
+            # at the mandatory fresh gateway pre-write readback.
+            _seed_energy_storage_mode(production, home.id, 3)
+            fake_client.value = 1
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore", json={})).json()
+            assert refused["request_status"] == "failure"
+            assert refused["physical_transmission"] is False
+            assert refused["error_category"] == "prewrite_readback_invalid", refused
+            assert fake_client.writes == [3]
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
 def test_operating_mode_preflight_reports_zero_schedule_as_non_neutral(tmp_path):
     # Synthetic unit-level check with explicit zero schedule and no authorization.
     from ari_sofar.command.unbalanced_support import (
@@ -1142,11 +1323,15 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
     data["max_session_duration_s"] = 600
     auth_path.write_text(json.dumps(data))
     auth_path.chmod(0o600)
-    manager = app[RUNTIME].interactive_control
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
     manager.physical_authorization_path = auth_path
     fake_client = FakeSchedulePhysicalClient()
     manager.physical_client_factory = lambda auth: fake_client
     manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
 
     async def run():
         client = TestClient(TestServer(app))
@@ -1206,7 +1391,21 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
                 f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
             assert apply_mode["request_status"] == "success", apply_mode
             assert apply_mode["readback"]["value"] == 3
+            assert apply_mode["telemetry_refresh"]["requested"] is True
+            assert apply_mode["telemetry_refresh"]["completed"] is True
+            assert apply_mode["telemetry_refresh"]["requested_optional"] == [
+                "state", "dc_bus_voltage"]
+            assert set(apply_mode["telemetry_refresh"][
+                "requested_diagnostics"]) >= {
+                "fault_status", "bms", "energy_storage_mode",
+                "passive_configuration", "passive_scheduling",
+                "battery_limits"}
             assert fake_client.writes == [(0x1110, [3])]
+            assert len(acquisition_control.refresh_requests) == 5
+            assert "command_request" in acquisition_control.refresh_reasons
+            assert "preflight:apply" in acquisition_control.refresh_reasons
+            assert "post_write" in acquisition_control.refresh_reasons
+            assert acquisition_control.requested is True
             state_after_mode = await (await client.get(
                 f"/api/v1/ems/devices/{home.id}/control")).json()
             assert state_after_mode["session"]["current_verified_values"][
@@ -1242,6 +1441,10 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
             assert apply_sched["readback"]["decoded"] == {
                 "gdes_w": 0, "blo_w": 0, "bup_w": 100}
             assert apply_sched["readback"]["match"] is True
+            assert apply_sched["telemetry_refresh"]["requested"] is True
+            assert apply_sched["telemetry_refresh"]["completed"] is True
+            assert len(acquisition_control.refresh_requests) == 8
+            assert acquisition_control.requested is True
             assert apply_sched["preflight"]["block_width_resolution"][
                 "selected_width"] == 6
             assert apply_sched["preflight"]["watchdog_policy"][
@@ -1274,6 +1477,8 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
             assert restore["current_verified_values"]["bup_w"] == 0
             assert restore["current_verified_values"]["energy_storage_mode"] == 0
             assert restore["restored_original_values"]["bup_w"] == 0
+            assert len(acquisition_control.refresh_requests) == 13
+            assert "preflight:restore" in acquisition_control.refresh_reasons
             audit = ControlAuditStore(tmp_path / "ari-sofar-control-audit.sqlite")
             try:
                 assert audit.verify_chain(audit_id) is True
@@ -1488,6 +1693,58 @@ def test_restore_recovery_waits_only_for_fresh_telemetry_and_never_bypasses(tmp_
             wait_info = refused.get("recovery_wait") or {}
             assert wait_info.get("attempts") == 1
             assert wait_info.get("only_freshness_blockers_retried") is False
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_control_preflight_verification_is_read_only_and_requests_acquisition(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    runtime = app[RUNTIME]
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
+    manager = runtime.interactive_control
+    fake_client = FakePhysicalClient(value=0, register_address=0x1110,
+                                     allowed_values=(0, 3))
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_authorization_path = tmp_path / "absent-auth.json"
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            response = await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/preflight-verification",
+                json={"iterations": 2, "restoration_iterations": 1,
+                      "refresh_wait_s": 0.5})
+            assert response.status == 200
+            result = await response.json()
+            assert result["request_status"] == "success", result
+            assert result["read_only"] is True
+            assert result["physical_transmission"] is False
+            assert result["iterations"] == 2
+            assert result["restoration_iterations"] == 1
+            assert len(result["results"]) == 2
+            assert len(result["restoration_results"]) == 1
+            assert len(acquisition_control.refresh_requests) == 3
+            assert all(reason.startswith("verify:")
+                       for reason in acquisition_control.refresh_reasons)
+            assert result["all_telemetry_fresh"] is True
+            assert result["all_preflight_non_authorization_ready"] is True
+            for evaluation in result["results"] + result["restoration_results"]:
+                assert evaluation["telemetry_fresh"] is True
+                assert evaluation["freshness_blocker_codes"] == []
+                assert evaluation["preflight_authorization_note"]
+                assert "physical_authorization_missing" in \
+                    evaluation["preflight_blocker_codes"]
+                assert evaluation["preflight_non_authorization_blockers"] == []
+                for measurement in evaluation["required_measurements"].values():
+                    assert measurement["usable_for_control"] is True
+                    assert measurement["actual_acquisition_timestamp"]
+                    assert measurement["age_s_at_preflight"] <= \
+                        measurement["required_freshness_threshold_s"]
+            assert fake_client.writes == []
         finally:
             await client.close()
     asyncio.run(run())
