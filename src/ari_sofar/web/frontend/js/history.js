@@ -113,7 +113,8 @@ export const state = {
   deviceId: null, group: "ac", location: "inverter", field: "P",
   available: new Set(), series: [], samples: [], pages: new Map(), failures: new Map(),
   visible: new Set(PHASES), paused: false, follow: true, end: null,
-  generation: 0, controller: null, selected: null, pinned: false, selectedEvidence: null,
+  generation: 0, selectionGeneration: 0, controller: null, selected: null,
+  pinned: false, selectedEvidence: null,
   energyAt: 0, pollInterval: 1, partial: false, lastRefreshAt: 0,
   layerSamples: true, layerTrace: true, layerTrend: false,
   trendWindow: 15, trendMethod: "mean", counterMode: "cumulative",
@@ -230,6 +231,7 @@ export function resetHistory(deviceId, definitions = [], loadAvailability = true
   state.pages = new Map();
   state.failures = new Map();
   state.samples = [];
+  state.selectionGeneration++;
   state.selected = state.selectedEvidence = null; state.pinned = false;
   state.group = "ac"; state.location = "inverter"; state.field = "P";
   state.end = null; state.follow = true; state.paused = false;
@@ -382,6 +384,7 @@ function changeContext(change) {
     state.field = FIELDS[state.group].find(usable) || FIELDS[state.group][0];
   state.pages = new Map(); state.samples = [];
   state.failures = new Map(); state.counterInterpretations = new Map();
+  state.selectionGeneration++;
   state.selected = state.selectedEvidence = null; state.pinned = false;
   state.energyAt = 0; state.partial = false;
   state.lastRefreshAt = 0;
@@ -1031,6 +1034,7 @@ function setupHistoryResize() {
 export async function select(item, pin = true) {
   if (!item) return;
   const pinned = {...item};
+  state.selectionGeneration++;
   state.selected = pinned;
   state.pinned = pin;
   clearCopyFeedback();
@@ -1040,7 +1044,8 @@ export async function select(item, pin = true) {
     renderDiagnosticSelection(pinned);
     return;
   }
-  const generation = state.generation, selectedId = identity(pinned);
+  const selectionGeneration = state.selectionGeneration;
+  const selectedId = identity(pinned);
   let exact, related;
   try {
     [exact, related] = await Promise.all([
@@ -1048,7 +1053,7 @@ export async function select(item, pin = true) {
       queryCycle(pinned.device_id, pinned.cycle_id)]);
   } catch (error) {
     if (!/^404\b/.test(error.message)) throw error;
-    if (generation !== state.generation || selectedId !== identity(state.selected)) return;
+    if (selectionGeneration !== state.selectionGeneration || selectedId !== identity(state.selected)) return;
     const pinnedInfo = measurementIndicator(pinned);
     const summary = element("sample-summary"); summary.replaceChildren();
     const note = document.createElement("span");
@@ -1069,13 +1074,13 @@ export async function select(item, pin = true) {
     state.selectedEvidence = null;
     return;
   }
-  if (generation !== state.generation || selectedId !== identity(state.selected)) return;
+  if (selectionGeneration !== state.selectionGeneration || selectedId !== identity(state.selected)) return;
   if ((pinned.calculated || pinned.series_calculated) && !pinned.derivation &&
       pinned.block_id != null) {
     try {
       const detail = await queryCalculatedSample(pinned.device_id, pinned.block_id,
                                                 pinned.series_id);
-      if (generation !== state.generation || selectedId !== identity(state.selected)) return;
+      if (selectionGeneration !== state.selectionGeneration || selectedId !== identity(state.selected)) return;
       if (detail) Object.assign(pinned, detail);
     } catch (error) {
       if (!/^404\b/.test(error.message)) throw error;
@@ -1303,6 +1308,7 @@ export function setupHistory() {
   element("history-live").addEventListener("click", () => {
     if (!state.paused && state.follow && !state.pinned) return;
     invalidate();
+    state.selectionGeneration++;
     state.selected = state.selectedEvidence = null;
     state.pinned = false;
     state.paused = false; state.follow = true; state.end = null;

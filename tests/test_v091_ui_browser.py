@@ -154,7 +154,15 @@ def test_acquisition_and_chart_pause_controls_are_distinct(acquisition_service):
         page.locator("#history-pause").click()
         page.locator("#history-plot circle").last.click()
         page.locator("#inspector-state").get_by_text("Selected sample").wait_for()
+        selected_timestamp = page.evaluate(
+            "async () => { const {state} = await import('/static/js/history.js');"
+            " return state.selected?.response_received_at; }")
+        assert selected_timestamp
+        page.wait_for_function("""timestamp => document.getElementById(
+            'sample-summary')?.textContent?.includes(timestamp)""",
+            arg=selected_timestamp, timeout=5000)
         pinned = page.locator("#sample-summary").inner_text()
+        assert selected_timestamp in pinned
         page.locator("#history-pause").click()
         page.locator("#history-pause").click()
         assert page.locator("#sample-summary").inner_text() == pinned

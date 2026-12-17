@@ -16,7 +16,7 @@ from ari_sofar.ems.simulator import encode_passive_setpoints
 from ari_sofar.web.keys import RUNTIME
 from test_unbalanced_support_physical import (
     DummyOwnership, FakeSchedulePhysicalClient, RecordingAcquisitionControl,
-    _make_physical_service, _seed_zero_schedule,
+    _make_physical_service, _seed_remote_power_evidence, _seed_zero_schedule,
 )
 
 
@@ -685,6 +685,108 @@ def test_browser_live_measurement_websocket_event_refreshes_during_apply(tmp_pat
                         page.locator("#control-settings-status").inner_text(),
                     ))
                 assert service["fake_client"].writes == [(0x1110, [3])]
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_browser_remote_power_block_q_pf_import_apply_and_restore(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    _seed_remote_power_evidence(service["production"], service["home"].id)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1600, "height": 950})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(
+                    state="visible", timeout=5000)
+                page.locator("#control-confirm-onsite").check()
+                page.locator("#control-confirm-shutdown").check()
+                page.locator("#control-confirm-write").check()
+                page.locator("#control-authorize-start").click()
+                page.wait_for_function("""() => document.getElementById(
+                    'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                    timeout=20000)
+                page.locator("#control-advanced summary").click()
+                remote = page.locator("#control-remote-block")
+                remote.wait_for(state="visible", timeout=10000)
+                assert "0x0000" in page.locator(
+                    "#control-remote-verified").inner_text()
+                assert "Q 0%" in page.locator(
+                    "#control-remote-verified").inner_text()
+                assert page.locator("#control-remote-mode").is_enabled()
+                assert page.locator("#control-remote-apply").is_enabled()
+                page.locator("#control-remote-value").fill("-10")
+                page.locator("#control-remote-value").dispatch_event("input")
+                page.locator("#control-remote-apply").click()
+                page.wait_for_function("""() => /Reactive Q -10 % applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                assert service["fake_client"].writes == [
+                    (0x1105, [2, 1000, 1000, 0xFF9C, 100])]
+                assert "-10%" in page.locator(
+                    "#control-remote-verified").inner_text()
+                _seed_remote_power_evidence(
+                    service["production"], service["home"].id,
+                    words={0x1105: [2], 0x1106: [1000], 0x1107: [1000],
+                           0x1108: [0xFF9C], 0x1109: [100]})
+                page.locator("#control-remote-mode").select_option(
+                    "power_factor")
+                page.wait_for_function("""() => document.getElementById(
+                    'control-remote-unit')?.textContent?.trim() === 'p.u.'""",
+                    timeout=5000)
+                page.locator("#control-remote-value").fill("0.95")
+                page.locator("#control-remote-value").dispatch_event("input")
+                page.locator("#control-remote-apply").click()
+                page.wait_for_function("""() => /Power factor 0.95 p.u. applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                assert service["fake_client"].writes[-1] == (
+                    0x1105, [6, 1000, 1000, 0xFF9C, 95])
+                _seed_remote_power_evidence(
+                    service["production"], service["home"].id,
+                    words={0x1105: [6], 0x1106: [1000], 0x1107: [1000],
+                           0x1108: [0xFF9C], 0x1109: [95]})
+                page.locator("#control-remote-mode").select_option(
+                    "import_limit")
+                page.wait_for_function("""() => document.getElementById(
+                    'control-remote-unit')?.textContent?.trim() === '%'""",
+                    timeout=5000)
+                page.locator("#control-remote-value").fill("50")
+                page.locator("#control-remote-value").dispatch_event("input")
+                page.locator("#control-remote-apply").click()
+                page.wait_for_function("""() => /Active import limit 50 % applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                assert service["fake_client"].writes[-1] == (
+                    0x1105, [1, 1000, 500, 0xFF9C, 95])
+                _seed_remote_power_evidence(
+                    service["production"], service["home"].id,
+                    words={0x1105: [1], 0x1106: [1000], 0x1107: [500],
+                           0x1108: [0xFF9C], 0x1109: [95]})
+                assert "Restoration REQUIRED" in page.locator(
+                    "#control-restoration-state").inner_text()
+                page.locator("#control-restore-finish").click()
+                page.wait_for_function("""() => /restored and verified/.test(
+                    document.getElementById('control-message')?.textContent || '') &&
+                    /session finished/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert service["fake_client"].writes[-1] == (
+                    0x1105, [0, 1000, 1000, 0, 100])
+                assert not service["auth_path"].exists()
+                assert not errors, errors
             finally:
                 page.close()
                 context.close()

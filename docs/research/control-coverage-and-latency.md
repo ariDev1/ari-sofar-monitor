@@ -10,10 +10,10 @@ Only ARI is a control target; Labor remains read-only.
 |---|---|---|---|
 | Mode `0x1110` (1) | U16 Self-use 0 / Passive 3; mask and readback, FC16 physically verified | **Physically commissioned**; viewer mode selector; restore captured Self-use with FC03 verification | High |
 | Gdes `0x1187` (2), Blo `0x1189` (2), Bup `0x118B` (2) | Signed I32 W, exact six-word block mask/read/write verified | **Physically commissioned**; viewer sliders; Passive required, bounds Gdes/Blo −200..400 W, Bup 0..400 W, Blo≤Bup; restore six captured words before mode | High |
-| Remote enable `0x1105` (1) | U16 bits 0 active, 1 reactive, 2 PF-vs-Q; documented RW volatile (V1.17/V1.22); mask and FC03 `[0]` | **Documented and read-verified, awaiting physical commissioning**; read-only research evidence in viewer; version-dependent SVG bits excluded; restore exact flags *after* restoring setpoints, ordering needs review | Highest |
-| Active output `0x1106` / input `0x1107` (1 each) | U16 ×0.1%, 0..100.0% on older manuals; FC03 `[1000]`; aggregate inverter limits, **not** PCC-W target | **Documented and read-verified, awaiting physical commissioning**; read-only viewer evidence; bit0 required; exact paired FC16 grouping, interaction with Passive, and original-word restoration need commissioning | High |
-| Reactive Q `0x1108` (1) | I16 ×0.1%, −100..100%; positive leading/negative lagging at inverter end; FC03 `[0]` | **Documented and read-verified, awaiting physical commissioning**; read-only viewer evidence; bit1 set, bit2 clear; paired flags/setpoint write and exact restore unverified | Highest: test relation to capacitive LOAD, *not* substitute for measuring grid import |
-| PF `0x1109` (1) | I16 ×0.01 p.u., −1..1; FC03 `[100]` | **Documented and read-verified, awaiting physical commissioning**; read-only viewer evidence; bit1+bit2, mutually exclusive with Q target; restore original PF/flags | Medium |
+| Remote enable `0x1105` (1) | U16 bits 0 active, 1 reactive, 2 PF-vs-Q; documented RW volatile (V1.17/V1.22); mask and FC03 `[0]` | **Prepared for separately authorized supervised commissioning** as part of exact five-word `0x1105/5` block; viewer Advanced controls; reviewed bits 0–2 only, higher bits excluded; exact original five-word block restored **first** to disable remote control before schedule/mode | Highest |
+| Active output `0x1106` / input `0x1107` (1 each) | U16 ×0.1%, 0..100.0% on older manuals; FC03 `[1000]`; aggregate inverter limits, **not** PCC-W target | **Prepared for supervised commissioning** inside `0x1105/5`; bit0 required; interaction with Passive and exact five-word write width/acceptance need commissioning | High |
+| Reactive Q `0x1108` (1) | I16 ×0.1%, −100..100%; positive leading/negative lagging at inverter end; FC03 `[0]` | **Prepared as recommended first supervised command** inside `0x1105/5` (Q target -10.0% words `[2,1000,1000,0xFF9C,100]`); sign/electrical effect and exact restore unverified until measured | Highest: test relation to capacitive LOAD, *not* substitute for measuring grid import |
+| PF `0x1109` (1) | I16 ×0.01 p.u., −1..1; FC03 `[100]` | **Prepared for supervised commissioning** inside `0x1105/5`; bit1+bit2 select PF target, mutually exclusive with Q mode; restore exact original PF/flags | Medium |
 | Active ramp `0x110A` / reactive response `0x110B` (1 each) | U16: older guide 1..65535 % and ×0.1 s (0..6553.5 s); earlier FC03 `[100]` / `[1]` | **Documented and read-verified, awaiting physical commissioning**; read-only research; ramp units differ in V1.43 (`Pn/min`), so no editable setpoint yet; preserve/restore original words | Medium |
 | Passive timeout/action `0x1184/0x1185` (1 each) | FC03 `[0,0]`; disabled watchdog, inert fallback | **Documented and read-verified, awaiting physical commissioning**; viewer read-only; no assumed automatic recovery; exact fallback semantics must be established before writes | Safety |
 | Passive feed-in/import `0x118D/0x118F` (2 each) | I32 extension in ten-word block FC03-verified; older definitions conflict on direction/sign | **Documented but firmware/write applicability unresolved**; read-only viewer; not in six-word FC16 command; restore procedure unverified | High after conflict resolution |
@@ -25,10 +25,13 @@ Only ARI is a control target; Labor remains read-only.
 
 Other mode-specific controls remain in `passive-mode-registers.md` and the
 existing research catalogue; they are not independently commissioned. The next
-concrete write candidate is a **separately authorized** small, exact `0x1105`
-+ `0x1108` reactive-control scope with captured original words, sign/readback
-verification, gateway rule review and explicit restore. No new permission is
-enabled by this inventory.
+concrete write candidate is the **separately authorized** exact five-word
+`0x1105/5` block (first supervised command reactive Q -10.0%, words
+`[2,1000,1000,0xFF9C,100]`) with captured original words, signed I16/readback
+verification, gateway `remote_power_block` rule review, exact original block
+restore first and explicit owner authorization. No new permission is enabled by
+this inventory; see
+[remote-power-block-0x1105-commissioning](remote-power-block-0x1105-commissioning.md).
 
 ## Control-path latency and live observability (2026-12-17)
 
@@ -128,7 +131,9 @@ uses the existing WebSocket-triggered refresh. No physical write occurred.
 Reviewed experimental authorization maxima are now **30 commands**, **1800 s
 session** and **2700 s validity** (viewer defaults 20 commands / 1200 s /
 1500 s). Restoration-only authorization remains separately bounded at
-two commands / 600 s session / 900 s validity. Normal Apply reserves both
+600 s session / 900 s validity: two commands for legacy mode+schedule
+sessions, or three commands when a complete captured `0x1105/5` remote block
+is also present (remote block restored first, then schedule, then mode). Normal Apply reserves both
 commands and time for restoration; continuous read-only control hold is
 bounded to 1800 s. Longer sessions retain all owner confirmations, exact
 command scopes, fresh-measurement and electrical protections, readback

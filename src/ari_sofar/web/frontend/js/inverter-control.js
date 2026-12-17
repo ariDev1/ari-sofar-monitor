@@ -71,6 +71,9 @@ const state = {
   message: "",
   scheduleDrafts: {gdes_w: null, blo_w: null, bup_w: null},
   modeDraft: null,
+  remoteDraftMode: "reactive_q",
+  remoteDraftValue: null,
+  remoteInputsInitialized: false,
   criteriaDirty: false,
   authFormInitialized: false,
   authDialogOpen: false,
@@ -319,6 +322,74 @@ function scheduleChangeLabel(values, current) {
   return chosen.map(spec => `${spec.title} ${values[spec.key]} W`).join(", ");
 }
 
+function remotePowerField(payload, key) {
+  return (payload?.remote_power_control?.fields || []).find(item => item.key === key) || {};
+}
+
+function remoteRawValue(payload, key) {
+  const field = remotePowerField(payload, key);
+  const value = field.current_verified_raw ?? field.actual_raw;
+  return Number.isInteger(value) ? value : null;
+}
+
+function remoteEngineeringValue(payload, key) {
+  const field = remotePowerField(payload, key);
+  const raw = remoteRawValue(payload, key);
+  if (raw === null) return null;
+  const scale = Number(field.scale || 1);
+  return key === "power_control_flags" ? raw : Number((raw * scale).toFixed(4));
+}
+
+function remoteModeSpec(payload, mode) {
+  if (mode === "power_factor") {
+    const field = remotePowerField(payload, "power_factor_setpoint_raw");
+    const bounds = field.bounds_raw || [-100, 100];
+    return {key: "power_factor_setpoint_raw", unit: "p.u.", scale: 0.01,
+      min: bounds[0] * 0.01, max: bounds[1] * 0.01, step: 0.01};
+  }
+  if (mode === "import_limit") {
+    const field = remotePowerField(payload, "active_import_limit_raw");
+    const bounds = field.bounds_raw || [0, 1000];
+    return {key: "active_import_limit_raw", unit: "%", scale: 0.1,
+      min: bounds[0] * 0.1, max: bounds[1] * 0.1, step: 0.1};
+  }
+  const field = remotePowerField(payload, "reactive_power_setpoint_raw");
+  const bounds = field.bounds_raw || [-1000, 1000];
+  return {key: "reactive_power_setpoint_raw", unit: "%", scale: 0.1,
+    min: bounds[0] * 0.1, max: bounds[1] * 0.1, step: 0.1};
+}
+
+function buildRemoteProposal(payload, mode, engineeringValue) {
+  const baseline = {
+    power_control_flags: remoteRawValue(payload, "power_control_flags"),
+    active_export_limit_raw: remoteRawValue(payload, "active_export_limit_raw"),
+    active_import_limit_raw: remoteRawValue(payload, "active_import_limit_raw"),
+    reactive_power_setpoint_raw: remoteRawValue(payload, "reactive_power_setpoint_raw"),
+    power_factor_setpoint_raw: remoteRawValue(payload, "power_factor_setpoint_raw"),
+  };
+  if (Object.values(baseline).some(value => value === null)) return null;
+  const spec = remoteModeSpec(payload, mode);
+  const raw = Math.round(Number(engineeringValue) / spec.scale);
+  if (!Number.isFinite(raw)) return null;
+  const next = {...baseline};
+  if (mode === "reactive_q") {
+    next.power_control_flags = 2;
+    next.reactive_power_setpoint_raw = raw;
+  } else if (mode === "power_factor") {
+    next.power_control_flags = 6;
+    next.power_factor_setpoint_raw = raw;
+  } else {
+    next.power_control_flags = 1;
+    next.active_import_limit_raw = raw;
+  }
+  return next;
+}
+
+function formatRemoteRaw(raw) {
+  if (raw === null || raw === undefined) return "—";
+  return `0x${(Number(raw) & 0xFFFF).toString(16).toUpperCase().padStart(4, "0")}`;
+}
+
 function metricCard(key, label, unit) {
   const card = el("div", {className: "control-metric", dataset: {controlLive: key}});
   card.append(el("span", {className: "control-metric-label"}, label));
@@ -488,13 +559,37 @@ function mountSkeleton() {
       "Bup 0–400 W max charge. Blo <= Bup is enforced; Passive Mode must be verified first."),
     scheduleActions, bupReadback);
 
+  const remoteBlock = el("section", {className: "control-advanced-box control-remote-block", id: "control-remote-block"});
+  const remoteHeading = el("div", {className: "control-setting-heading"});
+  remoteHeading.append(el("h4", {}, "Real-time AC regulation — 0x1105/5"),
+    el("span", {className: "control-actual-line"}, "single contiguous five-word FC16 block"));
+  const remoteRow = el("div", {className: "control-setting-row"});
+  const remoteMode = el("select", {id: "control-remote-mode", "aria-label": "Remote power target"});
+  remoteMode.append(
+    el("option", {value: "reactive_q"}, "Reactive Q target (flags bit1)"),
+    el("option", {value: "power_factor"}, "Power factor target (flags bit1+bit2)"),
+    el("option", {value: "import_limit"}, "Active input limit (flags bit0)"));
+  const remoteValue = el("input", {type: "number", id: "control-remote-value",
+    step: "0.1", value: "0", "aria-label": "Remote AC regulation target value"});
+  const remoteUnit = el("span", {className: "control-unit", id: "control-remote-unit"}, "%");
+  const remoteApply = el("button", {type: "button", className: "control-apply",
+    id: "control-remote-apply"}, "Apply AC regulation");
+  remoteRow.append(remoteMode, remoteValue, remoteUnit, remoteApply);
+  const remoteVerified = el("span", {className: "control-verified", id: "control-remote-verified"},
+    "Verified block: —");
+  const remoteNote = el("p", {className: "control-note", id: "control-remote-note"},
+    "One atomic block write; flags are derived for the selected target and other setpoints preserved from verified state. " +
+    "Self-use/on-grid only for first commissioning; exact original five-word restore on Restore and finish. 0x110A/0x110B remain read-only.");
+  remoteBlock.append(remoteHeading, remoteRow, remoteVerified, remoteNote);
+  settingsCard.append(modeBlock, scheduleBlock);
+
   const restoreRow = el("div", {className: "control-restore-row"});
   const restorationState = el("p", {className: "control-note", id: "control-restoration-state"}, "—");
   const restoreFinish = el("button", {type: "button", className: "control-restore-button",
     id: "control-restore-finish"}, "Restore original configuration & finish");
   restoreRow.append(restorationState, restoreFinish);
   const gridBreach = el("p", {className: "control-breach", id: "control-grid-breach"}, "");
-  settingsCard.append(modeBlock, scheduleBlock, gridBreach, restoreRow);
+  settingsCard.append(gridBreach, restoreRow);
 
   controlsColumn.append(settingsCard);
 
@@ -559,6 +654,7 @@ function mountSkeleton() {
     advancedTop.append(box);
   }
   advancedBody.append(advancedTop);
+  advancedBody.append(remoteBlock);
 
   const paramBox = el("section", {className: "control-advanced-box"});
   paramBox.append(el("h4", {}, "Inverter parameters, actual raw readbacks & provenance"));
@@ -644,6 +740,7 @@ function mountSkeleton() {
     authorizeStart, authorizeRestore, startSession, cancelAuth, authStatusDetail,
     settingsStatus, modeHeading, modeActual: modeHeading.querySelector("#control-mode-actual") || document.getElementById("control-mode-actual"),
     modeSelect, modeApply, modeVerified,
+    remoteMode, remoteValue, remoteUnit, remoteApply, remoteVerified,
     scheduleRows, bupSlider: scheduleRows.bup_w.slider,
     bupNumber: scheduleRows.bup_w.number, bupApply,
     bupModeHint, bupReadback, restorationState, restoreFinish, gridBreach,
@@ -674,6 +771,16 @@ function mountSkeleton() {
     });
   }
   modeSelect.addEventListener("change", () => { state.modeDraft = Number(modeSelect.value); });
+  remoteMode.addEventListener("change", () => {
+    state.remoteDraftMode = remoteMode.value;
+    state.remoteDraftValue = null;
+    render();
+  });
+  remoteValue.addEventListener("input", () => {
+    const value = Number(remoteValue.value);
+    state.remoteDraftValue = Number.isFinite(value) ? value : null;
+  });
+  remoteApply.addEventListener("click", () => applyRemotePower());
   bupApply.addEventListener("click", () => applyBup());
   modeApply.addEventListener("click", () => applyMode());
   authOpen.addEventListener("click", () => {
@@ -725,6 +832,9 @@ function resetWorkspaceForDevice(deviceId) {
   state.lastSampleKey = null;
   state.eventSignature = null;
   state.chartSignature = null;
+  state.remoteDraftMode = "reactive_q";
+  state.remoteDraftValue = null;
+  state.remoteInputsInitialized = false;
   // Live metric nodes and advanced table row maps are populated once by
   // mountSkeleton() and updated in place; never clear them on device switches.
 }
@@ -998,6 +1108,42 @@ function renderSettings(payload, manual, session) {
     const raw = Array.isArray(rb.raw_hex) && rb.raw_hex.length ? rb.raw_hex.join(" ") : "—";
     return `${spec.title}: ${rb.value ?? "—"} W raw ${raw} observed ${formatTimestamp(rb.observed_at)} source ${rb.source || "—"}`;
   }).join(" | ");
+  const remote = payload.remote_power_control || {};
+  const remoteAuthReady = Boolean(
+    auth.purpose !== "restore_only" && auth.granted &&
+    payload.physical_write_authorized &&
+    auth.session_authorization_bound !== false && remote.authorization_bounds);
+  const remoteMode = state.remoteDraftMode || "reactive_q";
+  e.remoteMode.value = remoteMode;
+  const remoteSpec = remoteModeSpec(payload, remoteMode);
+  const remoteCurrent = remoteEngineeringValue(payload, remoteSpec.key);
+  e.remoteUnit.textContent = remoteSpec.unit;
+  e.remoteValue.step = String(remoteSpec.step);
+  e.remoteValue.min = String(remoteSpec.min);
+  e.remoteValue.max = String(remoteSpec.max);
+  if (state.remoteDraftValue === null && document.activeElement !== e.remoteValue) {
+    e.remoteValue.value = remoteCurrent === null ? "" : String(remoteCurrent);
+  }
+  const remoteComplete = Boolean(remote.physical_readback_complete);
+  const remoteReason = !allowed ? (payload.control_forbidden_reason || "Control forbidden")
+    : !session ? "Start an authorized session to enable AC regulation."
+    : !canControl || !remoteAuthReady
+      ? "Physical authorization with exact 0x1105/5 remote-power scope is required."
+      : !remoteComplete ? "Verified 0x1105–0x1109 readbacks are incomplete."
+      : "";
+  e.remoteMode.disabled = !canControl || !remoteAuthReady;
+  e.remoteValue.disabled = !canControl || !remoteAuthReady;
+  e.remoteApply.disabled = Boolean(remoteReason || !canControl || !remoteAuthReady);
+  e.remoteApply.title = remoteReason;
+  const flags = remoteRawValue(payload, "power_control_flags");
+  const qValue = remoteEngineeringValue(payload, "reactive_power_setpoint_raw");
+  const pfValue = remoteEngineeringValue(payload, "power_factor_setpoint_raw");
+  const exportValue = remoteEngineeringValue(payload, "active_export_limit_raw");
+  const importValue = remoteEngineeringValue(payload, "active_import_limit_raw");
+  sameText(e.remoteVerified,
+    `Verified: flags ${formatRemoteRaw(flags)} · Q ${qValue ?? "—"}% · PF ${pfValue ?? "—"} p.u. · ` +
+    `export ${exportValue ?? "—"}% · import ${importValue ?? "—"}%`);
+  sameText(e.remoteNote, remoteReason || remote.note || "");
   const restoration = manual.restoration || {};
   const restorationDiff = restoration.differences || {};
   const restorationCurrent = restoration.current_verified_values || {};
@@ -1663,6 +1809,31 @@ async function applyMode() {
     Number(value) === 3 ? "Mode 3 · Passive" : "Mode 0 · Self-use");
 }
 
+async function applyRemotePower() {
+  const payload = currentPayload();
+  if (!payload) return;
+  const e = state.elements;
+  const mode = state.remoteDraftMode || "reactive_q";
+  const engineeringValue = Number(e.remoteValue.value);
+  const spec = remoteModeSpec(payload, mode);
+  if (!Number.isFinite(engineeringValue) ||
+      engineeringValue < Number(e.remoteValue.min) ||
+      engineeringValue > Number(e.remoteValue.max)) {
+    state.message = `Remote AC target must be within ${e.remoteValue.min}..${e.remoteValue.max} ${spec.unit}.`;
+    render();
+    return;
+  }
+  const values = buildRemoteProposal(payload, mode, engineeringValue);
+  if (!values) {
+    state.message = "Verified 0x1105–0x1109 readbacks are incomplete; AC regulation proposal refused.";
+    render();
+    return;
+  }
+  const labels = {reactive_q: "Reactive Q", power_factor: "Power factor",
+    import_limit: "Active import limit"};
+  await runPhysicalSequence(values, `${labels[mode]} ${engineeringValue} ${spec.unit}`);
+}
+
 async function applyBup() {
   const payload = currentPayload();
   const manual = payload?.manual_research || {};
@@ -1742,6 +1913,8 @@ async function restoreAndFinish() {
     }
     clearScheduleDrafts();
     state.modeDraft = null;
+    state.remoteDraftValue = null;
+    state.remoteInputsInitialized = false;
     state.samples = [];
     state.lastSampleKey = null;
     state.eventSignature = null;

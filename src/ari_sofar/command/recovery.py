@@ -20,6 +20,10 @@ from ari_sofar.command.unbalanced_support import (
     PhysicalCommandClient, load_physical_command_authorization,
     validate_command_token_file, evaluate_operating_mode_preflight,
     evaluate_passive_schedule_preflight,
+    REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH,
+    REMOTE_POWER_FIELDS, RESTORATION_MAX_COMMANDS,
+    decode_remote_power_block, encode_remote_power_block,
+    evaluate_remote_power_block_preflight, validate_remote_power_values,
 )
 from ari_sofar.command.physical import verify_physical_snapshot
 from ari_sofar.control.audit import ControlAuditStore
@@ -78,6 +82,29 @@ def _new_journal(path, entry):
         os.fsync(stream.fileno())
 
 
+def _captured_remote_original(capture) -> dict[str, int] | None:
+    """Return captured 0x1105/5 original when complete (old/partial omit it)."""
+    original = capture.get("original_values") or {}
+    if not all(field in original and original.get(field) is not None
+               for field in REMOTE_POWER_FIELDS):
+        return None
+    remote = {field: original.get(field) for field in REMOTE_POWER_FIELDS}
+    ok, reason = validate_remote_power_values(remote)
+    if not ok:
+        raise RecoveryRefused(f"Captured remote power block is invalid: {reason}")
+    return remote
+
+
+def _capture_exact_original(capture) -> dict[str, int]:
+    original = capture["original_values"]
+    exact = {key: original[key]
+             for key in ("energy_storage_mode", "gdes_w", "blo_w", "bup_w")}
+    remote = _captured_remote_original(capture)
+    if remote is not None:
+        exact.update(remote)
+    return exact
+
+
 def load_capture(path):
     path = Path(path)
     if path.stat().st_mode & 0o077:
@@ -98,6 +125,7 @@ def load_capture(path):
                 any(original.get(key) is None for key in
                     ("energy_storage_mode", "gdes_w", "blo_w", "bup_w"))):
             raise RecoveryRefused("Captured identity/original incomplete")
+        _captured_remote_original(capture)
         return capture
     finally:
         capture["capture_sha256"] = digest
@@ -137,6 +165,19 @@ def derive_verified_from_audit(capture, store):
                 for field in ("gdes_w", "blo_w", "bup_w"):
                     if field in decoded:
                         verified[field] = decoded[field]
+        elif register == REMOTE_POWER_BLOCK_ADDRESS:
+            decoded = readback.get("decoded") or readback.get("value")
+            if not isinstance(decoded, Mapping):
+                raw_words = readback.get("raw_words")
+                try:
+                    decoded = decode_remote_power_block(raw_words)
+                except Exception:
+                    decoded = None
+            if isinstance(decoded, Mapping):
+                for field in REMOTE_POWER_FIELDS:
+                    value = decoded.get(field)
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        verified[field] = value
         elif register == 0x1110:
             value = readback.get("value")
             if isinstance(value, int) and not isinstance(value, bool):
@@ -163,10 +204,30 @@ def prepare_authorization(capture, *, template_path, authorization_path,
     original = capture["original_values"]
     keys = ("energy_storage_mode", "gdes_w", "blo_w", "bup_w")
     exact = {key: original[key] for key in keys}
+    remote = _captured_remote_original(capture)
+    if remote is not None:
+        exact.update(remote)
     if exact["energy_storage_mode"] not in (0, 3) or any(
             isinstance(value, bool) or not isinstance(value, int)
             for value in exact.values()):
         raise RecoveryRefused("Original has invalid mode or schedule words")
+    allowed_commands = [
+        {"kind": "operating_mode", "register_address": 0x1110,
+         "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+        {"kind": "passive_schedule", "register_address": 0x1187,
+         "width": 6, "function_code": 16,
+         **{f"{name}_{side}_w": exact[f"{name}_w"]
+            for name in ("gdes", "blo", "bup") for side in ("min", "max")},
+         "require_blo_le_bup": True},
+    ]
+    if remote is not None:
+        allowed_commands.append({
+            "kind": "remote_power_block",
+            "register_address": REMOTE_POWER_BLOCK_ADDRESS,
+            "width": REMOTE_POWER_BLOCK_WIDTH, "function_code": 16,
+            "field_bounds": {
+                field: [remote[field], remote[field]]
+                for field in REMOTE_POWER_FIELDS}})
     now = datetime.now(timezone.utc)
     auth = {
         **template, "authorization_id": "restoration-" + uuid.uuid4().hex,
@@ -178,18 +239,11 @@ def prepare_authorization(capture, *, template_path, authorization_path,
         "recovery_original": exact,
         "issued_at": now.isoformat(),
         "expires_at": (now + timedelta(minutes=15)).isoformat(),
-        "max_commands": 2, "max_session_duration_s": 600,
+        "max_commands": RESTORATION_MAX_COMMANDS + (1 if remote is not None else 0),
+        "max_session_duration_s": 600,
         "operator_on_site": True, "independent_shutdown_ready": True,
         "explicit_write_authorization": True, "function_code": 16,
-        "allowed_commands": [
-            {"kind": "operating_mode", "register_address": 0x1110,
-             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
-            {"kind": "passive_schedule", "register_address": 0x1187,
-             "width": 6, "function_code": 16,
-             **{f"{name}_{side}_w": exact[f"{name}_w"]
-                for name in ("gdes", "blo", "bup") for side in ("min", "max")},
-             "require_blo_le_bup": True},
-        ]}
+        "allowed_commands": allowed_commands}
     _atomic_new(authorization_path, auth)
     validated = load_physical_command_authorization(authorization_path)
     if validated.purpose != "restore_only":
@@ -248,7 +302,23 @@ def production_preflight(base, *, config_path, ems_config_path):
         evidence = read_persisted_control_evidence(queries.path, device.id)
         original = capture["original_values"]
         verified = capture["current_verified_values"]
-        if address == 0x1187:
+        if address == REMOTE_POWER_BLOCK_ADDRESS:
+            remote_original = {field: original[field]
+                               for field in REMOTE_POWER_FIELDS}
+            remote_current = {field: verified[field]
+                              for field in REMOTE_POWER_FIELDS}
+            result = evaluate_remote_power_block_preflight(
+                frame=frame, evidence=evidence, device_id=device.id,
+                firmware=device.firmware, authorization=auth,
+                original_value=remote_original,
+                proposed_value=remote_original,
+                current_value=remote_current,
+                changes={field: {"original": remote_current[field],
+                                 "proposed": remote_original[field]}
+                         for field in REMOTE_POWER_FIELDS
+                         if remote_current[field] != remote_original[field]},
+                action="restore")
+        elif address == 0x1187:
             current = {key: verified[key] for key in ("gdes_w", "blo_w", "bup_w")}
             target = {key: original[key] for key in current}
             result = evaluate_passive_schedule_preflight(
@@ -287,9 +357,7 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
     if state.get("physical_write_authorized"):
         raise RecoveryRefused("Experimental write authorization is still active")
     auth = load_physical_command_authorization(authorization_path)
-    original = capture["original_values"]
-    exact = {key: original[key] for key in
-             ("energy_storage_mode", "gdes_w", "blo_w", "bup_w")}
+    exact = _capture_exact_original(capture)
     if (auth is None or auth.purpose != "restore_only" or
             auth.recovery_session_id != capture["session_id"] or
             auth.recovery_snapshot_sha256 != capture["snapshot_integrity_sha256"] or
@@ -318,13 +386,31 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
     expected_schedule = encode_passive_setpoints(
         exact["gdes_w"], exact["blo_w"], exact["bup_w"])
     verified = capture["current_verified_values"]
-    steps = [
+    steps = []
+    remote = _captured_remote_original(capture)
+    if remote is not None:
+        verified_remote = {field: verified.get(field)
+                           for field in REMOTE_POWER_FIELDS}
+        if any(isinstance(value, bool) or not isinstance(value, int)
+               for value in verified_remote.values()):
+            raise RecoveryRefused(
+                "Verified remote power block is incomplete; cannot reconcile")
+        if verified_remote != remote:
+            try:
+                expected_before_remote = encode_remote_power_block(verified_remote)
+                target_remote = encode_remote_power_block(remote)
+            except Exception as exc:
+                raise RecoveryRefused(
+                    f"Remote power block cannot be encoded for restoration: {exc}") from exc
+            steps.append((REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH,
+                          expected_before_remote, target_remote))
+    steps.extend([
         (0x1187, 6, encode_passive_setpoints(
             verified["gdes_w"], verified["blo_w"], verified["bup_w"]),
          expected_schedule),
         (0x1110, 1, [verified["energy_storage_mode"]],
          [exact["energy_storage_mode"]]),
-    ]
+    ])
     _atomic_new(journal_path, {
         "contract": "ari_restoration_recovery_attempt_v1",
         "session_id": capture["session_id"],

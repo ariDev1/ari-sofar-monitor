@@ -539,7 +539,9 @@ The reviewed experimental authorization bounds are up to **30 commands**,
 practical defaults (20 commands, 1200 s session, 1500 s validity) while the
 operator explicitly confirms any choice. Requests above the reviewed maxima
 are rejected. Restoration-only authorization remains separately bounded at
-two commands / 600 s session / 900 s validity. Longer sessions do not relax
+600 s session / 900 s validity: two commands for legacy mode+schedule
+sessions, or three commands when a complete captured `0x1105/5` remote block
+is also present (remote block restored first, then schedule, then mode). Longer sessions do not relax
 owner authorization, exact command scopes, electrical/protection/freshness
 requirements, physical readback verification, restoration reserve or
 independent shutdown readiness. The continuous read-only control hold is
@@ -582,7 +584,9 @@ preflights, pauses and drains only the existing worker, performs FC03 pre-write
 readback, sends exact FC16 `0x1187/6` original words **while Passive**, requires
 immediate gateway FC03 verification, resumes acquisition, refreshes preflight,
 then sends FC16 `0x1110/1` captured Self-use and verifies both mode and schedule
-readbacks. It writes append-only recovery attempt/audit evidence, computes
+readbacks. For captures with a complete remote-power original block it restores
+the exact `0x1105/5` original words first, using the same preflight/readback/
+audit/journal rules; older captures without remote fields remain unchanged. It writes append-only recovery attempt/audit evidence, computes
 current verified state from persisted physical audit when needed, stops without
 automatic retries on failed/uncertain outcomes, and revokes its separate grant
 after both final readbacks match. A later attempt requires a new explicit grant
@@ -596,9 +600,9 @@ command audit are loaded into a **recovery-only** session: Apply and End remain
 disabled. If persisted physical changes exist, the same restoration-only
 workflow restores and verifies the exact original first; if the hardware already
 matches the original, `POST .../control/reconcile` requests fresh read-only FC03
-worker observations of mode, timeout/action and all three original schedule
-values, records reconciliation in the audit, and then the operator ends the
-original session. Never equate an expired grant or a browser restart with
+worker observations of mode, timeout/action, all three original schedule values
+and (when captured) the exact original five-word remote-power block, records
+reconciliation in the audit, and then the operator ends the original session. Never equate an expired grant or a browser restart with
 physical restoration. Recovery is blocked if the audit chain or original
 snapshot is invalid.
 - Diagnostics, raw parameter readbacks, protocol/authorization/session details,
@@ -613,3 +617,36 @@ snapshot is invalid.
   unrestored termination, ordered restore verification, session end and
   authorization cleanup. No physical writes were transmitted during development
   or deployment.
+
+
+## 16. Real-time AC power regulation 0x1105/5 — prepared commissioning scope
+
+The same restricted physical-command framework now implements the exact
+contiguous five-word FC16 block `0x1105/5` covering `0x1105` power-control
+flags, `0x1106` active export limit, `0x1107` active import limit, `0x1108`
+signed reactive-Q target and `0x1109` signed PF target. `0x110A/0x110B` remain
+read-only/out of scope. Reviewed flags are bits 0 active limits, 1 reactive
+enable and 2 reactive mode (0 Q / 1 PF; bit 2 requires bit 1); higher bits are
+excluded. Raw bounds are flags `0..7`, limits `0..1000` (×0.1 %), Q
+`-1000..1000` (signed I16 ×0.1 %), PF `-100..100` (signed I16 ×0.01 p.u.).
+Inactive-field changes, mixed non-remote proposals, mode outside verified
+Self-use `0` for apply, missing remote readback/mask, authorization mismatch
+and all existing electrical/fault/BMS protections block before transmission.
+
+The existing Inverter Control workspace Advanced section gains compact
+Reactive Q / Power factor / Active input limit controls using the existing
+propose → review → apply → readback → restore path; one Apply derives the
+selected target flags and preserves verified unchanged setpoints in one
+atomic five-word block. Each session captures immutable original remote
+values/raw words and a separate remote snapshot SHA-256, tracks
+`current_verified`, and restores the exact original five-word block first
+(disabling remote control before any schedule/mode restoration). Gateway
+config accepts an exact five-word `remote_power_block` rule with per-field
+bounds and independently checks signed words/flags before serial transmission;
+deployment of that private rule and monitor code remains separately
+authorized. Restoration-only renewal and standalone recovery include the remote
+block when captured (three-command restoration budget: remote, schedule, mode)
+while old captures remain compatible. No physical write was transmitted during
+development; see
+[remote-power-block-0x1105-commissioning](research/remote-power-block-0x1105-commissioning.md)
+for the exact supervised first-command procedure and evidence gaps.

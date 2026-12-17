@@ -477,17 +477,30 @@ physical LAN, TLS handshake, pyserial/USB or electrical serial performance.
   before any hardware/production operation; never expose gateway publicly.
 
 
-## Restricted physical command endpoint (exact ARI 0x1038 only)
+## Restricted physical command endpoint (exact ARI reviewed rules only)
 
 An optional `[command]` configuration adds a separate owner-only command write
 token file and exact command binding: channel `inverter_1`, slave 1, device
-`inverter_home`, firmware `V120005`, protocol `01.36`, exact serial path,
-register `0x1038`, width 1, FC16 only, allowed values `{0, 1}`. The read token
-is rejected on command endpoints and the command token is rejected on the read
-endpoint. `POST /v1/command/readback` performs exact-register FC03; `POST
-/v1/command/write` performs one FC16 write under the existing single channel
-lock and immediately reads back `0x1038`. Request-id duplicate caching and a
-one-time nonce registry prevent duplicate/replayed writes; no automatic retries,
-broadcasts, FC06, addresses outside `0x1038` or unrestricted writes exist. The
-existing read-only allowlist contract is unchanged except for the five reviewed
-LOAD intervals (`0x0500/4`, `0x0504/1`, `0x050C/1`, `0x0514/1`, `0x051C/1`).
+`inverter_home`, firmware `V120005`, protocol `01.36`, exact serial path and
+only exact reviewed rules: scalar `0x1038/1` FC16 `allowed_values = [0, 1]`;
+scalar `0x1110/1` FC16 `allowed_values = [0, 3]`; six-word `0x1187/6` FC16
+with `gdes`/`blo`/`bup` bounds (`require_blo_le_bup`); or contiguous five-word
+`0x1105/5` FC16 `remote_power_block` with exact `field_bounds` for
+`power_control_flags` `0..7`, `active_export_limit_raw` `0..1000`,
+`active_import_limit_raw` `0..1000`, signed `reactive_power_setpoint_raw`
+`-1000..1000` and signed `power_factor_setpoint_raw` `-100..100`. Rules may be
+combined in `[[command.rules]]` (unique register addresses). The read token is
+rejected on command endpoints and the command token is rejected on the read
+endpoint. `POST /v1/command/readback` performs exact-range FC03; `POST
+/v1/command/write` performs one exact-range FC16 write under the existing
+single channel lock and immediately reads back the same range. Request-id
+duplicate caching and a one-time nonce registry prevent duplicate/replayed
+writes; no automatic retries, broadcasts, FC06, addresses outside configured
+reviewed rules or unrestricted writes exist. Gateway independently validates
+schedule bounds/order and five-word signed/flags semantics before serial
+transmission. The existing read-only allowlist contract is unchanged except for
+the five reviewed LOAD intervals (`0x0500/4`, `0x0504/1`, `0x050C/1`,
+`0x0514/1`, `0x051C/1`). Adding the `0x1105/5` rule to a deployment is a
+separate explicitly authorized configuration/restart action; see
+[remote-power-block-0x1105-commissioning](research/remote-power-block-0x1105-commissioning.md)
+for the exact rule and supervised procedure.

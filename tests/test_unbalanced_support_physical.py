@@ -92,13 +92,17 @@ allowed_values = [{values}]"""
             lines = ["[[command.rules]]"]
             full_rule = {"width": 1, "function_code": 16, **rule}
             for key, value in full_rule.items():
-                if isinstance(value, (list, tuple)):
-                    formatted = "[" + ", ".join(str(v) for v in value) + "]"
-                elif isinstance(value, bool):
-                    formatted = "true" if value else "false"
-                else:
-                    formatted = str(value)
-                lines.append(f"{key} = {formatted}")
+                def _toml(item):
+                    if isinstance(item, dict):
+                        inner = ", ".join(
+                            f"{k} = {_toml(v)}" for k, v in item.items())
+                        return "{ " + inner + " }"
+                    if isinstance(item, (list, tuple)):
+                        return "[" + ", ".join(_toml(v) for v in item) + "]"
+                    if isinstance(item, bool):
+                        return "true" if item else "false"
+                    return str(item)
+                lines.append(f"{key} = {_toml(value)}")
             pieces.append("\n".join(lines) + "\n")
         rule_lines = "\n".join(pieces)
     config.write_text(f'''
@@ -137,11 +141,13 @@ expected_serial_path = "{serial_path}"
 
 class CommandSerial(FakeSerial):
     def __init__(self, *, register_value=1, mode_value=0, schedule_words=None,
-                 **kwargs):
+                 remote_words=None, **kwargs):
         super().__init__(**kwargs)
         self.registers = {0x1038: register_value, 0x1110: mode_value}
         for index, word in enumerate(schedule_words or [0] * 6):
             self.registers[0x1187 + index] = word
+        for index, word in enumerate(remote_words or [0, 1000, 1000, 0, 100]):
+            self.registers[0x1105 + index] = word
         self.requests = []
 
     def write(self, data):
@@ -1227,6 +1233,221 @@ def test_operating_mode_preflight_reports_zero_schedule_as_non_neutral(tmp_path)
         "restoration_is_independent_electrical_shutdown"] is False
 
 
+def test_remote_power_scope_encoder_decoder_and_policy_bounds():
+    from ari_sofar.command.unbalanced_support import (
+        PhysicalCommandError, decode_remote_power_block,
+        encode_remote_power_block, parse_physical_command_scope,
+        validate_remote_power_values,
+    )
+    scope_raw = {
+        "kind": "remote_power_block",
+        "register_address": 0x1105, "width": 5, "function_code": 16,
+        "field_bounds": {
+            "power_control_flags": [0, 7],
+            "active_export_limit_raw": [0, 1000],
+            "active_import_limit_raw": [0, 1000],
+            "reactive_power_setpoint_raw": [-1000, 1000],
+            "power_factor_setpoint_raw": [-100, 100]}}
+    scope = parse_physical_command_scope(scope_raw)
+    assert scope.kind == "remote_power_block"
+    assert scope.range_key == (0x1105, 5)
+    public = scope.to_public_dict()
+    assert public["block_width"] == 5
+    assert public["field_bounds"] == scope_raw["field_bounds"]
+    assert scope.validate_words([2, 1000, 1000, 0xFF9C, 100]) is True
+    assert scope.validate_words([6, 1000, 1000, 0xFF9C, 95]) is True
+    assert scope.validate_words([4, 1000, 1000, 0, 100]) is False
+    assert scope.validate_words([8, 1000, 1000, 0, 100]) is False
+    assert scope.validate_words([0, 1000, 1000, 0, 100, 0]) is False
+    for bad in (
+            {k: v for k, v in scope_raw.items() if k != "field_bounds"},
+            {**scope_raw, "width": 4},
+            {**scope_raw, "register_address": 0x1106},
+            {**scope_raw, "field_bounds": {
+                k: v for k, v in scope_raw["field_bounds"].items()
+                if k != "power_factor_setpoint_raw"}},
+            {**scope_raw, "field_bounds": {
+                **scope_raw["field_bounds"],
+                "power_factor_setpoint_raw": [-101, 100]}},
+            {**scope_raw, "field_bounds": {
+                **scope_raw["field_bounds"],
+                "active_export_limit_raw": [10, 9]}},
+            {**scope_raw, "field_bounds": {
+                **scope_raw["field_bounds"],
+                "power_control_flags": [0, 8]}}):
+        with pytest.raises(PhysicalCommandError):
+            parse_physical_command_scope(bad)
+    values = {
+        "power_control_flags": 6,
+        "active_export_limit_raw": 1000,
+        "active_import_limit_raw": 500,
+        "reactive_power_setpoint_raw": -100,
+        "power_factor_setpoint_raw": -95}
+    words = encode_remote_power_block(values)
+    assert words == [6, 1000, 500, 0xFF9C, 0xFFA1]
+    assert decode_remote_power_block(words) == values
+    assert validate_remote_power_values(
+        {**values, "power_control_flags": 4})[1] == \
+        "power_factor_mode_requires_reactive_enable"
+    assert validate_remote_power_values(
+        {**values, "power_control_flags": 8})[0] is False
+    with pytest.raises(PhysicalCommandError):
+        encode_remote_power_block({**values, "power_factor_setpoint_raw": 101})
+    with pytest.raises(PhysicalCommandError):
+        decode_remote_power_block([0, 1000, 1000, 0])
+
+
+def test_gateway_command_config_supports_exact_five_word_remote_power_bounds(tmp_path):
+    remote_rule = {
+        "register_address": 0x1105, "width": 5, "function_code": 16,
+        "field_bounds": {
+            "power_control_flags": [0, 7],
+            "active_export_limit_raw": [0, 1000],
+            "active_import_limit_raw": [0, 1000],
+            "reactive_power_setpoint_raw": [-1000, 1000],
+            "power_factor_setpoint_raw": [-100, 100]}}
+    config_path, _, _, _ = _gateway_config_files(tmp_path, rules=[remote_rule])
+    config = load_gateway_config(config_path)
+    rule = config.command.rule_for(0x1105, 5)
+    assert rule is not None and rule.kind == "remote_power_block"
+    assert rule.remote_bounds_dict == {
+        "power_control_flags": (0, 7),
+        "active_export_limit_raw": (0, 1000),
+        "active_import_limit_raw": (0, 1000),
+        "reactive_power_setpoint_raw": (-1000, 1000),
+        "power_factor_setpoint_raw": (-100, 100)}
+    assert rule.validate_words([0, 1000, 1000, 0, 100]) is True
+    assert rule.validate_words([2, 1000, 1000, 0xFF9C, 100]) is True
+    assert rule.validate_words([6, 1000, 1000, 0xFF9C, 95]) is True
+    for bad_words in (
+            [4, 1000, 1000, 0, 100],
+            [8, 1000, 1000, 0, 100],
+            [0, 1001, 1000, 0, 100],
+            [0, 1000, -1, 0, 100],
+            [0, 1000, 1000, 0xFC17, 100],
+            [0, 1000, 1000, 0, 101],
+            [0, 1000, 1000, 0],
+            [0, 1000, 1000, 0, 100, 0],
+            [0, 1000, 1000, 0, True]):
+        assert rule.validate_words(bad_words) is False, bad_words
+    public = rule.to_public_dict()
+    assert public["field_bounds"] == remote_rule["field_bounds"]
+    for bad_rule in (
+            {**remote_rule, "width": 4},
+            {**remote_rule, "width": 6},
+            {**remote_rule, "function_code": 6},
+            {**remote_rule, "allowed_values": [0, 1000]},
+            {"register_address": 0x1105, "width": 5, "function_code": 16},
+            {**remote_rule, "field_bounds": {
+                k: v for k, v in remote_rule["field_bounds"].items()
+                if k != "reactive_power_setpoint_raw"}},
+            {**remote_rule, "field_bounds": {
+                **remote_rule["field_bounds"],
+                "power_control_flags": [0, 8]}},
+            {**remote_rule, "field_bounds": {
+                **remote_rule["field_bounds"],
+                "power_factor_setpoint_raw": [100, -100]}},
+            {**remote_rule, "field_bounds": {
+                **remote_rule["field_bounds"],
+                "active_export_limit_raw": [0, 1000, 0]}}):
+        bad_dir = tmp_path / uuid.uuid4().hex
+        bad_dir.mkdir()
+        bad, _, _, _ = _gateway_config_files(bad_dir, rules=[bad_rule])
+        with pytest.raises(GatewayConfigurationError):
+            load_gateway_config(bad)
+
+
+def test_gateway_command_endpoints_exact_five_word_remote_power_and_reject_outside(tmp_path):
+    remote_rule = {
+        "register_address": 0x1105, "width": 5, "function_code": 16,
+        "field_bounds": {
+            "power_control_flags": [0, 7],
+            "active_export_limit_raw": [0, 1000],
+            "active_import_limit_raw": [0, 1000],
+            "reactive_power_setpoint_raw": [-1000, 1000],
+            "power_factor_setpoint_raw": [-100, 100]}}
+    config_path, _, _, _ = _gateway_config_files(
+        tmp_path, rules=[remote_rule])
+    config = load_gateway_config(config_path)
+    fake_serial = CommandSerial(remote_words=[0, 1000, 1000, 0, 100])
+    factory = CommandSerialFactory(fake_serial)
+    app = create_gateway_app(
+        config, token="read-token", command_token="write-token",
+        serial_factories={"inverter_1": factory})
+    loop = asyncio.new_event_loop()
+    ready = {}
+    import threading
+    import time
+
+    def run():
+        asyncio.set_event_loop(loop)
+
+        async def start():
+            runner = TestServer(app)
+            await runner.start_server()
+            ready["port"] = runner.port
+            ready["runner"] = runner
+        loop.run_until_complete(start())
+        loop.run_forever()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if "port" in ready:
+            break
+        time.sleep(0.02)
+    port = ready["port"]
+    base = {
+        "protocol": PROTOCOL_VERSION, "device_id": "inverter_home",
+        "firmware": "V120005", "protocol_version": "01.36",
+        "channel": "inverter_1", "slave_id": 1,
+        "register_address": 0x1105, "quantity": 5,
+    }
+    try:
+        status, envelope = _http(port, "POST", READBACK_ENDPOINT,
+                                 token="write-token",
+                                 body={**base, "request_id": "remote-rb-1"})
+        assert status == 200
+        assert envelope["raw_words"] == [0, 1000, 1000, 0, 100]
+        write_payload = {**base, "request_id": "remote-w-1",
+                         "nonce": "remote-n-1", "function_code": 16,
+                         "words": [2, 1000, 1000, 0xFF9C, 100]}
+        for change, expected in (
+                ({"words": [4, 1000, 1000, 0, 100]}, "value_not_allowed"),
+                ({"words": [2, 1000, 1000, 0xFC17, 100]}, "value_not_allowed"),
+                ({"words": [2, 1000, 1000, 0, 101]}, "value_not_allowed"),
+                ({"words": [2, 1000, 1000, 0]}, "invalid_request"),
+                ({"register_address": 0x1106}, "register_not_allowed"),
+                ({"quantity": 4, "words": [0, 1000, 1000, 0]},
+                 "register_not_allowed"),
+                ({"function_code": 6}, "invalid_request")):
+            candidate = {**write_payload, "request_id": f"remote-bad-{expected}",
+                         "nonce": f"remote-bad-n-{expected}", **change}
+            status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                     token="write-token", body=candidate)
+            assert envelope["request_status"] == "failure", (change, envelope)
+            assert envelope["error_category"] == expected, (change, envelope)
+        assert len(fake_serial.writes) == 1
+        status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                 token="write-token", body=write_payload)
+        assert status == 200 and envelope["request_status"] == "success"
+        assert envelope["physical_transmission"] is True
+        assert envelope["write_acknowledged"] is True
+        assert envelope["register_address"] == 0x1105
+        assert envelope["quantity"] == 5
+        assert envelope["words"] == [2, 1000, 1000, 0xFF9C, 100]
+        assert envelope["readback_raw_words"] == [2, 1000, 1000, 0xFF9C, 100]
+        assert envelope["readback_match"] is True
+        assert envelope["raw_request_hex"].startswith("01 10 11 05 00 05 0A")
+        assert [fake_serial.registers[0x1105 + i] for i in range(5)] == [
+            2, 1000, 1000, 0xFF9C, 100]
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.run_until_complete(ready["runner"].close())
+        loop.close()
+
+
 # ---- Restricted six-word Passive scheduling physical command --------------
 
 def test_gateway_command_config_supports_exact_six_word_schedule_bounds(tmp_path):
@@ -1357,10 +1578,12 @@ def test_gateway_command_endpoints_exact_six_word_schedule_and_reject_outside(tm
 
 
 class FakeSchedulePhysicalClient:
-    def __init__(self, *, mode_value=0, schedule_words=None):
+    def __init__(self, *, mode_value=0, schedule_words=None,
+                 remote_words=None):
         self.registers = {
             0x1110: [mode_value],
             0x1187: list(schedule_words or [0] * 6),
+            0x1105: list(remote_words or [0, 1000, 1000, 0, 100]),
         }
         self.writes = []
         self.readbacks = 0
@@ -2580,7 +2803,7 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
             assert public["independent_shutdown_ready"] is True
             assert public["explicit_write_authorization"] is True
             assert {scope["kind"] for scope in public["allowed_commands"]} == {
-                "operating_mode", "passive_schedule"}
+                "operating_mode", "passive_schedule", "remote_power_block"}
             state = await (await client.get(
                 f"/api/v1/ems/devices/{home.id}/control")).json()
             manual = state["manual_research"]
@@ -3076,6 +3299,93 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
     asyncio.run(run())
 
 
+def _seed_remote_power_evidence(database, device_id, *, words=None):
+    store = Store(database)
+    try:
+        now = datetime.now(timezone.utc)
+        defaults = {
+            0x1105: [0], 0x1106: [1000], 0x1107: [1000],
+            0x1108: [0], 0x1109: [100],
+        }
+        values = {**defaults, **(words or {})}
+        def payload(field, address, raw, decoded, unit, scale, data_type):
+            return {"fields": {field: {
+                "parameter_id": field, "address": address,
+                "raw_words": raw, "decoded_candidate": decoded,
+                "unit": unit, "scale": scale, "data_type": data_type,
+                "semantic_status": "documented_unverified"}}}
+        _add_aux(store, device_id, now, "targeted_regulation_research", [
+            ("power_control_flags", 0x1105, 1, tuple(values[0x1105]),
+             payload("power_control_flags", 0x1105, values[0x1105],
+                     values[0x1105][0], "bitmask", 1, "U16"), "success"),
+            ("active_export_limit", 0x1106, 1, tuple(values[0x1106]),
+             payload("active_export_limit", 0x1106, values[0x1106],
+                     values[0x1106][0] / 10.0, "%", 0.1, "U16"), "success"),
+            ("active_import_limit", 0x1107, 1, tuple(values[0x1107]),
+             payload("active_import_limit", 0x1107, values[0x1107],
+                     values[0x1107][0] / 10.0, "%", 0.1, "U16"), "success"),
+            ("reactive_power_setpoint", 0x1108, 1, tuple(values[0x1108]),
+             payload("reactive_power_setpoint", 0x1108, values[0x1108],
+                     (values[0x1108][0] - 0x10000
+                      if values[0x1108][0] >= 0x8000 else values[0x1108][0]) / 10.0,
+                     "%", 0.1, "I16"), "success"),
+            ("power_factor_setpoint", 0x1109, 1, tuple(values[0x1109]),
+             payload("power_factor_setpoint", 0x1109, values[0x1109],
+                     (values[0x1109][0] - 0x10000
+                      if values[0x1109][0] >= 0x8000 else values[0x1109][0]) / 100.0,
+                     "p.u.", 0.01, "I16"), "success"),
+        ])
+    finally:
+        store.close()
+
+
+class FakeRemotePowerClient:
+    def __init__(self):
+        self.registers = {
+            0x1105: 0, 0x1106: 1000, 0x1107: 1000, 0x1108: 0, 0x1109: 100,
+            0x1110: 0}
+        self.writes = []
+        self.readbacks = 0
+
+    def readback(self, *, register_address=None, register_width=None,
+                 request_id=None, **kwargs):
+        assert (register_address, register_width) in {
+            (0x1105, 5), (0x1110, 1)}
+        self.readbacks += 1
+        return {
+            "request_status": "success", "operation": "readback",
+            "register_address": register_address, "quantity": register_width,
+            "raw_words": [self.registers[register_address + i]
+                          for i in range(register_width)],
+            "physical_transmission": False,
+        }
+
+    def write_words(self, words, *, register_address=None, register_width=None,
+                    nonce=None, request_id=None):
+        assert (register_address, register_width) in {
+            (0x1105, 5), (0x1110, 1)}
+        assert len(words) == register_width
+        words = list(words)
+        self.writes.append((register_address, words))
+        for index, word in enumerate(words):
+            self.registers[register_address + index] = word
+        return {
+            "request_status": "success", "operation": "write",
+            "request_id": request_id, "gateway_session_id": "fake",
+            "device_id": "inverter_home", "firmware": "V120005",
+            "protocol_version": "01.36", "channel": "inverter_1",
+            "slave_id": 1, "register_address": register_address,
+            "quantity": register_width, "function_code": 16,
+            "words": words, "write_acknowledged": True, "applied": True,
+            "physical_transmission": True, "serial_transmission": True,
+            "readback_address": register_address,
+            "readback_quantity": register_width,
+            "readback_raw_words": list(words), "readback_match": True,
+            "outcome": "write_acknowledged_readback_verified",
+            "outcome_unknown": False,
+        }
+
+
 def _recovery_service(tmp_path, *, max_commands=6,
                       max_session_duration_s=600):
     app, home, lab, production = _make_physical_service(tmp_path)
@@ -3374,6 +3684,389 @@ def test_partial_restoration_and_failed_readback_require_explicit_renewal(tmp_pa
                 f"/api/v1/ems/devices/{home.id}/control/session/end",
                 json={"revoke_authorization": True})).json()
             assert ended["request_status"] == "success"
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_remote_power_block_apply_q_pf_import_restore_synthetic(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_power_evidence(production, home.id)
+    remote_scope = {
+        "kind": "remote_power_block", "register_address": 0x1105,
+        "width": 5, "function_code": 16,
+        "field_bounds": {
+            "power_control_flags": [0, 7],
+            "active_export_limit_raw": [0, 1000],
+            "active_import_limit_raw": [0, 1000],
+            "reactive_power_setpoint_raw": [-1000, 1000],
+            "power_factor_setpoint_raw": [-100, 100]}}
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="remote-power-auth",
+        allowed_commands=[
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+            {"kind": "passive_schedule", "register_address": 0x1187,
+             "width": 6, "function_code": 16,
+             "gdes_min_w": -200, "gdes_max_w": 400,
+             "blo_min_w": -200, "blo_max_w": 400,
+             "bup_min_w": 0, "bup_max_w": 400,
+             "require_blo_le_bup": True},
+            remote_scope])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 6
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeRemotePowerClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            remote = state["remote_power_control"]
+            assert remote["registers"] == "0x1105-0x1109"
+            assert remote["physical_readback_complete"] is True
+            assert {f["key"]: f["actual_raw"] for f in remote["fields"]} == {
+                "power_control_flags": 0,
+                "active_export_limit_raw": 1000,
+                "active_import_limit_raw": 1000,
+                "reactive_power_setpoint_raw": 0,
+                "power_factor_setpoint_raw": 100,
+            }
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "remote-power"})).json()
+            assert session["request_status"] == "success", session
+            assert session["session"]["original_remote_power"] == {
+                "power_control_flags": 0,
+                "active_export_limit_raw": 1000,
+                "active_import_limit_raw": 1000,
+                "reactive_power_setpoint_raw": 0,
+                "power_factor_setpoint_raw": 100,
+            }
+            assert session["session"]["restoration_plan_preview"][
+                "remote_power_block_restoration"]["raw_encoded_words"] == [
+                    0, 1000, 1000, 0, 100]
+
+            cases = [
+                ("reactive Q -10%",
+                 {"power_control_flags": 2,
+                  "active_export_limit_raw": 1000,
+                  "active_import_limit_raw": 1000,
+                  "reactive_power_setpoint_raw": -100,
+                  "power_factor_setpoint_raw": 100},
+                 [2, 1000, 1000, 0xFF9C, 100]),
+                ("PF 0.95",
+                 {"power_control_flags": 6,
+                  "active_export_limit_raw": 1000,
+                  "active_import_limit_raw": 1000,
+                  "reactive_power_setpoint_raw": -100,
+                  "power_factor_setpoint_raw": 95},
+                 [6, 1000, 1000, 0xFF9C, 95]),
+                ("active import 50%",
+                 {"power_control_flags": 1,
+                  "active_export_limit_raw": 1000,
+                  "active_import_limit_raw": 500,
+                  "reactive_power_setpoint_raw": -100,
+                  "power_factor_setpoint_raw": 95},
+                 [1, 1000, 500, 0xFF9C, 95]),
+            ]
+            for label, values, words in cases:
+                proposed = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/propose",
+                    json={"values": values})).json()
+                assert proposed["request_status"] == "success", (label, proposed)
+                reviewed = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+                assert reviewed["review"]["executable"] is True, (label, reviewed)
+                command = reviewed["review"]["commands"][0]
+                assert command["command_type"] == "prepare_remote_power_block"
+                assert command["register_address"] == 0x1105
+                assert command["register_width"] == 5
+                assert command["raw_encoded_words"] == words
+                applied = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+                assert applied["request_status"] == "success", (label, applied)
+                assert applied["readback"]["match"] is True
+                assert applied["readback"]["decoded"] == values
+                assert applied["readback"]["register_width"] == 5
+                _seed_remote_power_evidence(production, home.id, words={
+                    0x1105: [words[0]], 0x1106: [words[1]],
+                    0x1107: [words[2]], 0x1108: [words[3]],
+                    0x1109: [words[4]]})
+            assert fake_client.writes == [
+                (0x1105, [2, 1000, 1000, 0xFF9C, 100]),
+                (0x1105, [6, 1000, 1000, 0xFF9C, 95]),
+                (0x1105, [1, 1000, 500, 0xFF9C, 95]),
+            ]
+            state_after = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            manual = state_after["manual_research"]
+            assert manual["restoration"]["required"] is True
+            assert "power_control_flags" in manual["restoration"]["differences"]
+            assert "reactive_power_setpoint_raw" in manual["restoration"]["differences"]
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert [step["kind"] for step in restored["restoration_steps"]] == [
+                "remote_power_block"]
+            assert fake_client.writes[-1] == (0x1105, [0, 1000, 1000, 0, 100])
+            assert restored["current_verified_values"]["power_control_flags"] == 0
+            assert restored["current_verified_values"]["active_import_limit_raw"] == 1000
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_remote_power_block_rejects_invalid_flags_inactive_changes_and_mode(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_power_evidence(production, home.id)
+    remote_scope = {
+        "kind": "remote_power_block", "register_address": 0x1105,
+        "width": 5, "function_code": 16,
+        "field_bounds": {
+            "power_control_flags": [0, 7],
+            "active_export_limit_raw": [0, 1000],
+            "active_import_limit_raw": [0, 1000],
+            "reactive_power_setpoint_raw": [-1000, 1000],
+            "power_factor_setpoint_raw": [-100, 100]}}
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="remote-power-reject-auth",
+        allowed_commands=[
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+            remote_scope])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 6
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeRemotePowerClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "remote-reject"})
+            base = {
+                "power_control_flags": 2,
+                "active_export_limit_raw": 1000,
+                "active_import_limit_raw": 1000,
+                "reactive_power_setpoint_raw": -100,
+                "power_factor_setpoint_raw": 100,
+            }
+            # Bit2 (PF mode) requires bit1; unknown bits/out-of-range rejected.
+            for bad in (
+                    {**base, "power_control_flags": 4},
+                    {**base, "power_control_flags": 8},
+                    {**base, "reactive_power_setpoint_raw": 1001}):
+                refused = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/propose",
+                    json={"values": bad})).json()
+                assert refused["request_status"] == "failure", (bad, refused)
+            # Inactive active-limit field change rejected by command preflight.
+            inactive = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {**base, "active_import_limit_raw": 500}})).json()
+            assert inactive["request_status"] == "success", inactive
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            refused_apply = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert refused_apply["request_status"] == "failure"
+            codes = {item["code"] for item in refused_apply["blockers"]}
+            assert "inactive_active_limit_changed" in codes
+            assert fake_client.writes == []
+            # Restore proposes original values for the blocked proposal.
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"power_control_flags": 0,
+                                 "active_export_limit_raw": 1000,
+                                 "active_import_limit_raw": 1000,
+                                 "reactive_power_setpoint_raw": 0,
+                                 "power_factor_setpoint_raw": 100}})
+            # Enter Passive mode and verify remote block apply is mode-blocked.
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            mode_applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert mode_applied["request_status"] == "success", mode_applied
+            _seed_energy_storage_mode(production, home.id, 3)
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {**base}})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            passive_refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert passive_refused["request_status"] == "failure"
+            assert "operating_mode_outside_command_scope" in {
+                item["code"] for item in passive_refused["blockers"]}
+            assert [item for item in fake_client.writes
+                    if item[0] == 0x1105] == []
+            assert fake_client.writes == [(0x1110, [3])]
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_remote_power_block_restore_only_renewal_preserves_remote_scope(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_power_evidence(production, home.id)
+    remote_scope = {
+        "kind": "remote_power_block", "register_address": 0x1105,
+        "width": 5, "function_code": 16,
+        "field_bounds": {
+            "power_control_flags": [0, 7],
+            "active_export_limit_raw": [0, 1000],
+            "active_import_limit_raw": [0, 1000],
+            "reactive_power_setpoint_raw": [-1000, 1000],
+            "power_factor_setpoint_raw": [-100, 100]}}
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="remote-restore-auth",
+        allowed_commands=[
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+            {"kind": "passive_schedule", "register_address": 0x1187,
+             "width": 6, "function_code": 16,
+             "gdes_min_w": 0, "gdes_max_w": 0, "blo_min_w": 0,
+             "blo_max_w": 0, "bup_min_w": 0, "bup_max_w": 100,
+             "require_blo_le_bup": True},
+            remote_scope])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 8
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    template_path = tmp_path / "physical-authorization-template.json"
+    template_path.write_text(json.dumps({
+        "gateway_channel": "inverter_1",
+        "gateway_address": "127.0.0.1",
+        "gateway_port": 18080,
+        "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+        "command_token_file": str(tmp_path / "command.token")}))
+    template_path.chmod(0o600)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = auth_path
+    manager.physical_authorization_template_path = template_path
+    fake_client = FakeRemotePowerClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "remote-restore-renewal"})).json()
+            assert started["request_status"] == "success", started
+            values = {
+                "power_control_flags": 2,
+                "active_export_limit_raw": 1000,
+                "active_import_limit_raw": 1000,
+                "reactive_power_setpoint_raw": -100,
+                "power_factor_setpoint_raw": 100}
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": values})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert applied["request_status"] == "success", applied
+            expired = json.loads(auth_path.read_text())
+            expired["issued_at"] = (datetime.now(timezone.utc) -
+                                    timedelta(minutes=20)).isoformat()
+            expired["expires_at"] = (datetime.now(timezone.utc) -
+                                     timedelta(minutes=10)).isoformat()
+            auth_path.write_text(json.dumps(expired))
+            auth_path.chmod(0o600)
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["manual_research"]["restoration_renewal_available"] is True
+            renewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/restore",
+                json={"operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert renewed["request_status"] == "success", renewed
+            assert renewed["authorization"]["purpose"] == "restore_only"
+            assert renewed["authorization"]["max_commands"] == 3
+            raw_auth = json.loads(auth_path.read_text())
+            assert raw_auth["recovery_original"] == {
+                "energy_storage_mode": 0, "gdes_w": 0, "blo_w": 0,
+                "bup_w": 0, "power_control_flags": 0,
+                "active_export_limit_raw": 1000,
+                "active_import_limit_raw": 1000,
+                "reactive_power_setpoint_raw": 0,
+                "power_factor_setpoint_raw": 100}
+            remote_restore_scope = next(
+                scope for scope in raw_auth["allowed_commands"]
+                if scope["kind"] == "remote_power_block")
+            assert remote_restore_scope["field_bounds"] == {
+                "power_control_flags": [0, 0],
+                "active_export_limit_raw": [1000, 1000],
+                "active_import_limit_raw": [1000, 1000],
+                "reactive_power_setpoint_raw": [0, 0],
+                "power_factor_setpoint_raw": [100, 100]}
+            blocked = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={})).json()
+            assert blocked["error_category"] == "restoration_only_authorization"
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert [step["kind"] for step in restored["restoration_steps"]] == [
+                "remote_power_block"]
+            assert fake_client.writes[-1] == (
+                0x1105, [0, 1000, 1000, 0, 100])
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+            assert not auth_path.exists()
         finally:
             await client.close()
     asyncio.run(run())

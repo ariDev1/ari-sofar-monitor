@@ -55,6 +55,24 @@ PASSIVE_SCHEDULE_REGISTER_ADDRESS = 0x1187
 PASSIVE_SCHEDULE_REGISTER_WIDTH = 6
 PASSIVE_SCHEDULE_FIELDS = ("gdes_w", "blo_w", "bup_w")
 PASSIVE_SCHEDULE_MAX_ABS_W = 500
+REMOTE_POWER_BLOCK_ADDRESS = 0x1105
+REMOTE_POWER_BLOCK_WIDTH = 5
+REMOTE_POWER_FIELDS = (
+    "power_control_flags",
+    "active_export_limit_raw",
+    "active_import_limit_raw",
+    "reactive_power_setpoint_raw",
+    "power_factor_setpoint_raw",
+)
+REMOTE_POWER_SIGNED_FIELDS = frozenset({
+    "reactive_power_setpoint_raw", "power_factor_setpoint_raw"})
+REMOTE_POWER_MAX_BOUNDS = {
+    "power_control_flags": (0, 0x0007),
+    "active_export_limit_raw": (0, 1000),
+    "active_import_limit_raw": (0, 1000),
+    "reactive_power_setpoint_raw": (-1000, 1000),
+    "power_factor_setpoint_raw": (-100, 100),
+}
 SUPPORTED_COMMAND_POLICIES = {
     COMMAND_REGISTER_ADDRESS: {
         "kind": "unbalanced_support",
@@ -77,6 +95,14 @@ SUPPORTED_COMMAND_POLICIES = {
         "allowed_values": None,
         "fields": PASSIVE_SCHEDULE_FIELDS,
         "hex": "0x1187",
+    },
+    REMOTE_POWER_BLOCK_ADDRESS: {
+        "kind": "remote_power_block",
+        "parameter": "remote_power_block",
+        "width": REMOTE_POWER_BLOCK_WIDTH,
+        "allowed_values": None,
+        "fields": REMOTE_POWER_FIELDS,
+        "hex": "0x1105",
     },
 }
 COMMAND_EXECUTION_CLASSIFICATION = "physical_inverter_commissioning"
@@ -118,7 +144,7 @@ def command_policy_for(register_address: int, allowed_values=None):
     policy = SUPPORTED_COMMAND_POLICIES.get(register_address)
     if policy is None:
         raise PhysicalCommandError(
-            "Physical command register must be exact 0x1038, 0x1110 or 0x1187")
+            "Physical command register must be exact 0x1038, 0x1110, 0x1187 or 0x1105")
     expected = policy.get("allowed_values")
     if expected is not None:
         if allowed_values is None or tuple(sorted(allowed_values)) != tuple(sorted(expected)):
@@ -132,6 +158,76 @@ def command_policy_for(register_address: int, allowed_values=None):
     return policy
 
 
+def _signed_i16_word(value: int) -> int:
+    return value & 0xFFFF
+
+
+def _signed_i16_value(word: int) -> int:
+    return word - 0x10000 if word >= 0x8000 else word
+
+
+def validate_remote_power_values(
+    values: Any, *, bounds: Mapping[str, tuple[int, int]] | None = None,
+) -> tuple[bool, str | None]:
+    """Validate exact 0x1105/5 raw engineering values.
+
+    The five fields are in wire-address order: 0x1105 flags, 0x1106 active
+    export %, 0x1107 active import %, 0x1108 signed reactive Q %, 0x1109
+    signed power factor. Flags may use only the common documented bits 0-2;
+    bit2 (PF mode) requires bit1 (reactive enabled).
+    """
+    if not isinstance(values, Mapping):
+        return False, "remote_power_values_must_be_mapping"
+    if set(values) != set(REMOTE_POWER_FIELDS):
+        return False, "remote_power_fields_mismatch"
+    active_bounds = dict(REMOTE_POWER_MAX_BOUNDS)
+    if bounds is not None:
+        if set(bounds) != set(REMOTE_POWER_FIELDS):
+            return False, "remote_power_bounds_fields_mismatch"
+        active_bounds = {key: tuple(value) for key, value in bounds.items()}
+    for field in REMOTE_POWER_FIELDS:
+        value = values.get(field)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return False, f"{field}_must_be_integer"
+        low, high = active_bounds[field]
+        if not low <= value <= high:
+            return False, f"{field}_outside_authorized_bounds"
+    flags = values["power_control_flags"]
+    if flags & ~0x0007:
+        return False, "unsupported_power_control_flag_bits"
+    if flags & 0x0004 and not flags & 0x0002:
+        return False, "power_factor_mode_requires_reactive_enable"
+    return True, None
+
+
+def encode_remote_power_block(values: Mapping[str, Any]) -> list[int]:
+    ok, reason = validate_remote_power_values(values)
+    if not ok:
+        raise PhysicalCommandError(f"Invalid 0x1105/5 remote power values: {reason}")
+    return [
+        int(values["power_control_flags"]),
+        int(values["active_export_limit_raw"]),
+        int(values["active_import_limit_raw"]),
+        _signed_i16_word(int(values["reactive_power_setpoint_raw"])),
+        _signed_i16_word(int(values["power_factor_setpoint_raw"])),
+    ]
+
+
+def decode_remote_power_block(words: Any) -> dict[str, int]:
+    if not isinstance(words, (list, tuple)) or len(words) != REMOTE_POWER_BLOCK_WIDTH:
+        raise PhysicalCommandError("Remote power block requires exact five words")
+    if any(isinstance(w, bool) or not isinstance(w, int) or not 0 <= w <= 0xFFFF
+           for w in words):
+        raise PhysicalCommandError("Remote power block words must be 0..65535 integers")
+    return {
+        "power_control_flags": int(words[0]),
+        "active_export_limit_raw": int(words[1]),
+        "active_import_limit_raw": int(words[2]),
+        "reactive_power_setpoint_raw": _signed_i16_value(int(words[3])),
+        "power_factor_setpoint_raw": _signed_i16_value(int(words[4])),
+    }
+
+
 @dataclass(frozen=True)
 class PhysicalCommandScope:
     """One exact reviewed physical command scope from the authorization file."""
@@ -142,6 +238,7 @@ class PhysicalCommandScope:
     function_code: int
     allowed_values: tuple[int, ...] = ()
     schedule_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
+    remote_power_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
 
     @property
     def parameter(self) -> str:
@@ -149,7 +246,9 @@ class PhysicalCommandScope:
 
     @property
     def bounds_dict(self) -> dict[str, tuple[int, int]]:
-        return {name: tuple(bounds) for name, bounds in self.schedule_bounds}
+        source = (self.remote_power_bounds if self.remote_power_bounds
+                  else self.schedule_bounds)
+        return {name: tuple(bounds) for name, bounds in source}
 
     def to_public_dict(self) -> dict[str, Any]:
         data = {
@@ -168,6 +267,11 @@ class PhysicalCommandScope:
                 data[f"{base}_max_w"] = high
             data["require_blo_le_bup"] = True
             data["block_width"] = 6
+        elif self.kind == "remote_power_block":
+            data["fields"] = list(REMOTE_POWER_FIELDS)
+            data["field_bounds"] = {
+                field: list(bounds) for field, bounds in self.bounds_dict.items()}
+            data["block_width"] = REMOTE_POWER_BLOCK_WIDTH
         return data
 
     def validate_schedule_values(self, values: Mapping[str, Any]):
@@ -198,8 +302,21 @@ class PhysicalCommandScope:
                 return False
             ok, _reason = self.validate_schedule_values(decoded)
             return ok
+        if self.kind == "remote_power_block":
+            try:
+                decoded = decode_remote_power_block(list(words))
+            except PhysicalCommandError:
+                return False
+            ok, _reason = validate_remote_power_values(
+                decoded, bounds=self.bounds_dict)
+            return ok
         return (len(words) == 1 and not isinstance(words[0], bool) and
                 isinstance(words[0], int) and words[0] in self.allowed_values)
+
+    def validate_remote_power_values(self, values: Mapping[str, Any]):
+        if self.kind != "remote_power_block":
+            return False, "not_a_remote_power_block_scope"
+        return validate_remote_power_values(values, bounds=self.bounds_dict)
 
     @property
     def range_key(self) -> tuple[int, int]:
@@ -292,6 +409,53 @@ def parse_physical_command_scope(raw: Any) -> PhysicalCommandScope:
             register_width=PASSIVE_SCHEDULE_REGISTER_WIDTH,
             function_code=COMMAND_FUNCTION_CODE,
             schedule_bounds=tuple(bounds))
+    if kind == "remote_power_block":
+        allowed = {"kind", "register_address", "width", "function_code",
+                   "field_bounds"}
+        unknown = sorted(set(raw) - allowed)
+        if unknown:
+            raise PhysicalCommandError(
+                "Physical remote_power_block scope has unsupported field(s): "
+                + ", ".join(unknown))
+        if register_address != REMOTE_POWER_BLOCK_ADDRESS or \
+                isinstance(register_address, bool):
+            raise PhysicalCommandError(
+                "Physical remote_power_block scope requires register 0x1105")
+        if isinstance(width, bool) or width != REMOTE_POWER_BLOCK_WIDTH:
+            raise PhysicalCommandError(
+                "Physical remote_power_block scope requires exact five-word width 5")
+        raw_bounds = raw.get("field_bounds")
+        if not isinstance(raw_bounds, Mapping) or \
+                set(raw_bounds) != set(REMOTE_POWER_FIELDS):
+            raise PhysicalCommandError(
+                "Physical remote_power_block scope requires exact field_bounds "
+                "for " + ", ".join(REMOTE_POWER_FIELDS))
+        bounds = []
+        for field in REMOTE_POWER_FIELDS:
+            item = raw_bounds.get(field)
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise PhysicalCommandError(
+                    f"Physical remote_power_block scope requires [min,max] for {field}")
+            low, high = item
+            if isinstance(low, bool) or isinstance(high, bool) or \
+                    not isinstance(low, int) or not isinstance(high, int):
+                raise PhysicalCommandError(
+                    f"Physical remote_power_block scope requires integer bounds for {field}")
+            if low > high:
+                raise PhysicalCommandError(
+                    f"Physical remote_power_block scope has {field} min > max")
+            max_low, max_high = REMOTE_POWER_MAX_BOUNDS[field]
+            if low < max_low or high > max_high:
+                raise PhysicalCommandError(
+                    f"Physical remote_power_block {field} bounds must stay within "
+                    f"{max_low}..{max_high}")
+            bounds.append((field, (low, high)))
+        return PhysicalCommandScope(
+            kind="remote_power_block",
+            register_address=REMOTE_POWER_BLOCK_ADDRESS,
+            register_width=REMOTE_POWER_BLOCK_WIDTH,
+            function_code=COMMAND_FUNCTION_CODE,
+            remote_power_bounds=tuple(bounds))
     raise PhysicalCommandError(f"Unsupported physical command scope kind {kind!r}")
 
 
@@ -330,6 +494,10 @@ class PhysicalCommandAuthorization:
     def command_scopes(self) -> tuple[PhysicalCommandScope, ...]:
         if self.allowed_commands:
             return self.allowed_commands
+        if self.allowed_register_address in (
+                PASSIVE_SCHEDULE_REGISTER_ADDRESS, REMOTE_POWER_BLOCK_ADDRESS):
+            raise PhysicalCommandError(
+                "Bounded block physical authorization requires allowed_commands scopes")
         return (parse_physical_command_scope({
             "kind": SUPPORTED_COMMAND_POLICIES[self.allowed_register_address]["kind"],
             "register_address": self.allowed_register_address,
@@ -510,28 +678,60 @@ def load_physical_command_authorization(
         raise PhysicalCommandError("Physical authorization purpose is invalid")
     if purpose == "restore_only":
         original = data.get("recovery_original")
-        if (not isinstance(original, Mapping) or
-                set(original) != {"energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS} or
+        base_original_keys = {"energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS}
+        remote_original_keys = set(REMOTE_POWER_FIELDS)
+        if not isinstance(original, Mapping) or \
+                set(original) not in (base_original_keys,
+                                      base_original_keys | remote_original_keys) or \
                 any(isinstance(v, bool) or not isinstance(v, int)
-                    for v in original.values()) or
-                original["energy_storage_mode"] not in OPERATING_MODE_ALLOWED_VALUES):
+                    for v in original.values()) or \
+                original["energy_storage_mode"] not in OPERATING_MODE_ALLOWED_VALUES:
             raise PhysicalCommandError("Restoration authorization requires exact original mode and schedule")
+        has_remote_original = set(original) == base_original_keys | remote_original_keys
+        if has_remote_original:
+            remote_original = {field: original[field]
+                               for field in REMOTE_POWER_FIELDS}
+            ok, reason = validate_remote_power_values(remote_original)
+            if not ok:
+                raise PhysicalCommandError(
+                    "Restoration authorization remote original is invalid: " + str(reason))
         session_id = data.get("recovery_session_id")
         digest = data.get("recovery_snapshot_sha256")
         if (not isinstance(session_id, str) or not session_id or
                 not isinstance(digest, str) or len(digest) != 64 or
                 any(c not in "0123456789abcdef" for c in digest)):
             raise PhysicalCommandError("Restoration authorization requires session and snapshot binding")
-        if set((scope.register_address for scope in scopes)) != {
-                OPERATING_MODE_REGISTER_ADDRESS, PASSIVE_SCHEDULE_REGISTER_ADDRESS}:
-            raise PhysicalCommandError("Restoration authorization requires only mode and schedule scopes")
+        expected_addresses = {
+            OPERATING_MODE_REGISTER_ADDRESS, PASSIVE_SCHEDULE_REGISTER_ADDRESS}
+        if has_remote_original:
+            expected_addresses.add(REMOTE_POWER_BLOCK_ADDRESS)
+        if set((scope.register_address for scope in scopes)) != expected_addresses:
+            raise PhysicalCommandError(
+                "Restoration authorization requires only mode and schedule scopes"
+                + (" plus exact remote power block" if has_remote_original else ""))
         schedule_scope = next(scope for scope in scopes
                               if scope.register_address == PASSIVE_SCHEDULE_REGISTER_ADDRESS)
         if any(schedule_scope.bounds_dict[field] != (original[field], original[field])
                for field in PASSIVE_SCHEDULE_FIELDS):
             raise PhysicalCommandError("Restoration schedule scope must match exact captured original")
-        if data["max_commands"] != RESTORATION_MAX_COMMANDS:
-            raise PhysicalCommandError("Restoration authorization permits at most two physical writes")
+        mode_scope = next(scope for scope in scopes
+                          if scope.register_address == OPERATING_MODE_REGISTER_ADDRESS)
+        if mode_scope.kind != "operating_mode":
+            raise PhysicalCommandError("Restoration mode scope kind is invalid")
+        if has_remote_original:
+            remote_scope = next(scope for scope in scopes
+                                if scope.register_address == REMOTE_POWER_BLOCK_ADDRESS)
+            if remote_scope.kind != "remote_power_block" or any(
+                    remote_scope.bounds_dict[field] != (original[field], original[field])
+                    for field in REMOTE_POWER_FIELDS):
+                raise PhysicalCommandError(
+                    "Restoration remote power scope must match exact captured original")
+        expected_commands = (RESTORATION_MAX_COMMANDS +
+                             (1 if has_remote_original else 0))
+        if data["max_commands"] != expected_commands:
+            raise PhysicalCommandError(
+                "Restoration authorization permits at most "
+                f"{expected_commands} physical writes")
     elif any(key in data for key in ("recovery_session_id", "recovery_snapshot_sha256",
                                       "recovery_original")):
         raise PhysicalCommandError("Experiment authorization must not carry restoration binding")
@@ -2136,6 +2336,403 @@ def build_physical_operating_mode_plan(device_id: str, firmware: str, *,
     }
 
 
+REMOTE_POWER_EVIDENCE_KEYS = {
+    "power_control_flags": "power_control_flags",
+    "active_export_limit_raw": "active_export_limit",
+    "active_import_limit_raw": "active_import_limit",
+    "reactive_power_setpoint_raw": "reactive_power_setpoint",
+    "power_factor_setpoint_raw": "power_factor_setpoint",
+}
+
+
+def remote_power_values_from_config(config: Mapping[str, Any] | None
+                                    ) -> dict[str, int | None]:
+    """Return raw engineering values from persisted configuration evidence."""
+    result: dict[str, int | None] = {}
+    config = config or {}
+    for field in REMOTE_POWER_FIELDS:
+        record = config.get(REMOTE_POWER_EVIDENCE_KEYS[field])
+        raw = record.get("raw_words") if isinstance(record, Mapping) else None
+        value = None
+        if isinstance(raw, (list, tuple)) and len(raw) == 1 and \
+                isinstance(raw[0], int) and not isinstance(raw[0], bool) and \
+                0 <= raw[0] <= 0xFFFF:
+            word = int(raw[0])
+            value = _signed_i16_value(word) if field in REMOTE_POWER_SIGNED_FIELDS else word
+        if value is None and field == "power_control_flags" and \
+                isinstance(record, Mapping):
+            candidate = record.get("value")
+            if isinstance(candidate, int) and not isinstance(candidate, bool) and \
+                    0 <= candidate <= 0xFFFF:
+                value = candidate
+        result[field] = value
+    return result
+
+
+def evaluate_remote_power_block_preflight(
+    *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
+    authorization: PhysicalCommandAuthorization | None,
+    original_value: Any, proposed_value: Any, changes: Mapping[str, Any],
+    current_value: Any = None, action: str = "apply",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Conservative preflight for exact FC16 0x1105/5 remote power block."""
+    blockers: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+
+    def block(code: str, detail: str, **extra):
+        blockers.append({"code": code, "detail": detail, **extra})
+
+    def warn(code: str, detail: str, **extra):
+        warnings.append({"code": code, "detail": detail, **extra})
+
+    if authorization is None:
+        block("physical_authorization_missing",
+              "No short-lived owner-only physical write authorization file exists")
+    else:
+        if authorization.device_id != PHYSICAL_DEVICE_ID or \
+                authorization.firmware != PHYSICAL_FIRMWARE or \
+                authorization.protocol_version != PHYSICAL_PROTOCOL_VERSION:
+            block("physical_authorization_identity_mismatch",
+                  "Physical authorization identity does not match exact ARI")
+        scope = authorization.scope_for(
+            REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH)
+        if authorization.gateway_channel != PHYSICAL_CHANNEL or \
+                authorization.function_code != COMMAND_FUNCTION_CODE or \
+                scope is None or scope.kind != "remote_power_block":
+            block("physical_authorization_scope_mismatch",
+                  "Physical authorization does not include exact 0x1105/5 remote "
+                  "power block scope")
+        if not authorization.operator_on_site or not \
+                authorization.independent_shutdown_ready or not \
+                authorization.explicit_write_authorization:
+            block("physical_authorization_operator_confirmations_missing",
+                  "operator_on_site, independent_shutdown_ready and "
+                  "explicit_write_authorization must all be true")
+        issued = parse_timestamp(authorization.issued_at)
+        expires = parse_timestamp(authorization.expires_at)
+        if issued is None or expires is None or not issued <= current < expires:
+            block("physical_authorization_not_current",
+                  "Physical authorization is expired or not yet valid")
+
+    if device_id != PHYSICAL_DEVICE_ID or firmware != PHYSICAL_FIRMWARE:
+        block("physical_target_identity_mismatch",
+              "Physical command is restricted to inverter_home / V120005 / 01.36")
+
+    unexpected = sorted(set(changes) - set(REMOTE_POWER_FIELDS))
+    if unexpected:
+        block("only_remote_power_block_change_permitted",
+              "Physical execution refuses because other parameters also changed: " +
+              ", ".join(unexpected), changed_parameters=unexpected)
+    if not any(key in changes for key in REMOTE_POWER_FIELDS):
+        block("no_remote_power_block_change",
+              "No proposed 0x1105/5 remote power-block change is present")
+    last_verified = original_value if current_value is None else current_value
+    for label, value in (("original", original_value),
+                         ("last_verified_applied", last_verified),
+                         ("proposed", proposed_value)):
+        ok, reason = validate_remote_power_values(value)
+        if not ok:
+            block("remote_power_value_not_allowed",
+                  f"{label} 0x1105/5 values invalid: {reason}")
+    if not blockers:
+        scope_ok, scope_reason = scope.validate_remote_power_values(proposed_value)
+        if not scope_ok:
+            block("remote_power_proposed_outside_authorized_bounds",
+                  f"Proposed 0x1105/5 block is outside authorization bounds: {scope_reason}")
+        if action == "restore":
+            if proposed_value != original_value:
+                block("restoration_value_must_equal_captured_original",
+                      "Restoration must write the exact captured original 0x1105/5 block")
+        elif proposed_value == last_verified:
+            block("remote_power_no_change",
+                  "Proposed 0x1105/5 block equals last verified state; no write needed")
+
+    capability = evidence.get("capability_evidence") or {}
+    config = evidence.get("configuration_readback") or {}
+    remote1 = parse_mask_evidence(capability.get("remote1_mask"))
+    if not _mask_supports_address(remote1, 0x1100, 0x1105, 5):
+        block("remote1_mask_missing_or_unsupported",
+              "remote1_mask is missing/invalid or does not declare 0x1105-0x1109 supported")
+    persisted = remote_power_values_from_config(config)
+    missing_persisted = [field for field, value in persisted.items() if value is None]
+    if missing_persisted:
+        block("remote_power_readback_missing",
+              "Persisted 0x1105/5 readback is incomplete; cannot verify current state",
+              missing=missing_persisted)
+    else:
+        if action == "restore":
+            if persisted not in (last_verified, proposed_value):
+                block("unexpected_physical_remote_power_difference",
+                      "Current persisted 0x1105/5 readback differs from last "
+                      "verified applied state and from capture/restoration target",
+                      persisted=persisted, last_verified_applied=last_verified,
+                      restoration_target=proposed_value, snapshot_original=original_value)
+        elif persisted != last_verified:
+            block("persisted_remote_power_mismatch",
+                  "Current persisted 0x1105/5 readback does not match last verified state",
+                  persisted=persisted, last_verified_applied=last_verified,
+                  snapshot_original=original_value)
+
+    if action == "apply" and isinstance(proposed_value, Mapping) and \
+            isinstance(last_verified, Mapping):
+        flags = proposed_value.get("power_control_flags")
+        if isinstance(flags, int) and not isinstance(flags, bool):
+            if not flags & 0x0001:
+                for field in ("active_export_limit_raw", "active_import_limit_raw"):
+                    if proposed_value.get(field) != last_verified.get(field):
+                        block("inactive_active_limit_changed",
+                              f"{field} cannot change while 0x1105 bit0 active control is clear",
+                              field=field)
+            if not flags & 0x0002:
+                for field in ("reactive_power_setpoint_raw", "power_factor_setpoint_raw"):
+                    if proposed_value.get(field) != last_verified.get(field):
+                        block("inactive_reactive_target_changed",
+                              f"{field} cannot change while 0x1105 bit1 reactive control is clear",
+                              field=field)
+            elif not flags & 0x0004:
+                if proposed_value.get("power_factor_setpoint_raw") != \
+                        last_verified.get("power_factor_setpoint_raw"):
+                    block("inactive_pf_target_changed",
+                          "power_factor_setpoint_raw cannot change while 0x1105 bit2 "
+                          "selects reactive-Q mode")
+            elif flags & 0x0004:
+                if proposed_value.get("reactive_power_setpoint_raw") != \
+                        last_verified.get("reactive_power_setpoint_raw"):
+                    block("inactive_power_factor_mode_target_changed",
+                          "reactive_power_setpoint_raw cannot change while 0x1105 "
+                          "bit2 selects power-factor mode")
+
+    # Fresh electrical telemetry, operating mode dependency and protections.
+    validation = getattr(frame, "validation", None)
+    if validation is None or not validation.identity_valid or validation.errors:
+        block("measurement_frame_not_valid",
+              "Read-only measurement frame is missing or has validation errors")
+    required = (
+        "pcc_active_power_total_w", "pcc_l1_active_power_w",
+        "pcc_l2_active_power_w", "pcc_l3_active_power_w",
+        "inverter_active_power_total_w", "l1_active_power_w",
+        "l2_active_power_w", "l3_active_power_w",
+        "battery_power_w", "battery_voltage_v", "battery_current_a",
+        "battery_soc_pct", "battery_temperature_c", "pv_power_w",
+        "dc_bus_voltage_v", "inverter_operating_state",
+        "fault_indicators", "bms_alarm_raw")
+    load_measurement = frame.measurements.get("load_active_power_total_w")
+    if load_measurement is None or load_measurement.quality != "unsupported":
+        required = required + ("load_active_power_total_w",)
+    else:
+        warn("load_capability_unsupported",
+             "Signed AC LOAD total is declared unsupported by the 0x0500 mask; unavailable")
+    freshness = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
+        frame, reference_time=frame.reference_time)
+    for name in required:
+        measurement = frame.measurements.get(name)
+        evaluation = freshness.get(name)
+        if measurement is None or evaluation is None or \
+                not evaluation.usable_for_control:
+            block("required_measurement_not_control_fresh",
+                  f"Required measurement {name} is missing/stale/unsupported for control",
+                  measurement=name,
+                  quality=(measurement.quality if measurement else "missing"),
+                  classification=(evaluation.classification if evaluation else "unknown"))
+    state = frame.measurements.get("inverter_operating_state")
+    state_value = state.value if state and state.usable else None
+    if state_value != 2:
+        block("operating_state_not_grid_connected",
+              f"Inverter operating state {state_value!r} is not documented on-grid code 2")
+    mode = frame.measurements.get("energy_management_mode")
+    mode_value = mode.value if mode and mode.usable else None
+    allowed_modes = (0,) if action == "apply" else (0, 3)
+    if mode_value not in allowed_modes:
+        block("operating_mode_outside_command_scope",
+              f"Energy storage mode {mode_value!r} is not in the reviewed "
+              f"remote-power commissioning scope {allowed_modes}; "
+              "first commissioning is restricted to verified Self-use")
+    faults = frame.measurements.get("fault_indicators")
+    fault_value = (faults.value if faults and
+                   faults.quality in ("valid", "derived") else None)
+    if not isinstance(fault_value, Mapping):
+        block("fault_evidence_missing",
+              "Persisted fault word evidence is missing or not control-fresh")
+    else:
+        active = fault_value.get("active") or []
+        unknown_active = fault_value.get("unknown_active") or []
+        if active or unknown_active:
+            block("confirmed_or_unknown_fault_active",
+                  "Active or unmapped fault bits are present; physical command aborted",
+                  active=list(active)[:20], unknown_active=list(unknown_active)[:20])
+        mask_evidence = fault_value.get("mask_evidence") or {}
+        supported_words = (mask_evidence.get("supported_fault_words")
+                           if isinstance(mask_evidence, Mapping) else None)
+        read_words = fault_value.get("read_word_count")
+        if not isinstance(read_words, int) or read_words < 24 or (
+                isinstance(supported_words, int) and read_words < supported_words):
+            block("fault_word_coverage_incomplete",
+                  "Supported fault word coverage is incomplete; fault-free not established",
+                  read_word_count=read_words,
+                  supported_fault_words=supported_words)
+    bms = frame.measurements.get("bms_alarm_raw")
+    bms_value = (bms.value if bms and
+                 bms.quality in ("valid", "derived") else None)
+    if not isinstance(bms_value, Mapping):
+        block("bms_protection_evidence_missing",
+              "Persisted BMS protection/raw alarm evidence is missing or stale")
+    else:
+        protection_words = bms_value.get("protection_words") or {}
+        protection_bits = bms_value.get("protection_bits") or []
+        if not protection_words or not isinstance(protection_words, Mapping):
+            block("bms_protection_words_missing",
+                  "BMS protection words are missing; protection interlock fails closed")
+        elif protection_bits:
+            block("bms_protection_bits_active",
+                  "BMS protection words contain set bits; physical command aborted",
+                  bits=list(protection_bits)[:20])
+        alarm_bits = bms_value.get("alarm_bits") or []
+        if alarm_bits:
+            warn("bms_alarm_bits_unresolved",
+                 "BMS alarm raw bits are set; meanings remain unresolved and are "
+                 "preserved; this command does not alter battery charge permission.",
+                 alarm_bits=list(alarm_bits)[:20])
+    return {
+        "status": "READY_FOR_EXPLICIT_PHYSICAL_COMMAND" if not blockers else "BLOCKED",
+        "ready": not blockers,
+        "physical_execution_available": not blockers,
+        "command_scope": "0x1105/5 FC16 flags/export/import/reactive-Q/PF block",
+        "blockers": blockers,
+        "blocker_codes": [item["code"] for item in blockers],
+        "warnings": warnings,
+        "required_measurements": list(required),
+        "checked_at": current.isoformat(),
+        "state_tracking": {
+            "immutable_original": original_value,
+            "last_verified_applied": last_verified,
+            "persisted_observed": persisted,
+            "proposed": proposed_value,
+            "action": action,
+        },
+        "operating_mode_dependency": (
+            "Documentation describes 0x1105-0x110B as an independent real-time "
+            "Power Scheduling block gated by 0x1105 enable bits and does not state "
+            "a Passive-mode requirement. First ARI V120005/01.36 commissioning is "
+            "restricted to verified Self-use/on-grid (mode 0, state 2) so aggregate "
+            "Passive scheduling and per-phase behavior are not combined."),
+        "flags_enable_contract": {
+            "bit0": "active power output/input percentage limits enable",
+            "bit1": "reactive power enable",
+            "bit2": "reactive mode: 0 = reactive-Q target 0x1108, 1 = PF target 0x1109",
+            "higher_bits": "unresolved/version-dependent; not written",
+        },
+        "note": ("Smallest contiguous reviewed block covering flags, active "
+                 "export/import limits, reactive-Q and PF targets. 0x110A/0x110B "
+                 "remain out of scope and read-only. V1.22/V1.43 contiguous block "
+                 "write evidence and V1.43 0x1105/4 example are documented; exact "
+                 "V120005/01.36 5-word acceptance remains the supervised "
+                 "commissioning question."),
+    }
+
+
+def build_remote_power_block_plan(device_id: str, firmware: str, *,
+                                  proposed: Mapping[str, Any],
+                                  current: Mapping[str, Any]) -> dict[str, Any]:
+    if device_id != PHYSICAL_DEVICE_ID or firmware != PHYSICAL_FIRMWARE:
+        raise PhysicalCommandError("Plan identity is not exact ARI V120005")
+    ok, reason = validate_remote_power_values(proposed)
+    if not ok:
+        raise PhysicalCommandError(f"Proposed 0x1105/5 block invalid: {reason}")
+    ok, reason = validate_remote_power_values(current)
+    if not ok:
+        raise PhysicalCommandError(f"Current 0x1105/5 block invalid: {reason}")
+    words = encode_remote_power_block(proposed)
+    return {
+        "command_id": str(uuid.uuid4()),
+        "command_type": "prepare_remote_power_block",
+        "device_id": device_id,
+        "firmware": firmware,
+        "protocol_version": PHYSICAL_PROTOCOL_VERSION,
+        "transport": "remote_rtu",
+        "gateway_channel": PHYSICAL_CHANNEL,
+        "slave_id": PHYSICAL_SLAVE_ID,
+        "function_code": COMMAND_FUNCTION_CODE,
+        "register_address": REMOTE_POWER_BLOCK_ADDRESS,
+        "register_width": REMOTE_POWER_BLOCK_WIDTH,
+        "register_hex": "0x1105",
+        "proposed_value": dict(proposed),
+        "raw_encoded_words": words,
+        "encoding": (
+            "five U16/I16 words at 0x1105-0x1109: Power_Control U16 flags, "
+            "Active_Power_Export_Limit U16 x0.1%, Active_Power_Import_Limit "
+            "U16 x0.1%, Reactive_Power_Setting I16 x0.1%, Power_Factor_Setting "
+            "I16 x0.01 p.u."),
+        "unit": "flags/% raw/raw/p.u.",
+        "original_value": dict(current),
+        "expected_readback": {"raw_words": list(words), "decoded": dict(proposed)},
+        "expected_electrical_response": (
+            "Reactive Q (0x1108) or PF (0x1109) target may change aggregate "
+            "reactive/AC power at the inverter end when 0x1105 bit1 is set; "
+            "active import/export percentages (0x1106/0x1107) limit aggregate "
+            "active power only when bit0 is set. These are aggregate controls, "
+            "not per-phase active-power or battery-charge dispatch. Measure PCC "
+            "phases/total, inverter AC, battery/PV/DC-bus and grid import before "
+            "and after; verify grid-code limits remain satisfied."),
+        "documented_sources": [
+            "SOFAR G3 V1.22 sheet 3 rows 611-615; 2021 PDF 0x1105-0x1109",
+            "SOFAR G3 V1.17/V1.22 contiguous remote-control range write note",
+            "SOFAR G3 V1.43 [Power Scheduling] 0x1105 length-4 FC16 example",
+        ],
+        "write_group": {
+            "selected_register_address": 0x1105,
+            "selected_width": 5,
+            "registers": "0x1105-0x1109",
+            "basis": ("smallest contiguous block covering enable flags and the "
+                      "three prioritized targets; preserves all untouched neighbor "
+                      "words atomically; exact V120005/01.36 5-word acceptance must "
+                      "be confirmed by supervised commissioning"),
+            "excluded": "0x110A-0x110B ramp/response remain read-only/out of scope",
+        },
+        "required_authorization": {
+            "scope": "remote_power_block_0x1105_5",
+            "explicit_owner_write_authorization_required": True,
+            "short_lived_owner_only_file": True,
+            "gateway_command_token_separate_from_read_token": True,
+            "operator_on_site": True,
+            "independent_electrical_shutdown_ready": True,
+        },
+        "abort_conditions": [
+            "owner authorization missing/invalid/expired or confirmations false",
+            "authorization lacks exact 0x1105/5 block bounds",
+            "pre-write fresh 0x1105/5 readback does not match current verified block",
+            "remote1 mask missing/unsupported for 0x1105-0x1109",
+            "operating mode is not verified Self-use (apply) or not 0/3 (restore)",
+            "fault/BMS protection or required fresh electrical evidence missing/active",
+            "inactive control field changed or unknown flag bits requested",
+            "gateway timeout/uncertain outcome; no automatic retry",
+            "post-write readback mismatch",
+        ],
+        "timeout_policy": {
+            "no_automatic_retry": True,
+            "outcome_unknown_on_timeout": True,
+            "on_timeout": "stop_and_require_explicit_operator_reconciliation",
+        },
+        "restoration_action": {
+            "action": "write_captured_original_remote_power_block_0x1105_5",
+            "restore_value": dict(current),
+            "expected_readback": {"raw_words": encode_remote_power_block(current),
+                                  "decoded": dict(current)},
+            "disables_remote_control_first": True,
+            "ordered_before_passive_schedule_or_mode_restore": True,
+            "software_rollback_not_electrical_shutdown": True,
+            "supervised_recovery_required": True,
+        },
+        "prepared_only": True,
+        "executable": False,
+        "physical_transmission": False,
+        "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+    }
+
+
 def build_physical_command_plan(device_id: str, firmware: str, *, value: int,
                                 original_value: int,
                                 register_address: int = COMMAND_REGISTER_ADDRESS
@@ -2148,9 +2745,12 @@ def build_physical_command_plan(device_id: str, firmware: str, *, value: int,
         return build_passive_schedule_plan(
             device_id, firmware, proposed_schedule=value,
             current_schedule=original_value)
+    if register_address == REMOTE_POWER_BLOCK_ADDRESS:
+        return build_remote_power_block_plan(
+            device_id, firmware, proposed=value, current=original_value)
     if register_address != COMMAND_REGISTER_ADDRESS:
         raise PhysicalCommandError(
-            "Physical command register must be exact 0x1038, 0x1110 or 0x1187")
+            "Physical command register must be exact 0x1038, 0x1110, 0x1187 or 0x1105")
     if isinstance(value, bool) or value not in COMMAND_ALLOWED_VALUES:
         raise PhysicalCommandError("Unbalanced Support value must be 0 or 1")
     if device_id != PHYSICAL_DEVICE_ID or firmware != PHYSICAL_FIRMWARE:
@@ -2223,7 +2823,9 @@ __all__ = [
     "OPERATING_MODE_REGISTER_ADDRESS", "OPERATING_MODE_REGISTER_WIDTH",
     "OPERATING_MODE_ALLOWED_VALUES", "PASSIVE_SCHEDULE_REGISTER_ADDRESS",
     "PASSIVE_SCHEDULE_REGISTER_WIDTH", "PASSIVE_SCHEDULE_FIELDS",
-    "PASSIVE_SCHEDULE_MAX_ABS_W", "SUPPORTED_COMMAND_POLICIES",
+    "PASSIVE_SCHEDULE_MAX_ABS_W", "REMOTE_POWER_BLOCK_ADDRESS",
+    "REMOTE_POWER_BLOCK_WIDTH", "REMOTE_POWER_FIELDS",
+    "REMOTE_POWER_MAX_BOUNDS", "SUPPORTED_COMMAND_POLICIES",
     "MAX_AUTHORIZATION_VALIDITY_S", "MAX_SESSION_COMMANDS",
     "MAX_SESSION_DURATION_S", "DEFAULT_SESSION_COMMANDS",
     "DEFAULT_SESSION_DURATION_S", "DEFAULT_AUTHORIZATION_VALIDITY_S",
@@ -2239,6 +2841,9 @@ __all__ = [
     "evaluate_unbalanced_support_preflight",
     "evaluate_operating_mode_preflight",
     "evaluate_passive_schedule_preflight",
+    "evaluate_remote_power_block_preflight",
+    "validate_remote_power_values", "encode_remote_power_block",
+    "decode_remote_power_block", "remote_power_values_from_config",
     "build_physical_operating_mode_plan", "build_passive_schedule_plan",
-    "build_physical_command_plan",
+    "build_remote_power_block_plan", "build_physical_command_plan",
 ]

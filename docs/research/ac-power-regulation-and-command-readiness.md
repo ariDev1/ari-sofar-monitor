@@ -79,12 +79,17 @@ Labor not used), firmware/protocol and battery/BMS state. A future refresh of
 
 ## 3. Interactive panel extension
 
-The existing restricted **Interactive physical control** panel now also shows
-the seven highest-priority remote power-scheduling registers
-`0x1105–0x110B` as **read-only research inventory** with persisted ARI/Labor
-readbacks, revision conflicts (`0x1106` range, `0x110A` percent vs `Pn/min`),
-mask evidence, grouping notes and restoration cautions; no proposal or physical
-write is enabled for them.
+The existing restricted **Inverter Control** panel shows the seven highest-
+priority remote power-scheduling registers `0x1105–0x110B` as read-only
+evidence with persisted ARI/Labor readbacks, revision conflicts (`0x1106`
+range, `0x110A` percent vs `Pn/min`), mask evidence, grouping notes and
+restoration cautions. The contiguous five-word `0x1105/5` block (flags,
+export/import limits, reactive-Q and PF targets) is now additionally prepared
+for separately authorized restricted commissioning in the existing Advanced
+section through the same propose/review/apply/restore flow; `0x110A/0x110B`
+remain read-only/out of scope. No physical write is authorized or sent by this
+preparation change; see
+[remote-power-block-0x1105-commissioning](remote-power-block-0x1105-commissioning.md).
 
 The compact **AC Power Regulation** section shows every setting above with:
 

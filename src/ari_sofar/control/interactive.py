@@ -36,12 +36,18 @@ from ari_sofar.command.unbalanced_support import (
     PASSIVE_SCHEDULE_REGISTER_ADDRESS, PASSIVE_SCHEDULE_REGISTER_WIDTH,
     PHYSICAL_CHANNEL, PHYSICAL_DEVICE_ID, PHYSICAL_FIRMWARE,
     PHYSICAL_PROTOCOL_VERSION, PHYSICAL_SLAVE_ID,
-    SUPPORTED_COMMAND_POLICIES, PhysicalCommandClient, PhysicalCommandError,
+    REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH, REMOTE_POWER_FIELDS,
+    REMOTE_POWER_MAX_BOUNDS, SUPPORTED_COMMAND_POLICIES,
+    PhysicalCommandClient, PhysicalCommandError,
     PhysicalCommandTransportError, authorization_path,
-    build_physical_command_plan, evaluate_operating_mode_preflight,
+    build_physical_command_plan, build_remote_power_block_plan,
+    decode_remote_power_block,
+    encode_remote_power_block, evaluate_operating_mode_preflight,
     evaluate_passive_schedule_preflight,
+    evaluate_remote_power_block_preflight,
     evaluate_unbalanced_support_preflight, exact_changes_summary,
-    load_physical_command_authorization, validate_command_token_file,
+    load_physical_command_authorization, remote_power_values_from_config,
+    validate_command_token_file, validate_remote_power_values,
 )
 from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.control.commands import prepare_command_plan
@@ -61,6 +67,7 @@ from ari_sofar.ems.simulator import (
 )
 
 INTERACTIVE_CONTRACT = "interactive_physical_control_v1"
+REMOTE_POWER_KEYS = tuple(REMOTE_POWER_FIELDS)
 LABOR_DEVICE_ID = "inverter_lab"
 CONTROL_FORBIDDEN_REASON = (
     "Labor is the autonomous reference installation; physical control of "
@@ -96,6 +103,17 @@ PHYSICAL_COMMAND_POLICIES = (
         "function_code": COMMAND_FUNCTION_CODE,
         "allowed_values": [],
         "command_category": "passive_scheduling",
+    },
+    {
+        "command_type": "prepare_remote_power_block",
+        "parameter": "remote_power_block",
+        "register_address": REMOTE_POWER_BLOCK_ADDRESS,
+        "register_hex": "0x1105",
+        "width": REMOTE_POWER_BLOCK_WIDTH,
+        "function_code": COMMAND_FUNCTION_CODE,
+        "allowed_values": [],
+        "fields": list(REMOTE_POWER_KEYS),
+        "command_category": "ac_power_regulation",
     },
 )
 MAX_RECOVERY_WAIT_S = 120.0
@@ -135,7 +153,13 @@ COMMAND_PREFLIGHT_ACQUISITION = {
         "diagnostics_plans": ("fault_status", "bms", "energy_storage_mode"),
         "diagnostic_blocks": {},
     },
+    REMOTE_POWER_BLOCK_ADDRESS: {
+        "diagnostics_plans": ("fault_status", "bms", "energy_storage_mode"),
+        "diagnostic_blocks": {},
+    },
 }
+REMOTE_POWER_BLOCK_COMMAND_TYPE = "prepare_remote_power_block"
+REMOTE_POWER_BLOCK_CATEGORY = "ac_power_regulation"
 REVIEWED_BUP_MAX_CHARGE_W = 400
 # Reviewed manual Passive schedule envelope for ARI delta-capacitor/LOAD
 # charging experiments. Gdes: + import / - export; Blo: + charge / - discharge;
@@ -1213,11 +1237,56 @@ def _ensure_research_envelope(session: dict[str, Any]) -> dict[str, Any]:
     return envelope
 
 
+REMOTE_POWER_DISPLAY = {
+    "power_control_flags": {
+        "label": "Power-control flags",
+        "unit": "bitmask",
+        "scale": 1,
+        "signed": False,
+        "detail": "bits 0 active enable, 1 reactive enable, 2 reactive mode (0 Q / 1 PF)",
+    },
+    "active_export_limit_raw": {
+        "label": "Active export limit",
+        "unit": "%",
+        "scale": 0.1,
+        "signed": False,
+        "detail": "aggregate output active-power percentage when flag bit0 is set",
+    },
+    "active_import_limit_raw": {
+        "label": "Active import limit",
+        "unit": "%",
+        "scale": 0.1,
+        "signed": False,
+        "detail": "aggregate input active-power percentage when flag bit0 is set",
+    },
+    "reactive_power_setpoint_raw": {
+        "label": "Reactive power target",
+        "unit": "%",
+        "scale": 0.1,
+        "signed": True,
+        "detail": "signed reactive-Q percentage (2021: positive inverter-end leading, negative lagging)",
+    },
+    "power_factor_setpoint_raw": {
+        "label": "Power factor target",
+        "unit": "p.u.",
+        "scale": 0.01,
+        "signed": True,
+        "detail": "signed PF target when flag bit1+bit2 are set (positive leading, negative lagging)",
+    },
+}
+REMOTE_POWER_EVIDENCE_KEYS = {
+    "power_control_flags": "power_control_flags",
+    "active_export_limit_raw": "active_export_limit",
+    "active_import_limit_raw": "active_import_limit",
+    "reactive_power_setpoint_raw": "reactive_power_setpoint",
+    "power_factor_setpoint_raw": "power_factor_setpoint",
+}
 RESEARCH_RESTORATION_TRACKED_KEYS = (
     "energy_storage_mode", "timeout_s", "timeout_action",
     "gdes_w", "blo_w", "bup_w", "allowed_feed_in_w",
     "allowed_grid_import_w", "unbalanced_support",
     "feed_in_limitation_mode", "feed_in_power_limit_w",
+    *REMOTE_POWER_KEYS,
 )
 
 
@@ -1807,6 +1876,133 @@ def _raw_hex(words: Any) -> list[str] | None:
     return [f"0x{int(word) & 0xFFFF:04X}" for word in words]
 
 
+def _remote_power_engineering(field: str, raw):
+    if raw is None:
+        return None
+    spec = REMOTE_POWER_DISPLAY[field]
+    if field == "power_control_flags":
+        return int(raw)
+    value = raw * spec["scale"]
+    return round(float(value), 4)
+
+
+def _remote_power_original(evidence: Mapping[str, Any]) -> dict[str, int | None]:
+    return remote_power_values_from_config(
+        evidence.get("configuration_readback") or {})
+
+
+def _remote_power_observed_at(evidence: Mapping[str, Any],
+                              field: str) -> str | None:
+    config = evidence.get("configuration_readback") or {}
+    record = config.get(REMOTE_POWER_EVIDENCE_KEYS[field])
+    return record.get("observed_at") if isinstance(record, Mapping) else None
+
+
+def _session_original_remote_power(
+        session: Mapping[str, Any] | None) -> dict[str, int] | None:
+    """Return complete captured remote block when present and valid."""
+    if not isinstance(session, Mapping):
+        return None
+    original = session.get("original") or {}
+    values = {field: original.get(field) for field in REMOTE_POWER_KEYS}
+    if not all(isinstance(value, int) and not isinstance(value, bool)
+               for value in values.values()):
+        return None
+    ok, _reason = validate_remote_power_values(values)
+    return values if ok else None
+
+
+def _session_restoration_exact(session: Mapping[str, Any]) -> dict[str, int]:
+    """Exact original restoration binding; remote block only if captured."""
+    original = session.get("original") or {}
+    exact = {
+        key: original.get(key)
+        for key in ("energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS)}
+    remote = _session_original_remote_power(session)
+    if remote is not None:
+        exact.update(remote)
+    return exact
+
+
+def _remote_power_scope_bounds(authorization) -> tuple[dict[str, list[int]], str]:
+    if authorization is not None:
+        scope = authorization.scope_for(
+            REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH)
+        if scope is not None and scope.kind == "remote_power_block":
+            return ({field: list(bounds)
+                     for field, bounds in scope.bounds_dict.items()},
+                    "active_authorization_scope")
+    return ({field: list(bounds)
+             for field, bounds in REMOTE_POWER_MAX_BOUNDS.items()},
+            "reviewed_documentary_bounds")
+
+
+def _public_remote_power_control(evidence: Mapping[str, Any],
+                                 session: Mapping[str, Any] | None,
+                                 authorization,
+                                 proposed_values: Mapping[str, Any] | None = None
+                                 ) -> dict[str, Any]:
+    actual = _remote_power_original(evidence)
+    original = (dict(session.get("original") or {}) if session else
+                dict(actual))
+    current = ((session.get("current_verified") or original)
+               if session else original)
+    proposed = (dict(proposed_values or {}) if proposed_values is not None
+                else dict(original if session else actual))
+    bounds, bounds_source = _remote_power_scope_bounds(authorization)
+    fields = []
+    for field in REMOTE_POWER_KEYS:
+        spec = REMOTE_POWER_DISPLAY[field]
+        fields.append({
+            "key": field,
+            "label": spec["label"],
+            "unit": spec["unit"],
+            "scale": spec["scale"],
+            "signed": spec["signed"],
+            "detail": spec["detail"],
+            "actual_raw": actual.get(field),
+            "actual_value": _remote_power_engineering(field, actual.get(field)),
+            "observed_at": _remote_power_observed_at(evidence, field),
+            "original_raw": original.get(field),
+            "current_verified_raw": current.get(field),
+            "proposed_raw": proposed.get(field),
+            "proposed_value": _remote_power_engineering(field, proposed.get(field)),
+            "bounds_raw": bounds.get(field),
+        })
+    complete = all(isinstance(actual.get(field), int) for field in REMOTE_POWER_KEYS)
+    original_complete = all(isinstance(original.get(field), int)
+                            for field in REMOTE_POWER_KEYS)
+    return {
+        "register_address": REMOTE_POWER_BLOCK_ADDRESS,
+        "register_hex": "0x1105",
+        "width": REMOTE_POWER_BLOCK_WIDTH,
+        "registers": "0x1105-0x1109",
+        "fields": fields,
+        "field_bounds_source": bounds_source,
+        "authorization_bounds": (
+            {field: list(b) for field, b in authorization.scope_for(
+                REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH).bounds_dict.items()}
+            if authorization is not None and authorization.scope_for(
+                REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH) is not None
+            else None),
+        "physical_readback_complete": complete,
+        "original_snapshot_complete": original_complete,
+        "mode_dependency_note": (
+            "Documentation describes 0x1105-0x110B as an independent real-time "
+            "control block gated by 0x1105 flags; first V120005/01.36 commissioning "
+            "is restricted to verified Self-use mode 0 / on-grid state 2."),
+        "flags_contract": (
+            "bit0 active output/input percentage limits; bit1 reactive enable; "
+            "bit2 reactive mode 0=Q target / 1=PF target; higher bits not written"),
+        "write_scope": "one atomic contiguous FC16 0x1105/5 block, exact original restore",
+        "physical_executable": False,
+        "note": (
+            "0x110A/0x110B are read-only/out of scope. The five-word block covers "
+            "enable flags, export/import limits, reactive-Q and PF targets; "
+            "5-word V120005/01.36 acceptance requires supervised commissioning."),
+    }
+
+
 def _public_parameter(runtime, spec, record, proposed, active_session):
     value = _actual_int(record)
     raw_words = record.get("raw_words") if isinstance(record, Mapping) else None
@@ -2147,9 +2343,16 @@ class InteractiveControlManager:
                     "original": original,
                     "original_raw_words": capture["original_raw_words"],
                     "original_observed_at": capture["original_observed_at"],
+                    "original_remote_power": {
+                        field: original.get(field) for field in REMOTE_POWER_KEYS},
+                    "remote_power_snapshot_sha256": capture.get(
+                        "remote_power_snapshot_sha256"),
                     "extended_original": {
                         "allowed_feed_in_w": original.get("allowed_feed_in_w"),
-                        "allowed_grid_import_w": original.get("allowed_grid_import_w")},
+                        "allowed_grid_import_w": original.get("allowed_grid_import_w"),
+                        "remote_power_control": {
+                            field: original.get(field)
+                            for field in REMOTE_POWER_KEYS}},
                     "original_ac_power_regulation": {},
                     "snapshot_complete": True,
                     "snapshot_integrity_sha256": capture["snapshot_integrity_sha256"],
@@ -2301,6 +2504,7 @@ class InteractiveControlManager:
                                    for key in PARAMETER_BY_KEY}
                 for key in AC_PROPOSAL_KEYS:
                     proposed_values[key] = _actual_number(ac_records.get(key))
+                proposed_values.update(_remote_power_original(evidence))
                 session_public = None
                 manual_research = self._manual_research_payload(
                     device, None, live, physical_authorization,
@@ -2346,6 +2550,7 @@ class InteractiveControlManager:
                 COMMAND_REGISTER_ADDRESS: "ac_power_regulation",
                 OPERATING_MODE_REGISTER_ADDRESS: "operating_mode_selection",
                 PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
+                REMOTE_POWER_BLOCK_ADDRESS: "ac_power_regulation",
             }[active_address]
             active_width = active_scope.register_width
             active_scope_public = active_scope.to_public_dict()
@@ -2360,11 +2565,13 @@ class InteractiveControlManager:
                      COMMAND_REGISTER_ADDRESS: "prepare_unbalanced_support_mode",
                      OPERATING_MODE_REGISTER_ADDRESS: "prepare_operating_mode_transition",
                      PASSIVE_SCHEDULE_REGISTER_ADDRESS: "prepare_combined_passive_target",
+                     REMOTE_POWER_BLOCK_ADDRESS: REMOTE_POWER_BLOCK_COMMAND_TYPE,
                  }[scope.register_address],
                  "command_category": {
                      COMMAND_REGISTER_ADDRESS: "ac_power_regulation",
                      OPERATING_MODE_REGISTER_ADDRESS: "operating_mode_selection",
                      PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
+                     REMOTE_POWER_BLOCK_ADDRESS: "ac_power_regulation",
                  }[scope.register_address]}
                 for scope in physical_authorization.command_scopes]
         else:
@@ -2443,6 +2650,8 @@ class InteractiveControlManager:
             "control_forbidden_reason": forbidden["reason"] if forbidden else None,
             "parameters": parameters,
             "ac_power_regulation": ac_power_regulation,
+            "remote_power_control": _public_remote_power_control(
+                evidence, session, physical_authorization, proposed_values),
             "ac_power_regulation_note": (
                 "AC Power Regulation settings from manual V13.2 and protocol "
                 "revisions. ARI and Labor actual readbacks are shown separately. "
@@ -2543,6 +2752,9 @@ class InteractiveControlManager:
         if original.get("unbalanced_support") != current.get(
                 "unbalanced_support"):
             steps += 1
+        if any(original.get(field) != current.get(field)
+               for field in REMOTE_POWER_KEYS):
+            steps += 1
         return steps
 
     def _authorization_can_complete_restoration(
@@ -2556,9 +2768,7 @@ class InteractiveControlManager:
             return False
         now = now or datetime.now(timezone.utc)
         if authorization.purpose == "restore_only":
-            exact = {
-                key: (session.get("original") or {}).get(key)
-                for key in ("energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS)}
+            exact = _session_restoration_exact(session)
             if (authorization.recovery_session_id != session.get("session_id") or
                     authorization.recovery_snapshot_sha256 !=
                     session.get("snapshot_integrity_sha256") or
@@ -2599,9 +2809,7 @@ class InteractiveControlManager:
         if authorization is None:
             return True, "authorization_missing"
         if authorization.purpose == "restore_only":
-            exact = {
-                key: (session.get("original") or {}).get(key)
-                for key in ("energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS)}
+            exact = _session_restoration_exact(session)
             if (authorization.recovery_session_id != session.get("session_id") or
                     authorization.recovery_snapshot_sha256 !=
                     session.get("snapshot_integrity_sha256") or
@@ -2682,6 +2890,12 @@ class InteractiveControlManager:
              "bounds": {field: list(schedule_bounds[field])
                         for field in PASSIVE_SCHEDULE_FIELDS},
              "require_blo_le_bup": True},
+            {"kind": "remote_power_block", "register_hex": "0x1105",
+             "register_address": REMOTE_POWER_BLOCK_ADDRESS,
+             "width": REMOTE_POWER_BLOCK_WIDTH,
+             "fields": list(REMOTE_POWER_KEYS),
+             "field_bounds": {field: list(REMOTE_POWER_MAX_BOUNDS[field])
+                              for field in REMOTE_POWER_KEYS}},
         ]
         try:
             self._load_authorization_template()
@@ -2779,6 +2993,9 @@ class InteractiveControlManager:
                 original_restore = {
                     key: session["original"].get(key)
                     for key in ("energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS)}
+                captured_remote = _session_original_remote_power(session)
+                if captured_remote is not None:
+                    original_restore.update(captured_remote)
                 if (original_restore["energy_storage_mode"] not in (0, 3) or
                         any(isinstance(v, bool) or not isinstance(v, int)
                             for v in original_restore.values())):
@@ -2786,7 +3003,8 @@ class InteractiveControlManager:
                             "error_category": "invalid_restoration_snapshot",
                             "error_message": "Captured original is incomplete",
                             "state": self.state(device_id)}
-                max_commands = RESTORATION_MAX_COMMANDS
+                max_commands = (RESTORATION_MAX_COMMANDS +
+                                (1 if captured_remote is not None else 0))
                 max_session_duration_s = RESTORATION_MAX_SESSION_DURATION_S
                 validity_s = min(validity_s, RESTORATION_MAX_VALIDITY_S)
             try:
@@ -2840,30 +3058,48 @@ class InteractiveControlManager:
                      "bup_min_w": schedule_bounds["bup_w"][0],
                      "bup_max_w": schedule_bounds["bup_w"][1],
                      "require_blo_le_bup": True},
+                    {"kind": "remote_power_block",
+                     "register_address": REMOTE_POWER_BLOCK_ADDRESS,
+                     "width": REMOTE_POWER_BLOCK_WIDTH,
+                     "function_code": COMMAND_FUNCTION_CODE,
+                     "field_bounds": {
+                         field: list(REMOTE_POWER_MAX_BOUNDS[field])
+                         for field in REMOTE_POWER_KEYS}},
                 ],
             }
             if restore_only:
+                restore_scopes = [
+                    {"kind": "operating_mode",
+                     "register_address": OPERATING_MODE_REGISTER_ADDRESS,
+                     "width": 1, "function_code": COMMAND_FUNCTION_CODE,
+                     "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES)},
+                    {"kind": "passive_schedule",
+                     "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                     "width": PASSIVE_SCHEDULE_REGISTER_WIDTH,
+                     "function_code": COMMAND_FUNCTION_CODE,
+                     **{f"{field[:-2]}_{side}_w": original_restore[field]
+                        for field in PASSIVE_SCHEDULE_FIELDS
+                        for side in ("min", "max")},
+                     "require_blo_le_bup": True},
+                ]
+                if captured_remote is not None:
+                    restore_scopes.append({
+                        "kind": "remote_power_block",
+                        "register_address": REMOTE_POWER_BLOCK_ADDRESS,
+                        "width": REMOTE_POWER_BLOCK_WIDTH,
+                        "function_code": COMMAND_FUNCTION_CODE,
+                        "field_bounds": {
+                            field: [captured_remote[field],
+                                    captured_remote[field]]
+                            for field in REMOTE_POWER_KEYS}})
                 authorization.update({
                     "purpose": "restore_only",
                     "recovery_session_id": session["session_id"],
                     "recovery_snapshot_sha256": session["snapshot_integrity_sha256"],
                     "recovery_original": original_restore,
-                    "max_commands": RESTORATION_MAX_COMMANDS,
+                    "max_commands": max_commands,
                     "max_session_duration_s": RESTORATION_MAX_SESSION_DURATION_S,
-                    "allowed_commands": [
-                        {"kind": "operating_mode",
-                         "register_address": OPERATING_MODE_REGISTER_ADDRESS,
-                         "width": 1, "function_code": COMMAND_FUNCTION_CODE,
-                         "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES)},
-                        {"kind": "passive_schedule",
-                         "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
-                         "width": PASSIVE_SCHEDULE_REGISTER_WIDTH,
-                         "function_code": COMMAND_FUNCTION_CODE,
-                         **{f"{field[:-2]}_{side}_w": original_restore[field]
-                            for field in PASSIVE_SCHEDULE_FIELDS
-                            for side in ("min", "max")},
-                         "require_blo_le_bup": True},
-                    ],
+                    "allowed_commands": restore_scopes,
                 })
             temp_path = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
             try:
@@ -3030,9 +3266,7 @@ class InteractiveControlManager:
                     session_remaining = max(0.0, round(
                         session_limit - (now - started).total_seconds(), 3))
             if restoration_only:
-                exact = {
-                    key: ((session or {}).get("original") or {}).get(key)
-                    for key in ("energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS)}
+                exact = _session_restoration_exact(session)
                 bound = bool(
                     session is not None and
                     authorization.recovery_session_id == session.get("session_id") and
@@ -3226,6 +3460,9 @@ class InteractiveControlManager:
             "original_ac_power_regulation": dict(session.get("original_ac_power_regulation") or {}),
             "ac_power_regulation_snapshot_sha256": session.get(
                 "ac_power_regulation_snapshot_sha256"),
+            "original_remote_power": dict(session.get("original_remote_power") or {}),
+            "remote_power_snapshot_sha256": session.get(
+                "remote_power_snapshot_sha256"),
             "snapshot_complete": bool(session.get("snapshot_complete")),
             "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
             "physical_snapshot": session.get("physical_snapshot"),
@@ -3301,6 +3538,23 @@ class InteractiveControlManager:
                 record = ac_records.get(key)
                 original_observed[key] = (record.get("observed_at")
                                           if isinstance(record, Mapping) else None)
+            remote_original = _remote_power_original(evidence)
+            for field in REMOTE_POWER_KEYS:
+                original[field] = remote_original.get(field)
+                raw_value = remote_original.get(field)
+                if raw_value is not None:
+                    if field in ("reactive_power_setpoint_raw",
+                                 "power_factor_setpoint_raw"):
+                        word = raw_value & 0xFFFF
+                    else:
+                        word = raw_value
+                    original_raw[field] = [word]
+                else:
+                    original_raw[field] = None
+                original_observed[field] = _remote_power_observed_at(
+                    evidence, field)
+            original_remote = {field: original.get(field)
+                               for field in REMOTE_POWER_KEYS}
             original_ac = {key: original.get(key) for key in AC_PROPOSAL_KEYS}
             ac_snapshot_payload = {
                 "values": original_ac,
@@ -3310,10 +3564,20 @@ class InteractiveControlManager:
             ac_snapshot_sha256 = hashlib.sha256(
                 json.dumps(ac_snapshot_payload, sort_keys=True, separators=(",", ":"))
                 .encode("utf-8")).hexdigest()
+            remote_snapshot_sha256 = hashlib.sha256(
+                json.dumps({
+                    "values": original_remote,
+                    "raw_words": {field: original_raw.get(field)
+                                  for field in REMOTE_POWER_KEYS},
+                    "observed_at": {field: original_observed.get(field)
+                                    for field in REMOTE_POWER_KEYS},
+                }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
             extended_original = {
                 "allowed_feed_in_w": original.get("allowed_feed_in_w"),
                 "allowed_grid_import_w": original.get("allowed_grid_import_w"),
                 "ac_power_regulation": original_ac,
+                "remote_power_control": original_remote,
             }
             base_keys = ("energy_storage_mode", "timeout_s", "timeout_action",
                          "gdes_w", "blo_w", "bup_w")
@@ -3411,6 +3675,24 @@ class InteractiveControlManager:
                             "order_physically_unverified": True,
                         })
                     restoration_plan["ac_power_regulation_restoration"] = ac_restore
+                    if all(isinstance(original.get(field), int)
+                           for field in REMOTE_POWER_KEYS):
+                        remote_words = encode_remote_power_block(original_remote)
+                        restoration_plan["remote_power_block_restoration"] = {
+                            "register_address": REMOTE_POWER_BLOCK_ADDRESS,
+                            "register_width": REMOTE_POWER_BLOCK_WIDTH,
+                            "register_hex": "0x1105",
+                            "raw_encoded_words": remote_words,
+                            "decoded": dict(original_remote),
+                            "snapshot_sha256": remote_snapshot_sha256,
+                            "restore_order": 0,
+                            "note": ("Restore exact original 0x1105/5 block "
+                                     "first to disable remote control, then "
+                                     "restore Passive schedule/mode if changed."),
+                            "executable": False,
+                            "physical_transmission": False,
+                            "supervised_recovery_required": True,
+                        }
                     restoration_plan["order_physically_unverified"] = True
                 except (PhysicalCommissioningError, ValueError) as exc:
                     snapshot_complete = False
@@ -3478,6 +3760,8 @@ class InteractiveControlManager:
                 "original_observed_at": original_observed,
                 "original_ac_power_regulation": original_ac,
                 "ac_power_regulation_snapshot_sha256": ac_snapshot_sha256,
+                "original_remote_power": original_remote,
+                "remote_power_snapshot_sha256": remote_snapshot_sha256,
                 "extended_original": extended_original,
                 "snapshot_complete": snapshot_complete,
                 "snapshot_error": snapshot_error,
@@ -3488,6 +3772,7 @@ class InteractiveControlManager:
                     **{key: (original.get(key) if original.get(key) is not None else 0)
                        for key in PARAMETER_BY_KEY},
                     **{key: original.get(key) for key in AC_PROPOSAL_KEYS},
+                    **{key: original.get(key) for key in REMOTE_POWER_KEYS},
                 },
                 "baseline": {
                     "captured_at": live["timestamp"],
@@ -3528,6 +3813,8 @@ class InteractiveControlManager:
                     "original_values": dict(original),
                     "original_raw_words": dict(original_raw),
                     "original_observed_at": dict(original_observed),
+                    "original_remote_power": dict(original_remote),
+                    "remote_power_snapshot_sha256": remote_snapshot_sha256,
                     "current_verified_values": dict(original),
                     "current_verified_at": started_at,
                     "snapshot_integrity_sha256": session["snapshot_integrity_sha256"],
@@ -3587,12 +3874,22 @@ class InteractiveControlManager:
             errors = []
             for key, raw_value in values.items():
                 spec = PARAMETER_BY_KEY.get(key)
-                ac_spec = AC_REGULATION_BY_KEY.get(key) if spec is None else None
-                if spec is None and ac_spec is None:
+                remote_key = key in REMOTE_POWER_KEYS
+                ac_spec = (None if remote_key else
+                           AC_REGULATION_BY_KEY.get(key) if spec is None else None)
+                if spec is None and ac_spec is None and not remote_key:
                     errors.append(f"unknown parameter {key!r}")
                     continue
                 if isinstance(raw_value, bool) or not isinstance(raw_value, int):
                     errors.append(f"{key} must be an integer")
+                    continue
+                if remote_key:
+                    if original_snapshot.get(key) is None:
+                        errors.append(
+                            f"{key} has no verified original remote-power readback; "
+                            "cannot prepare a proposal or restoration value")
+                        continue
+                    proposed[key] = raw_value
                     continue
                 if ac_spec is not None:
                     if not ac_spec["proposal_editable"]:
@@ -3639,6 +3936,13 @@ class InteractiveControlManager:
                 proposed[key] = raw_value
             if proposed.get("blo_w", 0) > proposed.get("bup_w", 0):
                 errors.append("Blo must be <= Bup")
+            if any(key in REMOTE_POWER_KEYS for key in values):
+                remote_values = {field: proposed.get(field)
+                                 for field in REMOTE_POWER_KEYS}
+                ok, reason = validate_remote_power_values(remote_values)
+                if not ok:
+                    errors.append(
+                        f"0x1105/5 remote power block proposal invalid: {reason}")
             if errors:
                 return {"request_status": "failure",
                         "error_category": "proposal_validation_failed",
@@ -3668,7 +3972,8 @@ class InteractiveControlManager:
         proposed = session["proposed"]
         commands = []
         firmware = getattr(device, "firmware", None) or ARI_FIRMWARE
-        editable_keys = tuple(PARAMETER_BY_KEY) + tuple(AC_PROPOSAL_KEYS)
+        editable_keys = (tuple(PARAMETER_BY_KEY) + tuple(AC_PROPOSAL_KEYS)
+                         + tuple(REMOTE_POWER_KEYS))
         changes = {key: {"original": current_verified.get(key),
                          "proposed": proposed.get(key),
                          "captured_original": original.get(key)}
@@ -3892,10 +4197,47 @@ class InteractiveControlManager:
             }
             add_plan(command, width_candidate="single_register_fc16",
                      command_category="ac_power_regulation")
+        remote_changed = any(
+            proposed.get(field) != current_verified.get(field)
+            for field in REMOTE_POWER_KEYS)
+        if remote_changed:
+            remote_current = {field: current_verified.get(field)
+                              for field in REMOTE_POWER_KEYS}
+            remote_proposed = {field: proposed.get(field)
+                               for field in REMOTE_POWER_KEYS}
+            try:
+                words = encode_remote_power_block(remote_proposed)
+                plan = build_remote_power_block_plan(
+                    device.id, firmware, proposed=remote_proposed,
+                    current=remote_current)
+            except PhysicalCommandError as exc:
+                commands.append({
+                    "command_id": str(uuid.uuid4()),
+                    "command_type": REMOTE_POWER_BLOCK_COMMAND_TYPE,
+                    "command_category": "ac_power_regulation",
+                    "category": "ac_power_regulation",
+                    "device_id": device.id, "firmware": firmware,
+                    "register_address": REMOTE_POWER_BLOCK_ADDRESS,
+                    "register_width": REMOTE_POWER_BLOCK_WIDTH,
+                    "prepared_only": True, "physical_transmission": False,
+                    "executable": False,
+                    "firmware_write_applicability": "unverified for V120005/01.36",
+                    "width_candidate": "five_word_remote_power_block_fc16",
+                    "status": "invalid_remote_power_block",
+                    "restrictions": [str(exc)],
+                })
+            else:
+                add_plan(
+                    plan,
+                    width_candidate="five_word_remote_power_block_fc16",
+                    command_category="ac_power_regulation",
+                    extra_restrictions=["exact_five_word_remote_power_scope"])
         only_unbalanced = set(changes) == {"unbalanced_support"}
         only_mode = set(changes) == {"energy_storage_mode"}
         only_schedule = (bool(changes) and
                          set(changes).issubset(set(PASSIVE_SCHEDULE_FIELDS)))
+        only_remote_power = bool(changes) and set(changes).issubset(
+            set(REMOTE_POWER_KEYS))
         exact_unbalanced = bool(
             physical_authorization is not None and only_unbalanced and
             physical_authorization.has_scope(
@@ -3938,12 +4280,48 @@ class InteractiveControlManager:
             schedule_scope is not None and schedule_scope.kind == "passive_schedule" and
             schedule_bounds_ok and len(schedule_commands) == 1 and
             schedule_commands[0].get("function_code") == COMMAND_FUNCTION_CODE)
-        physical_executable = bool(exact_unbalanced or exact_mode or exact_schedule)
+        remote_scope = (physical_authorization.scope_for(
+            REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH)
+            if physical_authorization is not None else None)
+        remote_commands = [
+            item for item in commands
+            if item.get("command_type") == REMOTE_POWER_BLOCK_COMMAND_TYPE
+            and item.get("register_address") == REMOTE_POWER_BLOCK_ADDRESS
+            and item.get("register_width") == REMOTE_POWER_BLOCK_WIDTH]
+        proposed_remote = {field: proposed.get(field)
+                           for field in REMOTE_POWER_KEYS}
+        remote_bounds_ok = False
+        remote_bounds_reason = None
+        if remote_scope is not None and remote_scope.kind == "remote_power_block":
+            remote_bounds_ok, remote_bounds_reason = \
+                remote_scope.validate_remote_power_values(proposed_remote)
+        exact_remote_power = bool(
+            physical_authorization is not None and only_remote_power and
+            remote_scope is not None and remote_scope.kind == "remote_power_block" and
+            remote_bounds_ok and len(remote_commands) == 1 and
+            remote_commands[0].get("function_code") == COMMAND_FUNCTION_CODE)
+        physical_executable = bool(
+            exact_unbalanced or exact_mode or exact_schedule or
+            exact_remote_power)
         non_executable_reasons = []
         if not physical_executable:
             if physical_authorization is None:
                 non_executable_reasons.append(
                     "No active short-lived physical authorization file is present or valid.")
+            elif only_remote_power:
+                if remote_scope is None or remote_scope.kind != "remote_power_block":
+                    non_executable_reasons.append(
+                        "Active authorization lacks the exact 0x1105/5 remote power block scope.")
+                elif not remote_bounds_ok:
+                    non_executable_reasons.append(
+                        "Proposed 0x1105/5 values are outside the active authorization "
+                        f"bounds ({remote_bounds_reason}).")
+                elif len(remote_commands) != 1:
+                    non_executable_reasons.append(
+                        "Proposal did not resolve to one exact five-word 0x1105/5 command.")
+                else:
+                    non_executable_reasons.append(
+                        "Remote power block command is not in the exact reviewed scope.")
             elif only_schedule:
                 if schedule_scope is None or schedule_scope.kind != "passive_schedule":
                     non_executable_reasons.append(
@@ -3998,6 +4376,30 @@ class InteractiveControlManager:
                     "stored Passive schedule/timeout/fallback/restoration and BMS/fault "
                     "preflight, fresh pre-write 0x1110 readback and immediate readback "
                     "verification are required; 0x1038 acceptance is not a prerequisite.")
+            elif exact_remote_power:
+                target_command["firmware_write_applicability"] = (
+                    "reviewed contiguous five-word 0x1105/5 block selected for "
+                    "supervised V120005/01.36 commissioning; exact 5-word acceptance "
+                    "is confirmed only by the supervised command/readback")
+                target_command["write_width_verified"] = False
+                target_command["restrictions"] = [
+                    code for code in target_command.get("restrictions", [])
+                    if code not in (
+                        "feed_in_limitation_mode_semantics_conflict",
+                        "feed_in_power_limit_type_range_conflict",
+                        "unbalanced_support_effectiveness_unverified",
+                        "pcc_purchase_control_capability_mask_unsupported",
+                        "pcc_power_bias_read_only_calibration",
+                        "peak_shaving_parameters_unverified",
+                        "mode_peak_shaving_behavior_unverified",
+                    )
+                ]
+                target_command["command_specific_note"] = (
+                    "Exact authorized physical command candidate: FC16 0x1105/5 "
+                    "flags/export/import/reactive-Q/PF block; Self-use/on-grid "
+                    "preflight, fresh 0x1105/5 readback and immediate readback "
+                    "verification required; 0x110A/0x110B excluded; restore exact "
+                    "original five-word block first.")
             else:
                 target_command["firmware_write_applicability"] = (
                     "reviewed six-word 0x1187/6 selected for V120005/01.36")
@@ -4057,12 +4459,13 @@ class InteractiveControlManager:
             "no_automatic_retry": True,
             "note": ("Review only. There is no unrestricted write interface and no "
                      "physical command is transmitted by review. Only the exact "
-                     "authorized 0x1038/1 FC16 {0,1}, 0x1110/1 FC16 {0,3} or "
-                     "six-word 0x1187/6 FC16 Gdes/Blo/Bup block can be executable; "
-                     "the ten-word 0x1187/10 extension and grouped AC-regulation "
-                     "writes remain prepared-only/refused. Apply one reviewed command "
-                     "at a time (scheduling block, then mode); restoration preserves "
-                     "the captured original scheduling block and operating mode."),
+                     "authorized 0x1038/1 FC16 {0,1}, 0x1110/1 FC16 {0,3}, "
+                     "six-word 0x1187/6 FC16 Gdes/Blo/Bup block or contiguous "
+                     "five-word 0x1105/5 remote-power block can be executable; "
+                     "the ten-word 0x1187/10 extension, 0x110A/0x110B and other "
+                     "AC-regulation writes remain prepared-only/refused. Apply one "
+                     "reviewed command at a time; restoration preserves captured "
+                     "original words and ordering."),
         }
         return review
 
@@ -4452,6 +4855,13 @@ class InteractiveControlManager:
                                else original_value),
                 proposed_value=proposed_value, changes=changes, action=action,
                 current_mode=current_mode, original_value=original_value)
+        elif register == REMOTE_POWER_BLOCK_ADDRESS:
+            preflight = evaluate_remote_power_block_preflight(
+                frame=frame, evidence=evidence, device_id=device.id,
+                firmware=getattr(device, "firmware", "") or "",
+                authorization=authorization, original_value=original_value,
+                proposed_value=proposed_value, changes=changes,
+                current_value=current_value, action=action)
         else:
             preflight = evaluate_unbalanced_support_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
@@ -4474,8 +4884,11 @@ class InteractiveControlManager:
     @staticmethod
     def _format_value(value):
         if isinstance(value, Mapping):
+            fields = (PASSIVE_SCHEDULE_FIELDS
+                      if any(key in value for key in PASSIVE_SCHEDULE_FIELDS)
+                      else REMOTE_POWER_KEYS)
             return ",".join(f"{key}={value.get(key)}"
-                            for key in PASSIVE_SCHEDULE_FIELDS if key in value)
+                            for key in fields if key in value)
         return str(value)
 
     def _execute_physical_command(
@@ -4532,15 +4945,19 @@ class InteractiveControlManager:
         register_hex = policy["hex"]
         width = policy["width"]
         is_schedule = register == PASSIVE_SCHEDULE_REGISTER_ADDRESS
+        is_remote_power = register == REMOTE_POWER_BLOCK_ADDRESS
+        is_block = is_schedule or is_remote_power
         command_type = {
             COMMAND_REGISTER_ADDRESS: "prepare_unbalanced_support_mode",
             OPERATING_MODE_REGISTER_ADDRESS: "prepare_operating_mode_transition",
             PASSIVE_SCHEDULE_REGISTER_ADDRESS: "prepare_combined_passive_target",
+            REMOTE_POWER_BLOCK_ADDRESS: REMOTE_POWER_BLOCK_COMMAND_TYPE,
         }[register]
         apply_category = {
             COMMAND_REGISTER_ADDRESS: "ac_power_regulation",
             OPERATING_MODE_REGISTER_ADDRESS: "operating_mode_selection",
             PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
+            REMOTE_POWER_BLOCK_ADDRESS: "ac_power_regulation",
         }[register]
         outcome_category = apply_category if action == "apply" else "configuration_restoration"
         if timing is not None:
@@ -4554,14 +4971,16 @@ class InteractiveControlManager:
             current_verified = dict(
                 session.get("current_verified") or session["original"])
             original_snapshot = dict(session["original"])
-        if is_schedule:
+        block_fields = (PASSIVE_SCHEDULE_FIELDS if is_schedule else
+                        REMOTE_POWER_KEYS if is_remote_power else ())
+        if is_block:
             current_value = {field: current_verified.get(field)
-                             for field in PASSIVE_SCHEDULE_FIELDS}
+                             for field in block_fields}
             proposed_value = {field: (proposed_value or {}).get(field)
                               if isinstance(proposed_value, Mapping) else None
-                              for field in PASSIVE_SCHEDULE_FIELDS}
+                              for field in block_fields}
             original_value = {field: original_snapshot.get(field)
-                              for field in PASSIVE_SCHEDULE_FIELDS}
+                              for field in block_fields}
         else:
             original_value = original_snapshot.get(parameter)
             current_value = current_verified.get(parameter)
@@ -4569,9 +4988,23 @@ class InteractiveControlManager:
             plan = build_physical_command_plan(
                 device.id, getattr(device, "firmware", ""),
                 value=proposed_value, original_value=(
-                    current_value if is_schedule else original_value),
+                    current_value if is_block else original_value),
                 register_address=register)
         except PhysicalCommandError as exc:
+            fallback_words = []
+            if is_schedule and isinstance(proposed_value, Mapping):
+                try:
+                    fallback_words = encode_passive_setpoints(
+                        proposed_value.get("gdes_w"),
+                        proposed_value.get("blo_w"),
+                        proposed_value.get("bup_w"))
+                except Exception:
+                    fallback_words = []
+            elif is_remote_power and isinstance(proposed_value, Mapping):
+                try:
+                    fallback_words = encode_remote_power_block(proposed_value)
+                except Exception:
+                    fallback_words = []
             plan = {
                 "command_id": str(uuid.uuid4()),
                 "command_type": command_type,
@@ -4580,16 +5013,14 @@ class InteractiveControlManager:
                 "register_address": register,
                 "register_width": width,
                 "function_code": COMMAND_FUNCTION_CODE,
-                "raw_encoded_words": (
-                    [proposed_value] if not is_schedule else []),
+                "raw_encoded_words": ([proposed_value] if not is_block
+                                      else fallback_words),
                 "proposed_value": (
-                    {field: proposed_value.get(field)
-                     for field in PASSIVE_SCHEDULE_FIELDS}
-                    if is_schedule else {parameter: proposed_value}),
+                    {field: proposed_value.get(field) for field in block_fields}
+                    if is_block else {parameter: proposed_value}),
                 "original_value": (
-                    {field: current_value.get(field)
-                     for field in PASSIVE_SCHEDULE_FIELDS}
-                    if is_schedule else {parameter: original_value}),
+                    {field: current_value.get(field) for field in block_fields}
+                    if is_block else {parameter: original_value}),
                 "prepared_only": True,
                 "executable": False,
                 "physical_transmission": False,
@@ -4673,18 +5104,22 @@ class InteractiveControlManager:
                     authorization.recovery_session_id != session.get("session_id") or
                     authorization.recovery_snapshot_sha256 !=
                     session.get("snapshot_integrity_sha256") or
-                    authorization.recovery_original != {
-                        key: session["original"].get(key)
-                        for key in ("energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS)}):
+                    authorization.recovery_original != _session_restoration_exact(
+                        session)):
                 return refused(
                     "REFUSED_AUTHORIZATION_INVALID", "physical_authorization_rejected",
                     "Restoration-only authorization cannot execute experimental changes",
                     blockers=[{"code": "restoration_only_scope_mismatch",
                                "detail": "Immutable session/original mismatch"}])
-            expected = (authorization.recovery_original["energy_storage_mode"]
-                        if register == OPERATING_MODE_REGISTER_ADDRESS else
-                        {field: authorization.recovery_original[field]
-                         for field in PASSIVE_SCHEDULE_FIELDS})
+            if register == OPERATING_MODE_REGISTER_ADDRESS:
+                expected = authorization.recovery_original["energy_storage_mode"]
+            elif is_remote_power:
+                expected = {
+                    field: authorization.recovery_original.get(field)
+                    for field in REMOTE_POWER_KEYS}
+            else:
+                expected = {field: authorization.recovery_original[field]
+                            for field in PASSIVE_SCHEDULE_FIELDS}
             if proposed_value != expected:
                 return refused(
                     "REFUSED_AUTHORIZATION_INVALID", "physical_authorization_rejected",
@@ -4692,9 +5127,13 @@ class InteractiveControlManager:
                     blockers=[{"code": "restoration_only_value_mismatch",
                                "detail": "Proposed value differs from captured original"}])
         scope = (authorization.scope_for(register, width)
-                 if is_schedule else None)
+                 if is_block else None)
         if is_schedule:
             scope_ok = bool(scope is not None and scope.kind == "passive_schedule")
+        elif is_remote_power:
+            scope_ok = bool(
+                scope is not None and scope.kind == "remote_power_block" and
+                scope.validate_remote_power_values(proposed_value)[0])
         else:
             scope_ok = authorization.has_scope(register, width, allowed_values)
         if not scope_ok:
@@ -4732,7 +5171,7 @@ class InteractiveControlManager:
                              MAX_SESSION_DURATION_S)
         if action == "apply":
             projected = dict(current_verified)
-            if is_schedule:
+            if is_block:
                 projected.update(proposed_value)
             elif register == OPERATING_MODE_REGISTER_ADDRESS:
                 projected["energy_storage_mode"] = proposed_value
@@ -4743,6 +5182,9 @@ class InteractiveControlManager:
                            original_snapshot.get("energy_storage_mode"))
             reserve += int(projected.get("unbalanced_support") !=
                            original_snapshot.get("unbalanced_support"))
+            reserve += int(any(
+                projected.get(field) != original_snapshot.get(field)
+                for field in REMOTE_POWER_KEYS))
             if count + 1 + reserve > limit_commands:
                 return refused(
                     "REFUSED_RESTORATION_BUDGET_RESERVED",
@@ -4800,6 +5242,8 @@ class InteractiveControlManager:
             preflight_plans = tuple(
                 name for name in preflight_plans
                 if name not in ("battery_limits", "battery_configured_limits"))
+        if is_remote_power:
+            preflight_plans = tuple(preflight_plans)
         preflight_blocks = dict(preflight_spec.get("diagnostic_blocks") or {})
         initial_evidence_source = None
         while True:
@@ -4991,10 +5435,19 @@ class InteractiveControlManager:
                 current_block = decode_passive_setpoints(current_words)
             except ValueError:
                 valid_words = False
+        elif valid_words and is_remote_power:
+            try:
+                current_block = decode_remote_power_block(current_words)
+                current_block_ok, _reason = validate_remote_power_values(
+                    current_block)
+                if not current_block_ok:
+                    valid_words = False
+            except (PhysicalCommandError, ValueError):
+                valid_words = False
         elif valid_words:
             current_scalar = current_words[0]
         if not valid_words or (
-                not is_schedule and current_scalar not in allowed_values):
+                not is_block and current_scalar not in allowed_values):
             release_gate()
             return refused(
                 "REFUSED_PREWRITE_READBACK_FAILED",
@@ -5006,9 +5459,9 @@ class InteractiveControlManager:
         prewrite_info = (
             {"raw_words": list(current_words), "decoded": current_block,
              "value": current_block}
-            if is_schedule else
+            if is_block else
             {"raw_words": list(current_words), "value": current_scalar})
-        if not is_schedule:
+        if not is_block:
             if action == "apply" and current_scalar != current_value:
                 release_gate()
                 return refused(
@@ -5057,15 +5510,16 @@ class InteractiveControlManager:
                     extra={"pre_write_readback": prewrite_info,
                            "recovery_wait": recovery_wait_info})
         else:
+            block_label = "remote power" if is_remote_power else "schedule"
             if action == "apply" and current_block != current_value:
                 release_gate()
                 return refused(
                     "REFUSED_PREWRITE_READBACK_MISMATCH",
                     "prewrite_readback_mismatch",
                     f"Pre-write {register_hex} readback {current_block} != current "
-                    f"verified schedule {current_value}",
+                    f"verified {block_label} {current_value}",
                     blockers=[{"code": "prewrite_readback_mismatch",
-                               "detail": "Device schedule block changed since current verified state"}],
+                               "detail": f"Device {block_label} block changed since current verified state"}],
                     preflight=preflight,
                     extra={"pre_write_readback": prewrite_info,
                            "recovery_wait": recovery_wait_info})
@@ -5089,8 +5543,8 @@ class InteractiveControlManager:
                         "electrical_after": electrical_before,
                         "recovery_wait": recovery_wait_info,
                         "message": (f"Fresh readback already equals captured original "
-                                    f"schedule {proposed_value}; no restoration write "
-                                    "was needed or transmitted."),
+                                    f"{block_label} {proposed_value}; no restoration "
+                                    "write was needed or transmitted."),
                         "no_automatic_retry": True,
                     }
                 if current_block != current_value:
@@ -5099,16 +5553,20 @@ class InteractiveControlManager:
                         "REFUSED_PREWRITE_READBACK_MISMATCH",
                         "prewrite_readback_mismatch",
                         f"Pre-write {register_hex} readback {current_block} != current "
-                        f"verified schedule {current_value}",
+                        f"verified {block_label} {current_value}",
                         blockers=[{"code": "prewrite_readback_mismatch",
-                                   "detail": "Device schedule block changed since current verified state"}],
+                                   "detail": f"Device {block_label} block changed since current verified state"}],
                         preflight=preflight,
                         extra={"pre_write_readback": prewrite_info,
                                "recovery_wait": recovery_wait_info})
 
-        desired_words = (encode_passive_setpoints(
-            proposed_value["gdes_w"], proposed_value["blo_w"],
-            proposed_value["bup_w"]) if is_schedule else [proposed_value])
+        desired_words = (
+            encode_passive_setpoints(
+                proposed_value["gdes_w"], proposed_value["blo_w"],
+                proposed_value["bup_w"])
+            if is_schedule else
+            encode_remote_power_block(proposed_value)
+            if is_remote_power else [proposed_value])
         nonce = str(uuid.uuid4())
         request_id = str(uuid.uuid4())
         attempt_before = self._electrical_snapshot(
@@ -5125,7 +5583,7 @@ class InteractiveControlManager:
             "acquisition_gate": gate_note,
             "recovery_wait": recovery_wait_info,
             "summary": (f"Physical {action} prepared for {register_hex}: "
-                        f"{self._format_value(current_block if is_schedule else current_scalar)}"
+                        f"{self._format_value(current_block if is_block else current_scalar)}"
                         f" -> {self._format_value(proposed_value)}"),
             "display_label": "Physical write prepared",
             "physical_transmission": False,
@@ -5142,9 +5600,9 @@ class InteractiveControlManager:
                     envelope = client.write_words(
                         desired_words, register_address=register,
                         register_width=width, nonce=nonce, request_id=request_id)
-                elif is_schedule:
+                elif is_block:
                     raise PhysicalCommandError(
-                        "Physical client does not support six-word schedule writes")
+                        "Physical client does not support exact block writes")
                 else:
                     envelope = client.write(proposed_value, nonce=nonce,
                                             request_id=request_id)
@@ -5248,6 +5706,15 @@ class InteractiveControlManager:
             readback_match = bool(envelope.get("readback_match")) and \
                 readback_words == desired_words and readback_decoded == proposed_value
             readback_value = readback_decoded
+        elif is_remote_power:
+            try:
+                readback_decoded = (decode_remote_power_block(readback_words)
+                                    if readback_valid else None)
+            except PhysicalCommandError:
+                readback_decoded = None
+            readback_match = bool(envelope.get("readback_match")) and \
+                readback_words == desired_words and readback_decoded == proposed_value
+            readback_value = readback_decoded
         else:
             readback_scalar = (readback_words[0]
                                if readback_valid and len(readback_words) == 1
@@ -5282,7 +5749,7 @@ class InteractiveControlManager:
             "source": "gateway_immediate_fc03_readback_after_fc16",
             "physical_transmission": True,
         }
-        if is_schedule:
+        if is_block:
             readback["decoded"] = readback_value
             readback["register_width"] = width
         self._record_physical_command_audit(
@@ -5326,8 +5793,8 @@ class InteractiveControlManager:
 
         # Update current verified state only after readback matches.
         updated_verified = dict(current_verified)
-        if is_schedule:
-            for field in PASSIVE_SCHEDULE_FIELDS:
+        if is_block:
+            for field in block_fields:
                 updated_verified[field] = proposed_value[field]
         else:
             updated_verified[parameter] = proposed_value
@@ -5362,7 +5829,7 @@ class InteractiveControlManager:
             "authorization": authorization.to_public_dict(),
             "current_verified_values": dict(updated_verified),
             "message": (f"FC16 write {register_hex} "
-                        f"{self._format_value(current_block if is_schedule else current_scalar)}"
+                        f"{self._format_value(current_block if is_block else current_scalar)}"
                         f" -> {self._format_value(proposed_value)} "
                         "acknowledged and immediate readback verified."),
             "no_automatic_retry": True,
@@ -5380,6 +5847,20 @@ class InteractiveControlManager:
                     label_parts.append(
                         f"{title} {parameter_changes[field]['from']} → "
                         f"{parameter_changes[field]['to']} W")
+            change_text = ", ".join(label_parts)
+        elif is_remote_power:
+            parameter_changes = {
+                field: {"from": (current_block or {}).get(field),
+                        "to": proposed_value[field]}
+                for field in REMOTE_POWER_KEYS
+                if (current_block or {}).get(field) != proposed_value[field]}
+            label_parts = []
+            for field in REMOTE_POWER_KEYS:
+                if field in parameter_changes:
+                    label_parts.append(
+                        f"{REMOTE_POWER_DISPLAY[field]['label']} "
+                        f"{parameter_changes[field]['from']} → "
+                        f"{proposed_value[field]} raw")
             change_text = ", ".join(label_parts)
         else:
             parameter_changes = {
@@ -5567,6 +6048,11 @@ class InteractiveControlManager:
                             COMMAND_ALLOWED_VALUES) and \
                             "unbalanced_support" in changed_keys:
                         register = COMMAND_REGISTER_ADDRESS
+                    elif authorization.scope_for(
+                            REMOTE_POWER_BLOCK_ADDRESS,
+                            REMOTE_POWER_BLOCK_WIDTH) is not None and \
+                            changed_keys & set(REMOTE_POWER_KEYS):
+                        register = REMOTE_POWER_BLOCK_ADDRESS
                     elif len(authorization.command_scopes) == 1:
                         register = authorization.command_scopes[0].register_address
                     else:
@@ -5575,6 +6061,10 @@ class InteractiveControlManager:
                         proposed_payload = {
                             field: proposed_snapshot.get(field)
                             for field in PASSIVE_SCHEDULE_FIELDS}
+                    elif register == REMOTE_POWER_BLOCK_ADDRESS:
+                        proposed_payload = {
+                            field: proposed_snapshot.get(field)
+                            for field in REMOTE_POWER_KEYS}
                     elif register == OPERATING_MODE_REGISTER_ADDRESS:
                         proposed_payload = proposed_snapshot.get(
                             "energy_storage_mode")
@@ -5878,6 +6368,33 @@ class InteractiveControlManager:
                         "proposed_value": original_unbalanced,
                         "current_value": current_verified.get("unbalanced_support"),
                     })
+                remote_changed = any(
+                    current_verified.get(field) != original.get(field)
+                    for field in REMOTE_POWER_KEYS)
+                if remote_changed:
+                    remote_scope = authorization.scope_for(
+                        REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH)
+                    original_remote = {
+                        field: original.get(field) for field in REMOTE_POWER_KEYS}
+                    if remote_scope is None or \
+                            remote_scope.kind != "remote_power_block":
+                        missing_scopes.append("0x1105/5 remote power block scope")
+                    else:
+                        ok, reason = remote_scope.validate_remote_power_values(
+                            original_remote)
+                        if not ok:
+                            invalid_original.append(
+                                f"captured original remote power block outside authorized bounds: {reason}")
+                    steps_plan.insert(0, {
+                        "kind": "remote_power_block",
+                        "register_address": REMOTE_POWER_BLOCK_ADDRESS,
+                        "register_width": REMOTE_POWER_BLOCK_WIDTH,
+                        "parameter": "remote_power_block",
+                        "proposed_value": original_remote,
+                        "current_value": {
+                            field: current_verified.get(field)
+                            for field in REMOTE_POWER_KEYS},
+                    })
 
                 if not steps_plan:
                     outcome = {
@@ -5963,6 +6480,13 @@ class InteractiveControlManager:
                                            "proposed": proposed_value.get(field)}
                                    for field in PASSIVE_SCHEDULE_FIELDS
                                    if current_value.get(field) != proposed_value.get(field)}
+                    elif step["kind"] == "remote_power_block":
+                        proposed_value = dict(step["proposed_value"])
+                        current_value = dict(step["current_value"])
+                        changes = {field: {"original": current_value.get(field),
+                                           "proposed": proposed_value.get(field)}
+                                   for field in REMOTE_POWER_KEYS
+                                   if current_value.get(field) != proposed_value.get(field)}
                     else:
                         proposed_value = step["proposed_value"]
                         current_value = step["current_value"]
@@ -6047,6 +6571,9 @@ class InteractiveControlManager:
                         if step["kind"] == "passive_schedule":
                             for field in PASSIVE_SCHEDULE_FIELDS:
                                 updated[field] = step["proposed_value"][field]
+                        elif step["kind"] == "remote_power_block":
+                            for field in REMOTE_POWER_KEYS:
+                                updated[field] = step["proposed_value"][field]
                         else:
                             updated[step["parameter"]] = step["proposed_value"]
                         session["current_verified"] = updated
@@ -6086,7 +6613,7 @@ class InteractiveControlManager:
                     "ALREADY_ORIGINAL_NO_WRITE")
                 outcome["message"] = (
                     f"Ordered restoration sequence verified ({len(step_outcomes)} step(s)): "
-                    "original scheduling block and operating mode restored with exact "
+                    "exact original remote-power/scheduling/mode words restored with "
                     "readback verification.")
                 with self._lock:
                     session["last_restore"] = outcome
@@ -6520,6 +7047,33 @@ class InteractiveControlManager:
                 observed[name] = {
                     "value": value, "observed_at": record["observed_at"],
                     "raw_words": record.get("raw_words")}
+            remote_expected = _session_original_remote_power(session)
+            if remote_expected is not None:
+                config = evidence.get("configuration_readback") or {}
+                for name in REMOTE_POWER_KEYS:
+                    record = config.get(REMOTE_POWER_EVIDENCE_KEYS[name])
+                    observed_at = (record.get("observed_at")
+                                   if isinstance(record, Mapping) else None)
+                    parsed_at = parse_timestamp(observed_at)
+                    age = ((datetime.now(timezone.utc) - parsed_at).total_seconds()
+                           if parsed_at is not None else None)
+                    actual_values = remote_power_values_from_config(config)
+                    value = actual_values.get(name)
+                    raw = record.get("raw_words") if isinstance(record, Mapping) else None
+                    expected_raw = session["original_raw_words"].get(name)
+                    if (age is None or age < -1.0 or age > 60.0 or
+                            value != remote_expected.get(name) or
+                            (expected_raw is not None and
+                             list(raw or []) != list(expected_raw))):
+                        return {"request_status": "failure",
+                                "error_category": "physical_original_not_verified",
+                                "parameter": name, "actual": value,
+                                "expected": remote_expected.get(name),
+                                "age_s": age,
+                                "raw_words_match": raw == expected_raw}
+                    observed[name] = {
+                        "value": value, "observed_at": observed_at,
+                        "raw_words": raw}
             self._physical_audit_event(session, "physical_recovery_original_reconciled", {
                 "observed": observed,
                 "snapshot_sha256": session["snapshot_integrity_sha256"],

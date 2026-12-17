@@ -235,3 +235,166 @@ def test_standalone_readback_mismatch_stops_without_retry_or_revocation(
     store = ControlAuditStore(audit)
     assert store.verify_physical_chain(capture["audit_session_id"])
     store.close()
+
+
+def test_standalone_remote_power_block_restored_first_from_audit_derivation(
+        tmp_path, monkeypatch):
+    from ari_sofar.command.unbalanced_support import (
+        decode_remote_power_block, encode_remote_power_block,
+    )
+    from ari_sofar.ems.simulator import encode_passive_setpoints
+    original_remote = {
+        "power_control_flags": 0,
+        "active_export_limit_raw": 1000,
+        "active_import_limit_raw": 1000,
+        "reactive_power_setpoint_raw": 0,
+        "power_factor_setpoint_raw": 100,
+    }
+    changed_remote = {**original_remote, "power_control_flags": 2,
+                      "reactive_power_setpoint_raw": -100}
+    original = {"energy_storage_mode": 0, "gdes_w": 0, "blo_w": 0,
+                "bup_w": 0, **original_remote}
+    payload = {
+        "contract": "ari_restoration_recovery_snapshot_v1",
+        "session_id": "session-remote-1", "audit_session_id": "audit-remote-1",
+        "device_id": "inverter_home", "snapshot_integrity_sha256": "a" * 64,
+        "original_values": original,
+        "original_raw_words": {},
+        "original_observed_at": {},
+        "current_verified_values": dict(original),
+    }
+    snapshot = build_physical_snapshot_from_readback({
+        "energy_storage_mode": 0, "timeout_s": 0, "timeout_action": 0,
+        "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+        "raw_words": {0x1110: [0], 0x1184: [0, 0],
+                      0x1187: [0] * 6}})
+    payload["physical_snapshot"] = snapshot
+    payload["snapshot_integrity_sha256"] = snapshot["integrity_sha256"]
+    payload["capture_sha256"] = recovery._digest(payload)
+    capture_path = tmp_path / "captured-remote.json"
+    recovery._atomic_new(capture_path, payload)
+    capture = recovery.load_capture(capture_path)
+
+    token = tmp_path / "token"
+    token.write_text("synthetic-token\n")
+    token.chmod(0o600)
+    template = tmp_path / "template.json"
+    recovery._atomic_new(template, {
+        "gateway_address": "127.0.0.1", "gateway_port": 18080,
+        "gateway_channel": "inverter_1",
+        "expected_serial_path": "/dev/serial/by-id/usb-SYNTHETIC",
+        "command_token_file": str(token)})
+    auth_path = tmp_path / "restoration-authorization.json"
+    auth = recovery.prepare_authorization(
+        capture, template_path=template, authorization_path=auth_path,
+        operator="owner", operator_on_site=True,
+        independent_shutdown_ready=True,
+        explicit_write_authorization=True)
+    assert auth.max_commands == 3 and auth.purpose == "restore_only"
+    assert auth.recovery_original == original
+    assert {scope.kind for scope in auth.command_scopes} == {
+        "operating_mode", "passive_schedule", "remote_power_block"}
+    remote_scope = auth.scope_for(0x1105, 5)
+    assert remote_scope is not None
+    assert all(remote_scope.bounds_dict[field] ==
+               (original_remote[field], original_remote[field])
+               for field in original_remote)
+    raw = json.loads(auth_path.read_text())
+    raw["max_commands"] = 2
+    auth_path.write_text(json.dumps(raw))
+    auth_path.chmod(0o600)
+    with pytest.raises(ValueError, match="at most 3"):
+        load_physical_command_authorization(auth_path)
+    raw["max_commands"] = 3
+    auth_path.write_text(json.dumps(raw))
+    auth_path.chmod(0o600)
+
+    audit = tmp_path / "control-audit.sqlite"
+    store = ControlAuditStore(audit)
+    sid = store.begin_session(device_id="inverter_home", firmware="V120005",
+                              operator="owner", started_at=datetime.now(timezone.utc).isoformat())
+    store.db.execute("UPDATE control_sessions SET session_id=? WHERE session_id=?",
+                     (capture["audit_session_id"], sid))
+    store.db.commit()
+    store.record_physical_command(
+        capture["audit_session_id"],
+        command={"command_id": "remote-cmd", "command_type":
+                 "prepare_remote_power_block", "device_id": "inverter_home",
+                 "firmware": "V120005"},
+        readback={"register_address": 0x1105, "register_width": 5,
+                  "decoded": changed_remote, "match": True,
+                  "raw_words": encode_remote_power_block(changed_remote)},
+        physical_transmission=True)
+    store.record_physical_command(
+        capture["audit_session_id"],
+        command={"command_id": "schedule-cmd", "command_type":
+                 "prepare_combined_passive_target",
+                 "device_id": "inverter_home", "firmware": "V120005"},
+        readback={"register_address": 0x1187, "register_width": 6,
+                  "decoded": {"gdes_w": 0, "blo_w": 100, "bup_w": 200},
+                  "match": True},
+        physical_transmission=True)
+    store.record_physical_command(
+        capture["audit_session_id"],
+        command={"command_id": "mode-cmd", "command_type":
+                 "prepare_operating_mode_transition",
+                 "device_id": "inverter_home", "firmware": "V120005"},
+        readback={"register_address": 0x1110, "value": 3, "match": True},
+        physical_transmission=True)
+    derived = recovery.derive_verified_from_audit(capture, store)
+    assert {field: derived[field] for field in original_remote} == changed_remote
+    assert (derived["gdes_w"], derived["blo_w"], derived["bup_w"]) == (0, 100, 200)
+    assert derived["energy_storage_mode"] == 3
+    store.close()
+
+    registers = {
+        0x1187: encode_passive_setpoints(0, 100, 200),
+        0x1110: [3],
+        0x1105: encode_remote_power_block(changed_remote)}
+    actions = []
+    acquisition = {"requested": True, "actual": "online"}
+
+    def api(_base, method, path, body=None):
+        if path.endswith("/control"):
+            return {"session": {
+                "session_id": capture["session_id"],
+                "audit_session_id": capture["audit_session_id"],
+                "snapshot_integrity_sha256": capture["snapshot_integrity_sha256"],
+                "original_values": capture["original_values"]},
+                "physical_write_authorized": False}
+        if method == "PUT":
+            acquisition.update(requested=body["action"] == "resume",
+                               actual="online" if body["action"] == "resume"
+                               else "paused")
+            actions.append(body["action"])
+        return {**acquisition, "in_flight": 0}
+
+    class RemoteClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def readback(self, *, register_address, register_width):
+            assert len(registers[register_address]) == register_width
+            return {"raw_words": registers[register_address][:]}
+
+        def write_words(self, words, *, register_address, register_width):
+            assert actions[-1] == "pause"
+            registers[register_address] = list(words)
+            return {"readback_raw_words": list(words), "readback_match": True,
+                    "request_id": "synthetic-request"}
+
+    monkeypatch.setattr(recovery, "_api", api)
+    monkeypatch.setattr(recovery, "PhysicalCommandClient",
+                        lambda **_kw: RemoteClient())
+    checked = []
+    assert recovery.recover(
+        capture, base="http://127.0.0.1:8788", authorization_path=auth_path,
+        audit_path=audit, journal_path=tmp_path / "attempt-remote.json",
+        preflight_check=lambda address, *_: checked.append(address))
+    assert checked == [0x1105, 0x1187, 0x1110]
+    assert actions == ["pause", "resume", "pause", "resume", "pause", "resume"]
+    assert registers[0x1105] == encode_remote_power_block(original_remote)
+    assert decode_remote_power_block(registers[0x1105]) == original_remote
+    assert registers[0x1187] == [0] * 6
+    assert registers[0x1110] == [0]
+    assert not auth_path.exists()
