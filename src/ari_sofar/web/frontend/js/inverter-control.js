@@ -381,9 +381,9 @@ function mountSkeleton() {
   const authFields = el("div", {className: "control-form-grid"});
   const operatorInput = el("input", {type: "text", id: "control-auth-operator", maxlength: "200", autocomplete: "off"});
   const experimentInput = el("input", {type: "text", id: "control-auth-experiment", maxlength: "200", autocomplete: "off"});
-  const maxCommandsInput = el("input", {type: "number", id: "control-auth-max-commands", min: "1", max: "8", step: "1"});
-  const durationInput = el("input", {type: "number", id: "control-auth-duration", min: "1", max: "600", step: "1"});
-  const validityInput = el("input", {type: "number", id: "control-auth-validity", min: "1", max: "900", step: "1"});
+  const maxCommandsInput = el("input", {type: "number", id: "control-auth-max-commands", min: "1", max: "30", step: "1"});
+  const durationInput = el("input", {type: "number", id: "control-auth-duration", min: "1", max: "1800", step: "1"});
+  const validityInput = el("input", {type: "number", id: "control-auth-validity", min: "1", max: "2700", step: "1"});
   for (const [label, input] of [
     ["Operator", operatorInput],
     ["Experiment", experimentInput],
@@ -769,16 +769,16 @@ function renderAuthorization(payload, manual, session) {
   if (!state.authFormInitialized && setup.defaults) {
     e.operatorInput.value = setup.defaults.operator ?? "owner-on-site";
     e.experimentInput.value = setup.defaults.experiment_id ?? "manual-research-control";
-    e.maxCommandsInput.value = String(setup.defaults.max_commands ?? 8);
-    e.durationInput.value = String(setup.defaults.max_session_duration_s ?? 600);
-    e.validityInput.value = String(setup.defaults.validity_s ?? 900);
+    e.maxCommandsInput.value = String(setup.defaults.max_commands ?? 20);
+    e.durationInput.value = String(setup.defaults.max_session_duration_s ?? 1200);
+    e.validityInput.value = String(setup.defaults.validity_s ?? 1500);
     state.authFormInitialized = true;
   }
   const limits = setup.limits || {};
   const setupBounds = scheduleBoundsFromSetup(setup);
-  e.maxCommandsInput.max = String(limits.max_commands ?? 8);
-  e.durationInput.max = String(limits.max_session_duration_s ?? 600);
-  e.validityInput.max = String(limits.max_validity_s ?? 900);
+  e.maxCommandsInput.max = String(limits.max_commands ?? 30);
+  e.durationInput.max = String(limits.max_session_duration_s ?? 1800);
+  e.validityInput.max = String(limits.max_validity_s ?? 2700);
   sameText(e.authSetupNote, manual.restoration_renewal_available
     ? "Experimental authorization is expired, exhausted or unavailable, but the " +
       "inverter still differs from the original settings captured at session start. " +

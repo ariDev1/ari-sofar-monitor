@@ -27,6 +27,8 @@ from ari_sofar.command.unbalanced_support import (
     COMMAND_ALLOWED_VALUES, COMMAND_EXECUTION_CLASSIFICATION,
     COMMAND_FUNCTION_CODE, COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
     MAX_AUTHORIZATION_VALIDITY_S, MAX_SESSION_COMMANDS, MAX_SESSION_DURATION_S,
+    DEFAULT_SESSION_COMMANDS, DEFAULT_SESSION_DURATION_S,
+    DEFAULT_AUTHORIZATION_VALIDITY_S,
     RESTORATION_MAX_COMMANDS, RESTORATION_MAX_SESSION_DURATION_S,
     RESTORATION_MAX_VALIDITY_S,
     OPERATING_MODE_ALLOWED_VALUES, OPERATING_MODE_REGISTER_ADDRESS,
@@ -2453,9 +2455,9 @@ class InteractiveControlManager:
         defaults = {
             "operator": "owner-on-site",
             "experiment_id": "manual-research-control",
-            "max_commands": MAX_SESSION_COMMANDS,
-            "max_session_duration_s": MAX_SESSION_DURATION_S,
-            "validity_s": int(MAX_AUTHORIZATION_VALIDITY_S),
+            "max_commands": DEFAULT_SESSION_COMMANDS,
+            "max_session_duration_s": DEFAULT_SESSION_DURATION_S,
+            "validity_s": int(DEFAULT_AUTHORIZATION_VALIDITY_S),
         }
         schedule_bounds = _schedule_bounds(_theme_limit_values(
             getattr(self.runtime, "ems_config", None)))
@@ -2530,13 +2532,18 @@ class InteractiveControlManager:
             return raw
         try:
             max_commands = bounded_int("max_commands", 1, MAX_SESSION_COMMANDS,
-                                       MAX_SESSION_COMMANDS)
+                                       DEFAULT_SESSION_COMMANDS)
             max_session_duration_s = bounded_int(
                 "max_session_duration_s", 1, MAX_SESSION_DURATION_S,
-                MAX_SESSION_DURATION_S)
-            raw_validity = body.get("validity_s", MAX_AUTHORIZATION_VALIDITY_S)
-            if isinstance(raw_validity, bool) or not isinstance(raw_validity, (int, float)) or                     not math.isfinite(float(raw_validity)) or not 1 <= float(raw_validity) <= MAX_AUTHORIZATION_VALIDITY_S:
-                raise ValueError("validity_s must be within 1..900 seconds")
+                DEFAULT_SESSION_DURATION_S)
+            raw_validity = body.get(
+                "validity_s", DEFAULT_AUTHORIZATION_VALIDITY_S)
+            if isinstance(raw_validity, bool) or \
+                    not isinstance(raw_validity, (int, float)) or \
+                    not math.isfinite(float(raw_validity)) or \
+                    not 1 <= float(raw_validity) <= MAX_AUTHORIZATION_VALIDITY_S:
+                raise ValueError(
+                    f"validity_s must be within 1..{MAX_AUTHORIZATION_VALIDITY_S:g} seconds")
             validity_s = float(raw_validity)
         except ValueError as exc:
             return {"request_status": "failure", "error_category": "invalid_request",
@@ -2735,7 +2742,7 @@ class InteractiveControlManager:
         if existing and existing.get("active") and \
                 existing.get("reason") == "research_session":
             return existing
-        duration = max(1.0, min(900.0, remaining))
+        duration = max(1.0, min(float(MAX_SESSION_DURATION_S), remaining))
         try:
             hold = control.start_control_hold(
                 duration,

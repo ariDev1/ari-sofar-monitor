@@ -435,7 +435,7 @@ def test_control_hold_is_bounded_and_expires():
     with pytest.raises(AcquisitionControlError):
         control.start_control_hold(0)
     with pytest.raises(AcquisitionControlError):
-        control.start_control_hold(901)
+        control.start_control_hold(1801)
     active = control.start_control_hold(30, force_optional=("state",))
     stopped = control.stop_control_hold(active["generation"])
     assert stopped["active"] is False

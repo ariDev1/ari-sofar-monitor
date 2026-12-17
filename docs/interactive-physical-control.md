@@ -509,6 +509,17 @@ functions.
   Backend `end_session` refuses `unrestored_settings` while verified current
   values differ from the captured original, and keeps the session/hold active.
 
+The reviewed experimental authorization bounds are up to **30 commands**,
+**1800 s session duration** and **2700 s validity**; the viewer pre-fills
+practical defaults (20 commands, 1200 s session, 1500 s validity) while the
+operator explicitly confirms any choice. Requests above the reviewed maxima
+are rejected. Restoration-only authorization remains separately bounded at
+two commands / 600 s session / 900 s validity. Longer sessions do not relax
+owner authorization, exact command scopes, electrical/protection/freshness
+requirements, physical readback verification, restoration reserve or
+independent shutdown readiness. The continuous read-only control hold is
+bounded to at most 1800 s and remains limited by the active authorization.
+
 ### Expired-grant and exhausted-budget recovery (physical commissioning)
 
 Never restart the production monitor while a physical original is unresolved.

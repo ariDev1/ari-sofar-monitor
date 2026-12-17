@@ -2455,8 +2455,47 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
                 f"/api/v1/ems/devices/{home.id}/control")).json()
             setup = state["manual_research"]["authorization_setup"]
             assert setup["configured"] is True
-            assert setup["limits"]["max_commands"] == 8
+            assert setup["limits"] == {
+                "max_commands": 30, "max_session_duration_s": 1800,
+                "max_validity_s": 2700.0}
+            assert setup["defaults"]["max_commands"] == 20
+            assert setup["defaults"]["max_session_duration_s"] == 1200
+            assert setup["defaults"]["validity_s"] == 1500
             assert "expected_serial_path" not in json.dumps(setup)
+            # Reviewed longer laboratory grants are explicit and bounded;
+            # requests over the reviewed maxima remain refused.
+            for invalid in (
+                    {"max_commands": 31},
+                    {"max_session_duration_s": 1801},
+                    {"validity_s": 2701}):
+                refused_limit = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/authorization",
+                    json={"operator": "owner-on-site",
+                          "operator_on_site": True,
+                          "independent_shutdown_ready": True,
+                          "explicit_write_authorization": True,
+                          **invalid})).json()
+                assert refused_limit["request_status"] == "failure"
+                assert refused_limit["error_category"] == "invalid_request"
+                assert not auth_path.exists()
+            extended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={"operator": "owner-on-site",
+                      "experiment_id": "extended-laboratory-session",
+                      "max_commands": 30,
+                      "max_session_duration_s": 1800,
+                      "validity_s": 2700,
+                      "operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert extended["request_status"] == "success", extended
+            assert extended["authorization"]["max_commands"] == 30
+            assert extended["authorization"]["max_session_duration_s"] == 1800
+            revoked_extended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
+                json={})).json()
+            assert revoked_extended["request_status"] == "success"
+            assert not auth_path.exists()
 
             # Explicit on-site confirmations are mandatory.
             refused = await (await client.post(

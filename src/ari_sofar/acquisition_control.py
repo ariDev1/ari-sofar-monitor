@@ -14,6 +14,8 @@ import threading
 import time
 from typing import Mapping
 
+MAX_CONTROL_HOLD_DURATION_S = 1800.0
+
 
 class AcquisitionPaused(RuntimeError):
     """A new request was refused because the device gate is closed."""
@@ -286,9 +288,10 @@ class AcquisitionControl:
                            diagnostics_plans=(), reason="observation"):
         """Maintain fresh control telemetry for a bounded observation period."""
         if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)) or \
-                not 0 < float(duration_s) <= 900.0:
+                not 0 < float(duration_s) <= MAX_CONTROL_HOLD_DURATION_S:
             raise AcquisitionControlError(
-                "Control observation hold duration must be > 0 and <= 900 s")
+                "Control observation hold duration must be > 0 and <= "
+                f"{MAX_CONTROL_HOLD_DURATION_S:g} s")
         optional = []
         for name in force_optional or ():
             if isinstance(name, str) and name and name not in optional:
