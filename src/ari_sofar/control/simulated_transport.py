@@ -44,6 +44,8 @@ class SimulatedRegisterBank:
         self.set_i32(0x1187, int(self.registers.get(0x1187, 0)))
         self.set_i32(0x1189, int(self.registers.get(0x1189, 0)))
         self.set_i32(0x118B, int(self.registers.get(0x118B, 0)))
+        self.set_i32(0x118D, int(self.registers.get(0x118D, 0)))
+        self.set_i32(0x118F, int(self.registers.get(0x118F, 0)))
         self.physical_state.setdefault("energy_storage_mode", self.registers.get(0x1110, 0))
         self.physical_state.setdefault("operating_state", 2)
         self.physical_state.setdefault("battery_power_w", 0.0)
@@ -83,6 +85,8 @@ class SimulatedRegisterBank:
             "gdes_w": self.get_i32(0x1187),
             "blo_w": self.get_i32(0x1189),
             "bup_w": self.get_i32(0x118B),
+            "allowed_feed_in_w": self.get_i32(0x118D),
+            "allowed_grid_import_w": self.get_i32(0x118F),
             "power_control_flags": self.get_u16(0x1105),
             "active_export_limit_pct": self.get_u16(0x1106) / 10.0,
             "active_import_limit_pct": self.get_u16(0x1107) / 10.0,
@@ -121,6 +125,12 @@ class SimulatedRegisterBank:
         elif address == 0x1189 and len(words) == 4:
             for offset, word in enumerate(words):
                 put_u16(0x1189 + offset, word)
+        elif address == 0x1187 and len(words) == 10:
+            # V1.41/V1.43 ten-word Passive Mode Scheduling Parameter block
+            # (Gdes/Blo/Bup/Allowed feed-in/Allowed grid import). Bench-only
+            # synthetic emulation; not a physical write authorization.
+            for offset, word in enumerate(words):
+                put_u16(0x1187 + offset, word)
         else:
             raise ValueError("Simulated register bank rejected unreviewed write target")
 
@@ -135,6 +145,12 @@ class SimulatedRegisterBank:
             if "bup_w" in self.clamp_overrides:
                 high, low = encode_i32(int(self.clamp_overrides["bup_w"]))
                 updated[0x118B], updated[0x118C] = high, low
+            if "allowed_feed_in_w" in self.clamp_overrides:
+                high, low = encode_i32(int(self.clamp_overrides["allowed_feed_in_w"]))
+                updated[0x118D], updated[0x118E] = high, low
+            if "allowed_grid_import_w" in self.clamp_overrides:
+                high, low = encode_i32(int(self.clamp_overrides["allowed_grid_import_w"]))
+                updated[0x118F], updated[0x1190] = high, low
             if "timeout_s" in self.clamp_overrides:
                 updated[0x1184] = int(self.clamp_overrides["timeout_s"]) & 0xFFFF
             if "timeout_action" in self.clamp_overrides:

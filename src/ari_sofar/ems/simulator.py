@@ -49,6 +49,33 @@ def decode_passive_setpoints(words) -> dict[str, int]:
     }
 
 
+def encode_passive_scheduling(gdes_w: int, blo_w: int, bup_w: int,
+                              allowed_feed_in_w: int,
+                              allowed_grid_import_w: int) -> list[int]:
+    """Encode the V1.41/V1.43 ten-word Passive Mode Scheduling Parameter block.
+
+    The block starts at 0x1187 and contains five high-word-first signed I32
+    fields: Gdes, Blo, Bup, Allowed feed-in power (0x118D) and Allowed grid
+    import power (0x118F).  Encoding is a pure codec; it does not authorize a
+    physical write or settle the conflicting 0x118D/0x118F sign semantics.
+    """
+    return (encode_i32(gdes_w) + encode_i32(blo_w) + encode_i32(bup_w) +
+            encode_i32(allowed_feed_in_w) +
+            encode_i32(allowed_grid_import_w))
+
+
+def decode_passive_scheduling(words) -> dict[str, int]:
+    if not isinstance(words, (list, tuple)) or len(words) != 10:
+        raise ValueError("Passive scheduling block requires ten U16 words")
+    return {
+        "gdes_w": decode_i32(words[0:2]),
+        "blo_w": decode_i32(words[2:4]),
+        "bup_w": decode_i32(words[4:6]),
+        "allowed_feed_in_w": decode_i32(words[6:8]),
+        "allowed_grid_import_w": decode_i32(words[8:10]),
+    }
+
+
 class SimulatedPassiveController:
     """Deterministic no-hardware command simulator for research scenarios."""
 

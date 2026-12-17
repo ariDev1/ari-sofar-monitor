@@ -7,6 +7,12 @@ below is currently **NOT READY** pending the listed operator, manufacturer and
 safety prerequisites. Do not send the support email automatically.
 
 Main Phase 6 report: [phase6-physical-commissioning-preparation](phase6-physical-commissioning-preparation.md).
+For the later V1.41/V1.43 ten-register Passive scheduling evidence and 100 W
+charging candidate (still **NOT READY**), see
+[ari-v141-100w-commissioning-preparation](ari-v141-100w-commissioning-preparation.md)
+and [phase6-100w-operator-commissioning-sheet](phase6-100w-operator-commissioning-sheet.md).
+V1.41/V1.43 document timeout action `1` as Hold last state, not restore
+previous mode; the 100 W candidate therefore uses action `0` Standby only.
 
 ## 1. Independent Emonio P3 measurement validation (operator task)
 

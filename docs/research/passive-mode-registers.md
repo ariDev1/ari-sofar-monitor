@@ -19,6 +19,7 @@ research findings and explicit answers are in
 |---|---|---|---|
 | SOFAR G3 Modbus Protocol English V1.22 only 3PH workbook | `SOFAR_Modbus_Protocol_English_G3_V1.22.only.3PH.xlsx`, sheet `Address Description` rows 609–662 and `Version update log`; community link referenced by `ha-solarman` | Exact V1.22 register names, widths, scale, sign, enum values, write grouping notes and passive mode descriptions | Manufacturer workbook but not firmware-1.08/1.36-specific; no local hardware validation |
 | SOFAR HYD-3PH / SOFAR-G3 Modbus Protocol PDF, 2021-10-14 | Remote control section `0x1100–0x12FF`, rows 1100–11A9 | Earlier revision of the remote block and 2021-only `Gdzup`/`Gdzlo` and scheduler definitions (`0x118D–0x11A9`) | Older than V1.22; row 1189 contains a copy/paste conflict; 2021-only definitions are absent from the V1.22 table |
+| SOFAR `Sofar Inverter MODBUS en V1.41` (2025-08) and forum-attached V1.43 (2026-07), inspected 2026-12-17 | Section 5.12 `Passive Mode Scheduling Parameter` at `0x1187/10`: `Gdes`, `Blo`, `Bup`, `0x118D` Allowed feed-in power, `0x118F` Allowed grid import power; section 5.11 action `0` Standby / `1` Hold last state; FC `0x10` write only | Generic G3 documents, not V120005/01.36-specific; no 10-word write-length/grouping/order table; `0x118D`/`0x118F` names/signs conflict with 2021 definitions; see [ari-v141-100w-commissioning-preparation](ari-v141-100w-commissioning-preparation.md) |
 | Existing local study | [ari-labor-regulation-comparison](ari-labor-regulation-comparison.md), stored ARI/Labor auxiliary evidence | Current readback of selected remote-control registers; local firmware comparisons | Passive block `0x1180–0x11A9` was not requested in that study; no write tests |
 | Community implementations (corroboration only) | `evcc` `sofarsolar-g3.yaml`; `davidrapan/ha-solarman` `sofar_g3hyd.yaml`; `mimikm/HA-Sofar-Modbus` `registers.py`/`coordinator.py`; `vbartusevicius/sofarsolar-mqtt` `Registers.h`/`Inverter.cpp` README | Corroborates passive layout `0x1187/0x1189/0x118B` I32 W, timeout `0x1184`, action `0x1185`, write block 6 words, high-word-first ordering and sign conventions | Not manufacturer validation; implementations document own assumptions/quirks and differ in details; never copy their write logic into this read-only project |
 
@@ -261,3 +262,21 @@ and conflicting 2021 definitions remain unresolved and require separate
 authorization. These readbacks establish availability and neutral current
 settings, not dynamic control behavior, sign correctness under load, timeout
 fallback behavior or firmware-specific control-loop equivalence.
+
+## V1.41/V1.43 scheduling-block update (2026-12-17)
+
+Newer manufacturer protocol revisions V1.41 (2025-08) and V1.43 (2026-07)
+describe a ten-register **Passive Mode Scheduling Parameter** block at
+`0x1187/10` (five high-word-first signed I32 W fields): the existing
+`Gdes`/`Blo`/`Bup` at `0x1187/0x1189/0x118B`, plus `0x118D` *Allowed feed-in
+power* and `0x118F` *Allowed grid import power*. V1.41/V1.43 state FC `0x10`
+for writes and change the Passive timeout action enum to `0` Standby / `1`
+Hold last state (older V1.22/2021 text described action `1` as restore previous
+mode). The new fields' labels/sign scope conflict with the 2021 `Gdzup`/`Gdzlo`
+descriptions and community upper/lower-bound usage; `V1.36` and
+V120005/01.36-specific applicability were not obtained. ARI's fresh Remote3
+mask declares `0x118D–0x1190` supported, but their values were not acquired
+because the production allowlist covers `0x1187/6` only. Details, fresh
+snapshot, 100 W candidate and bench evidence are in
+[ari-v141-100w-commissioning-preparation](ari-v141-100w-commissioning-preparation.md)
+and [phase6-100w-operator-commissioning-sheet](phase6-100w-operator-commissioning-sheet.md).

@@ -13,6 +13,14 @@ the manufacturer support email (English/German) and the matched converter
 experiment sheet are in
 [phase6-operator-procedures](phase6-operator-procedures.md).
 
+**Later protocol evidence update (2026-12-17):** V1.41/V1.43 describe a
+ten-register Passive Mode Scheduling Parameter block at `0x1187` (adding
+`0x118D`/`0x118F`) and change timeout action `1` to Hold last state; see
+[ari-v141-100w-commissioning-preparation](ari-v141-100w-commissioning-preparation.md)
+and the concise [100 W operator sheet](phase6-100w-operator-commissioning-sheet.md).
+Physical execution remains disabled and **NOT READY**; this update does not
+remove any Phase 6 blocker.
+
 ## 1. Decision summary
 
 **No physically executable command sequence is established yet.** The shortest

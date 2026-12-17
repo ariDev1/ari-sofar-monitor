@@ -854,3 +854,107 @@ def test_phase6_production_gateway_still_rejects_writes_and_only_reads(tmp_path)
         loaded = load_physical_commissioning_config(
             config_path, gateway_config=gateway_config)
         assert loaded.physical_execution_available is False
+
+
+# ---- ARI V1.41/V1.43 ten-register 100 W candidate (synthetic PTY only) ---
+
+def test_phase6_ari_100w_v141_ten_register_bench_sequence():
+    from ari_sofar.command.bench_slave import VirtualSerialBench
+    from ari_sofar.ems.simulator import (decode_passive_scheduling,
+                                         encode_passive_scheduling)
+    from ari_sofar.transport.modbus_rtu import ModbusRtuTransport
+
+    target_words = encode_passive_scheduling(0, 100, 100, -500, 500)
+    assert target_words == [0, 0, 0, 100, 0, 100, 65535, 65036, 0, 500]
+    assert decode_passive_scheduling(target_words) == {
+        "gdes_w": 0, "blo_w": 100, "bup_w": 100,
+        "allowed_feed_in_w": -500, "allowed_grid_import_w": 500,
+    }
+    with VirtualSerialBench() as bench:
+        assert bench.bank.read_configuration()["allowed_feed_in_w"] == 0
+        assert bench.bank.read_configuration()["allowed_grid_import_w"] == 0
+        transport = ModbusRtuTransport(
+            bench.slave_path, slave_id=1, serial_timeout_s=0.3,
+            allow_writes=True,
+            write_allowlist=((0x1110, 1), (0x1184, 2), (0x1187, 10)))
+        try:
+            # Activation: bounded timeout/action -> 10-word schedule -> mode 3.
+            transport.write_multiple_registers(0x1184, [30, 0])
+            transport.write_multiple_registers(0x1187, target_words)
+            assert transport.read_holding_registers(0x1187, 10) == target_words
+            transport.write_multiple_registers(0x1110, [3])
+            assert bench.bank.get_u16(0x1110) == 3
+            assert bench.bank.physical_state["battery_power_w"] == 100.0
+            # Watchdog refresh: unchanged 10-word target write and readback.
+            assert transport.read_holding_registers(0x1187, 10) == target_words
+            transport.write_multiple_registers(0x1187, target_words)
+            # Restoration: timeout -> schedule -> mode, each read back.
+            transport.write_multiple_registers(0x1184, [0, 0])
+            transport.write_multiple_registers(0x1187, [0] * 10)
+            transport.write_multiple_registers(0x1110, [0])
+            assert transport.read_holding_registers(0x1110, 1) == [0]
+            assert transport.read_holding_registers(0x1184, 2) == [0, 0]
+            assert transport.read_holding_registers(0x1187, 10) == [0] * 10
+            # Exact allowlist still rejects partial/expanded write targets.
+            with pytest.raises(Exception):
+                transport.write_multiple_registers(0x1187, [0] * 8)
+            with pytest.raises(Exception):
+                transport.write_multiple_registers(0x118D, [0, 0, 0, 0])
+        finally:
+            transport.disconnect()
+        configuration = bench.bank.read_configuration()
+        assert configuration["energy_storage_mode"] == 0
+        assert configuration["timeout_s"] == 0
+        assert configuration["timeout_action"] == 0
+        assert configuration["gdes_w"] == 0
+        assert configuration["blo_w"] == 0
+        assert configuration["bup_w"] == 0
+        assert configuration["allowed_feed_in_w"] == 0
+        assert configuration["allowed_grid_import_w"] == 0
+        assert bench.slave.requests
+        assert all(item["parsed_request"].get("crc_valid")
+                   for item in bench.slave.requests)
+        assert all(item["physical_transmission"] is False
+                   and item["execution_classification"] == "virtual_serial_bench"
+                   for item in bench.slave.requests)
+        writes = [item for item in bench.slave.requests
+                  if item["parsed_request"].get("function_code") == 0x10]
+        assert len(writes) == 7  # 3 activation + 1 refresh + 3 restoration
+        assert all(item["parsed_request"]["register_address"] != 0x118D
+                   and item["parsed_request"]["register_address"] != 0x118F
+                   for item in writes)
+
+
+def test_phase6_ari_100w_watchdog_refresh_and_standby_fallback_bench():
+    from ari_sofar.command.bench_slave import VirtualSerialBench
+    from ari_sofar.ems.simulator import encode_passive_scheduling
+    from ari_sofar.transport.modbus_rtu import ModbusRtuTransport
+
+    clock = {"t": 1000.0}
+    target_words = encode_passive_scheduling(0, 100, 100, -500, 500)
+    with VirtualSerialBench(clock=lambda: clock["t"]) as bench:
+        transport = ModbusRtuTransport(
+            bench.slave_path, slave_id=1, serial_timeout_s=0.3,
+            allow_writes=True,
+            write_allowlist=((0x1110, 1), (0x1184, 2), (0x1187, 10)))
+        try:
+            transport.write_multiple_registers(0x1184, [30, 0])
+            transport.write_multiple_registers(0x1187, target_words)
+            transport.write_multiple_registers(0x1110, [3])
+            assert bench.slave.emulated_watchdog_tick() is None
+            clock["t"] = 1029.0
+            assert bench.slave.emulated_watchdog_tick() is None
+            transport.write_multiple_registers(0x1187, target_words)
+            clock["t"] = 1058.0
+            assert bench.slave.emulated_watchdog_tick() is None
+            clock["t"] = 1060.0
+            event = bench.slave.emulated_watchdog_tick()
+            assert event["fallback_action"] == 0
+            assert event["destination"] == "standby_emulated"
+            assert event["emulated_inverter_watchdog"] is True
+            assert event["physical_behaviour_unverified"] is True
+            transport.write_multiple_registers(0x1184, [0, 0])
+            transport.write_multiple_registers(0x1187, [0] * 10)
+            transport.write_multiple_registers(0x1110, [0])
+        finally:
+            transport.disconnect()
