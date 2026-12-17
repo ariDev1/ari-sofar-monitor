@@ -236,4 +236,9 @@ the proposed value. Other commands remain prepared-only/refused. Physical
 audit/command evidence is hash-chained separately with truthful
 `physical_transmission` flags; software restoration is the exact inverse
 `0x1038` write and is not an independent electrical shutdown. The first
-physical write remains pending separate explicit owner confirmation.
+supervised physical sequence was subsequently authorized and executed: the
+single FC16 `0x1038: 1 -> 0` request transmitted once was rejected by the device
+with Modbus exception 0x04 (server device failure); fresh readback remained `1`,
+restore returned `ALREADY_ORIGINAL_NO_WRITE` without transmitting, the session
+ended, and the temporary authorization was removed. No retry or additional
+register write occurred.

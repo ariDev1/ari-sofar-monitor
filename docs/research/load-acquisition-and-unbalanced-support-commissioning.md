@@ -2,9 +2,12 @@
 
 Status: 2026-12-17, branch `research/external-energy-management`. The signed
 AC LOAD/EPS acquisition and restricted ARI-only FC16 command gateway are
-implemented and deployed. **No physical write has been transmitted.** The first
-physical command is prepared and requires a separate explicit owner write
-confirmation.
+implemented and deployed. After separate explicit owner authorization, one
+supervised FC16 write attempt (`0x1038` 1 -> 0) was transmitted; the device
+rejected it with Modbus exception code 0x04 (server device failure). No
+configuration value changed, the fresh readback remained `1`, no restoration
+write was needed, the authorization was revoked, and no retry or additional
+register write was performed.
 
 ## 1. Signed AC LOAD/EPS acquisition
 
@@ -93,9 +96,8 @@ outside Git.
 | Restoration | Restoration is the exact inverse FC16 `0x1038: 1` with immediate readback `[1]`, using the same authorization/gateway path and captured original snapshot; execute under the same supervised sequence. Software restoration is not a substitute for independent electrical shutdown. |
 
 Current state: gateway and LOAD acquisition are deployed and verified; the
-monitor authorization file is **not present** (`physical_write_authorized=false`),
-so apply/restore cannot transmit a physical write until the separate owner
-confirmation is supplied.
+temporary monitor authorization file was removed after the supervised sequence
+(`physical_write_authorized=false`), so no further physical write can transmit.
 
 ## 4. Tests and verification added
 
@@ -110,3 +112,57 @@ confirmation is supplied.
   parameters change; refusal without authorization.
 * Existing focused control/gateway/communication/browser tests rerun; full
   regression run recorded separately in the final report.
+
+
+## 5. Supervised physical attempt and verified outcome (2026-12-17 UTC)
+
+The owner supplied separate explicit authorization for the exact supervised
+sequence (original `1`, experimental `0`, restoration `1`, qualified operator
+on site, independent electrical shutdown available) and no other register
+writes. A short-lived owner-only authorization file (`0600`, ~8 min validity,
+4-command/300 s bounds) was created; after the sequence it was deleted.
+
+Before transmission, the command-specific read-only preflight was
+`READY_FOR_EXPLICIT_PHYSICAL_COMMAND` and the gateway fresh command readback was
+`raw_words=[1]`. Session snapshot integrity was captured; the only proposed
+change was `unbalanced_support: 0`; review showed `authorized_review_available`
+with only `prepare_unbalanced_support_mode` executable (FC16, `0x1038/1`,
+`raw_encoded_words=[0]`).
+
+Executed through the deployed viewer (`POST .../control/apply`):
+
+* Request frame (FC16, slave 1, address `0x1038`, one word `0x0000`):
+  `01 10 10 38 00 01 02 00 00 B3 29`.
+* Device response: `01 90 04 4D C3` — Modbus exception function `0x90`,
+  exception code `0x04` (server device failure).
+* Outcome: `PHYSICAL_WRITE_FAILED`, `write_acknowledged=false`,
+  `applied=false`, `physical_transmission=true` (the request bytes were
+  transmitted), `outcome=modbus_exception`; no automatic retry was performed.
+* Gateway counters after the sequence confirmed `command_write_requests=1`,
+  `command_write_acknowledged=0`, `command_write_failed=1`; no second write
+  was transmitted.
+* Electrical baseline around the attempt (ARI, mode 0 Self-use, state 2
+  on-grid): LOAD total 170 W (L1 50 W, L2 20 W, L3 100 W); PCC total −60 W;
+  inverter AC total 60 W; battery +40 W (403.9 V, 0.11 A, SOC 47%); PV 200 W;
+  DC bus 674.4 V. Post-attempt observation (08:46:36–08:46:50 UTC) showed LOAD
+  total steady at 170 W, state 2, mode 0, PV ~200–210 W; PCC/inverter/battery
+  varied within the pre-existing operating fluctuation while no write was
+  applied. No configuration change was observed.
+* Restoration check through the viewer (`POST .../control/restore`) returned
+  `ALREADY_ORIGINAL_NO_WRITE` after a fresh gateway readback `[1]`; no
+  restoration write was transmitted because the captured original value was
+  already intact. The session was ended and authorization removed; viewer state
+  returned `physical_write_authorized=false`, `physical_control_locked=true`.
+* Audit: control and physical hash chains both verified; the physical command
+  row records truthful `physical_transmission=true`,
+  `execution_classification=physical_inverter_commissioning`,
+  `error_category=modbus_exception`, `modbus_exception_code=4`, raw
+  request/response hex, preflight status/warning and electrical snapshots.
+  Physical events record preparation and failed completion; no retry event.
+* Labor remained active and unchanged (fresh catalogue v0.6.0 cycles with
+  successful LOAD measurements); Self-use mode remained 0 on ARI; delta
+  capacitors were not touched.
+
+The device rejection establishes that V120005/01.36 did **not** accept this
+FC16 write attempt; the previously unverified command semantics/write
+acquisition remain unresolved. No additional write attempts are authorized.
