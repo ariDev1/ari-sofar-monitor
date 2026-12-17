@@ -1390,6 +1390,11 @@ export function setupHistory() {
     });
   for (const name of ["history-min", "history-max"])
     element(name).addEventListener("change", renderPlot);
+  element("history-reset-zoom")?.addEventListener("click", () => {
+    element("history-min").value = "";
+    element("history-max").value = "";
+    renderPlot();
+  });
   element("copy-sample").addEventListener("click", copySample);
   onPanelExpanded("history", () => {
     renderPlot();
