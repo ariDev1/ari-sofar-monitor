@@ -602,13 +602,17 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=payload["request_id"], category="function_not_allowed",
                 message="Only reviewed FC16 is permitted")
-        if any(word not in rule.allowed_values
-               for word in payload.get("words", [])):
+        if not rule.validate_words(payload.get("words", [])):
+            message = (
+                "FC16 six-word passive schedule is outside the exact authorized "
+                f"bounds/order for 0x{rule.register_address:04X}"
+                if rule.kind == "passive_schedule" else
+                (f"FC16 value is outside the exact "
+                 f"{set(rule.allowed_values)} allowlist for "
+                 f"0x{rule.register_address:04X}"))
             return failure_response(
                 request_id=payload["request_id"], category="value_not_allowed",
-                message=(f"FC16 value is outside the exact "
-                         f"{set(rule.allowed_values)} allowlist for "
-                         f"0x{rule.register_address:04X}"))
+                message=message)
         if not limiter.allow(request.remote or "unknown"):
             return failure_response(
                 request_id=payload["request_id"], category="rate_limited",
@@ -856,12 +860,8 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                 "width": command_config.rule.width,
                 "function_code": command_config.rule.function_code,
                 "allowed_values": list(command_config.rule.allowed_values),
-                "rules": [
-                    {"register_address": rule.register_address,
-                     "width": rule.width,
-                     "function_code": rule.function_code,
-                     "allowed_values": list(rule.allowed_values)}
-                    for rule in command_config.rules],
+                "rules": [rule.to_public_dict()
+                          for rule in command_config.rules],
                 "registry": command_registry.snapshot(),
             } if command_config is not None else {"configured": False}),
             "note": ("Gateway health/status does not initiate physical inverter "

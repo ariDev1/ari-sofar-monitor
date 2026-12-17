@@ -2222,9 +2222,14 @@ function renderControl() {
   const session = payload.session;
   const physicalAuthorized = Boolean(payload.physical_write_authorized);
   const allowedCommand = payload.physical_command?.allowed_command || {};
-  const authorizedLabel = allowedCommand.register_hex && allowedCommand.allowed_values
-    ? `Exact ${allowedCommand.register_hex} FC16 {${allowedCommand.allowed_values.join(",")}}`
-    : "Exact authorized command";
+  const authorizedScopes = payload.physical_command?.authorization?.allowed_commands || [];
+  const authorizedLabel = authorizedScopes.length > 1
+    ? `Exact ${authorizedScopes.length} reviewed physical command scopes`
+    : (allowedCommand.register_hex
+      ? `Exact ${allowedCommand.register_hex}/${allowedCommand.width || 1} FC16` +
+        (allowedCommand.allowed_values?.length
+          ? ` {${allowedCommand.allowed_values.join(",")}}` : " authorized")
+      : "Exact authorized command");
   sameText(e.controlBanner, !allowed
     ? "Labor reference — physical control forbidden"
     : physicalAuthorized
@@ -2265,6 +2270,7 @@ function renderControl() {
   if (session) {
     lines.push(`Session: ${session.session_id} · ${session.status}`);
     lines.push(`Original values: ${JSON.stringify(session.original_values)}`);
+    lines.push(`Current verified values: ${JSON.stringify(session.current_verified_values || session.original_values)}`);
     lines.push(`Proposed values: ${JSON.stringify(session.proposed_values)}`);
     lines.push(`Ownership: ${JSON.stringify(session.ownership)}`);
     lines.push(`Authorization: ${JSON.stringify(session.authorization)}`);
@@ -2295,6 +2301,10 @@ function renderControl() {
       lines.push("", `Last restore preview: ${session.last_restore.status} · executed=${session.last_restore.executed} · physical_transmission=${session.last_restore.physical_transmission}`);
       if (session.last_restore.message) lines.push(`Message: ${session.last_restore.message}`);
       if (session.last_restore.readback) lines.push(`Readback: ${JSON.stringify(session.last_restore.readback)}`);
+      if (session.last_restore.restoration_steps?.length)
+        lines.push(`Restoration steps: ${JSON.stringify(session.last_restore.restoration_steps.map(step => ({kind: step.kind, status: step.status, readback: step.readback})))}`);
+      if (session.last_restore.recovery_wait)
+        lines.push(`Recovery wait: ${JSON.stringify(session.last_restore.recovery_wait)}`);
       lines.push(`Restoration plan: ${JSON.stringify(session.last_restore.restoration_plan)}`);
     } else if (session.restoration_plan_preview) {
       lines.push("", `Restoration plan preview: ${JSON.stringify(session.restoration_plan_preview)}`);
@@ -2304,6 +2314,8 @@ function renderControl() {
       lines.push("", `Delta capacitors: ${notes.delta_capacitors}`);
     if (notes.unbalanced_support_0x1038)
       lines.push(`Unbalanced Support: ${notes.unbalanced_support_0x1038}`);
+    if (notes.passive_schedule_0x1187)
+      lines.push(`Passive scheduling: ${notes.passive_schedule_0x1187}`);
     lines.push(`${notes.battery_charging_while_alarm_bit28_set_note || ""}`);
     if (notes.energy_origin_note) lines.push(`Energy-origin rule: ${notes.energy_origin_note}`);
     if (notes.confirmed_electrical_restrictions?.length)
@@ -2382,7 +2394,7 @@ async function runControlAction(action) {
             : result?.physical_transmission
               ? `${result.status || `Action ${action} completed`} — ` +
                 `${result.readback?.register_address != null ? "0x" + Number(result.readback.register_address).toString(16).toUpperCase() : "register"} ` +
-                `readback ${result.readback?.value} (match=${result.readback?.match}).`
+                `readback ${result.readback?.decoded ? JSON.stringify(result.readback.decoded) : result.readback?.value} (match=${result.readback?.match}).`
               : `Action ${action} completed.`;
     } else {
       const blockers = (result?.blockers || []).map(item => item.code).filter(Boolean);

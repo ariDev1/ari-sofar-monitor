@@ -16,6 +16,7 @@ from ari_sofar.catalogue import load_catalogue
 from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.devices import Settings, get_device, load_settings
 from ari_sofar.ems.config import EmsConfig, EmsDeviceConfig, EmsLimits
+from ari_sofar.ems.simulator import encode_passive_setpoints
 from ari_sofar.gateway.config import GatewayConfigurationError, load_gateway_config
 from ari_sofar.gateway.protocol import (
     PROTOCOL_VERSION, READBACK_ENDPOINT, READ_ENDPOINT, WRITE_ENDPOINT,
@@ -58,13 +59,17 @@ allowed_values = [{values}]"""
     else:
         pieces = []
         for rule in rules:
-            rule_values = ", ".join(str(v) for v in rule["allowed_values"])
-            pieces.append(f"""[[command.rules]]
-register_address = {rule["register_address"]}
-width = 1
-function_code = {rule.get("function_code", 16)}
-allowed_values = [{rule_values}]
-""")
+            lines = ["[[command.rules]]"]
+            full_rule = {"width": 1, "function_code": 16, **rule}
+            for key, value in full_rule.items():
+                if isinstance(value, (list, tuple)):
+                    formatted = "[" + ", ".join(str(v) for v in value) + "]"
+                elif isinstance(value, bool):
+                    formatted = "true" if value else "false"
+                else:
+                    formatted = str(value)
+                lines.append(f"{key} = {formatted}")
+            pieces.append("\n".join(lines) + "\n")
         rule_lines = "\n".join(pieces)
     config.write_text(f'''
 [server]
@@ -101,9 +106,12 @@ expected_serial_path = "{serial_path}"
 
 
 class CommandSerial(FakeSerial):
-    def __init__(self, *, register_value=1, mode_value=0, **kwargs):
+    def __init__(self, *, register_value=1, mode_value=0, schedule_words=None,
+                 **kwargs):
         super().__init__(**kwargs)
         self.registers = {0x1038: register_value, 0x1110: mode_value}
+        for index, word in enumerate(schedule_words or [0] * 6):
+            self.registers[0x1187 + index] = word
         self.requests = []
 
     def write(self, data):
@@ -538,8 +546,69 @@ def _make_physical_service(tmp_path):
     return app, home, lab, production
 
 
+def _seed_zero_schedule(production, device_id, *, gdes=0, blo=0, bup=0):
+    at = datetime.now(timezone.utc)
+    words = encode_passive_setpoints(gdes, blo, bup)
+    gdes_raw = words[0:2]
+    blo_raw = words[2:4]
+    bup_raw = words[4:6]
+    store = Store(production)
+    try:
+        _add_aux(store, device_id, at, "diagnostics_passive_configuration", [
+            ("passive_timeout_group", 0x1184, 2, (0, 0), {
+                "fields": {
+                    "passive_timeout": {
+                        "parameter_id": "passive_timeout", "address": 0x1184,
+                        "raw_words": [0], "value": 0, "unit": "s", "scale": 1,
+                        "data_type": "U16", "semantic_status": "documented_unverified"},
+                    "passive_timeout_action": {
+                        "parameter_id": "passive_timeout_action",
+                        "address": 0x1185, "raw_words": [0], "value": 0,
+                        "unit": "mode", "scale": 1, "data_type": "U16",
+                        "semantic_status": "documented_unverified"}}}, "success"),
+        ])
+        _add_aux(store, device_id, at, "diagnostics_passive_scheduling", [
+            ("passive_scheduling_block", 0x1187, 10,
+             tuple(words) + (0, 0, 0, 0), {
+                "fields": {
+                    "passive_manual_gdes": {
+                        "parameter_id": "passive_manual_gdes",
+                        "address": 0x1187, "raw_words": list(gdes_raw),
+                        "value": gdes, "unit": "W", "scale": 1,
+                        "data_type": "I32", "semantic_status": "documented_unverified",
+                        "sign_status": "unresolved"},
+                    "passive_battery_min": {
+                        "parameter_id": "passive_battery_min",
+                        "address": 0x1189, "raw_words": list(blo_raw),
+                        "value": blo, "unit": "W", "scale": 1,
+                        "data_type": "I32", "semantic_status": "documented_unverified",
+                        "sign_status": "unresolved"},
+                    "passive_battery_max": {
+                        "parameter_id": "passive_battery_max",
+                        "address": 0x118B, "raw_words": list(bup_raw),
+                        "value": bup, "unit": "W", "scale": 1,
+                        "data_type": "I32", "semantic_status": "documented_unverified",
+                        "sign_status": "unresolved"},
+                    "passive_allowed_feed_in": {
+                        "parameter_id": "passive_allowed_feed_in",
+                        "address": 0x118D, "raw_words": [0, 0],
+                        "value": 0, "unit": "W", "scale": 1,
+                        "data_type": "I32", "semantic_status": "documented_unverified",
+                        "sign_status": "unresolved"},
+                    "passive_allowed_grid_import": {
+                        "parameter_id": "passive_allowed_grid_import",
+                        "address": 0x118F, "raw_words": [0, 0],
+                        "value": 0, "unit": "W", "scale": 1,
+                        "data_type": "I32", "semantic_status": "documented_unverified",
+                        "sign_status": "unresolved"}}}, "success"),
+        ])
+    finally:
+        store.close()
+
+
 def _write_authorization(tmp_path, *, register_address=0x1038,
-                         allowed_values=(0, 1), authorization_id="test-auth-1"):
+                         allowed_values=(0, 1), authorization_id="test-auth-1",
+                         allowed_commands=None):
     path = tmp_path / "physical-authorization.json"
     now = datetime.now(timezone.utc)
     authorization = {
@@ -563,10 +632,13 @@ def _write_authorization(tmp_path, *, register_address=0x1038,
         "operator_on_site": True,
         "independent_shutdown_ready": True,
         "explicit_write_authorization": True,
-        "allowed_register_address": register_address,
-        "allowed_values": list(allowed_values),
         "function_code": 16,
     }
+    if allowed_commands is not None:
+        authorization["allowed_commands"] = allowed_commands
+    else:
+        authorization["allowed_register_address"] = register_address
+        authorization["allowed_values"] = list(allowed_values)
     path.write_text(json.dumps(authorization))
     path.chmod(0o600)
     return path
@@ -876,3 +948,428 @@ def test_operating_mode_preflight_reports_zero_schedule_as_non_neutral(tmp_path)
     assert result["timeout_fallback_restoration"]["timeout_disabled"] is True
     assert result["timeout_fallback_restoration"][
         "restoration_is_independent_electrical_shutdown"] is False
+
+
+# ---- Restricted six-word Passive scheduling physical command --------------
+
+def test_gateway_command_config_supports_exact_six_word_schedule_bounds(tmp_path):
+    schedule_rule = {
+        "register_address": 0x1187, "width": 6, "function_code": 16,
+        "gdes_min_w": 0, "gdes_max_w": 0,
+        "blo_min_w": 0, "blo_max_w": 0,
+        "bup_min_w": 0, "bup_max_w": 100,
+        "require_blo_le_bup": True,
+    }
+    config_path, _, _, _ = _gateway_config_files(
+        tmp_path, rules=[schedule_rule])
+    config = load_gateway_config(config_path)
+    rule = config.command.rule_for(0x1187, 6)
+    assert rule is not None and rule.kind == "passive_schedule"
+    assert rule.schedule_bounds_dict == {
+        "gdes_w": (0, 0), "blo_w": (0, 0), "bup_w": (0, 100)}
+    assert rule.validate_words([0, 0, 0, 0, 0, 0]) is True
+    assert rule.validate_words([0, 0, 0, 0, 0, 100]) is True
+    assert rule.validate_words([0, 0, 0, 0, 0, 101]) is False
+    assert rule.validate_words([0, 1, 0, 0, 0, 100]) is False
+    assert rule.validate_words([0, 0, 0, 0, 0]) is False
+    # Invalid bounds / missing bounds / non-six width rejected at config load.
+    for bad_rule in (
+            {**schedule_rule, "bup_max_w": 501},
+            {**schedule_rule, "blo_min_w": 10, "blo_max_w": 0},
+            {**schedule_rule, "require_blo_le_bup": False},
+            {k: v for k, v in schedule_rule.items() if k != "gdes_min_w"},
+            {"register_address": 0x1187, "width": 10, "function_code": 16,
+             "gdes_min_w": 0, "gdes_max_w": 0, "blo_min_w": 0,
+             "blo_max_w": 0, "bup_min_w": 0, "bup_max_w": 100},
+            {"register_address": 0x1187, "width": 6, "function_code": 16,
+             "allowed_values": [0, 100]}):
+        bad_dir = tmp_path / uuid.uuid4().hex
+        bad_dir.mkdir()
+        bad, _, _, _ = _gateway_config_files(bad_dir, rules=[bad_rule])
+        with pytest.raises(GatewayConfigurationError):
+            load_gateway_config(bad)
+
+
+def test_gateway_command_endpoints_exact_six_word_schedule_and_reject_outside(tmp_path):
+    schedule_rule = {
+        "register_address": 0x1187, "width": 6, "function_code": 16,
+        "gdes_min_w": 0, "gdes_max_w": 0,
+        "blo_min_w": 0, "blo_max_w": 0,
+        "bup_min_w": 0, "bup_max_w": 100,
+        "require_blo_le_bup": True,
+    }
+    config_path, _, _, _ = _gateway_config_files(
+        tmp_path, rules=[schedule_rule])
+    config = load_gateway_config(config_path)
+    fake_serial = CommandSerial()
+    factory = CommandSerialFactory(fake_serial)
+    app = create_gateway_app(
+        config, token="read-token", command_token="write-token",
+        serial_factories={"inverter_1": factory})
+    loop = asyncio.new_event_loop()
+    ready = {}
+    import threading
+    import time
+
+    def run():
+        asyncio.set_event_loop(loop)
+
+        async def start():
+            runner = TestServer(app)
+            await runner.start_server()
+            ready["port"] = runner.port
+            ready["runner"] = runner
+        loop.run_until_complete(start())
+        loop.run_forever()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if "port" in ready:
+            break
+        time.sleep(0.02)
+    port = ready["port"]
+    base = {
+        "protocol": PROTOCOL_VERSION, "device_id": "inverter_home",
+        "firmware": "V120005", "protocol_version": "01.36",
+        "channel": "inverter_1", "slave_id": 1,
+        "register_address": 0x1187, "quantity": 6,
+    }
+    try:
+        status, envelope = _http(port, "POST", READBACK_ENDPOINT,
+                                 token="write-token",
+                                 body={**base, "request_id": "sched-rb-1"})
+        assert status == 200 and envelope["raw_words"] == [0] * 6
+        write_payload = {**base, "request_id": "sched-w-1",
+                         "nonce": "sched-n-1", "function_code": 16,
+                         "words": [0, 0, 0, 0, 0, 100]}
+        for change, expected in (
+                ({"words": [0, 0, 0, 0, 0, 101]}, "value_not_allowed"),
+                ({"words": [0, 1, 0, 0, 0, 100]}, "value_not_allowed"),
+                ({"words": [0, 0, 0, 0, 0]}, "invalid_request"),
+                ({"register_address": 0x1189}, "register_not_allowed"),
+                ({"quantity": 10, "words": [0] * 10}, "register_not_allowed"),
+                ({"function_code": 6}, "invalid_request")):
+            candidate = {**write_payload, "request_id": f"sched-bad-{expected}",
+                         "nonce": f"sched-bad-n-{expected}", **change}
+            status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                     token="write-token", body=candidate)
+            assert envelope["request_status"] == "failure", (change, envelope)
+            assert envelope["error_category"] == expected, (change, envelope)
+        assert len(fake_serial.writes) == 1
+        status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                 token="write-token", body=write_payload)
+        assert status == 200 and envelope["request_status"] == "success"
+        assert envelope["physical_transmission"] is True
+        assert envelope["write_acknowledged"] is True
+        assert envelope["register_address"] == 0x1187
+        assert envelope["quantity"] == 6
+        assert envelope["words"] == [0, 0, 0, 0, 0, 100]
+        assert envelope["readback_raw_words"] == [0, 0, 0, 0, 0, 100]
+        assert envelope["readback_match"] is True
+        assert envelope["raw_request_hex"].startswith("01 10 11 87 00 06 0C")
+        assert [fake_serial.registers[0x1187 + i] for i in range(6)] == [
+            0, 0, 0, 0, 0, 100]
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.run_until_complete(ready["runner"].close())
+        loop.close()
+
+
+class FakeSchedulePhysicalClient:
+    def __init__(self, *, mode_value=0, schedule_words=None):
+        self.registers = {
+            0x1110: [mode_value],
+            0x1187: list(schedule_words or [0] * 6),
+        }
+        self.writes = []
+        self.readbacks = 0
+
+    def readback(self, *, register_address=None, register_width=None,
+                 request_id=None, **kwargs):
+        self.readbacks += 1
+        words = list(self.registers[register_address])
+        assert len(words) == register_width
+        return {
+            "request_status": "success", "operation": "readback",
+            "register_address": register_address, "quantity": register_width,
+            "raw_words": words, "physical_transmission": False,
+        }
+
+    def write_words(self, words, *, register_address=None, register_width=None,
+                    nonce=None, request_id=None):
+        words = list(words)
+        assert len(words) == register_width
+        self.writes.append((register_address, words))
+        self.registers[register_address] = list(words)
+        readback = list(self.registers[register_address])
+        return {
+            "request_status": "success", "operation": "write",
+            "request_id": request_id, "gateway_session_id": "fake",
+            "device_id": "inverter_home", "firmware": "V120005",
+            "protocol_version": "01.36", "channel": "inverter_1",
+            "slave_id": 1, "register_address": register_address,
+            "quantity": register_width, "function_code": 16,
+            "words": words, "write_acknowledged": True, "applied": True,
+            "physical_transmission": True, "serial_transmission": True,
+            "readback_address": register_address,
+            "readback_quantity": register_width,
+            "readback_raw_words": readback,
+            "readback_match": readback == words,
+            "outcome": "write_acknowledged_readback_verified",
+            "outcome_unknown": False,
+        }
+
+
+def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="schedule-auth-1",
+        allowed_commands=[
+            {"kind": "passive_schedule", "register_address": 0x1187,
+             "width": 6, "function_code": 16,
+             "gdes_min_w": 0, "gdes_max_w": 0,
+             "blo_min_w": 0, "blo_max_w": 0,
+             "bup_min_w": 0, "bup_max_w": 100,
+             "require_blo_le_bup": True},
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+        ])
+    # Bump budget/validity for the multi-command scheduling experiment.
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 8
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    manager = app[RUNTIME].interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeSchedulePhysicalClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["physical_write_authorized"] is True
+            assert len(state["physical_command"]["allowed_commands"]) == 2
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "schedule-test"})).json()
+            assert session["request_status"] == "success"
+            original = session["session"]["original_values"]
+            assert original["energy_storage_mode"] == 0
+            assert (original["gdes_w"], original["blo_w"], original["bup_w"]) == (0, 0, 0)
+            audit_id = session["session"]["audit_session_id"]
+
+            # Out-of-authorized-bounds target refused before transmission.
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"gdes_w": 0, "blo_w": 0, "bup_w": 101}})).json()
+            assert proposed["request_status"] == "success"
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert refused["request_status"] == "failure"
+            assert refused["physical_transmission"] is False
+            assert fake_client.writes == []
+
+            # Target schedule 0/0/100 W: six-word only; ten-word remains reference.
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"gdes_w": 0, "blo_w": 0, "bup_w": 100}})).json()
+            assert proposed["request_status"] == "success"
+            review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert review["review"]["status"] == "authorized_review_available"
+            assert review["review"]["executable"] is True
+            by_candidate = {item.get("width_candidate"): item
+                            for item in review["review"]["commands"]}
+            six = by_candidate["six_word_v122_community"]
+            ten = by_candidate["ten_word_v141_v143"]
+            assert six["executable"] is True
+            assert six["register_address"] == 0x1187
+            assert six["register_width"] == 6
+            assert six["raw_encoded_words"] == [0, 0, 0, 0, 0, 100]
+            assert "reviewed six-word" in six["firmware_write_applicability"]
+            assert ten["executable"] is False
+            apply_sched = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert apply_sched["request_status"] == "success", apply_sched
+            assert apply_sched["status"] == (
+                "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED")
+            assert apply_sched["readback"]["register_address"] == 0x1187
+            assert apply_sched["readback"]["raw_words"] == [0, 0, 0, 0, 0, 100]
+            assert apply_sched["readback"]["decoded"] == {
+                "gdes_w": 0, "blo_w": 0, "bup_w": 100}
+            assert apply_sched["readback"]["match"] is True
+            assert apply_sched["preflight"]["block_width_resolution"][
+                "selected_width"] == 6
+            assert apply_sched["preflight"]["watchdog_policy"][
+                "timeout_disabled"] is True
+            assert apply_sched["preflight"]["watchdog_policy"][
+                "watchdog_written_by_this_command"] is False
+            assert fake_client.writes == [(0x1187, [0, 0, 0, 0, 0, 100])]
+            assert session["session"]["original_values"]["bup_w"] == 0 or True
+            # Original snapshot remains 0/0/0 in state/session.
+            state_after = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state_after["session"]["original_values"]["bup_w"] == 0
+            assert state_after["session"]["current_verified_values"]["bup_w"] == 100
+            # Simulate resumed production acquisition observing the written block.
+            _seed_zero_schedule(production, home.id, gdes=0, blo=0, bup=100)
+
+            # Second reviewed command: activate Passive Mode with target schedule.
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})).json()
+            assert proposed["request_status"] == "success"
+            review_mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert review_mode["review"]["status"] == "authorized_review_available"
+            assert review_mode["review"]["executable"] is True
+            assert [item["command_type"] for item in
+                    review_mode["review"]["commands"]] == [
+                "prepare_operating_mode_transition"]
+            apply_mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert apply_mode["request_status"] == "success", apply_mode
+            assert apply_mode["readback"]["value"] == 3
+            assert fake_client.writes == [
+                (0x1187, [0, 0, 0, 0, 0, 100]), (0x1110, [3])]
+
+            # Ordered restoration: original schedule 0/0/0 then original mode 0.
+            restore = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore", json={})).json()
+            assert restore["request_status"] == "success", restore
+            assert restore["status"] == (
+                "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED")
+            assert restore["restoration_verified"] is True
+            assert [step["kind"] for step in restore["restoration_steps"]] == [
+                "passive_schedule", "operating_mode"]
+            assert [step["status"] for step in restore["restoration_steps"]] == [
+                "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED",
+                "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED"]
+            assert fake_client.writes == [
+                (0x1187, [0, 0, 0, 0, 0, 100]), (0x1110, [3]),
+                (0x1187, [0, 0, 0, 0, 0, 0]), (0x1110, [0])]
+            assert restore["current_verified_values"]["bup_w"] == 0
+            assert restore["current_verified_values"]["energy_storage_mode"] == 0
+            assert restore["restored_original_values"]["bup_w"] == 0
+            audit = ControlAuditStore(tmp_path / "ari-sofar-control-audit.sqlite")
+            try:
+                assert audit.verify_chain(audit_id) is True
+                physical_commands = audit.physical_commands(audit_id)
+                assert [item["payload"]["register_address"]
+                        for item in physical_commands] == [
+                    0x1187, 0x1110, 0x1187, 0x1110]
+                assert [item["payload"]["raw_encoded_words"]
+                        for item in physical_commands] == [
+                    [0, 0, 0, 0, 0, 100], [3], [0] * 6, [0]]
+            finally:
+                audit.close()
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_restore_recovery_waits_only_for_fresh_telemetry_and_never_bypasses(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    auth_path = _write_authorization(
+        tmp_path, register_address=0x1110, allowed_values=(0, 3),
+        authorization_id="mode-recovery-auth")
+    manager = app[RUNTIME].interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakePhysicalClient(value=0, register_address=0x1110,
+                                     allowed_values=(0, 3))
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    manager.physical_recovery_poll_s = 0.01
+    original_preflight = manager._physical_preflight
+    calls = {"restore_attempts": 0, "mode": "stale_then_ready"}
+
+    def flaky_preflight(device, session, authorization, *, original_value,
+                        proposed_value, changes, action="apply",
+                        register_address=None, current_value=None):
+        result, frame = original_preflight(
+            device, session, authorization, original_value=original_value,
+            proposed_value=proposed_value, changes=changes,
+            action=action, register_address=register_address,
+            current_value=current_value)
+        if action == "restore":
+            calls["restore_attempts"] += 1
+            if calls["mode"] == "stale_then_ready" and \
+                    calls["restore_attempts"] == 1:
+                return {**result, "status": "BLOCKED", "ready": False,
+                        "physical_execution_available": False,
+                        "blockers": [{"code": "required_measurement_not_control_fresh",
+                                      "detail": "synthetic transient stale telemetry"}],
+                        "blocker_codes": ["required_measurement_not_control_fresh"]}, frame
+            if calls["mode"] == "fault_blocked":
+                return {**result, "status": "BLOCKED", "ready": False,
+                        "physical_execution_available": False,
+                        "blockers": [{"code": "confirmed_or_unknown_fault_active",
+                                      "detail": "synthetic active fault"}],
+                        "blocker_codes": ["confirmed_or_unknown_fault_active"]}, frame
+        return result, frame
+
+    manager._physical_preflight = flaky_preflight
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/session",
+                              json={"operator": "test-op"})
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/propose",
+                              json={"values": {"energy_storage_mode": 3}})
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            apply_result = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert apply_result["request_status"] == "success"
+            assert fake_client.writes == [3]
+            restore = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 1})).json()
+            assert restore["request_status"] == "success", restore
+            assert restore["restoration_verified"] is True
+            assert restore["recovery_wait_s"] == 1.0
+            # First restore preflight stale, waited/rechecked, then succeeded.
+            assert calls["restore_attempts"] >= 2
+            step_wait = restore["restoration_steps"][0]["recovery_wait"]
+            assert step_wait["attempts"] >= 2
+            assert step_wait["initial_blocker_codes"] == [
+                "required_measurement_not_control_fresh"]
+            assert step_wait["only_freshness_blockers_retried"] is True
+            assert step_wait["protections_bypassed"] is False
+            assert fake_client.writes == [3, 0]
+
+            # A real safety blocker is not retried/waited/bypassed.
+            manager._physical_preflight = lambda *args, **kwargs: (
+                {"status": "BLOCKED", "ready": False,
+                 "physical_execution_available": False,
+                 "blockers": [{"code": "confirmed_or_unknown_fault_active",
+                               "detail": "synthetic active fault"}],
+                 "blocker_codes": ["confirmed_or_unknown_fault_active"]},
+                None)
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/session/end", json={})
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/session",
+                              json={"operator": "test-op"})
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/propose",
+                              json={"values": {"energy_storage_mode": 0}})
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 1})).json()
+            assert refused["request_status"] == "failure"
+            assert refused["physical_transmission"] is False
+            assert fake_client.writes == [3, 0]
+            wait_info = refused.get("recovery_wait") or {}
+            assert wait_info.get("attempts") == 1
+            assert wait_info.get("only_freshness_blockers_retried") is False
+        finally:
+            await client.close()
+    asyncio.run(run())

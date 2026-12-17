@@ -329,8 +329,11 @@ class GatewayChannel:
                 return "function_not_allowed", "Only reviewed FC16 is permitted"
             if not isinstance(words, (list, tuple)) or len(words) != width:
                 return "invalid_request", "FC16 words must match exact width"
-            if any(isinstance(word, bool) or not isinstance(word, int) or
-                   word not in rule.allowed_values for word in words):
+            if not rule.validate_words(words):
+                if rule.kind == "passive_schedule":
+                    return "value_not_allowed", (
+                        "FC16 six-word passive schedule is outside the exact "
+                        f"authorized bounds/order for 0x{register_address:04X}")
                 return "value_not_allowed", (
                     f"FC16 value is outside the exact "
                     f"{set(rule.allowed_values)} allowlist for "
@@ -669,11 +672,7 @@ class GatewayChannel:
                      "allowed_values": list(self._write_rule.allowed_values)}
                     if self._write_rule is not None else None),
                 "command_write_rules": [
-                    {"register_address": rule.register_address,
-                     "width": rule.width,
-                     "function_code": rule.function_code,
-                     "allowed_values": list(rule.allowed_values)}
-                    for rule in self._write_rules],
+                    rule.to_public_dict() for rule in self._write_rules],
                 "command_write_rule_count": len(self._write_rules),
                 "session_active": transport is not None,
                 "busy": busy,

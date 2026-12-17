@@ -26,11 +26,14 @@ from ari_sofar.command.unbalanced_support import (
     COMMAND_FUNCTION_CODE, COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
     MAX_SESSION_COMMANDS, MAX_SESSION_DURATION_S,
     OPERATING_MODE_ALLOWED_VALUES, OPERATING_MODE_REGISTER_ADDRESS,
-    OPERATING_MODE_REGISTER_WIDTH, PHYSICAL_CHANNEL,
-    PHYSICAL_DEVICE_ID, PHYSICAL_FIRMWARE, PHYSICAL_PROTOCOL_VERSION,
-    PHYSICAL_SLAVE_ID, SUPPORTED_COMMAND_POLICIES, PhysicalCommandClient,
-    PhysicalCommandError, PhysicalCommandTransportError, authorization_path,
+    OPERATING_MODE_REGISTER_WIDTH, PASSIVE_SCHEDULE_FIELDS,
+    PASSIVE_SCHEDULE_REGISTER_ADDRESS, PASSIVE_SCHEDULE_REGISTER_WIDTH,
+    PHYSICAL_CHANNEL, PHYSICAL_DEVICE_ID, PHYSICAL_FIRMWARE,
+    PHYSICAL_PROTOCOL_VERSION, PHYSICAL_SLAVE_ID,
+    SUPPORTED_COMMAND_POLICIES, PhysicalCommandClient, PhysicalCommandError,
+    PhysicalCommandTransportError, authorization_path,
     build_physical_command_plan, evaluate_operating_mode_preflight,
+    evaluate_passive_schedule_preflight,
     evaluate_unbalanced_support_preflight, exact_changes_summary,
     load_physical_command_authorization, validate_command_token_file,
 )
@@ -47,7 +50,8 @@ from ari_sofar.ems.config import default_disabled_config
 from ari_sofar.ems.models import iso_now, parse_timestamp
 from ari_sofar.ems.reporting import frame_metrics
 from ari_sofar.ems.simulator import (
-    encode_passive_scheduling, encode_passive_setpoints,
+    decode_passive_setpoints, encode_passive_scheduling,
+    encode_passive_setpoints,
 )
 
 INTERACTIVE_CONTRACT = "interactive_physical_control_v1"
@@ -77,7 +81,24 @@ PHYSICAL_COMMAND_POLICIES = (
         "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES),
         "command_category": "operating_mode_selection",
     },
+    {
+        "command_type": "prepare_combined_passive_target",
+        "parameter": "passive_schedule",
+        "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+        "register_hex": "0x1187",
+        "width": PASSIVE_SCHEDULE_REGISTER_WIDTH,
+        "function_code": COMMAND_FUNCTION_CODE,
+        "allowed_values": [],
+        "command_category": "passive_scheduling",
+    },
 )
+MAX_RECOVERY_WAIT_S = 120.0
+DEFAULT_RESTORE_RECOVERY_WAIT_S = 90.0
+RETRYABLE_FRESHNESS_BLOCKER_CODES = frozenset({
+    "required_measurement_not_control_fresh",
+    "passive_schedule_readback_stale",
+    "persisted_passive_schedule_mismatch",
+})
 
 PARAMETERS = (
     {
@@ -108,9 +129,10 @@ PARAMETERS = (
         "evidence_source": "SOFAR V1.22/2021/V1.41/V1.43; 0x1185 must be written with 0x1184",
         "proposal_editable": True, "proposal_kind": "integer",
         "evidence_key": "passive_timeout",
-        "restriction": ("Restricted: grouped write compatibility and physical watchdog "
-                        "fallback/reset behavior are unverified; physical command "
-                        "gateway, authorization and safety prerequisites are not satisfied."),
+        "restriction": ("Restricted: reviewed scheduling experiment keeps stored "
+                        "watchdog timeout/action 0/0 disabled/inert and does not write "
+                        "0x1184/0x1185; no automatic fallback is assumed; supervised "
+                        "restoration and independent electrical shutdown remain required."),
     },
     {
         "key": "timeout_action",
@@ -134,12 +156,13 @@ PARAMETERS = (
         "sign_convention": "+ = grid import, − = grid export (manufacturer documented)",
         "documented_range": {"min": -2147483648, "max": 2147483647},
         "range_evidence": "V1.22 row 657/2021 row 1187/V1.41/V1.43 section 5.12 I32 W",
-        "evidence_source": "SOFAR V1.22/2021/V1.41/V1.43; 6-word and 10-word block compatibility unresolved",
+        "evidence_source": "SOFAR V1.22/2021/V1.41/V1.43; reviewed physical block is six-word 0x1187/6; ten-word extension read-only preserved",
         "proposal_editable": True, "proposal_kind": "integer",
         "evidence_key": "passive_manual_gdes",
-        "restriction": ("Restricted: ARI reads ten scheduling words, but write compatibility "
-                        "for the six-word vs ten-word block and FC16 grouping is unverified; "
-                        "physical command gateway, authorization and safety prerequisites are not satisfied."),
+        "restriction": ("Restricted: reviewed physical scheduling uses six-word FC16 0x1187/6 "
+                        "Gdes/Blo/Bup within explicit authorization bounds; ten-word 0x118D-0x1190 "
+                        "extension is not written; Gdes=0 targets zero grid exchange but does not "
+                        "guarantee zero actual grid import."),
     },
     {
         "key": "blo_w",
@@ -152,9 +175,9 @@ PARAMETERS = (
         "evidence_source": "SOFAR V1.22/V1.41/V1.43; 2021 PDF row 1189 has a text conflict",
         "proposal_editable": True, "proposal_kind": "integer",
         "evidence_key": "passive_battery_min",
-        "restriction": ("Restricted: six-word vs ten-word write compatibility and "
-                        "bound/equal-bound behavior are unverified; physical command "
-                        "gateway, authorization and safety prerequisites are not satisfied."),
+        "restriction": ("Restricted: reviewed six-word FC16 0x1187/6 block writes Gdes/Blo/Bup "
+                        "within explicit authorization bounds and preserves Blo <= Bup; "
+                        "watchdog remains 0/0 disabled and restoration preserves original block."),
     },
     {
         "key": "bup_w",
@@ -167,9 +190,9 @@ PARAMETERS = (
         "evidence_source": "SOFAR V1.22/V1.41/V1.43; 6-word and 10-word block compatibility unresolved",
         "proposal_editable": True, "proposal_kind": "integer",
         "evidence_key": "passive_battery_max",
-        "restriction": ("Restricted: six-word vs ten-word write compatibility and "
-                        "bound/clamping behavior are unverified; physical command "
-                        "gateway, authorization and safety prerequisites are not satisfied."),
+        "restriction": ("Restricted: reviewed six-word FC16 0x1187/6 block writes Gdes/Blo/Bup "
+                        "within explicit authorization bounds and preserves Blo <= Bup; "
+                        "watchdog remains 0/0 disabled and restoration preserves original block."),
     },
     {
         "key": "allowed_feed_in_w",
@@ -891,10 +914,10 @@ def _restriction_entries(readiness: Mapping[str, Any]) -> list[dict[str, Any]]:
             "code": "firmware_write_width_unverified",
             "category": "missing_firmware_documentation",
             "detail": ("ARI V120005/01.36 physically reads the ten-word 0x1187-0x1190 "
-                       "block, but write compatibility for the six-word block "
-                       "(V1.22/community/sofar-modbus) versus the ten-word block "
-                       "(V1.41/V1.43), FC16 grouping and activation order is not "
-                       "manufacturer-confirmed for this firmware."),
+                       "block. The reviewed physical scheduling command resolves this to the "
+                       "six-word 0x1187/6 FC16 Gdes/Blo/Bup block (V1.22/2021/community "
+                       "evidence); the later V1.41/V1.43 ten-word extension adds ambiguous "
+                       "0x118D/0x118F sign/scope and is preserved read-only, never written."),
         },
         {
             "code": "timeout_action_semantics_conflict",
@@ -1424,6 +1447,7 @@ class InteractiveControlManager:
         self.physical_client_factory = physical_client_factory
         self.physical_post_write_wait_s = max(
             0.0, float(physical_post_write_wait_s))
+        self.physical_recovery_poll_s = 0.5
 
     def _device(self, device_id: str):
         try:
@@ -1510,15 +1534,19 @@ class InteractiveControlManager:
             if session is not None:
                 proposed_values = dict(session["proposed"])
                 if physical_authorization is not None:
-                    auth_hex = f"0x{physical_authorization.allowed_register_address:04X}"
-                    auth_values = set(physical_authorization.allowed_values)
+                    scope_labels = [
+                        (f"0x{scope.register_address:04X}/{scope.register_width} "
+                         + (f"{list(scope.allowed_values)}"
+                            if scope.allowed_values else
+                            str({f: list(b) for f, b in scope.bounds_dict.items()})))
+                        for scope in physical_authorization.command_scopes]
                     session["physical_authorization_public"] = {
                         "granted": True,
                         "physical_write_authorized": True,
                         "authorization": physical_authorization.to_public_dict(),
                         "reason": ("Short-lived owner-only explicit physical "
-                                   f"authorization is active for exact {auth_hex} "
-                                   f"{auth_values}"),
+                                   "authorization is active for exact scopes: "
+                                   + "; ".join(scope_labels)),
                     }
                 else:
                     session.pop("physical_authorization_public", None)
@@ -1558,19 +1586,52 @@ class InteractiveControlManager:
             "metrics": summary_metrics,
         }
         if physical_authorization is not None:
+            active_scope = physical_authorization.command_scopes[0]
             active_policy = SUPPORTED_COMMAND_POLICIES[
-                physical_authorization.allowed_register_address]
-            active_address = physical_authorization.allowed_register_address
-            active_values = list(physical_authorization.allowed_values)
+                active_scope.register_address]
+            active_address = active_scope.register_address
+            active_values = list(active_scope.allowed_values)
             active_parameter = active_policy["parameter"]
-            active_category = ("ac_power_regulation"
-                               if active_address == COMMAND_REGISTER_ADDRESS
-                               else "operating_mode_selection")
+            active_category = {
+                COMMAND_REGISTER_ADDRESS: "ac_power_regulation",
+                OPERATING_MODE_REGISTER_ADDRESS: "operating_mode_selection",
+                PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
+            }[active_address]
+            active_width = active_scope.register_width
+            active_scope_public = active_scope.to_public_dict()
+            authorized_commands = [
+                {**scope.to_public_dict(),
+                 "device_id": PHYSICAL_DEVICE_ID,
+                 "firmware": PHYSICAL_FIRMWARE,
+                 "protocol_version": PHYSICAL_PROTOCOL_VERSION,
+                 "gateway_channel": PHYSICAL_CHANNEL,
+                 "slave_id": PHYSICAL_SLAVE_ID,
+                 "command_type": {
+                     COMMAND_REGISTER_ADDRESS: "prepare_unbalanced_support_mode",
+                     OPERATING_MODE_REGISTER_ADDRESS: "prepare_operating_mode_transition",
+                     PASSIVE_SCHEDULE_REGISTER_ADDRESS: "prepare_combined_passive_target",
+                 }[scope.register_address],
+                 "command_category": {
+                     COMMAND_REGISTER_ADDRESS: "ac_power_regulation",
+                     OPERATING_MODE_REGISTER_ADDRESS: "operating_mode_selection",
+                     PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
+                 }[scope.register_address]}
+                for scope in physical_authorization.command_scopes]
         else:
             active_address = COMMAND_REGISTER_ADDRESS
             active_values = list(COMMAND_ALLOWED_VALUES)
             active_parameter = "unbalanced_support"
             active_category = "ac_power_regulation"
+            active_width = 1
+            active_scope_public = None
+            authorized_commands = [
+                {**policy,
+                 "device_id": PHYSICAL_DEVICE_ID,
+                 "firmware": PHYSICAL_FIRMWARE,
+                 "protocol_version": PHYSICAL_PROTOCOL_VERSION,
+                 "gateway_channel": PHYSICAL_CHANNEL,
+                 "slave_id": PHYSICAL_SLAVE_ID}
+                for policy in PHYSICAL_COMMAND_POLICIES]
         return {
             "contract": INTERACTIVE_CONTRACT,
             "research_only": True,
@@ -1593,19 +1654,12 @@ class InteractiveControlManager:
                     "register_hex": f"0x{active_address:04X}",
                     "parameter": active_parameter,
                     "command_category": active_category,
-                    "width": 1,
+                    "width": active_width,
                     "function_code": COMMAND_FUNCTION_CODE,
                     "allowed_values": active_values,
+                    "scope": active_scope_public,
                 },
-                "allowed_commands": [
-                    {**policy,
-                     "device_id": PHYSICAL_DEVICE_ID,
-                     "firmware": PHYSICAL_FIRMWARE,
-                     "protocol_version": PHYSICAL_PROTOCOL_VERSION,
-                     "gateway_channel": PHYSICAL_CHANNEL,
-                     "slave_id": PHYSICAL_SLAVE_ID}
-                    for policy in PHYSICAL_COMMAND_POLICIES
-                ],
+                "allowed_commands": authorized_commands,
                 "other_commands": "prepared_only_or_refused",
                 "session_execution": (session.get("physical_execution")
                                       if session else None),
@@ -1645,6 +1699,15 @@ class InteractiveControlManager:
                     "schedule (zeros are active setpoints, not neutral), timeout=0 "
                     "disables automatic fallback, restoration to 0 is an explicit "
                     "inverse write, and BMS/fault protections remain required"),
+                "passive_schedule_0x1187": (
+                    "Reviewed physical scheduling block is six-word 0x1187/6 FC16 "
+                    "Gdes/Blo/Bup within explicit authorized bounds; ten-word "
+                    "0x118D-0x1190 extension is read-only preserved and not written. "
+                    "Watchdog timeout/action remains stored 0/0 disabled/inert with no "
+                    "automatic fallback; Gdes=0 targets zero grid exchange but does "
+                    "not guarantee zero actual grid import. Restoration preserves the "
+                    "captured original scheduling block and operating mode and waits "
+                    "boundedly for fresh telemetry without bypassing protections."),
                 "delta_capacitors": "permanently connected; do not disconnect",
                 "battery_charging_while_alarm_bit28_set_observed": True,
                 "battery_charging_while_alarm_bit28_set_note": (
@@ -1699,6 +1762,9 @@ class InteractiveControlManager:
             "status": session["status"],
             "started_at": session["started_at"],
             "original_values": dict(session["original"]),
+            "current_verified_values": dict(
+                session.get("current_verified") or session["original"]),
+            "current_verified_at": session.get("current_verified_at"),
             "original_raw_words": dict(session["original_raw_words"]),
             "original_observed_at": dict(session["original_observed_at"]),
             "extended_original_values": dict(session["extended_original"]),
@@ -1983,6 +2049,8 @@ class InteractiveControlManager:
                             "no second Modbus master or serial port was opened.",
                 },
             }
+            session["current_verified"] = dict(original)
+            session["current_verified_at"] = started_at
             self._sessions[device.id] = session
         return {"request_status": "success", "session": self._session_public(session),
                 "state": self.state(device_id)}
@@ -2090,14 +2158,16 @@ class InteractiveControlManager:
     def _command_review(self, device, session, restrictions,
                         physical_authorization=None) -> dict[str, Any]:
         original = session["original"]
+        current_verified = session.get("current_verified") or dict(original)
         proposed = session["proposed"]
         commands = []
         firmware = getattr(device, "firmware", None) or ARI_FIRMWARE
         editable_keys = tuple(PARAMETER_BY_KEY) + tuple(AC_PROPOSAL_KEYS)
-        changes = {key: {"original": original.get(key),
-                         "proposed": proposed.get(key)}
+        changes = {key: {"original": current_verified.get(key),
+                         "proposed": proposed.get(key),
+                         "captured_original": original.get(key)}
                    for key in editable_keys
-                   if proposed.get(key) != original.get(key)}
+                   if proposed.get(key) != current_verified.get(key)}
         readiness = _command_readiness(restrictions, session)
         readiness_by_category = {item["category"]: item for item in readiness}
         restrictions_by_code = {item["code"]: item for item in restrictions}
@@ -2126,7 +2196,7 @@ class InteractiveControlManager:
             })
             commands.append(plan_dict)
 
-        if proposed.get("energy_storage_mode") != original.get("energy_storage_mode"):
+        if proposed.get("energy_storage_mode") != current_verified.get("energy_storage_mode"):
             plan = prepare_command_plan(
                 CommandType.PREPARE_OPERATING_MODE_TRANSITION,
                 device_id=device.id, firmware=firmware, transport="remote_rtu",
@@ -2140,8 +2210,8 @@ class InteractiveControlManager:
             add_plan(plan.to_dict(), width_candidate="single_register_fc16",
                      command_category="operating_mode_selection",
                      extra_restrictions=extra)
-        if proposed.get("timeout_s") != original.get("timeout_s") or \
-                proposed.get("timeout_action") != original.get("timeout_action"):
+        if proposed.get("timeout_s") != current_verified.get("timeout_s") or \
+                proposed.get("timeout_action") != current_verified.get("timeout_action"):
             plan = prepare_command_plan(
                 CommandType.PREPARE_WATCHDOG_CONFIGURATION,
                 device_id=device.id, firmware=firmware, transport="remote_rtu",
@@ -2150,7 +2220,7 @@ class InteractiveControlManager:
             add_plan(plan.to_dict(), width_candidate="two_word_timeout_group_fc16",
                      command_category="passive_scheduling")
         setpoint_changed = any(
-            proposed.get(key) != original.get(key)
+            proposed.get(key) != current_verified.get(key)
             for key in ("gdes_w", "blo_w", "bup_w"))
         if setpoint_changed:
             gdes = proposed["gdes_w"]
@@ -2216,10 +2286,10 @@ class InteractiveControlManager:
                 })
         feed_mode_changed = (
             proposed.get("feed_in_limitation_mode") !=
-            original.get("feed_in_limitation_mode"))
+            current_verified.get("feed_in_limitation_mode"))
         feed_power_changed = (
             proposed.get("feed_in_power_limit_w") !=
-            original.get("feed_in_power_limit_w"))
+            current_verified.get("feed_in_power_limit_w"))
         if feed_mode_changed or feed_power_changed:
             mode_value = proposed.get("feed_in_limitation_mode")
             power_value = proposed.get("feed_in_power_limit_w")
@@ -2291,7 +2361,7 @@ class InteractiveControlManager:
                 add_plan(command,
                          width_candidate="two_word_feed_in_limit_block_fc16",
                          command_category="ac_power_regulation")
-        if proposed.get("unbalanced_support") != original.get("unbalanced_support"):
+        if proposed.get("unbalanced_support") != current_verified.get("unbalanced_support"):
             value = proposed.get("unbalanced_support")
             command = {
                 "command_id": str(uuid.uuid4()),
@@ -2318,14 +2388,13 @@ class InteractiveControlManager:
                      command_category="ac_power_regulation")
         only_unbalanced = set(changes) == {"unbalanced_support"}
         only_mode = set(changes) == {"energy_storage_mode"}
-        auth_address = (physical_authorization.allowed_register_address
-                        if physical_authorization is not None else None)
-        auth_values = (set(physical_authorization.allowed_values)
-                       if physical_authorization is not None else set())
+        only_schedule = (bool(changes) and
+                         set(changes).issubset(set(PASSIVE_SCHEDULE_FIELDS)))
         exact_unbalanced = bool(
             physical_authorization is not None and only_unbalanced and
-            auth_address == COMMAND_REGISTER_ADDRESS and
-            auth_values == set(COMMAND_ALLOWED_VALUES) and
+            physical_authorization.has_scope(
+                COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
+                COMMAND_ALLOWED_VALUES) and
             len(commands) == 1 and
             commands[0].get("command_type") == "prepare_unbalanced_support_mode" and
             commands[0].get("function_code") == COMMAND_FUNCTION_CODE and
@@ -2334,42 +2403,82 @@ class InteractiveControlManager:
             commands[0].get("raw_encoded_words") in ([0], [1]))
         exact_mode = bool(
             physical_authorization is not None and only_mode and
-            auth_address == OPERATING_MODE_REGISTER_ADDRESS and
-            auth_values == set(OPERATING_MODE_ALLOWED_VALUES) and
+            physical_authorization.has_scope(
+                OPERATING_MODE_REGISTER_ADDRESS, OPERATING_MODE_REGISTER_WIDTH,
+                OPERATING_MODE_ALLOWED_VALUES) and
             len(commands) == 1 and
             commands[0].get("command_type") == "prepare_operating_mode_transition" and
             commands[0].get("function_code") == COMMAND_FUNCTION_CODE and
             commands[0].get("register_address") == OPERATING_MODE_REGISTER_ADDRESS and
             commands[0].get("register_width") == OPERATING_MODE_REGISTER_WIDTH and
             commands[0].get("raw_encoded_words") in ([0], [3]))
-        physical_executable = bool(exact_unbalanced or exact_mode)
+        schedule_scope = (physical_authorization.scope_for(
+            PASSIVE_SCHEDULE_REGISTER_ADDRESS, PASSIVE_SCHEDULE_REGISTER_WIDTH)
+            if physical_authorization is not None else None)
+        schedule_commands = [
+            item for item in commands
+            if item.get("command_type") == "prepare_combined_passive_target"
+            and item.get("register_address") == PASSIVE_SCHEDULE_REGISTER_ADDRESS
+            and item.get("register_width") == PASSIVE_SCHEDULE_REGISTER_WIDTH]
+        proposed_schedule = {field: proposed.get(field)
+                             for field in PASSIVE_SCHEDULE_FIELDS}
+        schedule_bounds_ok = False
+        if schedule_scope is not None:
+            schedule_bounds_ok, _reason = schedule_scope.validate_schedule_values(
+                proposed_schedule)
+        exact_schedule = bool(
+            physical_authorization is not None and only_schedule and
+            schedule_scope is not None and schedule_scope.kind == "passive_schedule" and
+            schedule_bounds_ok and len(schedule_commands) == 1 and
+            schedule_commands[0].get("function_code") == COMMAND_FUNCTION_CODE)
+        physical_executable = bool(exact_unbalanced or exact_mode or exact_schedule)
         if physical_executable:
-            commands[0]["executable"] = True
-            commands[0]["physical_transmission"] = False
-            commands[0]["physical_execution_available"] = True
+            target_command = (schedule_commands[0] if exact_schedule else commands[0])
+            target_command["executable"] = True
+            target_command["physical_transmission"] = False
+            target_command["physical_execution_available"] = True
             if exact_unbalanced:
-                commands[0]["restrictions"] = [
-                    code for code in commands[0].get("restrictions", [])
+                target_command["restrictions"] = [
+                    code for code in target_command.get("restrictions", [])
                     if code != "unbalanced_support_effectiveness_unverified"
                 ]
-                commands[0]["command_specific_note"] = (
+                target_command["command_specific_note"] = (
                     "Exact authorized physical command candidate: FC16 0x1038 {0,1}; "
                     "requires active owner-only authorization, fresh pre-write readback, "
                     "command-specific safety preflight and immediate readback verification.")
-            else:
-                commands[0]["restrictions"] = [
-                    code for code in commands[0].get("restrictions", [])
+            elif exact_mode:
+                target_command["restrictions"] = [
+                    code for code in target_command.get("restrictions", [])
                     if code not in (
                         "mode_write_function_code_and_transition_semantics_unverified",
                         "mode_peak_shaving_behavior_unverified",
                         "watchdog_not_verified",
                     )
                 ]
-                commands[0]["command_specific_note"] = (
+                target_command["command_specific_note"] = (
                     "Exact authorized physical command candidate: FC16 0x1110 {0,3}; "
                     "stored Passive schedule/timeout/fallback/restoration and BMS/fault "
                     "preflight, fresh pre-write 0x1110 readback and immediate readback "
                     "verification are required; 0x1038 acceptance is not a prerequisite.")
+            else:
+                target_command["firmware_write_applicability"] = (
+                    "reviewed six-word 0x1187/6 selected for V120005/01.36")
+                target_command["write_width_verified"] = True
+                target_command["restrictions"] = [
+                    code for code in target_command.get("restrictions", [])
+                    if code not in (
+                        "firmware_write_width_unverified",
+                        "allowed_feed_in_import_semantics_conflict",
+                        "watchdog_not_verified",
+                    )
+                ]
+                target_command["command_specific_note"] = (
+                    "Exact authorized physical command candidate: FC16 0x1187/6 "
+                    "six-word Gdes/Blo/Bup block within authorized bounds; ten-word "
+                    "0x1187/10 extension remains read-only/not executed; Passive "
+                    "watchdog remains stored 0/0 disabled/inert and no automatic "
+                    "fallback is assumed; Gdes=0 target does not guarantee zero actual "
+                    "grid import.")
         status = "no_changes" if not commands else (
             "authorized_review_available" if physical_executable else
             "prepared_review_only")
@@ -2407,10 +2516,12 @@ class InteractiveControlManager:
             "no_automatic_retry": True,
             "note": ("Review only. There is no unrestricted write interface and no "
                      "physical command is transmitted by review. Only the exact "
-                     "authorized 0x1038/1 FC16 {0,1} or 0x1110/1 FC16 {0,3} command "
-                     "can be executable; six-word and ten-word Passive scheduling and "
-                     "grouped AC-regulation writes remain prepared-only/refused. "
-                     "Command-specific prerequisites are in command_readiness."),
+                     "authorized 0x1038/1 FC16 {0,1}, 0x1110/1 FC16 {0,3} or "
+                     "six-word 0x1187/6 FC16 Gdes/Blo/Bup block can be executable; "
+                     "the ten-word 0x1187/10 extension and grouped AC-regulation "
+                     "writes remain prepared-only/refused. Apply one reviewed command "
+                     "at a time (scheduling block, then mode); restoration preserves "
+                     "the captured original scheduling block and operating mode."),
         }
         return review
 
@@ -2528,10 +2639,7 @@ class InteractiveControlManager:
             firmware=PHYSICAL_FIRMWARE,
             protocol_version=PHYSICAL_PROTOCOL_VERSION,
             token_file=authorization.command_token_file,
-            register_address=authorization.allowed_register_address,
-            allowed_values=authorization.allowed_values,
-            register_width=SUPPORTED_COMMAND_POLICIES[
-                authorization.allowed_register_address]["width"],
+            command_scopes=authorization.command_scopes,
             use_tls=bool(getattr(device, "use_tls", False)),
             ca_file=getattr(device, "ca_file", None),
             network_timeout_s=max(4.0, float(getattr(device, "network_timeout_s", 4.0))),
@@ -2597,18 +2705,30 @@ class InteractiveControlManager:
 
     def _physical_preflight(self, device, session, authorization, *,
                             original_value, proposed_value, changes,
+                            current_value=None,
                             action: str = "apply",
                             register_address: int | None = None):
         frame = self._fresh_frame_for_physical(device)
         evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
-        register = (register_address if register_address is not None else
-                    (authorization.allowed_register_address
-                     if authorization is not None else COMMAND_REGISTER_ADDRESS))
+        if register_address is not None:
+            register = register_address
+        elif authorization is not None:
+            register = authorization.command_scopes[0].register_address
+        else:
+            register = COMMAND_REGISTER_ADDRESS
         if register == OPERATING_MODE_REGISTER_ADDRESS:
             preflight = evaluate_operating_mode_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
                 firmware=getattr(device, "firmware", "") or "",
                 authorization=authorization, original_value=original_value,
+                proposed_value=proposed_value, changes=changes, action=action)
+        elif register == PASSIVE_SCHEDULE_REGISTER_ADDRESS:
+            preflight = evaluate_passive_schedule_preflight(
+                frame=frame, evidence=evidence, device_id=device.id,
+                firmware=getattr(device, "firmware", "") or "",
+                authorization=authorization,
+                current_value=(current_value if current_value is not None
+                               else original_value),
                 proposed_value=proposed_value, changes=changes, action=action)
         else:
             preflight = evaluate_unbalanced_support_preflight(
@@ -2618,31 +2738,70 @@ class InteractiveControlManager:
                 proposed_value=proposed_value, changes=changes)
         return preflight, frame
 
+    def _readback_with_scope(self, client, register: int, width: int):
+        if hasattr(client, "write_words"):
+            return client.readback(register_address=register,
+                                   register_width=width)
+        try:
+            return client.readback(register_address=register,
+                                   register_width=width)
+        except TypeError:
+            return client.readback()
+
+    @staticmethod
+    def _format_value(value):
+        if isinstance(value, Mapping):
+            return ",".join(f"{key}={value.get(key)}"
+                            for key in PASSIVE_SCHEDULE_FIELDS if key in value)
+        return str(value)
+
     def _execute_physical_command(
-        self, device, session, authorization, *, proposed_value: int,
+        self, device, session, authorization, *, proposed_value,
         action: str, changes: Mapping[str, Any], review=None,
         register_address: int | None = None,
+        recovery_wait_s: float = 0.0,
     ) -> dict[str, Any]:
         requested_at = iso_now()
-        register = (register_address if register_address is not None else
-                    authorization.allowed_register_address)
+        if register_address is not None:
+            register = register_address
+        elif authorization is not None:
+            register = authorization.command_scopes[0].register_address
+        else:
+            register = COMMAND_REGISTER_ADDRESS
         policy = SUPPORTED_COMMAND_POLICIES[register]
         parameter = policy["parameter"]
-        allowed_values = policy["allowed_values"]
+        allowed_values = policy.get("allowed_values") or ()
         register_hex = policy["hex"]
         width = policy["width"]
-        command_type = ("prepare_unbalanced_support_mode"
-                        if register == COMMAND_REGISTER_ADDRESS else
-                        "prepare_operating_mode_transition")
-        apply_category = ("ac_power_regulation"
-                          if register == COMMAND_REGISTER_ADDRESS else
-                          "operating_mode_selection")
+        is_schedule = register == PASSIVE_SCHEDULE_REGISTER_ADDRESS
+        command_type = {
+            COMMAND_REGISTER_ADDRESS: "prepare_unbalanced_support_mode",
+            OPERATING_MODE_REGISTER_ADDRESS: "prepare_operating_mode_transition",
+            PASSIVE_SCHEDULE_REGISTER_ADDRESS: "prepare_combined_passive_target",
+        }[register]
+        apply_category = {
+            COMMAND_REGISTER_ADDRESS: "ac_power_regulation",
+            OPERATING_MODE_REGISTER_ADDRESS: "operating_mode_selection",
+            PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
+        }[register]
         outcome_category = apply_category if action == "apply" else "configuration_restoration"
-        original_value = session["original"].get(parameter)
+        current_verified = dict(session.get("current_verified") or session["original"])
+        if is_schedule:
+            current_value = {field: current_verified.get(field)
+                             for field in PASSIVE_SCHEDULE_FIELDS}
+            proposed_value = {field: (proposed_value or {}).get(field)
+                              if isinstance(proposed_value, Mapping) else None
+                              for field in PASSIVE_SCHEDULE_FIELDS}
+            original_value = {field: session["original"].get(field)
+                              for field in PASSIVE_SCHEDULE_FIELDS}
+        else:
+            original_value = session["original"].get(parameter)
+            current_value = current_verified.get(parameter)
         try:
             plan = build_physical_command_plan(
                 device.id, getattr(device, "firmware", ""),
-                value=proposed_value, original_value=original_value,
+                value=proposed_value, original_value=(
+                    current_value if is_schedule else original_value),
                 register_address=register)
         except PhysicalCommandError as exc:
             plan = {
@@ -2653,9 +2812,16 @@ class InteractiveControlManager:
                 "register_address": register,
                 "register_width": width,
                 "function_code": COMMAND_FUNCTION_CODE,
-                "raw_encoded_words": [proposed_value],
-                "proposed_value": {parameter: proposed_value},
-                "original_value": {parameter: original_value},
+                "raw_encoded_words": (
+                    [proposed_value] if not is_schedule else []),
+                "proposed_value": (
+                    {field: proposed_value.get(field)
+                     for field in PASSIVE_SCHEDULE_FIELDS}
+                    if is_schedule else {parameter: proposed_value}),
+                "original_value": (
+                    {field: current_value.get(field)
+                     for field in PASSIVE_SCHEDULE_FIELDS}
+                    if is_schedule else {parameter: original_value}),
                 "prepared_only": True,
                 "executable": False,
                 "physical_transmission": False,
@@ -2664,10 +2830,10 @@ class InteractiveControlManager:
             }
         if review is not None:
             matching = [item for item in review.get("commands") or []
-                        if item.get("command_type") == command_type]
-            if len(matching) == 1 and matching[0].get("function_code") == COMMAND_FUNCTION_CODE \
-                    and matching[0].get("register_address") == register \
-                    and matching[0].get("register_width") == width:
+                        if item.get("command_type") == command_type
+                        and item.get("register_address") == register
+                        and item.get("register_width") == width]
+            if len(matching) == 1:
                 plan["command_id"] = matching[0].get("command_id", plan["command_id"])
         live_before = _live_payload(self.runtime, device)
         electrical_before = self._electrical_snapshot(live_before)
@@ -2734,12 +2900,17 @@ class InteractiveControlManager:
                 blockers=[{"code": "physical_authorization_changed",
                            "detail": "Authorization must remain unchanged for the session"}])
         authorization = reloaded
-        if authorization.allowed_register_address != register:
+        scope = (authorization.scope_for(register, width)
+                 if is_schedule else None)
+        if is_schedule:
+            scope_ok = bool(scope is not None and scope.kind == "passive_schedule")
+        else:
+            scope_ok = authorization.has_scope(register, width, allowed_values)
+        if not scope_ok:
             return refused(
                 "REFUSED_AUTHORIZATION_INVALID",
                 "physical_authorization_rejected",
-                f"Active authorization scope 0x{authorization.allowed_register_address:04X} "
-                f"does not match command register {register_hex}",
+                f"Active authorization scope does not match command {register_hex}/{width}",
                 blockers=[{"code": "physical_authorization_scope_mismatch",
                            "detail": "Authorization register/value scope mismatch"}])
 
@@ -2778,16 +2949,51 @@ class InteractiveControlManager:
                 blockers=[{"code": "physical_session_duration_exceeded",
                            "detail": f"elapsed {elapsed:.1f}s > {limit_duration}s"}])
 
-        preflight, _frame = self._physical_preflight(
-            device, session, authorization, original_value=original_value,
-            proposed_value=proposed_value, changes=changes, action=action,
-            register_address=register)
+        recovery_wait_requested = max(0.0, min(float(recovery_wait_s or 0.0),
+                                               MAX_RECOVERY_WAIT_S))
+        wait_started = time.monotonic()
+        attempts = 0
+        initial_blocker_codes = None
+        preflight = None
+        frame = None
+        while True:
+            preflight, frame = self._physical_preflight(
+                device, session, authorization, original_value=original_value,
+                proposed_value=proposed_value, changes=changes,
+                current_value=current_value, action=action,
+                register_address=register)
+            attempts += 1
+            if preflight.get("ready"):
+                break
+            blocker_codes = [item.get("code") for item in preflight.get("blockers") or []]
+            if initial_blocker_codes is None:
+                initial_blocker_codes = blocker_codes
+            if recovery_wait_requested <= 0 or not blocker_codes or \
+                    any(code not in RETRYABLE_FRESHNESS_BLOCKER_CODES
+                        for code in blocker_codes):
+                break
+            remaining = recovery_wait_requested - (time.monotonic() - wait_started)
+            if remaining <= 0:
+                break
+            time.sleep(min(max(0.01, self.physical_recovery_poll_s), remaining))
+        recovery_wait_info = {
+            "requested_s": recovery_wait_requested,
+            "waited_s": round(max(0.0, time.monotonic() - wait_started), 3),
+            "attempts": attempts,
+            "initial_blocker_codes": initial_blocker_codes or [],
+            "only_freshness_blockers_retried": bool(
+                initial_blocker_codes and all(
+                    code in RETRYABLE_FRESHNESS_BLOCKER_CODES
+                    for code in initial_blocker_codes)),
+            "protections_bypassed": False,
+        }
         if not preflight["ready"]:
             return refused(
                 "REFUSED_PRECONDITIONS_NOT_SATISFIED",
                 "physical_execution_restricted",
                 "Command-specific physical preflight blocked the write; no write was transmitted.",
-                blockers=preflight["blockers"], preflight=preflight)
+                blockers=preflight["blockers"], preflight=preflight,
+                extra={"recovery_wait": recovery_wait_info})
 
         try:
             client = self._physical_client_for(device, authorization)
@@ -2796,7 +3002,8 @@ class InteractiveControlManager:
                 "REFUSED_GATEWAY_CLIENT_UNAVAILABLE",
                 "physical_command_client_unavailable", str(exc),
                 blockers=[{"code": "physical_command_client_unavailable",
-                           "detail": str(exc)}], preflight=preflight)
+                           "detail": str(exc)}], preflight=preflight,
+                extra={"recovery_wait": recovery_wait_info})
 
         # Pause/drain monitoring before the fresh pre-write readback and keep
         # the single serial owner quiet until write+readback finishes. This
@@ -2813,7 +3020,7 @@ class InteractiveControlManager:
         try:
             # Fresh live readback immediately before transmission. No write yet.
             try:
-                pre_readback = client.readback()
+                pre_readback = self._readback_with_scope(client, register, width)
             except (PhysicalCommandTransportError, PhysicalCommandError) as exc:
                 release_gate()
                 return refused(
@@ -2822,59 +3029,128 @@ class InteractiveControlManager:
                     f"Fresh pre-write {register_hex} readback failed: {exc}",
                     blockers=[{"code": "prewrite_readback_failed",
                                "detail": str(exc)}], preflight=preflight,
-                    extra={"readback_error_category": getattr(exc, "category", None)})
+                    extra={"readback_error_category": getattr(exc, "category", None),
+                           "recovery_wait": recovery_wait_info})
         except BaseException:
             release_gate()
             raise
         current_words = pre_readback.get("raw_words")
-        current_value = current_words[0] if isinstance(current_words, list) and \
-            len(current_words) == width else None
-        if current_value not in allowed_values:
+        valid_words = (isinstance(current_words, list) and len(current_words) == width
+                       and all(isinstance(w, int) and not isinstance(w, bool)
+                               and 0 <= w <= 0xFFFF for w in current_words))
+        current_scalar = None
+        current_block = None
+        if valid_words and is_schedule:
+            try:
+                current_block = decode_passive_setpoints(current_words)
+            except ValueError:
+                valid_words = False
+        elif valid_words:
+            current_scalar = current_words[0]
+        if not valid_words or (
+                not is_schedule and current_scalar not in allowed_values):
             release_gate()
             return refused(
                 "REFUSED_PREWRITE_READBACK_FAILED",
                 "prewrite_readback_invalid",
-                f"Fresh pre-write {register_hex} value {current_value!r} is outside "
-                f"{set(allowed_values)}",
+                f"Fresh pre-write {register_hex} readback is invalid or outside exact scope",
                 blockers=[{"code": "prewrite_readback_invalid",
-                           "detail": "Pre-write readback not in exact allowlist"}],
-                preflight=preflight)
-        if action == "apply" and current_value != original_value:
-            release_gate()
-            return refused(
-                "REFUSED_PREWRITE_READBACK_MISMATCH",
-                "prewrite_readback_mismatch",
-                f"Pre-write {register_hex} readback {current_value} != captured original "
-                f"{original_value}",
-                blockers=[{"code": "prewrite_readback_mismatch",
-                           "detail": "Device value changed since session snapshot"}],
-                preflight=preflight,
-                extra={"pre_write_readback": {
-                    "raw_words": list(current_words), "value": current_value}})
-        if action == "restore" and current_value == original_value:
-            release_gate()
-            outcome = {
-                "request_status": "success",
-                "error_category": None,
-                "status": "ALREADY_ORIGINAL_NO_WRITE",
-                "requested_at": requested_at,
-                "executed": False,
-                "applied": False,
-                "physical_transmission": False,
-                "physical_write_authorized": True,
-                "command_category": outcome_category,
-                "command": plan,
-                "preflight": preflight,
-                "pre_write_readback": {
-                    "raw_words": list(current_words), "value": current_value},
-                "electrical_before": electrical_before,
-                "electrical_after": electrical_before,
-                "message": (f"Fresh readback already equals captured original "
-                            f"{original_value}; no restoration write was needed or transmitted."),
-                "no_automatic_retry": True,
-            }
-            return outcome
+                           "detail": "Pre-write readback not in exact allowlist/encoding"}],
+                preflight=preflight, extra={"recovery_wait": recovery_wait_info})
+        prewrite_info = (
+            {"raw_words": list(current_words), "decoded": current_block,
+             "value": current_block}
+            if is_schedule else
+            {"raw_words": list(current_words), "value": current_scalar})
+        if not is_schedule:
+            if action == "apply" and current_scalar != original_value:
+                release_gate()
+                return refused(
+                    "REFUSED_PREWRITE_READBACK_MISMATCH",
+                    "prewrite_readback_mismatch",
+                    f"Pre-write {register_hex} readback {current_scalar} != captured "
+                    f"original {original_value}",
+                    blockers=[{"code": "prewrite_readback_mismatch",
+                               "detail": "Device value changed since session snapshot"}],
+                    preflight=preflight,
+                    extra={"pre_write_readback": prewrite_info,
+                           "recovery_wait": recovery_wait_info})
+            if action == "restore" and current_scalar == original_value:
+                release_gate()
+                return {
+                    "request_status": "success",
+                    "error_category": None,
+                    "status": "ALREADY_ORIGINAL_NO_WRITE",
+                    "requested_at": requested_at,
+                    "executed": False,
+                    "applied": False,
+                    "physical_transmission": False,
+                    "physical_write_authorized": True,
+                    "command_category": outcome_category,
+                    "command": plan,
+                    "preflight": preflight,
+                    "pre_write_readback": prewrite_info,
+                    "electrical_before": electrical_before,
+                    "electrical_after": electrical_before,
+                    "recovery_wait": recovery_wait_info,
+                    "message": (f"Fresh readback already equals captured original "
+                                f"{original_value}; no restoration write was needed "
+                                "or transmitted."),
+                    "no_automatic_retry": True,
+                }
+        else:
+            if action == "apply" and current_block != current_value:
+                release_gate()
+                return refused(
+                    "REFUSED_PREWRITE_READBACK_MISMATCH",
+                    "prewrite_readback_mismatch",
+                    f"Pre-write {register_hex} readback {current_block} != current "
+                    f"verified schedule {current_value}",
+                    blockers=[{"code": "prewrite_readback_mismatch",
+                               "detail": "Device schedule block changed since current verified state"}],
+                    preflight=preflight,
+                    extra={"pre_write_readback": prewrite_info,
+                           "recovery_wait": recovery_wait_info})
+            if action == "restore":
+                if current_block == proposed_value:
+                    release_gate()
+                    return {
+                        "request_status": "success",
+                        "error_category": None,
+                        "status": "ALREADY_ORIGINAL_NO_WRITE",
+                        "requested_at": requested_at,
+                        "executed": False,
+                        "applied": False,
+                        "physical_transmission": False,
+                        "physical_write_authorized": True,
+                        "command_category": outcome_category,
+                        "command": plan,
+                        "preflight": preflight,
+                        "pre_write_readback": prewrite_info,
+                        "electrical_before": electrical_before,
+                        "electrical_after": electrical_before,
+                        "recovery_wait": recovery_wait_info,
+                        "message": (f"Fresh readback already equals captured original "
+                                    f"schedule {proposed_value}; no restoration write "
+                                    "was needed or transmitted."),
+                        "no_automatic_retry": True,
+                    }
+                if current_block != current_value:
+                    release_gate()
+                    return refused(
+                        "REFUSED_PREWRITE_READBACK_MISMATCH",
+                        "prewrite_readback_mismatch",
+                        f"Pre-write {register_hex} readback {current_block} != current "
+                        f"verified schedule {current_value}",
+                        blockers=[{"code": "prewrite_readback_mismatch",
+                                   "detail": "Device schedule block changed since current verified state"}],
+                        preflight=preflight,
+                        extra={"pre_write_readback": prewrite_info,
+                               "recovery_wait": recovery_wait_info})
 
+        desired_words = (encode_passive_setpoints(
+            proposed_value["gdes_w"], proposed_value["blo_w"],
+            proposed_value["bup_w"]) if is_schedule else [proposed_value])
         nonce = str(uuid.uuid4())
         request_id = str(uuid.uuid4())
         attempt_before = self._electrical_snapshot(
@@ -2886,27 +3162,39 @@ class InteractiveControlManager:
             "command": plan,
             "authorization": authorization.to_public_dict(),
             "preflight": preflight,
-            "pre_write_readback": {
-                "raw_words": list(current_words), "value": current_value},
+            "pre_write_readback": prewrite_info,
             "electrical_before": attempt_before,
             "acquisition_gate": gate_note,
+            "recovery_wait": recovery_wait_info,
             "summary": (f"Physical {action} prepared for {register_hex}: "
-                        f"{current_value} -> {proposed_value}"),
+                        f"{self._format_value(current_block if is_schedule else current_scalar)}"
+                        f" -> {self._format_value(proposed_value)}"),
             "display_label": "Physical write prepared",
             "physical_transmission": False,
             "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
         })
-        # Increment budget before trying the transport: a timeout/unknown
-        # outcome must consume the bounded command opportunity and never retry.
         physical_state["command_count"] = count + 1
         envelope = None
         error = None
         try:
             try:
-                envelope = client.write(proposed_value, nonce=nonce,
-                                        request_id=request_id)
+                if hasattr(client, "write_words"):
+                    envelope = client.write_words(
+                        desired_words, register_address=register,
+                        register_width=width, nonce=nonce, request_id=request_id)
+                elif is_schedule:
+                    raise PhysicalCommandError(
+                        "Physical client does not support six-word schedule writes")
+                else:
+                    envelope = client.write(proposed_value, nonce=nonce,
+                                            request_id=request_id)
             except PhysicalCommandTransportError as exc:
                 error = exc
+            except PhysicalCommandError as exc:
+                error = PhysicalCommandTransportError(
+                    str(exc), category="client_validation_error",
+                    physical_transmission=False, outcome_unknown=False,
+                    write_acknowledged=False)
         finally:
             release_gate()
 
@@ -2941,12 +3229,12 @@ class InteractiveControlManager:
                 "command_category": outcome_category,
                 "command": plan,
                 "preflight": preflight,
-                "pre_write_readback": {
-                    "raw_words": list(current_words), "value": current_value},
+                "pre_write_readback": prewrite_info,
                 "transmission_result": transmission,
                 "readback": None,
                 "electrical_before": electrical_before,
                 "electrical_after": electrical_after,
+                "recovery_wait": recovery_wait_info,
                 "message": ("Physical write failed or outcome is uncertain; "
                             "no automatic retry was performed. " + str(error)),
                 "no_automatic_retry": True,
@@ -2969,11 +3257,26 @@ class InteractiveControlManager:
             return outcome
 
         readback_words = envelope.get("readback_raw_words")
-        readback_value = (readback_words[0]
-                          if isinstance(readback_words, list) and
-                          len(readback_words) == width else None)
-        readback_match = bool(envelope.get("readback_match")) and \
-            readback_words == [proposed_value] and readback_value == proposed_value
+        readback_valid = (isinstance(readback_words, list) and
+                          len(readback_words) == width and
+                          all(isinstance(w, int) and not isinstance(w, bool) and
+                              0 <= w <= 0xFFFF for w in readback_words))
+        if is_schedule:
+            try:
+                readback_decoded = (decode_passive_setpoints(readback_words)
+                                    if readback_valid else None)
+            except ValueError:
+                readback_decoded = None
+            readback_match = bool(envelope.get("readback_match")) and \
+                readback_words == desired_words and readback_decoded == proposed_value
+            readback_value = readback_decoded
+        else:
+            readback_scalar = (readback_words[0]
+                               if readback_valid and len(readback_words) == 1
+                               else None)
+            readback_match = bool(envelope.get("readback_match")) and \
+                readback_words == desired_words and readback_scalar == proposed_value
+            readback_value = readback_scalar
         # Resume polling only after the acquisition gate has been released.
         live_after, new_cycle_observed = self._wait_for_post_write_cycle(
             device, live_before.get("cycle_id"))
@@ -2988,6 +3291,9 @@ class InteractiveControlManager:
             "source": "gateway_immediate_fc03_readback_after_fc16",
             "physical_transmission": True,
         }
+        if is_schedule:
+            readback["decoded"] = readback_value
+            readback["register_width"] = width
         self._record_physical_command_audit(
             session, plan, preflight, envelope, readback,
             electrical_before, electrical_after, True)
@@ -3005,13 +3311,13 @@ class InteractiveControlManager:
                 "command_category": outcome_category,
                 "command": plan,
                 "preflight": preflight,
-                "pre_write_readback": {
-                    "raw_words": list(current_words), "value": current_value},
+                "pre_write_readback": prewrite_info,
                 "transmission_result": envelope,
                 "readback": readback,
                 "electrical_before": electrical_before,
                 "electrical_after": electrical_after,
                 "new_cycle_observed_after_write": new_cycle_observed,
+                "recovery_wait": recovery_wait_info,
                 "message": ("FC16 write was acknowledged but immediate readback "
                             "does not match the written value; no automatic retry/restore"),
                 "no_automatic_retry": True,
@@ -3026,6 +3332,15 @@ class InteractiveControlManager:
             })
             return outcome
 
+        # Update current verified state only after readback matches.
+        updated_verified = dict(current_verified)
+        if is_schedule:
+            for field in PASSIVE_SCHEDULE_FIELDS:
+                updated_verified[field] = proposed_value[field]
+        else:
+            updated_verified[parameter] = proposed_value
+        session["current_verified"] = updated_verified
+        session["current_verified_at"] = iso_now()
         outcome = {
             "request_status": "success",
             "error_category": None,
@@ -3041,15 +3356,18 @@ class InteractiveControlManager:
             "command_category": outcome_category,
             "command": plan,
             "preflight": preflight,
-            "pre_write_readback": {
-                "raw_words": list(current_words), "value": current_value},
+            "pre_write_readback": prewrite_info,
             "transmission_result": envelope,
             "readback": readback,
             "electrical_before": electrical_before,
             "electrical_after": electrical_after,
             "new_cycle_observed_after_write": new_cycle_observed,
+            "recovery_wait": recovery_wait_info,
             "authorization": authorization.to_public_dict(),
-            "message": (f"FC16 write {register_hex} {current_value} -> {proposed_value} "
+            "current_verified_values": dict(updated_verified),
+            "message": (f"FC16 write {register_hex} "
+                        f"{self._format_value(current_block if is_schedule else current_scalar)}"
+                        f" -> {self._format_value(proposed_value)} "
                         "acknowledged and immediate readback verified."),
             "no_automatic_retry": True,
         }
@@ -3059,8 +3377,8 @@ class InteractiveControlManager:
             "write_acknowledged": True, "readback": readback,
             "electrical_after": electrical_after,
             "authorization": authorization.to_public_dict(),
-            "summary": (f"Physical {action} {register_hex} {current_value} -> "
-                        f"{proposed_value} acknowledged and verified"),
+            "recovery_wait": recovery_wait_info,
+            "summary": (f"Physical {action} {register_hex} acknowledged and verified"),
             "display_label": ("Physical apply verified" if action == "apply"
                               else "Physical restore verified"),
             "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
@@ -3132,7 +3450,8 @@ class InteractiveControlManager:
             }
             authorization, auth_error = self._physical_authorization_for(device)
             if authorization is not None or auth_error is not None:
-                changes = exact_changes_summary(session["original"], session["proposed"])
+                current_verified = session.get("current_verified") or session["original"]
+                changes = exact_changes_summary(current_verified, session["proposed"])
                 if authorization is None:
                     outcome = {
                         "request_status": "failure",
@@ -3160,25 +3479,57 @@ class InteractiveControlManager:
                         "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
                     })
                 else:
-                    if authorization.allowed_register_address == \
-                            OPERATING_MODE_REGISTER_ADDRESS:
-                        outcome = self._execute_physical_command(
-                            device, session, authorization,
-                            proposed_value=session["proposed"].get("energy_storage_mode"),
-                            action="apply", changes=changes, review=review,
-                            register_address=OPERATING_MODE_REGISTER_ADDRESS)
-                    elif authorization.allowed_register_address == \
-                            COMMAND_REGISTER_ADDRESS:
-                        outcome = self._execute_physical_command(
-                            device, session, authorization,
-                            proposed_value=session["proposed"].get("unbalanced_support"),
-                            action="apply", changes=changes, review=review,
-                            register_address=COMMAND_REGISTER_ADDRESS)
+                    executable_commands = [item for item in review.get("commands") or []
+                                           if item.get("executable") is True]
+                    changed_keys = set(changes)
+                    schedule_changed = bool(
+                        changed_keys & set(PASSIVE_SCHEDULE_FIELDS))
+                    if len(executable_commands) == 1:
+                        register = executable_commands[0].get("register_address")
+                    elif authorization.has_scope(
+                            PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                            PASSIVE_SCHEDULE_REGISTER_WIDTH) and schedule_changed:
+                        register = PASSIVE_SCHEDULE_REGISTER_ADDRESS
+                    elif authorization.has_scope(
+                            OPERATING_MODE_REGISTER_ADDRESS,
+                            OPERATING_MODE_REGISTER_WIDTH,
+                            OPERATING_MODE_ALLOWED_VALUES) and \
+                            "energy_storage_mode" in changed_keys:
+                        register = OPERATING_MODE_REGISTER_ADDRESS
+                    elif authorization.has_scope(
+                            COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
+                            COMMAND_ALLOWED_VALUES) and \
+                            "unbalanced_support" in changed_keys:
+                        register = COMMAND_REGISTER_ADDRESS
+                    elif len(authorization.command_scopes) == 1:
+                        register = authorization.command_scopes[0].register_address
                     else:
-                        outcome = self._execute_physical_command(
-                            device, session, authorization,
-                            proposed_value=session["proposed"].get("unbalanced_support"),
-                            action="apply", changes=changes, review=review)
+                        register = PASSIVE_SCHEDULE_REGISTER_ADDRESS
+                    if register == PASSIVE_SCHEDULE_REGISTER_ADDRESS:
+                        proposed_payload = {
+                            field: session["proposed"].get(field)
+                            for field in PASSIVE_SCHEDULE_FIELDS}
+                    elif register == OPERATING_MODE_REGISTER_ADDRESS:
+                        proposed_payload = session["proposed"].get(
+                            "energy_storage_mode")
+                    elif register == COMMAND_REGISTER_ADDRESS:
+                        proposed_payload = session["proposed"].get(
+                            "unbalanced_support")
+                    else:
+                        proposed_payload = None
+                    recovery_wait = 0.0
+                    if body and isinstance(body, Mapping):
+                        try:
+                            recovery_wait = float(
+                                body.get("recovery_wait_s", 0.0))
+                        except (TypeError, ValueError):
+                            recovery_wait = 0.0
+                    outcome = self._execute_physical_command(
+                        device, session, authorization,
+                        proposed_value=proposed_payload,
+                        action="apply", changes=changes, review=review,
+                        register_address=register,
+                        recovery_wait_s=recovery_wait)
                 session["last_apply"] = outcome
                 self._record_event(session, "interactive_control_apply_requested", {
                     "review_id": review.get("review_id"),
@@ -3229,7 +3580,7 @@ class InteractiveControlManager:
                 outcome.update({
                     "error_category": "no_proposed_changes",
                     "status": "NO_CHANGES",
-                    "message": "No proposed parameter differs from the captured original configuration.",
+                    "message": "No proposed parameter differs from the current verified configuration.",
                 })
             session["last_apply"] = outcome
             self._record_event(session, "interactive_control_apply_requested", {
@@ -3325,16 +3676,6 @@ class InteractiveControlManager:
                 }
             authorization, auth_error = self._physical_authorization_for(device)
             if authorization is not None or auth_error is not None:
-                restore_register = (authorization.allowed_register_address
-                                    if authorization is not None else None)
-                restore_parameter = (
-                    SUPPORTED_COMMAND_POLICIES[restore_register]["parameter"]
-                    if restore_register in SUPPORTED_COMMAND_POLICIES else None)
-                original_value = (session["original"].get(restore_parameter)
-                                  if restore_parameter else None)
-                allowed_restore_values = (
-                    SUPPORTED_COMMAND_POLICIES[restore_register]["allowed_values"]
-                    if restore_register in SUPPORTED_COMMAND_POLICIES else ())
                 if authorization is None:
                     outcome = {
                         "request_status": "failure",
@@ -3361,16 +3702,128 @@ class InteractiveControlManager:
                         "display_label": "Physical command refused",
                         "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
                     })
-                elif restore_register not in SUPPORTED_COMMAND_POLICIES or \
-                        isinstance(original_value, bool) or \
-                        original_value not in allowed_restore_values:
-                    code = ("original_operating_mode_unavailable"
-                            if restore_register == OPERATING_MODE_REGISTER_ADDRESS
-                            else "original_unbalanced_support_unavailable")
-                    detail = (
-                        "Captured original 0x1110 mode is missing/outside {0,3}"
-                        if restore_register == OPERATING_MODE_REGISTER_ADDRESS else
-                        "Captured original 0x1038 value is missing/outside {0,1}")
+                    session["last_restore"] = outcome
+                    return {**outcome, "state": self.state(device_id)}
+
+                original = session["original"]
+                current_verified = dict(session.get("current_verified") or original)
+                recovery_wait_s = DEFAULT_RESTORE_RECOVERY_WAIT_S
+                if isinstance(body, Mapping) and "recovery_wait_s" in body:
+                    try:
+                        recovery_wait_s = float(body.get("recovery_wait_s"))
+                    except (TypeError, ValueError):
+                        recovery_wait_s = DEFAULT_RESTORE_RECOVERY_WAIT_S
+                recovery_wait_s = max(0.0, min(recovery_wait_s, MAX_RECOVERY_WAIT_S))
+
+                steps_plan = []
+                missing_scopes = []
+                invalid_original = []
+                schedule_changed = any(
+                    current_verified.get(field) != original.get(field)
+                    for field in PASSIVE_SCHEDULE_FIELDS)
+                if schedule_changed:
+                    scope = authorization.scope_for(
+                        PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                        PASSIVE_SCHEDULE_REGISTER_WIDTH)
+                    original_block = {field: original.get(field)
+                                      for field in PASSIVE_SCHEDULE_FIELDS}
+                    if scope is None or scope.kind != "passive_schedule":
+                        missing_scopes.append("0x1187/6 schedule scope")
+                    else:
+                        ok, reason = scope.validate_schedule_values(original_block)
+                        if not ok:
+                            invalid_original.append(
+                                f"captured original schedule outside authorized bounds: {reason}")
+                    steps_plan.append({
+                        "kind": "passive_schedule",
+                        "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                        "register_width": PASSIVE_SCHEDULE_REGISTER_WIDTH,
+                        "parameter": "passive_schedule",
+                        "proposed_value": original_block,
+                        "current_value": {field: current_verified.get(field)
+                                          for field in PASSIVE_SCHEDULE_FIELDS},
+                    })
+                if current_verified.get("energy_storage_mode") != \
+                        original.get("energy_storage_mode"):
+                    if not authorization.has_scope(
+                            OPERATING_MODE_REGISTER_ADDRESS,
+                            OPERATING_MODE_REGISTER_WIDTH,
+                            OPERATING_MODE_ALLOWED_VALUES):
+                        missing_scopes.append("0x1110/1 operating mode scope")
+                    original_mode = original.get("energy_storage_mode")
+                    if isinstance(original_mode, bool) or original_mode not in (0, 3):
+                        invalid_original.append(
+                            "captured original 0x1110 mode is missing/outside {0,3}")
+                    steps_plan.append({
+                        "kind": "operating_mode",
+                        "register_address": OPERATING_MODE_REGISTER_ADDRESS,
+                        "register_width": OPERATING_MODE_REGISTER_WIDTH,
+                        "parameter": "energy_storage_mode",
+                        "proposed_value": original_mode,
+                        "current_value": current_verified.get("energy_storage_mode"),
+                    })
+                if current_verified.get("unbalanced_support") != \
+                        original.get("unbalanced_support"):
+                    if not authorization.has_scope(
+                            COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
+                            COMMAND_ALLOWED_VALUES):
+                        missing_scopes.append("0x1038/1 unbalanced support scope")
+                    original_unbalanced = original.get("unbalanced_support")
+                    if isinstance(original_unbalanced, bool) or \
+                            original_unbalanced not in COMMAND_ALLOWED_VALUES:
+                        invalid_original.append(
+                            "captured original 0x1038 value is missing/outside {0,1}")
+                    steps_plan.append({
+                        "kind": "unbalanced_support",
+                        "register_address": COMMAND_REGISTER_ADDRESS,
+                        "register_width": COMMAND_REGISTER_WIDTH,
+                        "parameter": "unbalanced_support",
+                        "proposed_value": original_unbalanced,
+                        "current_value": current_verified.get("unbalanced_support"),
+                    })
+
+                if not steps_plan:
+                    outcome = {
+                        "request_status": "success",
+                        "error_category": None,
+                        "status": "ALREADY_ORIGINAL_NO_WRITE",
+                        "requested_at": iso_now(),
+                        "executed": False,
+                        "applied": False,
+                        "physical_transmission": False,
+                        "physical_write_authorized": True,
+                        "command_category": "configuration_restoration",
+                        "restoration_plan": plan,
+                        "restoration_verified": True,
+                        "steps": [],
+                        "current_verified_values": dict(current_verified),
+                        "original_values": dict(original),
+                        "recovery_wait_s": recovery_wait_s,
+                        "message": "Current verified configuration already equals captured original.",
+                        "no_automatic_retry": True,
+                    }
+                    session["last_restore"] = outcome
+                    self._record_event(session, "interactive_control_restore_requested", {
+                        "status": outcome["status"],
+                        "executed": False,
+                        "physical_transmission": False,
+                        "summary": "Restore: already original; no write transmitted",
+                        "display_label": "Already original",
+                        "physical_transmission": False,
+                    })
+                    return {**outcome, "state": self.state(device_id)}
+
+                if missing_scopes or invalid_original:
+                    blockers = []
+                    if missing_scopes:
+                        blockers.append({
+                            "code": "physical_authorization_scope_mismatch",
+                            "detail": "Restoration requires authorized scopes: " +
+                                      ", ".join(missing_scopes)})
+                    for detail in invalid_original:
+                        blockers.append({
+                            "code": "captured_original_restoration_value_invalid",
+                            "detail": detail})
                     outcome = {
                         "request_status": "failure",
                         "error_category": "physical_execution_restricted",
@@ -3382,20 +3835,145 @@ class InteractiveControlManager:
                         "physical_write_authorized": False,
                         "command_category": "configuration_restoration",
                         "restoration_plan": plan,
-                        "blockers": [{"code": code, "detail": detail}],
+                        "restoration_steps": steps_plan,
+                        "blockers": blockers,
                         "message": "No restoration write was transmitted.",
                         "no_automatic_retry": True,
                     }
-                else:
-                    changes = {restore_parameter: {
-                        "original": session["proposed"].get(restore_parameter),
-                        "proposed": original_value}}
-                    outcome = self._execute_physical_command(
+                    session["last_restore"] = outcome
+                    self._record_event(session, "interactive_control_restore_requested", {
+                        "status": outcome["status"],
+                        "executed": False,
+                        "physical_transmission": False,
+                        "blocker_codes": [item["code"] for item in blockers],
+                        "summary": "Physical restore refused before transmission",
+                        "display_label": "Physical restore refused",
+                        "physical_transmission": False,
+                    })
+                    return {**outcome, "state": self.state(device_id)}
+
+                step_outcomes = []
+                completed_steps = []
+                for step in steps_plan:
+                    register = step["register_address"]
+                    width = step["register_width"]
+                    if step["kind"] == "passive_schedule":
+                        proposed_value = dict(step["proposed_value"])
+                        current_value = dict(step["current_value"])
+                        changes = {field: {"original": current_value.get(field),
+                                           "proposed": proposed_value.get(field)}
+                                   for field in PASSIVE_SCHEDULE_FIELDS
+                                   if current_value.get(field) != proposed_value.get(field)}
+                    else:
+                        proposed_value = step["proposed_value"]
+                        current_value = step["current_value"]
+                        parameter = step["parameter"]
+                        changes = {parameter: {
+                            "original": current_verified.get(parameter),
+                            "proposed": proposed_value}}
+                    step_outcome = self._execute_physical_command(
                         device, session, authorization,
-                        proposed_value=original_value,
+                        proposed_value=proposed_value,
                         action="restore", changes=changes, review=None,
-                        register_address=restore_register)
-                    outcome["restoration_plan"] = plan
+                        register_address=register,
+                        recovery_wait_s=recovery_wait_s)
+                    step_outcomes.append({
+                        "kind": step["kind"],
+                        "register_address": register,
+                        "register_width": width,
+                        "status": step_outcome.get("status"),
+                        "request_status": step_outcome.get("request_status"),
+                        "executed": step_outcome.get("executed"),
+                        "applied": step_outcome.get("applied"),
+                        "physical_transmission": step_outcome.get(
+                            "physical_transmission"),
+                        "write_acknowledged": step_outcome.get("write_acknowledged"),
+                        "error_category": step_outcome.get("error_category"),
+                        "message": step_outcome.get("message"),
+                        "readback": step_outcome.get("readback"),
+                        "pre_write_readback": step_outcome.get("pre_write_readback"),
+                        "command": step_outcome.get("command"),
+                        "preflight": step_outcome.get("preflight"),
+                        "transmission_result": step_outcome.get("transmission_result"),
+                        "blockers": step_outcome.get("blockers") or [],
+                        "recovery_wait": step_outcome.get("recovery_wait"),
+                    })
+                    if step_outcome.get("request_status") != "success":
+                        # Stop on the first refused/failed/uncertain step; no blind retry.
+                        outcome = dict(step_outcome)
+                        outcome["restoration_plan"] = plan
+                        outcome["restoration_steps"] = step_outcomes
+                        outcome["completed_steps"] = completed_steps
+                        outcome["partial_restore"] = bool(completed_steps)
+                        outcome["restoration_verified"] = False
+                        outcome["current_verified_values"] = dict(
+                            session.get("current_verified") or original)
+                        session["last_restore"] = outcome
+                        self._record_event(session, "interactive_control_restore_requested", {
+                            "status": outcome.get("status"),
+                            "executed": bool(outcome.get("executed")),
+                            "error_category": outcome.get("error_category"),
+                            "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
+                            "command_category": "configuration_restoration",
+                            "blocker_codes": [item.get("code") for item in
+                                              outcome.get("blockers") or []
+                                              if isinstance(item, Mapping)],
+                            "step_statuses": [
+                                {"kind": item["kind"], "status": item["status"]}
+                                for item in step_outcomes],
+                            "summary": (f"Physical restore {outcome.get('status')} "
+                                        f"(step {len(step_outcomes)}/{len(steps_plan)}); "
+                                        f"physical_transmission={bool(outcome.get('physical_transmission'))}"),
+                            "display_label": ("Physical restore refused/failed"
+                                              if not outcome.get("executed") else
+                                              "Physical restore partial/failed"),
+                            "physical_transmission": False,
+                        })
+                        return {**outcome, "state": self.state(device_id)}
+                    # Update current verified state for completed restoration step,
+                    # including ALREADY_ORIGINAL_NO_WRITE where device already matches.
+                    updated = dict(session.get("current_verified") or original)
+                    if step["kind"] == "passive_schedule":
+                        for field in PASSIVE_SCHEDULE_FIELDS:
+                            updated[field] = step["proposed_value"][field]
+                    else:
+                        updated[step["parameter"]] = step["proposed_value"]
+                    session["current_verified"] = updated
+                    session["current_verified_at"] = iso_now()
+                    completed_steps.append({
+                        "kind": step["kind"],
+                        "register_address": register,
+                        "status": step_outcome.get("status"),
+                        "readback": step_outcome.get("readback"),
+                        "physical_transmission": step_outcome.get(
+                            "physical_transmission"),
+                    })
+
+                # All steps succeeded: use the last step outcome as the top-level
+                # result while attaching full ordered restoration evidence.
+                outcome = dict(step_outcome)
+                outcome["restoration_plan"] = plan
+                outcome["restoration_steps"] = step_outcomes
+                outcome["completed_steps"] = completed_steps
+                outcome["partial_restore"] = False
+                outcome["restoration_verified"] = True
+                outcome["restored_original_values"] = dict(original)
+                outcome["current_verified_values"] = dict(
+                    session.get("current_verified") or original)
+                outcome["recovery_wait_s"] = recovery_wait_s
+                outcome["physical_transmission"] = any(
+                    bool(item.get("physical_transmission")) for item in step_outcomes)
+                outcome["executed"] = any(bool(item.get("executed"))
+                                          for item in step_outcomes)
+                outcome["applied"] = True
+                outcome["status"] = (
+                    "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED"
+                    if any(item.get("executed") for item in step_outcomes) else
+                    "ALREADY_ORIGINAL_NO_WRITE")
+                outcome["message"] = (
+                    f"Ordered restoration sequence verified ({len(step_outcomes)} step(s)): "
+                    "original scheduling block and operating mode restored with exact "
+                    "readback verification.")
                 session["last_restore"] = outcome
                 self._record_event(session, "interactive_control_restore_requested", {
                     "status": outcome.get("status"),
@@ -3403,16 +3981,20 @@ class InteractiveControlManager:
                     "error_category": outcome.get("error_category"),
                     "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
                     "command_category": "configuration_restoration",
-                    "blocker_codes": [item.get("code") for item in outcome.get("blockers") or []
-                                      if isinstance(item, Mapping)],
+                    "blocker_codes": [],
+                    "step_statuses": [
+                        {"kind": item["kind"], "status": item["status"]}
+                        for item in step_outcomes],
+                    "recovery_wait_s": recovery_wait_s,
                     "summary": (f"Physical restore {outcome.get('status')}; "
                                 f"physical_transmission={bool(outcome.get('physical_transmission'))}"),
                     "display_label": ("Physical restore verified"
                                       if outcome.get("executed") else
-                                      "Physical restore refused/failed"),
+                                      "Already original"),
                     "physical_transmission": False,
                 })
                 return {**outcome, "state": self.state(device_id)}
+
             result = {
                 "request_status": "failure",
                 "error_category": "physical_execution_restricted",

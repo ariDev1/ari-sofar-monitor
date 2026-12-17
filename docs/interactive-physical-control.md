@@ -269,3 +269,20 @@ installer-configuration write is not a prerequisite. No physical write or
 authorization file exists yet; see
 [operating-mode-0x1110-commissioning](research/operating-mode-0x1110-commissioning.md)
 for exact deployment and operator authorization prerequisites.
+
+
+## 11. Restricted six-word Passive scheduling path and recovery
+
+The same physical command path now supports exact six-word FC16 `0x1187/6`
+Gdes/Blo/Bup scheduling within explicit per-field authorization bounds
+(`Blo <= Bup`). Ten-word `0x1187/10` / `0x118D–0x1190` remains read-only
+preserved and is not written. Watchdog `0x1184/0x1185` remains stored `0/0`
+disabled/inert; no automatic fallback is assumed. The viewer uses existing
+Gdes/Blo/Bup inputs to review/apply the six-word block and mode as separate
+commands, preserves the immutable captured original snapshot, tracks
+`current_verified` after each readback-verified write, and restores original
+schedule then original mode in order. For the stale-telemetry restoration
+problem, restore polls fresh acquisition for a bounded period only when all
+blockers are transient freshness blockers; any fault/BMS/authorization/protection
+blocker refuses immediately. See
+[passive-scheduling-0x1187-commissioning](research/passive-scheduling-0x1187-commissioning.md).

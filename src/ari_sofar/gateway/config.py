@@ -112,20 +112,81 @@ class GatewayCommandRule:
     register_address: int
     width: int
     function_code: int
-    allowed_values: tuple[int, ...]
+    allowed_values: tuple[int, ...] = ()
+    schedule_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
 
     @property
     def range_key(self) -> tuple[int, int]:
         return (self.register_address, self.width)
+
+    @property
+    def kind(self) -> str:
+        if self.register_address == 0x1187 and self.width == 6:
+            return "passive_schedule"
+        return "single_u16"
+
+    @property
+    def schedule_bounds_dict(self) -> dict[str, tuple[int, int]]:
+        return {name: tuple(bounds) for name, bounds in self.schedule_bounds}
+
+    def validate_words(self, words) -> bool:
+        if not isinstance(words, (list, tuple)) or len(words) != self.width:
+            return False
+        if any(isinstance(word, bool) or not isinstance(word, int) or
+               not 0 <= word <= 0xFFFF for word in words):
+            return False
+        if self.kind == "passive_schedule":
+            values = words_as_signed_i32_fields(words)
+            bounds = self.schedule_bounds_dict
+            try:
+                for field in ("gdes_w", "blo_w", "bup_w"):
+                    low, high = bounds[field]
+                    if not low <= values[field] <= high:
+                        return False
+                return values["blo_w"] <= values["bup_w"]
+            except (KeyError, TypeError):
+                return False
+        return len(words) == 1 and words[0] in self.allowed_values
+
+    def to_public_dict(self) -> dict:
+        data = {
+            "register_address": self.register_address,
+            "width": self.width,
+            "function_code": self.function_code,
+            "allowed_values": list(self.allowed_values),
+            "kind": self.kind,
+        }
+        if self.kind == "passive_schedule":
+            for field, (low, high) in self.schedule_bounds_dict.items():
+                data[f"{field}_min_w"] = low
+                data[f"{field}_max_w"] = high
+            data["require_blo_le_bup"] = True
+        return data
+
+
+def _signed_i32(high: int, low: int) -> int:
+    value = (high << 16) | low
+    return value - 0x100000000 if value >= 0x80000000 else value
+
+
+def words_as_signed_i32_fields(words) -> dict[str, int]:
+    if len(words) != 6:
+        raise GatewayConfigurationError("six-word schedule requires six registers")
+    return {
+        "gdes_w": _signed_i32(words[0], words[1]),
+        "blo_w": _signed_i32(words[2], words[3]),
+        "bup_w": _signed_i32(words[4], words[5]),
+    }
 
 
 @dataclass(frozen=True)
 class GatewayCommandConfig:
     """Separate owner-only write-token binding for exact reviewed commands.
 
-    This is not a generic write endpoint: only the reviewed single-word FC16
-    commands are representable: 0x1038 Unbalanced Support {0,1} and 0x1110
-    Energy Storage Mode {0,3}.
+    This is not a generic write endpoint: only reviewed FC16 commands are
+    representable: 0x1038 Unbalanced Support {0,1}, 0x1110 Energy Storage Mode
+    {0,3}, and the six-word 0x1187/6 Gdes/Blo/Bup schedule within explicit
+    per-field bounds.
     """
     token_file: str
     channel: str
@@ -303,30 +364,66 @@ REVIEWED_COMMAND_RULES = {
     (0x1038, 1, 16): (0, 1),
     (0x1110, 1, 16): (0, 3),
 }
+PASSIVE_SCHEDULE_KEY = (0x1187, 6, 16)
+MAX_PASSIVE_SCHEDULE_ABS_W = 500
+SCHEDULE_BOUND_FIELDS = (
+    "gdes_min_w", "gdes_max_w", "blo_min_w", "blo_max_w",
+    "bup_min_w", "bup_max_w")
 
 
 def _validate_command_rule(raw_rule, *, prefix: str) -> GatewayCommandRule:
     if not isinstance(raw_rule, dict):
         raise GatewayConfigurationError(f"{prefix} must be a table")
-    allowed = {"register_address", "width", "function_code", "allowed_values"}
-    unknown = sorted(set(raw_rule) - allowed)
-    if unknown:
-        raise GatewayConfigurationError(
-            f"Unsupported {prefix} field(s): " + ", ".join(unknown))
     address = raw_rule.get("register_address")
     if isinstance(address, bool) or not isinstance(address, int):
         raise GatewayConfigurationError(
             f"{prefix}.register_address must be an integer")
     width = raw_rule.get("width")
-    if isinstance(width, bool) or width != 1:
-        raise GatewayConfigurationError(f"{prefix}.width is restricted to exact 1")
     function_code = raw_rule.get("function_code")
     if isinstance(function_code, bool) or function_code != 16:
         raise GatewayConfigurationError(f"{prefix}.function_code is restricted to FC16 only")
     key = (address, width, function_code)
+    if key == PASSIVE_SCHEDULE_KEY:
+        allowed = {"register_address", "width", "function_code",
+                   "require_blo_le_bup", *SCHEDULE_BOUND_FIELDS}
+        unknown = sorted(set(raw_rule) - allowed)
+        if unknown:
+            raise GatewayConfigurationError(
+                f"Unsupported {prefix} field(s): " + ", ".join(unknown))
+        if raw_rule.get("require_blo_le_bup", True) is not True:
+            raise GatewayConfigurationError(
+                f"{prefix}.require_blo_le_bup must be true")
+        bounds = []
+        for field in ("gdes", "blo", "bup"):
+            low = raw_rule.get(f"{field}_min_w")
+            high = raw_rule.get(f"{field}_max_w")
+            if (isinstance(low, bool) or not isinstance(low, int) or
+                    isinstance(high, bool) or not isinstance(high, int)):
+                raise GatewayConfigurationError(
+                    f"{prefix} requires integer {field}_min_w/{field}_max_w")
+            if low > high:
+                raise GatewayConfigurationError(
+                    f"{prefix} {field}_min_w must be <= {field}_max_w")
+            if abs(low) > MAX_PASSIVE_SCHEDULE_ABS_W or \
+                    abs(high) > MAX_PASSIVE_SCHEDULE_ABS_W:
+                raise GatewayConfigurationError(
+                    f"{prefix} {field} bounds must stay within "
+                    f"±{MAX_PASSIVE_SCHEDULE_ABS_W} W")
+            bounds.append((f"{field}_w", (low, high)))
+        return GatewayCommandRule(
+            address, width, function_code,
+            schedule_bounds=tuple(bounds))
     if key not in REVIEWED_COMMAND_RULES:
         raise GatewayConfigurationError(
-            f"{prefix}.register_address is restricted to exact 0x1038 or 0x1110")
+            f"{prefix}.register_address is restricted to exact 0x1038, 0x1110 "
+            "or six-word 0x1187")
+    allowed = {"register_address", "width", "function_code", "allowed_values"}
+    unknown = sorted(set(raw_rule) - allowed)
+    if unknown:
+        raise GatewayConfigurationError(
+            f"Unsupported {prefix} field(s): " + ", ".join(unknown))
+    if isinstance(width, bool) or width != 1:
+        raise GatewayConfigurationError(f"{prefix}.width is restricted to exact 1")
     expected = REVIEWED_COMMAND_RULES[key]
     values = raw_rule.get("allowed_values")
     if (not isinstance(values, list) or len(values) != len(expected) or
