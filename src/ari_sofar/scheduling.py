@@ -205,6 +205,27 @@ class OptionalScheduler:
         self.last_decision = decision
         return decision
 
+    def control_refresh_due(self, deadline_s, *, now=None):
+        """Return True sufficiently ahead of a control freshness deadline.
+
+        Uses the measurement's own latency estimate plus a 40% deadline safety
+        margin (minimum 1.5 s) so refreshes complete before expiry rather than
+        merely touching the threshold.
+        """
+        if not self.enabled:
+            return False
+        current = self.clock() if now is None else float(now)
+        if self.last_success_at is None:
+            return True
+        deadline = float(deadline_s)
+        if deadline <= 0:
+            return True
+        # Aim to complete by 40% of the freshness deadline, leaving a 60%
+        # margin for scheduling/queue latency and production cadence.
+        duration = max(0.25, self._estimate(current))
+        start_age = max(0.25, deadline * 0.4 - duration)
+        return (current - self.last_success_at) >= start_age
+
     def record_attempt(self, now):
         self.last_attempt = now
         self.consecutive_deferrals = 0

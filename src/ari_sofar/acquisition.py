@@ -16,6 +16,7 @@ import uuid
 
 from .acquisition_control import AcquisitionPaused
 from .auxiliary import mask_self_bits_set, mask_supports
+from .control.freshness import DEFAULT_FRESHNESS_POLICY
 from .decoder import DECODER_VERSION, decode_block
 from .devices import (active_communication_interface,
                       configured_interfaces, device_has_active_interface)
@@ -590,14 +591,49 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                             if control is not None and
                             hasattr(control, "priority_refresh_snapshot") else None)
                 priority_active = bool(priority and priority.get("pending"))
+                control_hold = (control.control_hold_snapshot()
+                                if control is not None and
+                                hasattr(control, "control_hold_snapshot") else None)
+                hold_active = bool(control_hold and control_hold.get("active"))
+                demand_active = priority_active or hold_active
                 pending_optional = (tuple(priority.get("remaining_optional") or ())
                                     if priority_active else ())
+                hold_optional_requested = (
+                    tuple(control_hold.get("force_optional") or ())
+                    if hold_active else ())
+                hold_optional_due = []
+                if hold_optional_requested:
+                    optional_by_name = {
+                        optional.measurement.name: optional
+                        for optional in optional_schedulers}
+                    optional_definitions = {
+                        "state": "inverter_operating_state",
+                        "dc_bus_voltage": "dc_bus_voltage_v",
+                    }
+                    for name in hold_optional_requested:
+                        optional = optional_by_name.get(name)
+                        definition_id = optional_definitions.get(name)
+                        if optional is None or definition_id is None:
+                            continue
+                        deadline = DEFAULT_FRESHNESS_POLICY.rule_for(
+                            definition_id).control_max_age_s
+                        if optional.control_refresh_due(deadline):
+                            hold_optional_due.append(name)
+                hold_optional = tuple(hold_optional_due)
+                force_optional = tuple(dict.fromkeys(
+                    pending_optional + hold_optional))
                 if (not priority_active and diagnostics_job is not None and
                         hasattr(diagnostics_job, "priority_pending_names") and
                         diagnostics_job.priority_pending_names()):
                     diagnostics_job.clear_priority_refresh()
+                if diagnostics_job is not None and hasattr(
+                        diagnostics_job, "set_control_hold"):
+                    hold_diagnostic_plans = tuple(
+                        name for name in (control_hold.get("diagnostics_plans") or ())
+                        if name != "energy_storage_mode") if hold_active else ()
+                    diagnostics_job.set_control_hold(hold_diagnostic_plans)
                 metadata_reserve = (
-                    0.0 if priority_active else
+                    0.0 if demand_active else
                     (metadata_job.reserve_seconds() if metadata_job else 0.0))
                 next_deadline = next_electrical_deadline(
                     deadline, device.poll_interval)
@@ -607,7 +643,7 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                     next_deadline=next_deadline,
                     metadata_reserve=metadata_reserve,
                     control=control,
-                    force_optional=pending_optional)
+                    force_optional=force_optional)
                 attempts += 1
                 notify(cycle_id, blocks, overrun)
                 electrical_ok = all(block.outcome == "success" for block in blocks)
@@ -671,7 +707,7 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                                 last.get("at", 0.0) >=
                                 float(priority.get("requested_monotonic") or 0.0)):
                             completed_optional.append(name)
-                if metadata_job and electrical_ok and active and not priority_active:
+                if metadata_job and electrical_ok and active and not demand_active:
                     try:
                         metadata_job.step(device, transport, store,
                                           cycle_elapsed=time.monotonic() - cycle_started)
@@ -693,6 +729,19 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                         control.update_priority_refresh(
                             completed_optional=completed_optional,
                             remaining_diagnostics=[])
+                if (hold_active and electrical_ok and active and
+                        diagnostics_job is not None and
+                        hasattr(diagnostics_job, "step_control_mode")):
+                    try:
+                        diagnostics_job.step_control_mode(
+                            device, transport, store)
+                    except AcquisitionPaused:
+                        pass
+                    except Exception as exc:
+                        _LOGGER.warning(
+                            "event=control_mode_step_failure device=%s error_class=%s",
+                            device.id, type(exc).__name__)
+                        notify(None, (), False, diagnostics_error=type(exc).__name__)
                 if diagnostics_job and ancillary_ok and active:
                     try:
                         diagnostics_job.step(

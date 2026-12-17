@@ -10,11 +10,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import threading
 import time
 import uuid
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from ari_sofar.command.physical import (
     ARI_DEVICE_ID, ARI_FIRMWARE, ARI_PROTOCOL_VERSION,
@@ -24,7 +25,7 @@ from ari_sofar.command.physical import (
 from ari_sofar.command.unbalanced_support import (
     COMMAND_ALLOWED_VALUES, COMMAND_EXECUTION_CLASSIFICATION,
     COMMAND_FUNCTION_CODE, COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
-    MAX_SESSION_COMMANDS, MAX_SESSION_DURATION_S,
+    MAX_AUTHORIZATION_VALIDITY_S, MAX_SESSION_COMMANDS, MAX_SESSION_DURATION_S,
     OPERATING_MODE_ALLOWED_VALUES, OPERATING_MODE_REGISTER_ADDRESS,
     OPERATING_MODE_REGISTER_WIDTH, PASSIVE_SCHEDULE_FIELDS,
     PASSIVE_SCHEDULE_REGISTER_ADDRESS, PASSIVE_SCHEDULE_REGISTER_WIDTH,
@@ -102,6 +103,26 @@ CONTROL_ACQUISITION_DIAGNOSTICS = (
     "passive_configuration", "passive_scheduling", "battery_limits")
 POST_WRITE_REFRESH_OPTIONAL = CONTROL_ACQUISITION_OPTIONAL
 POST_WRITE_REFRESH_DIAGNOSTICS = CONTROL_ACQUISITION_DIAGNOSTICS
+REVIEWED_BUP_MAX_CHARGE_W = 400
+REVIEWED_PASSIVE_CHARGING_WINDOWS = (
+    {"id": "0_0_100", "label": "0/0/100 W",
+     "gdes_w": 0, "blo_w": 0, "bup_w": 100},
+    {"id": "0_0_200", "label": "0/0/200 W",
+     "gdes_w": 0, "blo_w": 0, "bup_w": 200},
+    {"id": "0_0_300", "label": "0/0/300 W",
+     "gdes_w": 0, "blo_w": 0, "bup_w": 300},
+    {"id": "0_0_400", "label": "0/0/400 W",
+     "gdes_w": 0, "blo_w": 0, "bup_w": 400},
+)
+RESEARCH_GRID_IMPORT_CRITERIA = {
+    "total_margin_w": {"default": 60.0, "min": 0.0, "max": 200.0, "unit": "W"},
+    "phase_margin_w": {"default": 40.0, "min": 0.0, "max": 200.0, "unit": "W"},
+    "rolling_total_margin_w": {"default": 30.0, "min": 0.0, "max": 200.0, "unit": "W"},
+    "rolling_phase_margin_w": {"default": 20.0, "min": 0.0, "max": 200.0, "unit": "W"},
+    "energy_margin_wh": {"default": 0.25, "min": 0.0, "max": 2.0, "unit": "Wh"},
+}
+RESEARCH_ENERGY_SAMPLE_LIMIT = 1200
+RESEARCH_ENERGY_MAX_GAP_S = 15.0
 RETRYABLE_FRESHNESS_BLOCKER_CODES = frozenset({
     "required_measurement_not_control_fresh",
     "passive_schedule_readback_stale",
@@ -729,6 +750,292 @@ def _live_payload(runtime, device) -> dict[str, Any]:
     }
 
 
+def _finite_number_or_none(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _research_values_from_live(live: Mapping[str, Any]) -> dict[str, Any]:
+    computed = live.get("computed") or {}
+    normalized = live.get("normalized") or {}
+
+    def value(key, normalized_key=None):
+        item = _finite_number_or_none(computed.get(key))
+        if item is None:
+            record = normalized.get(normalized_key or key)
+            if isinstance(record, Mapping):
+                item = _finite_number_or_none(record.get("value"))
+        return item
+
+    pcc_total = value("pcc_total_w", "pcc_active_power_total_w")
+    battery = value("battery_power_w")
+    return {
+        "energy_management_mode": value("energy_management_mode"),
+        "inverter_operating_state": value("inverter_operating_state"),
+        "battery_power_w": battery,
+        "battery_charge_power_w": value("battery_charge_power_w"),
+        "battery_discharge_power_w": value("battery_discharge_power_w"),
+        "battery_voltage_v": value("battery_voltage_v"),
+        "battery_current_a": value("battery_current_a"),
+        "battery_soc_pct": value("battery_soc_pct"),
+        "battery_temperature_c": value("battery_temperature_c"),
+        "pv_power_w": value("pv_power_w"),
+        "dc_bus_voltage_v": value("dc_bus_voltage_v"),
+        "pcc_total_w": pcc_total,
+        "pcc_l1_active_power_w": value("pcc_l1_active_power_w"),
+        "pcc_l2_active_power_w": value("pcc_l2_active_power_w"),
+        "pcc_l3_active_power_w": value("pcc_l3_active_power_w"),
+        "inverter_active_power_total_w": value("inverter_active_power_total_w"),
+        "inverter_l1_active_power_w": value("inverter_l1_active_power_w"),
+        "inverter_l2_active_power_w": value("inverter_l2_active_power_w"),
+        "inverter_l3_active_power_w": value("inverter_l3_active_power_w"),
+        "load_active_power_total_w": value("load_active_power_total_w"),
+    }
+
+
+def _research_energy_values(values: Mapping[str, Any]) -> dict[str, float | None]:
+    pcc = _finite_number_or_none(values.get("pcc_total_w"))
+    battery = _finite_number_or_none(values.get("battery_power_w"))
+    return {
+        "battery_charge_power_w": max(0.0, battery) if battery is not None else None,
+        "battery_discharge_power_w": max(0.0, -battery) if battery is not None else None,
+        "pv_power_w": _finite_number_or_none(values.get("pv_power_w")),
+        "grid_import_power_w": max(0.0, pcc) if pcc is not None else None,
+        "grid_export_power_w": max(0.0, -pcc) if pcc is not None else None,
+        "inverter_ac_power_w": _finite_number_or_none(values.get("inverter_active_power_total_w")),
+        "load_power_w": _finite_number_or_none(values.get("load_active_power_total_w")),
+    }
+
+
+def _new_research_energy_sample(live: Mapping[str, Any], *, at=None, cycle_id=None) -> dict[str, Any]:
+    values = _research_values_from_live(live)
+    timestamp = at
+    if not timestamp:
+        timestamp = live.get("timestamp") or iso_now()
+        parsed = parse_timestamp(timestamp)
+        timestamp = parsed.isoformat() if parsed is not None else iso_now()
+    return {"at": timestamp, "cycle_id": cycle_id or live.get("cycle_id"),
+            "values": values}
+
+
+def _append_research_sample(session: dict[str, Any], live: Mapping[str, Any], *,
+                            list_key: str) -> None:
+    samples = session.setdefault(list_key, [])
+    sample = _new_research_energy_sample(live)
+    parsed = parse_timestamp(sample["at"])
+    if samples:
+        last = samples[-1]
+        last_parsed = parse_timestamp(last.get("at"))
+        if last.get("cycle_id") and sample.get("cycle_id") and \
+                last.get("cycle_id") == sample.get("cycle_id"):
+            return
+        if parsed is not None and last_parsed is not None and parsed <= last_parsed:
+            return
+    samples.append(sample)
+    if len(samples) > RESEARCH_ENERGY_SAMPLE_LIMIT:
+        del samples[:len(samples) - RESEARCH_ENERGY_SAMPLE_LIMIT]
+
+
+def _integrate_research_samples(samples: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    keys = ("battery_charge_power_w", "battery_discharge_power_w",
+            "pv_power_w", "grid_import_power_w", "grid_export_power_w",
+            "inverter_ac_power_w", "load_power_w")
+    totals_ws = {key: 0.0 for key in keys}
+    covered_s = 0.0
+    for first, second in zip(samples, samples[1:]):
+        t1 = parse_timestamp(first.get("at"))
+        t2 = parse_timestamp(second.get("at"))
+        if t1 is None or t2 is None:
+            continue
+        dt = (t2 - t1).total_seconds()
+        if dt <= 0 or dt > RESEARCH_ENERGY_MAX_GAP_S:
+            continue
+        v1 = _research_energy_values(first.get("values") or {})
+        v2 = _research_energy_values(second.get("values") or {})
+        valid_pair = False
+        for key in keys:
+            if v1.get(key) is None or v2.get(key) is None:
+                continue
+            totals_ws[key] += (v1[key] + v2[key]) * 0.5 * dt
+            valid_pair = True
+        if valid_pair:
+            covered_s += dt
+    first_at = samples[0].get("at") if samples else None
+    last_at = samples[-1].get("at") if samples else None
+    duration = 0.0
+    if len(samples) >= 2:
+        t1 = parse_timestamp(first_at)
+        t2 = parse_timestamp(last_at)
+        if t1 is not None and t2 is not None:
+            duration = max(0.0, (t2 - t1).total_seconds())
+    return {
+        "started_at": first_at,
+        "ended_at": last_at,
+        "duration_s": round(duration, 3),
+        "covered_s": round(covered_s, 3),
+        "sample_count": len(samples),
+        "energy_wh": {key: round(value / 3600.0, 6)
+                      for key, value in totals_ws.items()},
+        "note": ("Trapezoidal integration of stored viewer samples; gaps > "
+                 f"{RESEARCH_ENERGY_MAX_GAP_S:g} s are excluded, never fabricated"),
+    }
+
+
+def _default_research_envelope(session: Mapping[str, Any]) -> dict[str, Any]:
+    baseline_metrics = session.get("baseline_metrics") or {}
+    normalized = (session.get("baseline") or {}).get("normalized") or {}
+
+    def baseline_value(key, normalized_key):
+        value = _finite_number_or_none(baseline_metrics.get(key))
+        if value is None:
+            record = normalized.get(normalized_key)
+            if isinstance(record, Mapping):
+                value = _finite_number_or_none(record.get("value"))
+        return value
+
+    total = baseline_value("pcc_total_w", "pcc_active_power_total_w")
+    baseline_total = max(0.0, total) if total is not None else 0.0
+    phase_keys = (
+        ("pcc_l1_active_power_w", "pcc_l1_active_power_w"),
+        ("pcc_l2_active_power_w", "pcc_l2_active_power_w"),
+        ("pcc_l3_active_power_w", "pcc_l3_active_power_w"),
+    )
+    baseline_phases = []
+    for key, normalized_key in phase_keys:
+        value = baseline_value(key, normalized_key)
+        baseline_phases.append(max(0.0, value) if value is not None else 0.0)
+    criteria = {name: float(spec["default"])
+                for name, spec in RESEARCH_GRID_IMPORT_CRITERIA.items()}
+    return {
+        **criteria,
+        "baseline_total_import_w": round(baseline_total, 3),
+        "baseline_phase_import_w": [round(value, 3) for value in baseline_phases],
+        "baseline_captured_at": (session.get("baseline") or {}).get("captured_at"),
+        "enabled": True,
+        "hard_limits": {name: {"min": spec["min"], "max": spec["max"],
+                               "unit": spec["unit"]}
+                        for name, spec in RESEARCH_GRID_IMPORT_CRITERIA.items()},
+    }
+
+
+def _ensure_research_envelope(session: dict[str, Any]) -> dict[str, Any]:
+    envelope = session.get("research_envelope")
+    if not isinstance(envelope, dict):
+        envelope = _default_research_envelope(session)
+        session["research_envelope"] = envelope
+    else:
+        for name, spec in RESEARCH_GRID_IMPORT_CRITERIA.items():
+            if name not in envelope:
+                envelope[name] = float(spec["default"])
+    return envelope
+
+
+def _evaluate_research_grid_import(session: Mapping[str, Any],
+                                   live: Mapping[str, Any],
+                                   live_values: Mapping[str, Any]) -> dict[str, Any]:
+    envelope = _ensure_research_envelope(dict(session))
+    baseline_total = float(envelope.get("baseline_total_import_w") or 0.0)
+    baseline_phases = [float(value) for value in
+                       (envelope.get("baseline_phase_import_w") or [0.0, 0.0, 0.0])]
+    total_margin = float(envelope["total_margin_w"])
+    phase_margin = float(envelope["phase_margin_w"])
+    rolling_total_margin = float(envelope["rolling_total_margin_w"])
+    rolling_phase_margin = float(envelope["rolling_phase_margin_w"])
+    energy_margin_wh = float(envelope["energy_margin_wh"])
+    pcc_total = _finite_number_or_none(live_values.get("pcc_total_w"))
+    phases = [_finite_number_or_none(live_values.get(key)) for key in (
+        "pcc_l1_active_power_w", "pcc_l2_active_power_w",
+        "pcc_l3_active_power_w")]
+    total_limit = baseline_total + total_margin
+    phase_limits = [base + phase_margin for base in baseline_phases]
+    rolling_total_limit = baseline_total + rolling_total_margin
+    rolling_phase_limits = [base + rolling_phase_margin for base in baseline_phases]
+    breaches = []
+    if pcc_total is not None and pcc_total > total_limit:
+        breaches.append({
+            "code": "grid_import_total_threshold",
+            "value_w": round(pcc_total, 3), "limit_w": round(total_limit, 3),
+            "detail": f"PCC total import {pcc_total:.1f} W exceeds {total_limit:.1f} W"})
+    for index, value in enumerate(phases):
+        if value is not None and value > phase_limits[index]:
+            breaches.append({
+                "code": f"grid_import_phase_l{index + 1}_threshold",
+                "value_w": round(value, 3),
+                "limit_w": round(phase_limits[index], 3),
+                "detail": f"PCC L{index + 1} import {value:.1f} W exceeds "
+                          f"{phase_limits[index]:.1f} W"})
+    samples = session.get("research_energy_samples") or []
+    if len(samples) >= 3:
+        last_three = samples[-3:]
+        totals = [_finite_number_or_none((item.get("values") or {}).get("pcc_total_w"))
+                  for item in last_three]
+        if all(value is not None for value in totals):
+            mean = sum(totals) / 3.0
+            if mean > rolling_total_limit:
+                breaches.append({
+                    "code": "grid_import_total_rolling3",
+                    "value_w": round(mean, 3), "limit_w": round(rolling_total_limit, 3),
+                    "detail": f"3-sample mean PCC total import {mean:.1f} W "
+                              f"exceeds {rolling_total_limit:.1f} W"})
+        for index, key in enumerate(("pcc_l1_active_power_w", "pcc_l2_active_power_w",
+                                     "pcc_l3_active_power_w")):
+            values3 = [_finite_number_or_none((item.get("values") or {}).get(key))
+                       for item in last_three]
+            if all(value is not None for value in values3):
+                mean = sum(values3) / 3.0
+                if mean > rolling_phase_limits[index]:
+                    breaches.append({
+                        "code": f"grid_import_phase_l{index + 1}_rolling3",
+                        "value_w": round(mean, 3),
+                        "limit_w": round(rolling_phase_limits[index], 3),
+                        "detail": f"3-sample mean PCC L{index + 1} import "
+                                  f"{mean:.1f} W exceeds {rolling_phase_limits[index]:.1f} W"})
+    window_samples = session.get("research_window_samples") or []
+    window_energy = _integrate_research_samples(window_samples)
+    window_import_wh = window_energy["energy_wh"]["grid_import_power_w"]
+    baseline_equiv_wh = baseline_total * window_energy["duration_s"] / 3600.0
+    energy_limit_wh = round(baseline_equiv_wh + energy_margin_wh, 6)
+    if window_energy["covered_s"] > 0.0 and window_import_wh > energy_limit_wh:
+        breaches.append({
+            "code": "grid_import_energy_threshold",
+            "value_wh": window_import_wh, "limit_wh": energy_limit_wh,
+            "detail": f"Window sample-integrated grid import {window_import_wh:.4f} Wh "
+                      f"exceeds {energy_limit_wh:.4f} Wh"})
+    return {
+        "enabled": True,
+        "baseline_total_import_w": round(baseline_total, 3),
+        "baseline_phase_import_w": [round(v, 3) for v in baseline_phases],
+        "thresholds": {
+            "total_import_w": round(total_limit, 3),
+            "phase_import_w": [round(v, 3) for v in phase_limits],
+            "rolling_total_import_w": round(rolling_total_limit, 3),
+            "rolling_phase_import_w": [round(v, 3) for v in rolling_phase_limits],
+            "window_import_energy_wh": energy_limit_wh,
+            "baseline_equivalent_import_wh": round(baseline_equiv_wh, 6),
+        },
+        "current": {
+            "at": iso_now(), "pcc_total_w": pcc_total,
+            "pcc_phase_w": phases,
+            "window_grid_import_wh": window_import_wh,
+            "window_duration_s": window_energy["duration_s"],
+        },
+        "breach": bool(breaches),
+        "breaches": breaches,
+        "criteria": {
+            "total_margin_w": total_margin,
+            "phase_margin_w": phase_margin,
+            "rolling_total_margin_w": rolling_total_margin,
+            "rolling_phase_margin_w": rolling_phase_margin,
+            "energy_margin_wh": energy_margin_wh,
+            "hard_limits": {name: {"min": spec["min"], "max": spec["max"],
+                                   "unit": spec["unit"]}
+                            for name, spec in RESEARCH_GRID_IMPORT_CRITERIA.items()},
+        },
+    }
+
+
 def _actual_number(record: Mapping[str, Any] | None):
     if not isinstance(record, Mapping):
         return None
@@ -1226,6 +1533,10 @@ def _public_parameter(runtime, spec, record, proposed, active_session):
         "restriction": spec["restriction"],
         "read_only": not spec["proposal_editable"],
     }
+    if spec["proposal_editable"]:
+        low, high = _proposal_bounds(
+            spec, _theme_limit_values(getattr(runtime, "ems_config", None)))
+        result["proposal_bounds"] = {"min": low, "max": high}
     return result
 
 
@@ -1239,7 +1550,10 @@ def _proposal_bounds(spec: Mapping[str, Any], limits: Mapping[str, int]) -> tupl
         return 0, 1
     if key == "gdes_w":
         return -limits["max_grid_export_w"], limits["max_grid_import_w"]
-    if key in ("blo_w", "bup_w"):
+    if key == "bup_w":
+        return (-limits["max_discharge_w"],
+                min(limits["max_charge_w"], REVIEWED_BUP_MAX_CHARGE_W))
+    if key == "blo_w":
         return -limits["max_discharge_w"], limits["max_charge_w"]
     return spec["documented_range"]["min"], spec["documented_range"]["max"]
 
@@ -1543,9 +1857,19 @@ class InteractiveControlManager:
                     "interactive_transport_execution_not_implemented",
                     "operator_authorization_not_granted")
             ]
+        manual_research = None
         with self._lock:
             session = self._sessions.get(device.id)
             if session is not None:
+                _ensure_research_envelope(session)
+                _append_research_sample(
+                    session, live, list_key="research_energy_samples")
+                _append_research_sample(
+                    session, live, list_key="research_window_samples")
+                self._ensure_session_continuous_hold(device, session)
+                manual_research = self._manual_research_payload(
+                    device, session, live, physical_authorization,
+                    physical_auth_error)
                 proposed_values = dict(session["proposed"])
                 if physical_authorization is not None:
                     scope_labels = [
@@ -1571,6 +1895,9 @@ class InteractiveControlManager:
                 for key in AC_PROPOSAL_KEYS:
                     proposed_values[key] = _actual_number(ac_records.get(key))
                 session_public = None
+                manual_research = self._manual_research_payload(
+                    device, None, live, physical_authorization,
+                    physical_auth_error)
         parameters = [
             _public_parameter(self.runtime, spec, records.get(spec["key"]),
                               proposed_values.get(spec["key"]),
@@ -1649,6 +1976,18 @@ class InteractiveControlManager:
         return {
             "contract": INTERACTIVE_CONTRACT,
             "research_only": True,
+            "passive_charging_windows": {
+                "gdes_w": 0,
+                "blo_w": 0,
+                "reviewed_bup_min_w": 0,
+                "reviewed_bup_max_w": REVIEWED_BUP_MAX_CHARGE_W,
+                "windows": [dict(item) for item in REVIEWED_PASSIVE_CHARGING_WINDOWS],
+                "note": ("Prepared progressive Passive charging windows keep Gdes=0 W "
+                         "and Blo=0 W; Bup is reviewed to 0..400 W subject to current "
+                         "authorization bounds, BMS/current limits and unchanged "
+                         "electrical protections."),
+            },
+            "manual_research": manual_research,
             "physical_control_locked": physical_authorization is None,
             "physical_write_authorized": physical_authorization is not None,
             "physical_transmission": False,
@@ -1765,6 +2104,219 @@ class InteractiveControlManager:
                 "Delta capacitors must remain connected; software rollback is not "
                 "an independent electrical shutdown.",
             ],
+        }
+
+    def _ensure_session_continuous_hold(self, device, session: dict[str, Any]):
+        """Start/keep the deadline-aware control hold for an authorized session."""
+        authorization, _ = self._physical_authorization_for(device)
+        if authorization is None:
+            return session.get("continuous_hold")
+        control = self._active_acquisition_control(device.id)
+        if control is None or not hasattr(control, "start_control_hold"):
+            return session.get("continuous_hold")
+        now = datetime.now(timezone.utc)
+        expires = parse_timestamp(authorization.expires_at)
+        remaining = ((expires - now).total_seconds()
+                     if expires is not None else 0.0)
+        if remaining <= 0:
+            return session.get("continuous_hold")
+        existing = None
+        if hasattr(control, "control_hold_snapshot"):
+            existing = control.control_hold_snapshot()
+        if existing and existing.get("active") and \
+                existing.get("reason") == "research_session":
+            return existing
+        duration = max(1.0, min(900.0, remaining))
+        try:
+            hold = control.start_control_hold(
+                duration,
+                force_optional=CONTROL_ACQUISITION_OPTIONAL,
+                diagnostics_plans=CONTROL_ACQUISITION_DIAGNOSTICS,
+                reason="research_session")
+        except Exception as exc:
+            session["continuous_hold_error"] = f"{type(exc).__name__}: {exc}"
+            return session.get("continuous_hold")
+        session["continuous_hold_generation"] = hold.get("generation")
+        session["continuous_hold_started"] = True
+        session["continuous_hold_error"] = None
+        self._record_event(session, "interactive_control_continuous_acquisition_started", {
+            "status": "active", "reason": "research_session",
+            "control_hold": hold,
+            "summary": "Continuous deadline-aware control acquisition started for authorized session",
+            "display_label": "Continuous acquisition started",
+            "physical_transmission": False,
+        })
+        return hold
+
+    def _manual_research_payload(self, device, session: Mapping[str, Any] | None,
+                                 live: Mapping[str, Any],
+                                 authorization, auth_error) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        control = self._active_acquisition_control(device.id)
+        hold = (control.control_hold_snapshot()
+                if control is not None and hasattr(control, "control_hold_snapshot")
+                else None)
+        hold_remaining = None
+        if hold and hold.get("active") and hold.get("expires_at"):
+            expires = parse_timestamp(hold["expires_at"])
+            if expires is not None:
+                hold_remaining = max(0.0, round((expires - now).total_seconds(), 3))
+        authorization_payload: dict[str, Any] = {
+            "granted": authorization is not None,
+            "error": auth_error,
+            "authorization_id": (authorization.authorization_id
+                                 if authorization is not None else None),
+            "expires_at": (authorization.expires_at
+                           if authorization is not None else None),
+            "remaining_s": None,
+            "validity_limit_s": None,
+            "max_commands": None,
+            "commands_used": 0,
+            "commands_remaining": 0,
+            "session_duration_limit_s": None,
+            "session_remaining_s": None,
+            "session_authorization_bound": None,
+        }
+        if authorization is not None:
+            expires = parse_timestamp(authorization.expires_at)
+            remaining = ((expires - now).total_seconds()
+                         if expires is not None else None)
+            max_commands = min(int(authorization.max_commands), MAX_SESSION_COMMANDS)
+            session_limit = min(int(authorization.max_session_duration_s),
+                                MAX_SESSION_DURATION_S)
+            commands_used = int(((session or {}).get("physical_execution") or {})
+                                .get("command_count", 0)) if session else 0
+            session_remaining = None
+            if session:
+                started = parse_timestamp(session.get("started_at"))
+                if started is not None:
+                    session_remaining = max(0.0, round(
+                        session_limit - (now - started).total_seconds(), 3))
+            authorization_payload.update({
+                "remaining_s": (None if remaining is None else
+                                max(0.0, round(remaining, 3))),
+                "validity_limit_s": MAX_AUTHORIZATION_VALIDITY_S,
+                "max_commands": max_commands,
+                "commands_used": commands_used,
+                "commands_remaining": max(0, max_commands - commands_used),
+                "session_duration_limit_s": session_limit,
+                "session_remaining_s": session_remaining,
+                "session_authorization_bound": (
+                    bool(session and session.get("physical_execution") and
+                         session["physical_execution"].get("authorization_id") ==
+                         authorization.authorization_id) if session else None),
+            })
+        values = _research_values_from_live(live)
+        envelope = None
+        evaluation = None
+        session_energy = None
+        window_energy = None
+        restoration = {
+            "required": False, "verified_original": False,
+            "restore_available": False, "last_restore_status": None,
+            "restoration_plan": None, "current_verified_values": None,
+            "original_values": None,
+        }
+        if session is not None:
+            envelope = _ensure_research_envelope(dict(session))
+            session["research_envelope"] = envelope
+            evaluation = _evaluate_research_grid_import(session, live, values)
+            session_energy = _integrate_research_samples(
+                session.get("research_energy_samples") or [])
+            window_energy = _integrate_research_samples(
+                session.get("research_window_samples") or [])
+            original = session.get("original") or {}
+            current = session.get("current_verified") or original
+            tracked = ("energy_storage_mode", "timeout_s", "timeout_action",
+                       "gdes_w", "blo_w", "bup_w", "allowed_feed_in_w",
+                       "allowed_grid_import_w", "unbalanced_support",
+                       "feed_in_limitation_mode", "feed_in_power_limit_w")
+            differences = {key: {"original": original.get(key),
+                                 "current_verified": current.get(key)}
+                           for key in tracked
+                           if original.get(key) != current.get(key)}
+            last_restore = session.get("last_restore") or {}
+            restoration = {
+                "required": bool(differences),
+                "verified_original": not bool(differences),
+                "restore_available": bool(
+                    session and authorization is not None and differences and
+                    (MAX_SESSION_DURATION_S > 0) and
+                    (session.get("physical_execution") or {}).get(
+                        "authorization_id") == authorization.authorization_id),
+                "differences": differences,
+                "last_restore_status": last_restore.get("status"),
+                "restoration_verified": last_restore.get(
+                    "restoration_verified"),
+                "last_restore": {key: last_restore.get(key) for key in
+                                 ("status", "request_status", "physical_transmission",
+                                  "message", "current_verified_values")},
+                "restoration_plan": session.get("restoration_plan"),
+                "current_verified_values": dict(current),
+                "original_values": dict(original),
+            }
+        return {
+            "contract": "manual_research_control_v1",
+            "device_id": device.id,
+            "session_active": session is not None,
+            "session_id": session.get("session_id") if session else None,
+            "physical_write_authorized": authorization is not None,
+            "authorization": authorization_payload,
+            "continuous_acquisition": {
+                "available": control is not None,
+                "active": bool(hold and hold.get("active")),
+                "remaining_s": hold_remaining,
+                "control_hold": hold,
+                "reason": "research_session",
+                "note": ("Continuous deadline-aware acquisition is held for the "
+                         "authorized research session; mandatory electrical "
+                         "protections and freshness thresholds remain unchanged."),
+            },
+            "bup_control": {
+                "min_w": 0, "max_w": REVIEWED_BUP_MAX_CHARGE_W,
+                "step_w": 1, "gdes_w": 0, "blo_w": 0,
+                "current_verified_bup_w": (
+                    ((session or {}).get("current_verified") or {}).get("bup_w")
+                    if session else None),
+            },
+            "mode_control": {
+                "options": [{"value": 0, "label": "Self-use"},
+                            {"value": 3, "label": "Passive"}],
+                "current_verified_mode": (
+                    ((session or {}).get("current_verified") or {}).get(
+                        "energy_storage_mode") if session else None),
+            },
+            "live": {
+                "values": values,
+                "normalized": live.get("normalized"),
+                "computed": {key: live.get("computed", {}).get(key)
+                             for key in ("pcc_total_w", "pcc_l1_active_power_w",
+                                         "pcc_l2_active_power_w",
+                                         "pcc_l3_active_power_w",
+                                         "inverter_active_power_total_w",
+                                         "inverter_l1_active_power_w",
+                                         "inverter_l2_active_power_w",
+                                         "inverter_l3_active_power_w",
+                                         "battery_power_w", "pv_power_w",
+                                         "dc_bus_voltage_v")},
+                "timestamp": live.get("timestamp"),
+                "cycle_id": live.get("cycle_id"),
+            },
+            "integrated_energy": {
+                "session": session_energy,
+                "current_setting": window_energy,
+                "units": "Wh",
+                "basis": ("trapezoidal integration of viewer samples; "
+                          "current_setting resets after each verified physical command"),
+            },
+            "grid_import_criteria": {
+                "envelope": envelope,
+                "evaluation": evaluation,
+                "note": ("Experimental grid-import abort criteria are configurable "
+                         "within bounded session envelope limits; mandatory "
+                         "electrical/BMS/freshness protections remain unchanged."),
+            },
+            "restoration": restoration,
         }
 
     def _session_public(self, session: Mapping[str, Any]) -> dict[str, Any]:
@@ -2067,7 +2619,14 @@ class InteractiveControlManager:
             }
             session["current_verified"] = dict(original)
             session["current_verified_at"] = started_at
+            session["research_envelope"] = _default_research_envelope(session)
+            initial_sample = _new_research_energy_sample(
+                live, at=started_at, cycle_id=live.get("cycle_id"))
+            session["research_energy_samples"] = [dict(initial_sample)]
+            session["research_window_samples"] = [dict(initial_sample)]
+            session["research_window_started_at"] = started_at
             self._sessions[device.id] = session
+            self._ensure_session_continuous_hold(device, session)
         return {"request_status": "success", "session": self._session_public(session),
                 "state": self.state(device_id)}
 
@@ -3477,6 +4036,8 @@ class InteractiveControlManager:
             updated_verified[parameter] = proposed_value
         session["current_verified"] = updated_verified
         session["current_verified_at"] = iso_now()
+        session["research_window_started_at"] = iso_now()
+        session["research_window_samples"] = []
         outcome = {
             "request_status": "success",
             "error_category": None,
@@ -3508,6 +4069,31 @@ class InteractiveControlManager:
                         "acknowledged and immediate readback verified."),
             "no_automatic_retry": True,
         }
+        if is_schedule:
+            parameter_changes = {
+                field: {"from": (current_block or {}).get(field),
+                        "to": proposed_value[field]}
+                for field in PASSIVE_SCHEDULE_FIELDS
+                if (current_block or {}).get(field) != proposed_value[field]}
+            label_parts = []
+            for field, title in (("gdes_w", "Gdes"), ("blo_w", "Blo"),
+                                 ("bup_w", "Bup")):
+                if field in parameter_changes:
+                    label_parts.append(
+                        f"{title} {parameter_changes[field]['from']} → "
+                        f"{parameter_changes[field]['to']} W")
+            change_text = ", ".join(label_parts)
+        else:
+            parameter_changes = {
+                parameter: {"from": current_scalar, "to": proposed_value}}
+            title = {"energy_storage_mode": "Mode",
+                     "unbalanced_support": "Unbalanced Support"}.get(
+                         parameter, parameter)
+            change_text = f"{title} {current_scalar} → {proposed_value}"
+        marker_label = (f"Restore {change_text}" if action == "restore"
+                        else change_text) or (
+                            "Physical restore verified" if action == "restore"
+                            else "Physical apply verified")
         self._physical_audit_event(session, "physical_command_completed", {
             "action": action, "request_id": request_id,
             "status": outcome["status"], "physical_transmission": True,
@@ -3515,9 +4101,12 @@ class InteractiveControlManager:
             "electrical_after": electrical_after,
             "authorization": authorization.to_public_dict(),
             "recovery_wait": recovery_wait_info,
-            "summary": (f"Physical {action} {register_hex} acknowledged and verified"),
-            "display_label": ("Physical apply verified" if action == "apply"
-                              else "Physical restore verified"),
+            "register_hex": register_hex,
+            "parameter_changes": parameter_changes,
+            "change_label": change_text,
+            "summary": (f"Physical {action} {register_hex} acknowledged and verified"
+                        + (f": {change_text}" if change_text else "")),
+            "display_label": marker_label,
             "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
         })
         return outcome
@@ -4179,6 +4768,145 @@ class InteractiveControlManager:
             })
         return {**result, "state": self.state(device_id)}
 
+    def update_research_envelope(self, device_id: str,
+                                 body: Mapping[str, Any] | None = None
+                                 ) -> dict[str, Any]:
+        """Update bounded experimental grid-import criteria inside a session."""
+        with self._lock:
+            try:
+                device, session = self._require_session(device_id)
+            except ValueError as exc:
+                return {"request_status": "failure",
+                        "error_category": "session_or_control_error",
+                        "error_message": str(exc), "state": self.state(device_id)}
+            body = body if isinstance(body, Mapping) else {}
+            allowed = set(RESEARCH_GRID_IMPORT_CRITERIA) | {"recapture_baseline", "note"}
+            unknown = sorted(set(body) - allowed)
+            if unknown:
+                return {"request_status": "failure", "error_category": "invalid_request",
+                        "error_message": "Unknown research criterion field(s): " +
+                                         ", ".join(unknown),
+                        "state": self.state(device_id)}
+            envelope = _ensure_research_envelope(session)
+            before = dict(envelope)
+            updates = {}
+            for name, spec in RESEARCH_GRID_IMPORT_CRITERIA.items():
+                if name not in body:
+                    continue
+                raw = body[name]
+                if isinstance(raw, bool) or not isinstance(raw, (int, float)) or \
+                        not math.isfinite(float(raw)):
+                    return {"request_status": "failure", "error_category": "invalid_request",
+                            "error_message": f"{name} must be a finite number",
+                            "state": self.state(device_id)}
+                value = float(raw)
+                if not spec["min"] <= value <= spec["max"]:
+                    return {"request_status": "failure", "error_category": "invalid_request",
+                            "error_message": f"{name} must be within "
+                                             f"{spec['min']:g}..{spec['max']:g} "
+                                             f"{spec['unit']}",
+                            "state": self.state(device_id)}
+                updates[name] = value
+            recapture = body.get("recapture_baseline", False)
+            if recapture is not False and recapture is not True:
+                return {"request_status": "failure", "error_category": "invalid_request",
+                        "error_message": "recapture_baseline must be boolean",
+                        "state": self.state(device_id)}
+            if recapture:
+                live = _live_payload(self.runtime, device)
+                values = _research_values_from_live(live)
+                total = _finite_number_or_none(values.get("pcc_total_w"))
+                phases = [_finite_number_or_none(values.get(key)) for key in (
+                    "pcc_l1_active_power_w", "pcc_l2_active_power_w",
+                    "pcc_l3_active_power_w")]
+                if total is None or any(value is None for value in phases):
+                    return {"request_status": "failure",
+                            "error_category": "baseline_unavailable",
+                            "error_message": "Current PCC baseline measurements are unavailable",
+                            "state": self.state(device_id)}
+                updates["baseline_total_import_w"] = round(max(0.0, total), 3)
+                updates["baseline_phase_import_w"] = [
+                    round(max(0.0, value), 3) for value in phases]
+                updates["baseline_captured_at"] = iso_now()
+            envelope.update(updates)
+            envelope["enabled"] = True
+            self._record_event(session, "interactive_control_research_envelope_updated", {
+                "before": {key: before.get(key) for key in envelope},
+                "after": {key: envelope.get(key) for key in envelope},
+                "updates": updates,
+                "summary": "Experimental grid-import criteria updated inside session envelope",
+                "display_label": "Research criteria updated",
+                "physical_transmission": False,
+            })
+        return {"request_status": "success", "envelope": dict(envelope),
+                "state": self.state(device_id)}
+
+    def observation_acquisition(self, device_id: str,
+                                body: Mapping[str, Any] | None = None
+                                ) -> dict[str, Any]:
+        """Start/stop bounded sustained on-demand control acquisition (read-only)."""
+        try:
+            device = self._device(device_id)
+        except KeyError:
+            return {"request_status": "failure", "error_category": "unknown_device",
+                    "read_only": True, "physical_transmission": False}
+        control = self._active_acquisition_control(device.id)
+        if control is None or not hasattr(control, "start_control_hold"):
+            return {
+                "request_status": "failure",
+                "error_category": "control_acquisition_unavailable",
+                "message": "No active acquisition worker/control is available",
+                "read_only": True,
+                "physical_transmission": False,
+            }
+        body = body if isinstance(body, Mapping) else {}
+        action = body.get("action", "start")
+        if action == "stop":
+            hold = control.stop_control_hold(body.get("generation"))
+            return {
+                "request_status": "success",
+                "contract": "control_observation_acquisition_v1",
+                "read_only": True,
+                "physical_transmission": False,
+                "device_id": device.id,
+                "action": "stop",
+                "control_hold": hold,
+            }
+        if action != "start":
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "message": "action must be start or stop",
+                    "read_only": True, "physical_transmission": False}
+        try:
+            duration_s = float(body.get("duration_s", 35.0))
+        except (TypeError, ValueError):
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "message": "duration_s must be numeric",
+                    "read_only": True, "physical_transmission": False}
+        try:
+            hold = control.start_control_hold(
+                duration_s,
+                force_optional=CONTROL_ACQUISITION_OPTIONAL,
+                diagnostics_plans=CONTROL_ACQUISITION_DIAGNOSTICS,
+                reason=str(body.get("reason", "observation"))[:120])
+        except Exception as exc:
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "message": str(exc), "read_only": True,
+                    "physical_transmission": False}
+        return {
+            "request_status": "success",
+            "contract": "control_observation_acquisition_v1",
+            "read_only": True,
+            "physical_transmission": False,
+            "device_id": device.id,
+            "action": "start",
+            "control_hold": hold,
+            "requested_optional": list(CONTROL_ACQUISITION_OPTIONAL),
+            "requested_diagnostics": list(CONTROL_ACQUISITION_DIAGNOSTICS),
+            "note": ("Sustained on-demand control acquisition active for the bounded "
+                     "observation period; freshness thresholds, protections and "
+                     "normal adaptive resume semantics remain unchanged."),
+        }
+
     def verify_control_preflight(self, device_id: str,
                                  body: Mapping[str, Any] | None = None
                                  ) -> dict[str, Any]:
@@ -4355,6 +5083,22 @@ class InteractiveControlManager:
                         "error_message": "No active interactive control session",
                         "state": self.state(device_id)}
             session["status"] = "ended"
+            generation = session.get("continuous_hold_generation")
+            control = (getattr(self.runtime, "controls", {}) or {}).get(device.id)
+            if control is not None and hasattr(control, "stop_control_hold"):
+                try:
+                    stopped_hold = control.stop_control_hold(generation)
+                    self._record_event(
+                        session, "interactive_control_continuous_acquisition_stopped", {
+                            "status": "stopped",
+                            "control_hold": stopped_hold,
+                            "summary": "Continuous research acquisition hold stopped at session end",
+                            "display_label": "Continuous acquisition stopped",
+                            "physical_transmission": False,
+                        })
+                except Exception as exc:
+                    session["continuous_hold_stop_error"] = (
+                        f"{type(exc).__name__}: {exc}")
             self._record_event(session, "interactive_control_session_ended", {
                 "status": "ended",
                 "summary": "Interactive control session ended; no physical command transmitted",

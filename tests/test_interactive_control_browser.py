@@ -90,7 +90,20 @@ def test_interactive_control_browser_session_review_apply_restore_and_end(tmp_pa
                 # Proposed editing is disabled until a session is requested.
                 gdes_input = gdes_row.locator("input")
                 assert gdes_input.is_disabled()
-                assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
+                manual_slider = page.locator("#manual-bup-slider")
+                assert manual_slider.count() == 1
+                assert manual_slider.get_attribute("min") == "0"
+                assert manual_slider.get_attribute("max") == "400"
+                assert manual_slider.get_attribute("type") == "range"
+                assert page.locator("#manual-bup-number").get_attribute("max") == "400"
+                assert page.locator("#manual-live-fields, #manual-energy").count() >= 1
+                manual_live_text = page.locator(
+                    '[data-ems-section="manual-research"]').inner_text().lower()
+                assert "battery charging power" in manual_live_text
+                assert "inverter l2 active power" in manual_live_text
+                assert "pcc l1 active power" in manual_live_text
+                assert "integrated" in manual_live_text
+                assert "grid-import" in manual_live_text
 
                 page.locator("#ems-control-session").click()
                 page.locator("#ems-control-session-state").get_by_text(
@@ -99,13 +112,29 @@ def test_interactive_control_browser_session_review_apply_restore_and_end(tmp_pa
                     page.locator("#ems-control-message").inner_text().lower()
                 assert not gdes_input.is_disabled()
 
+                # Direct prepared charging-window selection (Gdes=0, Blo=0).
+                window_select = page.locator("#ems-control-charging-window")
+                assert window_select.is_enabled()
+                assert window_select.locator('option[value="400"]').count() == 1
+                window_select.select_option("200")
+                page.locator("#ems-control-message").get_by_text(
+                    "Proposal updated: 0/0/200 W", exact=False).wait_for(timeout=10000)
+                assert page.locator(
+                    '#ems-control-parameter-body tr[data-control-parameter="bup_w"] input'
+                ).input_value() == "200"
+
                 # Editing a proposal never transmits and triggers validation/review data.
                 bup_input = page.locator(
                     '#ems-control-parameter-body tr[data-control-parameter="bup_w"] input')
                 bup_input.fill("150")
                 bup_input.dispatch_event("change")
                 page.locator("#ems-control-message").get_by_text(
-                    "Proposal updated", exact=False).wait_for(timeout=10000)
+                    "Proposal updated — no physical command transmitted.",
+                    exact=False).wait_for(timeout=10000)
+                page.wait_for_function(
+                    "() => !document.querySelector("
+                    "'#ems-ac-regulation-body tr[data-ac-parameter=\"feed_in_power_limit_w\"] input')"
+                    ".disabled")
                 # Read-only fields have no editable input.
                 assert ext_row.locator("input").count() == 0
                 assert bias_row.locator("input").count() == 0
@@ -116,8 +145,10 @@ def test_interactive_control_browser_session_review_apply_restore_and_end(tmp_pa
                 assert feed_power_input.is_enabled()
                 feed_power_input.fill("200")
                 feed_power_input.dispatch_event("change")
-                page.locator("#ems-control-message").get_by_text(
-                    "Proposal updated", exact=False).wait_for(timeout=10000)
+                page.wait_for_function(
+                    "() => !document.querySelector("
+                    "'#ems-ac-regulation-body tr[data-ac-parameter=\"unbalanced_support\"] select')"
+                    ".disabled")
                 unbal_select = page.locator(
                     '#ems-ac-regulation-body '
                     'tr[data-ac-parameter="unbalanced_support"] select')

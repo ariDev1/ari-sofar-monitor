@@ -416,3 +416,176 @@ def test_on_demand_request_overrides_adaptive_latency_deferral(tmp_path):
         control.request_resume()
         thread.join(5)
         store.close()
+
+
+def test_control_hold_is_bounded_and_expires():
+    control = AcquisitionControl("dev")
+    hold = control.start_control_hold(
+        0.3, force_optional=("state", "dc_bus_voltage"),
+        diagnostics_plans=("fault_status", "bms"), reason="observation")
+    assert hold["active"] is True
+    assert hold["duration_s"] == 0.3
+    assert hold["force_optional"] == ["state", "dc_bus_voltage"]
+    assert hold["diagnostics_plans"] == ["fault_status", "bms"]
+    assert control.snapshot()["control_hold"]["active"] is True
+    time.sleep(0.4)
+    expired = control.control_hold_snapshot()
+    assert expired["active"] is False
+    assert expired["completed_at"]
+    with pytest.raises(AcquisitionControlError):
+        control.start_control_hold(0)
+    with pytest.raises(AcquisitionControlError):
+        control.start_control_hold(901)
+    active = control.start_control_hold(30, force_optional=("state",))
+    stopped = control.stop_control_hold(active["generation"])
+    assert stopped["active"] is False
+
+
+def test_worker_control_hold_maintains_fresh_state_through_adaptive_deferral(tmp_path):
+    from ari_sofar.diagnostics import DiagnosticsJob, load_diagnostic_catalogue
+    from ari_sofar.scheduling import StateScheduler
+
+    device = get_device(load_settings(ROOT / "config.example.toml"), "inverter_lab")
+    device = replace(
+        device, id="inverter_hold", poll_interval=1.0,
+        state_policy="adaptive", state_interval_s=None, state_margin_s=0.05,
+        state_latency_factor=2.0, state_max_deferrals=5,
+        dc_bus_policy="disabled", diagnostics_policy="disabled")
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
+    scheduler = StateScheduler(device, catalogue)
+    scheduler.latencies.append((time.monotonic(), 1.0))
+    diagnostics = DiagnosticsJob(
+        load_diagnostic_catalogue(
+            ROOT / "registers/sofar_g3_aux_122_candidate9.toml"),
+        plan_names=("energy_storage_mode",), interval_scale=10.0)
+    transport = PriorityTransport()
+    store = Store(tmp_path / "hold.sqlite")
+    control = AcquisitionControl(device.id, requested=True)
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=run_worker,
+        args=(device, lambda _d: transport, catalogue, store),
+        kwargs={"cycles": None, "stop_event": stop, "control": control,
+                "state_scheduler": scheduler,
+                "diagnostics_job": diagnostics},
+        daemon=True)
+    thread.start()
+    try:
+        assert wait_for(lambda: control.snapshot()["actual"] == "online")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and scheduler.last_decision.get(
+                "status") != "deferred_for_electrical_priority":
+            time.sleep(0.05)
+        assert scheduler.last_decision.get("status") == \
+            "deferred_for_electrical_priority"
+        hold = control.start_control_hold(
+            3.5, force_optional=("state",),
+            diagnostics_plans=("energy_storage_mode",), reason="observation")
+        assert hold["active"] is True
+        assert wait_for(
+            lambda: store.db.execute(
+                "SELECT COUNT(*) FROM blocks WHERE device_id=? AND name='state'",
+                (device.id,)).fetchone()[0] >= 2, timeout=5.0)
+        assert wait_for(
+            lambda: store.db.execute(
+                "SELECT COUNT(*) FROM auxiliary_blocks b JOIN auxiliary_snapshots s "
+                "ON s.snapshot_id=b.snapshot_id WHERE s.device_id=? "
+                "AND s.kind='diagnostics_energy_storage_mode' "
+                "AND b.parameter_id='energy_storage_mode' AND b.outcome='success'",
+                (device.id,)).fetchone()[0] >= 1, timeout=3.0)
+        assert not control.priority_refresh_pending()
+        assert wait_for(lambda: not control.control_hold_snapshot()["active"],
+                        timeout=3.0)
+        # Priority-hold state is released; normal adaptive scheduling remains.
+        assert wait_for(lambda: diagnostics.control_hold_plans == (), timeout=3.0)
+        store.db.execute("SELECT 1")
+    finally:
+        stop.set()
+        control.request_resume()
+        thread.join(5)
+        store.close()
+
+
+def test_direct_mode_read_and_deadline_scheduler_are_independent(tmp_path):
+    from dataclasses import replace as dc_replace
+    from ari_sofar.diagnostics import (DiagnosticsJob, control_plan_deadline_s,
+                                       load_diagnostic_catalogue)
+
+    device = get_device(load_settings(ROOT / "config.example.toml"), "inverter_lab")
+    device = dc_replace(device, id="inverter_mode_direct", poll_interval=1.0)
+    catalogue = load_diagnostic_catalogue(
+        ROOT / "registers/sofar_g3_aux_122_candidate9.toml")
+    clock_value = [100.0]
+    job = DiagnosticsJob(
+        catalogue,
+        plan_names=("fault_status", "bms", "battery_limits",
+                    "energy_storage_mode", "passive_configuration",
+                    "passive_scheduling"),
+        clock=lambda: clock_value[0])
+    assert control_plan_deadline_s("fault_status") == 15.0
+    assert control_plan_deadline_s("bms") == 15.0
+    assert control_plan_deadline_s("battery_limits") == 10.0
+    assert control_plan_deadline_s("energy_storage_mode") == 10.0
+    assert control_plan_deadline_s("passive_configuration") == 60.0
+    assert control_plan_deadline_s("passive_scheduling") == 60.0
+
+    # Deadline-aware ordering: a nearly expired BMS plan is selected before a
+    # younger battery-limits plan even though battery-limits is earlier in the
+    # catalogue tuple order.
+    job.control_hold_plans = ("fault_status", "bms", "battery_limits")
+    job.plan_last_completed["fault_status"] = 100.0
+    job.plan_last_completed["bms"] = 86.0
+    job.plan_last_completed["battery_limits"] = 96.0
+    clock_value[0] = 101.0
+    chosen = job._next_plan(101.0)
+    assert chosen is not None and chosen.name == "bms"
+
+    # Direct 0x1110 read persists evidence through the existing auxiliary path
+    # without starting or waiting for a diagnostics plan snapshot.
+    transport = PriorityTransport()
+    store = Store(tmp_path / "direct-mode.sqlite")
+    try:
+        clock_value[0] = 200.0
+        first = job.step_control_mode(device, transport, store)
+        assert first is not None and first.outcome == "success"
+        assert first.outcome == "success"
+        assert job.direct_mode_last_completed == 200.0
+        assert job.snapshot_id is None and job.plan is None
+        assert store.db.execute(
+            "SELECT COUNT(*) FROM auxiliary_blocks b JOIN auxiliary_snapshots s "
+            "ON s.snapshot_id=b.snapshot_id WHERE s.device_id=? "
+            "AND s.kind='diagnostics_energy_storage_mode' "
+            "AND b.parameter_id='energy_storage_mode' AND b.outcome='success'",
+            (device.id,)).fetchone()[0] == 1
+        # Before the 40%-of-deadline target, no read is triggered; after it,
+        # a second independent direct read occurs.
+        clock_value[0] = 203.0
+        assert job.step_control_mode(device, transport, store) is None
+        clock_value[0] = 204.5
+        second = job.step_control_mode(device, transport, store)
+        assert second is not None and second.outcome == "success"
+        assert store.db.execute(
+            "SELECT COUNT(*) FROM auxiliary_blocks b JOIN auxiliary_snapshots s "
+            "ON s.snapshot_id=b.snapshot_id WHERE s.device_id=? "
+            "AND s.kind='diagnostics_energy_storage_mode' "
+            "AND b.parameter_id='energy_storage_mode' AND b.outcome='success'",
+            (device.id,)).fetchone()[0] == 2
+    finally:
+        store.close()
+
+
+def test_optional_scheduler_refreshes_ahead_of_freshness_deadline():
+    from ari_sofar.scheduling import StateScheduler
+
+    device = get_device(load_settings(ROOT / "config.example.toml"), "inverter_lab")
+    device = replace(device, state_policy="adaptive", state_interval_s=None)
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
+    clock = [100.0]
+    scheduler = StateScheduler(device, catalogue, clock=lambda: clock[0])
+    scheduler.last_success_at = 100.0
+    scheduler.latencies.append((100.0, 0.05))
+    assert scheduler.control_refresh_due(5.0) is False
+    clock[0] = 101.5
+    assert scheduler.control_refresh_due(5.0) is False
+    clock[0] = 102.0
+    assert scheduler.control_refresh_due(5.0) is True

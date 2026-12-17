@@ -332,3 +332,61 @@ target for an already-restored device), not against the immutable original, so
 restoration proceeds inside the original authorized session after successful
 parameter changes. An unexpected physical value blocks restore; exact pre-write
 gateway readback remains mandatory before any restoration write.
+
+
+## 13. Prepared adjustable battery charging windows and observation hold
+
+The existing viewer control panel now offers a prepared Passive charging-window
+selector for `0/0/100 W`, `0/0/200 W`, `0/0/300 W` and `0/0/400 W` (Gdes=0 W,
+Blo=0 W; reviewed Bup upper bound 400 W) and constrains the Bup proposal range
+accordingly; the gateway rule expansion from `bup_max_w = 100` to `400` is
+prepared but not deployed until separately authorized.
+
+For bounded electrical observations, the existing on-demand acquisition
+mechanism supports a read-only sustained control hold
+(`POST /api/v1/ems/devices/{device_id}/control/observation-acquisition`) that
+forces `state`/`dc_bus_voltage` and keeps reviewed control diagnostics plans
+non-deferred until the bounded expiry or explicit stop, then resumes normal
+adaptive acquisition. Freshness thresholds and protections are unchanged. See
+[adjustable-charging-windows-0x1187](research/adjustable-charging-windows-0x1187.md)
+for the prepared sequence, recording plan, measured grid-import abort criteria
+and authorization scope.
+
+
+## 14. Manual Research Control panel
+
+The existing EMS workspace now includes an ARI-only **Manual Research Control**
+section for interactive authorized experiments without OpenCode executing each
+step:
+
+- Interactive Bup slider (`0–400 W`, 1 W steps) synchronized with a precise
+  integer number input; Gdes=0 W and Blo=0 W are fixed for manual Passive
+  charging experiments. Explicit **Apply Bup** proposes, reviews and executes
+  only the exact six-word `0x1187/6` command and displays the verified immediate
+  gateway readback.
+- Manual Self-use (`0`) / Passive (`3`) selector with explicit **Apply mode**
+  through the exact authorized `0x1110/1` command and readback.
+- Starting an authorized session automatically starts one continuous bounded
+  deadline-aware control acquisition hold (`reason=research_session`) through
+  the same single-owner worker; ending the session stops it. The panel displays
+  hold state and remaining duration.
+- Live individual inverter and PCC L1/L2/L3 phase powers, battery charging,
+  PV input, DC bus voltage and signed LOAD are displayed with existing
+  normalization; server-side trapezoidal sample integration reports session
+  and current-setting energy in Wh with gap exclusion (never fabrication) and
+  resets the current-setting window after each verified physical write.
+- Parameter-change markers include explicit `parameter_changes` and change
+  labels (e.g. `Bup 100 → 110 W`) in the existing hash-chained physical audit
+  events consumed by the historical trace marker overlay.
+- Remaining authorization time, session time, command budget (used/remaining
+  including restoration reserve), restoration-required differences and an
+  explicit **Restore verified original configuration** button are shown.
+- Experimental grid-import abort criteria are configurable only inside an
+  active session within bounded hard limits (total/phase/rolling margins and
+  window energy margin) and can recapture the live PCC baseline. Browser
+  evaluation reports OK/BREACH with thresholds and current values and blocks
+  increasing Bup while breached; mandatory electrical, BMS, freshness and
+  preflight protections are unchanged.
+- Read-only/control API additions: `POST .../control/research-envelope` and the
+  existing `POST .../control/observation-acquisition` endpoint; no new physical
+  register writes or gateway changes were introduced during development.

@@ -695,6 +695,13 @@ class RecordingAcquisitionControl:
         self.actual = "online"
         self.refresh_requests = []
         self.refresh_reasons = []
+        self.hold_requests = []
+        self.control_hold = {
+            "active": False, "generation": 0, "reason": None,
+            "started_at": None, "expires_at": None, "duration_s": 0.0,
+            "force_optional": [], "diagnostics_plans": [],
+            "completed_at": None}
+        self._hold_generation = 0
         self._generation = 0
         self._completed_at = None
 
@@ -744,6 +751,33 @@ class RecordingAcquisitionControl:
 
     def clear_priority_refresh(self, generation=None):
         return self.priority_refresh_snapshot()
+
+    def control_hold_snapshot(self):
+        return {**self.control_hold,
+                "force_optional": list(self.control_hold["force_optional"]),
+                "diagnostics_plans": list(self.control_hold["diagnostics_plans"])}
+
+    def start_control_hold(self, duration_s, *, force_optional=(),
+                           diagnostics_plans=(), reason="observation"):
+        self._hold_generation += 1
+        self.control_hold = {
+            "active": True, "generation": self._hold_generation,
+            "reason": reason, "started_at": "synthetic",
+            "expires_at": "synthetic-expiry", "duration_s": float(duration_s),
+            "force_optional": list(force_optional),
+            "diagnostics_plans": list(diagnostics_plans),
+            "completed_at": None,
+        }
+        self.hold_requests.append(("start", float(duration_s), reason))
+        return self.control_hold_snapshot()
+
+    def stop_control_hold(self, generation=None):
+        if (generation is None or
+                generation == self.control_hold.get("generation")):
+            self.control_hold = {**self.control_hold, "active": False,
+                                 "completed_at": "synthetic"}
+        self.hold_requests.append(("stop", generation))
+        return self.control_hold_snapshot()
 
 
 def test_viewer_apply_and_restore_execute_only_exact_authorized_0x1038(tmp_path):
@@ -1748,3 +1782,269 @@ def test_control_preflight_verification_is_read_only_and_requests_acquisition(tm
         finally:
             await client.close()
     asyncio.run(run())
+
+
+def test_viewer_explicit_charging_windows_and_observation_hold_are_read_only(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    runtime = app[RUNTIME]
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = tmp_path / "absent-auth.json"
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            windows = state["passive_charging_windows"]
+            assert windows["gdes_w"] == 0 and windows["blo_w"] == 0
+            assert windows["reviewed_bup_min_w"] == 0
+            assert windows["reviewed_bup_max_w"] == 400
+            assert [item["bup_w"] for item in windows["windows"]] == [
+                100, 200, 300, 400]
+            bup_parameter = next(
+                item for item in state["parameters"] if item["key"] == "bup_w")
+            assert bup_parameter["proposal_bounds"] == {"min": -500, "max": 400}
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "windows"})
+            for bup in (100, 200, 300, 400):
+                proposed = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/propose",
+                    json={"values": {"gdes_w": 0, "blo_w": 0,
+                                     "bup_w": bup}})).json()
+                assert proposed["request_status"] == "success", proposed
+                assert proposed["proposed_values"]["gdes_w"] == 0
+                assert proposed["proposed_values"]["blo_w"] == 0
+                assert proposed["proposed_values"]["bup_w"] == bup
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"gdes_w": 0, "blo_w": 0,
+                                 "bup_w": 401}})).json()
+            assert refused["request_status"] == "failure"
+            assert "outside operator proposal range" in \
+                refused["error_message"]
+
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/observation-acquisition",
+                json={"action": "start", "duration_s": 35})).json()
+            assert started["request_status"] == "success", started
+            assert started["read_only"] is True
+            assert started["physical_transmission"] is False
+            assert started["control_hold"]["active"] is True
+            assert started["control_hold"]["duration_s"] == 35.0
+            assert started["requested_optional"] == ["state", "dc_bus_voltage"]
+            assert "passive_scheduling" in started["requested_diagnostics"]
+            generation = started["control_hold"]["generation"]
+            stopped = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/observation-acquisition",
+                json={"action": "stop", "generation": generation})).json()
+            assert stopped["request_status"] == "success"
+            assert stopped["control_hold"]["active"] is False
+            assert acquisition_control.hold_requests == [
+                ("start", 35.0, "observation"), ("stop", generation)]
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_gateway_command_config_supports_expanded_bup_400_bounds(tmp_path):
+    rule = {
+        "register_address": 0x1187, "width": 6, "function_code": 16,
+        "gdes_min_w": 0, "gdes_max_w": 0,
+        "blo_min_w": 0, "blo_max_w": 0,
+        "bup_min_w": 0, "bup_max_w": 400,
+        "require_blo_le_bup": True,
+    }
+    config_path, _, _, _ = _gateway_config_files(tmp_path, rules=[rule])
+    config = load_gateway_config(config_path)
+    schedule_rule = config.command.rule_for(0x1187, 6)
+    assert schedule_rule is not None
+    assert schedule_rule.schedule_bounds_dict == {
+        "gdes_w": (0, 0), "blo_w": (0, 0), "bup_w": (0, 400)}
+    for bup in (0, 100, 200, 300, 400):
+        assert schedule_rule.validate_words([0, 0, 0, 0, 0, bup]) is True
+    assert schedule_rule.validate_words([0, 0, 0, 0, 0, 401]) is False
+    assert schedule_rule.validate_words([0, 0, 0, 0, 0, 500]) is False
+
+
+def test_manual_research_control_state_envelope_energy_and_change_markers(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="manual-research-auth",
+        allowed_commands=[
+            {"kind": "passive_schedule", "register_address": 0x1187,
+             "width": 6, "function_code": 16,
+             "gdes_min_w": 0, "gdes_max_w": 0,
+             "blo_min_w": 0, "blo_max_w": 0,
+             "bup_min_w": 0, "bup_max_w": 400,
+             "require_blo_le_bup": True},
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+        ])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 6
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeSchedulePhysicalClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            before = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert before["manual_research"]["session_active"] is False
+            assert before["manual_research"]["physical_write_authorized"] is True
+            assert before["manual_research"]["bup_control"]["max_w"] == 400
+
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "manual"})).json()
+            assert session["request_status"] == "success", session
+            # Authorized session request starts continuous deadline-aware hold.
+            assert acquisition_control.control_hold["active"] is True
+            assert acquisition_control.hold_requests[-1][0] == "start"
+            assert acquisition_control.hold_requests[-1][2] == "research_session"
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            manual = state["manual_research"]
+            assert manual["contract"] == "manual_research_control_v1"
+            assert manual["authorization"]["granted"] is True
+            assert manual["authorization"]["remaining_s"] > 0
+            assert manual["authorization"]["max_commands"] == 6
+            assert manual["authorization"]["commands_used"] == 0
+            assert manual["authorization"]["commands_remaining"] == 6
+            assert manual["authorization"]["session_remaining_s"] > 0
+            assert manual["continuous_acquisition"]["active"] is True
+            assert manual["bup_control"]["min_w"] == 0
+            assert manual["bup_control"]["max_w"] == 400
+            assert [item["value"] for item in manual["mode_control"]["options"]] == [0, 3]
+            assert manual["restoration"]["required"] is False
+            assert manual["restoration"]["verified_original"] is True
+            assert manual["integrated_energy"]["session"]["energy_wh"]
+            assert "battery_charge_power_w" in \
+                manual["integrated_energy"]["session"]["energy_wh"]
+            criteria = manual["grid_import_criteria"]
+            assert criteria["envelope"]["total_margin_w"] == 60.0
+            assert criteria["evaluation"]["breach"] is False
+
+            # Bounded configurable grid-import criteria + baseline recapture.
+            updated = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/research-envelope",
+                json={"total_margin_w": 25, "phase_margin_w": 15,
+                      "rolling_total_margin_w": 12,
+                      "rolling_phase_margin_w": 8,
+                      "energy_margin_wh": 0.1,
+                      "recapture_baseline": True})).json()
+            assert updated["request_status"] == "success", updated
+            envelope = updated["envelope"]
+            assert envelope["total_margin_w"] == 25.0
+            assert envelope["phase_margin_w"] == 15.0
+            assert envelope["rolling_total_margin_w"] == 12.0
+            assert envelope["rolling_phase_margin_w"] == 8.0
+            assert envelope["energy_margin_wh"] == 0.1
+            assert envelope["baseline_captured_at"]
+            rejected = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/research-envelope",
+                json={"total_margin_w": 999})).json()
+            assert rejected["request_status"] == "failure"
+            assert "within" in rejected["error_message"]
+
+            # Apply mode and Bup through the existing authorized command path.
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})).json()
+            assert proposed["request_status"] == "success"
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            mode_apply = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert mode_apply["request_status"] == "success", mode_apply
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"gdes_w": 0, "blo_w": 0, "bup_w": 120}})).json()
+            assert proposed["request_status"] == "success"
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            sched_apply = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert sched_apply["request_status"] == "success", sched_apply
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            manual = state["manual_research"]
+            assert manual["authorization"]["commands_used"] == 2
+            assert manual["authorization"]["commands_remaining"] == 4
+            assert manual["bup_control"]["current_verified_bup_w"] == 120
+            assert manual["mode_control"]["current_verified_mode"] == 3
+            assert manual["restoration"]["required"] is True
+            assert manual["restoration"]["restore_available"] is True
+            assert manual["restoration"]["differences"]["bup_w"] == {
+                "original": 0, "current_verified": 120}
+            assert manual["integrated_energy"]["current_setting"]["sample_count"] >= 1
+            assert acquisition_control.control_hold["active"] is True
+
+            # Explicit parameter-change marker is visible in historical traces.
+            events = await (await client.get(
+                f"/api/v1/devices/{home.id}/control-events")).json()
+            markers = [event for event in events["events"]
+                       if event["event_type"] == "physical_command_completed"
+                       and (event.get("payload") or {}).get("parameter_changes")]
+            assert any(
+                marker["payload"]["parameter_changes"].get("bup_w") ==
+                {"from": 0, "to": 120}
+                and marker["label"] == "Bup 0 → 120 W"
+                for marker in markers), markers
+            assert any(
+                marker["payload"]["parameter_changes"].get("energy_storage_mode") ==
+                {"from": 0, "to": 3}
+                for marker in markers), markers
+
+            # Ending the session stops the continuous observation hold.
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={})).json()
+            assert ended["request_status"] == "success"
+            assert acquisition_control.control_hold["active"] is False
+            assert acquisition_control.hold_requests[-1][0] == "stop"
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_research_energy_integration_is_trapezoidal_and_gap_aware():
+    from ari_sofar.control.interactive import _integrate_research_samples
+    samples = [
+        {"at": "2026-12-17T10:00:00+00:00", "cycle_id": "a", "values": {
+            "battery_power_w": 100.0, "pcc_total_w": 0.0,
+            "pv_power_w": 200.0, "inverter_active_power_total_w": 80.0,
+            "load_active_power_total_w": 170.0}},
+        {"at": "2026-12-17T10:00:10+00:00", "cycle_id": "b", "values": {
+            "battery_power_w": 100.0, "pcc_total_w": 20.0,
+            "pv_power_w": 200.0, "inverter_active_power_total_w": 80.0,
+            "load_active_power_total_w": 170.0}},
+    ]
+    result = _integrate_research_samples(samples)
+    assert result["duration_s"] == 10.0
+    assert result["covered_s"] == 10.0
+    energy = result["energy_wh"]
+    assert abs(energy["battery_charge_power_w"] - 100.0 * 10 / 3600) < 1e-5
+    assert abs(energy["pv_power_w"] - 200.0 * 10 / 3600) < 1e-5
+    assert abs(energy["grid_import_power_w"] - 10.0 * 10 / 3600) < 1e-5
+    # A gap larger than the configured bound is excluded, not fabricated.
+    gapped = [samples[0], {"at": "2026-12-17T10:02:00+00:00",
+                           "cycle_id": "c", "values": samples[1]["values"]}]
+    gap_result = _integrate_research_samples(gapped)
+    assert gap_result["covered_s"] == 0.0
+    assert gap_result["energy_wh"]["battery_charge_power_w"] == 0.0

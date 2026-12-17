@@ -22,6 +22,7 @@ import uuid
 from .acquisition import _serialized_channel
 from .auxiliary import (load_auxiliary, mask_self_bits_set,
                         mask_supports)
+from .control.freshness import DEFAULT_FRESHNESS_POLICY
 from .auxiliary_probe import auxiliary_read, read_failure_outcome
 from .decoder import decode_words
 from .faults import (FAULT_MAP_FIRMWARE_APPLICABILITY, FAULT_MAP_SOURCE,
@@ -339,6 +340,28 @@ MASK_DEFINITIONS = {
     0x1180: "remote3_mask",
 }
 
+# Control freshness deadlines per reviewed diagnostic plan.  Scheduling and
+# timeout readbacks use the reviewed 60 s control preflight window; other plans
+# derive directly from the single measurement freshness policy.
+CONTROL_PLAN_MEASUREMENT = {
+    "fault_status": "fault_indicators",
+    "bms": "bms_alarm_raw",
+    "battery_limits": "battery_charge_limit_w",
+    "energy_storage_mode": "energy_management_mode",
+    "passive_configuration": None,
+    "passive_scheduling": None,
+}
+CONTROL_SCHEDULE_EVIDENCE_DEADLINE_S = 60.0
+
+
+def control_plan_deadline_s(plan_name):
+    if plan_name in ("passive_configuration", "passive_scheduling"):
+        return CONTROL_SCHEDULE_EVIDENCE_DEADLINE_S
+    measurement = CONTROL_PLAN_MEASUREMENT.get(plan_name)
+    if measurement is None:
+        return None
+    return DEFAULT_FRESHNESS_POLICY.rule_for(measurement).control_max_age_s
+
 
 def interpret_system_time_of_day(raw_words):
     """Versioned candidate for 0x0426, documented as generation time today.
@@ -649,6 +672,13 @@ class DiagnosticsJob:
         self.priority_generation = None
         self.priority_plans = ()
         self.priority_pending = []
+        self.control_hold_plans = ()
+        self.plan_last_completed = {plan.name: 0.0 for plan in self.plans}
+        self.plan_latencies = {plan.name: deque(maxlen=LATENCY_HISTORY)
+                               for plan in self.plans}
+        self.poll_interval_s = 1.0
+        self.direct_mode_last_completed = 0.0
+        self.direct_mode_latencies = deque(maxlen=LATENCY_HISTORY)
 
     def request_priority_refresh(self, plan_names, generation=None):
         """Prioritize reviewed diagnostics plans after a physical write."""
@@ -671,12 +701,60 @@ class DiagnosticsJob:
         self.priority_pending = []
         self.priority_plans = ()
 
+    def set_control_hold(self, plan_names):
+        """Keep reviewed plans non-deferred during a bounded control hold."""
+        names = tuple(name for name in plan_names or ()
+                      if name in self.plan_by_name)
+        self.control_hold_plans = names
+
+    def _plan_duration_estimate(self, plan):
+        latencies = list(self.plan_latencies.get(plan.name) or ())
+        max_latency = max(latencies) if latencies else FALLBACK_LATENCY_S
+        block_s = max(0.20, max_latency * 2.0 + self.margin)
+        extra_blocks = max(0, len(plan.blocks) - 1)
+        return extra_blocks * max(0.25, self.poll_interval_s) + block_s
+
+    def _plan_control_due_age(self, plan):
+        deadline = control_plan_deadline_s(plan.name)
+        duration = self._plan_duration_estimate(plan)
+        if deadline is None:
+            interval = plan.interval_s * self.interval_scale
+            return max(0.25, min(interval, 10.0))
+        # Target completion at 40% of the freshness deadline so a large margin
+        # remains before expiry even when several plans compete for cycles.
+        start_age = max(0.25, deadline * 0.4 - duration)
+        return min(plan.interval_s * self.interval_scale, start_age)
+
+    def _deadline_candidates(self, now, names):
+        candidates = []
+        for index, plan in enumerate(self.plans):
+            if plan.name not in names:
+                continue
+            deadline = control_plan_deadline_s(plan.name)
+            if deadline is None:
+                deadline = max(1.0, plan.interval_s * self.interval_scale)
+            last = float(self.plan_last_completed.get(plan.name, 0.0) or 0.0)
+            due_age = self._plan_control_due_age(plan)
+            age = (now - last) if last > 0.0 else float("inf")
+            if age >= due_age:
+                slack = (deadline - age) if last > 0.0 else (deadline - 1e9)
+                candidates.append((slack, index, plan))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return candidates[0][2]
+
     def _next_plan(self, now):
         if self.priority_pending:
+            chosen = self._deadline_candidates(now, self.priority_pending)
+            if chosen is not None:
+                return chosen
             for plan in self.plans:
                 if plan.name in self.priority_pending:
                     return plan
             return None
+        if self.control_hold_plans:
+            return self._deadline_candidates(now, self.control_hold_plans)
         due = [plan for plan in self.plans if now >= self.next_due[plan.name]]
         return due[0] if due else None
 
@@ -709,6 +787,8 @@ class DiagnosticsJob:
         self.mask_retry = {}
         for plan in self.plans:
             self.next_due[plan.name] = 0.0
+            self.plan_last_completed[plan.name] = 0.0
+        self.direct_mode_last_completed = 0.0
 
     def close(self, store):
         self._finish(store, "interrupted")
@@ -775,6 +855,7 @@ class DiagnosticsJob:
             self._finish(store, "partial" if self.plan_failed else status)
             if plan.name in self.priority_pending:
                 self.priority_pending.remove(plan.name)
+            self.plan_last_completed[plan.name] = now
             self.next_due[plan.name] = now + plan.interval_s * self.interval_scale
             return True
         return False
@@ -794,13 +875,109 @@ class DiagnosticsJob:
                 block.mask_address, block.kind))
         return sub_blocks
 
+    def _direct_mode_due(self, now):
+        deadline = control_plan_deadline_s("energy_storage_mode") or 10.0
+        last = float(self.direct_mode_last_completed or 0.0)
+        if last <= 0.0:
+            return True
+        latencies = list(self.direct_mode_latencies)
+        max_latency = max(latencies) if latencies else FALLBACK_LATENCY_S
+        duration = max(0.25, max_latency * 2.0 + self.margin)
+        start_age = max(0.25, deadline * 0.4 - duration)
+        return (now - last) >= start_age
+
+    def step_control_mode(self, device, transport, store):
+        """Direct deadline-aware single-register 0x1110 control read.
+
+        Uses the existing reviewed auxiliary definition and capability mask
+        through the same serialized acquisition path, without waiting for the
+        diagnostics plan queue.  Raw evidence is persisted before decode.
+        """
+        now = self.clock()
+        if not self._direct_mode_due(now):
+            return None
+        snapshot_id = str(uuid.uuid4())
+        store.begin_auxiliary(
+            snapshot_id, device.id, "diagnostics_energy_storage_mode",
+            datetime.now(timezone.utc).isoformat(),
+            self.catalogue.id, self.catalogue.version,
+            DIAGNOSTIC_DECODER_VERSION,
+            compatibility_status="documented_unverified", status="in_progress")
+        status = "completed"
+        try:
+            mask_address = 0x1100
+            mask_words = None
+            if self._cache_fresh(mask_address, now):
+                mask_words = self.masks.get(mask_address)
+            else:
+                self.masks.pop(mask_address, None)
+                self.mask_observed.pop(mask_address, None)
+                if now >= self.mask_retry.get(mask_address, 0.0):
+                    mask_definition = self.definitions[
+                        MASK_DEFINITIONS[mask_address]]
+                    mask_result = diagnostic_read(
+                        device, transport, mask_definition, store, snapshot_id)
+                    if mask_result.outcome == "success" and \
+                            mask_result.raw is not None:
+                        words = tuple(mask_result.raw)
+                        if mask_self_bits_set(words, mask_address):
+                            self.masks[mask_address] = words
+                            self.mask_observed[mask_address] = now
+                            mask_words = words
+                        else:
+                            self.mask_retry[mask_address] = now + 300.0
+                    else:
+                        self.mask_retry[mask_address] = now + 300.0
+            if mask_words is None:
+                at = datetime.now(timezone.utc)
+                store.add_auxiliary_block(snapshot_id, "energy_storage_mode",
+                    BlockResult("energy_storage_mode", 0x1110, 1, at, None,
+                                None, None, "capability_unknown",
+                                "Not requested: capability mask unavailable"))
+                self.direct_mode_last_completed = now
+                status = "partial"
+                return None
+            try:
+                supported = mask_supports(mask_words, mask_address, 0x1110)
+            except ValueError:
+                supported = False
+            if not supported:
+                at = datetime.now(timezone.utc)
+                store.add_auxiliary_block(snapshot_id, "energy_storage_mode",
+                    BlockResult("energy_storage_mode", 0x1110, 1, at, None,
+                                None, None, "unsupported_by_mask",
+                                "Not requested: capability mask declares the address unsupported"))
+                self.direct_mode_last_completed = now
+                status = "partial"
+                return None
+            definition = self.definitions["energy_storage_mode"]
+            result = diagnostic_read(
+                device, transport, definition, store, snapshot_id)
+            if result.latency_ms is not None:
+                self.direct_mode_latencies.append(
+                    float(result.latency_ms) / 1000.0)
+            if result.outcome == "success":
+                self.direct_mode_last_completed = now
+            else:
+                status = "partial"
+            return result
+        finally:
+            store.finish_auxiliary(
+                snapshot_id, datetime.now(timezone.utc).isoformat(),
+                status=status)
+
     def step(self, device, transport, store, *, cycle_elapsed=0.0,
              next_deadline=None, metadata_reserve=0.0):
         """Attempt at most one reviewed request; defer rather than delay essentials."""
         now = self.clock()
+        self.poll_interval_s = max(0.1, float(getattr(device, "poll_interval", 1.0)))
         if (self.priority_pending and self.plan is not None and
                 self.plan.name not in self.priority_pending):
             # Preempt non-priority optional diagnostics for the bounded refresh.
+            self._finish(store, "interrupted")
+        elif (self.control_hold_plans and self.plan is not None and
+              self.plan.name not in self.control_hold_plans):
+            # A control observation hold preempts unrelated optional plans.
             self._finish(store, "interrupted")
         if self.snapshot_id is None:
             plan = self._next_plan(now)
@@ -816,7 +993,8 @@ class DiagnosticsJob:
             self.next_due[plan.name] = now + plan.interval_s * self.interval_scale
             return None
         block = self.queue[self.index]
-        priority_plan = plan.name in self.priority_pending
+        priority_plan = (plan.name in self.priority_pending or
+                         plan.name in self.control_hold_plans)
         remaining = (next_deadline - now) if next_deadline is not None else None
         estimate = self._estimate(now) + max(0.0, metadata_reserve)
         if remaining is not None and remaining <= estimate and not priority_plan:
@@ -903,7 +1081,10 @@ class DiagnosticsJob:
             "status": "requested", "request": True, "plan": plan.name,
             "block": block.name, "outcome": result.outcome}
         if result.latency_ms is not None:
-            self.latencies.append((now, float(result.latency_ms) / 1000.0))
+            latency_s = float(result.latency_ms) / 1000.0
+            self.latencies.append((now, latency_s))
+            self.plan_latencies.setdefault(plan.name, deque(
+                maxlen=LATENCY_HISTORY)).append(latency_s)
         if result.outcome != "success" or result.decoding_outcome == "error":
             self.plan_failed = True
         self._advance(store, plan, now, "completed")

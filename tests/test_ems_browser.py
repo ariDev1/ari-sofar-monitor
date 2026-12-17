@@ -140,7 +140,8 @@ def test_ems_workspace_visible_enabled_readonly_sections_and_chart(ems_service):
         page.get_by_text("Shadow mode — no physical control", exact=True).wait_for(timeout=10000)
         # All required workspace sections are present.
         for heading in ("Research status", "Electrical operating conditions",
-                        "Control readiness", "Interactive physical control",
+                        "Control readiness", "Manual Research Control",
+                        "Interactive physical control",
                         "Strategy comparison", "Historical analysis", "ARI versus Labor"):
             page.get_by_text(heading, exact=False).first.wait_for(timeout=10000)
         page.locator("#ems-readiness-state").get_by_text(
@@ -155,9 +156,11 @@ def test_ems_workspace_visible_enabled_readonly_sections_and_chart(ems_service):
         assert "Phase-aware analysis" in workspace_text
         assert "Phase cancellation" in workspace_text
         assert "Feasibility unknown" in workspace_text
-        # Interactive physical-control panel is deployed restricted: explicit
-        # operator controls exist, but no range sliders or physical write route.
-        assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
+        # Manual Research Control exposes the commissioned Bup slider 0–400 W.
+        sliders = page.locator('[data-drawer="ems"] input[type="range"]')
+        assert sliders.count() == 1
+        assert page.locator('#manual-bup-slider').get_attribute("max") == "400"
+        assert page.locator('#manual-bup-number').get_attribute("max") == "400"
         assert page.locator("#ems-control-session").count() == 1
         assert page.locator("#ems-control-review").count() == 1
         assert page.locator("#ems-control-apply").count() == 1
@@ -506,7 +509,7 @@ def test_ems_workspace_continuous_refresh_keeps_dom_visible_and_selections(ems_s
             assert summary["sample_count"] >= 20
             assert summary["blank_samples"] == 0, summary
             assert summary["loading_samples"] == 0, summary
-            assert summary["min_sections"] == 7, summary
+            assert summary["min_sections"] == 8, summary
             assert summary["min_rows"] >= 3, summary
             assert summary["removed"] == 0, summary
             assert summary["removed_sections"] == 0, summary
@@ -706,7 +709,8 @@ def test_ems_workspace_device_switches_range_pending_close_reopen_and_cleanup(em
                       if item["start"] >= reopen_mark and _resource(item).startswith("latest:")]
             assert 2 <= len(recent) <= 4, len(recent)
             _assert_no_overlaps(_ems_logs(page))
-            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
+            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 1
+            assert page.locator('#manual-bup-slider').get_attribute("max") == "400"
             assert not errors, errors
         finally:
             page.close()
@@ -747,7 +751,8 @@ def test_control_readiness_persistent_refresh_and_error_retention(ems_service):
             assert summary["removed"] == 0, summary
             assert summary["same_readiness"] and summary["same_readiness_field"]
             assert page.locator("#ems-control-session").count() == 1
-            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
+            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 1
+            assert page.locator('#manual-bup-slider').get_attribute("max") == "400"
             assert not errors, errors
         finally:
             page.close()
@@ -777,7 +782,8 @@ def test_control_readiness_workspace_shows_limits_watchdog_and_details(ems_servi
             assert "candidate battery power limits" not in page.locator(
                 "#ems-body").inner_text().lower().replace("research candidate", "")
             assert page.locator("#ems-readiness-banner").inner_text() == "Physical control locked"
-            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 0
+            assert page.locator('[data-drawer="ems"] input[type="range"]').count() == 1
+            assert page.locator('#manual-bup-slider').get_attribute("max") == "400"
             assert page.locator("#ems-control-session").count() == 1
             assert page.locator("#ems-control-banner").inner_text().startswith("Physical execution restricted")
             assert not errors, errors

@@ -119,6 +119,18 @@ class AcquisitionControl:
             "remaining_diagnostics": [],
             "completed_at": None,
         }
+        self._control_hold = {
+            "active": False,
+            "generation": 0,
+            "reason": None,
+            "started_at": None,
+            "expires_at": None,
+            "expires_monotonic": None,
+            "duration_s": 0.0,
+            "force_optional": [],
+            "diagnostics_plans": [],
+            "completed_at": None,
+        }
 
     @property
     def requested(self):
@@ -144,6 +156,7 @@ class AcquisitionControl:
                     "remaining_optional": list(self._priority_refresh["remaining_optional"]),
                     "remaining_diagnostics": list(self._priority_refresh["remaining_diagnostics"]),
                 },
+                "control_hold": self._control_hold_public_locked(),
             }
 
     def request_pause(self):
@@ -214,6 +227,84 @@ class AcquisitionControl:
     def set_transport_diagnostics(self, diagnostics):
         if isinstance(diagnostics, dict):
             self._transport_diagnostics = dict(diagnostics)
+
+    def _prune_control_hold_locked(self):
+        state = self._control_hold
+        if (state["active"] and state["expires_monotonic"] is not None and
+                time.monotonic() >= state["expires_monotonic"]):
+            state["active"] = False
+            state["completed_at"] = _now()
+            self._updated_at = _now()
+            self._condition.notify_all()
+        return state
+
+    def _control_hold_public_locked(self):
+        state = self._prune_control_hold_locked()
+        data = dict(state)
+        data.pop("expires_monotonic", None)
+        data["force_optional"] = list(state["force_optional"])
+        data["diagnostics_plans"] = list(state["diagnostics_plans"])
+        return data
+
+    def control_hold_snapshot(self):
+        with self._condition:
+            return self._control_hold_public_locked()
+
+    def start_control_hold(self, duration_s, *, force_optional=(),
+                           diagnostics_plans=(), reason="observation"):
+        """Maintain fresh control telemetry for a bounded observation period."""
+        if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)) or \
+                not 0 < float(duration_s) <= 900.0:
+            raise AcquisitionControlError(
+                "Control observation hold duration must be > 0 and <= 900 s")
+        optional = []
+        for name in force_optional or ():
+            if isinstance(name, str) and name and name not in optional:
+                optional.append(name)
+        plans = []
+        for name in diagnostics_plans or ():
+            if isinstance(name, str) and name and name not in plans:
+                plans.append(name)
+        with self._condition:
+            self._prune_control_hold_locked()
+            generation = int(self._control_hold["generation"]) + 1
+            now_mono = time.monotonic()
+            self._control_hold = {
+                "active": bool(optional or plans),
+                "generation": generation,
+                "reason": reason if isinstance(reason, str) else "observation",
+                "started_at": _now(),
+                "expires_at": (datetime.now(timezone.utc).timestamp() +
+                               float(duration_s)),
+                "expires_monotonic": now_mono + float(duration_s),
+                "duration_s": float(duration_s),
+                "force_optional": optional,
+                "diagnostics_plans": plans,
+                "completed_at": None,
+            }
+            # Convert expires_at to ISO text for a stable public contract.
+            self._control_hold["expires_at"] = datetime.fromtimestamp(
+                self._control_hold["expires_at"], tz=timezone.utc).isoformat()
+            self._updated_at = _now()
+            self._condition.notify_all()
+            return self._control_hold_public_locked()
+
+    def stop_control_hold(self, generation=None):
+        with self._condition:
+            state = self._prune_control_hold_locked()
+            if (generation is not None and
+                    state["generation"] != generation):
+                return self._control_hold_public_locked()
+            if state["active"]:
+                state["active"] = False
+                state["completed_at"] = _now()
+                self._updated_at = _now()
+                self._condition.notify_all()
+            return self._control_hold_public_locked()
+
+    def control_hold_active(self):
+        with self._condition:
+            return bool(self._prune_control_hold_locked()["active"])
 
     def request_priority_refresh(self, *, force_optional=(),
                                  diagnostics_plans=(), reason="priority"):

@@ -4,7 +4,7 @@
 import {emsStatus, emsLatest, emsHistory, emsComparison, controlReadiness,
   interactiveControlState, interactiveControlSession, interactiveControlPropose,
   interactiveControlReview, interactiveControlApply, interactiveControlRestore,
-  interactiveControlEnd, registry} from "./api.js";
+  interactiveControlEnd, interactiveControlResearchEnvelope, registry} from "./api.js";
 import {formatValue} from "./formatting.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -308,6 +308,9 @@ const state = {
   controlRows: new Map(),
   controlLiveRows: new Map(),
   controlAcRows: new Map(),
+  manualBupDraft: null,
+  manualModeDraft: null,
+  manualCriteriaDirty: false,
   updatingControlInputs: false,
   devices: null,
   historyLoading: false,
@@ -653,6 +656,102 @@ function mountSkeleton() {
   readinessSection.append(readinessBanner, readinessList.dl, readinessState,
     readinessBlockers, readinessDetails);
 
+  const manualSection = buildSection("manual-research",
+    "Manual Research Control · ARI only · authorized session");
+  const manualMessage = el("p", {className: "ems-control-message",
+    id: "manual-research-message", role: "status", "aria-live": "polite"}, "");
+  const manualStatus = el("p", {className: "ems-note", id: "manual-research-status"},
+    "Loading manual research control status…");
+  const manualAuthorization = el("div", {className: "ems-note",
+    id: "manual-authorization"}, "—");
+  const manualBudget = el("div", {className: "ems-note", id: "manual-budget"}, "—");
+  const manualAcquisition = el("div", {className: "ems-note",
+    id: "manual-acquisition-status"}, "—");
+  const manualSessionButtons = el("div", {className: "ems-control-buttons",
+    id: "manual-session-buttons"});
+  const manualSessionStart = el("button", {type: "button", id: "manual-session-start"},
+    "Request authorized research session");
+  const manualRestore = el("button", {type: "button", id: "manual-restore"},
+    "Restore verified original configuration");
+  const manualSessionEnd = el("button", {type: "button", id: "manual-session-end"},
+    "End research session");
+  manualSessionButtons.append(manualSessionStart, manualRestore, manualSessionEnd);
+  const manualModeSelect = el("select", {id: "manual-mode-select",
+    "aria-label": "Manual operating mode selection"});
+  manualModeSelect.append(el("option", {value: "0"}, "0 · Self-use"),
+                          el("option", {value: "3"}, "3 · Passive"));
+  const manualModeApply = el("button", {type: "button", id: "manual-mode-apply"},
+    "Apply mode");
+  const manualModeReadback = el("span", {className: "ems-note",
+    id: "manual-mode-readback"}, "—");
+  const manualModeRow = el("div", {className: "ems-controls",
+    id: "manual-mode-row"});
+  manualModeRow.append(el("label", {for: "manual-mode-select"},
+    "Manual operating mode"), manualModeSelect, manualModeApply, manualModeReadback);
+  const manualBupSlider = el("input", {type: "range", id: "manual-bup-slider",
+    min: "0", max: "400", step: "1", value: "0",
+    "aria-label": "Manual Bup charging bound slider 0 to 400 watts"});
+  const manualBupNumber = el("input", {type: "number", id: "manual-bup-number",
+    min: "0", max: "400", step: "1", value: "0",
+    "aria-label": "Manual Bup charging bound precise watts"});
+  const manualBupApply = el("button", {type: "button", id: "manual-bup-apply"},
+    "Apply Bup");
+  const manualBupReadback = el("span", {className: "ems-note",
+    id: "manual-bup-readback"}, "—");
+  const manualBupRow = el("div", {className: "ems-controls", id: "manual-bup-row"});
+  manualBupRow.append(
+    el("label", {for: "manual-bup-slider"},
+       "Manual Bup charging bound (Gdes=0 W, Blo=0 W · 0–400 W)"),
+    manualBupSlider, manualBupNumber, el("span", {}, "W"), manualBupApply,
+    manualBupReadback);
+  const manualLiveFields = [
+    ["battery_power_w", "Battery charging power"],
+    ["pv_power_w", "PV input"],
+    ["dc_bus_voltage_v", "DC bus voltage"],
+    ["inverter_l1_active_power_w", "Inverter L1 active power"],
+    ["inverter_l2_active_power_w", "Inverter L2 active power"],
+    ["inverter_l3_active_power_w", "Inverter L3 active power"],
+    ["pcc_l1_active_power_w", "PCC L1 active power"],
+    ["pcc_l2_active_power_w", "PCC L2 active power"],
+    ["pcc_l3_active_power_w", "PCC L3 active power"],
+    ["pcc_total_w", "PCC total active power"],
+    ["load_active_power_total_w", "Signed LOAD active power"],
+  ];
+  const manualLiveList = metricList(manualLiveFields);
+  manualLiveList.dl.id = "manual-live-fields";
+  const manualEnergy = el("div", {className: "ems-note", id: "manual-energy"}, "—");
+  const manualGridEvaluation = el("div", {className: "ems-note",
+    id: "manual-grid-evaluation"}, "—");
+  const manualCriteriaInputs = {};
+  const manualCriteriaRow = el("div", {className: "ems-controls",
+    id: "manual-criteria-row"});
+  for (const [key, label] of [
+      ["total_margin_w", "Total import margin W"],
+      ["phase_margin_w", "Phase import margin W"],
+      ["rolling_total_margin_w", "Rolling total margin W"],
+      ["rolling_phase_margin_w", "Rolling phase margin W"],
+      ["energy_margin_wh", "Import energy margin Wh"]]) {
+    const input = el("input", {type: "number", id: `manual-criteria-${key}`,
+      step: key === "energy_margin_wh" ? "0.05" : "1"});
+    manualCriteriaInputs[key] = input;
+    const labelNode = el("label", {for: input.id}, label);
+    manualCriteriaRow.append(labelNode, input);
+  }
+  const manualCriteriaSave = el("button", {type: "button",
+    id: "manual-criteria-save"}, "Update grid-import criteria");
+  const manualBaselineRecapture = el("button", {type: "button",
+    id: "manual-baseline-recapture"}, "Recapture baseline from live PCC");
+  manualCriteriaRow.append(manualCriteriaSave, manualBaselineRecapture);
+  const manualRestorationState = el("div", {className: "ems-note",
+    id: "manual-restoration-state"}, "—");
+  manualSection.append(manualMessage, manualStatus, manualAuthorization,
+    manualBudget, manualAcquisition, manualSessionButtons, manualModeRow,
+    manualBupRow, el("div", {className: "ems-subhead"},
+      "Live manual research measurements"), manualLiveList.dl, manualEnergy,
+    el("div", {className: "ems-subhead"},
+      "Grid-import experimental criteria · configurable inside session envelope"),
+    manualGridEvaluation, manualCriteriaRow, manualRestorationState);
+
   const controlSection = buildSection("interactive-control",
     "Interactive physical control · ARI only · restricted");
   const controlBanner = el("div", {className: "ems-control-banner",
@@ -676,6 +775,17 @@ function mountSkeleton() {
   }
   const controlMessage = el("p", {className: "ems-control-message",
     id: "ems-control-message", role: "status", "aria-live": "polite"}, "");
+  const controlChargingWindowSelect = el("select", {
+    id: "ems-control-charging-window",
+    "aria-label": "Select prepared Passive battery charging window"});
+  const controlChargingWindowState = el("span", {
+    className: "ems-note", id: "ems-control-charging-window-state"}, "");
+  const controlChargingWindowRow = el("div", {
+    className: "ems-controls", id: "ems-control-charging-window-row"});
+  controlChargingWindowRow.append(
+    el("label", {for: "ems-control-charging-window"},
+       "Prepared Passive charging window (Gdes=0 W, Blo=0 W)"),
+    controlChargingWindowSelect, controlChargingWindowState);
   const controlLiveHeading = el("div", {className: "ems-subhead"},
     "Live electrical response · normalized and raw separate · Δ vs session baseline");
   const controlLiveTable = el("table", {className: "ems-table ems-control-live-table",
@@ -735,20 +845,29 @@ function mountSkeleton() {
     id: "ems-control-restrictions-body"}, "Loading restrictions…");
   controlRestrictionsDetails.append(controlRestrictionsBody);
   controlSection.append(controlBanner, controlSessionState, controlButtons,
-    controlMessage, controlLiveHeading, controlLiveTable, controlParamHeading,
+    controlMessage, controlChargingWindowRow, controlLiveHeading,
+    controlLiveTable, controlParamHeading,
     controlParamTable, acRegulationHeading, acRegulationTable, acRegulationNote,
     controlReadinessDetails, controlReviewDetails, controlRestrictionsDetails);
 
-  host.append(statusSection, conditionsSection, readinessSection, controlSection,
-              strategySection, historySection, comparisonSection);
+  host.append(statusSection, conditionsSection, readinessSection, manualSection,
+              controlSection, strategySection, historySection, comparisonSection);
 
   state.elements = {
     authorityNote, latestState, statusFields: statusList.map,
     conditionGroups: conditionFields, conditionsNote,
     readinessBanner, readinessState, readinessBlockers,
     readinessFields: readinessList.map, readinessDetailsBody,
+    manualMessage, manualStatus, manualAuthorization, manualBudget,
+    manualAcquisition, manualSessionStart, manualRestore, manualSessionEnd,
+    manualModeSelect, manualModeApply, manualModeReadback,
+    manualBupSlider, manualBupNumber, manualBupApply, manualBupReadback,
+    manualLiveFields: manualLiveList.map, manualEnergy, manualGridEvaluation,
+    manualCriteriaInputs, manualCriteriaSave, manualBaselineRecapture,
+    manualRestorationState,
     controlBanner, controlSessionState, controlButtons, controlButtonNodes,
-    controlMessage, controlLiveBody, controlParamBody,
+    controlMessage, controlChargingWindowSelect, controlChargingWindowState,
+    controlLiveBody, controlParamBody,
     acRegulationBody, acRegulationNote, controlReadinessDetails,
     controlReadinessBody,
     controlReviewDetails, controlReviewBody, controlRestrictionsDetails,
@@ -829,6 +948,32 @@ function mountSkeleton() {
   });
   for (const [action, button] of Object.entries(controlButtonNodes)) {
     button.addEventListener("click", () => runControlAction(action));
+  }
+  controlChargingWindowSelect.addEventListener(
+    "change", () => submitChargingWindow(controlChargingWindowSelect.value));
+  manualBupSlider.addEventListener("input", () => {
+    state.manualBupDraft = Number(manualBupSlider.value);
+    manualBupNumber.value = String(state.manualBupDraft);
+  });
+  manualBupNumber.addEventListener("input", () => {
+    const value = Number(manualBupNumber.value);
+    if (Number.isFinite(value)) {
+      state.manualBupDraft = value;
+      manualBupSlider.value = String(Math.min(400, Math.max(0, value)));
+    }
+  });
+  manualModeSelect.addEventListener("change", () => {
+    state.manualModeDraft = Number(manualModeSelect.value);
+  });
+  manualBupApply.addEventListener("click", () => manualApplyBup());
+  manualModeApply.addEventListener("click", () => manualApplyMode());
+  manualSessionStart.addEventListener("click", () => runControlAction("session"));
+  manualSessionEnd.addEventListener("click", () => runControlAction("end"));
+  manualRestore.addEventListener("click", () => manualRestoreOriginal());
+  manualCriteriaSave.addEventListener("click", () => saveResearchEnvelope(false));
+  manualBaselineRecapture.addEventListener("click", () => saveResearchEnvelope(true));
+  for (const input of Object.values(manualCriteriaInputs)) {
+    input.addEventListener("input", () => { state.manualCriteriaDirty = true; });
   }
 }
 
@@ -968,6 +1113,9 @@ function renderPlaceholders() {
   state.controlMessage = "";
   state.controlReview = null;
   state.controlRestore = null;
+  state.manualBupDraft = null;
+  state.manualModeDraft = null;
+  state.manualCriteriaDirty = false;
   state.legendKey = null;
   state.historyLoading = false;
   state.chartZoom = null;
@@ -2000,6 +2148,400 @@ async function submitControlProposal(key, rawValue) {
   }
 }
 
+async function submitChargingWindow(rawValue) {
+  if (state.updatingControlInputs || state.controlBusy || !state.deviceId) return;
+  const value = Number(String(rawValue ?? "").trim());
+  if (!Number.isInteger(value) || value <= 0) {
+    state.controlMessage = "Proposal rejected: select a prepared charging window";
+    renderControl();
+    return;
+  }
+  state.controlBusy = true;
+  renderControl();
+  try {
+    const result = await interactiveControlPropose(
+      state.deviceId, {gdes_w: 0, blo_w: 0, bup_w: value});
+    if (result.state) {
+      state.control = result.state;
+      state.controlDeviceId = state.deviceId;
+      state.controlUpdatedAt = new Date().toISOString();
+      state.controlError = false;
+    }
+    state.controlMessage = result.request_status === "success"
+      ? `Proposal updated: 0/0/${value} W — no physical command transmitted.`
+      : `Proposal rejected: ${result.error_message || result.error_category}`;
+  } catch (error) {
+    state.controlMessage = `Proposal failed: ${error?.message || error}`;
+  } finally {
+    state.controlBusy = false;
+    renderControl();
+  }
+}
+
+function renderChargingWindow(payload, active, busy) {
+  const select = state.elements.controlChargingWindowSelect;
+  const status = state.elements.controlChargingWindowState;
+  if (!select || !status) return;
+  const config = payload.passive_charging_windows || {};
+  const windows = Array.isArray(config.windows) ? config.windows : [];
+  const signature = JSON.stringify(windows);
+  if (state.controlChargingSignature !== signature) {
+    select.replaceChildren();
+    select.append(el("option", {value: ""}, "Custom / not a prepared window"));
+    for (const window of windows) {
+      select.append(el("option", {value: String(window.bup_w)},
+        window.label || `0/0/${window.bup_w} W`));
+    }
+    state.controlChargingSignature = signature;
+  }
+  const proposed = payload.session?.proposed_values || {};
+  const match = windows.find(window =>
+    proposed.gdes_w === window.gdes_w &&
+    proposed.blo_w === window.blo_w &&
+    proposed.bup_w === window.bup_w);
+  select.value = match ? String(match.bup_w) : "";
+  select.disabled = !active || busy;
+  const range = `${config.reviewed_bup_min_w ?? 0}..${config.reviewed_bup_max_w ?? 400} W`;
+  sameText(status, match
+    ? `Selected ${match.label} · reviewed Bup ${range} · proposal only`
+    : `Select a prepared window · reviewed Bup ${range} · proposal only`);
+  status.title = config.note || "";
+  select.title = config.note || "";
+}
+
+function applyControlResultState(result, deviceId) {
+  if (result?.state) {
+    state.control = result.state;
+    state.controlDeviceId = deviceId;
+    state.controlUpdatedAt = new Date().toISOString();
+    state.controlError = false;
+  }
+}
+
+function formatRemainingSeconds(value) {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
+  const seconds = Math.max(0, Math.round(Number(value)));
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
+}
+
+function formatReadbackSummary(result) {
+  const readback = result?.readback || {};
+  const value = readback.decoded !== undefined ? readback.decoded : readback.value;
+  return `0x${Number(readback.register_address || 0).toString(16).toUpperCase()} ` +
+    `readback=${value === undefined ? "—" : (typeof value === "object" ? JSON.stringify(value) : value)} ` +
+    `match=${readback.match} · ${readback.observed_at || "—"}`;
+}
+
+async function runManualPhysicalSequence(values, label) {
+  if (!state.active || !state.deviceId || state.controlBusy) return;
+  const deviceId = state.deviceId;
+  state.controlBusy = true;
+  state.controlMessage = `Manual ${label}: proposing and reviewing…`;
+  renderControl();
+  try {
+    const proposed = await interactiveControlPropose(deviceId, values);
+    applyControlResultState(proposed, deviceId);
+    if (proposed.request_status !== "success") {
+      state.controlMessage = `Manual ${label} proposal refused: ` +
+        `${proposed.error_message || proposed.error_category || "validation failed"}`;
+      return;
+    }
+    const reviewed = await interactiveControlReview(deviceId);
+    applyControlResultState(reviewed, deviceId);
+    if (reviewed.review?.executable !== true) {
+      state.controlMessage = `Manual ${label} review not executable: ` +
+        `${reviewed.review?.status || "review only"}`;
+      return;
+    }
+    const applied = await interactiveControlApply(deviceId);
+    applyControlResultState(applied, deviceId);
+    if (applied.request_status === "success" && applied.physical_transmission === true) {
+      state.manualBupDraft = null;
+      state.manualModeDraft = null;
+      state.controlMessage = `Manual ${label} verified: ${formatReadbackSummary(applied)}`;
+    } else {
+      const blockers = (applied.blockers || []).map(item => item.code).filter(Boolean);
+      state.controlMessage = `Manual ${label} not applied: ` +
+        `${applied.status || applied.error_category || "restricted"}` +
+        (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "");
+    }
+  } catch (error) {
+    state.controlMessage = `Manual ${label} failed: ${error?.message || error}`;
+  } finally {
+    state.controlBusy = false;
+    if (state.active && state.deviceId === deviceId) renderControl();
+  }
+}
+
+async function manualApplyBup() {
+  if (!state.active || !state.deviceId || state.controlBusy) return;
+  const raw = state.manualBupDraft !== null
+    ? state.manualBupDraft : Number(state.elements.manualBupNumber?.value ?? 0);
+  if (!Number.isInteger(raw) || raw < 0 || raw > 400) {
+    state.controlMessage = "Manual Bup rejected: enter an integer within 0–400 W";
+    renderControl();
+    return;
+  }
+  await runManualPhysicalSequence({gdes_w: 0, blo_w: 0, bup_w: raw},
+    `Bup ${raw} W`);
+}
+
+async function manualApplyMode() {
+  if (!state.active || !state.deviceId || state.controlBusy) return;
+  const raw = state.manualModeDraft !== null
+    ? state.manualModeDraft : Number(state.elements.manualModeSelect?.value ?? 0);
+  if (![0, 3].includes(raw)) {
+    state.controlMessage = "Manual mode rejected: select Self-use 0 or Passive 3";
+    renderControl();
+    return;
+  }
+  await runManualPhysicalSequence({energy_storage_mode: raw},
+    raw === 3 ? "Mode 3 · Passive" : "Mode 0 · Self-use");
+}
+
+async function manualRestoreOriginal() {
+  if (!state.active || !state.deviceId || state.controlBusy) return;
+  const deviceId = state.deviceId;
+  state.controlBusy = true;
+  state.controlMessage = "Manual restore: restoring original schedule and mode…";
+  renderControl();
+  try {
+    const result = await interactiveControlRestore(deviceId);
+    applyControlResultState(result, deviceId);
+    if (result.request_status === "success") {
+      state.controlMessage = `Restoration ${result.status || "verified"}` +
+        (result.restoration_verified ? " · complete restoration verified" : "") +
+        (result.readback ? ` · ${formatReadbackSummary(result)}` : "");
+      state.manualBupDraft = null;
+      state.manualModeDraft = null;
+    } else {
+      const blockers = (result.blockers || []).map(item => item.code).filter(Boolean);
+      state.controlMessage = `Manual restore refused: ` +
+        `${result.status || result.error_category || "failure"}` +
+        (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "");
+    }
+  } catch (error) {
+    state.controlMessage = `Manual restore failed: ${error?.message || error}`;
+  } finally {
+    state.controlBusy = false;
+    if (state.active && state.deviceId === deviceId) renderControl();
+  }
+}
+
+async function saveResearchEnvelope(recaptureBaseline) {
+  if (!state.active || !state.deviceId || state.controlBusy) return;
+  const deviceId = state.deviceId;
+  const payload = {};
+  for (const [key, input] of Object.entries(state.elements.manualCriteriaInputs || {})) {
+    const value = Number(input.value);
+    if (!Number.isFinite(value)) {
+      state.controlMessage = "Grid-import criteria rejected: " +
+        `${key} must be a finite number`;
+      renderControl();
+      return;
+    }
+    payload[key] = value;
+  }
+  if (recaptureBaseline) payload.recapture_baseline = true;
+  state.controlBusy = true;
+  state.controlMessage = recaptureBaseline
+    ? "Updating criteria and recapturing live PCC baseline…"
+    : "Updating bounded grid-import criteria…";
+  renderControl();
+  try {
+    const result = await interactiveControlResearchEnvelope(deviceId, payload);
+    applyControlResultState(result, deviceId);
+    if (result.request_status === "success") {
+      state.manualCriteriaDirty = false;
+      state.controlMessage = recaptureBaseline
+        ? "Baseline recaptured and bounded grid-import criteria updated."
+        : "Bounded grid-import criteria updated inside session envelope.";
+    } else {
+      state.controlMessage = `Criteria update refused: ` +
+        `${result.error_message || result.error_category || "invalid request"}`;
+    }
+  } catch (error) {
+    state.controlMessage = `Criteria update failed: ${error?.message || error}`;
+  } finally {
+    state.controlBusy = false;
+    if (state.active && state.deviceId === deviceId) renderControl();
+  }
+}
+
+function renderManualResearch(payload, session, active, busy) {
+  const e = state.elements;
+  if (!e.manualStatus) return;
+  const manual = payload?.manual_research || null;
+  const authorization = manual?.authorization || {};
+  const canSession = Boolean(payload?.control_allowed);
+  if (!session) {
+    state.manualBupDraft = null;
+    state.manualModeDraft = null;
+    state.manualCriteriaDirty = false;
+  }
+  const authorized = Boolean(manual?.physical_write_authorized &&
+    authorization.session_authorization_bound !== false);
+  const canControl = Boolean(payload && active && authorized && !busy);
+  sameText(e.manualMessage, state.controlMessage || "");
+  if (!manual) {
+    sameText(e.manualStatus, "No manual research state available.");
+    sameText(e.manualAuthorization, "—");
+    sameText(e.manualBudget, "—");
+    sameText(e.manualAcquisition, "—");
+    sameText(e.manualEnergy, "—");
+    sameText(e.manualGridEvaluation, "—");
+    sameText(e.manualRestorationState, "—");
+    for (const key of ["manualSessionStart", "manualRestore", "manualSessionEnd",
+                       "manualModeSelect", "manualModeApply", "manualBupSlider",
+                       "manualBupNumber", "manualBupApply", "manualCriteriaSave",
+                       "manualBaselineRecapture"]) {
+      if (e[key]) e[key].disabled = true;
+    }
+    return;
+  }
+  sameText(e.manualStatus, payload.session
+    ? `Research session active · ${payload.session.operator || "operator"} · ` +
+      `${payload.session.experiment_id || "experiment"}`
+    : "No active research session — request an authorized session to enable manual control.");
+  if (authorization.granted) {
+    sameText(e.manualAuthorization,
+      `Physical authorization ACTIVE · ID ${authorization.authorization_id || "—"} · ` +
+      `remaining ${formatRemainingSeconds(authorization.remaining_s)} · ` +
+      `expires ${formatTimestamp(authorization.expires_at)}`);
+    sameText(e.manualBudget,
+      `Command budget ${authorization.commands_used}/${authorization.max_commands} used · ` +
+      `${authorization.commands_remaining} remaining (including restoration) · ` +
+      `session remaining ${formatRemainingSeconds(authorization.session_remaining_s)} / ` +
+      `${authorization.session_duration_limit_s || "—"} s`);
+  } else {
+    sameText(e.manualAuthorization, authorization.error ||
+      "No short-lived owner-only physical authorization file present — apply actions disabled.");
+    sameText(e.manualBudget, "No physical command budget available without authorization.");
+  }
+  const hold = manual.continuous_acquisition || {};
+  sameText(e.manualAcquisition, hold.active
+    ? `Continuous deadline-aware acquisition ACTIVE · remaining ` +
+      `${formatRemainingSeconds(hold.remaining_s)} · reason ${hold.reason || "research_session"}`
+    : `Continuous deadline-aware acquisition INACTIVE` +
+      (hold.available ? " · will start with authorized session" : " · acquisition worker unavailable"));
+  e.manualAcquisition.dataset.active = String(Boolean(hold.active));
+  if (session) {
+    sameText(e.manualSessionStart, "Session active");
+  } else {
+    sameText(e.manualSessionStart, "Request authorized research session");
+  }
+  e.manualSessionStart.disabled = busy || active || !canSession;
+  e.manualSessionEnd.disabled = busy || !active;
+  const restoration = manual.restoration || {};
+  e.manualRestore.disabled = busy || !active || !authorized ||
+    !restoration.restore_available;
+  const mode = manual.mode_control || {};
+  const modeValue = state.manualModeDraft !== null ? state.manualModeDraft
+    : (mode.current_verified_mode ?? 0);
+  for (const option of e.manualModeSelect.options || []) {
+    if (["0", "3"].includes(option.value)) option.disabled = false;
+  }
+  e.manualModeSelect.value = String([0, 3].includes(Number(modeValue)) ? Number(modeValue) : 0);
+  e.manualModeSelect.disabled = !canControl;
+  e.manualModeApply.disabled = !canControl;
+  const actualMode = manual.live?.values?.energy_management_mode;
+  sameText(e.manualModeReadback,
+    `Physical mode ${actualMode ?? "—"} · verified setting ` +
+    `${mode.current_verified_mode ?? "—"} · options 0 Self-use / 3 Passive`);
+  const bup = manual.bup_control || {};
+  const maxBup = Number.isFinite(Number(bup.max_w)) ? Number(bup.max_w) : 400;
+  e.manualBupSlider.min = "0";
+  e.manualBupSlider.max = String(maxBup);
+  e.manualBupNumber.min = "0";
+  e.manualBupNumber.max = String(maxBup);
+  const draft = state.manualBupDraft !== null ? state.manualBupDraft
+    : (bup.current_verified_bup_w ?? 0);
+  const clamped = Math.min(maxBup, Math.max(0, Number(draft) || 0));
+  state.updatingControlInputs = true;
+  e.manualBupSlider.value = String(Math.round(clamped));
+  e.manualBupNumber.value = String(clamped);
+  state.updatingControlInputs = false;
+  e.manualBupSlider.disabled = !canControl;
+  e.manualBupNumber.disabled = !canControl;
+  e.manualBupApply.disabled = !canControl;
+  const lastApply = session?.last_apply || {};
+  sameText(e.manualBupReadback,
+    `Verified Bup ${bup.current_verified_bup_w ?? "—"} W · ` +
+    (lastApply.readback ? formatReadbackSummary(lastApply) : "no applied readback yet"));
+  const liveValues = manual.live?.values || {};
+  const units = {dc_bus_voltage_v: "V"};
+  for (const key of (e.manualLiveFields?.keys?.() || [])) {
+    const node = e.manualLiveFields.get(key);
+    if (!node) continue;
+    const value = liveValues[key];
+    const unit = key.endsWith("_w") ? "W" : (units[key] || "");
+    sameText(node, display(value, key, unit, true));
+    node.classList.toggle("unavailable", value === null || value === undefined);
+  }
+  const energy = manual.integrated_energy || {};
+  const energyText = (item) => {
+    if (!item) return "—";
+    const wh = item.energy_wh || {};
+    const fmt = value => value === null || value === undefined
+      ? "—" : `${Number(value).toFixed(4)} Wh`;
+    return `duration ${item.duration_s || 0}s (${item.sample_count || 0} samples): ` +
+      `battery charge ${fmt(wh.battery_charge_power_w)}, ` +
+      `PV ${fmt(wh.pv_power_w)}, grid import ${fmt(wh.grid_import_power_w)}, ` +
+      `export ${fmt(wh.grid_export_power_w)}, ` +
+      `inverter AC ${fmt(wh.inverter_ac_power_w)}, load ${fmt(wh.load_power_w)}`;
+  };
+  sameText(e.manualEnergy,
+    `Session integrated — ${energyText(energy.session)}\n` +
+    `Current setting integrated — ${energyText(energy.current_setting)}`);
+  const criteria = manual.grid_import_criteria || {};
+  const envelope = criteria.envelope || {};
+  const evaluation = criteria.evaluation || {};
+  if (!state.manualCriteriaDirty) {
+    state.updatingControlInputs = true;
+    for (const [key, input] of Object.entries(e.manualCriteriaInputs || {})) {
+      if (envelope[key] !== undefined) input.value = String(envelope[key]);
+      const limits = envelope.hard_limits?.[key] || {};
+      if (limits.min !== undefined) input.min = String(limits.min);
+      if (limits.max !== undefined) input.max = String(limits.max);
+      input.title = `Bounded session envelope: ${limits.min ?? "—"}..${limits.max ?? "—"} ${limits.unit || ""}`;
+    }
+    state.updatingControlInputs = false;
+  }
+  e.manualCriteriaSave.disabled = !active || busy;
+  e.manualBaselineRecapture.disabled = !active || busy;
+  if (evaluation.thresholds) {
+    const thresholds = evaluation.thresholds;
+    const current = evaluation.current || {};
+    sameText(e.manualGridEvaluation,
+      `Grid-import criteria: ${evaluation.breach ? "BREACH — STOP/ABORT" : "OK"} · ` +
+      `limits total ≤ ${thresholds.total_import_w} W, phases ≤ ` +
+      `${JSON.stringify(thresholds.phase_import_w)} W, rolling total ≤ ` +
+      `${thresholds.rolling_total_import_w} W, rolling phases ≤ ` +
+      `${JSON.stringify(thresholds.rolling_phase_import_w)} W, window import ≤ ` +
+      `${thresholds.window_import_energy_wh} Wh · current total ${current.pcc_total_w ?? "—"} W, ` +
+      `phases ${JSON.stringify(current.pcc_phase_w || [])} W, window import ` +
+      `${current.window_grid_import_wh} Wh` +
+      (evaluation.breaches?.length ? ` · ${evaluation.breaches.map(b => b.detail).join("; ")}` : ""));
+    e.manualGridEvaluation.dataset.breach = String(Boolean(evaluation.breach));
+  } else {
+    sameText(e.manualGridEvaluation, criteria.note || "No active criteria evaluation.");
+  }
+  const breachBlockedIncrease = Boolean(
+    manual.grid_import_criteria?.evaluation?.breach &&
+    Number(draft) > Number(bup.current_verified_bup_w ?? 0));
+  e.manualBupApply.disabled = !canControl || breachBlockedIncrease;
+  e.manualBupApply.title = breachBlockedIncrease
+    ? "Grid-import abort criteria breached: reduce Bup or restore original configuration"
+    : "";
+  sameText(e.manualRestorationState,
+    restoration.required
+      ? `Restoration required · differences ${JSON.stringify(restoration.differences)}` +
+        (restoration.last_restore_status ? ` · last restore ${restoration.last_restore_status}` : "")
+      : `Original configuration verified restored` +
+        (restoration.last_restore_status ? ` · last restore ${restoration.last_restore_status}` : ""));
+}
+
 function ensureControlParameterRows(payload) {
   const body = state.elements.controlParamBody;
   if (!body || !payload) return;
@@ -2065,8 +2607,9 @@ function ensureControlParameterRows(payload) {
         ? "" : String(spec.proposed_value);
       if (control.value !== desired) control.value = desired;
       if (control.tagName === "INPUT") {
-        control.min = String(dRange.min ?? "");
-        control.max = String(dRange.max ?? "");
+        const pRange = spec.proposal_bounds || {};
+        control.min = String(pRange.min ?? dRange.min ?? "");
+        control.max = String(pRange.max ?? dRange.max ?? "");
       }
       state.updatingControlInputs = false;
     }
@@ -2215,6 +2758,8 @@ function renderControl() {
     if (e.acRegulationNote) sameText(e.acRegulationNote, "Loading AC Power Regulation evidence…");
     renderCommandReadiness(null);
     for (const button of Object.values(e.controlButtonNodes || {})) button.disabled = true;
+    if (e.controlChargingWindowSelect) e.controlChargingWindowSelect.disabled = true;
+    renderManualResearch(null, null, false, true);
     return;
   }
   const allowed = Boolean(payload.control_allowed);
@@ -2263,6 +2808,8 @@ function renderControl() {
     ? "Review and apply are preparation/audit only while physical execution is restricted."
     : payload.control_forbidden_reason || ""));
   renderControlLive(payload);
+  renderChargingWindow(payload, active, busy);
+  renderManualResearch(payload, session, active, busy);
   ensureControlParameterRows(payload);
   renderAcPowerRegulation(payload);
   renderCommandReadiness(payload);
@@ -2384,13 +2931,18 @@ async function runControlAction(action) {
       state.controlUpdatedAt = new Date().toISOString();
       state.controlError = false;
     }
+    if (result?.request_status === "success" && action === "end") {
+      state.manualBupDraft = null;
+      state.manualModeDraft = null;
+      state.manualCriteriaDirty = false;
+    }
     if (result?.request_status === "success") {
       state.controlMessage = action === "session"
-        ? "Control session requested — preparation/review only, no physical command transmitted."
+        ? "Control session requested — continuous acquisition hold started; no physical command transmitted."
         : action === "review"
           ? `Command reviewed (${result.review?.status || "reviewed"}) — no physical command transmitted.`
           : action === "end"
-            ? "Control session ended; no physical command transmitted."
+            ? "Control session ended; continuous acquisition hold stopped."
             : result?.physical_transmission
               ? `${result.status || `Action ${action} completed`} — ` +
                 `${result.readback?.register_address != null ? "0x" + Number(result.readback.register_address).toString(16).toUpperCase() : "register"} ` +
@@ -2636,6 +3188,9 @@ function switchDevice(deviceId) {
   state.controlMessage = "";
   state.controlReview = null;
   state.controlRestore = null;
+  state.manualBupDraft = null;
+  state.manualModeDraft = null;
+  state.manualCriteriaDirty = false;
   renderPlaceholders();
 }
 

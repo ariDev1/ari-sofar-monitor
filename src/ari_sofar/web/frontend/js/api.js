@@ -114,6 +114,8 @@ export const interactiveControlRestore = id =>
   postJson(`${controlPath(id)}/restore`, {});
 export const interactiveControlEnd = id =>
   postJson(`${controlPath(id)}/session/end`, {});
+export const interactiveControlResearchEnvelope = (id, body) =>
+  postJson(`${controlPath(id)}/research-envelope`, body);
 export const controlEvents = (id, start, end, signal) => get(
   `/api/v1/devices/${encodeURIComponent(id)}/control-events?${new URLSearchParams({
     ...(start ? {start} : {}), ...(end ? {end} : {}), limit: 500,

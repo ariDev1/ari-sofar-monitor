@@ -160,6 +160,24 @@ async def control_preflight_verification(request):
     return web.json_response(result)
 
 
+async def control_observation_acquisition(request):
+    """Read-only: start/stop bounded sustained control acquisition, never write."""
+    device = _device(request)
+    body = await _json_object(request)
+    result = await asyncio.to_thread(
+        _manager(request).observation_acquisition, device.id, body)
+    return web.json_response(result)
+
+
+async def control_research_envelope(request):
+    """Update bounded experimental grid-import criteria inside an active session."""
+    device = _device(request)
+    body = await _json_object(request)
+    result = await asyncio.to_thread(
+        _manager(request).update_research_envelope, device.id, body)
+    return web.json_response(result)
+
+
 def _events_payload(runtime, device_id, *, start, end, limit):
     return _control_events(runtime, device_id, start=start, end=end,
                            limit=limit)
@@ -206,5 +224,11 @@ def register_control_routes(app):
     app.router.add_post(
         "/api/v1/ems/devices/{device_id}/control/preflight-verification",
         control_preflight_verification)
+    app.router.add_post(
+        "/api/v1/ems/devices/{device_id}/control/observation-acquisition",
+        control_observation_acquisition)
+    app.router.add_post(
+        "/api/v1/ems/devices/{device_id}/control/research-envelope",
+        control_research_envelope)
     app.router.add_get("/api/v1/devices/{device_id}/control-events",
                        device_control_events)
