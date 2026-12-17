@@ -1432,6 +1432,7 @@ def evaluate_passive_schedule_preflight(
     authorization: PhysicalCommandAuthorization | None,
     current_value: Mapping[str, Any], proposed_value: Mapping[str, Any],
     changes: Mapping[str, Any], action: str = "apply",
+    current_mode: int | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Command-specific preflight for exact six-word FC16 0x1187/6 Gdes/Blo/Bup.
@@ -1659,10 +1660,26 @@ def evaluate_passive_schedule_preflight(
         block("operating_state_not_grid_connected",
               f"Inverter operating state {state_value!r} is not documented on-grid code 2")
     mode = frame.measurements.get("energy_management_mode")
-    mode_value = mode.value if mode and mode.usable else None
-    if mode_value not in (0, 3):
+    frame_mode = mode.value if mode and mode.usable else None
+    verified_mode = (current_mode if isinstance(current_mode, int) and
+                     not isinstance(current_mode, bool) and
+                     current_mode in (0, 3) else frame_mode)
+    if verified_mode != 3:
+        block("passive_mode_required_for_schedule_write",
+              "0x1187/6 six-word schedule write requires Passive Mode 3; "
+              f"current verified/frame mode is {verified_mode!r}. "
+              "Activate and verify FC16 0x1110=3 first.",
+              observed_mode=verified_mode, frame_mode=frame_mode,
+              current_verified_mode=current_mode)
+    if frame_mode not in (None, 0, 3):
         block("operating_mode_outside_command_scope",
-              f"Energy storage mode {mode_value!r} is outside Self-use/Passive scope")
+              f"Energy storage mode {frame_mode!r} is outside Self-use/Passive scope")
+    if current_mode == 3 and frame_mode in (0, 1, 2, 4):
+        warn("persisted_mode_lag_after_verified_passive",
+             "Session has readback-verified Passive Mode 3 while persisted frame "
+             f"mode still reads {frame_mode!r}; schedule preflight uses the verified "
+             "Passive mode and gateway readback remains mandatory.",
+             frame_mode=frame_mode, current_verified_mode=current_mode)
     mode_freshness = freshness.get("energy_management_mode")
     if mode_freshness is not None and not mode_freshness.usable_for_control:
         warn("persisted_operating_mode_not_control_fresh",

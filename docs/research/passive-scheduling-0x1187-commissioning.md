@@ -2,11 +2,14 @@
 
 Status: 2026-12-17, branch `research/external-energy-management`. Source and
 tests are prepared for the exact six-word Passive scheduling command and the
-supervised restoration/recovery workflow. **No additional physical write,
-authorization file creation, production deployment, gateway/monitor restart,
-Omarchy change or Labor change was performed by this preparation.** Deployment
-and the experimental sequence below require separate explicit owner
-authorization.
+supervised restoration/recovery workflow. The earlier Self-use attempt of
+FC16 `0x1187/6` was rejected with exception `0x01` illegal function; external
+evidence supplied by the operator establishes **Passive Mode `0x1110=3` as a
+prerequisite** for the scheduling write. The corrected sequence activates and
+verifies Passive Mode first. **No additional physical write, authorization
+file creation, production deployment or Labor change was performed by this
+correction.** Deployment and the corrected experiment require separate
+explicit owner authorization.
 
 ## 1. Command-specific uncertainty resolved
 
@@ -64,16 +67,21 @@ Reviewed physical target and restoration:
 
 | Step | Command | Exact encoding | Purpose |
 |---|---|---|---|
+| Activate Passive | FC16 `0x1110/1` | `[3]` Passive | Passive Mode prerequisite for scheduling write |
 | Apply schedule | FC16 `0x1187/6` | `Gdes=0, Blo=0, Bup=+100 W` → words `[0,0,0,0,0,100]` | Permit battery charging in `[0,100] W` window (no discharge, max +100 W charge) while targeting zero grid exchange |
-| Apply mode | FC16 `0x1110/1` | `[3]` Passive | Activate reviewed schedule |
-| Restore schedule | FC16 `0x1187/6` | captured original `[0,0,0,0,0,0]` | Remove target before leaving Passive |
+| Restore schedule | FC16 `0x1187/6` | captured original `[0,0,0,0,0,0]` | Remove target while Passive Mode remains active |
 | Restore mode | FC16 `0x1110/1` | captured original `[0]` Self-use | Return to autonomous Self-use |
 
-The schedule block and mode are applied as **separate reviewed viewer apply
-commands** (one physical command per apply) in the order above; restoration is
-ordered original schedule → original mode. Every write requires fresh exact
-pre-write gateway readback, immediate exact post-write readback, and hash-
-chained audit. No retries; ambiguous outcome stops for operator reconciliation.
+The mode and schedule block are applied as **separate reviewed viewer apply
+commands** (one physical command per apply) in the corrected order: Passive
+first, schedule second. Preflight requires verified Passive Mode `3` before
+allowing `0x1187/6`; ten-word blocks and alternative function codes remain
+forbidden. If the scheduling write fails, verify the unchanged schedule and
+proceed with authorized safe restoration of Self-use Mode. Restoration is
+ordered original schedule while Passive remains active → original mode `0`.
+Every write requires fresh exact pre-write gateway readback, immediate exact
+post-write readback, and hash-chained audit. No retries; ambiguous outcome
+stops for operator reconciliation.
 
 ## 3. Viewer configuration and restoration/recovery
 
@@ -148,11 +156,14 @@ Separate explicit owner authorization is requested for:
    `0x1110/1 FC16 {0,3}`, with short-lived owner-only authorization file
    (`operator_on_site=true`, `independent_shutdown_ready=true`,
    `explicit_write_authorization=true`, max commands covering 4 writes/restore,
-   bounded validity/session). Sequence: apply target schedule 0/0/100 → verify
-   readback → apply Passive 3 → verify readback and observe measured battery
-   charging/PCC response for a brief bounded hold → restore original schedule
-   0/0/0 → verify → restore Self-use 0 → verify, with independent electrical
-   shutdown ready. No other register writes.
+   bounded validity/session). Corrected sequence: activate Passive 3 → verify
+   readback → apply target schedule 0/0/100 → verify readback and observe
+   measured battery charging/PCC response for a brief bounded hold → restore
+   original schedule 0/0/0 while Passive remains active → verify → restore
+   Self-use 0 → verify, with independent electrical shutdown ready. If the
+   schedule write fails, verify unchanged schedule and restore Self-use safely.
+   No other register writes, no ten-word block and no alternative function
+   codes.
 
 ## 6. Verification added
 
@@ -160,9 +171,11 @@ Synthetic/offline tests cover: exact gateway config parsing and bounds/order
 rejection for six-word schedule plus existing scalar rules; gateway command
 endpoints readback/write/readback exact six-word block and rejection of
 out-of-bounds blocks/wrong widths/functions; multi-scope authorization parsing;
-schedule preflight (six-word resolution, watchdog 0/0 disabled/inert, ten-word
-read-only preserved warning, Gdes zero-import caveat, electrical/fault/BMS
-protections); viewer schedule apply → mode apply → ordered original schedule +
-mode restoration with original snapshot preserved and `current_verified`
-tracking; bounded recovery wait retrying only freshness blockers and refusing
+schedule preflight (Passive Mode 3 prerequisite, six-word resolution, watchdog
+0/0 disabled/inert, ten-word read-only preserved warning, Gdes zero-import
+caveat, electrical/fault/BMS protections); viewer corrected mode apply →
+schedule apply → ordered original schedule while Passive + mode restoration
+with original snapshot preserved and `current_verified` tracking; schedule
+write failure followed by safe Self-use restoration with unchanged schedule;
+bounded recovery wait retrying only freshness blockers and refusing
 non-freshness fault blockers without transmission.

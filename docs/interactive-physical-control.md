@@ -275,7 +275,8 @@ for exact deployment and operator authorization prerequisites.
 
 The same physical command path now supports exact six-word FC16 `0x1187/6`
 Gdes/Blo/Bup scheduling within explicit per-field authorization bounds
-(`Blo <= Bup`). Ten-word `0x1187/10` / `0x118D–0x1190` remains read-only
+(`Blo <= Bup`) **only after Passive Mode `0x1110=3` is activated and verified**;
+Self-use scheduling attempts are refused before transmission. Ten-word `0x1187/10` / `0x118D–0x1190` remains read-only
 preserved and is not written. Watchdog `0x1184/0x1185` remains stored `0/0`
 disabled/inert; no automatic fallback is assumed. The viewer uses existing
 Gdes/Blo/Bup inputs to review/apply the six-word block and mode as separate

@@ -1701,13 +1701,15 @@ class InteractiveControlManager:
                     "inverse write, and BMS/fault protections remain required"),
                 "passive_schedule_0x1187": (
                     "Reviewed physical scheduling block is six-word 0x1187/6 FC16 "
-                    "Gdes/Blo/Bup within explicit authorized bounds; ten-word "
-                    "0x118D-0x1190 extension is read-only preserved and not written. "
-                    "Watchdog timeout/action remains stored 0/0 disabled/inert with no "
-                    "automatic fallback; Gdes=0 targets zero grid exchange but does "
-                    "not guarantee zero actual grid import. Restoration preserves the "
-                    "captured original scheduling block and operating mode and waits "
-                    "boundedly for fresh telemetry without bypassing protections."),
+                    "Gdes/Blo/Bup within explicit authorized bounds and requires "
+                    "verified Passive Mode 3 first; ten-word 0x118D-0x1190 extension "
+                    "is read-only preserved and not written. Watchdog timeout/action "
+                    "remains stored 0/0 disabled/inert with no automatic fallback; "
+                    "Gdes=0 targets zero grid exchange but does not guarantee zero "
+                    "actual grid import. Restoration preserves original schedule "
+                    "while Passive remains active then restores Self-use mode; if "
+                    "schedule write fails verify unchanged schedule and restore "
+                    "Self-use safely."),
                 "delta_capacitors": "permanently connected; do not disconnect",
                 "battery_charging_while_alarm_bit28_set_observed": True,
                 "battery_charging_while_alarm_bit28_set_note": (
@@ -2705,7 +2707,7 @@ class InteractiveControlManager:
 
     def _physical_preflight(self, device, session, authorization, *,
                             original_value, proposed_value, changes,
-                            current_value=None,
+                            current_value=None, current_mode=None,
                             action: str = "apply",
                             register_address: int | None = None):
         frame = self._fresh_frame_for_physical(device)
@@ -2729,7 +2731,8 @@ class InteractiveControlManager:
                 authorization=authorization,
                 current_value=(current_value if current_value is not None
                                else original_value),
-                proposed_value=proposed_value, changes=changes, action=action)
+                proposed_value=proposed_value, changes=changes, action=action,
+                current_mode=current_mode)
         else:
             preflight = evaluate_unbalanced_support_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
@@ -2960,8 +2963,9 @@ class InteractiveControlManager:
             preflight, frame = self._physical_preflight(
                 device, session, authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
-                current_value=current_value, action=action,
-                register_address=register)
+                current_value=current_value,
+                current_mode=current_verified.get("energy_storage_mode"),
+                action=action, register_address=register)
             attempts += 1
             if preflight.get("ready"):
                 break

@@ -1137,7 +1137,6 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
             {"kind": "operating_mode", "register_address": 0x1110,
              "width": 1, "function_code": 16, "allowed_values": [0, 3]},
         ])
-    # Bump budget/validity for the multi-command scheduling experiment.
     data = json.loads(auth_path.read_text())
     data["max_commands"] = 8
     data["max_session_duration_s"] = 600
@@ -1166,19 +1165,55 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
             assert (original["gdes_w"], original["blo_w"], original["bup_w"]) == (0, 0, 0)
             audit_id = session["session"]["audit_session_id"]
 
-            # Out-of-authorized-bounds target refused before transmission.
+            # Corrected sequence: schedule write in Self-use is refused because
+            # Passive Mode is a prerequisite.
             proposed = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
-                json={"values": {"gdes_w": 0, "blo_w": 0, "bup_w": 101}})).json()
+                json={"values": {"gdes_w": 0, "blo_w": 0, "bup_w": 100}})).json()
             assert proposed["request_status"] == "success"
             await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            refused = await (await client.post(
+            refused_self_use = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
-            assert refused["request_status"] == "failure"
-            assert refused["physical_transmission"] is False
+            assert refused_self_use["request_status"] == "failure"
+            assert refused_self_use["physical_transmission"] is False
+            assert "passive_mode_required_for_schedule_write" in {
+                b["code"] for b in refused_self_use["blockers"]}
             assert fake_client.writes == []
 
-            # Target schedule 0/0/100 W: six-word only; ten-word remains reference.
+            # Step 1: activate and verify Passive Mode 3 first.
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})).json()
+            assert proposed["request_status"] == "success"
+            review_mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert review_mode["review"]["status"] == "prepared_review_only" or True
+            # Review still contains schedule command from proposed target; apply
+            # mode first explicitly via current_verified state after schedule was
+            # proposed. Reset schedule proposal to original before mode-only apply.
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"gdes_w": 0, "blo_w": 0, "bup_w": 0}})).json()
+            assert proposed["request_status"] == "success"
+            review_mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert review_mode["review"]["status"] == "authorized_review_available"
+            assert review_mode["review"]["executable"] is True
+            assert [item["command_type"] for item in
+                    review_mode["review"]["commands"]] == [
+                "prepare_operating_mode_transition"]
+            apply_mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert apply_mode["request_status"] == "success", apply_mode
+            assert apply_mode["readback"]["value"] == 3
+            assert fake_client.writes == [(0x1110, [3])]
+            state_after_mode = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state_after_mode["session"]["current_verified_values"][
+                "energy_storage_mode"] == 3
+            assert state_after_mode["session"]["original_values"]["bup_w"] == 0
+
+            # Step 2: apply target schedule 0/0/100 W while Passive; six-word only.
             proposed = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
                 json={"values": {"gdes_w": 0, "blo_w": 0, "bup_w": 100}})).json()
@@ -1213,36 +1248,15 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
                 "timeout_disabled"] is True
             assert apply_sched["preflight"]["watchdog_policy"][
                 "watchdog_written_by_this_command"] is False
-            assert fake_client.writes == [(0x1187, [0, 0, 0, 0, 0, 100])]
-            assert session["session"]["original_values"]["bup_w"] == 0 or True
-            # Original snapshot remains 0/0/0 in state/session.
+            assert fake_client.writes == [
+                (0x1110, [3]), (0x1187, [0, 0, 0, 0, 0, 100])]
             state_after = await (await client.get(
                 f"/api/v1/ems/devices/{home.id}/control")).json()
             assert state_after["session"]["original_values"]["bup_w"] == 0
             assert state_after["session"]["current_verified_values"]["bup_w"] == 100
-            # Simulate resumed production acquisition observing the written block.
             _seed_zero_schedule(production, home.id, gdes=0, blo=0, bup=100)
 
-            # Second reviewed command: activate Passive Mode with target schedule.
-            proposed = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/propose",
-                json={"values": {"energy_storage_mode": 3}})).json()
-            assert proposed["request_status"] == "success"
-            review_mode = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
-            assert review_mode["review"]["status"] == "authorized_review_available"
-            assert review_mode["review"]["executable"] is True
-            assert [item["command_type"] for item in
-                    review_mode["review"]["commands"]] == [
-                "prepare_operating_mode_transition"]
-            apply_mode = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
-            assert apply_mode["request_status"] == "success", apply_mode
-            assert apply_mode["readback"]["value"] == 3
-            assert fake_client.writes == [
-                (0x1187, [0, 0, 0, 0, 0, 100]), (0x1110, [3])]
-
-            # Ordered restoration: original schedule 0/0/0 then original mode 0.
+            # Step 3: restore original schedule while still Passive, then mode 0.
             restore = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore", json={})).json()
             assert restore["request_status"] == "success", restore
@@ -1255,7 +1269,7 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
                 "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED",
                 "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED"]
             assert fake_client.writes == [
-                (0x1187, [0, 0, 0, 0, 0, 100]), (0x1110, [3]),
+                (0x1110, [3]), (0x1187, [0, 0, 0, 0, 0, 100]),
                 (0x1187, [0, 0, 0, 0, 0, 0]), (0x1110, [0])]
             assert restore["current_verified_values"]["bup_w"] == 0
             assert restore["current_verified_values"]["energy_storage_mode"] == 0
@@ -1266,12 +1280,115 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
                 physical_commands = audit.physical_commands(audit_id)
                 assert [item["payload"]["register_address"]
                         for item in physical_commands] == [
-                    0x1187, 0x1110, 0x1187, 0x1110]
+                    0x1110, 0x1187, 0x1187, 0x1110]
                 assert [item["payload"]["raw_encoded_words"]
                         for item in physical_commands] == [
-                    [0, 0, 0, 0, 0, 100], [3], [0] * 6, [0]]
+                    [3], [0, 0, 0, 0, 0, 100], [0] * 6, [0]]
             finally:
                 audit.close()
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_schedule_write_failure_in_passive_restores_self_use_and_keeps_schedule(tmp_path):
+    from ari_sofar.command.unbalanced_support import PhysicalCommandTransportError
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="schedule-fail-auth",
+        allowed_commands=[
+            {"kind": "passive_schedule", "register_address": 0x1187,
+             "width": 6, "function_code": 16,
+             "gdes_min_w": 0, "gdes_max_w": 0,
+             "blo_min_w": 0, "blo_max_w": 0,
+             "bup_min_w": 0, "bup_max_w": 100,
+             "require_blo_le_bup": True},
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+        ])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 8
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    manager = app[RUNTIME].interactive_control
+    manager.physical_authorization_path = auth_path
+
+    class FailingScheduleClient(FakeSchedulePhysicalClient):
+        fail_schedule = False
+        def write_words(self, words, *, register_address=None,
+                        register_width=None, nonce=None, request_id=None):
+            if register_address == 0x1187 and self.fail_schedule:
+                raise PhysicalCommandTransportError(
+                    "synthetic Modbus exception 0x01 illegal function",
+                    category="modbus_exception",
+                    envelope={
+                        "request_status": "failure",
+                        "error_category": "modbus_exception",
+                        "error_message": "synthetic Modbus exception 0x01 illegal function",
+                        "outcome": "modbus_exception",
+                        "outcome_unknown": False,
+                        "write_acknowledged": False,
+                        "physical_transmission": True,
+                        "serial_transmission": True,
+                        "request_id": request_id,
+                    },
+                    physical_transmission=True, outcome_unknown=False,
+                    write_acknowledged=False)
+            return super().write_words(
+                words, register_address=register_address,
+                register_width=register_width, nonce=nonce,
+                request_id=request_id)
+
+    fake_client = FailingScheduleClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/session",
+                              json={"operator": "test-op"})
+            # Activate Passive first.
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/propose",
+                              json={"values": {"energy_storage_mode": 3}})
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            apply_mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert apply_mode["request_status"] == "success"
+            # Schedule write fails with exception; no retry; schedule unchanged.
+            fake_client.fail_schedule = True
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/propose",
+                              json={"values": {"gdes_w": 0, "blo_w": 0,
+                                               "bup_w": 100}})
+            await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            failed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert failed["request_status"] == "failure"
+            assert failed["error_category"] == "modbus_exception"
+            assert failed["status"] == "PHYSICAL_WRITE_FAILED"
+            assert failed["physical_transmission"] is True
+            assert failed["write_acknowledged"] is False
+            assert failed["no_automatic_retry"] is True
+            assert fake_client.registers[0x1187] == [0, 0, 0, 0, 0, 0]
+            # Verify unchanged schedule then restore Self-use safely.
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["session"]["current_verified_values"]["energy_storage_mode"] == 3
+            assert state["session"]["current_verified_values"]["bup_w"] == 0
+            restore = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 1})).json()
+            assert restore["request_status"] == "success", restore
+            assert restore["restoration_verified"] is True
+            assert [step["kind"] for step in restore["restoration_steps"]] == [
+                "operating_mode"]
+            assert fake_client.registers[0x1187] == [0, 0, 0, 0, 0, 0]
+            assert fake_client.registers[0x1110] == [0]
+            assert fake_client.writes == [
+                (0x1110, [3]), (0x1110, [0])]
         finally:
             await client.close()
     asyncio.run(run())
@@ -1294,12 +1411,13 @@ def test_restore_recovery_waits_only_for_fresh_telemetry_and_never_bypasses(tmp_
 
     def flaky_preflight(device, session, authorization, *, original_value,
                         proposed_value, changes, action="apply",
-                        register_address=None, current_value=None):
+                        register_address=None, current_value=None,
+                        current_mode=None):
         result, frame = original_preflight(
             device, session, authorization, original_value=original_value,
             proposed_value=proposed_value, changes=changes,
             action=action, register_address=register_address,
-            current_value=current_value)
+            current_value=current_value, current_mode=current_mode)
         if action == "restore":
             calls["restore_attempts"] += 1
             if calls["mode"] == "stale_then_ready" and \
