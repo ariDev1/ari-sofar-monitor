@@ -128,9 +128,10 @@ uses the existing WebSocket-triggered refresh. No physical write occurred.
 
 ### Session bounds
 
-Reviewed experimental authorization maxima are now **30 commands**, **1800 s
-session** and **2700 s validity** (viewer defaults 20 commands / 1200 s /
-1500 s). Restoration-only authorization remains separately bounded at
+Reviewed experimental authorization maxima are now **30 commands**, **120 min
+(7200 s) session** and **135 min (8100 s) validity** including a 15-minute
+restoration allowance (viewer defaults 20 commands / 60 min / 75 min).
+Restoration-only authorization remains separately bounded at
 600 s session / 900 s validity: two commands for legacy mode+schedule
 sessions, or three commands when a complete captured `0x1105/5` remote block
 is also present (remote block restored first, then schedule, then mode). Normal Apply reserves both

@@ -28,10 +28,11 @@ from ari_sofar.command.unbalanced_support import (
     COMMAND_FUNCTION_CODE, COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
     DEFAULT_EXPERIMENTAL_POLICY, EXPERIMENTAL_POLICY_VALUES,
     EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID,
-    EXPERIMENTAL_POLICY_INVERTER_CHARACTERIZATION, normalize_experimental_policy,
+    EXPERIMENTAL_POLICY_INVERTER_CHARACTERIZATION, LEGACY_EXPERIMENTAL_POLICY,
+    normalize_experimental_policy,
     MAX_AUTHORIZATION_VALIDITY_S, MAX_SESSION_COMMANDS, MAX_SESSION_DURATION_S,
     DEFAULT_SESSION_COMMANDS, DEFAULT_SESSION_DURATION_S,
-    DEFAULT_AUTHORIZATION_VALIDITY_S,
+    DEFAULT_AUTHORIZATION_VALIDITY_S, RESTORATION_VALIDITY_ALLOWANCE_S,
     RESTORATION_MAX_COMMANDS, RESTORATION_MAX_SESSION_DURATION_S,
     RESTORATION_MAX_VALIDITY_S,
     OPERATING_MODE_ALLOWED_VALUES, OPERATING_MODE_REGISTER_ADDRESS,
@@ -121,6 +122,7 @@ PHYSICAL_COMMAND_POLICIES = (
 )
 MAX_RECOVERY_WAIT_S = 120.0
 RESTORATION_TIME_RESERVE_S = 60.0
+RESTORATION_WARNING_S = 600.0
 DEFAULT_RESTORE_RECOVERY_WAIT_S = 90.0
 DEFAULT_APPLY_RECOVERY_WAIT_S = 20.0
 DEFAULT_POST_WRITE_REFRESH_WAIT_S = 25.0
@@ -242,8 +244,9 @@ EXPERIMENTAL_POLICY_DEFINITIONS = {
         "criteria_are_abort_criteria": False,
         "blocks_increases_on_breach": False,
         "description": (
-            "All power and energy flows are measured and recorded. Grid-import "
-            "reference margins are observational only and never block changes. "
+            "All power and energy flows are measured and recorded. Strict "
+            "baseline-relative grid-import criteria remain available as "
+            "quantitative research observations and never block changes. "
             "Physical command bounds, session limits, physical preflight and "
             "mandatory electrical/BMS/freshness protections remain in force."),
     },
@@ -289,9 +292,13 @@ def _session_experimental_policy(session: Mapping[str, Any] | None) -> str:
     if policy is None and isinstance((session or {}).get("research_envelope"), Mapping):
         policy = (session or {})["research_envelope"].get("policy")
     try:
-        return normalize_experimental_policy(policy, default=DEFAULT_EXPERIMENTAL_POLICY)
+        # Persisted sessions without an explicit policy predate the default
+        # switch and were strict battery-charging sessions; never reclassify
+        # historical/active sessions silently.
+        return normalize_experimental_policy(
+            policy, default=LEGACY_EXPERIMENTAL_POLICY)
     except ValueError:
-        return DEFAULT_EXPERIMENTAL_POLICY
+        return LEGACY_EXPERIMENTAL_POLICY
 
 
 def _archive_breach_tracking(session: dict[str, Any], reason: str) -> int:
@@ -3245,11 +3252,19 @@ class InteractiveControlManager:
         started = parse_timestamp(execution.get("started_at"))
         if expires is None or started is None:
             return False
-        duration_limit = min(int(authorization.max_session_duration_s),
-                             MAX_SESSION_DURATION_S)
-        remaining = min(
-            (expires - now).total_seconds(),
-            duration_limit - (now - started).total_seconds())
+        if authorization.purpose == "restore_only":
+            duration_limit = min(int(authorization.max_session_duration_s),
+                                 MAX_SESSION_DURATION_S)
+            remaining = min(
+                (expires - now).total_seconds(),
+                duration_limit - (now - started).total_seconds())
+        else:
+            # Experimental authorization validity covers the selected session
+            # duration plus a bounded restoration allowance. Restoration
+            # remains available through that allowance after the operational
+            # session duration; experimental Apply still stops at the session
+            # duration / reserve.
+            remaining = (expires - now).total_seconds()
         return remaining > RESTORATION_TIME_RESERVE_S
 
     def _restoration_renewal_state(self, session, authorization, auth_error):
@@ -3330,12 +3345,15 @@ class InteractiveControlManager:
             "max_commands": MAX_SESSION_COMMANDS,
             "max_session_duration_s": MAX_SESSION_DURATION_S,
             "max_validity_s": MAX_AUTHORIZATION_VALIDITY_S,
+            "max_session_duration_minutes": MAX_SESSION_DURATION_S // 60,
+            "restoration_allowance_s": RESTORATION_VALIDITY_ALLOWANCE_S,
         }
         defaults = {
             "operator": "owner-on-site",
             "experiment_id": "manual-research-control",
             "max_commands": DEFAULT_SESSION_COMMANDS,
             "max_session_duration_s": DEFAULT_SESSION_DURATION_S,
+            "session_duration_minutes": DEFAULT_SESSION_DURATION_S // 60,
             "validity_s": int(DEFAULT_AUTHORIZATION_VALIDITY_S),
         }
         schedule_bounds = _schedule_bounds(_theme_limit_values(
@@ -3369,6 +3387,8 @@ class InteractiveControlManager:
             "scopes": scopes,
             "default_experimental_policy": DEFAULT_EXPERIMENTAL_POLICY,
             "experimental_policies": _public_experimental_policies(),
+            "restoration_allowance_s": RESTORATION_VALIDITY_ALLOWANCE_S,
+            "restoration_warning_s": RESTORATION_WARNING_S,
             "safety_requirements": [
                 "operator_on_site", "independent_shutdown_ready",
                 "explicit_write_authorization",
@@ -3431,15 +3451,23 @@ class InteractiveControlManager:
             max_session_duration_s = bounded_int(
                 "max_session_duration_s", 1, MAX_SESSION_DURATION_S,
                 DEFAULT_SESSION_DURATION_S)
-            raw_validity = body.get(
-                "validity_s", DEFAULT_AUTHORIZATION_VALIDITY_S)
-            if isinstance(raw_validity, bool) or \
-                    not isinstance(raw_validity, (int, float)) or \
-                    not math.isfinite(float(raw_validity)) or \
-                    not 1 <= float(raw_validity) <= MAX_AUTHORIZATION_VALIDITY_S:
-                raise ValueError(
-                    f"validity_s must be within 1..{MAX_AUTHORIZATION_VALIDITY_S:g} seconds")
-            validity_s = float(raw_validity)
+            raw_validity = body.get("validity_s")
+            if raw_validity is None:
+                # Derive a bounded validity covering the selected duration plus
+                # the restoration allowance; the operator does not manage raw
+                # validity seconds separately.
+                validity_s = min(
+                    float(MAX_AUTHORIZATION_VALIDITY_S),
+                    float(max_session_duration_s) +
+                    RESTORATION_VALIDITY_ALLOWANCE_S)
+            else:
+                if isinstance(raw_validity, bool) or \
+                        not isinstance(raw_validity, (int, float)) or \
+                        not math.isfinite(float(raw_validity)) or \
+                        not 1 <= float(raw_validity) <= MAX_AUTHORIZATION_VALIDITY_S:
+                    raise ValueError(
+                        f"validity_s must be within 1..{MAX_AUTHORIZATION_VALIDITY_S:g} seconds")
+                validity_s = float(raw_validity)
         except ValueError as exc:
             return {"request_status": "failure", "error_category": "invalid_request",
                     "error_message": str(exc), "state": self.state(device_id)}
@@ -3476,6 +3504,19 @@ class InteractiveControlManager:
                 validity_s = min(validity_s, RESTORATION_MAX_VALIDITY_S)
                 if "experimental_policy" not in body:
                     experimental_policy = _session_experimental_policy(session)
+            else:
+                minimum_validity_s = min(
+                    float(MAX_AUTHORIZATION_VALIDITY_S),
+                    float(max_session_duration_s) +
+                    RESTORATION_VALIDITY_ALLOWANCE_S)
+                if validity_s < minimum_validity_s:
+                    return {"request_status": "failure",
+                            "error_category": "invalid_request",
+                            "error_message": (
+                                "validity_s must cover the selected session "
+                                "duration plus the bounded restoration allowance "
+                                f"(at least {minimum_validity_s:g} seconds)"),
+                            "state": self.state(device_id)}
             try:
                 template = self._load_authorization_template()
                 validate_command_token_file(template["command_token_file"])
@@ -3662,7 +3703,7 @@ class InteractiveControlManager:
         if existing and existing.get("active") and \
                 existing.get("reason") == "research_session":
             return existing
-        duration = max(1.0, min(float(MAX_SESSION_DURATION_S), remaining))
+        duration = max(1.0, min(float(MAX_AUTHORIZATION_VALIDITY_S), remaining))
         try:
             hold = control.start_control_hold(
                 duration,
@@ -3717,6 +3758,8 @@ class InteractiveControlManager:
             "session_duration_limit_s": None,
             "session_remaining_s": None,
             "session_authorization_bound": None,
+            "restoration_warning_s": RESTORATION_WARNING_S,
+            "restoration_allowance_s": RESTORATION_VALIDITY_ALLOWANCE_S,
         }
         if authorization is not None:
             expires = parse_timestamp(authorization.expires_at)
@@ -5828,13 +5871,17 @@ class InteractiveControlManager:
                 f"Physical command budget exhausted ({count}/{limit_commands})",
                 blockers=[{"code": "physical_command_budget_exhausted",
                            "detail": f"{count} of {limit_commands} commands used"}])
-        if elapsed > limit_duration:
+        restore_grace_s = (
+            RESTORATION_VALIDITY_ALLOWANCE_S
+            if action == "restore" and authorization.purpose != "restore_only"
+            else 0.0)
+        if elapsed > limit_duration + restore_grace_s:
             return refused(
                 "REFUSED_SESSION_DURATION_EXCEEDED",
                 "physical_authorization_rejected",
                 "Physical session duration limit exceeded",
                 blockers=[{"code": "physical_session_duration_exceeded",
-                           "detail": f"elapsed {elapsed:.1f}s > {limit_duration}s"}])
+                           "detail": f"elapsed {elapsed:.1f}s > {limit_duration + restore_grace_s}s"}])
         if action == "apply":
             expires_at = parse_timestamp(authorization.expires_at)
             remaining_authorization = (

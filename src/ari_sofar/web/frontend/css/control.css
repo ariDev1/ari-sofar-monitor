@@ -472,6 +472,7 @@
   display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
   gap: 5px;
 }
+.control-auth-dialog .control-note { margin: 0; color: var(--muted); font: 400 0.68rem/1.4 var(--sans); }
 .control-auth-dialog .control-field { color: var(--muted); font: 600 0.68rem var(--sans); }
 .control-auth-dialog .control-field input,
 .control-auth-dialog .control-field select {

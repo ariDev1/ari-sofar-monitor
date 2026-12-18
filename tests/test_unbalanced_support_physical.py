@@ -2609,7 +2609,7 @@ def test_expanded_gdes_blo_bup_scope_apply_restore_simulated(tmp_path):
                       "experiment_id": "expanded-gdes-blo-bup",
                       "max_commands": 8,
                       "max_session_duration_s": 600,
-                      "validity_s": 300,
+                      "validity_s": 1500,
                       "operator_on_site": True,
                       "independent_shutdown_ready": True,
                       "explicit_write_authorization": True})).json()
@@ -2756,18 +2756,23 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
             setup = state["manual_research"]["authorization_setup"]
             assert setup["configured"] is True
             assert setup["limits"] == {
-                "max_commands": 30, "max_session_duration_s": 1800,
-                "max_validity_s": 2700.0}
+                "max_commands": 30, "max_session_duration_s": 7200,
+                "max_validity_s": 8100.0,
+                "max_session_duration_minutes": 120,
+                "restoration_allowance_s": 900.0}
             assert setup["defaults"]["max_commands"] == 20
-            assert setup["defaults"]["max_session_duration_s"] == 1200
-            assert setup["defaults"]["validity_s"] == 1500
+            assert setup["defaults"]["max_session_duration_s"] == 3600
+            assert setup["defaults"]["session_duration_minutes"] == 60
+            assert setup["defaults"]["validity_s"] == 4500
+            assert setup["restoration_allowance_s"] == 900.0
+            assert setup["restoration_warning_s"] == 600.0
             assert "expected_serial_path" not in json.dumps(setup)
             # Reviewed longer laboratory grants are explicit and bounded;
             # requests over the reviewed maxima remain refused.
             for invalid in (
                     {"max_commands": 31},
-                    {"max_session_duration_s": 1801},
-                    {"validity_s": 2701}):
+                    {"max_session_duration_s": 7201},
+                    {"validity_s": 8101}):
                 refused_limit = await (await client.post(
                     f"/api/v1/ems/devices/{home.id}/control/authorization",
                     json={"operator": "owner-on-site",
@@ -2783,14 +2788,14 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
                 json={"operator": "owner-on-site",
                       "experiment_id": "extended-laboratory-session",
                       "max_commands": 30,
-                      "max_session_duration_s": 1800,
-                      "validity_s": 2700,
+                      "max_session_duration_s": 7200,
+                      "validity_s": 8100,
                       "operator_on_site": True,
                       "independent_shutdown_ready": True,
                       "explicit_write_authorization": True})).json()
             assert extended["request_status"] == "success", extended
             assert extended["authorization"]["max_commands"] == 30
-            assert extended["authorization"]["max_session_duration_s"] == 1800
+            assert extended["authorization"]["max_session_duration_s"] == 7200
             revoked_extended = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
                 json={})).json()
@@ -2820,7 +2825,7 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
                       "experiment_id": "manual-control",
                       "max_commands": 6,
                       "max_session_duration_s": 300,
-                      "validity_s": 120,
+                      "validity_s": 1200,
                       "operator_on_site": True,
                       "independent_shutdown_ready": True,
                       "explicit_write_authorization": True})).json()
@@ -2858,7 +2863,7 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
                       "experiment_id": "manual-control",
                       "max_commands": 8,
                       "max_session_duration_s": 600,
-                      "validity_s": 300,
+                      "validity_s": 1500,
                       "operator_on_site": True,
                       "independent_shutdown_ready": True,
                       "explicit_write_authorization": True})).json()
@@ -3127,7 +3132,7 @@ def test_experimental_policy_binding_authorization_and_characterization_observat
             setup = state["manual_research"]["authorization_setup"]
             policies = {item["id"]: item for item in setup["experimental_policies"]}
             assert setup["default_experimental_policy"] == (
-                "battery_charging_no_additional_grid_import")
+                "inverter_characterization")
             assert set(policies) == {
                 "battery_charging_no_additional_grid_import",
                 "inverter_characterization"}
@@ -3154,7 +3159,7 @@ def test_experimental_policy_binding_authorization_and_characterization_observat
                       "experimental_policy": "inverter_characterization",
                       "max_commands": 8,
                       "max_session_duration_s": 600,
-                      "validity_s": 300,
+                      "validity_s": 1500,
                       "operator_on_site": True,
                       "independent_shutdown_ready": True,
                       "explicit_write_authorization": True})).json()
@@ -3792,7 +3797,7 @@ async def _authorize_restoration_only(client, home):
               "explicit_write_authorization": True})).json()
 
 
-def test_expired_session_duration_allows_restoration_only_recovery(tmp_path):
+def test_expired_session_duration_stops_apply_but_restores_within_allowance(tmp_path):
     service = _recovery_service(
         tmp_path, max_commands=6, max_session_duration_s=120)
     app, home, production = service["app"], service["home"], service["production"]
@@ -3813,9 +3818,12 @@ def test_expired_session_duration_allows_restoration_only_recovery(tmp_path):
                 f"/api/v1/ems/devices/{home.id}/control")).json()
             manual = state["manual_research"]
             assert manual["restoration"]["required"] is True
-            assert manual["restoration_renewal_available"] is True
-            assert manual["restoration"]["renewal_reason"] == \
-                "session_time_or_authorization_expired"
+            # Session duration expiry stops experimental Apply, but restoration
+            # remains available inside the still-valid authorization's bounded
+            # restoration allowance without automatically extending the session.
+            assert manual["authorization"]["session_remaining_s"] == 0.0
+            assert manual["restoration"]["restore_available"] is True
+            assert manual["restoration_renewal_available"] is False
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
                 json={"values": {"energy_storage_mode": 0}})
@@ -3828,11 +3836,55 @@ def test_expired_session_duration_allows_restoration_only_recovery(tmp_path):
             assert refused_apply["status"] == "REFUSED_SESSION_DURATION_EXCEEDED"
             assert fake_client.writes == [
                 (0x1110, [3]), (0x1187, encode_passive_setpoints(0, 100, 200))]
+            _seed_zero_schedule(production, home.id, gdes=0, blo=100, bup=200)
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success"
+            assert not auth_path.exists()
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_expired_authorization_requires_explicit_restoration_only_recovery(tmp_path):
+    service = _recovery_service(
+        tmp_path, max_commands=6, max_session_duration_s=600)
+    app, home, production = service["app"], service["home"], service["production"]
+    manager, auth_path = service["manager"], service["auth_path"]
+    fake_client = service["fake_client"]
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await _apply_recovery_changes(client, home)
+            with manager._lock:
+                manager._sessions[home.id]["physical_execution"]["started_at"] = (
+                    datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat()
+            expired = json.loads(auth_path.read_text())
+            now = datetime.now(timezone.utc)
+            expired["issued_at"] = (now - timedelta(minutes=20)).isoformat()
+            expired["expires_at"] = (now - timedelta(minutes=10)).isoformat()
+            auth_path.write_text(json.dumps(expired))
+            auth_path.chmod(0o600)
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            manual = state["manual_research"]
+            assert manual["authorization"]["granted"] is False
+            assert manual["restoration"]["required"] is True
+            assert manual["restoration"]["restore_available"] is False
+            assert manual["restoration_renewal_available"] is True
             denied_restore = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore",
                 json={"recovery_wait_s": 0})).json()
-            assert denied_restore["restoration_steps"][0]["status"] == \
-                "REFUSED_SESSION_DURATION_EXCEEDED"
+            assert denied_restore["request_status"] == "failure"
+            assert denied_restore["restoration_authorization_required"] is True
             renewed = await _authorize_restoration_only(client, home)
             assert renewed["request_status"] == "success", renewed
             assert renewed["authorization"]["purpose"] == "restore_only"
@@ -3856,7 +3908,6 @@ def test_expired_session_duration_allows_restoration_only_recovery(tmp_path):
         finally:
             await client.close()
     asyncio.run(run())
-
 
 def test_exhausted_experimental_budget_allows_fresh_restoration_only_grant(tmp_path):
     service = _recovery_service(
@@ -4766,3 +4817,187 @@ def test_unresolved_session_snapshot_survives_simulated_service_interruption(tmp
     assert reconciled["request_status"] == "success", reconciled
     assert reconciled["restoration_verified"] is True
     assert recovered.end_session(home.id)["request_status"] == "success"
+
+
+def test_simplified_authorization_long_session_derived_validity_and_expiry_boundaries(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    auth_path = tmp_path / "long-session-authorization.json"
+    template_path = tmp_path / "physical-authorization-template.json"
+    template_path.write_text(json.dumps({
+        "gateway_channel": "inverter_1",
+        "gateway_address": "127.0.0.1",
+        "gateway_port": 18080,
+        "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+        "command_token_file": str(tmp_path / "command.token"),
+    }))
+    template_path.chmod(0o600)
+    manager.physical_authorization_path = auth_path
+    manager.physical_authorization_template_path = template_path
+    fake_client = FakeSchedulePhysicalClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            setup = state["manual_research"]["authorization_setup"]
+            assert setup["defaults"]["session_duration_minutes"] == 60
+            assert setup["limits"]["max_session_duration_minutes"] == 120
+            assert setup["limits"]["max_session_duration_s"] == 7200
+            assert setup["limits"]["max_validity_s"] == 8100.0
+            assert setup["restoration_allowance_s"] == 900.0
+
+            # Default new manual authorization uses characterization and derives
+            # validity from selected duration + bounded restoration allowance.
+            created = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={"experiment_id": "long-characterization",
+                      "max_commands": 12,
+                      "max_session_duration_s": 7200,
+                      "operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert created["request_status"] == "success", created
+            auth = created["authorization"]
+            assert auth["operator"] == "owner-on-site"
+            assert auth["experimental_policy"] == "inverter_characterization"
+            assert auth["max_session_duration_s"] == 7200
+            validity = (
+                datetime.fromisoformat(auth["expires_at"]) -
+                datetime.fromisoformat(auth["issued_at"])).total_seconds()
+            assert validity == 8100.0
+            assert fake_client.writes == []
+            revoked = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
+                json={})).json()
+            assert revoked["request_status"] == "success"
+
+            # Explicit validity shorter than duration + restoration allowance is
+            # refused; over-limit session durations remain refused.
+            for invalid in (
+                    {"max_session_duration_s": 7201},
+                    {"max_session_duration_s": 7200, "validity_s": 7200},
+                    {"max_session_duration_s": 600, "validity_s": 1499}):
+                refused = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/authorization",
+                    json={"operator_on_site": True,
+                          "independent_shutdown_ready": True,
+                          "explicit_write_authorization": True,
+                          **invalid})).json()
+                assert refused["request_status"] == "failure", (invalid, refused)
+                assert refused["error_category"] == "invalid_request"
+                assert not auth_path.exists()
+
+            # Shorter derived grant: 10 min session + 15 min allowance = 25 min.
+            short = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={"max_commands": 6,
+                      "max_session_duration_s": 600,
+                      "operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert short["request_status"] == "success", short
+            short_validity = (
+                datetime.fromisoformat(short["authorization"]["expires_at"]) -
+                datetime.fromisoformat(short["authorization"]["issued_at"])
+            ).total_seconds()
+            assert short_validity == 1500.0
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
+                json={})
+
+            # Long bounded session: no write occurs before explicit authorization
+            # and Apply, and the read-only hold covers the full validity window.
+            created = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={"experiment_id": "long-session",
+                      "max_commands": 12,
+                      "max_session_duration_s": 7200,
+                      "operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert created["request_status"] == "success", created
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"experiment_id": "long-session"})).json()
+            assert started["request_status"] == "success", started
+            assert started["session"]["experimental_policy"] == (
+                "inverter_characterization")
+            assert acquisition_control.control_hold["active"] is True
+            assert 7200.0 <= acquisition_control.control_hold["duration_s"] <= 8100.0
+            manual = (await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json())["manual_research"]
+            assert manual["authorization"]["session_duration_limit_s"] == 7200
+            assert manual["authorization"]["restoration_warning_s"] == 600.0
+            assert manual["authorization"]["restoration_allowance_s"] == 900.0
+            assert manual["experimental_policy"] == "inverter_characterization"
+            assert manual["grid_import_criteria"]["evaluation"][
+                "criteria_enforced"] is False
+            assert fake_client.writes == []
+
+            # Explicit propose/review/Apply is still required and writes once.
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert applied["request_status"] == "success", applied
+            assert fake_client.writes == [(0x1110, [3])]
+
+            # Near the session limit, experimental Apply is stopped by the
+            # reserved restoration window; no additional write occurs.
+            with manager._lock:
+                manager._sessions[home.id]["physical_execution"]["started_at"] = (
+                    datetime.now(timezone.utc) - timedelta(seconds=7170)).isoformat()
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"gdes_w": 0, "blo_w": 0, "bup_w": 100}})
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert reviewed["review"]["executable"] is True, reviewed
+            reserved = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert reserved["status"] == "REFUSED_RESTORATION_TIME_RESERVED"
+            assert reserved["physical_transmission"] is False
+            assert fake_client.writes == [(0x1110, [3])]
+
+            # Past the session duration but inside the authorization restoration
+            # allowance: Apply remains refused, restoration still succeeds.
+            with manager._lock:
+                manager._sessions[home.id]["physical_execution"]["started_at"] = (
+                    datetime.now(timezone.utc) - timedelta(seconds=7220)).isoformat()
+            expired_apply = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert expired_apply["status"] == "REFUSED_SESSION_DURATION_EXCEEDED"
+            expired_state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert expired_state["manual_research"]["authorization"][
+                "session_remaining_s"] == 0.0
+            assert expired_state["manual_research"]["restoration"][
+                "restore_available"] is True
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert fake_client.writes[-1] == (0x1110, [0])
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success"
+            assert not auth_path.exists()
+            assert acquisition_control.control_hold["active"] is False
+        finally:
+            await client.close()
+    asyncio.run(run())

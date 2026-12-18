@@ -42,7 +42,12 @@ from ari_sofar.transport.channel import is_loopback_host
 EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID = (
     "battery_charging_no_additional_grid_import")
 EXPERIMENTAL_POLICY_INVERTER_CHARACTERIZATION = "inverter_characterization"
-DEFAULT_EXPERIMENTAL_POLICY = EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID
+# New manual research sessions default to observational characterization.
+# The strict baseline-relative policy remains accepted for legacy sessions and
+# explicitly authorized historical evidence; persisted sessions/recovery
+# snapshots keep their own stored policy and are never silently reclassified.
+DEFAULT_EXPERIMENTAL_POLICY = EXPERIMENTAL_POLICY_INVERTER_CHARACTERIZATION
+LEGACY_EXPERIMENTAL_POLICY = EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID
 EXPERIMENTAL_POLICY_VALUES = (
     EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID,
     EXPERIMENTAL_POLICY_INVERTER_CHARACTERIZATION,
@@ -143,12 +148,18 @@ SUPPORTED_COMMAND_POLICIES = {
     },
 }
 COMMAND_EXECUTION_CLASSIFICATION = "physical_inverter_commissioning"
-MAX_AUTHORIZATION_VALIDITY_S = 2700.0
+# Bounded restoration allowance added to the selected experimental session
+# duration when deriving authorization validity.  The restoration-only grant
+# remains separately bounded to 600 s session / 900 s validity.
+RESTORATION_VALIDITY_ALLOWANCE_S = 900.0
 MAX_SESSION_COMMANDS = 30
-MAX_SESSION_DURATION_S = 1800
+MAX_SESSION_DURATION_S = 7200
 DEFAULT_SESSION_COMMANDS = 20
-DEFAULT_SESSION_DURATION_S = 1200
-DEFAULT_AUTHORIZATION_VALIDITY_S = 1500.0
+DEFAULT_SESSION_DURATION_S = 3600
+MAX_AUTHORIZATION_VALIDITY_S = (
+    float(MAX_SESSION_DURATION_S) + RESTORATION_VALIDITY_ALLOWANCE_S)
+DEFAULT_AUTHORIZATION_VALIDITY_S = (
+    float(DEFAULT_SESSION_DURATION_S) + RESTORATION_VALIDITY_ALLOWANCE_S)
 RESTORATION_MAX_COMMANDS = 2
 RESTORATION_MAX_SESSION_DURATION_S = 600
 RESTORATION_MAX_VALIDITY_S = 900.0
@@ -753,9 +764,12 @@ def load_physical_command_authorization(
     if purpose not in ("experiment", "restore_only"):
         raise PhysicalCommandError("Physical authorization purpose is invalid")
     try:
+        # Authorizations persisted before the policy field existed were strict
+        # battery-charging grants; preserve that semantics rather than silently
+        # reclassifying them as the new characterization default.
         experimental_policy = normalize_experimental_policy(
             data.get("experimental_policy"),
-            default=DEFAULT_EXPERIMENTAL_POLICY)
+            default=LEGACY_EXPERIMENTAL_POLICY)
     except ValueError as exc:
         raise PhysicalCommandError(str(exc)) from exc
     if purpose == "restore_only":
@@ -2954,6 +2968,7 @@ __all__ = [
     "MAX_AUTHORIZATION_VALIDITY_S", "MAX_SESSION_COMMANDS",
     "MAX_SESSION_DURATION_S", "DEFAULT_SESSION_COMMANDS",
     "DEFAULT_SESSION_DURATION_S", "DEFAULT_AUTHORIZATION_VALIDITY_S",
+    "RESTORATION_VALIDITY_ALLOWANCE_S", "LEGACY_EXPERIMENTAL_POLICY",
     "RESTORATION_MAX_COMMANDS",
     "RESTORATION_MAX_SESSION_DURATION_S", "RESTORATION_MAX_VALIDITY_S",
     "PhysicalCommandScope", "parse_physical_command_scope",

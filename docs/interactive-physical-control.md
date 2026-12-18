@@ -520,14 +520,19 @@ functions.
   command is in flight, without a second acquisition worker; chart redraws are
   skipped when the sample/event signature is unchanged.
 - Authorization is a compact dialog opened from the workspace status strip when
-  needed: explicit on-site, independent-shutdown-ready and explicit-write
-  confirmations plus bounded command/session/validity limits call
-  `POST .../control/authorization`, which writes the existing owner-only
-  short-lived authorization file atomically using a local owner-only
-  workstation template (serial/token paths are not committed or returned in
-  public payloads). `POST .../control/authorization/revoke` removes an unused
-  authorization. When a session is active the dialog stays out of the
-  control/measurement flow.
+  needed. The single visible acknowledgment checkbox (unchecked by default)
+  covers on-site presence, independent-shutdown readiness and bounded physical
+  write permission; no affirmative safety assertion is auto-populated. The
+  dialog shows experiment name, session duration in minutes, maximum physical
+  commands, the concise authorized control scope and **Authorize & start
+  session**; the existing operator identity is reused and detailed technical
+  scopes/validity are behind an expandable section. The action calls
+  `POST .../control/authorization`, which validates all three explicit
+  server-side confirmations and writes the existing owner-only short-lived
+  authorization file atomically using a local owner-only workstation template
+  (serial/token paths are not committed or returned in public payloads).
+  `POST .../control/authorization/revoke` removes an unused authorization. When
+  a session is active the dialog stays out of the control/measurement flow.
 - **Restore original configuration & finish** is the single completion action:
   it verifies restoration, ends the session, stops the continuous acquisition
   hold and removes the authorization file (`revoke_authorization=true`).
@@ -535,17 +540,26 @@ functions.
   values differ from the captured original, and keeps the session/hold active.
 
 The reviewed experimental authorization bounds are up to **30 commands**,
-**1800 s session duration** and **2700 s validity**; the viewer pre-fills
-practical defaults (20 commands, 1200 s session, 1500 s validity) while the
-operator explicitly confirms any choice. Requests above the reviewed maxima
-are rejected. Restoration-only authorization remains separately bounded at
-600 s session / 900 s validity: two commands for legacy mode+schedule
+**120 minutes (7200 s) session duration** and **135 minutes (8100 s)
+authorization validity**: validity is the selected session duration plus a
+bounded **15-minute (900 s) restoration allowance**. The viewer pre-fills
+practical defaults (20 commands, 60-minute session, 75-minute validity) and
+shows session/authorization time in minutes and hours; explicit requests above
+the reviewed maxima or with validity shorter than the selected duration plus
+allowance are rejected. Restoration-only authorization remains separately
+bounded at 600 s session / 900 s validity: two commands for legacy mode+schedule
 sessions, or three commands when a complete captured `0x1105/5` remote block
-is also present (remote block restored first, then schedule, then mode). Longer sessions do not relax
-owner authorization, exact command scopes, electrical/protection/freshness
-requirements, physical readback verification, restoration reserve or
-independent shutdown readiness. The continuous read-only control hold is
-bounded to at most 1800 s and remains limited by the active authorization.
+is also present (remote block restored first, then schedule, then mode). The
+selected session duration stops experimental Apply (with a reserved restoration
+window and a 10-minute advance expiry warning), while restoration remains
+available through the authorization's bounded restoration allowance and, after
+authorization expiry, through an explicit restoration-only grant. Longer
+sessions do not relax owner authorization, exact command scopes,
+electrical/protection/freshness requirements, physical readback verification,
+restoration reserve or independent shutdown readiness. The continuous read-only
+control hold is bounded to at most 8100 s and remains limited by the active
+authorization; mandatory electrical protections and freshness thresholds are
+unchanged.
 
 ### Expired-grant and exhausted-budget recovery (physical commissioning)
 
@@ -832,40 +846,45 @@ instead of five bordered cards. The live AC keys and measurement tables remain
 immediately visible below the panel at 1024×1024, and Self-use still collapses
 Passive scheduling without reserving an unused column.
 
-### Experimental policies
+### Experimental policies (historical compatibility)
 
-Two policies are explicitly selectable before authorization, displayed with
-their applicable limits before the operator authorizes a session, and stored
-in the owner-only authorization file and active session:
+New manual research sessions no longer present a policy selector and always use
+the characterization observation behavior (`inverter_characterization`). The
+strict baseline-relative policy remains supported for previously authorized
+sessions, persisted recovery captures and explicit legacy API requests so
+historical evidence and active-session semantics are never silently
+reclassified:
 
 * `battery_charging_no_additional_grid_import` (**Battery charging without
-  additional grid consumption**, default, strict): preserves the existing
+  additional grid consumption**, strict legacy): preserves the existing
   baseline-relative quantitative criteria defaults (60 W total, 40 W per-phase,
   30 W rolling total, 20 W rolling per-phase, 0.25 Wh additional imported
-  energy; editable within the reviewed 200 W / 2 Wh envelope). The frontend
-  blocks increases in Gdes/Blo/Bup while a criterion is breached; reductions
-  and restoration remain available. Criteria remain experimental acceptance/
-  abort criteria, never electrical protections.
-* `inverter_characterization` (**Inverter characterization**): records all
-  active/reactive power, phase, PCC, signed LOAD, battery, PV, DC bus and grid
-  import/export energy flows and displays the strict reference margins as
+  energy; editable within the reviewed 200 W / 2 Wh envelope). An already
+  strict-authorized session keeps blocking increases in Gdes/Blo/Bup while a
+  criterion is breached; reductions and restoration remain available. Criteria
+  remain experimental acceptance/abort criteria, never electrical protections.
+* `inverter_characterization` (**Inverter characterization**, default for new
+  manual sessions): records all active/reactive power, phase, PCC, signed
+  LOAD, battery, PV, DC bus and grid import/export energy flows and displays
+  the strict baseline-relative grid-import criteria as quantitative
   observational rows only. Reference margins never report a blocking breach or
   prevent intentional setting changes; physical command bounds, session
   duration/command budgets, BMS/electrical/freshness protections, gateway
   validation, readback verification and restoration remain unchanged. Actual
   physical command ranges are not expanded by either policy.
 
-The policy is bound to the authorization and cannot be silently changed inside
-an active session; POST `.../control/research-envelope` rejects an
-`experimental_policy` change with `experimental_policy_fixed`. A session
-request whose policy differs from the active authorization is refused with
-`experimental_policy_mismatch`; physical apply/restore also rechecks policy
-binding. Baseline recapture remains an explicit operator action and never
-occurs automatically when selecting a policy. Resetting an active criteria
-window archives recorded violation entries in session
-`research_violation_history` (and audit evidence) rather than silently erasing
-them. No physical write path, gateway scope, acquisition owner or restoration
-contract was changed by the policy/interface work.
+The stored policy remains bound to the authorization/session and cannot be
+silently changed inside an active session; POST `.../control/research-envelope`
+rejects an `experimental_policy` change with `experimental_policy_fixed`. A
+session request whose policy differs from the active authorization is refused
+with `experimental_policy_mismatch`; physical apply/restore also rechecks policy
+binding. Authorization files/recovery captures without an `experimental_policy`
+field keep the legacy strict semantics. Baseline recapture remains an explicit
+operator action and never occurs automatically. Resetting an active criteria
+window archives recorded violation entries in session `research_violation_history`
+(and audit evidence) rather than silently erasing them. No physical write path,
+gateway scope, acquisition owner or restoration contract was changed by the
+policy/interface work.
 
 ## 21. Operator layout, PCC sign presentation and baseline clarity (2026-12-18)
 
@@ -925,3 +944,45 @@ measurement visibility at 1024×1024, and restoration-required warning state.
 Verification uses synthetic/offline fixtures at 1024×1024, 1280×800 and
 1920×1080 in Dark, Light and Instrument themes; no physical writes are
 performed.
+
+
+## 22. Simplified single-operator authorization and longer bounded sessions (2026-12-18)
+
+* **One concise authorization dialog.** The three repetitive confirmation
+  checkboxes were removed from the visible dialog. The dialog now primarily
+  contains experiment name, session duration in minutes (default 60, maximum
+  120), maximum physical commands (bounded at 30), a concise authorized
+  control scope and one deliberate **Authorize & start session** action. A
+  single visible acknowledgment statement (unchecked by default) explicitly
+  covers on-site presence, independent electrical shutdown readiness and
+  bounded physical command permission; the button remains disabled until it is
+  deliberately checked. The server still requires all three explicit
+  confirmations (`operator_on_site`, `independent_shutdown_ready`,
+  `explicit_write_authorization`), preserves authorization-file validation and
+  audit evidence, and no physical write occurs before explicit authorization
+  and Apply. The existing operator identity is reused without repetitive entry;
+  detailed technical scope, operator identity, validity derivation and policy
+  notes are collapsed in an expandable technical section.
+* **Consistent characterization behavior.** New manual sessions use the
+  existing inverter-characterization behavior without a policy selector. The
+  strict baseline-relative grid-import criteria remain calculated, displayed
+  and recorded as quantitative research observations (instantaneous grid
+  power, rolling means, import/export energy, additional imported energy vs
+  baseline, exceeded reference values, battery charging energy and observation
+  duration) without automatically blocking otherwise authorized manual
+  controls. Previously authorized strict sessions and missing-policy legacy
+  authorization/recovery evidence retain strict semantics.
+* **Longer bounded sessions.** Default session duration is 60 minutes, maximum
+  is 120 minutes, and authorization validity is derived as the selected
+  duration plus a bounded 15-minute restoration allowance (maximum 8100 s).
+  The read-only acquisition hold maximum was raised to 8100 s to cover the
+  full authorization window. Session/authorization time is displayed in
+  minutes and hours, with a 10-minute advance warning before expiry and an
+  explicit session-duration-reached warning. Experimental Apply still stops at
+  the session duration and reserves restoration commands and time; restoration
+  remains available through the authorization allowance after session duration
+  and, after authorization expiry, through the explicit restoration-only
+  grant. Sessions are never automatically extended and authorizations are
+  never automatically renewed. Command budgets, register bounds, gateway
+  validation, protections, freshness requirements, readback verification and
+  restoration ordering are unchanged.

@@ -17,7 +17,8 @@ const PASSIVE_REQUIRED_MESSAGE =
   "Passive Mode (mode 3) is required: apply Passive Mode and wait for verified readback before Apply Bup.";
 const POLICY_STRICT = "battery_charging_no_additional_grid_import";
 const POLICY_CHARACTERIZATION = "inverter_characterization";
-const DEFAULT_POLICY = POLICY_STRICT;
+const DEFAULT_POLICY = POLICY_CHARACTERIZATION;
+const DEFAULT_SESSION_WARNING_S = 600;
 const FALLBACK_POLICIES = {
   [POLICY_STRICT]: {
     id: POLICY_STRICT,
@@ -44,9 +45,10 @@ const FALLBACK_POLICIES = {
     strict_grid_import_acceptance: false,
     blocks_increases_on_breach: false,
     criteria_are_abort_criteria: false,
-    description: "All power and energy flows are measured and recorded. Grid-import reference " +
-      "margins are observational only and never block changes. Physical command bounds, session " +
-      "limits, physical preflight and mandatory electrical/BMS/freshness protections remain enforced.",
+    description: "All power and energy flows are measured and recorded. Strict baseline-relative " +
+      "grid-import criteria remain quantitative research observations and never block changes. " +
+      "Physical command bounds, session limits, physical preflight and mandatory " +
+      "electrical/BMS/freshness protections remain enforced.",
     limits_summary: "Observational grid-import/export reference only; no baseline-relative " +
       "acceptance abort or change block. Reviewed physical command bounds and session limits " +
       "remain unchanged.",
@@ -134,7 +136,6 @@ const state = {
   message: "",
   scheduleDrafts: {gdes_w: null, blo_w: null, bup_w: null},
   modeDraft: null,
-  policyDraft: null,
   remoteDraftMode: "reactive_q",
   remoteDraftValue: null,
   remoteInputsInitialized: false,
@@ -202,9 +203,13 @@ function sameText(node, text) {
 
 function formatRemaining(value) {
   if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
-  const seconds = Math.max(0, Math.round(Number(value)));
-  const minutes = Math.floor(seconds / 60);
-  return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
+  const seconds = Math.max(0, Number(value));
+  if (seconds === 0) return "0 min";
+  const totalMinutes = Math.ceil(seconds / 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours > 0) return minutes ? `${hours} h ${minutes} min` : `${hours} h`;
+  return `${totalMinutes} min`;
 }
 
 function formatTimestamp(value) {
@@ -362,7 +367,6 @@ function selectedPolicyId(payload, manual = null, session = null) {
   if (activeSession?.experimental_policy) return activeSession.experimental_policy;
   const auth = manualData.authorization || {};
   if (auth.granted && auth.experimental_policy) return auth.experimental_policy;
-  if (typeof state.policyDraft === "string" && state.policyDraft) return state.policyDraft;
   const active = activePolicyId(payload, manualData, activeSession);
   if (active) return active;
   const setup = manualData.authorization_setup || {};
@@ -652,53 +656,25 @@ function mountSkeleton() {
   authCard.append(authSummary);
   const authForm = el("div", {className: "control-auth-form", id: "control-auth-form"});
   const authSetupNote = el("p", {className: "control-note", id: "control-auth-setup-note"}, "—");
-  const authPolicyWrap = el("div", {className: "control-policy-field", id: "control-policy-field"});
-  const authPolicyLabel = el("label", {className: "control-field", for: "control-policy-select"});
-  const authPolicySelect = el("select", {id: "control-policy-select",
-    "aria-label": "Experimental policy"});
-  authPolicySelect.append(
-    el("option", {value: POLICY_STRICT}, "Battery charging without additional grid consumption (strict acceptance)"),
-    el("option", {value: POLICY_CHARACTERIZATION}, "Inverter characterization (observational margins)"),
-  );
-  authPolicyLabel.append(el("span", {}, "Experimental policy"), authPolicySelect);
-  const authPolicyDescription = el("p", {className: "control-note control-policy-description",
-    id: "control-policy-description"}, "");
-  const authPolicyLimits = el("p", {className: "control-note control-policy-limits",
-    id: "control-policy-limits"}, "");
-  authPolicyWrap.append(authPolicyLabel, authPolicyDescription, authPolicyLimits);
   const authFields = el("div", {className: "control-form-grid"});
-  const operatorInput = el("input", {type: "text", id: "control-auth-operator", maxlength: "200", autocomplete: "off"});
+  const operatorInput = el("input", {type: "text", id: "control-auth-operator", maxlength: "200",
+    autocomplete: "off", readonly: "readonly"});
   const experimentInput = el("input", {type: "text", id: "control-auth-experiment", maxlength: "200", autocomplete: "off"});
   const maxCommandsInput = el("input", {type: "number", id: "control-auth-max-commands", min: "1", max: "30", step: "1"});
-  const durationInput = el("input", {type: "number", id: "control-auth-duration", min: "1", max: "1800", step: "1"});
-  const validityInput = el("input", {type: "number", id: "control-auth-validity", min: "1", max: "2700", step: "1"});
+  const durationInput = el("input", {type: "number", id: "control-auth-duration", min: "1", max: "120", step: "1"});
   for (const [label, input] of [
-    ["Operator", operatorInput],
-    ["Experiment", experimentInput],
-    ["Max commands (incl. restore)", maxCommandsInput],
-    ["Max session seconds", durationInput],
-    ["Authorization validity seconds", validityInput],
+    ["Experiment name", experimentInput],
+    ["Session duration (minutes)", durationInput],
+    ["Maximum physical commands", maxCommandsInput],
   ]) {
     const wrap = el("label", {className: "control-field", for: input.id});
     wrap.append(el("span", {}, label), input);
     authFields.append(wrap);
   }
-  const checks = el("div", {className: "control-confirmations"});
-  const confirmOnsite = el("input", {type: "checkbox", id: "control-confirm-onsite"});
-  const confirmShutdown = el("input", {type: "checkbox", id: "control-confirm-shutdown"});
-  const confirmWrite = el("input", {type: "checkbox", id: "control-confirm-write"});
-  const confirmWriteText = el("span", {},
-    "I explicitly authorize bounded physical writes for operating mode, Passive scheduling " +
-    "and commissioned AC regulation. No physical write is sent until I press Apply.");
-  for (const [input, text] of [
-    [confirmOnsite, "I am on site at the ARI inverter installation."],
-    [confirmShutdown, "An independent electrical shutdown is ready and immediately accessible."],
-    [confirmWrite, confirmWriteText],
-  ]) {
-    const label = el("label", {className: "control-check", for: input.id});
-    label.append(input, typeof text === "string" ? el("span", {}, text) : text);
-    checks.append(label);
-  }
+  const authorizeAck = el("input", {type: "checkbox", id: "control-authorize-ack"});
+  const authorizeAckText = el("span", {id: "control-authorize-ack-text"}, "");
+  const authorizeAckLabel = el("label", {className: "control-check", for: "control-authorize-ack"});
+  authorizeAckLabel.append(authorizeAck, authorizeAckText);
   const authButtons = el("div", {className: "control-button-row"});
   const authorizeStart = el("button", {type: "button", className: "control-primary", id: "control-authorize-start"}, "Authorize & start session");
   const authorizeRestore = el("button", {type: "button", className: "control-primary",
@@ -706,7 +682,23 @@ function mountSkeleton() {
   const startSession = el("button", {type: "button", className: "control-primary", id: "control-start-session"}, "Start session");
   const cancelAuth = el("button", {type: "button", id: "control-cancel-auth"}, "Cancel authorization");
   authButtons.append(authorizeStart, authorizeRestore, startSession, cancelAuth);
-  authForm.append(authSetupNote, authPolicyWrap, authFields, checks, authButtons);
+  const authTechnical = el("details", {className: "control-technical-details",
+    id: "control-auth-technical"});
+  authTechnical.append(el("summary", {}, "Technical authorization details"));
+  const authTechnicalBody = el("div", {className: "control-technical-body",
+    id: "control-auth-technical-body"});
+  const authTechnicalGrid = el("div", {className: "control-form-grid"});
+  const operatorWrap = el("label", {className: "control-field", for: operatorInput.id});
+  operatorWrap.append(el("span", {}, "Operator identity (existing workstation identity)"), operatorInput);
+  authTechnicalGrid.append(operatorWrap);
+  const authPolicyDescription = el("p", {className: "control-note control-policy-description",
+    id: "control-policy-description"}, "");
+  const authPolicyLimits = el("p", {className: "control-note control-policy-limits",
+    id: "control-policy-limits"}, "");
+  const authValidityDetail = el("p", {className: "control-note", id: "control-auth-validity-detail"}, "");
+  authTechnicalBody.append(authTechnicalGrid, authPolicyDescription, authPolicyLimits, authValidityDetail);
+  authTechnical.append(authTechnicalBody);
+  authForm.append(authSetupNote, authFields, authorizeAckLabel, authButtons, authTechnical);
   const authStatusDetail = el("p", {className: "control-note", id: "control-auth-status-detail"}, "");
   authCard.append(authForm, authStatusDetail);
   authModal.append(authCard);
@@ -933,12 +925,12 @@ function mountSkeleton() {
   state.elements = {
     statusBadge, statusText, authOpen, authModal, authClose, authCard,
     authSummary, authForm, authSetupNote, operatorInput, experimentInput,
-    maxCommandsInput, durationInput, validityInput,
-    confirmOnsite, confirmShutdown, confirmWrite, confirmWriteText,
+    maxCommandsInput, durationInput, authorizeAck, authorizeAckText,
     authorizeStart, authorizeRestore, startSession, cancelAuth, authStatusDetail,
+    authTechnical, authTechnicalBody, authValidityDetail,
     settingsStatus, modeHeading, modeActual: document.getElementById("control-mode-actual"),
     modeSelect, modeApply, modeVerified,
-    authPolicyWrap, authPolicySelect, authPolicyDescription, authPolicyLimits,
+    authPolicyDescription, authPolicyLimits,
     experimentPolicy, policySummary, policyDetails, criteriaConfigSummary,
     scheduleBlock, scheduleBody, scheduleRows, scheduleHint,
     bupApply, bupModeHint, bupReadback,
@@ -978,10 +970,6 @@ function mountSkeleton() {
     });
   }
   modeSelect.addEventListener("change", () => { state.modeDraft = Number(modeSelect.value); });
-  authPolicySelect.addEventListener("change", () => {
-    state.policyDraft = authPolicySelect.value;
-    queueRender();
-  });
   remoteSlider.addEventListener("input", () => {
     const value = Number(remoteSlider.value);
     if (!Number.isFinite(value)) return;
@@ -1030,11 +1018,12 @@ function mountSkeleton() {
   cancelAuth.addEventListener("click", () => cancelAuthorization());
   restoreFinish.addEventListener("click", () => restoreAndFinish());
   for (const input of [operatorInput, experimentInput, maxCommandsInput,
-                       durationInput, validityInput, confirmOnsite,
-                       confirmShutdown, confirmWrite]) {
+                       durationInput, authorizeAck]) {
     input.addEventListener("input", () => updateAuthorizationButtons());
     input.addEventListener("change", () => updateAuthorizationButtons());
   }
+  durationInput.addEventListener("input", () => updateAuthorizationValidityDetail());
+  durationInput.addEventListener("change", () => updateAuthorizationValidityDetail());
   state.mounted = true;
 }
 
@@ -1047,12 +1036,12 @@ function resetWorkspaceForDevice(deviceId) {
   state.message = "";
   clearScheduleDrafts();
   state.modeDraft = null;
-  state.policyDraft = null;
   state.criteriaDirty = false;
   state.lastBreach = null;
   state.authFormInitialized = false;
   state.authDialogOpen = false;
   state.authDialogDismissed = false;
+  if (state.elements?.authorizeAck) state.elements.authorizeAck.checked = false;
   state.samples = [];
   state.lastSampleKey = null;
   state.eventSignature = null;
@@ -1076,6 +1065,33 @@ function currentPayload() {
   return state.control && state.controlDeviceId === state.deviceId ? state.control : null;
 }
 
+function authorizationWarningThreshold(manual) {
+  const setup = manual?.authorization_setup || {};
+  const value = Number(manual?.authorization?.restoration_warning_s ??
+    setup.restoration_warning_s ?? DEFAULT_SESSION_WARNING_S);
+  return Number.isFinite(value) && value > 0 ? value : DEFAULT_SESSION_WARNING_S;
+}
+
+function updateAuthorizationValidityDetail() {
+  const e = state.elements;
+  if (!e?.authValidityDetail) return;
+  const payload = currentPayload();
+  const setup = payload?.manual_research?.authorization_setup || {};
+  const limits = setup.limits || {};
+  const allowance = Number(setup.restoration_allowance_s ??
+    limits.restoration_allowance_s ?? 900);
+  const minutes = Number(e.durationInput?.value);
+  if (!Number.isFinite(minutes) || minutes <= 0) {
+    sameText(e.authValidityDetail, "Authorization validity: —");
+    return;
+  }
+  const maxValidity = Number(limits.max_validity_s ?? 8100);
+  const validitySeconds = Math.min(maxValidity, minutes * 60 + allowance);
+  sameText(e.authValidityDetail,
+    `Authorization validity: ${formatRemaining(validitySeconds)} ` +
+    `(${formatRemaining(minutes * 60)} session + ${formatRemaining(allowance)} bounded restoration allowance).`);
+}
+
 function updateAuthorizationButtons() {
   const e = state.elements;
   if (!e.authorizeStart) return;
@@ -1085,7 +1101,7 @@ function updateAuthorizationButtons() {
   const session = payload?.session;
   const setup = manual.authorization_setup || {};
   const allowed = Boolean(payload?.control_allowed);
-  const confirmed = Boolean(e.confirmOnsite.checked && e.confirmShutdown.checked && e.confirmWrite.checked);
+  const confirmed = Boolean(e.authorizeAck?.checked);
   e.authorizeStart.disabled = Boolean(!allowed || state.busy || session || auth.granted || !setup.configured || !confirmed);
   e.authorizeRestore.disabled = Boolean(!allowed || state.busy ||
     !manual.restoration_renewal_available || !confirmed || !setup.configured);
@@ -1095,6 +1111,7 @@ function updateAuthorizationButtons() {
   e.authorizeRestore.hidden = !manual.restoration_renewal_available;
   e.startSession.hidden = Boolean(!auth.granted || session);
   e.cancelAuth.hidden = Boolean(!auth.granted || session);
+  updateAuthorizationValidityDetail();
 }
 
 function renderAuthorization(payload, manual, session) {
@@ -1107,55 +1124,43 @@ function renderAuthorization(payload, manual, session) {
     e.operatorInput.value = setup.defaults.operator ?? "owner-on-site";
     e.experimentInput.value = setup.defaults.experiment_id ?? "manual-research-control";
     e.maxCommandsInput.value = String(setup.defaults.max_commands ?? 20);
-    e.durationInput.value = String(setup.defaults.max_session_duration_s ?? 1200);
-    e.validityInput.value = String(setup.defaults.validity_s ?? 1500);
+    const defaultMinutes = setup.defaults.session_duration_minutes ??
+      Math.round(Number(setup.defaults.max_session_duration_s ?? 3600) / 60);
+    e.durationInput.value = String(defaultMinutes);
     state.authFormInitialized = true;
   }
   const limits = setup.limits || {};
   const setupBounds = scheduleBoundsFromSetup(setup);
+  const maxMinutes = limits.max_session_duration_minutes ??
+    Math.max(1, Math.round(Number(limits.max_session_duration_s ?? 7200) / 60));
+  const allowance = Number(setup.restoration_allowance_s ??
+    limits.restoration_allowance_s ?? 900);
+  const warningThreshold = authorizationWarningThreshold(manual);
   e.maxCommandsInput.max = String(limits.max_commands ?? 30);
-  e.durationInput.max = String(limits.max_session_duration_s ?? 1800);
-  e.validityInput.max = String(limits.max_validity_s ?? 2700);
+  e.durationInput.min = "1";
+  e.durationInput.max = String(maxMinutes);
   const policyId = selectedPolicyId(payload, manual, session);
   const meta = policyMeta(payload, policyId);
-  if (!state.policyDraft) state.policyDraft = policyId;
-  if (e.authPolicySelect) {
-    e.authPolicySelect.value = policyId;
-    e.authPolicySelect.disabled = Boolean(busy || !allowed || !setup.configured ||
-      session || auth.granted || manual.restoration_renewal_available);
-  }
-  if (e.authPolicyWrap) e.authPolicyWrap.hidden = Boolean(manual.restoration_renewal_available);
   sameText(e.authPolicyDescription, meta.description || "");
   sameText(e.authPolicyLimits, `${meta.limits_summary || ""} ` +
     "Mandatory electrical/BMS/freshness preflight, physical command scopes, readback verification, " +
     "session duration and command budget remain required.");
   sameText(e.authSetupNote, manual.restoration_renewal_available
-    ? "Experimental authorization is expired, exhausted or unavailable, but the inverter " +
-      "still differs from the original settings captured at session start. This authorization " +
-      "permits only restoration of the exact captured original settings; no experimental " +
-      "changes are allowed."
+    ? "Restoration only: restore the exact captured original operating mode, Passive schedule " +
+      "and AC regulation block. No experimental adjustments are permitted."
     : setup.configured
-      ? `Bounded session limits: up to ${limits.max_commands ?? 30} commands including restoration · ` +
-        `${limits.max_session_duration_s ?? 1800} s session · ${limits.max_validity_s ?? 2700} s validity. ` +
-        `Covers operating mode 0/3, Passive scheduling (${scheduleBoundsText(setupBounds)}) and ` +
-        "commissioned AC regulation 0x1105/5; physical command ranges are not expanded by policy."
+      ? `Authorized scope: operating mode 0/3, Passive schedule (${scheduleBoundsText(setupBounds)}), ` +
+        `and commissioned reactive regulation 0x1105/5. Bounded session up to ` +
+        `${formatRemaining(limits.max_session_duration_s ?? 7200)} and ` +
+        `${limits.max_commands ?? 30} commands including reserved restoration.`
       : `Authorization setup unavailable: ${setup.error || "server template not configured"}`);
-  sameText(e.confirmWriteText,
+  sameText(e.authorizeAckText,
     manual.restoration_renewal_available
-      ? "I explicitly authorize restoration ONLY of this session's immutable captured " +
-        "original settings, including operating mode, Passive scheduling and the AC " +
-        "regulation block. No experimental adjustments are permitted."
-      : policyId === POLICY_CHARACTERIZATION
-        ? "I explicitly authorize bounded physical writes for inverter characterization under " +
-          `Passive scheduling (${scheduleBoundsText(setupBounds)}) and commissioned AC regulation. ` +
-          "Intentional changes in grid import/export are permitted within the reviewed command " +
-          "scopes; mandatory electrical/BMS/freshness protections remain enforced. No physical " +
-          "write is sent until I press Apply."
-        : "I explicitly authorize bounded physical writes for battery-charging testing without " +
-          "additional grid consumption under strict baseline-relative acceptance criteria, " +
-          `Passive scheduling (${scheduleBoundsText(setupBounds)}) and commissioned AC regulation. ` +
-          "These are experimental criteria, not electrical protections. No physical write is " +
-          "sent until I press Apply.");
+      ? "I am on site, an independent electrical shutdown is ready, and I authorize restoration " +
+        "ONLY of this session's immutable captured original settings. No experimental adjustments " +
+        "are permitted."
+      : "I am on site, an independent electrical shutdown is ready, and I authorize bounded " +
+        "physical writes within the displayed control scope. No physical write is sent until I press Apply.");
   const policyLabel = meta.label || policyId;
   sameText(e.authSummary, auth.granted
     ? `${auth.purpose === "restore_only" ? "Restoration only" : "Authorization active"} · ` +
@@ -1164,8 +1169,7 @@ function renderAuthorization(payload, manual, session) {
     : manual.restoration_renewal_available
       ? "Restoration authorization required — original settings are not yet restored; experimental writes remain locked."
       : (auth.error ? `Authorization file invalid: ${auth.error}` :
-         `No active physical authorization. Selected policy: ${policyLabel}. ` +
-         "Confirm the on-site safety requirements to authorize a bounded session."));
+         "No active physical authorization. Confirm the on-site acknowledgment to authorize a bounded session."));
   e.authModal.hidden = !state.authDialogOpen;
   sameText(e.authOpen, session ? "Session & authorization"
     : auth.granted ? "Authorization active" : "Session & authorization");
@@ -1173,13 +1177,13 @@ function renderAuthorization(payload, manual, session) {
   e.authOpen.dataset.state = auth.granted ? "active" : "idle";
   e.authForm.hidden = Boolean((session || auth.granted) &&
     !manual.restoration_renewal_available);
-  for (const input of [e.experimentInput, e.maxCommandsInput,
-                       e.durationInput, e.validityInput]) {
-    input.parentElement.hidden = Boolean(manual.restoration_renewal_available);
+  for (const input of [e.experimentInput, e.maxCommandsInput, e.durationInput]) {
+    if (input?.parentElement) {
+      input.parentElement.hidden = Boolean(manual.restoration_renewal_available);
+    }
   }
   for (const input of [e.operatorInput, e.experimentInput, e.maxCommandsInput,
-                       e.durationInput, e.validityInput, e.confirmOnsite,
-                       e.confirmShutdown, e.confirmWrite, e.authPolicySelect]) {
+                       e.durationInput, e.authorizeAck]) {
     if (!input) continue;
     input.disabled = Boolean(busy || !allowed ||
       ((session || auth.granted) && !manual.restoration_renewal_available) ||
@@ -1192,22 +1196,25 @@ function renderAuthorization(payload, manual, session) {
   const expiryWarning = manual.restoration_renewal_available && session
     ? "Experimental authorization is unavailable or exhausted. Use Restore and finish to authorize restoration only. "
     : (auth.granted && auth.remaining_s !== null &&
-       Number(auth.remaining_s) < 120 && session)
-      ? `WARNING: grant expires in ${formatRemaining(auth.remaining_s)}. ` +
+       Number(auth.remaining_s) <= warningThreshold && session)
+      ? `WARNING: grant expires in ${formatRemaining(auth.remaining_s)} ` +
+        `(bounded restoration allowance ${formatRemaining(allowance)}). ` +
         "Reserve time to restore; experimental Apply stops on expiry. "
-      : (auth.granted && sessionSeconds !== null && sessionSeconds < 120 && session
-        ? `WARNING: experimental session time ${formatRemaining(sessionSeconds)}. ` +
-          "Reserve time to restore; experimental Apply stops at the limit. "
-        : "");
+      : (auth.granted && sessionSeconds !== null && sessionSeconds <= 0 && session
+        ? "WARNING: experimental session duration reached; Apply is stopped. " +
+          `Restoration remains available until authorization expiry in ${formatRemaining(auth.remaining_s)}. `
+        : (auth.granted && sessionSeconds !== null && sessionSeconds <= warningThreshold && session
+          ? `WARNING: experimental session time remaining ${formatRemaining(sessionSeconds)}. ` +
+            "Reserve time to restore; experimental Apply stops at the limit. "
+          : ""));
   sameText(e.authStatusDetail, expiryWarning + (session
     ? `${sessionAuth.granted ? "Authorization is bound to this active session" : "Session active without physical write authorization"} · ` +
       `operator ${payload.session.operator} · experiment ${payload.session.experiment_id} · ` +
-      `policy ${policyLabel} (fixed for this session)`
+      `fixed study behavior ${policyLabel}`
     : (auth.granted
       ? "Authorization is prepared. Start the session to unlock controls and continuous acquisition."
       : "Apply controls stay locked until authorization and an active session are established.")));
 }
-
 function criteriaBreachText(evaluation) {
   const breaches = evaluation?.breaches || [];
   if (!breaches.length) return "";
@@ -1447,9 +1454,10 @@ function renderStatus(payload, manual, session) {
     : (manual.restoration_renewal_available
       ? "Restoration authorization available"
       : "No active limits"));
+  const warningThreshold = authorizationWarningThreshold(manual);
   e.budgetState.dataset.warning = String(Boolean(
-    (session && auth.granted && sessionSeconds !== null && sessionSeconds < 120) ||
-    (auth.granted && auth.remaining_s !== null && auth.remaining_s < 120 && session)));
+    (session && auth.granted && sessionSeconds !== null && sessionSeconds <= warningThreshold) ||
+    (auth.granted && auth.remaining_s !== null && auth.remaining_s <= warningThreshold && session)));
   const readiness = readinessPresentation(payload, alerts);
   sameText(e.readinessState, readiness.text);
   e.readinessState.dataset.tone = readiness.tone;
@@ -1471,11 +1479,16 @@ function renderStatus(payload, manual, session) {
     : (!allowed ? (payload.control_forbidden_reason || "") : "")));
   const warningParts = [];
   if (session && auth.granted && auth.remaining_s !== null &&
-      Number(auth.remaining_s) < 120) {
+      Number(auth.remaining_s) <= warningThreshold) {
     warningParts.push(`Authorization expires in ${formatRemaining(auth.remaining_s)} — ` +
       "reserve time to restore; experimental Apply stops on expiry.");
   }
-  if (session && sessionSeconds !== null && sessionSeconds < 120 && !manual.restoration_renewal_available) {
+  if (session && auth.granted && sessionSeconds !== null && sessionSeconds <= 0 &&
+      !manual.restoration_renewal_available) {
+    warningParts.push("Session duration reached — experimental Apply stopped; " +
+      `restoration remains available until authorization expiry in ${formatRemaining(auth.remaining_s)}.`);
+  } else if (session && sessionSeconds !== null && sessionSeconds <= warningThreshold &&
+             !manual.restoration_renewal_available) {
     warningParts.push(`Experimental session time remaining ${formatRemaining(sessionSeconds)} — ` +
       "reserve time to restore; experimental Apply stops at the limit.");
   }
@@ -2613,19 +2626,24 @@ async function runAction(label, fn) {
 
 async function authorizeRestoration() {
   const e = state.elements;
+  if (!state.active || !state.deviceId || state.busy) return;
+  const acknowledged = Boolean(e.authorizeAck?.checked);
+  if (!acknowledged) {
+    state.message = "Explicit on-site restoration acknowledgment is required.";
+    render();
+    return;
+  }
   const body = {
     operator: e.operatorInput.value.trim() || "owner-on-site",
-    operator_on_site: e.confirmOnsite.checked,
-    independent_shutdown_ready: e.confirmShutdown.checked,
-    explicit_write_authorization: e.confirmWrite.checked,
+    operator_on_site: acknowledged,
+    independent_shutdown_ready: acknowledged,
+    explicit_write_authorization: acknowledged,
   };
   const result = await runAction("Authorize exact-original restoration", id =>
     interactiveControlRestorationAuthorization(id, body));
   if (result?.request_status === "success") {
     state.authDialogOpen = false;
-    e.confirmOnsite.checked = false;
-    e.confirmShutdown.checked = false;
-    e.confirmWrite.checked = false;
+    e.authorizeAck.checked = false;
     state.message = "Restoration-only authorization confirmed. Restoring the exact " +
       "captured original settings; experimental changes remain disabled…";
     render();
@@ -2642,17 +2660,35 @@ async function authorizeAndStart() {
   if (!state.active || !state.deviceId || state.busy) return;
   const e = state.elements;
   const deviceId = state.deviceId;
-  const policy = selectedPolicyId(currentPayload(), currentPayload()?.manual_research || {}, state.control?.session || null);
+  const acknowledged = Boolean(e.authorizeAck?.checked);
+  if (!acknowledged) {
+    state.message = "Explicit on-site authorization acknowledgment is required.";
+    render();
+    return;
+  }
+  const durationMinutes = Number(e.durationInput.value);
+  const maxMinutes = Number(e.durationInput.max);
+  if (!Number.isInteger(durationMinutes) || durationMinutes < 1 ||
+      !Number.isInteger(maxMinutes) || durationMinutes > maxMinutes) {
+    state.message = `Session duration must be an integer from 1 to ${Number.isFinite(maxMinutes) ? maxMinutes : 1} minutes.`;
+    render();
+    return;
+  }
+  const maxCommands = Number(e.maxCommandsInput.value);
+  if (!Number.isInteger(maxCommands) || maxCommands < 1) {
+    state.message = "Maximum physical commands must be a positive integer.";
+    render();
+    return;
+  }
   const body = {
     operator: e.operatorInput.value.trim() || "owner-on-site",
     experiment_id: e.experimentInput.value.trim() || "manual-research-control",
-    max_commands: Number(e.maxCommandsInput.value),
-    max_session_duration_s: Number(e.durationInput.value),
-    validity_s: Number(e.validityInput.value),
-    experimental_policy: policy,
-    operator_on_site: e.confirmOnsite.checked,
-    independent_shutdown_ready: e.confirmShutdown.checked,
-    explicit_write_authorization: e.confirmWrite.checked,
+    max_commands: maxCommands,
+    max_session_duration_s: durationMinutes * 60,
+    experimental_policy: POLICY_CHARACTERIZATION,
+    operator_on_site: acknowledged,
+    independent_shutdown_ready: acknowledged,
+    explicit_write_authorization: acknowledged,
   };
   state.busy = true;
   state.message = "Creating short-lived owner-only authorization and starting session…";
@@ -2684,9 +2720,7 @@ async function authorizeAndStart() {
     state.modeDraft = null;
     state.authDialogOpen = false;
     state.authDialogDismissed = false;
-    e.confirmOnsite.checked = false;
-    e.confirmShutdown.checked = false;
-    e.confirmWrite.checked = false;
+    e.authorizeAck.checked = false;
     state.message = "Session active — original configuration captured; no physical command written.";
   } catch (error) {
     state.message = `Authorize & start failed: ${error?.message || error}`;
@@ -2872,6 +2906,7 @@ async function restoreAndFinish() {
   if (restoration.required && manual.restoration_renewal_available) {
     state.authDialogOpen = true;
     state.authDialogDismissed = false;
+    e.authorizeAck.checked = false;
     state.message = "Experimental authorization is expired, exhausted or unavailable, " +
       "but the inverter still differs from the original captured settings. " +
       "Confirm on-site presence, independent shutdown readiness and explicit " +
@@ -2894,6 +2929,7 @@ async function restoreAndFinish() {
           currentPayload()?.manual_research?.restoration_renewal_available) {
         state.authDialogOpen = true;
         state.authDialogDismissed = false;
+        e.authorizeAck.checked = false;
         state.message = "Experimental authorization expired or unavailable. " +
           "Confirm restoration-only authorization to restore the exact captured " +
           "original settings and finish. Experimental changes remain disabled.";
@@ -2930,9 +2966,7 @@ async function restoreAndFinish() {
     state.authFormInitialized = false;
     state.authDialogOpen = false;
     state.authDialogDismissed = false;
-    e.confirmOnsite.checked = false;
-    e.confirmShutdown.checked = false;
-    e.confirmWrite.checked = false;
+    e.authorizeAck.checked = false;
     state.message = `Original configuration restored and verified (${restored.status}); session finished and authorization removed.` +
       (ended.authorization_revoked ? "" : " · authorization file was already absent.");
   } catch (error) {

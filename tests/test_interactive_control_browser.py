@@ -98,15 +98,15 @@ def _open_control_workspace(page, service):
     return panel
 
 
-def _authorize_ui(page, *, max_commands="8", duration="600", validity="300"):
+def _authorize_ui(page, *, max_commands="8", duration="20"):
     page.locator("#control-authorize-open").click()
     page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
-    page.locator("#control-confirm-onsite").check()
-    page.locator("#control-confirm-shutdown").check()
-    page.locator("#control-confirm-write").check()
+    ack = page.locator("#control-authorize-ack")
+    assert ack.is_visible() and not ack.is_checked()
+    assert page.locator("#control-authorize-start").is_disabled()
+    ack.check()
     page.locator("#control-auth-max-commands").fill(max_commands)
     page.locator("#control-auth-duration").fill(duration)
-    page.locator("#control-auth-validity").fill(validity)
     assert page.locator("#control-authorize-start").is_enabled()
     page.locator("#control-authorize-start").click()
     page.wait_for_function("""() => document.getElementById(
@@ -258,23 +258,22 @@ def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy
                 page.evaluate("""id => window.dispatchEvent(new CustomEvent(
                     'ari:measurement-cycle', {detail: {device_id: id}}))""",
                     service["home"].id)
-                page.wait_for_function("""() => /Grid-import criteria exceeded/.test(
-                    document.getElementById('control-grid-breach')?.textContent || '')""",
-                    timeout=10000)
-                breach_text = page.locator("#control-grid-breach").inner_text()
-                assert "actual" in breach_text and "threshold" in breach_text
-                assert "baseline" in breach_text and "margin" in breach_text
-                assert "first exceeded" in breach_text
+                page.wait_for_function("""() => /above strict reference/.test(
+                    document.getElementById('control-summary-criteria')?.parentElement?.textContent
+                    || '')""", timeout=10000)
+                assert page.locator("#control-grid-breach").is_hidden()
+                assert page.locator("#control-warning-banner").is_hidden()
+                if not page.locator("#control-criteria-details").evaluate("e => e.open"):
+                    page.locator("#control-criteria-details > summary").click()
                 row = page.locator(
                     ".control-criteria-table tr[data-code='grid_import_total_rolling3']")
-                assert row.get_attribute("data-violation") == "current"
-                assert "CURRENT violation" in row.inner_text()
-                assert "first" in row.inner_text()
+                assert row.get_attribute("data-violation") == "informational_above_reference"
+                assert "informational (not blocking)" in row.inner_text().lower()
+                assert "first observed" in row.inner_text()
                 assert page.locator("#control-restoration-state").get_attribute(
                     "data-actionable") == "false"
-                assert page.locator("#control-warning-banner").is_hidden()
 
-                # Historical-only violation after returning within thresholds.
+                # Historical-only observation after returning within references.
                 with manager._lock:
                     session = manager._sessions[service["home"].id]
                     later = datetime.now(timezone.utc) + timedelta(seconds=10)
@@ -289,15 +288,13 @@ def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy
                 page.evaluate("""id => window.dispatchEvent(new CustomEvent(
                     'ari:measurement-cycle', {detail: {device_id: id}}))""",
                     service["home"].id)
-                page.wait_for_function("""() => document.getElementById(
-                    'control-grid-breach').hidden""", timeout=10000)
                 page.wait_for_function("""() => document.querySelector(
                     ".control-criteria-table tr[data-code='grid_import_total_rolling3']")
-                    ?.dataset.violation === 'historical_only'""", timeout=10000)
+                    ?.dataset.violation === 'informational_historical'""", timeout=10000)
                 historical = page.locator(
                     ".control-criteria-table tr[data-code='grid_import_total_rolling3']")
-                assert "Historical only" in historical.inner_text()
-                assert "first" in historical.inner_text()
+                assert "previously above reference" in historical.inner_text().lower()
+                assert "cleared" in historical.inner_text().lower()
 
                 # Uncertain physical writes become prominent critical alerts.
                 with manager._lock:
@@ -474,7 +471,8 @@ def test_integrated_control_passive_schedule_breach_and_restore_simulated(tmp_pa
                 assert "Write (FC16 + immediate gateway FC03 readback)" in tech
                 assert "physical_command" in tech or "Last apply:" in tech
                 page.locator('[data-drawer="diagnostics"] [data-close]').click()
-                # Breach warning remains actionable and blocks increases.
+                # Strict reference exceedance is recorded as an observation
+                # and does not block an otherwise authorized manual increase.
                 manager = service["manager"]
                 with manager._lock:
                     session = manager._sessions[service["home"].id]
@@ -486,15 +484,16 @@ def test_integrated_control_passive_schedule_breach_and_restore_simulated(tmp_pa
                                    "pcc_l2_active_power_w": 200.0,
                                    "pcc_l3_active_power_w": 100.0},
                     } for index in range(3)]
-                page.wait_for_function("""() => /Grid-import criteria exceeded/.test(
-                    document.getElementById('control-grid-breach')?.textContent || '')""",
-                    timeout=10000)
+                page.wait_for_function("""() => /above strict reference/.test(
+                    document.getElementById('control-summary-criteria')?.parentElement?.textContent
+                    || '')""", timeout=10000)
+                assert page.locator("#control-grid-breach").is_hidden()
+                assert page.locator("#control-warning-banner").is_hidden()
                 page.locator("#control-bup-number").fill("300")
                 page.locator("#control-bup-number").dispatch_event("input")
-                page.wait_for_function("""() => document.getElementById(
-                    'control-bup-apply').disabled && /Grid-import criteria BREACH/.test(
-                    document.getElementById('control-bup-mode-hint')?.textContent || '')""",
-                    timeout=10000)
+                page.wait_for_timeout(300)
+                assert page.locator("#control-bup-apply").is_enabled()
+                assert page.locator("#control-bup-mode-hint").inner_text() == ""
                 # Refresh timestamps so restoration preflight sees fresh evidence.
                 now = datetime.now(timezone.utc).isoformat()
                 with sqlite3.connect(service["production"]) as db:
@@ -661,29 +660,43 @@ def test_integrated_control_original_proportions_policy_and_fine_adjustment(tmp_
                 assert sizes["setpointButton"]["height"] <= 36
                 assert page.locator("#control-state-strip").is_visible()
 
-                # The active experimental policy and its limits are visible before
-                # authorization; the strict and characterization policies are
-                # explicitly selectable without expanding physical command ranges.
-                assert "No additional grid consumption" in page.locator(
-                    "#control-experiment-policy").inner_text()
-                assert "0.25 Wh" in page.locator("#control-policy-summary").inner_text()
-                page.locator("#control-authorize-open").click()
-                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
-                assert page.locator("#control-policy-select").input_value() == (
-                    "battery_charging_no_additional_grid_import")
-                strict_limits = page.locator("#control-policy-limits").inner_text()
-                assert "instantaneous total grid import <= baseline + 60 W" in strict_limits
-                assert "additional imported energy <= 0.25 Wh" in strict_limits
-                page.locator("#control-policy-select").select_option(
-                    "inverter_characterization")
-                page.wait_for_timeout(150)
-                assert "observational only and never block changes" in page.locator(
-                    "#control-policy-description").inner_text()
-                assert "no baseline-relative acceptance abort or change block" in                     page.locator("#control-policy-limits").inner_text().lower()
-                assert "inverter characterization" in page.locator(
-                    "label[for=control-confirm-write]").inner_text().lower()
+                # New manual research sessions consistently use the
+                # characterization observation behavior; there is no policy
+                # selector and the strict reference margins remain visible as
+                # non-blocking quantitative observations.
                 assert "Inverter characterization" in page.locator(
                     "#control-experiment-policy").inner_text()
+                assert "not blocking" in page.locator("#control-policy-summary").inner_text().lower()
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                assert page.locator("#control-policy-select").count() == 0
+                assert page.locator("#control-confirm-onsite").count() == 0
+                assert page.locator("#control-confirm-shutdown").count() == 0
+                assert page.locator("#control-confirm-write").count() == 0
+                ack = page.locator("#control-authorize-ack")
+                assert ack.is_visible() and not ack.is_checked()
+                assert page.locator("#control-authorize-start").is_disabled()
+                assert page.locator("#control-auth-duration").input_value() == "60"
+                assert page.locator("#control-auth-duration").get_attribute("max") == "120"
+                assert page.locator("#control-auth-max-commands").input_value() == "20"
+                assert page.locator("#control-auth-experiment").input_value() == (
+                    "manual-research-control")
+                scope_note = page.locator("#control-auth-setup-note").inner_text()
+                assert "Authorized scope" in scope_note
+                assert "Gdes -200..400 W" in scope_note
+                assert "0x1105/5" in scope_note
+                assert "1800 s" not in scope_note and "2700 s" not in scope_note
+                assert "2 h" in scope_note
+                assert page.locator("#control-auth-technical").evaluate("e => e.open") is False
+                assert "restoration allowance" in page.locator(
+                    "#control-auth-validity-detail").text_content().lower()
+                ack_text = page.locator("#control-authorize-ack-text").inner_text().lower()
+                assert "on site" in ack_text and "shutdown" in ack_text
+                assert "bounded physical writes" in ack_text
+                ack.check()
+                assert page.locator("#control-authorize-start").is_enabled()
+                ack.uncheck()
+                assert page.locator("#control-authorize-start").is_disabled()
                 # Dialog fields/checks remain readable without losing the compact
                 # instrument styling.
                 dialog = page.evaluate("""() => {
@@ -698,21 +711,18 @@ def test_integrated_control_original_proportions_policy_and_fine_adjustment(tmp_
                                  h: el.getBoundingClientRect().height}));
                   const notes = [...root.querySelectorAll(
                     '.control-policy-description, .control-policy-limits, '
-                    + '.control-field > span, .control-check span')]
+                    + '.control-field > span, .control-check span, .control-note')]
                     .map(el => parseFloat(getComputedStyle(el).fontSize));
                   const box = root.getBoundingClientRect();
                   return {fields, checks, notes, width: box.width, height: box.height};
                 }""")
                 assert all(item["size"] >= 10 and item["height"] >= 30
                            for item in dialog["fields"]), dialog["fields"]
+                assert len(dialog["checks"]) == 1
                 assert all(item["w"] >= 16 and item["h"] >= 16
                            for item in dialog["checks"]), dialog["checks"]
                 assert min(dialog["notes"]) >= 10
                 assert dialog["width"] <= 1024 and dialog["height"] <= 1024
-                # Restore strict selection before the normal authorization flow.
-                page.locator("#control-policy-select").select_option(
-                    "battery_charging_no_additional_grid_import")
-                page.wait_for_timeout(150)
                 page.locator("#control-auth-close").click()
                 page.locator("#control-auth-modal").wait_for(state="hidden", timeout=5000)
 
@@ -775,17 +785,11 @@ def test_integrated_control_inverter_characterization_does_not_block_grid_import
                 _open_control_workspace(page, service)
                 page.locator("#control-authorize-open").click()
                 page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
-                page.locator("#control-policy-select").select_option(
-                    "inverter_characterization")
-                page.wait_for_timeout(100)
                 assert "Inverter characterization" in page.locator(
                     "#control-experiment-policy").inner_text()
-                page.locator("#control-confirm-onsite").check()
-                page.locator("#control-confirm-shutdown").check()
-                page.locator("#control-confirm-write").check()
+                page.locator("#control-authorize-ack").check()
                 page.locator("#control-auth-max-commands").fill("8")
-                page.locator("#control-auth-duration").fill("600")
-                page.locator("#control-auth-validity").fill("300")
+                page.locator("#control-auth-duration").fill("20")
                 page.locator("#control-authorize-start").click()
                 page.wait_for_function("""() => document.getElementById(
                     'control-status-badge')?.textContent?.trim() === 'Session active'""",
@@ -793,6 +797,10 @@ def test_integrated_control_inverter_characterization_does_not_block_grid_import
                 page.wait_for_timeout(300)
                 stored = json.loads(service["auth_path"].read_text())
                 assert stored["experimental_policy"] == "inverter_characterization"
+                assert stored["max_session_duration_s"] == 1200
+                assert 2100 <= (
+                    datetime.fromisoformat(stored["expires_at"]) -
+                    datetime.fromisoformat(stored["issued_at"])).total_seconds()
                 state = page.evaluate("""async () => await (await fetch(
                     '/api/v1/ems/devices/inverter_home/control')).json()""")
                 manual = state["manual_research"]
@@ -936,9 +944,7 @@ def test_browser_disconnect_and_expired_grant_restore_finish_workflow(tmp_path):
                 assert "no experimental adjustments" in modal_text
                 assert page.locator("#control-authorize-restore").is_visible()
                 assert page.locator("#control-authorize-restore").is_disabled()
-                page.locator("#control-confirm-onsite").check()
-                page.locator("#control-confirm-shutdown").check()
-                page.locator("#control-confirm-write").check()
+                page.locator("#control-authorize-ack").check()
                 assert page.locator("#control-authorize-restore").is_enabled()
                 page.locator("#control-authorize-restore").click()
                 page.wait_for_function("""() => /restored and verified/.test(
@@ -1104,6 +1110,87 @@ def test_browser_live_measurement_websocket_event_refreshes_during_apply(tmp_pat
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=5000)
                 assert service["fake_client"].writes == [(0x1110, [3])]
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_simplified_authorization_minute_session_expiry_warning_and_no_write_before_apply(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                ack = page.locator("#control-authorize-ack")
+                assert ack.is_visible() and not ack.is_checked()
+                assert page.locator("#control-authorize-start").is_disabled()
+                assert not service["auth_path"].exists()
+                assert service["fake_client"].writes == []
+                ack.check()
+                page.locator("#control-auth-experiment").fill("synthetic-long-session")
+                page.locator("#control-auth-max-commands").fill("12")
+                page.locator("#control-auth-duration").fill("120")
+                assert page.locator("#control-authorize-start").is_enabled()
+                page.locator("#control-authorize-start").click()
+                page.wait_for_function("""() => document.getElementById(
+                    'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                    timeout=20000)
+                page.wait_for_timeout(200)
+                stored = json.loads(service["auth_path"].read_text())
+                assert stored["operator"] == "owner-on-site"
+                assert stored["experiment_id"] == "synthetic-long-session"
+                assert stored["max_commands"] == 12
+                assert stored["max_session_duration_s"] == 7200
+                assert stored["experimental_policy"] == "inverter_characterization"
+                validity = (
+                    datetime.fromisoformat(stored["expires_at"]) -
+                    datetime.fromisoformat(stored["issued_at"])
+                ).total_seconds()
+                assert validity == 8100.0
+                assert service["fake_client"].writes == []
+                state_text = page.locator("#control-state-strip").inner_text()
+                assert "2 h" in state_text
+                assert "7200 s" not in state_text and "8100 s" not in state_text
+
+                # Bring the existing authorization close to expiry (no renewal
+                # or extension): a clear advance warning appears in minutes.
+                now = datetime.now(timezone.utc)
+                near_expiry = dict(stored)
+                near_expiry["issued_at"] = (now - timedelta(seconds=4000)).isoformat()
+                near_expiry["expires_at"] = (now + timedelta(seconds=180)).isoformat()
+                service["auth_path"].write_text(json.dumps(near_expiry))
+                service["auth_path"].chmod(0o600)
+                page.evaluate("""id => window.dispatchEvent(new CustomEvent(
+                    'ari:measurement-cycle', {detail: {device_id: id}}))""",
+                    service["home"].id)
+                page.wait_for_function("""() => /Authorization expires in 3 min/.test(
+                    document.getElementById('control-warning-banner')?.textContent || '')""",
+                    timeout=15000)
+                warning = page.locator("#control-warning-banner").inner_text()
+                assert "reserve time to restore" in warning
+                assert " s " not in warning
+                assert "3 min" in page.locator("#control-authorization-state").inner_text()
+                assert service["fake_client"].writes == []
+                page.locator("#control-restore-finish").click()
+                page.wait_for_function("""() => /session finished/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=20000)
+                assert service["fake_client"].writes == []
+                assert not service["auth_path"].exists()
+                assert not errors, errors
             finally:
                 page.close()
                 context.close()
