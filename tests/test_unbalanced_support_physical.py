@@ -5235,3 +5235,212 @@ def test_gateway_command_config_and_endpoint_exact_extended_ten_word_schedule(tm
         thread.join(5)
         loop.run_until_complete(ready["runner"].close())
         loop.close()
+
+
+def test_authorization_contract_capabilities_legacy_false_true_and_restoration_only(
+        tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_power_evidence(production, home.id)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    auth_path = tmp_path / "physical-command-authorization.json"
+    template_path = tmp_path / "physical-authorization-template.json"
+    template_path.write_text(json.dumps({
+        "gateway_channel": "inverter_1",
+        "gateway_address": "127.0.0.1",
+        "gateway_port": 18080,
+        "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+        "command_token_file": str(tmp_path / "command.token"),
+    }))
+    template_path.chmod(0o600)
+    manager.physical_authorization_path = auth_path
+    manager.physical_authorization_template_path = template_path
+    manager.physical_post_write_wait_s = 0.0
+    fake_client = FakeSchedulePhysicalClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    base_auth = {
+        "operator": "owner-on-site",
+        "experiment_id": "auth-contract-regression",
+        "max_commands": 6,
+        "max_session_duration_s": 300,
+        "validity_s": 1200,
+        "operator_on_site": True,
+        "independent_shutdown_ready": True,
+        "explicit_write_authorization": True,
+    }
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            setup = state["manual_research"]["authorization_setup"]
+            assert setup["authorization_contract"] == "interactive_authorization_v2"
+            assert "extended_passive_schedule" in setup["request_fields"]
+            capability = setup["extended_passive_schedule"]
+            assert capability["field_supported"] is True
+            assert capability["explicit_opt_in"] is True
+            assert capability["default_enabled"] is False
+            assert capability["physical_semantics_resolved"] is False
+            assert capability["gateway_rule_verified"] is False
+            assert capability["available"] is False
+            assert capability["offered"] is False
+            assert "semantics" in capability["reason"]
+            assert "gateway" in capability["reason"]
+            assert {scope["kind"] for scope in setup["scopes"]} == {
+                "operating_mode", "passive_schedule", "remote_power_block"}
+
+            # Legacy request without the new field remains valid.
+            created = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json=base_auth)).json()
+            assert created["request_status"] == "success", created
+            assert {scope["kind"] for scope in created["authorization"][
+                "allowed_commands"]} == {
+                "operating_mode", "passive_schedule", "remote_power_block"}
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "legacy"})).json()
+            assert started["request_status"] == "success", started
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+
+            # Explicit false remains backward-compatible six-word only.
+            created_false = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_auth, "extended_passive_schedule": False})).json()
+            assert created_false["request_status"] == "success", created_false
+            assert {scope["kind"] for scope in created_false["authorization"][
+                "allowed_commands"]} == {
+                "operating_mode", "passive_schedule", "remote_power_block"}
+            revoked = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
+                json={})).json()
+            assert revoked["request_status"] == "success", revoked
+
+            # Explicit true is rejected while semantics/gateway are unverified.
+            refused_true = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_auth, "extended_passive_schedule": True})).json()
+            assert refused_true["request_status"] == "failure", refused_true
+            assert refused_true["error_category"] == (
+                "extended_passive_schedule_unavailable")
+            assert "semantics" in refused_true["error_message"]
+            assert "gateway" in refused_true["error_message"]
+            assert not auth_path.exists()
+            assert fake_client.writes == []
+
+            # Strict unknown-field rejection remains unchanged.
+            unknown = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_auth, "unexpected_field": True})).json()
+            assert unknown["request_status"] == "failure"
+            assert unknown["error_category"] == "invalid_request"
+            assert "Unknown authorization field" in unknown["error_message"]
+            assert not auth_path.exists()
+
+            # Capability gate requires both resolved semantics and a gateway
+            # status advertising the exact ten-word command rule.
+            manager.extended_schedule_semantics_resolved = True
+            refused_gateway = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_auth, "extended_passive_schedule": True})).json()
+            assert refused_gateway["request_status"] == "failure"
+            assert refused_gateway["error_category"] == (
+                "extended_passive_schedule_unavailable")
+            assert "gateway" in refused_gateway["error_message"]
+            manager.gateway_command_capability_probe = lambda device: {
+                "command": {"configured": True, "rules": [{
+                    "register_address": 0x1187, "width": 6,
+                    "function_code": 16, "kind": "passive_schedule"}]}}
+            refused_six_rule = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_auth, "extended_passive_schedule": True})).json()
+            assert refused_six_rule["request_status"] == "failure"
+            assert refused_six_rule["error_category"] == (
+                "extended_passive_schedule_unavailable")
+            manager.gateway_command_capability_probe = lambda device: {
+                "command": {"configured": True, "rules": [{
+                    "register_address": 0x1187, "width": 10,
+                    "function_code": 16, "kind": "passive_schedule_extended"}]}}
+            state_available = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            cap_available = state_available["manual_research"][
+                "authorization_setup"]["extended_passive_schedule"]
+            assert cap_available["available"] is True
+            assert cap_available["offered"] is True
+            assert cap_available["gateway_rule_verified"] is True
+            created_true = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_auth, "extended_passive_schedule": True})).json()
+            assert created_true["request_status"] == "success", created_true
+            scope_kinds = {scope["kind"] for scope in created_true[
+                "authorization"]["allowed_commands"]}
+            assert "passive_schedule_extended" in scope_kinds
+            assert "passive_schedule" in scope_kinds
+            started_true = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "extended"})).json()
+            assert started_true["request_status"] == "success", started_true
+            ended_true = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended_true["request_status"] == "success", ended_true
+            assert fake_client.writes == []
+
+            # Restoration-only renewal remains legacy six-word compatible and
+            # does not add an extended scope unless the captured session used it.
+            manager.extended_schedule_semantics_resolved = False
+            manager.gateway_command_capability_probe = None
+            legacy_auth = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_auth, "max_commands": 8,
+                      "max_session_duration_s": 600,
+                      "validity_s": 1500})).json()
+            assert legacy_auth["request_status"] == "success", legacy_auth
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "restore-only"})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert reviewed["review"]["executable"] is True, reviewed
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert applied["request_status"] == "success", applied
+            expired = json.loads(auth_path.read_text())
+            expired["issued_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+            expired["expires_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+            auth_path.write_text(json.dumps(expired))
+            auth_path.chmod(0o600)
+            renewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/restore",
+                json={"operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert renewed["request_status"] == "success", renewed
+            assert renewed["authorization"]["purpose"] == "restore_only"
+            assert "passive_schedule_extended" not in {
+                scope["kind"] for scope in renewed["authorization"][
+                    "allowed_commands"]}
+            raw_renewal = json.loads(auth_path.read_text())
+            assert "allowed_feed_in_w" not in raw_renewal["recovery_original"]
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert fake_client.writes == [(0x1110, [3]), (0x1110, [0])]
+        finally:
+            await client.close()
+    asyncio.run(run())

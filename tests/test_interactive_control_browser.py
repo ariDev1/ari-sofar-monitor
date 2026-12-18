@@ -1203,6 +1203,15 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_control_service(tmp_path, with_template=True)
     service["fake_client"].registers[0x1187] = [0] * 10
+    manager = service["manager"]
+    manager.extended_schedule_semantics_resolved = True
+    manager.gateway_command_capability_probe = lambda device: {
+        "command": {
+            "configured": True, "register_address": 0x1187, "width": 10,
+            "function_code": 16, "kind": "passive_schedule_extended",
+            "rules": [{
+                "register_address": 0x1187, "width": 10,
+                "function_code": 16, "kind": "passive_schedule_extended"}]}}
     try:
         with playwright.sync_playwright() as tool:
             browser = tool.chromium.launch()
@@ -1303,5 +1312,116 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
                 page.close()
                 context.close()
                 browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_authorization_extended_option_unavailable_and_legacy_backend_compatibility(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            bodies = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            page.on("request", lambda request: bodies.append(
+                json.loads(request.post_data or "{}"))
+                if request.method == "POST" and
+                request.url.endswith("/control/authorization") else None)
+            try:
+                _open_control_workspace(page, service)
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                assert not page.locator("#control-auth-extended").is_visible()
+                compat_note = page.locator("#control-auth-compatibility-note").inner_text()
+                assert "unavailable" in compat_note.lower()
+                assert "six-word" in compat_note.lower()
+                assert page.locator("#control-auth-extended").is_disabled()
+                page.locator("#control-authorize-ack").check()
+                page.locator("#control-authorize-start").click()
+                page.wait_for_function("""() => document.getElementById(
+                    'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                    timeout=20000)
+                assert bodies and "extended_passive_schedule" in bodies[-1]
+                assert bodies[-1]["extended_passive_schedule"] is False
+                raw_auth = json.loads(service["auth_path"].read_text())
+                assert {item["kind"] for item in raw_auth["allowed_commands"]} == {
+                    "operating_mode", "passive_schedule", "remote_power_block"}
+                page.evaluate("""async () => {
+                  await fetch('/api/v1/ems/devices/inverter_home/control/session/end', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({revoke_authorization: true}),
+                  });
+                }""")
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+
+            # Simulate a legacy backend (pre-v2 authorization contract) serving
+            # the updated static frontend. The frontend must omit the new field
+            # entirely so legacy strict authorization validation succeeds.
+            legacy_browser = tool.chromium.launch()
+            legacy_context = legacy_browser.new_context(
+                viewport={"width": 1024, "height": 1024})
+            legacy_page = legacy_context.new_page()
+            legacy_errors = []
+            legacy_bodies = []
+            legacy_page.on("pageerror", lambda error: legacy_errors.append(str(error)))
+            legacy_page.on("console", lambda message: legacy_errors.append(message.text)
+                           if message.type == "error" else None)
+            legacy_page.on("request", lambda request: legacy_bodies.append(
+                json.loads(request.post_data or "{}"))
+                if request.method == "POST" and
+                request.url.endswith("/control/authorization") else None)
+
+            def legacy_control(route):
+                if route.request.method != "GET":
+                    route.continue_()
+                    return
+                response = route.fetch()
+                payload = response.json()
+                manual = payload.get("manual_research") or {}
+                setup = manual.get("authorization_setup") or {}
+                for key in ("authorization_contract", "request_fields",
+                            "extended_passive_schedule"):
+                    setup.pop(key, None)
+                manual.pop("extended_schedule_control", None)
+                route.fulfill(response=response, json=payload)
+
+            legacy_page.route(
+                "**/api/v1/ems/devices/inverter_home/control",
+                legacy_control)
+            try:
+                _open_control_workspace(legacy_page, service)
+                legacy_page.locator("#control-authorize-open").click()
+                legacy_page.locator("#control-auth-modal").wait_for(
+                    state="visible", timeout=5000)
+                note = legacy_page.locator(
+                    "#control-auth-compatibility-note").inner_text()
+                assert "mismatch" in note.lower()
+                assert "legacy backend" in note.lower()
+                assert not legacy_page.locator("#control-auth-extended").is_visible()
+                legacy_page.locator("#control-authorize-ack").check()
+                legacy_page.locator("#control-authorize-start").click()
+                legacy_page.wait_for_function("""() => document.getElementById(
+                    'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                    timeout=20000)
+                assert legacy_bodies
+                assert "extended_passive_schedule" not in legacy_bodies[-1]
+                raw_auth = json.loads(service["auth_path"].read_text())
+                assert {item["kind"] for item in raw_auth["allowed_commands"]} == {
+                    "operating_mode", "passive_schedule", "remote_power_block"}
+                assert not legacy_errors, legacy_errors
+            finally:
+                legacy_page.close()
+                legacy_context.close()
+                legacy_browser.close()
     finally:
         service["stop"]()

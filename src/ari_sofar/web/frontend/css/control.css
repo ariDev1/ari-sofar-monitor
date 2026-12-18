@@ -488,6 +488,9 @@
   gap: 5px;
 }
 .control-auth-dialog .control-note { margin: 0; color: var(--muted); font: 400 0.68rem/1.4 var(--sans); }
+.control-auth-dialog #control-auth-compatibility-note[data-tone="warning"] { color: var(--warning); }
+.control-auth-dialog #control-auth-compatibility-note[data-tone="danger"] { color: var(--danger); }
+.control-auth-dialog #control-auth-extended-wrap[hidden] { display: none; }
 .control-auth-dialog .control-field { color: var(--muted); font: 600 0.68rem var(--sans); }
 .control-auth-dialog .control-field input,
 .control-auth-dialog .control-field select {

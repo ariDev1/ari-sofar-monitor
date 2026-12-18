@@ -50,10 +50,16 @@ remains the default. An additional, separately authorized scope kind
   restoration-only renewal. Standalone recovery derives ten-word readbacks from
   the audit chain and supports the extended restoration path for new captures;
   legacy captures stay six-word.
-* The UI shows a compact extended subsection only in Passive mode and only when
+* The authorization UI offers the ten-word extended scope only when the
+  backend contract matches and both physical semantics and deployed gateway
+  rule capability are explicitly verified; by default and in current
+  production it is not offered (see
+  [authorization-contract-regression](authorization-contract-regression.md)).
+  The compact extended subsection appears only in Passive mode and only when
   the active authorization explicitly includes the ten-word scope. Its status
-  is **implemented · ready for supervised commissioning**, clearly not
-  physically commissioned, and preserves the revision conflict warning:
+  is **implemented · not offered for authorization until semantics/gateway
+  capability are verified; not physically commissioned**, and preserves the
+  revision conflict warning:
   V1.41/V1.43 label `0x118D` allowed feed-in and `0x118F` allowed grid import as
   signed I32 W (+ import / − export), while 2021 `Gdzup`/`Gdzlo` and community
   usage conflict on direction/upper-lower bound roles. Raw signed values are

@@ -74,6 +74,18 @@ from ari_sofar.ems.simulator import (
 )
 
 INTERACTIVE_CONTRACT = "interactive_physical_control_v1"
+AUTHORIZATION_REQUEST_CONTRACT = "interactive_authorization_v2"
+AUTHORIZATION_REQUEST_FIELDS = (
+    "operator", "experiment_id", "max_commands", "max_session_duration_s",
+    "validity_s", "experimental_policy", "extended_passive_schedule",
+    "operator_on_site", "independent_shutdown_ready",
+    "explicit_write_authorization",
+)
+# The V1.41/V1.43 0x118D/0x118F physical semantics remain unresolved. The
+# authorization UI must not offer the ten-word scope until both this flag is
+# explicitly cleared by verified evidence and the deployed gateway advertises
+# an exact extended command rule.
+EXTENDED_PASSIVE_SEMANTICS_RESOLVED = False
 REMOTE_POWER_KEYS = tuple(REMOTE_POWER_FIELDS)
 EXTENDED_SCHEDULE_KEYS = ("allowed_feed_in_w", "allowed_grid_import_w")
 LABOR_DEVICE_ID = "inverter_lab"
@@ -178,6 +190,41 @@ REVIEWED_SCHEDULE_BOUNDS = {
     "blo_w": (-200, 400),
     "bup_w": (0, REVIEWED_BUP_MAX_CHARGE_W),
 }
+
+
+def gateway_status_supports_extended_schedule(
+        status: Any, *, device=None) -> bool:
+    """Return True only when a gateway status payload advertises the exact
+    reviewed ten-word 0x1187/10 extended command rule for this device."""
+    if not isinstance(status, Mapping):
+        return False
+    command = status.get("command")
+    if not isinstance(command, Mapping):
+        command = status if "rules" in status else None
+    if not isinstance(command, Mapping) or command.get("configured") is False:
+        return False
+    if device is not None:
+        expected_identity = {
+            "device_id": getattr(device, "id", None),
+            "firmware": getattr(device, "firmware", None),
+            "channel": getattr(device, "gateway_channel", None),
+        }
+        for key, expected in expected_identity.items():
+            observed = command.get(key)
+            if expected and observed is not None and observed != expected:
+                return False
+    rules = command.get("rules")
+    if not isinstance(rules, (list, tuple)):
+        return False
+    for rule in rules:
+        if not isinstance(rule, Mapping):
+            continue
+        if (rule.get("register_address") == PASSIVE_EXTENDED_REGISTER_ADDRESS and
+                rule.get("width") == PASSIVE_EXTENDED_REGISTER_WIDTH and
+                rule.get("function_code") == 16 and
+                rule.get("kind") == "passive_schedule_extended"):
+            return True
+    return False
 
 
 def _extended_schedule_bounds(limits: Mapping[str, int]) -> dict[str, tuple[int, int]]:
@@ -2776,6 +2823,9 @@ class InteractiveControlManager:
         self._sessions: dict[str, dict[str, Any]] = {}
         self.physical_authorization_path = physical_authorization_path
         self.physical_authorization_template_path = None
+        self.extended_schedule_semantics_resolved = (
+            EXTENDED_PASSIVE_SEMANTICS_RESOLVED)
+        self.gateway_command_capability_probe = None
         self.physical_client_factory = physical_client_factory
         self.physical_post_write_wait_s = max(
             0.0, float(physical_post_write_wait_s))
@@ -3367,7 +3417,54 @@ class InteractiveControlManager:
                 "Physical authorization template requires command_token_file")
         return dict(data)
 
-    def _authorization_setup_status(self) -> dict[str, Any]:
+    def _extended_schedule_authorization_capability(
+            self, device=None) -> dict[str, Any]:
+        semantics_resolved = bool(getattr(
+            self, "extended_schedule_semantics_resolved",
+            EXTENDED_PASSIVE_SEMANTICS_RESOLVED))
+        probe = getattr(self, "gateway_command_capability_probe", None)
+        gateway_verified = False
+        gateway_status = "not_verified"
+        gateway_reason = "deployed_gateway_extended_command_rule_not_verified"
+        if probe is not None and device is not None:
+            try:
+                result = probe(device)
+            except Exception as exc:
+                gateway_status = "probe_failed"
+                gateway_reason = (
+                    f"gateway_capability_probe_failed:{type(exc).__name__}")
+            else:
+                if isinstance(result, bool):
+                    gateway_verified = result
+                else:
+                    gateway_verified = (
+                        gateway_status_supports_extended_schedule(
+                            result, device=device))
+                gateway_status = ("verified_supported" if gateway_verified
+                                  else "verified_unsupported")
+                if not gateway_verified:
+                    gateway_reason = (
+                        "deployed_gateway_does_not_advertise_ten_word_extended_command_rule")
+        reasons = []
+        if not semantics_resolved:
+            reasons.append("ten_word_0x118D_0x118F_physical_semantics_unresolved")
+        if not gateway_verified:
+            reasons.append(gateway_reason)
+        available = bool(semantics_resolved and gateway_verified)
+        return {
+            "field_supported": True,
+            "explicit_opt_in": True,
+            "default_enabled": False,
+            "physical_semantics_resolved": semantics_resolved,
+            "gateway_rule_verified": gateway_verified,
+            "gateway_status": gateway_status,
+            "available": available,
+            "offered": available,
+            "status": "available" if available else "unavailable",
+            "reason": "; ".join(reasons) if reasons else None,
+        }
+
+    def _authorization_setup_status(self, device=None) -> dict[str, Any]:
         limits = {
             "max_commands": MAX_SESSION_COMMANDS,
             "max_session_duration_s": MAX_SESSION_DURATION_S,
@@ -3412,6 +3509,10 @@ class InteractiveControlManager:
             "limits": limits,
             "defaults": defaults,
             "scopes": scopes,
+            "authorization_contract": AUTHORIZATION_REQUEST_CONTRACT,
+            "request_fields": list(AUTHORIZATION_REQUEST_FIELDS),
+            "extended_passive_schedule": (
+                self._extended_schedule_authorization_capability(device)),
             "default_experimental_policy": DEFAULT_EXPERIMENTAL_POLICY,
             "experimental_policies": _public_experimental_policies(),
             "restoration_allowance_s": RESTORATION_VALIDITY_ALLOWANCE_S,
@@ -3460,6 +3561,27 @@ class InteractiveControlManager:
             return {"request_status": "failure", "error_category": "invalid_request",
                     "error_message": "extended_passive_schedule must be boolean",
                     "state": self.state(device_id)}
+        if restore_only and include_extended_schedule:
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error_message": ("Restoration authorization is derived "
+                                      "from the captured session; "
+                                      "extended_passive_schedule cannot be set "
+                                      "on a restoration-only request"),
+                    "state": self.state(device_id)}
+        extended_capability = None
+        if include_extended_schedule and not restore_only:
+            extended_capability = self._extended_schedule_authorization_capability(
+                device)
+            if not extended_capability["available"]:
+                reason = extended_capability.get("reason") or (
+                    "extended ten-word scheduling is not verified as deployable")
+                return {"request_status": "failure",
+                        "error_category": "extended_passive_schedule_unavailable",
+                        "error_message": (
+                            "Extended ten-word Passive scheduling is not "
+                            "available for authorization: " + reason),
+                        "extended_passive_schedule": extended_capability,
+                        "state": self.state(device_id)}
         try:
             experimental_policy = normalize_experimental_policy(
                 body.get("experimental_policy"),
@@ -3594,7 +3716,9 @@ class InteractiveControlManager:
                      field: list(REMOTE_POWER_MAX_BOUNDS[field])
                      for field in REMOTE_POWER_KEYS}},
             ]
-            if include_extended_schedule and not restore_only:
+            if (include_extended_schedule and not restore_only and
+                    extended_capability is not None and
+                    extended_capability["available"]):
                 experiment_allowed_commands.append({
                     "kind": "passive_schedule_extended",
                     "register_address": PASSIVE_EXTENDED_REGISTER_ADDRESS,
@@ -3703,7 +3827,7 @@ class InteractiveControlManager:
                 "summary": "Explicit restoration-only authorization renewed",
             })
         return {"request_status": "success", "authorization": public,
-                "authorization_setup": self._authorization_setup_status(),
+                "authorization_setup": self._authorization_setup_status(device),
                 "state": self.state(device_id)}
 
     def create_restoration_authorization(self, device_id: str,
@@ -3958,7 +4082,7 @@ class InteractiveControlManager:
             "authorization": authorization_payload,
             "restoration_renewal_available": renewal_available,
             "restoration_renewal_reason": renewal_reason,
-            "authorization_setup": self._authorization_setup_status(),
+            "authorization_setup": self._authorization_setup_status(device),
             "continuous_acquisition": {
                 "available": control is not None,
                 "active": bool(hold and hold.get("active")),

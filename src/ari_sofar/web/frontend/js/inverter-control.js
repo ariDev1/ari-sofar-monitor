@@ -17,6 +17,7 @@ const PASSIVE_REQUIRED_MESSAGE =
   "Passive Mode (mode 3) is required: apply Passive Mode and wait for verified readback before Apply Bup.";
 const POLICY_STRICT = "battery_charging_no_additional_grid_import";
 const POLICY_CHARACTERIZATION = "inverter_characterization";
+const BACKEND_AUTHORIZATION_CONTRACT = "interactive_authorization_v2";
 const DEFAULT_POLICY = POLICY_CHARACTERIZATION;
 const DEFAULT_SESSION_WARNING_S = 600;
 const FALLBACK_POLICIES = {
@@ -342,6 +343,45 @@ function modeLabel(value) {
 function clearScheduleDrafts() {
   state.scheduleDrafts = {gdes_w: null, blo_w: null, bup_w: null};
   state.extendedDrafts = {allowed_feed_in_w: null, allowed_grid_import_w: null};
+}
+
+function authorizationCompatibility(payload) {
+  const setup = payload?.manual_research?.authorization_setup || {};
+  const contract = typeof setup.authorization_contract === "string" &&
+    setup.authorization_contract ? setup.authorization_contract : null;
+  const requestFields = Array.isArray(setup.request_fields)
+    ? setup.request_fields : [];
+  const legacyBackend = contract === null;
+  const contractMatches = contract === BACKEND_AUTHORIZATION_CONTRACT;
+  const incompatible = !legacyBackend && !contractMatches;
+  const supportsExtendedField = Boolean(contractMatches &&
+    requestFields.includes("extended_passive_schedule"));
+  const capability = setup.extended_passive_schedule &&
+    typeof setup.extended_passive_schedule === "object"
+    ? setup.extended_passive_schedule : {};
+  const extendedAvailable = Boolean(supportsExtendedField &&
+    capability.field_supported !== false &&
+    capability.explicit_opt_in !== false &&
+    capability.available === true &&
+    capability.offered !== false);
+  let note = "";
+  if (legacyBackend) {
+    note = "Backend/frontend authorization contract mismatch: legacy backend does not " +
+      `advertise ${BACKEND_AUTHORIZATION_CONTRACT}. Extended ten-word scope is disabled; ` +
+      "six-word authorization remains compatible.";
+  } else if (incompatible) {
+    note = `Backend/frontend authorization contract mismatch: backend ${contract} is not ` +
+      `${BACKEND_AUTHORIZATION_CONTRACT}. Authorization is disabled until versions match.`;
+  } else if (!extendedAvailable) {
+    note = "Extended ten-word 0x1187/10 scope unavailable: " +
+      `${capability.reason || "gateway/physical capability not verified"}. ` +
+      "Six-word 0x1187/6 scheduling remains available.";
+  } else {
+    note = `Frontend/backend authorization contract matched (${BACKEND_AUTHORIZATION_CONTRACT}). ` +
+      "Ten-word extended scope is explicitly opt-in (default six-word only).";
+  }
+  return {setup, contract, legacyBackend, contractMatches, incompatible,
+    supportsExtendedField, capability, extendedAvailable, note};
 }
 
 function policyCatalog(payload) {
@@ -713,6 +753,8 @@ function mountSkeleton() {
   authCard.append(authSummary);
   const authForm = el("div", {className: "control-auth-form", id: "control-auth-form"});
   const authSetupNote = el("p", {className: "control-note", id: "control-auth-setup-note"}, "—");
+  const authCompatibilityNote = el("p", {className: "control-note",
+    id: "control-auth-compatibility-note"}, "");
   const authFields = el("div", {className: "control-form-grid"});
   const operatorInput = el("input", {type: "text", id: "control-auth-operator", maxlength: "200",
     autocomplete: "off", readonly: "readonly"});
@@ -733,7 +775,8 @@ function mountSkeleton() {
     el("option", {value: "false"}, "Six-word 0x1187/6 only (commissioned)"),
     el("option", {value: "true"}, "Include ten-word 0x1187/10 extended scope (not commissioned)"),
   );
-  const extendedScopeWrap = el("label", {className: "control-field", for: extendedScopeInput.id});
+  const extendedScopeWrap = el("label", {className: "control-field",
+    id: "control-auth-extended-wrap", for: extendedScopeInput.id});
   extendedScopeWrap.append(el("span", {}, "Passive scheduling scope"), extendedScopeInput);
   authFields.append(extendedScopeWrap);
   const authorizeAck = el("input", {type: "checkbox", id: "control-authorize-ack"});
@@ -763,7 +806,8 @@ function mountSkeleton() {
   const authValidityDetail = el("p", {className: "control-note", id: "control-auth-validity-detail"}, "");
   authTechnicalBody.append(authTechnicalGrid, authPolicyDescription, authPolicyLimits, authValidityDetail);
   authTechnical.append(authTechnicalBody);
-  authForm.append(authSetupNote, authFields, authorizeAckLabel, authButtons, authTechnical);
+  authForm.append(authSetupNote, authCompatibilityNote, authFields,
+    authorizeAckLabel, authButtons, authTechnical);
   const authStatusDetail = el("p", {className: "control-note", id: "control-auth-status-detail"}, "");
   authCard.append(authForm, authStatusDetail);
   authModal.append(authCard);
@@ -1045,7 +1089,8 @@ function mountSkeleton() {
 
   state.elements = {
     statusBadge, statusText, authOpen, authModal, authClose, authCard,
-    authSummary, authForm, authSetupNote, operatorInput, experimentInput,
+    authSummary, authForm, authSetupNote, authCompatibilityNote,
+    extendedScopeWrap, operatorInput, experimentInput,
     maxCommandsInput, durationInput, authorizeAck, authorizeAckText,
     authorizeStart, authorizeRestore, startSession, cancelAuth, authStatusDetail,
     authTechnical, authTechnicalBody, authValidityDetail,
@@ -1240,11 +1285,14 @@ function updateAuthorizationButtons() {
   const auth = manual.authorization || {};
   const session = payload?.session;
   const setup = manual.authorization_setup || {};
+  const compatibility = authorizationCompatibility(payload);
   const allowed = Boolean(payload?.control_allowed);
   const confirmed = Boolean(e.authorizeAck?.checked);
-  e.authorizeStart.disabled = Boolean(!allowed || state.busy || session || auth.granted || !setup.configured || !confirmed);
+  e.authorizeStart.disabled = Boolean(!allowed || state.busy || session || auth.granted ||
+    !setup.configured || !confirmed || compatibility.incompatible);
   e.authorizeRestore.disabled = Boolean(!allowed || state.busy ||
-    !manual.restoration_renewal_available || !confirmed || !setup.configured);
+    !manual.restoration_renewal_available || !confirmed || !setup.configured ||
+    compatibility.incompatible);
   e.startSession.disabled = Boolean(!allowed || state.busy || session || !auth.granted);
   e.cancelAuth.disabled = Boolean(!allowed || state.busy || session || !auth.granted);
   e.authorizeStart.hidden = Boolean(auth.granted || session || !setup.configured);
@@ -1258,6 +1306,7 @@ function renderAuthorization(payload, manual, session) {
   const e = state.elements;
   const auth = manual.authorization || {};
   const setup = manual.authorization_setup || {};
+  const compatibility = authorizationCompatibility(payload);
   const allowed = Boolean(payload.control_allowed);
   const busy = state.busy;
   if (!state.authFormInitialized && setup.defaults) {
@@ -1286,12 +1335,23 @@ function renderAuthorization(payload, manual, session) {
   sameText(e.authPolicyLimits, `${meta.limits_summary || ""} ` +
     "Mandatory electrical/BMS/freshness preflight, physical command scopes, readback verification, " +
     "session duration and command budget remain required.");
+  if (e.extendedScopeWrap) {
+    e.extendedScopeWrap.hidden = !compatibility.extendedAvailable;
+  }
+  if (!compatibility.extendedAvailable && e.extendedScopeInput) {
+    e.extendedScopeInput.value = "false";
+  }
+  if (e.authCompatibilityNote) {
+    sameText(e.authCompatibilityNote, compatibility.note);
+    e.authCompatibilityNote.dataset.tone = compatibility.extendedAvailable
+      ? "good" : (compatibility.incompatible ? "danger" : "warning");
+  }
   sameText(e.authSetupNote, manual.restoration_renewal_available
     ? "Restoration only: restore the exact captured original operating mode, Passive schedule " +
       "and AC regulation block. No experimental adjustments are permitted."
     : setup.configured
       ? `Authorized scope: operating mode 0/3, Passive schedule (${scheduleBoundsText(setupBounds)}` +
-        (e.extendedScopeInput?.value === "true"
+        (compatibility.extendedAvailable && e.extendedScopeInput?.value === "true"
           ? "; optional ten-word 0x1187/10 extended scope included" : "") +
         `), and AC regulation 0x1105/5 (Q commissioned; PF/output/input ready for supervised commissioning). Bounded session up to ` +
         `${formatRemaining(limits.max_session_duration_s ?? 7200)} and ` +
@@ -1330,7 +1390,13 @@ function renderAuthorization(payload, manual, session) {
     if (!input) continue;
     input.disabled = Boolean(busy || !allowed ||
       ((session || auth.granted) && !manual.restoration_renewal_available) ||
-      !setup.configured);
+      !setup.configured || compatibility.incompatible);
+  }
+  if (e.extendedScopeInput) {
+    e.extendedScopeInput.disabled = Boolean(busy || !allowed ||
+      ((session || auth.granted) && !manual.restoration_renewal_available) ||
+      !setup.configured || compatibility.incompatible ||
+      !compatibility.extendedAvailable);
   }
   updateAuthorizationButtons();
   const sessionAuth = payload.session?.authorization || {};
@@ -2914,6 +2980,12 @@ async function authorizeAndStart() {
   if (!state.active || !state.deviceId || state.busy) return;
   const e = state.elements;
   const deviceId = state.deviceId;
+  const compatibility = authorizationCompatibility(currentPayload());
+  if (compatibility.incompatible) {
+    state.message = compatibility.note;
+    render();
+    return;
+  }
   const acknowledged = Boolean(e.authorizeAck?.checked);
   if (!acknowledged) {
     state.message = "Explicit on-site authorization acknowledgment is required.";
@@ -2940,11 +3012,14 @@ async function authorizeAndStart() {
     max_commands: maxCommands,
     max_session_duration_s: durationMinutes * 60,
     experimental_policy: POLICY_CHARACTERIZATION,
-    extended_passive_schedule: e.extendedScopeInput?.value === "true",
     operator_on_site: acknowledged,
     independent_shutdown_ready: acknowledged,
     explicit_write_authorization: acknowledged,
   };
+  if (compatibility.supportsExtendedField) {
+    body.extended_passive_schedule = Boolean(compatibility.extendedAvailable &&
+      e.extendedScopeInput?.value === "true");
+  }
   state.busy = true;
   state.message = "Creating short-lived owner-only authorization and starting session…";
   render();
