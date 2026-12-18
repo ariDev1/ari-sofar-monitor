@@ -235,20 +235,24 @@ per-function physical commissioning:
 
 ## 9. Required acquisitions/commissioning steps
 
-1. Gateway deployment is **already complete and verified read-only** (5 rules
-   including exact `0x1023/2`; 34 allowlist intervals). Do not redeploy.
+1. Gateway feed-in deployment is **already complete and verified read-only**
+   (5 rules including exact `0x1023/2`; 34 allowlist intervals at that
+   verification). A later separately reviewed read-only `0x1104/1` interval
+   made 35 allowlist intervals while preserving all five write rules; the
+   feed-in rule itself still needs no redeployment.
 2. Fresh persisted ARI/Labor `0x1023/2` readback `[0]`/`[0]` was observed
    `2026-12-18T16:39Z`; the command path still requires the mandatory exact
    fresh gateway pre-write readback. Separately authorized ARI/Labor read-only
    FC03 of `0x110A`, `0x110B` (and separately allowlisted `0x1130/2`,
    `0x1132/2`) remains outstanding.
-3. Remote on/off `0x1104/1` is implemented/gated but uncommissioned. The
-   production gateway still has no `0x1104/1` rule and production diagnostics
-   currently lack a persisted `0x1104` row (`actual: null`); a separate owner
-   authorization is required first for fresh read-only acquisition and
-   deployment of that exact rule, and then for one supervised `[1] -> [0]`
-   apply → observation → exact `[1]` restoration sequence. No gateway
-   permission or read interval was deployed in this increment.
+3. Remote on/off `0x1104/1` is implemented/gated but uncommissioned. At the
+   time of the feed-in inventory no `0x1104/1` read interval or rule existed.
+   A later 2026-12-18 read-only increment deployed the exact FC03 interval and
+   candidate10 acquisition (fresh ARI `[1]` verified at `18:16:51Z`); the
+   gateway still has no `0x1104/1` write rule. A separate owner approval is
+   required to deploy that exact write rule, and then for one supervised
+   `[1] -> [0]` apply → observation → exact `[1]` restoration sequence. No
+   `0x1104` write permission was deployed in the feed-in increment.
 3. Manufacturer/V120005 confirmation for any remaining mode-to-label map,
    `0x1024` signedness/range beyond the reviewed non-negative range,
    `0x118D`/`0x118F` sign/scope and ten-word FC16 grouping, timeout action-1/

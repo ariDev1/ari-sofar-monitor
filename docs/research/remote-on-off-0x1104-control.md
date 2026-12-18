@@ -15,7 +15,7 @@ is separate, explicitly authorized work.
 |---|---|
 | Address / type | `0x1104`, single U16 holding register, `Remote_On_Off_Control` (V1.22 row 610; 2021-10-14 PDF row 1104) |
 | Enum | `0 = power off`, `1 = power on`; documented in 2021 PDF and V1.22 workbook and listed in newer remote-control tables |
-| Local readback | Physically read `[1]` (`power on`) on both ARI (`V120005`/`01.36`) and Labor (`V112351`/`01.08`) during the 2026-12-16 read-only research run. The current production diagnostics plan does not request `0x1104`, so the deployed control API reports no current persisted `0x1104` row (`actual: null`); a fresh separately authorized FC03 readback/acquisition is required before a session can capture the original value and before preflight can pass. |
+| Local readback | Physically read `[1]` (`power on`) on both ARI (`V120005`/`01.36`) and Labor (`V112351`/`01.08`) during the 2026-12-16 read-only research run. On 2026-12-18 the reviewed read-only candidate10 `remote_on_off` plan and the exact `0x1104/1` gateway read interval were deployed; fresh ARI persisted acquisition at `18:16:51Z` read raw `[1]` (`power_on`), with capability mask `0x000FFFFFFFFF0FFF` supporting offset 4. Labor remains candidate8/read-only and did not acquire `0x1104` in this increment. Fresh preflight acquisition and immediate pre-write readback remain mandatory before any command. |
 | Capability mask | `remote1_mask` `0x1100–0x1103` = `0x000FFFFFFFFF0FFF` on both devices; offset 4 (`0x1104`) is declared supported |
 | Write note conflict | V1.22 row 610 prints write address `0x10A5`; this is inconsistent with the readable/documented `0x1104` and is treated as an apparent documentation typo, not an alternate write target. No `0x10A5` access is implemented. |
 | Unverified items | V120005/01.36 FC16 single-word acceptance, exact grouping expectations, interaction/priority with Passive scheduling, feed-in limitation, real-time `0x1105/5` regulation, BMS limits and recovery after power-off are unverified locally |
@@ -115,11 +115,12 @@ concise supervised operator procedure.
    `register_address = 0x1104`, `width = 1`, `function_code = 16`,
    `allowed_values = [0, 1]` and be verified read-only before the viewer offers
    authorization opt-in. Do not add broad permissions or a generic write route.
-2. **Acquire a fresh physical readback `[1]`** (power on) for ARI through the
-   reviewed read-only `0x1104/1` acquisition/allowlist interval and confirm no
-   external change immediately before any supervised command. Without a
-   persisted original readback the session proposal/restoration path correctly
-   refuses to invent one.
+2. **Fresh physical readback `[1]` (power on)** is now persisted for ARI
+   through the deployed candidate10 `remote_on_off` plan and exact read-only
+   `0x1104/1` gateway interval (latest verified `2026-12-18T18:16:51Z`).
+   Confirm freshness and no external change immediately before any supervised
+   command; without a fresh original readback the proposal/restoration path
+   correctly refuses to invent one.
 3. **Confirm write acceptance/grouping**: V120005/01.36 single-word FC16
    acceptance and the V1.22 `0x10A5` typo remain to be demonstrated by one
    supervised write with immediate readback. Start with the original value
@@ -138,7 +139,7 @@ concise supervised operator procedure.
 
 | Mechanism | Current evidence / software state | Remaining blocker |
 |---|---|---|
-| Remote on/off `0x1104/1` | **Implemented/gated, uncommissioned**; gateway rule code prepared, not deployed | Separate gateway rule deployment, fresh readback/write acceptance/recovery and supervised commissioning |
+| Remote on/off `0x1104/1` | **Implemented/gated, uncommissioned**; read-only gateway interval and candidate10 acquisition deployed (fresh ARI `[1]`); gateway write rule code/patch prepared, not deployed | Separate owner-approved gateway write-rule deployment, fresh pre-write readback, write acceptance/recovery and supervised commissioning |
 | Extended Passive `0x1187/10` (`0x118D`/`0x118F`) | Implemented behind explicit scope/recovery; withheld | `0x118D`/`0x118F` sign/scope conflict and ten-word FC16 grouping/order unverified; gateway rule not deployed |
 | Unbalanced Support `0x1038/1` | Legacy explicit scope retained; not commissioned | Single ARI FC16 write rejected exception `0x04`; cause unresolved; no retry without new evidence |
 | Regulation dynamics `0x110A`/`0x110B` | Read-only research/display | `0x110A` units/range conflict (`%` vs Pn/min), missing current persisted rows, grouping/interaction and protection-vs-transition effects unresolved |

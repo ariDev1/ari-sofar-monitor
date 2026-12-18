@@ -32,12 +32,38 @@ owner worker. Candidate6/8/9 remain immutable/loadable.
 
 ### Verified identity, mask and value
 
-Pending monitor candidate10 deployment and fresh acquisition: the gateway read
-interval is deployed, but the currently running monitor still uses candidate9,
-so no persisted `0x1104` row exists yet. The 2026-12-16 research read `[1]` on
-ARI and Labor, but that is historical evidence and is not claimed as current.
-After the monitor read-only deployment the fresh persisted row, identity, mask
-and raw words will be recorded here.
+The monitor was updated to revision
+`4a05da8bafe4754e837f45681430988293caf513` (deployment
+`20261218T181517Z-4a05da8bafe4-13bb08e11703-3e43f5`, version `0.9.2.1`) and
+the private ARI configuration was switched from candidate9 to candidate10
+(backup preserved under owner-only `.ari-sofar-runtime/backups/`; Labor config
+remained candidate8).
+
+Fresh ARI (`inverter_home`) evidence acquired through the production worker:
+
+* **Identity:** ARI model `HYD 10KTL-3PH`; fresh metadata readback 2026-12-18
+  confirmed communication-chip, DSP-master and DSP-slave firmware `V120005`;
+  physical control mapping remains `remote_rs485`, channel `inverter_1`, slave
+  `1` with configured software protocol identity `01.36`; gateway reachable.
+* **Capability mask:** candidate10 `remote_control_mask` (`0x1100–0x1103`)
+  read `2026-12-18T18:16:27.982543Z`: raw words `[15, 65535, 65535, 4095]` =
+  `0x000FFFFFFFFF0FFF`; offset 4 (`0x1104`) is declared supported.
+* **Fresh `0x1104/1` value:** candidate10 `remote_on_off` plan snapshot
+  `66563a6b-6fe0-4012-b3d4-2e061edd8f3e` completed
+  `2026-12-18T18:16:51.018787Z` (request `18:16:50.959289Z`, response
+  `18:16:51.012929Z`, FC03 latency `53.64 ms`): outcome `success`, raw words
+  `[1]`, decoded U16 value `1` (`power_on`, enum interpretation), unit `mode`,
+  `semantic_status=documented_unverified`. Earlier candidate10 cycles at
+  `18:16:29.983Z` and `18:16:39.988Z` also returned `[1]` successfully.
+* **Control API:** `remote_on_off_control.actual = 1`,
+  `actual_raw_words = [1]`, `physical_readback_complete = true`;
+  gateway write capability remains `available = false` / `rule_missing`
+  (`deployed_gateway_command_rule_missing`) because the `0x1104` write rule is
+  intentionally not deployed. No active authorization or session exists; Labor
+  remains online/read-only with candidate8 and no `remote_on_off` plan.
+* **Boundary:** no physical Modbus write was performed. This `[1]` is fresh
+  read-only evidence; the operator procedure still requires fresh preflight
+  acquisition and exact immediate pre-write readback before any command.
 
 ## 2. Restoration/recovery review for the remotely stopped state
 
@@ -212,8 +238,10 @@ communication with no safe remote restore; operator stop. No automatic retry.
    write rules, so viewer authorization opt-in remains unavailable. The
    prepared write-capable config is validated against the exact patched gateway
    source only in a temporary staged copy.
-2. **Fresh physical readback evidence must remain `[1]`** immediately before
-   authorization/apply; any changed/ambiguous value blocks.
+2. **Fresh physical readback evidence:** current candidate10 acquisition at
+   `2026-12-18T18:16:51Z` returned `[1]`. Fresh preflight acquisition and
+   immediate pre-write readback remain mandatory immediately before
+   authorization/apply; any changed/ambiguous/stale value blocks.
 3. **Manufacturer documentation does not guarantee RS485/remote restart while
    stopped**; local LCD recovery and independent electrical shutdown must be
    physically available; unknown remote-stop behavior remains a supervised

@@ -274,21 +274,35 @@ block) and is never presented as electrical isolation or independent shutdown.
   applicability is verified; Passive/other modes fail closed; physical
   commissioning remains false.
 * `gateway/config.py` and capability matching know the exact `0x1104/1` rule
-  shape, but **the deployed gateway was not changed or redeployed** and does
-  not yet advertise it. Production therefore reports gateway support
-  unavailable and refuses opt-in until a separately authorized gateway
-  deployment.
+  shape. On 2026-12-18 only the reviewed read-only `0x1104/1` FC03 interval was
+  deployed (gateway read intervals `34 → 35`, five command rules preserved) and
+  production monitor candidate10 acquisition was deployed; fresh ARI readback
+  `[1]` (power on) was verified at `18:16:51Z` with `remote1_mask
+  0x000FFFFFFFFF0FFF` supporting offset 4. The **gateway write rule remains
+  undeployed** (prepared/staged-validated config and source patch retained with
+  backup/rollback evidence; explicit owner approval required), so production
+  still reports gateway write support unavailable and refuses opt-in.
 * Preflight requires exact scope, only the `remote_on_off` change, remote1 mask
   support, persisted/fresh `0x1104` readback, fresh electrical/fault/BMS
-  evidence, on-grid state 2 and verified Self-use mode for apply. It warns that
-  the V1.22 write-address note `0x10A5` is an apparent typo, that power-off is
-  operational only, and that interactions/power-off recovery are unverified.
+  evidence, on-grid state 2 and verified Self-use mode for apply. Restoring
+  captured original `[1]` from a verified operational stop `[0]` does not
+  require on-grid state 2, but still requires verified mode readback, all
+  other authorization/mask/readback/freshness/fault/BMS protections, and fails
+  closed if mandatory evidence is unavailable; only documented
+  `RemoteShutdown` fault 162 is excluded for that specific restore. It warns
+  that the V1.22 write-address note `0x10A5` is an apparent typo, that
+  power-off is operational only, and that interactions/power-off recovery are
+  unverified; manufacturer docs do not guarantee RS485/remote restart while
+  stopped, so local LCD Switch On recovery and independent electrical shutdown
+  remain required.
 * Verified execution requires FC16 acknowledgment plus exact immediate FC03
   readback; readback is persisted as auxiliary evidence and audit/verification
   records. Restoration uses exact captured original `[0]`/`[1]`; ordered
   restoration places it after remote power block/feed-in and before
-  schedule/mode where present. Uncertain-write reconciliation and standalone
-  recovery support `0x1104` synthetically. No automatic retries.
+  schedule/mode where present. Standalone recovery skips unchanged
+  schedule/mode preflights only when restoring `0→1` power-on from verified
+  operational stop. Uncertain-write reconciliation and standalone recovery
+  support `0x1104` synthetically. No automatic retries.
 * Browser tests confirm collapsed Commissioning placement, missing-gateway
   disabled state and a synthetic gateway-supported apply/restore flow.
   Detailed evidence/blockers: [remote on/off 0x1104 control](research/remote-on-off-0x1104-control.md).
