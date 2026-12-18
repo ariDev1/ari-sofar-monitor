@@ -163,6 +163,8 @@ _FIELD_SPECS = (
      ("pcc_power_group", "pcc_input_limit_power")),
     ("pcc_measurement_source_mode", "pcc_measurement_source_mode",
      ("pcc_measurement_source_mode",)),
+    ("timed_control_enable", "timed_control_enable",
+     ("timed_control_enable",)),
     ("peak_shaving_max_import_power", "peak_shaving_max_import_power",
      ("peak_shaving_max_import_power", "peak_shaving_discharge_threshold",
       "peak_shaving_parameters")),

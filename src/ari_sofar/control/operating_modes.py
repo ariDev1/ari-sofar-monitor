@@ -61,6 +61,15 @@ OPERATING_MODES = (
         "offered": False,
         "commissioned": False,
         "status": APPLICABILITY_NOT_VERIFIED,
+        "manual_reference": "HYD manual V13.2 section 7.3.2",
+        "manual_behavior": (
+            "Time-of-use rules enable/disable charging in configured periods "
+            "with SOC, charge power, date range and weekday mask; self-use is "
+            "active when no rule matches."),
+        "evidence_gaps": (
+            "Selector 0x1111 and rule blocks 0x1113-0x112F were intentionally "
+            "not acquired; Modbus rule layout/encoding and transition "
+            "semantics are unresolved and no reviewed command scope exists."),
         "documentation": (
             "Manual documents the mode, but its rule/selector blocks are not "
             "read or commissioned and no reviewed command scope exists."),
@@ -72,6 +81,16 @@ OPERATING_MODES = (
         "offered": False,
         "commissioned": False,
         "status": APPLICABILITY_NOT_VERIFIED,
+        "manual_reference": "HYD manual V13.2 section 7.3.3",
+        "manual_behavior": (
+            "Up to four fixed daily charge/discharge rules (enable/disable, "
+            "start/end time and power, separate charge/discharge enables); "
+            "lower-numbered matching rule wins and self-use is not restored "
+            "automatically when no rule applies."),
+        "evidence_gaps": (
+            "Enable bitmask 0x1112 is read-verified [0] on both devices, but "
+            "selector 0x1111 and rule blocks 0x1113-0x112F are unread and no "
+            "reviewed command scope exists."),
         "documentation": (
             "Manual documents the mode, but timed rule registers are unread and "
             "no reviewed command scope exists."),
@@ -83,6 +102,15 @@ OPERATING_MODES = (
         "offered": False,
         "commissioned": False,
         "status": APPLICABILITY_NOT_VERIFIED,
+        "manual_reference": "HYD manual V13.2 section 7.3.5",
+        "manual_behavior": (
+            "Caps grid import power and starts battery discharge when system "
+            "import exceeds the configured maximum; intended for demand/weak-"
+            "grid peak shaving."),
+        "evidence_gaps": (
+            "Parameters 0x1130/2 and 0x1132/2 are mask-supported but have no "
+            "persisted readback and conflict with 2021 names/semantics; "
+            "0x1134/0x1135 are mask-unsupported on both devices."),
         "documentation": (
             "Manual documents the mode, but Peak Shaving parameters/transition "
             "semantics are not persisted or physically verified; no reviewed "

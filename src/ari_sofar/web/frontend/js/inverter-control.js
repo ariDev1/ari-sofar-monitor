@@ -921,6 +921,15 @@ function mountSkeleton() {
   const authSummary = el("p", {className: "control-note", id: "control-authorization-summary"}, "—");
   authCard.append(authSummary);
   const authForm = el("div", {className: "control-auth-form", id: "control-auth-form"});
+  const authStandardControls = el("div", {className: "control-auth-standard-controls",
+    id: "control-auth-standard-controls"});
+  const authStandardTitle = el("p", {className: "control-auth-section-title",
+    id: "control-auth-standard-title"}, "Included standard controls");
+  const authStandardList = el("ul", {className: "control-auth-standard-list",
+    id: "control-auth-standard-list"});
+  authStandardControls.append(authStandardTitle, authStandardList);
+  const authGuidance = el("p", {className: "control-note", id: "control-auth-guidance"},
+    "Optional permissions are off unless explicitly checked.");
   const authSetupNote = el("p", {className: "control-note", id: "control-auth-setup-note"}, "—");
   const authScopeSummary = el("div", {className: "control-auth-scope-summary",
     id: "control-auth-scope-summary"});
@@ -941,33 +950,24 @@ function mountSkeleton() {
     wrap.append(el("span", {}, label), input);
     authFields.append(wrap);
   }
-  const extendedScopeInput = el("select", {id: "control-auth-extended"});
-  extendedScopeInput.append(
-    el("option", {value: "false"}, "Six-word 0x1187/6 only (commissioned)"),
-    el("option", {value: "true"}, "Include ten-word 0x1187/10 extended scope (not commissioned)"),
-  );
-  const extendedScopeWrap = el("label", {className: "control-field",
+  const authOptional = el("div", {className: "control-auth-optional",
+    id: "control-auth-optional-permissions"});
+  const authOptionalTitle = el("p", {className: "control-auth-section-title"},
+    "Optional permissions");
+  const extendedScopeInput = el("input", {type: "checkbox", id: "control-auth-extended"});
+  const extendedScopeWrap = el("label", {className: "control-check control-auth-permission",
     id: "control-auth-extended-wrap", for: extendedScopeInput.id});
-  extendedScopeWrap.append(el("span", {}, "Passive scheduling scope"), extendedScopeInput);
-  authFields.append(extendedScopeWrap);
-  const feedInScopeInput = el("select", {id: "control-auth-feed-in"});
-  feedInScopeInput.append(
-    el("option", {value: "false"}, "Default scopes only"),
-    el("option", {value: "true"}, "Include 0x1023/2 feed-in limitation scope (Self-use)"),
-  );
-  const feedInScopeWrap = el("label", {className: "control-field",
+  extendedScopeWrap.append(extendedScopeInput, el("span", {}, "Extended Passive schedule"));
+  const feedInScopeInput = el("input", {type: "checkbox", id: "control-auth-feed-in"});
+  const feedInScopeWrap = el("label", {className: "control-check control-auth-permission",
     id: "control-auth-feed-in-wrap", for: feedInScopeInput.id});
-  feedInScopeWrap.append(el("span", {}, "Feed-in limitation scope"), feedInScopeInput);
-  authFields.append(feedInScopeWrap);
-  const remoteOnOffScopeInput = el("select", {id: "control-auth-remote-on-off"});
-  remoteOnOffScopeInput.append(
-    el("option", {value: "false"}, "Default scopes only"),
-    el("option", {value: "true"}, "Include 0x1104/1 remote on/off scope (Self-use, not commissioned)"),
-  );
-  const remoteOnOffScopeWrap = el("label", {className: "control-field",
+  feedInScopeWrap.append(feedInScopeInput, el("span", {}, "Feed-in limitation"));
+  const remoteOnOffScopeInput = el("input", {type: "checkbox", id: "control-auth-remote-on-off"});
+  const remoteOnOffScopeWrap = el("label", {className: "control-check control-auth-permission",
     id: "control-auth-remote-on-off-wrap", for: remoteOnOffScopeInput.id});
-  remoteOnOffScopeWrap.append(el("span", {}, "Remote on/off scope"), remoteOnOffScopeInput);
-  authFields.append(remoteOnOffScopeWrap);
+  remoteOnOffScopeWrap.append(remoteOnOffScopeInput, el("span", {}, "Remote start/stop"));
+  authOptional.append(authOptionalTitle, extendedScopeWrap, feedInScopeWrap,
+    remoteOnOffScopeWrap);
   const authorizeAck = el("input", {type: "checkbox", id: "control-authorize-ack"});
   const authorizeAckText = el("span", {id: "control-authorize-ack-text"}, "");
   const authorizeAckLabel = el("label", {className: "control-check", for: "control-authorize-ack"});
@@ -993,10 +993,11 @@ function mountSkeleton() {
   const authPolicyLimits = el("p", {className: "control-note control-policy-limits",
     id: "control-policy-limits"}, "");
   const authValidityDetail = el("p", {className: "control-note", id: "control-auth-validity-detail"}, "");
-  authTechnicalBody.append(authTechnicalGrid, authPolicyDescription, authPolicyLimits, authValidityDetail);
+  authTechnicalBody.append(authTechnicalGrid, authSetupNote, authScopeSummary,
+    authCompatibilityNote, authPolicyDescription, authPolicyLimits, authValidityDetail);
   authTechnical.append(authTechnicalBody);
-  authForm.append(authSetupNote, authScopeSummary, authCompatibilityNote,
-    authFields, authorizeAckLabel, authButtons, authTechnical);
+  authForm.append(authStandardControls, authFields, authOptional, authGuidance,
+    authorizeAckLabel, authButtons, authTechnical);
   const authStatusDetail = el("p", {className: "control-note", id: "control-auth-status-detail"}, "");
   authCard.append(authForm, authStatusDetail);
   authModal.append(authCard);
@@ -1339,8 +1340,9 @@ function mountSkeleton() {
 
   state.elements = {
     statusBadge, statusText, authOpen, authModal, authClose, authCard,
-    authSummary, authForm, authSetupNote, authScopeSummary,
-    authCompatibilityNote,
+    authSummary, authForm, authStandardControls, authStandardTitle,
+    authStandardList, authGuidance, authSetupNote, authScopeSummary,
+    authCompatibilityNote, authOptional,
     extendedScopeWrap, operatorInput, experimentInput,
     maxCommandsInput, durationInput, authorizeAck, authorizeAckText,
     authorizeStart, authorizeRestore, startSession, cancelAuth, authStatusDetail,
@@ -1503,6 +1505,13 @@ function mountSkeleton() {
     input.addEventListener("input", () => updateAuthorizationButtons());
     input.addEventListener("change", () => updateAuthorizationButtons());
   }
+  for (const input of [extendedScopeInput, feedInScopeInput,
+                       remoteOnOffScopeInput]) {
+    input.addEventListener("change", () => {
+      updateAuthorizationButtons();
+      queueRender();
+    });
+  }
   durationInput.addEventListener("input", () => updateAuthorizationValidityDetail());
   durationInput.addEventListener("change", () => updateAuthorizationValidityDetail());
   state.mounted = true;
@@ -1622,9 +1631,9 @@ function renderAuthorization(payload, manual, session) {
     const defaultMinutes = setup.defaults.session_duration_minutes ??
       Math.round(Number(setup.defaults.max_session_duration_s ?? 3600) / 60);
     e.durationInput.value = String(defaultMinutes);
-    if (e.extendedScopeInput) e.extendedScopeInput.value = "false";
-    if (e.feedInScopeInput) e.feedInScopeInput.value = "false";
-    if (e.remoteOnOffScopeInput) e.remoteOnOffScopeInput.value = "false";
+    if (e.extendedScopeInput) e.extendedScopeInput.checked = false;
+    if (e.feedInScopeInput) e.feedInScopeInput.checked = false;
+    if (e.remoteOnOffScopeInput) e.remoteOnOffScopeInput.checked = false;
     state.authFormInitialized = true;
   }
   const limits = setup.limits || {};
@@ -1643,29 +1652,61 @@ function renderAuthorization(payload, manual, session) {
   sameText(e.authPolicyLimits, `${meta.limits_summary || ""} ` +
     "Mandatory electrical/BMS/freshness preflight, physical command scopes, readback verification, " +
     "session duration and command budget remain required.");
+  const restoreOnly = Boolean(manual.restoration_renewal_available);
+  const extendedOffered = Boolean(compatibility.extendedAvailable && !restoreOnly);
   if (e.extendedScopeWrap) {
-    e.extendedScopeWrap.hidden = !compatibility.extendedAvailable;
+    e.extendedScopeWrap.hidden = !extendedOffered;
   }
-  if (!compatibility.extendedAvailable && e.extendedScopeInput) {
-    e.extendedScopeInput.value = "false";
+  if (!extendedOffered && e.extendedScopeInput) {
+    e.extendedScopeInput.checked = false;
   }
   const feedInCap = setup.feed_in_limit || {};
   const feedInAvailable = Boolean(feedInCap.available === true && !compatibility.incompatible);
-  if (e.feedInScopeWrap) e.feedInScopeWrap.hidden = !feedInAvailable;
-  if (!feedInAvailable && e.feedInScopeInput) e.feedInScopeInput.value = "false";
-  const feedInSelected = Boolean(feedInAvailable &&
-    e.feedInScopeInput?.value === "true");
+  const feedInOffered = Boolean(feedInAvailable && !restoreOnly);
+  if (e.feedInScopeWrap) e.feedInScopeWrap.hidden = !feedInOffered;
+  if (!feedInOffered && e.feedInScopeInput) e.feedInScopeInput.checked = false;
+  const feedInSelected = Boolean(feedInOffered &&
+    e.feedInScopeInput?.checked === true);
   const remoteOnOffCap = setup.remote_on_off || {};
   const remoteOnOffAvailable = Boolean(
     remoteOnOffCap.available === true && !compatibility.incompatible);
+  const remoteOnOffOffered = Boolean(remoteOnOffAvailable && !restoreOnly);
   if (e.remoteOnOffScopeWrap) {
-    e.remoteOnOffScopeWrap.hidden = !remoteOnOffAvailable;
+    e.remoteOnOffScopeWrap.hidden = !remoteOnOffOffered;
   }
-  if (!remoteOnOffAvailable && e.remoteOnOffScopeInput) {
-    e.remoteOnOffScopeInput.value = "false";
+  if (!remoteOnOffOffered && e.remoteOnOffScopeInput) {
+    e.remoteOnOffScopeInput.checked = false;
   }
-  const remoteOnOffSelected = Boolean(remoteOnOffAvailable &&
-    e.remoteOnOffScopeInput?.value === "true");
+  const remoteOnOffSelected = Boolean(remoteOnOffOffered &&
+    e.remoteOnOffScopeInput?.checked === true);
+  const anyOptionalOffered = Boolean(
+    extendedOffered || feedInOffered || remoteOnOffOffered);
+  if (e.authOptional) {
+    e.authOptional.hidden = !anyOptionalOffered;
+  }
+  if (e.authGuidance) {
+    e.authGuidance.hidden = !anyOptionalOffered;
+  }
+  if (e.authStandardControls) {
+    e.authStandardControls.replaceChildren();
+    e.authStandardControls.append(el("p", {className: "control-auth-section-title",
+      id: "control-auth-standard-title"},
+      manual.restoration_renewal_available
+        ? "Restoration scope"
+        : "Included standard controls"));
+    const standardList = el("ul", {className: "control-auth-standard-list",
+      id: "control-auth-standard-list"});
+    const standardItems = manual.restoration_renewal_available
+      ? ["Restore exact captured original configuration (no experimental changes)"]
+      : ["Operating mode (Self-use / Passive)",
+         "Reactive power target",
+         "Power factor target",
+         "Active output limit",
+         "Active input limit",
+         "Passive schedule (Gdes / Blo / Bup)"];
+    for (const item of standardItems) standardList.append(el("li", {}, item));
+    e.authStandardControls.append(standardList);
+  }
   if (e.authScopeSummary) {
     e.authScopeSummary.replaceChildren();
     const heading = el("p", {className: "control-auth-scope-title"},
@@ -1704,9 +1745,9 @@ function renderAuthorization(payload, manual, session) {
     if (!manual.restoration_renewal_available && compatibility.extendedAvailable) {
       const row = el("div", {className: "control-auth-scope-row"});
       row.append(el("strong", {}, "Extended Passive schedule"),
-        el("span", {}, e.extendedScopeInput?.value === "true"
+        el("span", {}, e.extendedScopeInput?.checked === true
           ? "Scope 0x1187/10 included by opt-in · Passive only · not commissioned"
-          : "Optional 0x1187/10 opt-in below · Passive only · not commissioned"));
+          : "Optional 0x1187/10 opt-in · Passive only · not commissioned"));
       e.authScopeSummary.append(row);
     }
   }
@@ -1722,18 +1763,18 @@ function renderAuthorization(payload, manual, session) {
     : !capabilityNote && setup.configured
       ? `Authorized scope (not an operating mode): mode selection 0x1110, Passive schedule ` +
         `(${scheduleBoundsText(setupBounds)}` +
-        (compatibility.extendedAvailable && e.extendedScopeInput?.value === "true"
+        (compatibility.extendedAvailable && e.extendedScopeInput?.checked === true
           ? "; optional ten-word 0x1187/10 extended scope included" : "") +
         `), AC regulation 0x1105/5,` +
         (feedInAvailable
-          ? (e.feedInScopeInput?.value === "true"
+          ? (e.feedInScopeInput?.checked === true
             ? " and 0x1023/2 feed-in limitation (explicit opt-in included)."
-            : " feed-in limitation available by opt-in below.")
+            : " feed-in limitation available by opt-in.")
           : " no feed-in scope available.") +
         (remoteOnOffAvailable
           ? (remoteOnOffSelected
             ? " Remote on/off 0x1104/1 explicit opt-in included (not commissioned)."
-            : " Remote on/off 0x1104/1 available by opt-in below (not commissioned).")
+            : " Remote on/off 0x1104/1 available by opt-in (not commissioned).")
           : " Remote on/off 0x1104/1 unavailable without deployed gateway rule.") +
         ` Bounded session up to ` +
         `${formatRemaining(limits.max_session_duration_s ?? 7200)} and ` +
@@ -3787,14 +3828,14 @@ async function authorizeAndStart() {
   };
   if (compatibility.supportsExtendedField) {
     body.extended_passive_schedule = Boolean(compatibility.extendedAvailable &&
-      e.extendedScopeInput?.value === "true");
+      e.extendedScopeInput?.checked === true);
   }
   const setup = currentPayload()?.manual_research?.authorization_setup || {};
   if (setup.feed_in_limit?.available) {
-    body.feed_in_limit = e.feedInScopeInput?.value === "true";
+    body.feed_in_limit = e.feedInScopeInput?.checked === true;
   }
   if (setup.remote_on_off?.available) {
-    body.remote_on_off = e.remoteOnOffScopeInput?.value === "true";
+    body.remote_on_off = e.remoteOnOffScopeInput?.checked === true;
   }
   state.busy = true;
   state.message = "Creating short-lived owner-only authorization and starting session…";

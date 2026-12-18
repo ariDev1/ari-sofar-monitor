@@ -1386,3 +1386,34 @@ with authorization revoked.
   for timestamps, log evidence, fix details and recommendations.
 * Remote on/off physical commissioning is **postponed** because local LCD
   recovery is currently unavailable; no physical write was performed.
+
+## 29. Compact authorization dialog and TOU/timed/Peak Shaving evidence decision (2026-12-18)
+
+* **Compact authorization dialog.** The main dialog now lists the standard
+  included controls by plain-language name (operating mode, reactive power
+  target, power factor target, active output limit, active input limit and
+  Passive Gdes/Blo/Bup schedule). Supported optional permissions are clearly
+  labelled unchecked checkboxes by default: **Extended Passive schedule**
+  (only when the backend contract and gateway/semantics capability permit it),
+  **Feed-in limitation** (only when available) and **Remote start/stop** (only
+  when available). Unsupported optional permissions remain hidden and
+  disabled. Register addresses, exact scopes, bounds, protocol/contract notes,
+  operator identity, policy/validity details and unresolved blockers are moved
+  into the collapsed **Technical authorization details** section. Existing
+  payload fields (`extended_passive_schedule`, `feed_in_limit`,
+  `remote_on_off`), capability gates, server-side confirmations, restoration
+  scopes and security behavior are unchanged.
+* **Read-only timed enable status.** The documented `0x1112/1`
+  `Timing_On_Off_Control` bitmask (`0` disabled, bit0 charge, bit1 discharge)
+  is now exposed as a read-only AC regulation evidence entry
+  (`timed_control_enable`) and mapped from persisted research evidence. It
+  exposes no write, mode switch or schedule control.
+* **No adequate write-side mechanism among TOU, timed or Peak Shaving.** The
+  operating-mode matrix now records manual V13.2 references, documented
+  high-level behavior and explicit evidence gaps for modes 1, 2 and 4.
+  Time-of-use/timed selectors and rule blocks (`0x1111`, `0x1113–0x112F`)
+  remain unacquired; Peak Shaving parameters (`0x1130/2`, `0x1132/2`) remain
+  unacquired with conflicting 2021 names/directions and `0x1134/1`,
+  `0x1135/1` remain mask-unsupported on both devices. No new gateway
+  permission, physical write or control scope was added; see
+  [readiness mechanism selection](research/ac-power-regulation-and-command-readiness.md#7-mechanism-selection-after-compact-authorization-review-2026-12-18).

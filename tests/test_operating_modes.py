@@ -85,6 +85,13 @@ def test_operating_mode_matrix_distinguishes_all_required_statuses():
     assert mode_defs[0]["offered"] is True and mode_defs[3]["offered"] is True
     for value in (1, 2, 4):
         assert mode_defs[value]["offered"] is False
+        assert mode_defs[value]["manual_reference"].startswith(
+            "HYD manual V13.2")
+        assert mode_defs[value]["manual_behavior"]
+        assert mode_defs[value]["evidence_gaps"]
+    assert "0x1113-0x112F" in mode_defs[1]["evidence_gaps"]
+    assert "0x1112" in mode_defs[2]["evidence_gaps"]
+    assert "0x1134/0x1135" in mode_defs[4]["evidence_gaps"]
     assert set(matrix["status_labels"]) == {
         "applicable", "not_applicable", "applicability_not_verified",
         "awaiting_physical_commissioning", "unsupported"}

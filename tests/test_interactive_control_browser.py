@@ -725,13 +725,35 @@ def test_integrated_control_original_proportions_policy_and_fine_adjustment(tmp_
                 assert page.locator("#control-auth-max-commands").input_value() == "20"
                 assert page.locator("#control-auth-experiment").input_value() == (
                     "manual-research-control")
+                assert page.locator("#control-auth-technical").evaluate("e => e.open") is False
+                # The compact main dialog lists standard controls without
+                # register/protocol details and keeps optional permissions as
+                # plain unchecked checkboxes.
+                standard_text = page.locator(
+                    "#control-auth-standard-controls").inner_text()
+                for expected in (
+                        "Included standard controls", "Operating mode",
+                        "Reactive power target", "Power factor target",
+                        "Active output limit", "Active input limit",
+                        "Passive schedule"):
+                    assert expected in standard_text, (expected, standard_text)
+                assert "0x" not in standard_text
+                assert not page.locator("#control-auth-feed-in").is_visible()
+                assert not page.locator("#control-auth-remote-on-off").is_visible()
+                assert not page.locator("#control-auth-extended").is_visible()
+                visible_main = page.locator("#control-auth-form").evaluate(
+                    "e => e.innerText")
+                assert "0x" not in visible_main
+                assert "Gdes -200..400 W" not in visible_main
+                assert page.locator("#control-auth-technical").evaluate("e => e.open") is False
+                page.locator("#control-auth-technical > summary").click()
+                assert page.locator("#control-auth-technical").evaluate("e => e.open") is True
                 scope_note = page.locator("#control-auth-setup-note").inner_text()
                 assert "Authorized scope" in scope_note
                 assert "Gdes -200..400 W" in scope_note
                 assert "0x1105/5" in scope_note
                 assert "1800 s" not in scope_note and "2700 s" not in scope_note
                 assert "2 h" in scope_note
-                assert page.locator("#control-auth-technical").evaluate("e => e.open") is False
                 assert "restoration allowance" in page.locator(
                     "#control-auth-validity-detail").text_content().lower()
                 ack_text = page.locator("#control-authorize-ack-text").inner_text().lower()
@@ -751,6 +773,8 @@ def test_integrated_control_original_proportions_policy_and_fine_adjustment(tmp_
                     .map(el => ({id: el.id, size: parseFloat(getComputedStyle(el).fontSize),
                                  height: el.getBoundingClientRect().height}));
                   const checks = [...root.querySelectorAll('input[type=checkbox]')]
+                    .filter(el => { const r = el.getBoundingClientRect();
+                      return r.width > 0 && r.height > 0; })
                     .map(el => ({w: el.getBoundingClientRect().width,
                                  h: el.getBoundingClientRect().height}));
                   const notes = [...root.querySelectorAll(
@@ -1277,6 +1301,7 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
                 _open_control_workspace(page, service)
                 page.locator("#control-authorize-open").click()
                 page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                page.locator("#control-auth-technical > summary").click()
                 scope_summary = page.locator("#control-auth-scope-summary").inner_text()
                 for expected in (
                         "not operating mode", "Operating mode",
@@ -1286,7 +1311,15 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
                     assert expected in scope_summary, (expected, scope_summary)
                 assert "Scope 0x1105/5" in scope_summary
                 assert "0x1023/2" in scope_summary
-                page.locator("#control-auth-extended").select_option("true")
+                extended = page.locator("#control-auth-extended")
+                assert extended.is_visible() and not extended.is_checked()
+                assert "Extended Passive schedule" in page.locator(
+                    "#control-auth-extended-wrap").inner_text()
+                extended.check()
+                page.wait_for_function("""() => /included by opt-in/.test(
+                    document.getElementById(
+                      'control-auth-scope-summary')?.innerText || '')""",
+                    timeout=5000)
                 page.locator("#control-authorize-ack").check()
                 page.locator("#control-authorize-start").click()
                 page.wait_for_function("""() => document.getElementById(
@@ -1403,10 +1436,11 @@ def test_authorization_extended_option_unavailable_and_legacy_backend_compatibil
                 page.locator("#control-authorize-open").click()
                 page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
                 assert not page.locator("#control-auth-extended").is_visible()
+                assert page.locator("#control-auth-extended").is_disabled()
+                page.locator("#control-auth-technical > summary").click()
                 compat_note = page.locator("#control-auth-compatibility-note").inner_text()
                 assert "unavailable" in compat_note.lower()
                 assert "six-word" in compat_note.lower()
-                assert page.locator("#control-auth-extended").is_disabled()
                 page.locator("#control-authorize-ack").check()
                 page.locator("#control-authorize-start").click()
                 page.wait_for_function("""() => document.getElementById(
@@ -1468,11 +1502,12 @@ def test_authorization_extended_option_unavailable_and_legacy_backend_compatibil
                 legacy_page.locator("#control-authorize-open").click()
                 legacy_page.locator("#control-auth-modal").wait_for(
                     state="visible", timeout=5000)
+                assert not legacy_page.locator("#control-auth-extended").is_visible()
+                legacy_page.locator("#control-auth-technical > summary").click()
                 note = legacy_page.locator(
                     "#control-auth-compatibility-note").inner_text()
                 assert "mismatch" in note.lower()
                 assert "legacy backend" in note.lower()
-                assert not legacy_page.locator("#control-auth-extended").is_visible()
                 legacy_page.locator("#control-authorize-ack").check()
                 legacy_page.locator("#control-authorize-start").click()
                 legacy_page.wait_for_function("""() => document.getElementById(
@@ -1625,6 +1660,7 @@ def test_refusal_feedback_is_concise_and_diagnostics_keep_technical_evidence(tmp
                 page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
                 assert page.locator("#control-auth-feed-in").is_hidden()
                 assert page.locator("#control-auth-remote-on-off").is_hidden()
+                assert page.locator("#control-auth-optional-permissions").is_hidden()
                 page.locator("#control-authorize-ack").check()
                 page.locator("#control-authorize-start").click()
                 page.wait_for_function("""() => document.getElementById(
@@ -1682,7 +1718,12 @@ def test_feed_in_limit_gateway_supported_apply_and_restore_browser(tmp_path):
                 _open_control_workspace(page, service)
                 page.locator("#control-authorize-open").click()
                 page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
-                page.locator("#control-auth-feed-in").select_option("true")
+                feed_in_toggle = page.locator("#control-auth-feed-in")
+                assert feed_in_toggle.is_visible() and not feed_in_toggle.is_checked()
+                assert "Feed-in limitation" in page.locator(
+                    "#control-auth-feed-in-wrap").inner_text()
+                assert not page.locator("#control-auth-remote-on-off").is_visible()
+                feed_in_toggle.check()
                 page.locator("#control-authorize-ack").check()
                 page.locator("#control-authorize-start").click()
                 page.wait_for_function("""() => document.getElementById(
@@ -1755,7 +1796,11 @@ def test_remote_on_off_gateway_supported_commissioning_apply_and_restore_browser
                 page.locator("#control-authorize-open").click()
                 page.locator("#control-auth-modal").wait_for(
                     state="visible", timeout=5000)
-                page.locator("#control-auth-remote-on-off").select_option("true")
+                remote_toggle = page.locator("#control-auth-remote-on-off")
+                assert remote_toggle.is_visible() and not remote_toggle.is_checked()
+                assert "Remote start/stop" in page.locator(
+                    "#control-auth-remote-on-off-wrap").inner_text()
+                remote_toggle.check()
                 page.locator("#control-authorize-ack").check()
                 page.locator("#control-authorize-start").click()
                 page.wait_for_function("""() => document.getElementById(

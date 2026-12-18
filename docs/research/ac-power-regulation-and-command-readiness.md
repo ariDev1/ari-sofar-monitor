@@ -241,3 +241,124 @@ with V1.41/V1.43 descriptions. Low confidence for the primary objective.
    electrical balance, then restore original configuration and verify
    restoration. Until steps 1–5 are complete, all physical controls remain
    restricted to preparation/review and nothing can physically execute.
+
+## 7. Mechanism selection after compact authorization review (2026-12-18)
+
+No write-side Time-of-Use, timed-operation or Peak Shaving mechanism has
+adequate evidence for implementation in this increment; none was added to the
+mode selector, authorization scopes, command catalogue or gateway rules:
+
+* **Time-of-use (`0x1110=1`)** — manual V13.2 §7.3.2 documents rule behavior
+  (enable, time window, SOC, charge power, date range and weekday mask) but
+  not the Modbus rule encoding. Selector `0x1111` and rule blocks
+  `0x1113–0x112F` remain unacquired; mode/rule/restore semantics unresolved.
+* **Timed (`0x1110=2`)** — manual V13.2 §7.3.3 documents up to four daily
+  rules and that self-use is not restored automatically; `0x1112` bitmask is
+  read-verified `[0]` on both devices, but selector/rule blocks remain
+  unacquired. This increment adds only the safe read-only status display
+  `timed_control_enable` (0x1112/1) to AC power regulation evidence and mode
+  matrix evidence gaps; no write is exposed.
+* **Peak Shaving (`0x1110=4`)** — manual V13.2 §7.3.5 and V1.41/V1.43 document
+  import/export thresholds and grid charge/backup SOC, but `0x1130/2` and
+  `0x1132/2` have no persisted readback and conflict with 2021 names, while
+  `0x1134/1` and `0x1135/1` remain mask-unsupported on both devices. No
+  parameter acquisition, gateway allowlist change or write route was added.
+
+The compact Session authorization dialog now shows standard included controls
+by name and presents supported optional permissions as unchecked checkboxes
+(`Extended Passive schedule`, `Feed-in limitation`, `Remote start/stop`);
+register addresses, exact scopes, protocol/contract notes and unresolved
+blockers live under **Technical authorization details**. Authorization payload
+fields, capability gating, restoration scopes and explicit confirmations are
+unchanged.
+
+## 8. Bounded read-only acquisition plan for TOU, timed and Peak Shaving (2026-12-18)
+
+**Status: prepared for owner approval; no read interval or physical request was
+added by this plan.** Existing deployed gateway read permissions do **not**
+cover the missing blocks. Authenticated status and config inspection on
+2026-12-18 confirmed 35 read intervals and 6 unchanged write rules; the only
+existing remote-control intervals are `0x1100/4`, `0x1110/1`, `0x1104/1`,
+`0x1180/4` and `0x1187/10`. None of `0x1111`, `0x1112`, `0x1113–0x112F` or
+`0x1130–0x1135` is currently allowlisted.
+
+### Mask-first classification
+
+`remote1_mask` (`0x1100/4`) is documented and read-verified on both local
+devices as raw `[15, 65535, 65535, 4095]` = `0x000FFFFFFFFF0FFF` with valid
+self-bits, supporting offsets `0–11` and `16–51` (`0x1100–0x110B`,
+`0x1110–0x1133`). The acquisition plan must re-read the mask first and skip any
+block whose complete range is not declared supported; a mask bit is a
+read-request gate, not semantic or write validation.
+
+| Proposed block | Documented purpose | Registry/mask evidence | Decision |
+|---|---|---|---|
+| `0x1100/4` | Remote1 capability mask | Documented; read-verified both; valid self-bits | Read first in every snapshot; never follow up if invalid |
+| `0x1110/1` | Energy-storage mode | Documented; mask-supported; already read `[0]` both | Existing evidence only; no new interval |
+| `0x1111/1` | TOU/timed rule selector | Documented; mask-supported (offset 17); value unverified | Request read-only FC03 only; never write selector |
+| `0x1112/1` | Timed charge/discharge enable bitmask (`0` off, bit0 charge, bit1 discharge, `3` both) | Documented; mask-supported (offset 18); historically read `[0]` both but not in current gateway allowlist | Request fresh read-only FC03 |
+| `0x1113–0x111F` (`13` words) | Timed/TOU rule fields | Documented in V1.22/2021; mask-supported (offsets 19–31); values unverified | Request one bounded FC03 block |
+| `0x1120–0x112F` (`16` words) | TOU/self-consumption/Peak-Shaving rule block (rule enable/mode/grid-charge/SOC/power/active-write fields per V1.22/2021) | Documented; mask-supported (offsets 32–47); values unverified | Request one bounded FC03 block; `0x112F` is read-only evidence only, never written |
+| `0x1130–0x1133` (`4` words) | Peak Shaving max grid import `0x1130/2` and max grid export `0x1132/2` (V1.41/V1.43 U32 W; 2021 names/directions conflict) | Mask-supported (offsets 48–51); values unverified/unacquired | Request one bounded FC03 block; keep 2021/V1.41 name/semantic conflict preserved |
+| `0x1134/1` | Peak Shaving grid-charge enable (V1.41/V1.43 only) | Mask **unsupported** (offset 52 clear) on both local devices | Do not request; remains unsupported/unverified |
+| `0x1135/1` | Peak Shaving backup SOC limit (V1.41/V1.43 only) | Mask **unsupported** (offset 53 clear) on both local devices | Do not request; remains unsupported/unverified |
+| `0x1136–0x113F` | No established definitions; mask offsets clear | Unsupported/undocumented | Do not request |
+
+### Exact proposed gateway read-only change for approval
+
+If the owner approves fresh acquisition, add only these five FC03 read intervals
+to `~/.config/ari-sofar-gateway/gateway.toml` for channel `inverter_1`;
+existing 35 intervals, serial parameters, authentication, tunnel and all 6
+command write rules remain unchanged:
+
+```toml
+# Proposed TOU/timed/Peak Shaving read-only acquisition intervals.
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x1111
+quantity = 1
+
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x1112
+quantity = 1
+
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x1113
+quantity = 13
+
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x1120
+quantity = 16
+
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x1130
+quantity = 4
+```
+
+Resulting expected state after separate approved deployment: **40 read
+intervals, 6 unchanged command write rules**. No `[[command.rules]]`, write
+permission, selector write or mode write is proposed.
+
+### Bounded execution sequence after approval
+
+1. Confirm no active control session, no unresolved restoration, gateway
+   healthy and existing baseline acquisition online; preserve a gateway config
+   backup and rollback path for the approved read-only deployment.
+2. Read `0x1100/4` first per device/snapshot and evaluate self-bits plus every
+   target bit. If the mask is missing/invalid or a target block is unsupported,
+   record that separately and do not request the affected block.
+3. Issue one bounded snapshot only (no continuous polling, scanning or retry
+   loop): at most the five follow-up FC03 blocks above (35 target words),
+   sequential through the existing single-owner read path and 20 ms RS485 gap;
+   persist raw words before decode. No writes of any kind.
+4. Decode only with cited V1.22/2021/V1.41/V1.43 definitions, preserving
+   `documented_unverified` and unresolved direction/selector/active-write
+   semantics rather than promoting values to validated controls.
+5. Apply the same mask-first rule to Labor over its existing read-only path if
+   that path can issue bounded FC03 blocks without a new interface or serial
+   port; otherwise record `not_acquired`/unverified and leave Labor autonomous.
+   No Labor control or configuration change is permitted.

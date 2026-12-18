@@ -421,6 +421,9 @@ def test_ac_power_regulation_readbacks_and_command_specific_readiness(tmp_path):
             ("reactive_power_response_time", 0x110B, 1, (1,),
              research_value("reactive_power_response_time", 0x110B, [1], 0.1,
                             "s", 0.1, "U16"), "success"),
+            ("timed_control_enable", 0x1112, 1, (0,),
+             research_value("timed_control_enable", 0x1112, [0], 0,
+                            "bitmask", 1, "U16"), "success"),
         ])
     finally:
         store.close()
@@ -436,7 +439,7 @@ def test_ac_power_regulation_readbacks_and_command_specific_readiness(tmp_path):
             assert [choice["value"] for choice in modes["choices"]] == [0, 3, 4]
             assert "Peak Shaving" in " ".join(choice["label"] for choice in modes["choices"])
             ac = {item["key"]: item for item in state["ac_power_regulation"]}
-            assert len(ac) == 18
+            assert len(ac) == 19
             for key, expected in (
                     ("power_control_flags", 0),
                     ("active_export_limit", 100.0),
@@ -477,6 +480,12 @@ def test_ac_power_regulation_readbacks_and_command_specific_readiness(tmp_path):
             assert ac["peak_shaving_max_import_power_w"]["read_only"] is True
             assert ac["peak_shaving_grid_charge_enable"]["capability_mask"]["supported"] is False
             assert ac["peak_shaving_backup_soc_limit_pct"]["capability_mask"]["supported"] is False
+            assert ac["timed_control_enable"]["read_only"] is True
+            assert ac["timed_control_enable"]["proposal_editable"] is False
+            assert ac["timed_control_enable"]["ari_actual_physical_value"] == 0
+            assert ac["timed_control_enable"]["actual_raw_words"] == [0]
+            assert ac["timed_control_enable"]["capability_mask"]["supported"] is True
+            assert "0x1113-0x112F" in ac["timed_control_enable"]["restriction"]
             assert ac["self_use_deadband_w"]["read_only"] is True
             assert ac["self_use_deadband_w"]["actual_physical_value"] is None
             assert "100 W" in ac["self_use_deadband_w"]["documented_meaning"]

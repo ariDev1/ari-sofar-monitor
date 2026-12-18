@@ -1113,6 +1113,36 @@ AC_REGULATION_SETTINGS = (
             "unsupported."),
     },
     {
+        "key": "timed_control_enable",
+        "label": "Timed charge/discharge enable",
+        "register": "0x1112/1", "address": 0x1112, "width": 1,
+        "data_type": "U16", "scale": 1, "unit": "bitmask",
+        "documented_range": {"min": 0, "max": 3},
+        "documented_meaning": (
+            "Timing_On_Off_Control bitmask: 0 disabled, bit0 charge enable (1), "
+            "bit1 discharge enable (2), both (3). Manual V13.2 section 7.3.3 "
+            "documents Timed mode with up to four daily charge/discharge rules; "
+            "the enable bit alone does not define the active schedule."),
+        "evidence_source": (
+            "SOFAR G3 V1.22 sheet 3 row 622; 2021-10-14 PDF row 1112; "
+            "manual V13.2 section 7.3.3"),
+        "firmware_applicability": (
+            "Read-verified raw [0] disabled on both ARI V120005/01.36 and Labor "
+            "V112351/01.08; selector 0x1111 and rule blocks 0x1113-0x112F were "
+            "intentionally not acquired; write/selector semantics unverified"),
+        "mask_name": "remote1_mask", "mask_address": 0x1100,
+        "evidence_key": "timed_control_enable",
+        "access": ("RW documented in manufacturer protocol; FC03 read-only "
+                   "research evidence in this viewer; no write enabled"),
+        "proposal_editable": False, "proposal_kind": "readonly",
+        "restriction": (
+            "Read-only status: enable bitmask only. The schedule selector "
+            "0x1111 and TOU/timed rule blocks 0x1113-0x112F are unacquired and "
+            "Mode 1 Time-of-use / Mode 2 Timed remain withheld from control. "
+            "No control is exposed; V120005/01.36 marker applicability and "
+            "selector/write-trigger semantics remain unverified."),
+    },
+    {
         "key": "peak_shaving_max_import_power_w",
         "label": "Peak Shaving max grid import power",
         "register": "0x1130/2", "address": 0x1130, "width": 2,
