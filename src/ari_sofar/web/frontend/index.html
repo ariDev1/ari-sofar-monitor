@@ -79,10 +79,11 @@
               title="Phase sums and differences; reported totals are independent">Σ / Δ</button>
     </div>
     <div id="measurement-indicator-legend" class="measurement-indicator-legend" role="note"></div>
-    <section class="baseline-strip" id="baseline-strip" aria-label="Timestamped baseline comparison">
+    <section class="baseline-strip" id="baseline-strip" aria-label="Instrument baseline comparison">
       <div class="baseline-toolbar">
-        <button type="button" id="baseline-capture">Capture baseline</button>
-        <button type="button" id="baseline-clear" disabled>Clear baseline</button>
+        <span class="baseline-toolbar-label">Instrument baseline</span>
+        <button type="button" id="baseline-capture" title="Capture a timestamped display-comparison baseline from the current instrument measurements; separate from the server-side experimental research baseline">Capture instrument baseline</button>
+        <button type="button" id="baseline-clear" disabled title="Clear the display-comparison baseline; experimental evidence and the research baseline are not changed">Clear instrument baseline</button>
         <span id="baseline-status" role="status" aria-live="polite">Baseline not captured.</span>
       </div>
       <div id="baseline-comparison" class="baseline-comparison"></div>

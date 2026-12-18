@@ -99,11 +99,15 @@ const PHASE_SERIES = [
 ];
 const SCHEDULE_FIELDS = [
   {key: "gdes_w", short: "gdes", title: "Gdes",
-   semantics: "+ grid import / − grid export"},
+   semantics: "+ import / − export",
+   tooltip: "Gdes command input convention: + grid import / − grid export " +
+     "(manufacturer-documented; distinct from measured SOFAR PCC telemetry sign)"},
   {key: "blo_w", short: "blo", title: "Blo",
-   semantics: "+ battery charging / − discharging"},
+   semantics: "+ charge / − discharge",
+   tooltip: "Passive battery lower bound: + charging / − discharging"},
   {key: "bup_w", short: "bup", title: "Bup",
-   semantics: "+ maximum battery charging"},
+   semantics: "+ max charge",
+   tooltip: "Passive battery upper bound: maximum charging power"},
 ];
 const CRITERIA_SPECS = [
   ["total_margin_w", "Total margin", "W", "0.1"],
@@ -236,6 +240,32 @@ function formatSigned(value, unit = "") {
   if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
   const number = Number(value);
   return `${number > 0 ? "+" : ""}${formatNumber(number, unit)}`;
+}
+
+function finiteNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+// The instrument keeps the original signed SOFAR telemetry. The EMS normalizer
+// inverts PCC telemetry to an internal import-positive convention; the original
+// decoded value is preserved separately in normalized[].raw_value. Use it here
+// so the operator interface matches the instrument without inverting or
+// overwriting measurements. Direction remains explicitly unvalidated.
+function pccSignedTelemetry(manual, normalizedName = "pcc_active_power_total_w") {
+  const record = manual?.live?.normalized?.[normalizedName];
+  if (!record || typeof record !== "object") {
+    return {raw: null, normalized: null, unit: "W", signStatus: null,
+      signConversion: null};
+  }
+  return {
+    raw: finiteNumber(record.raw_value),
+    normalized: finiteNumber(record.value),
+    unit: record.unit || "W",
+    signStatus: record.sign_status || null,
+    signConversion: record.sign_conversion || null,
+  };
 }
 
 function describeReadbackValue(value) {
@@ -568,6 +598,7 @@ function mountSkeleton() {
     id: "control-authorize-open", "aria-expanded": "false"}, "Session & authorization");
   const restoreFinish = el("button", {type: "button", className: "control-restore-button control-restore-compact",
     id: "control-restore-finish"}, "Restore & finish");
+  restoreFinish.hidden = true;
   statusLeft.append(statusBadge, statusText, authOpen, restoreFinish);
 
   const stateGrid = el("div", {className: "control-state-strip", id: "control-state-strip",
@@ -712,25 +743,23 @@ function mountSkeleton() {
   const scheduleBody = el("div", {id: "control-schedule-body"});
   const scheduleRows = {};
   for (const spec of SCHEDULE_FIELDS) {
-    const actual = el("span", {
+    const actual = el("span", {className: "control-schedule-actual",
       id: spec.key === "bup_w" ? "control-bup-actual-value" : `control-${spec.short}-actual`,
     }, "Actual: —");
-    const proposed = el("span", {id: `control-${spec.short}-proposed`}, "Proposed: —");
-    const verified = el("span", {id: `control-${spec.short}-verified`}, "Verified: —");
+    const proposed = el("span", {className: "control-schedule-proposed",
+      id: `control-${spec.short}-proposed`}, "Proposed: —");
+    const verified = el("span", {className: "control-schedule-verified",
+      id: `control-${spec.short}-verified`}, "Verified: —");
     const stats = el("div", {className: "control-schedule-stats", id: `control-${spec.short}-stats`});
     stats.append(actual, proposed, verified);
-    const title = el("div", {className: "control-schedule-title"});
+    const title = el("div", {className: "control-schedule-title", title: spec.tooltip});
     title.append(el("strong", {}, spec.title), el("span", {}, spec.semantics));
-    const head = el("div", {className: "control-schedule-head"});
-    head.append(title, stats);
     const slider = el("input", {type: "range", id: `control-${spec.short}-slider`,
       step: "1", value: "0", "aria-label": `${spec.title} slider watts`});
     const number = el("input", {type: "number", id: `control-${spec.short}-number`,
       step: "1", value: "0", "aria-label": `${spec.title} precise watts`});
     const row = el("div", {className: "control-schedule-row", dataset: {schedule: spec.key}});
-    const inputRow = el("div", {className: "control-slider-row control-schedule-input"});
-    inputRow.append(slider, number, el("span", {className: "control-unit"}, "W"));
-    row.append(head, inputRow);
+    row.append(title, stats, slider, number, el("span", {className: "control-unit"}, "W"));
     scheduleBody.append(row);
     scheduleRows[spec.key] = {actual, proposed, verified, slider, number, row};
   }
@@ -740,9 +769,10 @@ function mountSkeleton() {
     id: "control-bup-mode-hint"}, "");
   const scheduleActions = el("div", {className: "control-schedule-actions"});
   scheduleActions.append(bupApply, bupModeHint);
-  const bupReadback = el("span", {className: "control-verified", id: "control-bup-readback"},
-    "Latest readback: —");
-  scheduleBody.append(scheduleActions, bupReadback);
+  const bupReadback = el("span", {className: "control-verified control-schedule-readback",
+    id: "control-bup-readback"}, "Latest readback: —");
+  scheduleActions.append(bupReadback);
+  scheduleBody.append(scheduleActions);
   scheduleBlock.append(scheduleBody);
 
   // AC power regulation — reactive Q with prominent requested/verified/measured readouts.
@@ -825,7 +855,7 @@ function mountSkeleton() {
     id: "control-workflow-summary"}, "No active session.");
   const baselineRecapture = el("button", {type: "button", className: "control-apply",
     id: "control-baseline-recapture",
-    title: "Capture or recapture the research baseline for experiment criteria"}, "Capture baseline");
+    title: "Capture or recapture the server-side research baseline used by experimental criteria; separate from the instrument display baseline above the AC tables"}, "Capture research baseline");
   const experimentActions = el("div", {className: "control-button-row control-experiment-actions"});
   experimentActions.append(baselineRecapture);
   const experimentStatus = el("div", {className: "control-experiment-status"});
@@ -843,23 +873,25 @@ function mountSkeleton() {
   const summaryGrid = el("div", {className: "control-summary-grid", id: "control-summary-grid"});
   summaryGrid.append(
     makeSummaryCell("now", "Grid now", "control-summary-now"),
-    makeSummaryCell("rolling", "Rolling mean (3)", "control-summary-rolling"),
-    makeSummaryCell("additional", "Extra import", "control-summary-additional"),
-    makeSummaryCell("battery", "Battery / Δ", "control-summary-battery"),
-    makeSummaryCell("observation", "Observation", "control-summary-observation"),
+    makeSummaryCell("battery", "Battery charging", "control-summary-battery"),
+    makeSummaryCell("additional", "Additional import", "control-summary-additional"),
     makeSummaryCell("pv", "PV production", "control-summary-pv"),
     makeSummaryCell("load", "Signed LOAD", "control-summary-load"),
+    makeSummaryCell("observation", "Duration", "control-summary-observation"),
     makeSummaryCell("criteria", "Criteria", "control-summary-criteria"),
+    makeSummaryCell("rolling", "Rolling mean (3)", "control-summary-rolling"),
   );
 
   const criteriaDetails = el("details", {className: "control-criteria-details",
     id: "control-criteria-details"});
   const criteriaDetailsSummary = el("summary", {id: "control-criteria-details-summary"},
-    "Complete quantitative criteria table");
+    "Criteria, policy & energy details");
   const criteriaCurrent = el("span", {className: "control-criteria-current",
     id: "control-criteria-current"}, "");
   const flowEnergy = el("p", {className: "control-note control-note-compact",
     id: "control-flow-energy"}, "");
+  const policyDetails = el("p", {className: "control-note control-note-compact",
+    id: "control-policy-details"}, "");
   const protectionsNote = el("p", {className: "control-note control-note-compact",
     id: "control-protections-note"}, "");
   const criteriaRows = el("div", {className: "control-criteria-rows",
@@ -885,7 +917,7 @@ function mountSkeleton() {
   criteriaActions.append(criteriaSave);
   criteriaConfig.append(criteriaGrid, criteriaActions);
   criteriaDetails.append(criteriaDetailsSummary, criteriaCurrent, flowEnergy,
-    energyRow, criteriaRows, protectionsNote, criteriaConfig);
+    energyRow, policyDetails, criteriaRows, protectionsNote, criteriaConfig);
   experimentCard.append(experimentHeading, policySummary, workflow, experimentStatus, summaryGrid,
     criteriaDetails);
 
@@ -907,7 +939,7 @@ function mountSkeleton() {
     settingsStatus, modeHeading, modeActual: document.getElementById("control-mode-actual"),
     modeSelect, modeApply, modeVerified,
     authPolicyWrap, authPolicySelect, authPolicyDescription, authPolicyLimits,
-    experimentPolicy, policySummary, criteriaConfigSummary,
+    experimentPolicy, policySummary, policyDetails, criteriaConfigSummary,
     scheduleBlock, scheduleBody, scheduleRows, scheduleHint,
     bupApply, bupModeHint, bupReadback,
     remoteBlock, remoteSlider, remoteValue, remoteUnit, remoteApply, remoteVerified,
@@ -933,7 +965,7 @@ function mountSkeleton() {
     row.slider.addEventListener("input", () => {
       state.scheduleDrafts[spec.key] = Number(row.slider.value);
       row.number.value = String(state.scheduleDrafts[spec.key]);
-      sameText(row.proposed, `Proposed: ${state.scheduleDrafts[spec.key]} W`);
+      sameText(row.proposed, `Proposed ${state.scheduleDrafts[spec.key]} W`);
     });
     row.number.addEventListener("input", () => {
       const value = Number(row.number.value);
@@ -942,7 +974,7 @@ function mountSkeleton() {
       const min = Number(row.slider.min);
       const max = Number(row.slider.max);
       row.slider.value = String(Math.min(max, Math.max(min, value)));
-      sameText(row.proposed, `Proposed: ${value} W`);
+      sameText(row.proposed, `Proposed ${value} W`);
     });
   }
   modeSelect.addEventListener("change", () => { state.modeDraft = Number(modeSelect.value); });
@@ -1300,63 +1332,58 @@ function readinessPresentation(payload, alerts) {
   const technical = `Broad readiness report: ${status || "unknown"}` +
     (codes.length ? ` · blockers: ${codes.join(", ")}` : "");
   if (!payload.control_allowed) {
-    return {text: "Unavailable — control is restricted for this device",
-      tone: "danger", title: technical};
+    return {text: "Unavailable", tone: "danger", title: technical};
   }
   if (alerts.critical.length) {
-    return {text: "Blocked by active fault or BMS protection",
-      tone: "danger", title: technical};
+    return {text: "Blocked — fault/BMS", tone: "danger", title: technical};
   }
   if (codes.some(code =>
       /required_measurement_(missing|not_control_fresh|not_control_usable)|stale/.test(code))) {
-    return {text: "Fresh measurements needed",
-      tone: "warning", title: technical};
+    return {text: "Fresh evidence needed", tone: "warning", title: technical};
   }
   if (status === "BLOCKED_BY_BMS" || codes.some(code => /bms|fault/.test(code))) {
     const unverified = codes.some(code =>
       /unknown|unverified|candidate_unverified/.test(code));
     return {
-      text: "Limited — BMS unverified",
+      text: unverified ? "Limited — BMS unverified" : "Limited — BMS",
       tone: "limited",
       title: technical,
     };
   }
   if (/READY/.test(status)) {
-    return {text: "Broad readiness checks available",
-      tone: "good", title: technical};
+    return {text: "Ready", tone: "good", title: technical};
   }
   if (status) {
     return {text: `Limited — ${status.replaceAll("_", " ").toLowerCase()}`,
       tone: "limited", title: technical};
   }
-  return {text: "Readiness not reported", tone: "neutral", title: technical};
+  return {text: "Not reported", tone: "neutral", title: technical};
 }
 
 function commandExecutionPresentation(payload, manual, session, auth, allowed, busy) {
   if (!allowed) {
-    return {text: "Locked — control unavailable", tone: "neutral"};
+    return {text: "Locked", tone: "neutral"};
   }
   if (!session) {
-    return {text: auth.granted ? "Locked — start a session"
-      : "Locked — authorize and start a session", tone: "neutral"};
+    return {text: auth.granted ? "Locked — start session"
+      : "Locked — authorize & start", tone: "neutral"};
   }
   if (auth.purpose === "restore_only") {
-    return {text: "Restoration only — Apply disabled", tone: "neutral"};
+    return {text: "Restoration only", tone: "neutral"};
   }
   if (!auth.granted) {
-    return {text: "Blocked — authorization missing or expired", tone: "warning"};
+    return {text: "Blocked — authorization", tone: "warning"};
   }
   if (auth.session_authorization_bound === false || !payload.physical_write_authorized) {
-    return {text: "Blocked — session not bound to authorization", tone: "warning"};
+    return {text: "Blocked — session unbound", tone: "warning"};
   }
   if (busy) {
-    return {text: "Command in progress — awaiting verified readback", tone: "accent"};
+    return {text: "Applying — awaiting readback", tone: "accent"};
   }
   if (!payload.remote_power_control?.physical_readback_complete) {
-    return {text: "Blocked — verified target readback incomplete", tone: "warning"};
+    return {text: "Blocked — readback incomplete", tone: "warning"};
   }
-  return {text: "Available — fresh preflight per Apply",
-    tone: "accent"};
+  return {text: "Available — preflight per Apply", tone: "accent"};
 }
 
 function restorationFieldLabel(key) {
@@ -1439,17 +1466,10 @@ function renderStatus(payload, manual, session) {
   const commandState = commandExecutionPresentation(payload, manual, session, auth, allowed, state.busy);
   sameText(e.commandState, commandState.text);
   e.commandState.dataset.tone = commandState.tone;
-  sameText(e.message, state.message || (allowed
-    ? (sessionActive ? "Session active — edit a reviewed target, then press Apply; each command runs fresh preflight."
-      : auth.granted ? "Authorization active — start a session to unlock controls." : "")
-    : payload.control_forbidden_reason || ""));
-  if (state.error) sameText(e.message, `${state.message || ""} Temporary API failure — showing last valid state.`.trim());
+  sameText(e.message, state.message || (state.error
+    ? "Temporary API failure — showing last valid state."
+    : (!allowed ? (payload.control_forbidden_reason || "") : "")));
   const warningParts = [];
-  if (session && manual.restoration_renewal_available) {
-    warningParts.push("Restoration authorization required — experimental authorization is " +
-      "expired or unavailable while the original configuration still differs. Use " +
-      "Restore & finish to authorize exact-original restoration; experimental writes remain disabled.");
-  }
   if (session && auth.granted && auth.remaining_s !== null &&
       Number(auth.remaining_s) < 120) {
     warningParts.push(`Authorization expires in ${formatRemaining(auth.remaining_s)} — ` +
@@ -1497,6 +1517,7 @@ function renderStatus(payload, manual, session) {
   e.restorationState.dataset.actionable = String(restorationActionable);
   e.restorationState.dataset.renewal = String(Boolean(manual.restoration_renewal_available));
   e.restorationState.dataset.tone = restorationActionable ? "warning" : "neutral";
+  e.restoreFinish.hidden = !session;
   e.restoreFinish.disabled = Boolean(!allowed || !session || state.busy);
   e.restoreFinish.title = session
     ? (restoration.required
@@ -1587,14 +1608,15 @@ function renderSettings(payload, manual, session) {
   if (lastApply.readback) {
     const readbackValue = lastApply.readback.decoded ?? lastApply.readback.value;
     sameText(e.bupReadback,
-      `Last verified readback: ${describeReadbackValue(readbackValue)} · ` +
-      `observed ${formatTimestamp(lastApply.readback.observed_at)} · ` +
-      `readback ${lastApply.readback.match === true ? "verified" : "not verified"}`);
+      `Last readback: ${describeReadbackValue(readbackValue)} · ` +
+      `${lastApply.readback.match === true ? "verified" : "not verified"}`);
+    e.bupReadback.title = `Observed ${formatTimestamp(lastApply.readback.observed_at)}`;
   } else {
     sameText(e.bupReadback, "Verified: " + SCHEDULE_FIELDS.map(spec => {
       const rb = parameterByKey(payload, spec.key).latest_verified_readback || {};
       return `${spec.title} ${formatNumber(rb.value, "W")}`;
     }).join(" · "));
+    e.bupReadback.title = "";
   }
 
   // AC power regulation: reactive Q is physically commissioned; other rows are prepared only.
@@ -1650,13 +1672,13 @@ function renderSettings(payload, manual, session) {
   sameText(e.remoteState, `Reactive ${(Number(flags) & 2) ? "active" : "inactive"}` +
     ` · ${modeLabel(displayedActualMode)}`);
   sameText(e.fineLabel,
-    `Fine adjustment around verified ${anchor.toFixed(1)} %: ` +
-    `${fineMin.toFixed(1)} … ${fineMax.toFixed(1)} % ` +
-    `(authorized ${qMin.toFixed(1)} … ${qMax.toFixed(1)} %)`);
+    `Fine adjustment around verified ${anchor.toFixed(1)} % ` +
+    `(${fineMin.toFixed(1)}…${fineMax.toFixed(1)} %)`);
+  e.fineLabel.title = `Authorized ${qMin.toFixed(1)}…${qMax.toFixed(1)} % · 0.1 % steps`;
 
   renderKpiValue(e.remoteProposed, "Proposed Q target",
     Number.isFinite(Number(qDraft)) ? `${Number(qDraft).toFixed(1)} %` : "—",
-    (state.remoteDraftValue === null ? "matches verified · " : "requested · ") + "0.1 % steps");
+    (state.remoteDraftValue === null ? "matches verified" : "requested") + " · 0.1 % steps");
   renderKpiValue(e.remoteVerified, "Verified Q target",
     `Q ${qValue ?? "—"} %`, "command % sign · readback verified");
   const measuredQ = manual.live?.values?.inverter_reactive_power_total_var;
@@ -1667,11 +1689,14 @@ function renderSettings(payload, manual, session) {
       `${qBaseline.difference === null ? "—" : formatSigned(qBaseline.difference, "var")}`;
   renderKpiValue(e.remoteActual, "Measured inverter Q total (reported sign)",
     measuredQ === null || measuredQ === undefined ? "—" : formatSigned(measuredQ, "var"),
-    `${baselineQText} · Command % sign separate from reported sign · power base not established`);
+    baselineQText);
+  e.remoteActual.append(el("span", {className: "sr-only"},
+    "Command % sign separate from reported sign · power base not established"));
   const proposedRaw = Number.isFinite(Number(qDraft))
     ? Math.round(Number(qDraft) / 0.1) : null;
-  sameText(e.remoteNote, remoteReason ||
-    `Authorized ${qMin} … ${qMax} % · 0.1 % steps · Apply to send · exact original restored at finish.`);
+  sameText(e.remoteNote, remoteReason);
+  e.remoteNote.title = remoteReason ? "" :
+    `Authorized ${qMin}…${qMax} % · 0.1 % steps · exact original restored at finish`;
   if (e.remoteTechnicalBody) {
     const exportRaw = remoteRawValue(payload, "active_export_limit_raw");
     const importRaw = remoteRawValue(payload, "active_import_limit_raw");
@@ -2080,7 +2105,14 @@ function renderExperiment(payload, manual, session) {
   e.experimentPolicy.dataset.policy = policy;
   e.experimentPolicy.title = `${policyInfo.label || policy}: ${policyInfo.purpose || ""}`;
   sameText(e.policySummary,
-    `${policyInfo.label || policy}: ${policyInfo.limits_summary || ""}`);
+    `${policyInfo.label || policy} · ${strictPolicy
+      ? "strict acceptance · additional import ≤ 0.25 Wh"
+      : "observational margins · not blocking"}`);
+  sameText(e.policyDetails,
+    [policyInfo.purpose, policyInfo.description, policyInfo.limits_summary]
+      .filter(Boolean).join(" "));
+  sameText(e.baselineRecapture, session
+    ? "Recapture research baseline" : "Capture research baseline");
   e.experimentPolicy.dataset.tone = strictPolicy ? "strict" : "characterization";
   sameText(e.criteriaConfigSummary, strictPolicy
     ? "Criteria margins & research baseline limits"
@@ -2089,17 +2121,15 @@ function renderExperiment(payload, manual, session) {
     if (value === null || value === undefined) return "—";
     return unit === "Wh" ? formatWh(value) : formatNumber(value, unit);
   };
-  const setSummary = (key, valueText, metaText, tone = "neutral") => {
+  const setSummary = (key, valueText, metaText, tone = "neutral", signValue = null) => {
     const cell = e.summaryCells?.[key];
     if (!cell) return;
     sameText(cell.value, valueText);
     sameText(cell.meta, metaText);
     cell.cell.dataset.tone = tone;
-  };
-  const finiteNumber = value => {
-    if (value === null || value === undefined || value === "") return null;
-    const number = Number(value);
-    return Number.isFinite(number) ? number : null;
+    if (signValue === null || signValue === undefined) delete cell.cell.dataset.sign;
+    else cell.cell.dataset.sign = signValue > 0 ? "positive"
+      : signValue < 0 ? "negative" : "zero";
   };
 
   for (const [key] of CRITERIA_SPECS) {
@@ -2125,11 +2155,26 @@ function renderExperiment(payload, manual, session) {
       "required for every Apply.");
 
   // Live summary values that are useful even before a session starts.
-  const livePcc = finiteNumber(liveValues.pcc_total_w);
-  setSummary("now", livePcc === null ? "—" : formatSigned(livePcc, "W"),
-    livePcc === null ? "no sample"
-      : `${livePcc >= 0 ? "import" : "export"} ${formatNumber(Math.abs(livePcc), "W")}`,
-    livePcc === null ? "neutral" : (livePcc >= 0 ? "import" : "export"));
+  // Show the original signed SOFAR PCC value exactly as the instrument does.
+  // Direction is unvalidated; the normalized backend value is only shown in
+  // the explicitly labelled criteria area.
+  const pccTelemetry = pccSignedTelemetry(manual);
+  const livePccRaw = pccTelemetry.raw;
+  const livePccNormalized = pccTelemetry.normalized ??
+    finiteNumber(liveValues.pcc_total_w);
+  setSummary("now",
+    livePccRaw === null ? "—" : formatSigned(livePccRaw, "W"),
+    livePccRaw === null
+      ? (livePccNormalized === null ? "no sample" : "SOFAR sign unavailable")
+      : "SOFAR instrument sign · unvalidated",
+    "neutral", livePccRaw);
+  if (e.summaryCells?.now?.cell) {
+    e.summaryCells.now.cell.title =
+      "Original signed SOFAR PCC active power, matching the Grid (PCC) instrument. " +
+      "Physical import/export direction has not been validated locally. " +
+      `Backend normalized criteria value (+ import / − export): ` +
+      `${livePccNormalized === null ? "—" : formatSigned(livePccNormalized, "W")}.`;
+  }
   const batteryPower = finiteNumber(liveValues.battery_power_w);
   const batteryBaseline = baselineForField("battery1_power");
   const batteryDelta = batteryPower === null || batteryBaseline.baseline === null
@@ -2138,22 +2183,23 @@ function renderExperiment(payload, manual, session) {
   setSummary("battery",
     batteryPower === null ? "—" : formatSigned(batteryPower, "W"),
     batteryPower === null ? "no sample"
-      : `${batteryPower >= 0 ? "charging" : "discharging"} · Δ ` +
+      : `${batteryPower > 0 ? "charging" : batteryPower < 0 ? "discharging" : "idle"} · Δ ` +
         `${batteryDelta === null ? "—" : formatSigned(batteryDelta, "W")}`,
-    batteryPower === null ? "neutral" : (batteryPower >= 0 ? "charge" : "discharge"));
+    "neutral", batteryPower);
   const pvPower = finiteNumber(liveValues.pv_power_w);
   setSummary("pv", pvPower === null ? "—" : formatNumber(pvPower, "W"),
-    pvPower === null ? "no sample" : "PV input total", "neutral");
+    pvPower === null ? "no sample" : "PV input total", "neutral", pvPower);
   const loadPower = finiteNumber(liveValues.load_active_power_total_w);
   setSummary("load", loadPower === null ? "—" : formatSigned(loadPower, "W"),
-    loadPower === null ? "no sample" : "signed AC load", "neutral");
+    loadPower === null ? "no sample" : "signed AC load", "neutral", loadPower);
 
   const flowParts = [];
-  if (livePcc !== null) {
-    flowParts.push(`PCC instantaneous: signed ${formatNumber(livePcc, "W")} ` +
-      `(${livePcc >= 0 ? "grid import" : "grid export"} ${formatNumber(Math.abs(livePcc), "W")})`);
+  if (livePccNormalized !== null) {
+    flowParts.push("Normalized grid criteria input (+ import / − export; backend inverts " +
+      "SOFAR PCC telemetry, physical direction unvalidated): " +
+      formatSigned(livePccNormalized, "W"));
   } else {
-    flowParts.push("PCC instantaneous: —");
+    flowParts.push("Normalized grid criteria input: —");
   }
   if (evaluation) {
     const rollingPhases = Array.isArray(current.rolling_phase_w) ? current.rolling_phase_w : [];
@@ -2181,9 +2227,9 @@ function renderExperiment(payload, manual, session) {
   setSummary("rolling",
     rolling === null || rolling === undefined ? "—" : formatNumber(rolling, "W"),
     rolling === null || rolling === undefined
-      ? (observationActive ? "needs 3 samples"
-        : (session ? "not started" : "no session"))
-      : `mean · phases ${rollingPhases.map((value, index) =>
+      ? (observationActive ? "normalized · needs 3 samples"
+        : (session ? "normalized · not started" : "normalized · no session"))
+      : `normalized mean · phases ${rollingPhases.map((value, index) =>
         `L${index + 1} ${formatNumber(value, "W")}`).join(" / ")}`,
     "neutral");
 
@@ -2196,8 +2242,8 @@ function renderExperiment(payload, manual, session) {
   setSummary("additional",
     hasAdditional ? formatWh(additional) : "—",
     hasAdditional
-      ? `vs baseline · gross ${formatWh(windowEnergy.gross_import_wh)}`
-      : (session ? "vs baseline · waiting" : "no session"),
+      ? "normalized import+ vs baseline"
+      : (session ? "normalized · waiting" : "no session"),
     energyBreach ? "warning" : "neutral");
 
   if (!session) {
@@ -2212,7 +2258,7 @@ function renderExperiment(payload, manual, session) {
       {className: "control-note control-note-compact"},
       "Grid-import criteria are evaluated only after a verified physical change in an active session."));
     sameText(e.criteriaDetailsSummary,
-      `Full criteria table (${strictPolicy ? "strict acceptance" : "observational reference"}) · ` +
+      `Criteria, policy & energy details (${strictPolicy ? "strict acceptance" : "observational reference"}) · ` +
       "inactive until a session is active");
     e.criteriaDetails.open = false;
     e.criteriaDetails.dataset.breach = "false";
@@ -2383,7 +2429,7 @@ function renderExperiment(payload, manual, session) {
   const baselinePhases = evaluation?.baseline_phase_import_w ??
     envelope.baseline_phase_import_w ?? [];
   sameText(e.criteriaCurrent,
-    `Baseline total ${formatNumber(baselineTotal, "W")} · phases ` +
+    `Normalized import+ criteria · baseline total ${formatNumber(baselineTotal, "W")} · phases ` +
     `${baselinePhases.map((value, index) =>
       `L${index + 1} ${formatNumber(value, "W")}`).join(" / ")} · ` +
     `phase ${observation.phase || "baseline"} (workflow ${workflowPhase})`);
@@ -2412,10 +2458,9 @@ function renderExperiment(payload, manual, session) {
           : historical ? "within limits · historical violation"
             : "within limits";
   sameText(e.criteriaDetailsSummary,
-    `Full criteria table (${rows.length}) · ${shortDetailsStatus}`);
+    `Criteria, policy & energy details (${rows.length}) · ${shortDetailsStatus}`);
   e.criteriaDetails.dataset.breach = String(breachNow);
   e.criteriaDetails.dataset.policy = policy;
-  if (breachNow && state.lastBreach !== true) e.criteriaDetails.open = true;
   state.lastBreach = breachNow;
 
   if (!evaluation || !rows.length) {

@@ -216,10 +216,12 @@ function renderComparison() {
     ? (obsSamples[obsSamples.length - 1].t - obsSamples[0].t) / 1000 : 0;
   e.status.textContent = baseline
     ? `Baseline ${formatTime(baseline.window_ended_at || baseline.captured_at)} · ` +
-      `${formatNum(baseline.window_seconds, "s")} / ${baseline.sample_count} samples · ` +
+      `instrument comparison · ${formatNum(baseline.window_seconds, "s")} / ${baseline.sample_count} samples · ` +
       `observation ${formatNum(obsSeconds, "s")} / ${obsSamples.length} samples`
-    : "Baseline not captured — observe a stable interval, then Capture baseline.";
-  e.capture.textContent = baseline ? "Recapture baseline" : "Capture baseline";
+    : "Baseline not captured (instrument comparison) — observe a stable interval, then capture.";
+  e.capture.textContent = baseline ? "Recapture instrument baseline" : "Capture instrument baseline";
+  e.capture.title = "Capture a timestamped display-comparison baseline from the current instrument measurements; separate from the server-side experimental research baseline";
+  e.clear.textContent = "Clear instrument baseline";
   e.clear.disabled = !baseline;
   e.body.replaceChildren();
   if (!baseline) {

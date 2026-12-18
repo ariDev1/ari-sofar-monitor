@@ -442,6 +442,12 @@ def test_integrated_control_passive_schedule_breach_and_restore_simulated(tmp_pa
                     timeout=25000)
                 assert service["fake_client"].writes == [(0x1110, [3])]
                 assert page.locator("#control-schedule-body").is_visible()
+                # Passive controls stay compact enough to keep live AC/PCC
+                # measurements readable in the same 1024×1024 viewport.
+                assert page.locator("#ac-keys").evaluate(
+                    "e => e.getBoundingClientRect().bottom") <= 1024
+                assert page.locator("td[data-channel=pcc_active_power_l1]").evaluate(
+                    "e => e.getBoundingClientRect().bottom") <= 1024
                 page.wait_for_function("""() => !document.getElementById(
                     'control-bup-apply').disabled""", timeout=10000)
                 for short, value in (("gdes", "150"), ("blo", "100"), ("bup", "250")):
@@ -917,6 +923,13 @@ def test_browser_disconnect_and_expired_grant_restore_finish_workflow(tmp_path):
             try:
                 _open_control_workspace(page, service)
                 assert "differs" in page.locator("#control-restoration-state").inner_text()
+                assert page.locator("#control-restoration-state").get_attribute(
+                    "data-actionable") == "true"
+                assert page.locator("#control-status-badge").inner_text().strip().lower() == \
+                    "restore required"
+                assert page.locator("#control-status-badge").get_attribute(
+                    "data-state") == "warning"
+                assert page.locator("#control-restore-finish").is_visible()
                 page.locator("#control-restore-finish").click()
                 page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
                 modal_text = page.locator("#control-authorization-card").inner_text().lower()
@@ -940,6 +953,101 @@ def test_browser_disconnect_and_expired_grant_restore_finish_workflow(tmp_path):
                 state = page.evaluate("""async () => await (await fetch(
                     '/api/v1/ems/devices/inverter_home/control')).json()""")
                 assert state["session"] is None
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_integrated_control_pcc_sign_matches_instrument_and_details_stay_expandable(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        # Store the original signed SOFAR PCC telemetry (negative here), which
+        # the backend normalizer converts to +130 W import-positive internally.
+        with sqlite3.connect(service["production"]) as db:
+            cycle_id = db.execute(
+                "SELECT cycle_id FROM cycles WHERE device_id=? ORDER BY completed_at DESC LIMIT 1",
+                (service["home"].id,)).fetchone()[0]
+            for name, value in (
+                ("pcc_active_power_total", -130.0),
+                ("pcc_active_power_l1", -40.0),
+                ("pcc_active_power_l2", -40.0),
+                ("pcc_active_power_l3", -50.0),
+            ):
+                db.execute(
+                    "UPDATE measurements SET value=? WHERE device_id=? AND cycle_id=? AND name=?",
+                    (value, service["home"].id, cycle_id, name))
+            db.commit()
+        _refresh_control_evidence_timestamps(service["production"], service["home"].id)
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.wait_for_function("""() => document.querySelector(
+                    '#ac-keys [data-channel=pcc_active_power_total] strong')
+                    ?.textContent?.includes('-130')""", timeout=10000)
+                page.wait_for_function("""() => document.getElementById(
+                    'control-summary-now')?.textContent?.includes('-130')""", timeout=10000)
+                instrument_value = page.locator(
+                    "#ac-keys [data-channel=pcc_active_power_total] strong")
+                assert "-130" in instrument_value.inner_text()
+                now_text = page.locator("#control-summary-now").inner_text()
+                assert "-130" in now_text and "+130" not in now_text
+                now_cell = page.locator("#control-summary-now").locator("xpath=..")
+                assert now_cell.get_attribute("data-sign") == "negative"
+                assert "SOFAR" in now_cell.inner_text() and "unvalidated" in now_cell.inner_text()
+                assert "import" not in now_cell.inner_text().lower() and \
+                    "export" not in now_cell.inner_text().lower()
+                title = now_cell.get_attribute("title") or ""
+                assert "+130 W" in title and "not been validated" in title
+                assert instrument_value.evaluate(
+                    "e => getComputedStyle(e).color") == page.locator(
+                    "#control-summary-now").evaluate("e => getComputedStyle(e).color")
+                # Concise observation labels, and restore is not prominent before a session.
+                summary_text = page.locator("#control-summary-grid").inner_text().lower()
+                for label in ("grid now", "battery charging", "additional import",
+                              "pv production", "signed load", "duration", "criteria"):
+                    assert label in summary_text
+                assert page.locator("#control-restore-finish").is_hidden()
+                assert page.locator("#control-message").inner_text() == ""
+                # Baseline controls are compact and have distinct purposes.
+                assert "instrument baseline" in page.locator(
+                    ".baseline-toolbar-label").inner_text().lower()
+                assert "instrument baseline" in page.locator(
+                    "#baseline-capture").inner_text().lower()
+                assert "research baseline" in page.locator(
+                    "#control-baseline-recapture").inner_text().lower()
+                baseline_style = page.evaluate("""() => {
+                  const strip = document.querySelector('#baseline-strip');
+                  const button = document.querySelector('#baseline-capture');
+                  return {height: strip.getBoundingClientRect().height,
+                          buttonHeight: button.getBoundingClientRect().height,
+                          fontSize: parseFloat(getComputedStyle(button).fontSize)};
+                }""")
+                assert baseline_style["height"] < 80
+                assert baseline_style["buttonHeight"] <= 26
+                assert baseline_style["fontSize"] <= 11
+                # Lengthy policy/energy prose is behind the existing expandable details.
+                assert not page.locator("#control-criteria-details").evaluate("e => e.open")
+                assert page.locator("#control-policy-details").is_hidden()
+                assert page.locator("#control-flow-energy").is_hidden()
+                page.locator("#control-criteria-details > summary").click()
+                flow = page.locator("#control-flow-energy").inner_text()
+                assert "Normalized grid criteria input" in flow
+                assert "+130 W" in flow and "direction unvalidated" in flow
+                policy_detail = page.locator("#control-policy-details").inner_text().lower()
+                assert "criteria" in policy_detail and (
+                    "experimental" in policy_detail or "observational" in policy_detail)
                 assert not errors, errors
             finally:
                 page.close()

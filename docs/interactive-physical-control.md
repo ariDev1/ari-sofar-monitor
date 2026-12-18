@@ -866,3 +866,62 @@ window archives recorded violation entries in session
 `research_violation_history` (and audit evidence) rather than silently erasing
 them. No physical write path, gateway scope, acquisition owner or restoration
 contract was changed by the policy/interface work.
+
+## 21. Operator layout, PCC sign presentation and baseline clarity (2026-12-18)
+
+The original measurement instrument proportions remain authoritative:
+`base.css`, `layout.css`, `measurements.css` and `science.css` measurement
+presentation were not changed. This pass is confined to the integrated
+Inverter Control panel (`inverter-control.js`, `control.css`) and the
+instrument baseline toolbar labels/presentation.
+
+* **Compact control groups.** Passive scheduling uses one aligned row per
+  Gdes/Blo/Bup field (label and command semantics, actual/proposed/verified
+  values, slider, numeric input, unit); requested and verified values remain
+  visually distinct. The reactive block keeps its 0.1 % step buttons, numeric
+  input, fine slider, explicit Apply, three distinct proposed/verified/measured
+  KPIs and commissioned/prepared separation. Operating mode, scheduling,
+  reactive regulation and experiment observation are arranged without excessive
+  nested cards; lengthy policy, raw energy, criteria formulas and historical
+  violation detail remain behind the existing expandable section. Current
+  violations and critical warnings stay prominent without auto-expanding the
+  large detail table. Restore & finish is shown during an active session.
+* **Consistent signed PCC presentation.** The instrument continues to display
+  original signed SOFAR PCC telemetry. The control panel's Grid now summary now
+  displays that same stored signed value from
+  `manual_research.live.normalized[...].raw_value` instead of the inverted
+  normalized value, and uses the instrument's arithmetic-sign colour class.
+  Backend normalization, criteria inputs, energy integration and reported
+  measurement values are unchanged. Normalized import/export criteria
+  calculations (rolling mean, additional import, criteria details) are
+  explicitly labelled as normalized backend values, and physical import/export
+  direction is still marked unvalidated. Gdes command semantics remain labelled
+  separately as command input semantics (`+ import / − export`).
+* **Simplified experiment observation.** The summary presents Grid now
+  (original SOFAR sign, unvalidated), Battery charging (signed battery power and
+  charge/discharge state), Additional import (normalized vs baseline),
+  PV production, Signed LOAD, Duration, Criterion status and normalized rolling
+  mean. Policy/energy/criteria prose is behind the existing expandable details
+  section; detailed rows are unchanged.
+* **Distinct baselines.** The toolbar above the AC instrument remains the
+  display-only **Instrument baseline** (timestamped comparison; restored compact
+  button/typography styling and horizontal comparison strip). The server-side
+  **Research baseline** used by experimental criteria remains a separate
+  explicit **Capture/Recapture research baseline** action in Experiment
+  observation. Neither baseline is merged, silently recaptured or calculated
+  differently, and experimental evidence is unaffected by clearing the
+  instrument comparison.
+* **Consolidated status.** Session, authorization, readiness, command
+  permission and restoration remain compact inline states; repetitive default
+  instruction text is no longer permanently shown, routine states stay neutral
+  and actionable/critical restoration and criterion warnings retain warning/
+  danger emphasis. Readiness wording is concise while technical details remain
+  in tooltips/Diagnostics.
+
+Synthetic browser coverage adds the PCC raw-vs-normalized sign and colour
+equality check, normalized calculation labelling, expandable detail checks,
+instrument/research baseline distinction and compact styling, Passive-mode
+measurement visibility at 1024×1024, and restoration-required warning state.
+Verification uses synthetic/offline fixtures at 1024×1024, 1280×800 and
+1920×1080 in Dark, Light and Instrument themes; no physical writes are
+performed.
