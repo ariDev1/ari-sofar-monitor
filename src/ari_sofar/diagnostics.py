@@ -1441,9 +1441,14 @@ class DiagnosticsJob:
                     "plan": plan.name, "block": block.name}
                 self._advance(store, plan, now, "partial")
                 return None
-            definition = self.definitions[block.definition_ids[0]]
-            result = diagnostic_read(device, transport, definition, store,
-                                     self.snapshot_id)
+            if block.kind == "tou_timed_peak":
+                result = diagnostic_block_read(
+                    device, transport, store, self.snapshot_id, block,
+                    self.definitions)
+            else:
+                definition = self.definitions[block.definition_ids[0]]
+                result = diagnostic_read(device, transport, definition, store,
+                                         self.snapshot_id)
         else:
             runs = supported_block_runs(block, mask_words)
             full = runs == ((block.address, block.count),)

@@ -953,6 +953,11 @@ def test_candidate11_tou_timed_peak_read_only_plan_mask_gating_and_candidates(tm
                         'timed_tou_rule_block','peak_shaving_thresholds')"""):
             values[row[0]] = (json.loads(row[1]), json.loads(row[2]))
         assert values["timed_control_enable"][0] == [0]
+        assert values["timed_control_enable"][1][
+            "candidate_decoding"]["fields"][0]["candidate"] == "disabled"
+        assert values["tou_timed_selector"][1][
+            "candidate_decoding"]["fields"][0]["candidate"] == (
+                "selector/raw index 0")
         timed = {
             field["address_hex"]: field
             for field in values["timed_tou_rule_block"][1][
