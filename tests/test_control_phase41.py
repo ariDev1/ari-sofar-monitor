@@ -903,8 +903,7 @@ def test_candidate11_tou_timed_peak_read_only_plan_mask_gating_and_candidates(tm
                    for block in plan.blocks)
     all_plans = DiagnosticsJob(c11).plans
     names = [item.name for item in all_plans]
-    assert names.index("remote_on_off") < names.index("tou_timed_peak") \
-        < names.index("passive_configuration")
+    assert names[0] == "tou_timed_peak"
     assert [item.name for item in all_plans if item.name != "tou_timed_peak"] == [
         item.name for item in DiagnosticsJob(c10).plans]
     assert "tou_timed_selector" in CONTROL_HISTORY_FIELDS[
