@@ -90,7 +90,7 @@ def test_interface_internal_panel_compact_header_and_human_state(workspace_servi
         open_viewer(page, workspace_service)
         header = page.locator(".internal-top")
         assert page.locator(".internal-top h2").inner_text() == "Internal measurements"
-        assert header.evaluate("e => e.getBoundingClientRect().height") <= 52
+        assert header.evaluate("e => e.getBoundingClientRect().height") <= 32
         assert page.locator("#internal-freshness").count() == 0
         # History/evidence controls live inside the expanded panel.
         for selector in ('[data-internal-history="BUS"]',
@@ -99,7 +99,7 @@ def test_interface_internal_panel_compact_header_and_human_state(workspace_servi
             assert page.locator(selector).is_visible()
         toggle(page, "internal")
         assert page.locator(".internal-top").evaluate(
-            "e => e.getBoundingClientRect().height") <= 52
+            "e => e.getBoundingClientRect().height") <= 32
         for selector in ('[data-internal-history="BUS"]',
                          '[data-internal-history="STATE"]',
                          '[data-open-device]',

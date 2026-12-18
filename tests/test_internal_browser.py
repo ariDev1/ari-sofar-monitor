@@ -316,7 +316,7 @@ def test_browser_internal_panel_compact_header_and_human_state(internal_service)
         page.wait_for_timeout(500)
         assert page.locator(".internal-top h2").inner_text() == "Internal measurements"
         assert page.locator(".internal-top").evaluate(
-            "e => e.getBoundingClientRect().height") <= 52
+            "e => e.getBoundingClientRect().height") <= 32
         assert page.locator("#internal-freshness").count() == 0
         assert "Grid-connected" in page.locator(
             "#internal-state-interpretation").inner_text()
@@ -326,7 +326,7 @@ def test_browser_internal_panel_compact_header_and_human_state(internal_service)
         page.locator('[data-workspace-toggle="internal"]').click()
         page.wait_for_timeout(250)
         assert page.locator(".internal-top").evaluate(
-            "e => e.getBoundingClientRect().height") <= 52
+            "e => e.getBoundingClientRect().height") <= 32
         for selector in (".internal-grid", '[data-internal-history="BUS"]',
                          '[data-internal-history="STATE"]', '[data-open-device]',
                          ".internal-technical"):

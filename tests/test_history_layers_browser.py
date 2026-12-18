@@ -591,7 +591,7 @@ def test_history_browser_controls_are_compact_at_operator_viewport(history_servi
             pageOverflow: document.documentElement.scrollWidth >
               document.documentElement.clientWidth + 1};
         }""")
-        assert metrics["controls"] <= 170, metrics
+        assert metrics["controls"] <= 92, metrics
         assert metrics["chart"] >= 260, metrics
         assert not metrics["panelOverflow"] and not metrics["pageOverflow"], metrics
         for width, height in ((1366, 900), (1024, 900), (768, 1024)):

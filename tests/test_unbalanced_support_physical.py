@@ -3095,6 +3095,198 @@ def test_research_criteria_rows_track_quantitative_current_and_historical_violat
     assert hist_rows["grid_import_total_threshold"]["cleared_at"] == iso(95)
 
 
+def test_experimental_policy_binding_authorization_and_characterization_observation(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    manager = app[RUNTIME].interactive_control
+    auth_path = tmp_path / "policy-authorization.json"
+    template_path = tmp_path / "physical-authorization-template.json"
+    template_path.write_text(json.dumps({
+        "gateway_channel": "inverter_1",
+        "gateway_address": "127.0.0.1",
+        "gateway_port": 18080,
+        "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+        "command_token_file": str(tmp_path / "command.token"),
+    }))
+    template_path.chmod(0o600)
+    manager.physical_authorization_path = auth_path
+    manager.physical_authorization_template_path = template_path
+    manager.physical_client_factory = lambda auth: FakeSchedulePhysicalClient()
+    manager.physical_post_write_wait_s = 0.0
+    runtime = app[RUNTIME]
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            setup = state["manual_research"]["authorization_setup"]
+            policies = {item["id"]: item for item in setup["experimental_policies"]}
+            assert setup["default_experimental_policy"] == (
+                "battery_charging_no_additional_grid_import")
+            assert set(policies) == {
+                "battery_charging_no_additional_grid_import",
+                "inverter_characterization"}
+            assert policies[
+                "battery_charging_no_additional_grid_import"
+            ]["strict_grid_import_acceptance"] is True
+            assert policies[
+                "battery_charging_no_additional_grid_import"
+            ]["blocks_increases_on_breach"] is True
+            assert policies[
+                "inverter_characterization"
+            ]["strict_grid_import_acceptance"] is False
+            assert policies[
+                "inverter_characterization"
+            ]["blocks_increases_on_breach"] is False
+            assert "observational" in policies[
+                "inverter_characterization"]["limits_summary"].lower()
+
+            # Authorization binds the selected explicit policy and envelope.
+            created = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={"operator": "owner-on-site",
+                      "experiment_id": "characterization-policy",
+                      "experimental_policy": "inverter_characterization",
+                      "max_commands": 8,
+                      "max_session_duration_s": 600,
+                      "validity_s": 300,
+                      "operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert created["request_status"] == "success", created
+            assert created["authorization"]["experimental_policy"] == (
+                "inverter_characterization")
+            assert json.loads(auth_path.read_text())[
+                "experimental_policy"] == "inverter_characterization"
+
+            # A session cannot silently select a different policy than the grant.
+            mismatch = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "owner-on-site",
+                      "experiment_id": "characterization-policy",
+                      "experimental_policy":
+                          "battery_charging_no_additional_grid_import"})).json()
+            assert mismatch["request_status"] == "failure"
+            assert mismatch["error_category"] == "experimental_policy_mismatch"
+            assert home.id not in manager._sessions
+
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "owner-on-site",
+                      "experiment_id": "characterization-policy",
+                      "experimental_policy": "inverter_characterization"})).json()
+            assert started["request_status"] == "success", started
+            assert started["session"]["experimental_policy"] == (
+                "inverter_characterization")
+            session = manager._sessions[home.id]
+            assert session["experimental_policy"] == "inverter_characterization"
+            manual = (await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json())["manual_research"]
+            assert manual["experimental_policy"] == "inverter_characterization"
+            criteria = manual["grid_import_criteria"]
+            assert criteria["policy"] == "inverter_characterization"
+            assert criteria["strict_grid_import_acceptance"] is False
+            assert criteria["evaluation"]["criteria_enforced"] is False
+            assert criteria["evaluation"]["breach"] is False
+
+            # Policy is fixed by the session authorization; no silent switch.
+            switched = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/research-envelope",
+                json={"experimental_policy":
+                          "battery_charging_no_additional_grid_import"})).json()
+            assert switched["request_status"] == "failure"
+            assert switched["error_category"] == "experimental_policy_fixed"
+            assert session["experimental_policy"] == "inverter_characterization"
+
+            # Active observation with high grid import remains recorded and
+            # informational under characterization, not an abort/blocking breach.
+            with manager._lock:
+                session["current_verified"]["energy_storage_mode"] = 3
+                when = datetime.now(timezone.utc)
+                session["research_window_samples"] = [{
+                    "at": (when + timedelta(seconds=index)).isoformat(),
+                    "cycle_id": f"char-{index}",
+                    "values": {"pcc_total_w": 500.0,
+                               "pcc_l1_active_power_w": 200.0,
+                               "pcc_l2_active_power_w": 200.0,
+                               "pcc_l3_active_power_w": 100.0},
+                } for index in range(3)]
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            evaluation = state["manual_research"]["grid_import_criteria"]["evaluation"]
+            assert evaluation["observation"]["active"] is True
+            assert evaluation["breach"] is False
+            assert evaluation["breaches"] == []
+            assert evaluation["observed_above_reference"]
+            rolling = {row["code"]: row for row in evaluation["criteria_rows"]}[
+                "grid_import_total_rolling3"]
+            assert rolling["observed_above_reference"] is True
+            assert rolling["current_violation"] is False
+            assert rolling["violation_state"] == "informational_above_reference"
+            assert "not blocking" in rolling["status"]
+            # Energy and all flow measurements are still present.
+            assert evaluation["current"]["window_gross_import_wh"] > 0
+            assert evaluation["current"]["additional_import_wh"] > 0
+
+            # The same observation under the strict battery-charging policy is
+            # a real baseline-relative acceptance breach (existing tests cover
+            # detailed thresholds; verify policy separation on identical data).
+            from copy import deepcopy
+            from ari_sofar.control.interactive import (
+                _evaluate_research_grid_import, _research_values_from_live,
+            )
+            strict_session = deepcopy(session)
+            strict_session["experimental_policy"] = (
+                "battery_charging_no_additional_grid_import")
+            strict_session["research_envelope"]["policy"] = (
+                "battery_charging_no_additional_grid_import")
+            live = {"timestamp": datetime.now(timezone.utc).isoformat()}
+            values = _research_values_from_live(live)
+            values.update({"pcc_total_w": 500.0,
+                           "pcc_l1_active_power_w": 200.0,
+                           "pcc_l2_active_power_w": 200.0,
+                           "pcc_l3_active_power_w": 100.0})
+            strict_eval = _evaluate_research_grid_import(
+                strict_session, live, values)
+            assert strict_eval["breach"] is True
+            assert strict_eval["policy"] == (
+                "battery_charging_no_additional_grid_import")
+            assert strict_eval["breaches"]
+
+            # Updating criteria preserves previously recorded violations in
+            # immutable session history rather than silently erasing them.
+            with manager._lock:
+                first_at = (datetime.now(timezone.utc) -
+                            timedelta(seconds=30)).isoformat()
+                session["research_breach_tracking"] = {
+                    "grid_import_total_threshold": {
+                        "first_exceeded_at": first_at,
+                        "last_exceeded_at": first_at,
+                        "currently_exceeded": True,
+                    }}
+            updated = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/research-envelope",
+                json={"total_margin_w": 65})).json()
+            assert updated["request_status"] == "success", updated
+            history = session.get("research_violation_history") or []
+            assert any(item["code"] == "grid_import_total_threshold" and
+                       item["first_exceeded_at"] == first_at
+                       for item in history)
+            public_state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert public_state["manual_research"]["experimental_policy"] == (
+                "inverter_characterization")
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_apply_timing_breakdown_records_preflight_waits_review_write_readback_refresh(tmp_path):
     app, home, lab, production = _make_physical_service(tmp_path)
     _seed_zero_schedule(production, home.id)

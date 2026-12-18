@@ -576,7 +576,7 @@ def test_integrated_control_reactive_q_prepared_rows_and_restore(tmp_path):
         service["stop"]()
 
 
-def test_integrated_control_readability_fine_adjustment_and_dialog(tmp_path):
+def test_integrated_control_original_proportions_policy_and_fine_adjustment(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_control_service(tmp_path, with_template=True)
     try:
@@ -590,31 +590,8 @@ def test_integrated_control_readability_fine_adjustment_and_dialog(tmp_path):
                     if message.type == "error" else None)
             try:
                 _open_control_workspace(page, service)
-                # All visible operator text is at least 12 px; key hierarchy uses
-                # readable measurement/setpoint/heading scales.
-                tiny = page.evaluate("""() => {
-                  const out = [];
-                  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-                  let node; const seen = new Set();
-                  while ((node = walker.nextNode())) {
-                    const text = (node.textContent || '').trim();
-                    if (!text) continue;
-                    const el = node.parentElement;
-                    if (!el || seen.has(el)) continue;
-                    const style = getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden') continue;
-                    const rect = el.getBoundingClientRect();
-                    if (rect.width <= 0 || rect.height <= 0) continue;
-                    if (style.position === 'absolute' && el.offsetWidth <= 1 &&
-                        el.offsetHeight <= 1) continue;
-                    seen.add(el);
-                    if (parseFloat(style.fontSize) < 12)
-                      out.push({tag: el.tagName, id: el.id, text: text.slice(0, 40),
-                                size: style.fontSize});
-                  }
-                  return out;
-                }""")
-                assert tiny == [], tiny
+                # Original measurement instrument proportions are restored
+                # exactly to the established instrument scale.
                 sizes = page.evaluate("""() => {
                   const pick = selector => {
                     const el = document.querySelector(selector);
@@ -622,9 +599,16 @@ def test_integrated_control_readability_fine_adjustment_and_dialog(tmp_path):
                     const st = getComputedStyle(el);
                     const r = el.getBoundingClientRect();
                     return {size: parseFloat(st.fontSize), height: r.height,
-                            width: r.width};
+                            width: r.width, y: r.y, bottom: r.bottom};
                   };
                   return {
+                    primaryValue: pick('.ac-table td strong'),
+                    label: pick('.ac-table tbody th'),
+                    matrixHeading: pick('.ac-matrix h2'),
+                    panelHeading: pick('.panel-header h2'),
+                    keyValue: pick('.ac-key strong'),
+                    keyLabel: pick('.ac-key .label'),
+                    historyPlot: pick('#history-plot'),
                     mode: pick('#control-mode-actual'),
                     setpoint: pick('#control-remote-value'),
                     setpointButton: pick('#control-remote-apply'),
@@ -632,28 +616,70 @@ def test_integrated_control_readability_fine_adjustment_and_dialog(tmp_path):
                     kpi: pick('#control-remote-verified .control-kpi-number'),
                     summary: pick('#control-summary-now'),
                     state: pick('#control-authorization-state'),
-                    primaryValue: pick('.ac-table td strong'),
-                    matrixHeading: pick('.ac-matrix h2'),
-                    panelHeading: pick('.control-panel-head strong'),
+                    controlHeading: pick('.control-card h4'),
+                    panel: pick('#inverter-control-panel'),
+                    acKeys: pick('#ac-keys'),
                   };
                 }""")
-                assert sizes["mode"]["size"] >= 20
-                assert sizes["setpoint"]["size"] >= 20
-                assert sizes["setpointButton"]["size"] >= 14
-                assert sizes["setpointButton"]["height"] >= 36
-                assert sizes["stepButton"]["size"] >= 14
-                assert sizes["stepButton"]["height"] >= 40
-                assert sizes["kpi"]["size"] >= 20
-                assert sizes["summary"]["size"] >= 20
-                assert sizes["state"]["size"] >= 14
-                assert sizes["primaryValue"]["size"] >= 20
-                assert sizes["matrixHeading"]["size"] >= 16
-                assert sizes["panelHeading"]["size"] >= 16
+                assert abs(sizes["primaryValue"]["size"] - 13.12) < 0.05
+                assert abs(sizes["label"]["size"] - 9.28) < 0.05
+                assert abs(sizes["matrixHeading"]["size"] - 13.12) < 0.05
+                assert abs(sizes["panelHeading"]["size"] - 13.12) < 0.05
+                assert abs(sizes["keyValue"]["size"] - 14.72) < 0.05
+                assert abs(sizes["keyLabel"]["size"] - 8.64) < 0.05
+                assert sizes["historyPlot"]["height"] >= 300
+                row_heights = page.locator("[data-workspace-panel] > .panel-header").evaluate_all(
+                    "els => els.map(e => Math.round(e.getBoundingClientRect().height))")
+                assert all(abs(item - 29) <= 1 for item in row_heights), row_heights
+                # The control panel is visibly integrated into the compact
+                # instrument, uses one consolidated status strip and keeps the
+                # live keys and measurements immediately visible at 1024x1024.
+                assert sizes["panel"]["height"] < 560
+                assert sizes["acKeys"]["bottom"] <= 1024
+                assert page.locator(".control-state-strip").count() == 1
+                assert page.locator(".control-state-cell").count() == 0
+                assert page.locator(".control-state-item").count() == 5
+                for state_id in ("control-authorization-state", "control-session-state",
+                                 "control-readiness-state", "control-command-state",
+                                 "control-restoration-state"):
+                    assert page.locator(f"#{state_id}").inner_text().strip()
+                # Control typography stays natural to the original instrument:
+                # numerical targets are near the 13 px measurement scale rather
+                # than oversized dashboard figures.
+                assert 12 <= sizes["setpoint"]["size"] <= 18
+                assert 12 <= sizes["kpi"]["size"] <= 18
+                assert 10 <= sizes["summary"]["size"] <= 16
+                assert 11 <= sizes["mode"]["size"] <= 16
+                assert sizes["controlHeading"]["size"] <= 13
+                assert 26 <= sizes["stepButton"]["height"] <= 38
+                assert sizes["setpointButton"]["height"] <= 36
+                assert page.locator("#control-state-strip").is_visible()
 
-                # Authorization dialog keeps all consent controls readable and
-                # comfortably sized at the operator viewport.
+                # The active experimental policy and its limits are visible before
+                # authorization; the strict and characterization policies are
+                # explicitly selectable without expanding physical command ranges.
+                assert "No additional grid consumption" in page.locator(
+                    "#control-experiment-policy").inner_text()
+                assert "0.25 Wh" in page.locator("#control-policy-summary").inner_text()
                 page.locator("#control-authorize-open").click()
                 page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                assert page.locator("#control-policy-select").input_value() == (
+                    "battery_charging_no_additional_grid_import")
+                strict_limits = page.locator("#control-policy-limits").inner_text()
+                assert "instantaneous total grid import <= baseline + 60 W" in strict_limits
+                assert "additional imported energy <= 0.25 Wh" in strict_limits
+                page.locator("#control-policy-select").select_option(
+                    "inverter_characterization")
+                page.wait_for_timeout(150)
+                assert "observational only and never block changes" in page.locator(
+                    "#control-policy-description").inner_text()
+                assert "no baseline-relative acceptance abort or change block" in                     page.locator("#control-policy-limits").inner_text().lower()
+                assert "inverter characterization" in page.locator(
+                    "label[for=control-confirm-write]").inner_text().lower()
+                assert "Inverter characterization" in page.locator(
+                    "#control-experiment-policy").inner_text()
+                # Dialog fields/checks remain readable without losing the compact
+                # instrument styling.
                 dialog = page.evaluate("""() => {
                   const root = document.querySelector('#control-authorization-card');
                   const fields = [...root.querySelectorAll('input, select, button')]
@@ -664,17 +690,23 @@ def test_integrated_control_readability_fine_adjustment_and_dialog(tmp_path):
                   const checks = [...root.querySelectorAll('input[type=checkbox]')]
                     .map(el => ({w: el.getBoundingClientRect().width,
                                  h: el.getBoundingClientRect().height}));
-                  const notes = [...root.querySelectorAll('.control-field > span, .control-check span')]
+                  const notes = [...root.querySelectorAll(
+                    '.control-policy-description, .control-policy-limits, '
+                    + '.control-field > span, .control-check span')]
                     .map(el => parseFloat(getComputedStyle(el).fontSize));
                   const box = root.getBoundingClientRect();
                   return {fields, checks, notes, width: box.width, height: box.height};
                 }""")
-                assert all(item["size"] >= 14 and item["height"] >= 36
+                assert all(item["size"] >= 10 and item["height"] >= 30
                            for item in dialog["fields"]), dialog["fields"]
                 assert all(item["w"] >= 16 and item["h"] >= 16
                            for item in dialog["checks"]), dialog["checks"]
-                assert min(dialog["notes"]) >= 13
+                assert min(dialog["notes"]) >= 10
                 assert dialog["width"] <= 1024 and dialog["height"] <= 1024
+                # Restore strict selection before the normal authorization flow.
+                page.locator("#control-policy-select").select_option(
+                    "battery_charging_no_additional_grid_import")
+                page.wait_for_timeout(150)
                 page.locator("#control-auth-close").click()
                 page.locator("#control-auth-modal").wait_for(state="hidden", timeout=5000)
 
@@ -703,15 +735,135 @@ def test_integrated_control_readability_fine_adjustment_and_dialog(tmp_path):
                 assert "Proposed Q target" in page.locator(
                     "#control-remote-proposed").inner_text()
                 assert "0.1 %" in page.locator("#control-remote-proposed").inner_text()
-                # Full criteria table is collapsed by default while the readable
-                # experiment summary remains visible; a violation still surfaces
-                # in the prominent breach banner.
+                # Full criteria table is collapsed by default while the experiment
+                # summary remains visible; a strict-policy violation still
+                # surfaces in the prominent breach banner.
                 assert page.locator("#control-criteria-details").evaluate("e => e.open") is False
                 for summary_id in ("control-summary-now", "control-summary-additional",
                                    "control-summary-battery", "control-summary-observation",
                                    "control-summary-pv", "control-summary-load",
                                    "control-summary-criteria"):
                     assert page.locator(f"#{summary_id}").inner_text().strip()
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_integrated_control_inverter_characterization_does_not_block_grid_import_changes(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                page.locator("#control-policy-select").select_option(
+                    "inverter_characterization")
+                page.wait_for_timeout(100)
+                assert "Inverter characterization" in page.locator(
+                    "#control-experiment-policy").inner_text()
+                page.locator("#control-confirm-onsite").check()
+                page.locator("#control-confirm-shutdown").check()
+                page.locator("#control-confirm-write").check()
+                page.locator("#control-auth-max-commands").fill("8")
+                page.locator("#control-auth-duration").fill("600")
+                page.locator("#control-auth-validity").fill("300")
+                page.locator("#control-authorize-start").click()
+                page.wait_for_function("""() => document.getElementById(
+                    'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                    timeout=20000)
+                page.wait_for_timeout(300)
+                stored = json.loads(service["auth_path"].read_text())
+                assert stored["experimental_policy"] == "inverter_characterization"
+                state = page.evaluate("""async () => await (await fetch(
+                    '/api/v1/ems/devices/inverter_home/control')).json()""")
+                manual = state["manual_research"]
+                assert manual["experimental_policy"] == "inverter_characterization"
+                assert manual["grid_import_criteria"]["evaluation"][
+                    "criteria_enforced"] is False
+                assert manual["grid_import_criteria"]["evaluation"]["breach"] is False
+                # Policy is fixed for the authorized session; API cannot silently
+                # switch to the strict policy or reset the baseline.
+                switched = page.evaluate("""async () => await (await fetch(
+                    '/api/v1/ems/devices/inverter_home/control/research-envelope',
+                    {method: 'POST', headers: {'Content-Type': 'application/json'},
+                     body: JSON.stringify({experimental_policy:
+                       'battery_charging_no_additional_grid_import'})})).json()""")
+                assert switched["request_status"] == "failure"
+                assert switched["error_category"] == "experimental_policy_fixed"
+
+                page.locator("#control-mode-select").select_option("3")
+                page.locator("#control-mode-apply").click()
+                page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                for short, value in (("gdes", "150"), ("blo", "100"), ("bup", "250")):
+                    page.locator(f"#control-{short}-number").fill(value)
+                    page.locator(f"#control-{short}-number").dispatch_event("input")
+                page.locator("#control-bup-apply").click()
+                page.wait_for_function("""() => /Gdes 150 W, Blo 100 W, Bup 250 W applied and verified/
+                    .test(document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+
+                manager = service["manager"]
+                with manager._lock:
+                    session = manager._sessions[service["home"].id]
+                    when = datetime.now(timezone.utc)
+                    session["research_window_samples"] = [{
+                        "at": (when + timedelta(seconds=index)).isoformat(),
+                        "cycle_id": f"char-browser-{index}",
+                        "values": {"pcc_total_w": 500.0,
+                                   "pcc_l1_active_power_w": 200.0,
+                                   "pcc_l2_active_power_w": 200.0,
+                                   "pcc_l3_active_power_w": 100.0},
+                    } for index in range(3)]
+                page.evaluate("""id => window.dispatchEvent(new CustomEvent(
+                    'ari:measurement-cycle', {detail: {device_id: id}}))""",
+                    service["home"].id)
+                page.wait_for_function("""() => /above strict reference/.test(
+                    document.getElementById('control-summary-criteria')?.parentElement?.textContent
+                    || '')""", timeout=10000)
+                assert page.locator("#control-grid-breach").is_hidden()
+                assert page.locator("#control-warning-banner").is_hidden()
+                assert "not blocking" in page.locator(
+                    "#control-summary-criteria").locator("xpath=..").inner_text().lower()
+                assert not page.locator("#control-criteria-details").evaluate("e => e.open")
+                page.locator("#control-criteria-details > summary").click()
+                row = page.locator(
+                    ".control-criteria-table tr[data-code='grid_import_total_rolling3']")
+                assert row.get_attribute("data-violation") == "informational_above_reference"
+                assert "informational (not blocking)" in row.inner_text().lower()
+                # Intentional grid-import increase remains permitted under the
+                # characterization policy; mandatory protections are unchanged.
+                page.locator("#control-gdes-number").fill("250")
+                page.locator("#control-gdes-number").dispatch_event("input")
+                page.wait_for_timeout(400)
+                assert page.locator("#control-bup-apply").is_enabled()
+                assert page.locator("#control-bup-mode-hint").inner_text() == ""
+
+                _refresh_control_evidence_timestamps(service["production"],
+                                                     service["home"].id)
+                page.locator("#control-restore-finish").click()
+                page.wait_for_function("""() => /restored and verified/.test(
+                    document.getElementById('control-message')?.textContent || '') &&
+                    /session finished/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert service["fake_client"].writes[-2:] == [
+                    (0x1187, [0, 0, 0, 0, 0, 0]), (0x1110, [0])]
+                assert not service["auth_path"].exists()
                 assert not errors, errors
             finally:
                 page.close()

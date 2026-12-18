@@ -26,6 +26,9 @@ from ari_sofar.command.physical import (
 from ari_sofar.command.unbalanced_support import (
     COMMAND_ALLOWED_VALUES, COMMAND_EXECUTION_CLASSIFICATION,
     COMMAND_FUNCTION_CODE, COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
+    DEFAULT_EXPERIMENTAL_POLICY, EXPERIMENTAL_POLICY_VALUES,
+    EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID,
+    EXPERIMENTAL_POLICY_INVERTER_CHARACTERIZATION, normalize_experimental_policy,
     MAX_AUTHORIZATION_VALIDITY_S, MAX_SESSION_COMMANDS, MAX_SESSION_DURATION_S,
     DEFAULT_SESSION_COMMANDS, DEFAULT_SESSION_DURATION_S,
     DEFAULT_AUTHORIZATION_VALIDITY_S,
@@ -206,6 +209,114 @@ RESEARCH_GRID_IMPORT_CRITERIA = {
     "rolling_phase_margin_w": {"default": 20.0, "min": 0.0, "max": 200.0, "unit": "W"},
     "energy_margin_wh": {"default": 0.25, "min": 0.0, "max": 2.0, "unit": "Wh"},
 }
+
+EXPERIMENTAL_POLICY_DEFINITIONS = {
+    EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID: {
+        "id": EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID,
+        "label": "Battery charging without additional grid consumption",
+        "short_label": "No additional grid consumption",
+        "purpose": (
+            "Strict baseline-relative acceptance test: determine whether "
+            "increased battery charging can be sustained without increased "
+            "active grid import."),
+        "criteria_mode": "strict_baseline_relative_acceptance",
+        "strict_grid_import_acceptance": True,
+        "criteria_are_abort_criteria": True,
+        "blocks_increases_on_breach": True,
+        "description": (
+            "Strict baseline-relative grid-import acceptance criteria apply. "
+            "Measured exposures are recorded and increases in Gdes/Blo/Bup are "
+            "blocked while a criterion is breached. Acceptance criteria are "
+            "experimental, not electrical protections."),
+    },
+    EXPERIMENTAL_POLICY_INVERTER_CHARACTERIZATION: {
+        "id": EXPERIMENTAL_POLICY_INVERTER_CHARACTERIZATION,
+        "label": "Inverter characterization",
+        "short_label": "Inverter characterization",
+        "purpose": (
+            "Understand inverter regulation and measure active/reactive power, "
+            "battery charging, settling time and intentional grid import/export "
+            "changes."),
+        "criteria_mode": "observational_non_blocking",
+        "strict_grid_import_acceptance": False,
+        "criteria_are_abort_criteria": False,
+        "blocks_increases_on_breach": False,
+        "description": (
+            "All power and energy flows are measured and recorded. Grid-import "
+            "reference margins are observational only and never block changes. "
+            "Physical command bounds, session limits, physical preflight and "
+            "mandatory electrical/BMS/freshness protections remain in force."),
+    },
+}
+EXPERIMENTAL_POLICY_ORDER = (
+    EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID,
+    EXPERIMENTAL_POLICY_INVERTER_CHARACTERIZATION,
+)
+
+
+def _experimental_policy_info(policy: str | None) -> dict[str, Any]:
+    canonical = normalize_experimental_policy(
+        policy, default=DEFAULT_EXPERIMENTAL_POLICY)
+    base = EXPERIMENTAL_POLICY_DEFINITIONS[canonical]
+    info = dict(base)
+    info["default_criteria"] = {
+        name: float(spec["default"])
+        for name, spec in RESEARCH_GRID_IMPORT_CRITERIA.items()}
+    info["hard_limits"] = {
+        name: {"min": spec["min"], "max": spec["max"], "unit": spec["unit"]}
+        for name, spec in RESEARCH_GRID_IMPORT_CRITERIA.items()}
+    if canonical == EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID:
+        info["limits_summary"] = (
+            "Baseline-relative acceptance limits (defaults): instantaneous "
+            "total grid import <= baseline + 60 W; each phase <= baseline + "
+            "40 W; 3-sample rolling total <= baseline + 30 W; rolling phase <= "
+            "baseline + 20 W; additional imported energy <= 0.25 Wh "
+            "(configurable within reviewed max 200 W / 2 Wh).")
+    else:
+        info["limits_summary"] = (
+            "Observational grid-import/export reference only; no baseline-relative "
+            "acceptance abort or change block. Reviewed physical command bounds, "
+            "session duration and command budget remain unchanged.")
+    return info
+
+
+def _public_experimental_policies() -> list[dict[str, Any]]:
+    return [_experimental_policy_info(policy) for policy in EXPERIMENTAL_POLICY_ORDER]
+
+
+def _session_experimental_policy(session: Mapping[str, Any] | None) -> str:
+    policy = (session or {}).get("experimental_policy")
+    if policy is None and isinstance((session or {}).get("research_envelope"), Mapping):
+        policy = (session or {})["research_envelope"].get("policy")
+    try:
+        return normalize_experimental_policy(policy, default=DEFAULT_EXPERIMENTAL_POLICY)
+    except ValueError:
+        return DEFAULT_EXPERIMENTAL_POLICY
+
+
+def _archive_breach_tracking(session: dict[str, Any], reason: str) -> int:
+    """Preserve recorded criterion tracking before a window reset."""
+    tracking = session.get("research_breach_tracking")
+    if not isinstance(tracking, Mapping) or not tracking:
+        return 0
+    history = session.setdefault("research_violation_history", [])
+    if not isinstance(history, list):
+        history = []
+        session["research_violation_history"] = history
+    archived = 0
+    for code, entry in tracking.items():
+        if not isinstance(entry, Mapping) or not entry.get("first_exceeded_at"):
+            continue
+        history.append({
+            "reason": reason,
+            "archived_at": iso_now(),
+            "code": code,
+            **{key: entry.get(key) for key in (
+                "first_exceeded_at", "last_exceeded_at", "cleared_at",
+                "currently_exceeded")},
+        })
+        archived += 1
+    return archived
 RESEARCH_ENERGY_SAMPLE_LIMIT = 1200
 RESEARCH_ENERGY_MAX_GAP_S = 15.0
 RESEARCH_SETTLING_WINDOW_S = 10.0
@@ -1280,8 +1391,17 @@ def _default_research_envelope(session: Mapping[str, Any]) -> dict[str, Any]:
         baseline_phases.append(max(0.0, value) if value is not None else 0.0)
     criteria = {name: float(spec["default"])
                 for name, spec in RESEARCH_GRID_IMPORT_CRITERIA.items()}
+    policy = _session_experimental_policy(session)
+    policy_info = _experimental_policy_info(policy)
     return {
         **criteria,
+        "policy": policy,
+        "policy_label": policy_info["label"],
+        "criteria_mode": policy_info["criteria_mode"],
+        "strict_grid_import_acceptance":
+            policy_info["strict_grid_import_acceptance"],
+        "blocks_increases_on_breach": policy_info["blocks_increases_on_breach"],
+        "criteria_are_abort_criteria": policy_info["criteria_are_abort_criteria"],
         "baseline_total_import_w": round(baseline_total, 3),
         "baseline_phase_import_w": [round(value, 3) for value in baseline_phases],
         "baseline_captured_at": (session.get("baseline") or {}).get("captured_at"),
@@ -1301,6 +1421,17 @@ def _ensure_research_envelope(session: dict[str, Any]) -> dict[str, Any]:
         for name, spec in RESEARCH_GRID_IMPORT_CRITERIA.items():
             if name not in envelope:
                 envelope[name] = float(spec["default"])
+        policy = _session_experimental_policy(session)
+        policy_info = _experimental_policy_info(policy)
+        envelope.update({
+            "policy": policy,
+            "policy_label": policy_info["label"],
+            "criteria_mode": policy_info["criteria_mode"],
+            "strict_grid_import_acceptance":
+                policy_info["strict_grid_import_acceptance"],
+            "blocks_increases_on_breach": policy_info["blocks_increases_on_breach"],
+            "criteria_are_abort_criteria": policy_info["criteria_are_abort_criteria"],
+        })
     return envelope
 
 
@@ -1371,6 +1502,9 @@ def _evaluate_research_grid_import(session: dict[str, Any],
     if not isinstance(session, dict):
         session = dict(session)
     envelope = _ensure_research_envelope(session)
+    policy = _session_experimental_policy(session)
+    policy_info = _experimental_policy_info(policy)
+    strict_acceptance = bool(policy_info["strict_grid_import_acceptance"])
     baseline_total = float(envelope.get("baseline_total_import_w") or 0.0)
     baseline_phases = [float(value) for value in
                        (envelope.get("baseline_phase_import_w") or [0.0, 0.0, 0.0])]
@@ -1388,10 +1522,12 @@ def _evaluate_research_grid_import(session: dict[str, Any],
     rolling_total_limit = baseline_total + rolling_total_margin
     rolling_phase_limits = [base + rolling_phase_margin for base in baseline_phases]
     # Experimental grid-import criteria apply only after a verified physical
-    # setting differs from the captured original baseline. In Self-use /
-    # baseline acquisition they are informational and can never report a
-    # breach or block the operator; mandatory electrical/BMS/freshness
-    # protections remain separate and unchanged.
+    # setting differs from the captured original baseline. Under the strict
+    # battery-charging policy they are acceptance abort criteria; under the
+    # inverter-characterization policy the same flows and reference margins are
+    # measured and recorded without blocking changes. Baseline acquisition is
+    # never treated as experimental acceptance evidence. Mandatory
+    # electrical/BMS/freshness protections remain separate and unchanged.
     observation_active = _research_observation_active(session)
     window_samples = ((session.get("research_window_samples") or [])
                       if observation_active else [])
@@ -1466,12 +1602,15 @@ def _evaluate_research_grid_import(session: dict[str, Any],
     now_dt = (parse_timestamp(live.get("timestamp"))
               or parse_timestamp(iso_now()) or datetime.now(timezone.utc))
     now_iso = now_dt.isoformat()
-    tracking = session.setdefault("research_breach_tracking", {})
+    tracking_key = ("research_breach_tracking" if strict_acceptance
+                    else "research_characterization_tracking")
+    tracking = session.setdefault(tracking_key, {})
     if not isinstance(tracking, dict):
         tracking = {}
-        session["research_breach_tracking"] = tracking
+        session[tracking_key] = tracking
     rows: list[dict[str, Any]] = []
     breaches: list[dict[str, Any]] = []
+    observed_above_reference: list[dict[str, Any]] = []
     for (code, label, interval, criterion, unit, actual, threshold, baseline,
          margin, detail) in row_specs:
         energy_row = code == "grid_import_energy_threshold"
@@ -1483,76 +1622,146 @@ def _evaluate_research_grid_import(session: dict[str, Any],
             entry = tracking.get(code) if isinstance(tracking.get(code), dict) else {}
             entry = dict(entry)
             if currently_exceeded:
-                entry.setdefault("first_exceeded_at", now_iso)
-                entry["last_exceeded_at"] = now_iso
-                entry["currently_exceeded"] = True
+                if strict_acceptance:
+                    entry.setdefault("first_exceeded_at", now_iso)
+                    entry["last_exceeded_at"] = now_iso
+                    entry["currently_exceeded"] = True
+                else:
+                    entry.setdefault("first_observed_at", now_iso)
+                    entry["last_observed_at"] = now_iso
+                    entry["currently_above_reference"] = True
                 tracking[code] = entry
             elif entry:
-                if entry.get("currently_exceeded"):
-                    entry["cleared_at"] = now_iso
-                entry["currently_exceeded"] = False
+                if strict_acceptance:
+                    if entry.get("currently_exceeded"):
+                        entry["cleared_at"] = now_iso
+                    entry["currently_exceeded"] = False
+                else:
+                    if entry.get("currently_above_reference"):
+                        entry["cleared_at"] = now_iso
+                    entry["currently_above_reference"] = False
                 tracking[code] = entry
         else:
             entry = tracking.get(code) if isinstance(tracking.get(code), dict) else {}
             entry = dict(entry)
             if entry:
-                entry["currently_exceeded"] = False
+                if strict_acceptance:
+                    entry["currently_exceeded"] = False
+                else:
+                    entry["currently_above_reference"] = False
                 tracking[code] = entry
-        ever_exceeded = bool(entry.get("first_exceeded_at"))
-        if not observation_active:
-            status = "baseline phase (not evaluated)"
-            violation_state = "not_evaluated"
-        elif not applicable:
-            status = ("awaiting samples" if energy_row or actual is None
-                      else "insufficient data")
-            violation_state = "not_evaluated"
-        elif currently_exceeded:
-            status = "currently exceeded"
-            violation_state = "current"
-        elif ever_exceeded:
-            status = "previously exceeded; now within threshold"
-            violation_state = "historical_only"
-        else:
-            status = "within threshold"
-            violation_state = "none"
-        row = {
-            "code": code, "label": label, "criterion": criterion,
-            "interval": interval, "unit": unit,
-            "actual": (round(actual, 4) if actual is not None else None),
-            "threshold": (round(threshold, 4) if threshold is not None else None),
-            "baseline": (round(baseline, 4) if baseline is not None else None),
-            "margin": margin,
-            "evaluated": bool(observation_active and applicable),
-            "currently_exceeded": currently_exceeded,
-            "current_violation": currently_exceeded,
-            "historical_violation": ever_exceeded,
-            "previously_exceeded": bool(ever_exceeded and not currently_exceeded),
-            "violation_state": violation_state,
-            "status": status,
-            "first_exceeded_at": entry.get("first_exceeded_at"),
-            "last_exceeded_at": entry.get("last_exceeded_at"),
-            "cleared_at": entry.get("cleared_at"),
-        }
-        rows.append(row)
-        if currently_exceeded:
-            breach = {
-                "code": code,
-                "detail": detail,
-                "first_exceeded_at": entry.get("first_exceeded_at"),
-                "interval": interval,
-                "criterion": criterion,
-                "baseline": row["baseline"],
-                "threshold": row["threshold"],
-                "current_violation": True,
-                "historical_violation": ever_exceeded,
-            }
-            if energy_row:
-                breach["value_wh"] = round(actual, 4)
-                breach["limit_wh"] = round(threshold, 4)
+        if strict_acceptance:
+            ever_exceeded = bool(entry.get("first_exceeded_at"))
+            if not observation_active:
+                status = "baseline phase (not evaluated)"
+                violation_state = "not_evaluated"
+            elif not applicable:
+                status = ("awaiting samples" if energy_row or actual is None
+                          else "insufficient data")
+                violation_state = "not_evaluated"
+            elif currently_exceeded:
+                status = "currently exceeded"
+                violation_state = "current"
+            elif ever_exceeded:
+                status = "previously exceeded; now within threshold"
+                violation_state = "historical_only"
             else:
-                breach["value_w"] = round(actual, 3)
-                breach["limit_w"] = round(threshold, 3)
-            breaches.append(breach)
+                status = "within threshold"
+                violation_state = "none"
+            row = {
+                "code": code, "label": label, "criterion": criterion,
+                "interval": interval, "unit": unit,
+                "actual": (round(actual, 4) if actual is not None else None),
+                "threshold": (round(threshold, 4) if threshold is not None else None),
+                "baseline": (round(baseline, 4) if baseline is not None else None),
+                "margin": margin,
+                "evaluated": bool(observation_active and applicable),
+                "currently_exceeded": currently_exceeded,
+                "observed_above_reference": currently_exceeded,
+                "current_violation": currently_exceeded,
+                "historical_violation": ever_exceeded,
+                "previously_exceeded": bool(ever_exceeded and not currently_exceeded),
+                "violation_state": violation_state,
+                "status": status,
+                "first_exceeded_at": entry.get("first_exceeded_at"),
+                "last_exceeded_at": entry.get("last_exceeded_at"),
+                "cleared_at": entry.get("cleared_at"),
+                "first_observed_at": entry.get("first_exceeded_at"),
+            }
+            rows.append(row)
+            if currently_exceeded:
+                breach = {
+                    "code": code,
+                    "detail": detail,
+                    "first_exceeded_at": entry.get("first_exceeded_at"),
+                    "interval": interval,
+                    "criterion": criterion,
+                    "baseline": row["baseline"],
+                    "threshold": row["threshold"],
+                    "current_violation": True,
+                    "historical_violation": ever_exceeded,
+                }
+                if energy_row:
+                    breach["value_wh"] = round(actual, 4)
+                    breach["limit_wh"] = round(threshold, 4)
+                else:
+                    breach["value_w"] = round(actual, 3)
+                    breach["limit_w"] = round(threshold, 3)
+                breaches.append(breach)
+        else:
+            ever_observed = bool(entry.get("first_observed_at"))
+            if not observation_active:
+                status = "baseline phase (not evaluated)"
+                violation_state = "not_evaluated"
+            elif not applicable:
+                status = ("awaiting samples" if energy_row or actual is None
+                          else "insufficient data")
+                violation_state = "not_evaluated"
+            elif currently_exceeded:
+                status = "above strict reference — informational (not blocking)"
+                violation_state = "informational_above_reference"
+            elif ever_observed:
+                status = "previously above reference; now within — informational"
+                violation_state = "informational_historical"
+            else:
+                status = "within strict reference — informational"
+                violation_state = "none"
+            row = {
+                "code": code, "label": label, "criterion": criterion,
+                "interval": interval, "unit": unit,
+                "actual": (round(actual, 4) if actual is not None else None),
+                "threshold": (round(threshold, 4) if threshold is not None else None),
+                "baseline": (round(baseline, 4) if baseline is not None else None),
+                "margin": margin,
+                "evaluated": bool(observation_active and applicable),
+                "currently_exceeded": False,
+                "observed_above_reference": currently_exceeded,
+                "current_violation": False,
+                "historical_violation": False,
+                "previously_exceeded": False,
+                "violation_state": violation_state,
+                "status": status,
+                "first_exceeded_at": None,
+                "last_exceeded_at": None,
+                "cleared_at": entry.get("cleared_at"),
+                "first_observed_at": entry.get("first_observed_at"),
+                "last_observed_at": entry.get("last_observed_at"),
+            }
+            rows.append(row)
+            if currently_exceeded:
+                observed_above_reference.append({
+                    "code": code,
+                    "detail": detail,
+                    "interval": interval,
+                    "criterion": criterion,
+                    "baseline": row["baseline"],
+                    "threshold": row["threshold"],
+                    "first_observed_at": entry.get("first_observed_at"),
+                    **({"value_wh": round(actual, 4),
+                        "limit_wh": round(threshold, 4)} if energy_row else
+                       {"value_w": round(actual, 3),
+                        "limit_w": round(threshold, 3)}),
+                })
 
     baseline_samples = session.get("research_baseline_samples") or []
     baseline_energy = _integrate_research_samples(baseline_samples)
@@ -1632,15 +1841,28 @@ def _evaluate_research_grid_import(session: dict[str, Any],
             "observation_duration_s": window_energy["duration_s"],
             "observation_covered_s": window_energy["covered_s"],
         },
-        "breach": bool(breaches),
-        "breaches": breaches,
+        "policy": policy,
+        "policy_label": policy_info["label"],
+        "criteria_mode": policy_info["criteria_mode"],
+        "strict_grid_import_acceptance": strict_acceptance,
+        "criteria_enforced": strict_acceptance,
+        "blocks_increases_on_breach": bool(policy_info["blocks_increases_on_breach"]),
+        "criteria_are_abort_criteria": bool(policy_info["criteria_are_abort_criteria"]),
+        "breach": bool(breaches) if strict_acceptance else False,
+        "breaches": breaches if strict_acceptance else [],
+        "observed_above_reference": observed_above_reference,
         "criteria_rows": rows,
         "explanation": (
             "These are experimental abort criteria relative to the captured "
             "baseline, not an inverter protection or inverter fault. If the "
             "experiment intentionally imports from the grid, the operator can "
             "adjust them within the bounded envelope in Advanced before the "
-            "next session."),
+            "next session." if strict_acceptance else
+            "These strict baseline-relative reference margins are recorded for "
+            "observation under the Inverter characterization policy. They are "
+            "not abort criteria, never block setting changes, and are not "
+            "inverter or electrical protections. Mandatory electrical, BMS, "
+            "freshness and gateway preflight protections remain unchanged."),
         "not_an_inverter_protection": True,
         "criteria": {
             "total_margin_w": total_margin,
@@ -1648,6 +1870,8 @@ def _evaluate_research_grid_import(session: dict[str, Any],
             "rolling_total_margin_w": rolling_total_margin,
             "rolling_phase_margin_w": rolling_phase_margin,
             "energy_margin_wh": energy_margin_wh,
+            "policy": policy,
+            "policy_label": policy_info["label"],
             "hard_limits": {name: {"min": spec["min"], "max": spec["max"],
                                    "unit": spec["unit"]}
                             for name, spec in RESEARCH_GRID_IMPORT_CRITERIA.items()},
@@ -2569,6 +2793,8 @@ class InteractiveControlManager:
                     "operator": audit.get("operator") or "owner-on-site",
                     "experiment_id": "restoration-reconciliation",
                     "note": "Recovered immutable session; physical state requires fresh reconciliation",
+                    "experimental_policy": _session_experimental_policy({
+                        "experimental_policy": capture.get("experimental_policy")}),
                     "status": "recovered_pending_readback",
                     "started_at": capture["started_at"],
                     "original": original,
@@ -3141,6 +3367,8 @@ class InteractiveControlManager:
             "limits": limits,
             "defaults": defaults,
             "scopes": scopes,
+            "default_experimental_policy": DEFAULT_EXPERIMENTAL_POLICY,
+            "experimental_policies": _public_experimental_policies(),
             "safety_requirements": [
                 "operator_on_site", "independent_shutdown_ready",
                 "explicit_write_authorization",
@@ -3164,6 +3392,7 @@ class InteractiveControlManager:
         body = dict(body or {})
         allowed = {"operator", "experiment_id", "max_commands",
                    "max_session_duration_s", "validity_s",
+                   "experimental_policy",
                    "operator_on_site", "independent_shutdown_ready",
                    "explicit_write_authorization"}
         unknown = sorted(set(body) - allowed)
@@ -3179,6 +3408,13 @@ class InteractiveControlManager:
                         "state": self.state(device_id)}
         operator = body.get("operator") or "owner-on-site"
         experiment_id = body.get("experiment_id") or "manual-research-control"
+        try:
+            experimental_policy = normalize_experimental_policy(
+                body.get("experimental_policy"),
+                default=DEFAULT_EXPERIMENTAL_POLICY)
+        except ValueError as exc:
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error_message": str(exc), "state": self.state(device_id)}
         for key, value in (("operator", operator), ("experiment_id", experiment_id)):
             if not isinstance(value, str) or not value.strip() or len(value) > 200:
                 return {"request_status": "failure", "error_category": "invalid_request",
@@ -3238,6 +3474,8 @@ class InteractiveControlManager:
                                 (1 if captured_remote is not None else 0))
                 max_session_duration_s = RESTORATION_MAX_SESSION_DURATION_S
                 validity_s = min(validity_s, RESTORATION_MAX_VALIDITY_S)
+                if "experimental_policy" not in body:
+                    experimental_policy = _session_experimental_policy(session)
             try:
                 template = self._load_authorization_template()
                 validate_command_token_file(template["command_token_file"])
@@ -3268,6 +3506,7 @@ class InteractiveControlManager:
                 "expires_at": expires_at,
                 "max_commands": max_commands,
                 "max_session_duration_s": max_session_duration_s,
+                "experimental_policy": experimental_policy,
                 "operator_on_site": True,
                 "independent_shutdown_ready": True,
                 "explicit_write_authorization": True,
@@ -3466,6 +3705,8 @@ class InteractiveControlManager:
             "authorization_id": (authorization.authorization_id
                                  if authorization is not None else None),
             "purpose": (authorization.purpose if authorization else None),
+            "experimental_policy": (
+                authorization.experimental_policy if authorization else None),
             "expires_at": (authorization.expires_at
                            if authorization is not None else None),
             "remaining_s": None,
@@ -3553,6 +3794,15 @@ class InteractiveControlManager:
         renewal_available = False
         renewal_reason = None
         if session is not None:
+            active_policy = _session_experimental_policy(session)
+        elif authorization is not None:
+            active_policy = normalize_experimental_policy(
+                authorization.experimental_policy,
+                default=DEFAULT_EXPERIMENTAL_POLICY)
+        else:
+            active_policy = DEFAULT_EXPERIMENTAL_POLICY
+        active_policy_info = _experimental_policy_info(active_policy)
+        if session is not None:
             envelope = _ensure_research_envelope(dict(session))
             session["research_envelope"] = envelope
             evaluation = _evaluate_research_grid_import(session, live, values)
@@ -3590,6 +3840,8 @@ class InteractiveControlManager:
             "device_id": device.id,
             "session_active": session is not None,
             "session_id": session.get("session_id") if session else None,
+            "experimental_policy": active_policy,
+            "experimental_policy_info": active_policy_info,
             "physical_write_authorized": authorization is not None,
             "authorization": authorization_payload,
             "restoration_renewal_available": renewal_available,
@@ -3663,11 +3915,25 @@ class InteractiveControlManager:
                           "current_setting resets after each verified physical command"),
             },
             "grid_import_criteria": {
+                "policy": active_policy,
+                "policy_label": active_policy_info["label"],
+                "criteria_mode": active_policy_info["criteria_mode"],
+                "strict_grid_import_acceptance":
+                    active_policy_info["strict_grid_import_acceptance"],
+                "blocks_increases_on_breach":
+                    active_policy_info["blocks_increases_on_breach"],
                 "envelope": envelope,
                 "evaluation": evaluation,
-                "note": ("Experimental grid-import abort criteria are configurable "
-                         "within bounded session envelope limits; mandatory "
-                         "electrical/BMS/freshness protections remain unchanged."),
+                "note": (
+                    "Experimental baseline-relative acceptance criteria apply "
+                    "strictly; they are not electrical protections. Increases in "
+                    "Gdes/Blo/Bup are blocked while breached. Mandatory electrical/"
+                    "BMS/freshness protections remain unchanged."
+                    if active_policy_info["strict_grid_import_acceptance"] else
+                    "Inverter characterization: grid-import/export flows and "
+                    "reference margins are recorded as observations and never "
+                    "block changes. Mandatory electrical/BMS/freshness protections "
+                    "and reviewed physical command bounds remain unchanged."),
             },
             "restoration": restoration,
         }
@@ -3679,6 +3945,9 @@ class InteractiveControlManager:
             "device_id": session["device_id"],
             "operator": session["operator"],
             "experiment_id": session["experiment_id"],
+            "experimental_policy": _session_experimental_policy(session),
+            "experimental_policy_info": _experimental_policy_info(
+                _session_experimental_policy(session)),
             "note": session.get("note", ""),
             "status": session["status"],
             "started_at": session["started_at"],
@@ -3711,6 +3980,8 @@ class InteractiveControlManager:
             "recovery_requires_reconciliation": bool(
                 session.get("recovery_requires_reconciliation")),
             "physical_execution": session.get("physical_execution"),
+            "research_violation_history": list(
+                session.get("research_violation_history") or []),
             "authorization": session.get("physical_authorization_public") or {
                 "granted": False,
                 "physical_write_authorized": False,
@@ -3734,6 +4005,34 @@ class InteractiveControlManager:
             return {"request_status": "failure", "error_category": "invalid_request",
                     "error_message": "operator, experiment_id and note must be bounded text",
                     "state": self.state(device_id)}
+        requested_policy = None
+        if "experimental_policy" in body:
+            try:
+                requested_policy = normalize_experimental_policy(
+                    body.get("experimental_policy"))
+            except ValueError as exc:
+                return {"request_status": "failure",
+                        "error_category": "invalid_request",
+                        "error_message": str(exc),
+                        "state": self.state(device_id)}
+        physical_authorization, _ = self._physical_authorization_for(device)
+        if physical_authorization is not None:
+            authorized_policy = normalize_experimental_policy(
+                physical_authorization.experimental_policy,
+                default=DEFAULT_EXPERIMENTAL_POLICY)
+            if requested_policy is not None and requested_policy != authorized_policy:
+                return {"request_status": "failure",
+                        "error_category": "experimental_policy_mismatch",
+                        "error_message": (
+                            "Requested experimental policy does not match the "
+                            "active physical authorization; select the policy "
+                            "before authorizing or finish the current session."),
+                        "state": self.state(device_id)}
+            experimental_policy = authorized_policy
+        else:
+            experimental_policy = (requested_policy or
+                                   DEFAULT_EXPERIMENTAL_POLICY)
+        policy_info = _experimental_policy_info(experimental_policy)
         with self._command_lock:
             with self._lock:
                 already_active = device.id in self._sessions
@@ -3961,6 +4260,9 @@ class InteractiveControlManager:
                         "operator": operator,
                         "experiment_id": experiment_id,
                         "note": note,
+                        "experimental_policy": experimental_policy,
+                        "experimental_policy_label": policy_info["label"],
+                        "criteria_mode": policy_info["criteria_mode"],
                         "snapshot_complete": snapshot_complete,
                         "snapshot_integrity_sha256": (physical_snapshot or {}).get(
                             "integrity_sha256"),
@@ -3985,6 +4287,7 @@ class InteractiveControlManager:
                 "operator": operator,
                 "experiment_id": experiment_id,
                 "note": note,
+                "experimental_policy": experimental_policy,
                 "status": "active_preparation_only",
                 "started_at": started_at,
                 "original": original,
@@ -4043,6 +4346,7 @@ class InteractiveControlManager:
                     "session_id": session["session_id"],
                     "audit_session_id": session["audit_session_id"],
                     "device_id": device.id, "started_at": started_at,
+                    "experimental_policy": experimental_policy,
                     "original_values": dict(original),
                     "original_raw_words": dict(original_raw),
                     "original_observed_at": dict(original_observed),
@@ -5408,6 +5712,22 @@ class InteractiveControlManager:
                 blockers=[{"code": "physical_authorization_changed",
                            "detail": "Authorization must remain unchanged for the session"}])
         authorization = reloaded
+        if authorization.purpose != "restore_only":
+            session_policy = _session_experimental_policy(session)
+            auth_policy = normalize_experimental_policy(
+                authorization.experimental_policy,
+                default=DEFAULT_EXPERIMENTAL_POLICY)
+            if session_policy != auth_policy:
+                return refused(
+                    "REFUSED_AUTHORIZATION_INVALID",
+                    "physical_authorization_rejected",
+                    "Session experimental policy does not match the active physical authorization",
+                    blockers=[{
+                        "code": "experimental_policy_mismatch",
+                        "detail": (
+                            f"session policy {session_policy!r} != authorization "
+                            f"policy {auth_policy!r}; finish and start a new "
+                            "session with matching authorization")}])
         if authorization.purpose == "restore_only":
             if (action != "restore" or
                     authorization.recovery_session_id != session.get("session_id") or
@@ -6112,6 +6432,10 @@ class InteractiveControlManager:
         else:
             updated_verified[parameter] = proposed_value
         with self._lock:
+            archived_violations = _archive_breach_tracking(
+                session,
+                "verified physical setting change" if action == "apply"
+                else "configuration restoration")
             session["current_verified"] = updated_verified
             session["current_verified_at"] = iso_now()
             session["research_window_started_at"] = iso_now()
@@ -6192,6 +6516,8 @@ class InteractiveControlManager:
             "action": action, "request_id": request_id,
             "status": outcome["status"], "physical_transmission": True,
             "write_acknowledged": True, "readback": readback,
+            "experimental_policy": _session_experimental_policy(session),
+            "archived_violation_entries": archived_violations,
             "electrical_after": electrical_after,
             "authorization": authorization.to_public_dict(),
             "recovery_wait": recovery_wait_info,
@@ -6891,6 +7217,8 @@ class InteractiveControlManager:
                                 updated[field] = step["proposed_value"][field]
                         else:
                             updated[step["parameter"]] = step["proposed_value"]
+                        _archive_breach_tracking(
+                            session, "configuration restoration step")
                         session["current_verified"] = updated
                         session["current_verified_at"] = iso_now()
                         session["research_breach_tracking"] = {}
@@ -7006,6 +7334,14 @@ class InteractiveControlManager:
                         "error_category": "session_or_control_error",
                         "error_message": str(error), "state": self.state(device_id)}
             body = body if isinstance(body, Mapping) else {}
+            if "experimental_policy" in body:
+                return {"request_status": "failure",
+                        "error_category": "experimental_policy_fixed",
+                        "error_message": (
+                            "The experimental policy is fixed when the "
+                            "authorization and session are created; finish the "
+                            "session before selecting a different policy."),
+                        "state": self.state(device_id)}
             allowed = set(RESEARCH_GRID_IMPORT_CRITERIA) | {"recapture_baseline", "note"}
             unknown = sorted(set(body) - allowed)
             if unknown:
@@ -7112,6 +7448,9 @@ class InteractiveControlManager:
                 updates["baseline_window_duration_s"] = round(baseline_duration, 3)
                 updates["baseline_sample_count"] = sample_count
             with self._lock:
+                archived = _archive_breach_tracking(
+                    session,
+                    "research baseline recapture or criteria update")
                 envelope.update(updates)
                 envelope["enabled"] = True
                 session["research_breach_tracking"] = {}
@@ -7121,6 +7460,8 @@ class InteractiveControlManager:
                 "before": before_snapshot,
                 "after": after_snapshot,
                 "updates": updates,
+                "experimental_policy": _session_experimental_policy(session),
+                "archived_violation_entries": archived,
                 "summary": "Experimental grid-import criteria updated inside session envelope",
                 "display_label": "Research criteria updated",
                 "physical_transmission": False,

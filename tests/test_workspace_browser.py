@@ -134,7 +134,7 @@ def test_workspace_independent_collapse_and_expand(workspace_service):
         assert collapsed(page, "ac-inverter")
         assert not collapsed(page, "ac-pcc")
         panel = page.locator('[data-workspace-panel="ac-inverter"]')
-        assert panel.evaluate("e => e.getBoundingClientRect().height") < 64
+        assert panel.evaluate("e => e.getBoundingClientRect().height") < 40
         assert panel.evaluate("e => e.getBoundingClientRect().height") < expanded_height
         assert page.locator('[data-workspace-toggle="ac-inverter"]').get_attribute(
             "aria-expanded") == "false"
@@ -168,7 +168,7 @@ def test_workspace_independent_collapse_and_expand(workspace_service):
         toggle(page, "history")
         assert collapsed(page, "history")
         assert page.locator('[data-workspace-panel="history"]').evaluate(
-            "e => e.getBoundingClientRect().height") < 64
+            "e => e.getBoundingClientRect().height") < 40
         assert page.locator("#history-count").inner_text() == points_before
         toggle(page, "history")
         page.wait_for_timeout(400)

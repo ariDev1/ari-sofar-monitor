@@ -15,6 +15,43 @@ const REFRESH_MS = 5000;
 const MAX_SAMPLES = 240;
 const PASSIVE_REQUIRED_MESSAGE =
   "Passive Mode (mode 3) is required: apply Passive Mode and wait for verified readback before Apply Bup.";
+const POLICY_STRICT = "battery_charging_no_additional_grid_import";
+const POLICY_CHARACTERIZATION = "inverter_characterization";
+const DEFAULT_POLICY = POLICY_STRICT;
+const FALLBACK_POLICIES = {
+  [POLICY_STRICT]: {
+    id: POLICY_STRICT,
+    label: "Battery charging without additional grid consumption",
+    short_label: "No additional grid consumption",
+    purpose: "Strict baseline-relative acceptance test for the primary ARI research hypothesis.",
+    criteria_mode: "strict_baseline_relative_acceptance",
+    strict_grid_import_acceptance: true,
+    blocks_increases_on_breach: true,
+    criteria_are_abort_criteria: true,
+    description: "Strict baseline-relative grid-import acceptance criteria apply. " +
+      "Measured exposures are recorded and increases in Gdes/Blo/Bup are blocked while a " +
+      "criterion is breached. Acceptance criteria are experimental, not electrical protections.",
+    limits_summary: "Instantaneous total <= baseline + 60 W; each phase <= baseline + 40 W; " +
+      "3-sample rolling total <= baseline + 30 W; rolling phase <= baseline + 20 W; " +
+      "additional imported energy <= 0.25 Wh (editable within reviewed max 200 W / 2 Wh).",
+  },
+  [POLICY_CHARACTERIZATION]: {
+    id: POLICY_CHARACTERIZATION,
+    label: "Inverter characterization",
+    short_label: "Inverter characterization",
+    purpose: "Understand inverter regulation, response and intentional grid import/export changes.",
+    criteria_mode: "observational_non_blocking",
+    strict_grid_import_acceptance: false,
+    blocks_increases_on_breach: false,
+    criteria_are_abort_criteria: false,
+    description: "All power and energy flows are measured and recorded. Grid-import reference " +
+      "margins are observational only and never block changes. Physical command bounds, session " +
+      "limits, physical preflight and mandatory electrical/BMS/freshness protections remain enforced.",
+    limits_summary: "Observational grid-import/export reference only; no baseline-relative " +
+      "acceptance abort or change block. Reviewed physical command bounds and session limits " +
+      "remain unchanged.",
+  },
+};
 
 const LIVE_FIELDS = [
   ["battery_power_w", "Battery power", "W"],
@@ -93,6 +130,7 @@ const state = {
   message: "",
   scheduleDrafts: {gdes_w: null, blo_w: null, bup_w: null},
   modeDraft: null,
+  policyDraft: null,
   remoteDraftMode: "reactive_q",
   remoteDraftValue: null,
   remoteInputsInitialized: false,
@@ -263,6 +301,53 @@ function clearScheduleDrafts() {
   state.scheduleDrafts = {gdes_w: null, blo_w: null, bup_w: null};
 }
 
+function policyCatalog(payload) {
+  const setup = payload?.manual_research?.authorization_setup || {};
+  const catalog = {...FALLBACK_POLICIES};
+  for (const item of setup.experimental_policies || []) {
+    if (item?.id) catalog[item.id] = {...(catalog[item.id] || {}), ...item};
+  }
+  return catalog;
+}
+
+function activePolicyId(payload, manual = null, session = null) {
+  const manualData = manual || payload?.manual_research || {};
+  const activeSession = session === null ? payload?.session : session;
+  const candidates = [
+    activeSession?.experimental_policy,
+    manualData.experimental_policy,
+    manualData.grid_import_criteria?.evaluation?.policy,
+    manualData.grid_import_criteria?.envelope?.policy,
+    manualData.authorization?.experimental_policy,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate) return candidate;
+  }
+  return null;
+}
+
+function selectedPolicyId(payload, manual = null, session = null) {
+  const manualData = manual || payload?.manual_research || {};
+  const activeSession = session === null ? payload?.session : session;
+  if (activeSession?.experimental_policy) return activeSession.experimental_policy;
+  const auth = manualData.authorization || {};
+  if (auth.granted && auth.experimental_policy) return auth.experimental_policy;
+  if (typeof state.policyDraft === "string" && state.policyDraft) return state.policyDraft;
+  const active = activePolicyId(payload, manualData, activeSession);
+  if (active) return active;
+  const setup = manualData.authorization_setup || {};
+  return setup.default_experimental_policy || DEFAULT_POLICY;
+}
+
+function policyMeta(payload, policyId) {
+  const catalog = policyCatalog(payload);
+  return catalog[policyId] || catalog[DEFAULT_POLICY] || FALLBACK_POLICIES[DEFAULT_POLICY];
+}
+
+function policyIsStrict(payload, manual = null, session = null) {
+  return selectedPolicyId(payload, manual, session) === POLICY_STRICT;
+}
+
 function scheduleBoundsFromSetup(setup) {
   const scope = (setup?.scopes || []).find(item => item.kind === "passive_schedule");
   const bounds = scope?.bounds || {};
@@ -358,7 +443,7 @@ function scheduleApplyReason(payload, manual, session, values) {
     return `Blo ${values.blo_w} W must be <= Bup ${values.bup_w} W.`;
   }
   const evaluation = manual?.grid_import_criteria?.evaluation || {};
-  if (evaluation.breach) {
+  if (policyIsStrict(payload, manual, session) && evaluation.breach) {
     const current = scheduleVerifiedValues(manual, session);
     const increased = SCHEDULE_FIELDS.filter(spec =>
       current[spec.key] !== null && values[spec.key] > current[spec.key]);
@@ -485,9 +570,10 @@ function mountSkeleton() {
     id: "control-restore-finish"}, "Restore & finish");
   statusLeft.append(statusBadge, statusText, authOpen, restoreFinish);
 
-  const stateGrid = el("div", {className: "control-state-grid"});
+  const stateGrid = el("div", {className: "control-state-strip", id: "control-state-strip",
+    "aria-label": "Control states"});
   const stateCell = (label, id, text) => {
-    const cell = el("div", {className: "control-state-cell"});
+    const cell = el("div", {className: "control-state-item"});
     const value = el("strong", {className: "control-state-value", id}, text);
     cell.append(el("span", {className: "control-state-label"}, label), value);
     return {cell, value};
@@ -535,6 +621,20 @@ function mountSkeleton() {
   authCard.append(authSummary);
   const authForm = el("div", {className: "control-auth-form", id: "control-auth-form"});
   const authSetupNote = el("p", {className: "control-note", id: "control-auth-setup-note"}, "—");
+  const authPolicyWrap = el("div", {className: "control-policy-field", id: "control-policy-field"});
+  const authPolicyLabel = el("label", {className: "control-field", for: "control-policy-select"});
+  const authPolicySelect = el("select", {id: "control-policy-select",
+    "aria-label": "Experimental policy"});
+  authPolicySelect.append(
+    el("option", {value: POLICY_STRICT}, "Battery charging without additional grid consumption (strict acceptance)"),
+    el("option", {value: POLICY_CHARACTERIZATION}, "Inverter characterization (observational margins)"),
+  );
+  authPolicyLabel.append(el("span", {}, "Experimental policy"), authPolicySelect);
+  const authPolicyDescription = el("p", {className: "control-note control-policy-description",
+    id: "control-policy-description"}, "");
+  const authPolicyLimits = el("p", {className: "control-note control-policy-limits",
+    id: "control-policy-limits"}, "");
+  authPolicyWrap.append(authPolicyLabel, authPolicyDescription, authPolicyLimits);
   const authFields = el("div", {className: "control-form-grid"});
   const operatorInput = el("input", {type: "text", id: "control-auth-operator", maxlength: "200", autocomplete: "off"});
   const experimentInput = el("input", {type: "text", id: "control-auth-experiment", maxlength: "200", autocomplete: "off"});
@@ -575,7 +675,7 @@ function mountSkeleton() {
   const startSession = el("button", {type: "button", className: "control-primary", id: "control-start-session"}, "Start session");
   const cancelAuth = el("button", {type: "button", id: "control-cancel-auth"}, "Cancel authorization");
   authButtons.append(authorizeStart, authorizeRestore, startSession, cancelAuth);
-  authForm.append(authSetupNote, authFields, checks, authButtons);
+  authForm.append(authSetupNote, authPolicyWrap, authFields, checks, authButtons);
   const authStatusDetail = el("p", {className: "control-note", id: "control-auth-status-detail"}, "");
   authCard.append(authForm, authStatusDetail);
   authModal.append(authCard);
@@ -714,9 +814,12 @@ function mountSkeleton() {
   const experimentCard = el("section", {
     className: "control-card control-experiment", id: "control-experiment-card"});
   const experimentHeading = el("div", {className: "control-setting-heading"});
-  experimentHeading.append(el("h4", {}, "Experiment observation"),
-    el("span", {className: "control-commission-tag",
-      title: "Experimental abort criteria — not an electrical protection"}, "abort criteria only"));
+  const experimentPolicy = el("span", {className: "control-commission-tag",
+    id: "control-experiment-policy",
+    title: "Experimental policy fixed when authorization and session start"}, "Policy —");
+  experimentHeading.append(el("h4", {}, "Experiment observation"), experimentPolicy);
+  const policySummary = el("p", {className: "control-policy-summary",
+    id: "control-policy-summary"}, "");
   const workflow = el("div", {className: "control-workflow", id: "control-workflow"});
   const workflowSummary = el("p", {className: "control-workflow-summary",
     id: "control-workflow-summary"}, "No active session.");
@@ -763,7 +866,9 @@ function mountSkeleton() {
     id: "control-criteria-rows"});
   const criteriaConfig = el("details", {className: "control-criteria-config",
     id: "control-criteria-config"});
-  criteriaConfig.append(el("summary", {}, "Criteria margins & research baseline limits"));
+  const criteriaConfigSummary = el("summary", {id: "control-criteria-config-summary"},
+    "Criteria margins & research baseline limits");
+  criteriaConfig.append(criteriaConfigSummary);
   const criteriaGrid = el("div", {className: "control-criteria-grid"});
   const criteriaInputs = {};
   for (const [key, label, unit, step] of CRITERIA_SPECS) {
@@ -781,7 +886,7 @@ function mountSkeleton() {
   criteriaConfig.append(criteriaGrid, criteriaActions);
   criteriaDetails.append(criteriaDetailsSummary, criteriaCurrent, flowEnergy,
     energyRow, criteriaRows, protectionsNote, criteriaConfig);
-  experimentCard.append(experimentHeading, workflow, experimentStatus, summaryGrid,
+  experimentCard.append(experimentHeading, policySummary, workflow, experimentStatus, summaryGrid,
     criteriaDetails);
 
   const controlsColumn = el("div", {className: "control-controls-column"});
@@ -801,6 +906,8 @@ function mountSkeleton() {
     authorizeStart, authorizeRestore, startSession, cancelAuth, authStatusDetail,
     settingsStatus, modeHeading, modeActual: document.getElementById("control-mode-actual"),
     modeSelect, modeApply, modeVerified,
+    authPolicyWrap, authPolicySelect, authPolicyDescription, authPolicyLimits,
+    experimentPolicy, policySummary, criteriaConfigSummary,
     scheduleBlock, scheduleBody, scheduleRows, scheduleHint,
     bupApply, bupModeHint, bupReadback,
     remoteBlock, remoteSlider, remoteValue, remoteUnit, remoteApply, remoteVerified,
@@ -839,6 +946,10 @@ function mountSkeleton() {
     });
   }
   modeSelect.addEventListener("change", () => { state.modeDraft = Number(modeSelect.value); });
+  authPolicySelect.addEventListener("change", () => {
+    state.policyDraft = authPolicySelect.value;
+    queueRender();
+  });
   remoteSlider.addEventListener("input", () => {
     const value = Number(remoteSlider.value);
     if (!Number.isFinite(value)) return;
@@ -904,6 +1015,7 @@ function resetWorkspaceForDevice(deviceId) {
   state.message = "";
   clearScheduleDrafts();
   state.modeDraft = null;
+  state.policyDraft = null;
   state.criteriaDirty = false;
   state.lastBreach = null;
   state.authFormInitialized = false;
@@ -972,6 +1084,19 @@ function renderAuthorization(payload, manual, session) {
   e.maxCommandsInput.max = String(limits.max_commands ?? 30);
   e.durationInput.max = String(limits.max_session_duration_s ?? 1800);
   e.validityInput.max = String(limits.max_validity_s ?? 2700);
+  const policyId = selectedPolicyId(payload, manual, session);
+  const meta = policyMeta(payload, policyId);
+  if (!state.policyDraft) state.policyDraft = policyId;
+  if (e.authPolicySelect) {
+    e.authPolicySelect.value = policyId;
+    e.authPolicySelect.disabled = Boolean(busy || !allowed || !setup.configured ||
+      session || auth.granted || manual.restoration_renewal_available);
+  }
+  if (e.authPolicyWrap) e.authPolicyWrap.hidden = Boolean(manual.restoration_renewal_available);
+  sameText(e.authPolicyDescription, meta.description || "");
+  sameText(e.authPolicyLimits, `${meta.limits_summary || ""} ` +
+    "Mandatory electrical/BMS/freshness preflight, physical command scopes, readback verification, " +
+    "session duration and command budget remain required.");
   sameText(e.authSetupNote, manual.restoration_renewal_available
     ? "Experimental authorization is expired, exhausted or unavailable, but the inverter " +
       "still differs from the original settings captured at session start. This authorization " +
@@ -980,24 +1105,35 @@ function renderAuthorization(payload, manual, session) {
     : setup.configured
       ? `Bounded session limits: up to ${limits.max_commands ?? 30} commands including restoration · ` +
         `${limits.max_session_duration_s ?? 1800} s session · ${limits.max_validity_s ?? 2700} s validity. ` +
-        `Covers operating mode, Passive scheduling (${scheduleBoundsText(setupBounds)}) and ` +
-        "commissioned AC regulation."
+        `Covers operating mode 0/3, Passive scheduling (${scheduleBoundsText(setupBounds)}) and ` +
+        "commissioned AC regulation 0x1105/5; physical command ranges are not expanded by policy."
       : `Authorization setup unavailable: ${setup.error || "server template not configured"}`);
   sameText(e.confirmWriteText,
     manual.restoration_renewal_available
       ? "I explicitly authorize restoration ONLY of this session's immutable captured " +
         "original settings, including operating mode, Passive scheduling and the AC " +
         "regulation block. No experimental adjustments are permitted."
-      : "I explicitly authorize bounded physical writes for operating mode, Passive " +
-        `scheduling (${scheduleBoundsText(setupBounds)}) and commissioned AC regulation ` +
-        "within this session. No physical write is sent until I press Apply.");
+      : policyId === POLICY_CHARACTERIZATION
+        ? "I explicitly authorize bounded physical writes for inverter characterization under " +
+          `Passive scheduling (${scheduleBoundsText(setupBounds)}) and commissioned AC regulation. ` +
+          "Intentional changes in grid import/export are permitted within the reviewed command " +
+          "scopes; mandatory electrical/BMS/freshness protections remain enforced. No physical " +
+          "write is sent until I press Apply."
+        : "I explicitly authorize bounded physical writes for battery-charging testing without " +
+          "additional grid consumption under strict baseline-relative acceptance criteria, " +
+          `Passive scheduling (${scheduleBoundsText(setupBounds)}) and commissioned AC regulation. ` +
+          "These are experimental criteria, not electrical protections. No physical write is " +
+          "sent until I press Apply.");
+  const policyLabel = meta.label || policyId;
   sameText(e.authSummary, auth.granted
     ? `${auth.purpose === "restore_only" ? "Restoration only" : "Authorization active"} · ` +
-      `remaining ${formatRemaining(auth.remaining_s)} · expires ${formatTimestamp(auth.expires_at)}`
+      `${policyLabel} · remaining ${formatRemaining(auth.remaining_s)} · ` +
+      `expires ${formatTimestamp(auth.expires_at)}`
     : manual.restoration_renewal_available
       ? "Restoration authorization required — original settings are not yet restored; experimental writes remain locked."
       : (auth.error ? `Authorization file invalid: ${auth.error}` :
-         "No active physical authorization. Confirm the on-site safety requirements to authorize a bounded session."));
+         `No active physical authorization. Selected policy: ${policyLabel}. ` +
+         "Confirm the on-site safety requirements to authorize a bounded session."));
   e.authModal.hidden = !state.authDialogOpen;
   sameText(e.authOpen, session ? "Session & authorization"
     : auth.granted ? "Authorization active" : "Session & authorization");
@@ -1011,7 +1147,8 @@ function renderAuthorization(payload, manual, session) {
   }
   for (const input of [e.operatorInput, e.experimentInput, e.maxCommandsInput,
                        e.durationInput, e.validityInput, e.confirmOnsite,
-                       e.confirmShutdown, e.confirmWrite]) {
+                       e.confirmShutdown, e.confirmWrite, e.authPolicySelect]) {
+    if (!input) continue;
     input.disabled = Boolean(busy || !allowed ||
       ((session || auth.granted) && !manual.restoration_renewal_available) ||
       !setup.configured);
@@ -1032,7 +1169,8 @@ function renderAuthorization(payload, manual, session) {
         : "");
   sameText(e.authStatusDetail, expiryWarning + (session
     ? `${sessionAuth.granted ? "Authorization is bound to this active session" : "Session active without physical write authorization"} · ` +
-      `operator ${payload.session.operator} · experiment ${payload.session.experiment_id}`
+      `operator ${payload.session.operator} · experiment ${payload.session.experiment_id} · ` +
+      `policy ${policyLabel} (fixed for this session)`
     : (auth.granted
       ? "Authorization is prepared. Start the session to unlock controls and continuous acquisition."
       : "Apply controls stay locked until authorization and an active session are established.")));
@@ -1055,9 +1193,10 @@ function criteriaBreachText(evaluation) {
       `${row.margin ?? "—"} ${unit}; ${interval})${first}`;
   });
   const extra = breaches.length > 2 ? ` (+${breaches.length - 2} more criteria)` : "";
-  return `Grid-import criteria exceeded — experimental abort criteria, not an electrical ` +
-    `protection or inverter fault: ${summaries.join("; ")}${extra}. Stop/abort the experiment, ` +
-    "reduce requested grid exchange or restore the exact original configuration.";
+  return `Grid-import criteria exceeded (strict battery-charging policy) — experimental ` +
+    `abort criteria, not an electrical protection or inverter fault: ${summaries.join("; ")}` +
+    `${extra}. Stop/abort the experiment, reduce requested grid exchange or restore the exact ` +
+    "original configuration.";
 }
 
 function collectAlerts(payload, session) {
@@ -1325,7 +1464,8 @@ function renderStatus(payload, manual, session) {
   sameText(e.warningBanner, warningText);
   e.warningBanner.hidden = !warningText;
   const evaluation = manual.grid_import_criteria?.evaluation || {};
-  const breach = Boolean(evaluation.breach);
+  const strictPolicy = policyIsStrict(payload, manual, session);
+  const breach = Boolean(strictPolicy && evaluation.breach);
   sameText(e.gridBreach, breach ? criteriaBreachText(evaluation) : "");
   e.gridBreach.hidden = !breach;
   const restorationDiff = restoration.differences || {};
@@ -1931,6 +2071,20 @@ function renderExperiment(payload, manual, session) {
   const lastApply = session?.last_apply || null;
   const lastRestore = session?.last_restore || null;
   const liveValues = manual.live?.values || {};
+  const policy = selectedPolicyId(payload, manual, session);
+  const policyInfo = policyMeta(payload, policy);
+  const strictPolicy = policy === POLICY_STRICT;
+  sameText(e.experimentPolicy,
+    `Policy · ${policyInfo.short_label || policyInfo.label || policy}` +
+    `${strictPolicy ? " · strict acceptance" : " · observational"}`);
+  e.experimentPolicy.dataset.policy = policy;
+  e.experimentPolicy.title = `${policyInfo.label || policy}: ${policyInfo.purpose || ""}`;
+  sameText(e.policySummary,
+    `${policyInfo.label || policy}: ${policyInfo.limits_summary || ""}`);
+  e.experimentPolicy.dataset.tone = strictPolicy ? "strict" : "characterization";
+  sameText(e.criteriaConfigSummary, strictPolicy
+    ? "Criteria margins & research baseline limits"
+    : "Observation reference margins & baseline");
   const formatCriterionValue = (value, unit) => {
     if (value === null || value === undefined) return "—";
     return unit === "Wh" ? formatWh(value) : formatNumber(value, unit);
@@ -1963,9 +2117,12 @@ function renderExperiment(payload, manual, session) {
   e.criteriaSave.disabled = Boolean(!session || busy || !allowed);
   e.baselineRecapture.disabled = Boolean(!session || busy || !allowed);
 
-  sameText(e.protectionsNote,
-    "Experimental abort criteria are separate from mandatory electrical/BMS/freshness " +
-    "protections and the fresh gateway preflight required for every Apply.");
+  sameText(e.protectionsNote, strictPolicy
+    ? "Experimental baseline-relative acceptance/abort criteria are separate from mandatory " +
+      "electrical/BMS/freshness protections and the fresh gateway preflight required for every Apply."
+    : "Characterization policy: grid-import/export reference margins are informational only and " +
+      "separate from mandatory electrical/BMS/freshness protections and the fresh gateway preflight " +
+      "required for every Apply.");
 
   // Live summary values that are useful even before a session starts.
   const livePcc = finiteNumber(liveValues.pcc_total_w);
@@ -2055,7 +2212,8 @@ function renderExperiment(payload, manual, session) {
       {className: "control-note control-note-compact"},
       "Grid-import criteria are evaluated only after a verified physical change in an active session."));
     sameText(e.criteriaDetailsSummary,
-      "Complete quantitative criteria table · inactive until a session is active");
+      `Full criteria table (${strictPolicy ? "strict acceptance" : "observational reference"}) · ` +
+      "inactive until a session is active");
     e.criteriaDetails.open = false;
     e.criteriaDetails.dataset.breach = "false";
     state.lastBreach = null;
@@ -2188,6 +2346,7 @@ function renderExperiment(payload, manual, session) {
 
   const rows = Array.isArray(evaluation?.criteria_rows) ? evaluation.criteria_rows : [];
   const breaches = evaluation?.breaches || [];
+  const observedAbove = evaluation?.observed_above_reference || [];
   const historical = rows.some(row => row.previously_exceeded || row.historical_violation);
   let criteriaValue = "Not evaluated";
   let criteriaMeta = "No criteria evaluation available";
@@ -2197,6 +2356,12 @@ function renderExperiment(payload, manual, session) {
       criteriaValue = "Baseline";
       criteriaMeta = "not evaluated";
       criteriaTone = "baseline";
+    } else if (!strictPolicy) {
+      criteriaValue = "Informational";
+      criteriaMeta = observedAbove.length
+        ? `above strict reference (${observedAbove.length}) · not blocking`
+        : "within reference · not blocking";
+      criteriaTone = "neutral";
     } else if (evaluation.breach) {
       criteriaValue = "BREACH";
       criteriaMeta = `${breaches.length} active — act`;
@@ -2223,24 +2388,33 @@ function renderExperiment(payload, manual, session) {
       `L${index + 1} ${formatNumber(value, "W")}`).join(" / ")} · ` +
     `phase ${observation.phase || "baseline"} (workflow ${workflowPhase})`);
 
-  const breachNow = Boolean(evaluation?.breach);
+  const breachNow = Boolean(strictPolicy && evaluation?.breach);
   const detailsStatus = !evaluation || !rows.length
     ? "No criteria data"
     : !observationActive
       ? "Baseline phase · not evaluated"
-      : breachNow
-        ? `CURRENT VIOLATION · ${breaches.length} active`
-        : historical ? "Within thresholds · historical violation recorded"
-          : "Within thresholds · no active violation";
+      : !strictPolicy
+        ? (observedAbove.length
+          ? `Observation reference · ${observedAbove.length} above strict reference (not blocking)`
+          : "Observation reference · within strict reference (not blocking)")
+        : breachNow
+          ? `CURRENT VIOLATION · ${breaches.length} active`
+          : historical ? "Within thresholds · historical violation recorded"
+            : "Within thresholds · no active violation";
   const shortDetailsStatus = !evaluation || !rows.length
     ? "no data"
     : !observationActive ? "baseline phase"
-      : breachNow ? `CURRENT violation · ${breaches.length} active`
-        : historical ? "within limits · historical violation"
-          : "within limits";
+      : !strictPolicy
+        ? (observedAbove.length
+          ? `observation reference · above strict reference (${observedAbove.length}) · not blocking`
+          : "observation reference · within strict reference · not blocking")
+        : breachNow ? `CURRENT violation · ${breaches.length} active`
+          : historical ? "within limits · historical violation"
+            : "within limits";
   sameText(e.criteriaDetailsSummary,
     `Full criteria table (${rows.length}) · ${shortDetailsStatus}`);
   e.criteriaDetails.dataset.breach = String(breachNow);
+  e.criteriaDetails.dataset.policy = policy;
   if (breachNow && state.lastBreach !== true) e.criteriaDetails.open = true;
   state.lastBreach = breachNow;
 
@@ -2253,7 +2427,9 @@ function renderExperiment(payload, manual, session) {
   const table = el("table", {className: "control-criteria-table"});
   const headRow = el("tr");
   for (const heading of ["Criterion", "Actual", "Threshold", "Baseline",
-                         "Interval", "Current / historical violation"]) {
+                         "Interval", strictPolicy
+                           ? "Current / historical violation"
+                           : "Observation reference status (not blocking)"]) {
     headRow.append(el("th", {}, heading));
   }
   const thead = el("thead");
@@ -2272,6 +2448,16 @@ function renderExperiment(payload, manual, session) {
     let violation;
     if (!row.evaluated) {
       violation = row.status || "not evaluated";
+    } else if (!strictPolicy) {
+      violation = row.status || (row.observed_above_reference
+        ? "above strict reference — informational (not blocking)"
+        : "within strict reference — informational");
+      if (row.first_observed_at) {
+        violation += ` · first observed ${formatTimestamp(row.first_observed_at)}`;
+      }
+      if (row.cleared_at) {
+        violation += ` · cleared ${formatTimestamp(row.cleared_at)}`;
+      }
     } else if (row.current_violation) {
       violation = "CURRENT violation" +
         (row.first_exceeded_at ? ` · first ${formatTimestamp(row.first_exceeded_at)}` : "");
@@ -2411,12 +2597,14 @@ async function authorizeAndStart() {
   if (!state.active || !state.deviceId || state.busy) return;
   const e = state.elements;
   const deviceId = state.deviceId;
+  const policy = selectedPolicyId(currentPayload(), currentPayload()?.manual_research || {}, state.control?.session || null);
   const body = {
     operator: e.operatorInput.value.trim() || "owner-on-site",
     experiment_id: e.experimentInput.value.trim() || "manual-research-control",
     max_commands: Number(e.maxCommandsInput.value),
     max_session_duration_s: Number(e.durationInput.value),
     validity_s: Number(e.validityInput.value),
+    experimental_policy: policy,
     operator_on_site: e.confirmOnsite.checked,
     independent_shutdown_ready: e.confirmShutdown.checked,
     explicit_write_authorization: e.confirmWrite.checked,
@@ -2433,6 +2621,7 @@ async function authorizeAndStart() {
     }
     const sessionResult = await interactiveControlSession(deviceId, {
       operator: body.operator, experiment_id: body.experiment_id,
+      experimental_policy: body.experimental_policy,
       note: "Operator manual control via Inverter Control workspace",
     });
     applyControlResult(sessionResult);
@@ -2466,8 +2655,10 @@ async function startAuthorizedSession() {
   const e = state.elements;
   const operator = e.operatorInput.value.trim() || "owner-on-site";
   const experimentId = e.experimentInput.value.trim() || "manual-research-control";
+  const policy = selectedPolicyId(currentPayload(), currentPayload()?.manual_research || {}, null);
   const result = await runAction("Start authorized session", deviceId =>
     interactiveControlSession(deviceId, {operator, experiment_id: experimentId,
+      experimental_policy: policy,
       note: "Operator manual control via Inverter Control workspace"}));
   if (result?.request_status === "success") {
     state.authDialogOpen = false;
@@ -2874,8 +3065,11 @@ export async function loadControlTechnicalDiagnostics(deviceId, host) {
     } else {
       lines.push("No active session.");
     }
-    lines.push("", `Grid-import criteria envelope: ${JSON.stringify(manual.grid_import_criteria?.envelope || null)}`);
+    lines.push("", `Experimental policy: ${manual.experimental_policy || session?.experimental_policy || "battery_charging_no_additional_grid_import"}`);
+    lines.push(`Experimental policy info: ${JSON.stringify(manual.experimental_policy_info || null)}`);
+    lines.push(`Grid-import criteria envelope: ${JSON.stringify(manual.grid_import_criteria?.envelope || null)}`);
     lines.push(`Grid-import criteria evaluation: ${JSON.stringify(manual.grid_import_criteria?.evaluation || null)}`);
+    lines.push(`Archived violation evidence: ${JSON.stringify(session?.research_violation_history || [])}`);
     lines.push(`Integrated energy: ${JSON.stringify(manual.integrated_energy || null)}`);
     lines.push("", `Authorization: ${JSON.stringify(manual.authorization || {})}`);
     lines.push(`Continuous acquisition: ${JSON.stringify(manual.continuous_acquisition || {})}`);

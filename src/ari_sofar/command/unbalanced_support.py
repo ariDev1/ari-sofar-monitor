@@ -39,6 +39,43 @@ from ari_sofar.gateway.protocol import (
 from ari_sofar.gateway.security import TokenFileError, load_owner_only_token
 from ari_sofar.transport.channel import is_loopback_host
 
+EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID = (
+    "battery_charging_no_additional_grid_import")
+EXPERIMENTAL_POLICY_INVERTER_CHARACTERIZATION = "inverter_characterization"
+DEFAULT_EXPERIMENTAL_POLICY = EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID
+EXPERIMENTAL_POLICY_VALUES = (
+    EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID,
+    EXPERIMENTAL_POLICY_INVERTER_CHARACTERIZATION,
+)
+_EXPERIMENTAL_POLICY_ALIASES = {
+    "strict": EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID,
+    "no_additional_grid_import": EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID,
+    "battery_charging_without_additional_grid_consumption":
+        EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID,
+    "battery_charging_without_additional_grid_import":
+        EXPERIMENTAL_POLICY_BATTERY_CHARGING_NO_ADDITIONAL_GRID,
+    "characterization": EXPERIMENTAL_POLICY_INVERTER_CHARACTERIZATION,
+}
+
+
+def normalize_experimental_policy(value: Any, *,
+                                  default: str | None = None) -> str:
+    """Return a canonical experimental policy identifier or raise ValueError."""
+    if value is None:
+        if default is None:
+            raise ValueError("experimental_policy is required")
+        return default
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("experimental_policy must be non-empty text")
+    normalized = value.strip().lower()
+    normalized = _EXPERIMENTAL_POLICY_ALIASES.get(normalized, normalized)
+    if normalized not in EXPERIMENTAL_POLICY_VALUES:
+        raise ValueError(
+            "experimental_policy must be one of: " +
+            ", ".join(EXPERIMENTAL_POLICY_VALUES))
+    return normalized
+
+
 PHYSICAL_DEVICE_ID = "inverter_home"
 PHYSICAL_FIRMWARE = "V120005"
 PHYSICAL_PROTOCOL_VERSION = "01.36"
@@ -523,6 +560,7 @@ class PhysicalCommandAuthorization:
     revoked: bool = False
     allowed_commands: tuple[PhysicalCommandScope, ...] = ()
     purpose: str = "experiment"
+    experimental_policy: str = DEFAULT_EXPERIMENTAL_POLICY
     recovery_session_id: str | None = None
     recovery_snapshot_sha256: str | None = None
     recovery_original: Mapping[str, int] | None = None
@@ -591,6 +629,7 @@ class PhysicalCommandAuthorization:
             "revoked": bool(self.revoked),
             "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
             "purpose": self.purpose,
+            "experimental_policy": self.experimental_policy,
             "recovery_session_id": self.recovery_session_id,
         }
 
@@ -652,8 +691,8 @@ def load_physical_command_authorization(
             "Physical authorization missing field(s): " + ", ".join(missing))
     allowed_fields = set(required) | {
         "allow_fc06", "revoked", "allowed_register_address", "allowed_values",
-        "allowed_commands", "purpose", "recovery_session_id",
-        "recovery_snapshot_sha256", "recovery_original"}
+        "allowed_commands", "purpose", "experimental_policy",
+        "recovery_session_id", "recovery_snapshot_sha256", "recovery_original"}
     if "allowed_commands" not in data and not (
             "allowed_register_address" in data and "allowed_values" in data):
         raise PhysicalCommandError(
@@ -713,6 +752,12 @@ def load_physical_command_authorization(
     purpose = data.get("purpose", "experiment")
     if purpose not in ("experiment", "restore_only"):
         raise PhysicalCommandError("Physical authorization purpose is invalid")
+    try:
+        experimental_policy = normalize_experimental_policy(
+            data.get("experimental_policy"),
+            default=DEFAULT_EXPERIMENTAL_POLICY)
+    except ValueError as exc:
+        raise PhysicalCommandError(str(exc)) from exc
     if purpose == "restore_only":
         original = data.get("recovery_original")
         base_original_keys = {"energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS}
@@ -825,6 +870,7 @@ def load_physical_command_authorization(
         allowed_register_address=register_address,
         allowed_values=tuple(expected_values), function_code=COMMAND_FUNCTION_CODE,
         allowed_commands=scopes, purpose=purpose,
+        experimental_policy=experimental_policy,
         recovery_session_id=data.get("recovery_session_id"),
         recovery_snapshot_sha256=data.get("recovery_snapshot_sha256"),
         recovery_original=(dict(data["recovery_original"])

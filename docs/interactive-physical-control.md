@@ -815,3 +815,54 @@ semantic palette:
   in `/tmp/opencode/readability-*.png`; the full regression suite is run
   before publication. No physical writes are performed during interface
   verification; Labor and delta capacitors remain untouched.
+
+
+## 20. Restored instrument proportions and explicit experimental policies
+
+The section 19 global readability expansion was reverted for the measurement
+instrument. `base.css`, `layout.css`, `measurements.css` and `science.css` are
+back to the established `963c0b2` instrument proportions (header/navigation,
+device selection, AC/PCC tables, animated bars, DC/battery/internal panels,
+four-quadrant plot, history, row heights and the three theme token palettes).
+No global minimum font sizes or minimum control heights are imposed. The
+integrated Inverter Control panel was restyled to reuse the same compact mono/
+instrument typography, palette, border and spacing language; the five status
+states remain distinct but are consolidated into one inline status strip
+instead of five bordered cards. The live AC keys and measurement tables remain
+immediately visible below the panel at 1024×1024, and Self-use still collapses
+Passive scheduling without reserving an unused column.
+
+### Experimental policies
+
+Two policies are explicitly selectable before authorization, displayed with
+their applicable limits before the operator authorizes a session, and stored
+in the owner-only authorization file and active session:
+
+* `battery_charging_no_additional_grid_import` (**Battery charging without
+  additional grid consumption**, default, strict): preserves the existing
+  baseline-relative quantitative criteria defaults (60 W total, 40 W per-phase,
+  30 W rolling total, 20 W rolling per-phase, 0.25 Wh additional imported
+  energy; editable within the reviewed 200 W / 2 Wh envelope). The frontend
+  blocks increases in Gdes/Blo/Bup while a criterion is breached; reductions
+  and restoration remain available. Criteria remain experimental acceptance/
+  abort criteria, never electrical protections.
+* `inverter_characterization` (**Inverter characterization**): records all
+  active/reactive power, phase, PCC, signed LOAD, battery, PV, DC bus and grid
+  import/export energy flows and displays the strict reference margins as
+  observational rows only. Reference margins never report a blocking breach or
+  prevent intentional setting changes; physical command bounds, session
+  duration/command budgets, BMS/electrical/freshness protections, gateway
+  validation, readback verification and restoration remain unchanged. Actual
+  physical command ranges are not expanded by either policy.
+
+The policy is bound to the authorization and cannot be silently changed inside
+an active session; POST `.../control/research-envelope` rejects an
+`experimental_policy` change with `experimental_policy_fixed`. A session
+request whose policy differs from the active authorization is refused with
+`experimental_policy_mismatch`; physical apply/restore also rechecks policy
+binding. Baseline recapture remains an explicit operator action and never
+occurs automatically when selecting a policy. Resetting an active criteria
+window archives recorded violation entries in session
+`research_violation_history` (and audit evidence) rather than silently erasing
+them. No physical write path, gateway scope, acquisition owner or restoration
+contract was changed by the policy/interface work.
