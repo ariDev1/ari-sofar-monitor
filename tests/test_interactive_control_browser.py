@@ -625,6 +625,131 @@ def test_integrated_control_reactive_q_prepared_rows_and_restore(tmp_path):
         service["stop"]()
 
 
+def test_inverter_control_target_organization_terminology_and_atomic_schedule(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                # Operating mode is explicitly the overall energy management strategy.
+                mode_card = page.locator("#control-settings-card")
+                assert "Operating mode" in mode_card.inner_text()
+                assert "Overall energy management" in mode_card.inner_text()
+                assert "overall energy management strategy" in mode_card.inner_text().lower()
+                assert "0x1110" in (mode_card.get_attribute("title") or "")
+
+                # Grid (PCC) contains the feed-in limitation, not Inverter AC.
+                grid_card = page.locator("#control-grid-block")
+                assert grid_card.is_visible()
+                grid_text = grid_card.inner_text()
+                assert "Grid (PCC)" in grid_text
+                assert "Feed-in limitation" in grid_text
+                assert grid_card.locator("#control-feed-in-block").count() == 1
+                assert page.locator("#control-remote-block #control-feed-in-block").count() == 0
+                assert page.locator("#control-feed-in-description").inner_text().strip()
+                assert "0x1023/2" in (grid_card.get_attribute("title") or "")
+
+                # Inverter AC groups all four AC-terminal targets, distinguishes
+                # requested/verified targets from the actual measurement, and
+                # keeps protocol detail in tooltips/technical details.
+                remote = page.locator("#control-remote-block")
+                remote_text = remote.inner_text()
+                assert "Inverter AC" in remote_text
+                assert "verified readback targets" in remote_text.lower()
+                assert "inverter ac terminals" in page.locator(
+                    "#control-remote-description").inner_text().lower()
+                for label in ("Power factor target", "Active input limit",
+                              "Active output limit"):
+                    assert label in remote_text
+                actual_text = page.locator("#control-remote-actual").inner_text().lower()
+                assert "measured inverter" in actual_text
+                assert "actual electrical measurement" in actual_text
+                assert "0x1105" in page.locator("#control-remote-technical-body").text_content()
+                assert "0x1108" in (page.locator("#control-remote-mode")
+                                    .get_attribute("title") or "")
+                assert "0x1109" in page.locator(
+                    "#control-remote-block .control-prepared-row").nth(0).get_attribute("title")
+
+                # Experimental DC input terminology replaces PV production.
+                summary_text = page.locator("#control-summary-grid").inner_text().lower()
+                assert "dc input power" in summary_text
+                assert "pv production" not in page.locator(
+                    "#inverter-control-panel").inner_text().lower()
+
+                # Monitoring-only AC LOAD/EPS scope is explicit.
+                scope_note = page.locator("#control-ac-load-scope")
+                assert scope_note.is_visible()
+                assert "AC LOAD / EPS" in scope_note.inner_text()
+                assert "monitoring only" in scope_note.inner_text().lower()
+                assert "no independently commissioned direct power control" in \
+                    scope_note.inner_text().lower()
+
+                # Unbalanced Support and unresolved mechanisms stay in Commissioning
+                # with their commissioning restrictions and plain-language purpose.
+                if not page.locator("#control-commissioning").evaluate("e => e.open"):
+                    page.locator("#control-commissioning > summary").click()
+                unbalanced = page.locator(
+                    "#control-commissioning-functions "
+                    ".control-commissioning-row[data-function='unbalanced_support']")
+                unbalanced.wait_for(state="visible", timeout=5000)
+                assert "inverter phase compensation using pcc feedback" in \
+                    unbalanced.inner_text().lower()
+                assert "awaiting physical commissioning" in unbalanced.inner_text().lower()
+                assert "0x1038" in (unbalanced.get_attribute("title") or "")
+
+                # Passive mode keeps Grid (PCC) and Battery visually separated by
+                # electrical target while applying Gdes, Blo and Bup in one
+                # atomic six-word schedule write.
+                _authorize_ui(page)
+                page.locator("#control-mode-select").select_option("3")
+                page.locator("#control-mode-apply").click()
+                page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                assert service["fake_client"].writes == [(0x1110, [3])]
+                assert page.locator("#control-grid-block").is_visible()
+                assert "Grid (PCC)" in page.locator("#control-grid-block").inner_text()
+                gdes_row = page.locator("#control-gdes-group .control-schedule-row")
+                assert gdes_row.is_visible()
+                assert gdes_row.get_attribute("data-schedule") == "gdes_w"
+                assert "0x1187/2" in (gdes_row.get_attribute("title") or "")
+                battery = page.locator("#control-schedule-block")
+                assert battery.is_visible()
+                battery_text = battery.inner_text()
+                assert "Battery" in battery_text
+                assert "Blo" in battery_text and "Bup" in battery_text
+                assert "one atomic block" in page.locator(
+                    "#control-schedule-atomic-note").inner_text().lower()
+                assert "0x1187/6" in (page.locator("#control-bup-apply")
+                                      .get_attribute("title") or "")
+                for short, value in (("gdes", "150"), ("blo", "100"), ("bup", "250")):
+                    page.locator(f"#control-{short}-number").fill(value)
+                    page.locator(f"#control-{short}-number").dispatch_event("input")
+                page.wait_for_function("""() => !document.getElementById(
+                    'control-bup-apply').disabled""", timeout=10000)
+                page.locator("#control-bup-apply").click()
+                page.wait_for_function("""() => /Gdes 150 W, Blo 100 W, Bup 250 W applied and verified/
+                    .test(document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                assert service["fake_client"].writes == [
+                    (0x1110, [3]), (0x1187, encode_passive_setpoints(150, 100, 250))]
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
 def test_integrated_control_original_proportions_policy_and_fine_adjustment(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_control_service(tmp_path, with_template=True)
@@ -1092,8 +1217,9 @@ def test_integrated_control_pcc_sign_matches_instrument_and_details_stay_expanda
                 # Concise observation labels, and restore is not prominent before a session.
                 summary_text = page.locator("#control-summary-grid").inner_text().lower()
                 for label in ("grid now", "battery charging", "additional import",
-                              "pv production", "signed load", "duration", "criteria"):
+                              "dc input power", "signed load", "duration", "criteria"):
                     assert label in summary_text
+                assert "pv production" not in summary_text
                 assert page.locator("#control-restore-finish").is_hidden()
                 assert page.locator("#control-message").inner_text() == ""
                 # Baseline comparison is optional/collapsed in Measurement

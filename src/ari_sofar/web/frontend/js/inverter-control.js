@@ -58,7 +58,7 @@ const FALLBACK_POLICIES = {
 const LIVE_FIELDS = [
   ["battery_power_w", "Battery power", "W"],
   ["battery_charge_power_w", "Battery charge", "W"],
-  ["pv_power_w", "PV input", "W"],
+  ["pv_power_w", "DC input power", "W"],
   ["dc_bus_voltage_v", "DC bus voltage", "V"],
   ["inverter_operating_state", "Operating state", ""],
   ["energy_management_mode", "Actual mode", ""],
@@ -89,7 +89,7 @@ const LIVE_FIELDS = [
 
 const POWER_SERIES = [
   ["battery_power_w", "Battery", "battery"],
-  ["pv_power_w", "PV", "pv"],
+  ["pv_power_w", "DC input", "pv"],
   ["pcc_total_w", "PCC total", "pcc"],
   ["inverter_active_power_total_w", "Inverter AC", "inverter"],
 ];
@@ -102,14 +102,17 @@ const PHASE_SERIES = [
 const SCHEDULE_FIELDS = [
   {key: "gdes_w", short: "gdes", title: "Gdes",
    semantics: "+ import / − export",
-   tooltip: "Gdes command input convention: + grid import / − grid export " +
-     "(manufacturer-documented; distinct from measured SOFAR PCC telemetry sign)"},
+   tooltip: "Grid (PCC) Passive target Gdes (0x1187/2, atomic 0x1187/6 block): " +
+     "+ grid import / − grid export (manufacturer-documented command input " +
+     "convention; distinct from measured SOFAR PCC telemetry sign)"},
   {key: "blo_w", short: "blo", title: "Blo",
    semantics: "+ charge / − discharge",
-   tooltip: "Passive battery lower bound: + charging / − discharging"},
+   tooltip: "Battery Passive lower bound Blo (0x1189/2, atomic 0x1187/6 block): " +
+     "+ charging / − discharging"},
   {key: "bup_w", short: "bup", title: "Bup",
    semantics: "+ max charge",
-   tooltip: "Passive battery upper bound: maximum charging power"},
+   tooltip: "Battery Passive upper bound Bup (0x118B/2, atomic 0x1187/6 block): " +
+     "maximum charging power; Blo <= Bup"},
 ];
 const EXTENDED_SCHEDULE_FIELDS = [
   {key: "allowed_feed_in_w", short: "allowed-feed-in", title: "Allowed feed-in power",
@@ -358,6 +361,53 @@ const REMOTE_MODE_FUNCTIONS = [
   ["export_limit", "active_output_limit"],
   ["import_limit", "active_input_limit"],
 ];
+
+const FUNCTION_DESCRIPTIONS = {
+  reactive_power_target: {
+    text: "Inverter AC reactive Q target (Q/PF mutually exclusive).",
+    title: "Inverter AC reactive Q target · register 0x1108, five-word 0x1105/5 block",
+  },
+  power_factor_target: {
+    text: "Inverter AC power factor target (Q/PF mutually exclusive).",
+    title: "Inverter AC power factor target · register 0x1109, five-word 0x1105/5 block",
+  },
+  active_output_limit: {
+    text: "Inverter AC maximum active power export.",
+    title: "Inverter AC active output limit · register 0x1106, five-word 0x1105/5 block",
+  },
+  active_input_limit: {
+    text: "Inverter AC maximum active power import.",
+    title: "Inverter AC active input limit · register 0x1107, five-word 0x1105/5 block",
+  },
+  feed_in_limit: {
+    text: "Grid (PCC) exported-power limitation.",
+    title: "Grid (PCC) feed-in limitation · registers 0x1023/2",
+  },
+  gdes: {
+    text: "Grid (PCC) Passive grid-power target.",
+    title: "Grid (PCC) Gdes target · register 0x1187/2, atomic 0x1187/6 block",
+  },
+  blo: {
+    text: "Battery Passive lower charging bound.",
+    title: "Battery lower bound Blo · register 0x1189/2, atomic 0x1187/6 block",
+  },
+  bup: {
+    text: "Battery Passive upper charging bound.",
+    title: "Battery upper bound Bup · register 0x118B/2, atomic 0x1187/6 block",
+  },
+  unbalanced_support: {
+    text: "Inverter phase compensation using PCC feedback; commissioning restricted.",
+    title: "Unbalanced Support · register 0x1038/1 · commissioning restrictions remain",
+  },
+  remote_on_off: {
+    text: "Operational start/stop only; not electrical isolation.",
+    title: "Remote on/off · register 0x1104/1 · not physically commissioned",
+  },
+  extended_passive_schedule: {
+    text: "Extended Grid (PCC) feed-in/import limits; sign/scope unresolved.",
+    title: "Extended Passive scheduling · 0x1187/10 block · not physically commissioned",
+  },
+};
 
 function operatingCompatibility(payload) {
   const capabilities = payload?.control_capabilities || payload?.capabilities || {};
@@ -744,24 +794,40 @@ const REMOTE_MODES = {
     short: "Q", kpiLabel: "Q target", unit: "%", scale: 0.1,
     step: 0.1, digits: 1, defaultBounds: [-1000, 1000],
     applyLabel: "Apply reactive Q",
+    description: "Reactive power target at the inverter AC terminals " +
+      "(% of rated apparent power); Q/PF targets are mutually exclusive.",
+    tooltip: "Inverter AC reactive Q target (0x1108, five-word 0x1105/5 block, " +
+      "raw ×0.1 %); command sign convention provisional.",
   },
   power_factor: {
     key: "power_factor_setpoint_raw", title: "Power factor target",
     short: "PF", kpiLabel: "PF target", unit: "p.u.", scale: 0.01,
     step: 0.01, digits: 2, defaultBounds: [-100, 100],
     applyLabel: "Apply power factor",
+    description: "Power factor target at the inverter AC terminals; " +
+      "Q/PF targets are mutually exclusive.",
+    tooltip: "Inverter AC power factor target (0x1109, five-word 0x1105/5 block, " +
+      "raw ×0.01 p.u.).",
   },
   export_limit: {
     key: "active_export_limit_raw", title: "Active output limit",
     short: "output", kpiLabel: "output limit", unit: "%", scale: 0.1,
     step: 0.1, digits: 1, defaultBounds: [0, 1000],
     applyLabel: "Apply active output",
+    description: "Maximum active power exported at the inverter AC terminals " +
+      "(% of rated active power).",
+    tooltip: "Inverter AC active output limit (0x1106, five-word 0x1105/5 block, " +
+      "raw ×0.1 %).",
   },
   import_limit: {
     key: "active_import_limit_raw", title: "Active input limit",
     short: "import", kpiLabel: "import limit", unit: "%", scale: 0.1,
     step: 0.1, digits: 1, defaultBounds: [0, 1000],
     applyLabel: "Apply active input",
+    description: "Maximum active power drawn into the inverter AC terminals " +
+      "(% of rated active power).",
+    tooltip: "Inverter AC active input limit (0x1107, five-word 0x1105/5 block, " +
+      "raw ×0.1 %).",
   },
 };
 
@@ -1007,10 +1073,13 @@ function mountSkeleton() {
   const settingsStatus = el("p", {className: "control-note control-inline-status",
     id: "control-settings-status"}, "—");
 
-  // Operating mode — first control; controls follow the verified mode.
-  const settingsCard = el("section", {className: "control-card", id: "control-settings-card"});
+  // Operating mode — first control; overall energy management strategy.
+  const settingsCard = el("section", {className: "control-card", id: "control-settings-card",
+    title: "Operating mode: overall energy management strategy · register 0x1110/1"});
   const modeHeading = el("div", {className: "control-setting-heading"});
   modeHeading.append(el("h4", {}, "Operating mode"),
+    el("span", {className: "control-target-scope", id: "control-mode-scope"},
+      "Overall energy management"),
     el("strong", {className: "control-mode-actual", id: "control-mode-actual"}, "—"));
   const modeRow = el("div", {className: "control-setting-row"});
   const modeSelect = el("select", {id: "control-mode-select", "aria-label": "Inverter operating mode"});
@@ -1018,16 +1087,40 @@ function mountSkeleton() {
                      el("option", {value: "3"}, "Passive"));
   const modeApply = el("button", {type: "button", className: "control-apply", id: "control-mode-apply"}, "Apply mode");
   const modeVerified = el("span", {className: "control-verified", id: "control-mode-verified"}, "Verified: —");
+  const modeDescription = el("p", {className: "control-target-desc control-mode-desc",
+    id: "control-mode-description"},
+    "Selects the overall energy management strategy; Passive enables the atomic Gdes/Blo/Bup schedule.");
   modeRow.append(modeSelect, modeApply);
   const scheduleHint = el("span", {className: "control-inline-hint", id: "control-schedule-hint", hidden: true}, "");
   const modeNote = el("p", {className: "control-note control-note-compact", id: "control-mode-availability", hidden: true}, "");
-  settingsCard.append(modeHeading, modeRow, modeVerified, modeNote);
+  settingsCard.append(modeHeading, modeRow, modeVerified, modeDescription, modeNote);
 
-  // Battery and grid scheduling (Passive)
-  const scheduleBlock = el("section", {className: "control-card control-setting-block", id: "control-schedule-block"});
+  // Grid (PCC) — Gdes Passive target and feed-in limitation share the grid
+  // connection point, but remain separate commands and authorization scopes.
+  const gridBlock = el("section", {className: "control-card control-grid-block",
+    id: "control-grid-block",
+    title: "Grid (PCC): Gdes Passive target (0x1187/2) and feed-in limitation (0x1023/2)"});
+  const gridHeading = el("div", {className: "control-setting-heading"});
+  gridHeading.append(el("h4", {}, "Grid (PCC)"));
+  const gridDescription = el("p", {className: "control-target-desc",
+    id: "control-grid-description"},
+    "Grid connection point (PCC): Gdes sets the Passive grid-power target; " +
+    "feed-in limitation caps power exported at the PCC.");
+  const gdesGroup = el("div", {className: "control-target-group",
+    id: "control-gdes-group", dataset: {target: "grid-pcc"}, hidden: true});
+  gridBlock.append(gridHeading, gridDescription, gdesGroup);
+
+  // Battery — Blo/Bup Passive bounds. Gdes, Blo and Bup are split visually by
+  // electrical target but stay one atomic six-word Passive schedule write.
+  const scheduleBlock = el("section", {className: "control-card control-setting-block control-battery-block",
+    id: "control-schedule-block", dataset: {target: "battery"},
+    title: "Battery: Blo (0x1189/2) and Bup (0x118B/2), applied atomically with Gdes in 0x1187/6"});
   const scheduleHeading = el("div", {className: "control-setting-heading"});
-  scheduleHeading.append(el("h4", {}, "Battery & grid scheduling"));
-  scheduleBlock.append(scheduleHeading);
+  scheduleHeading.append(el("h4", {}, "Battery"));
+  const batteryDescription = el("p", {className: "control-target-desc",
+    id: "control-battery-description"},
+    "Battery charging bounds in Passive: Blo lower, Bup upper " +
+    "(+ charge / − discharge; Blo ≤ Bup).");
   const scheduleBody = el("div", {id: "control-schedule-body"});
   const scheduleRows = {};
   for (const spec of SCHEDULE_FIELDS) {
@@ -1046,9 +1139,10 @@ function mountSkeleton() {
       step: "1", value: "0", "aria-label": `${spec.title} slider watts`});
     const number = el("input", {type: "number", id: `control-${spec.short}-number`,
       step: "1", value: "0", "aria-label": `${spec.title} precise watts`});
-    const row = el("div", {className: "control-schedule-row", dataset: {schedule: spec.key}});
+    const row = el("div", {className: "control-schedule-row", dataset: {schedule: spec.key},
+      title: spec.tooltip});
     row.append(title, stats, slider, number, el("span", {className: "control-unit"}, "W"));
-    scheduleBody.append(row);
+    (spec.key === "gdes_w" ? gdesGroup : scheduleBody).append(row);
     scheduleRows[spec.key] = {actual, proposed, verified, slider, number, row};
   }
   const extendedScheduleBlock = el("div", {className: "control-extended-schedule",
@@ -1085,7 +1179,9 @@ function mountSkeleton() {
   extendedScheduleBlock.append(extendedActions);
 
   const bupApply = el("button", {type: "button", className: "control-apply",
-    id: "control-bup-apply"}, "Apply schedule");
+    id: "control-bup-apply",
+    title: "Apply Gdes, Blo and Bup together in one atomic six-word FC16 0x1187/6 block"},
+    "Apply schedule");
   const bupModeHint = el("span", {className: "control-verified control-mode-required",
     id: "control-bup-mode-hint"}, "");
   const scheduleActions = el("div", {className: "control-schedule-actions"});
@@ -1093,14 +1189,22 @@ function mountSkeleton() {
   const bupReadback = el("span", {className: "control-verified control-schedule-readback",
     id: "control-bup-readback"}, "Latest readback: —");
   scheduleActions.append(bupReadback);
-  scheduleBody.append(scheduleActions);
-  scheduleBlock.append(scheduleBody);
+  const scheduleAtomicNote = el("p", {className: "control-note control-note-compact control-schedule-atomic-note",
+    id: "control-schedule-atomic-note"},
+    "Gdes (Grid PCC), Blo and Bup (Battery) are applied together as one atomic block.");
+  scheduleBody.append(scheduleAtomicNote, scheduleActions);
+  scheduleBlock.append(scheduleHeading, batteryDescription, scheduleBody);
 
-  // AC power regulation — reactive Q with prominent requested/verified/measured readouts.
-  const remoteBlock = el("section", {className: "control-card control-remote-block", id: "control-remote-block"});
+  // Inverter AC — active limits, reactive Q and power factor targets at the
+  // inverter AC terminals via one atomic five-word 0x1105/5 block.
+  const remoteBlock = el("section", {className: "control-card control-remote-block", id: "control-remote-block",
+    title: "Inverter AC terminals: active output/input limits, reactive Q and power factor targets · five-word 0x1105/5 block"});
   const remoteHeading = el("div", {className: "control-setting-heading"});
-  remoteHeading.append(el("h4", {}, "AC power regulation"),
+  remoteHeading.append(el("h4", {}, "Inverter AC"),
     el("span", {className: "control-actual-line", id: "control-remote-state"}, "—"));
+  const remoteDescription = el("p", {className: "control-target-desc",
+    id: "control-remote-description"},
+    "Reactive Q target at the inverter AC terminals; Q/PF targets are mutually exclusive.");
   const remoteProposed = el("div", {className: "control-kpi-value control-verified-proposed",
     id: "control-remote-proposed"}, "Proposed Q target: —");
   const remoteVerified = el("div", {className: "control-kpi-value control-verified-command",
@@ -1117,7 +1221,7 @@ function mountSkeleton() {
   remoteKpis.append(proposedCell, verifiedCell, actualCell);
 
   const remoteModeSelect = el("select", {
-    id: "control-remote-mode", "aria-label": "AC power regulation function"});
+    id: "control-remote-mode", "aria-label": "Inverter AC target function"});
   const remoteModeRow = el("div", {className: "control-setting-row control-remote-mode-row"});
   remoteModeRow.append(el("label", {className: "control-fine-label", for: "control-remote-mode"},
     "Regulation function"), remoteModeSelect);
@@ -1142,50 +1246,64 @@ function mountSkeleton() {
   fineRow.append(fineLabel, remoteSlider);
   const remoteNote = el("p", {className: "control-note control-note-compact", id: "control-remote-note"}, "");
   const preparedRows = el("div", {className: "control-prepared-grid"});
+  preparedRows.append(el("span", {className: "control-prepared-title",
+    id: "control-prepared-title"}, "Verified readback targets"));
   const preparedSpecs = [
-    ["control-pf", "Power factor target", "p.u."],
-    ["control-import", "Active input limit", "%"],
-    ["control-export", "Active output limit", "%"],
+    ["control-pf", "Power factor target", "p.u.",
+      "Inverter AC power factor target · register 0x1109, five-word 0x1105/5 block"],
+    ["control-import", "Active input limit", "%",
+      "Inverter AC active input limit · register 0x1107, five-word 0x1105/5 block"],
+    ["control-export", "Active output limit", "%",
+      "Inverter AC active output limit · register 0x1106, five-word 0x1105/5 block"],
   ];
   const preparedInputs = {};
-  for (const [id, label, unit] of preparedSpecs) {
-    const row = el("div", {className: "control-prepared-row"});
+  for (const [id, label, unit, tooltip] of preparedSpecs) {
+    const row = el("div", {className: "control-prepared-row", title: tooltip});
     const name = el("span", {className: "control-prepared-label"}, label);
     const value = el("strong", {className: "control-prepared-value", id: `${id}-value`}, "—");
     row.append(name, value, el("span", {className: "control-unit"}, unit));
     preparedRows.append(row);
     preparedInputs[id] = value;
   }
+  // Feed-in limitation lives at Grid (PCC), not with Inverter AC targets.
   const feedInBlock = el("div", {className: "control-feed-in-block",
     id: "control-feed-in-block", hidden: true});
-  const feedInHeading = el("div", {className: "control-setting-heading"});
+  const feedInHeading = el("div", {className: "control-setting-heading",
+    title: "Grid (PCC) feed-in limitation · registers 0x1023/2; Self-use commissioning"});
   feedInHeading.append(el("strong", {}, "Feed-in limitation"),
     el("span", {className: "control-commission-tag",
       id: "control-feed-in-tag"}, "Awaiting commissioning"));
+  const feedInDescription = el("p", {className: "control-target-desc",
+    id: "control-feed-in-description"},
+    "Limits active power exported at the grid connection point (PCC).");
   const feedInRow = el("div", {className: "control-setting-row control-feed-in-row"});
   const feedInMode = el("select", {id: "control-feed-in-mode",
-    "aria-label": "Feed-in limitation mode"});
+    "aria-label": "Feed-in limitation mode",
+    title: "Feed-in limitation mode at Grid (PCC) · register 0x1023/2"});
   feedInMode.append(
     el("option", {value: "0"}, "0 · Disabled"),
     el("option", {value: "1"}, "1 · Default feed-in / anti-backflow"),
   );
   const feedInPower = el("input", {type: "number", id: "control-feed-in-power",
-    step: "100", min: "0", value: "0", "aria-label": "Feed-in power limit watts"});
+    step: "100", min: "0", value: "0", "aria-label": "Feed-in power limit watts",
+    title: "Grid (PCC) feed-in power limit in W · register 0x1024"});
   const feedInApply = el("button", {type: "button", className: "control-apply",
-    id: "control-feed-in-apply"}, "Apply feed-in limit");
+    id: "control-feed-in-apply",
+    title: "Apply Grid (PCC) feed-in limitation as one 0x1023/2 block"}, "Apply feed-in limit");
   feedInRow.append(feedInMode, feedInPower, el("span", {className: "control-unit"}, "W"),
     feedInApply);
   const feedInNote = el("p", {className: "control-note control-note-compact",
     id: "control-feed-in-note"}, "");
-  feedInBlock.append(feedInHeading, feedInRow, feedInNote);
+  feedInBlock.append(feedInHeading, feedInDescription, feedInRow, feedInNote);
+  gridBlock.append(feedInBlock);
   const remoteTechnicalDetails = el("details", {className: "control-technical-details",
     id: "control-remote-technical"});
   remoteTechnicalDetails.append(el("summary", {}, "Technical target & raw readback details"));
   const remoteTechnicalBody = el("div", {className: "control-technical-body",
     id: "control-remote-technical-body"}, "—");
   remoteTechnicalDetails.append(remoteTechnicalBody);
-  remoteBlock.append(remoteHeading, remoteModeRow, remoteKpis, reactiveInputRow,
-    fineRow, remoteNote, preparedRows, feedInBlock, remoteTechnicalDetails);
+  remoteBlock.append(remoteHeading, remoteDescription, remoteModeRow, remoteKpis,
+    reactiveInputRow, fineRow, remoteNote, preparedRows, remoteTechnicalDetails);
 
   // Explicit commissioning section: uncommissioned/mode-limited functions stay
   // accessible here instead of being mixed with normally available controls.
@@ -1201,15 +1319,15 @@ function mountSkeleton() {
   const commissioningRemote = el("div", {className: "control-commissioning-remote",
     id: "control-commissioning-remote"});
   const commissioningRemoteHeading = el("div", {className: "control-setting-heading"});
-  commissioningRemoteHeading.append(el("strong", {}, "AC regulation commissioning"),
+  commissioningRemoteHeading.append(el("strong", {}, "Inverter AC commissioning"),
     el("span", {className: "control-verified", id: "control-commissioning-remote-status"}, "—"));
   const commissioningRemoteRow = el("div", {className: "control-setting-row"});
   const commissioningRemoteMode = el("select", {
     id: "control-commissioning-remote-mode",
-    "aria-label": "Commissioning AC regulation function"});
+    "aria-label": "Commissioning Inverter AC target function"});
   const commissioningRemoteValue = el("input", {type: "number",
     id: "control-commissioning-remote-value", step: "0.1", value: "0",
-    inputmode: "decimal", "aria-label": "Commissioning AC regulation target"});
+    inputmode: "decimal", "aria-label": "Commissioning Inverter AC target"});
   const commissioningRemoteUnit = el("span", {className: "control-unit",
     id: "control-commissioning-remote-unit"}, "%");
   const commissioningRemoteApply = el("button", {type: "button",
@@ -1283,7 +1401,7 @@ function mountSkeleton() {
     makeSummaryCell("now", "Grid now", "control-summary-now"),
     makeSummaryCell("battery", "Battery charging", "control-summary-battery"),
     makeSummaryCell("additional", "Additional import", "control-summary-additional"),
-    makeSummaryCell("pv", "PV production", "control-summary-pv"),
+    makeSummaryCell("pv", "DC input power", "control-summary-pv"),
     makeSummaryCell("load", "Signed LOAD", "control-summary-load"),
     makeSummaryCell("observation", "Duration", "control-summary-observation"),
     makeSummaryCell("criteria", "Criteria", "control-summary-criteria"),
@@ -1329,8 +1447,12 @@ function mountSkeleton() {
   experimentCard.append(experimentHeading, policySummary, workflow, experimentStatus, summaryGrid,
     criteriaDetails);
 
+  const acLoadScopeNote = el("p", {className: "control-scope-note control-monitoring-scope",
+    id: "control-ac-load-scope"},
+    "AC LOAD / EPS: monitoring only · no independently commissioned direct power control.");
   const controlsColumn = el("div", {className: "control-controls-column"});
-  controlsColumn.append(settingsCard, scheduleBlock, remoteBlock);
+  controlsColumn.append(settingsCard, gridBlock, remoteBlock, scheduleBlock,
+    acLoadScopeNote);
   const observationColumn = el("div", {className: "control-observation-column"});
   observationColumn.append(experimentCard, commissioning);
   const mainGrid = el("div", {className: "control-main-grid"});
@@ -1348,7 +1470,10 @@ function mountSkeleton() {
     authorizeStart, authorizeRestore, startSession, cancelAuth, authStatusDetail,
     authTechnical, authTechnicalBody, authValidityDetail,
     settingsStatus, modeHeading, modeActual: document.getElementById("control-mode-actual"),
-    modeSelect, modeApply, modeVerified, modeNote,
+    modeSelect, modeApply, modeVerified, modeNote, modeDescription,
+    gridBlock, gridDescription, gdesGroup, feedInDescription,
+    batteryDescription, scheduleAtomicNote,
+    commissioningRemoteHeading, acLoadScopeNote,
     commissioning, commissioningCount: document.getElementById("control-commissioning-count"),
     commissioningFunctions, commissioningRemote, commissioningRemoteMode,
     commissioningRemoteValue, commissioningRemoteUnit, commissioningRemoteApply,
@@ -1369,7 +1494,7 @@ function mountSkeleton() {
     remoteOnOffTag: document.getElementById("control-remote-on-off-tag"),
     bupApply, bupModeHint, bupReadback,
     remoteBlock, remoteSlider, remoteValue, remoteUnit, remoteApply, remoteVerified,
-    remoteModeSelect,
+    remoteModeSelect, remoteDescription,
     remoteProposed, remoteActual, remoteNote, remoteState: document.getElementById("control-remote-state"),
     remoteMinus, remotePlus, fineLabel, remoteTechnicalDetails, remoteTechnicalBody,
     preparedInputs,
@@ -1717,25 +1842,25 @@ function renderAuthorization(payload, manual, session) {
     const rows = manual.restoration_renewal_available
       ? [
           ["Restore original configuration",
-           "Exact captured mode, Passive schedule and AC regulation/feed-in block when used. No experimental changes."],
+           "Exact captured overall mode, Grid/Battery Passive schedule and Inverter AC/feed-in block when used. No experimental changes."],
         ]
       : [
-          ["Operating mode", "Self-use 0 / Passive 3 — scope 0x1110 (selects mode only)"],
-          ["Reactive power target", "Scope 0x1105/5 · Self-use · Q/PF mutually exclusive"],
-          ["Power factor target", "Scope 0x1105/5 · Self-use · Q/PF mutually exclusive"],
-          ["Active output limit", "Scope 0x1105/5 · Self-use"],
-          ["Active input limit", "Scope 0x1105/5 · Self-use"],
-          ["Gdes / Blo / Bup schedule", "Scope 0x1187/6 · usable only in verified Passive mode"],
+          ["Operating mode", "Overall energy management · Self-use 0 / Passive 3 — scope 0x1110 (selects mode only)"],
+          ["Reactive power target", "Inverter AC · Scope 0x1105/5 · Self-use · Q/PF mutually exclusive"],
+          ["Power factor target", "Inverter AC · Scope 0x1105/5 · Self-use · Q/PF mutually exclusive"],
+          ["Active output limit", "Inverter AC · Scope 0x1105/5 · Self-use"],
+          ["Active input limit", "Inverter AC · Scope 0x1105/5 · Self-use"],
+          ["Gdes / Blo / Bup schedule", "Grid (PCC) Gdes + Battery Blo/Bup · atomic Scope 0x1187/6 · Passive mode only"],
           ["Feed-in limitation",
            feedInSelected
-             ? "Scope 0x1023/2 included by opt-in · Self-use"
-             : "Requires explicit 0x1023/2 opt-in below · Self-use"],
+             ? "Grid (PCC) · Scope 0x1023/2 included by opt-in · Self-use"
+             : "Grid (PCC) · requires explicit 0x1023/2 opt-in below · Self-use"],
           ["Remote on/off",
            remoteOnOffSelected
-             ? "Scope 0x1104/1 included by opt-in · Self-use · not commissioned"
+             ? "Combined AC · Scope 0x1104/1 included by opt-in · Self-use · not commissioned"
              : remoteOnOffAvailable
-               ? "Optional 0x1104/1 opt-in below · Self-use · not commissioned"
-               : "Requires deployed 0x1104/1 gateway rule and explicit opt-in · not commissioned"],
+               ? "Combined AC · optional 0x1104/1 opt-in below · Self-use · not commissioned"
+               : "Combined AC · requires deployed 0x1104/1 gateway rule and explicit opt-in · not commissioned"],
         ];
     for (const [label, detail] of rows) {
       const row = el("div", {className: "control-auth-scope-row"});
@@ -1759,13 +1884,13 @@ function renderAuthorization(payload, manual, session) {
   const capabilityNote = controlCapabilityNote(payload);
   sameText(e.authSetupNote, manual.restoration_renewal_available
     ? "Restoration only: restore the exact captured original operating mode, Passive schedule " +
-      "and AC regulation block. No experimental adjustments are permitted."
+      "and Inverter AC block. No experimental adjustments are permitted."
     : !capabilityNote && setup.configured
       ? `Authorized scope (not an operating mode): mode selection 0x1110, Passive schedule ` +
         `(${scheduleBoundsText(setupBounds)}` +
         (compatibility.extendedAvailable && e.extendedScopeInput?.checked === true
           ? "; optional ten-word 0x1187/10 extended scope included" : "") +
-        `), AC regulation 0x1105/5,` +
+        `), Inverter AC 0x1105/5,` +
         (feedInAvailable
           ? (e.feedInScopeInput?.checked === true
             ? " and 0x1023/2 feed-in limitation (explicit opt-in included)."
@@ -1981,7 +2106,7 @@ function energySummaryLine(label, item, evaluation = null, includeAdditional = f
   }
   parts.push(
     `battery charge ${formatWh(wh.battery_charge_power_w)}`,
-    `PV ${formatWh(wh.pv_power_w)}`,
+    `DC input ${formatWh(wh.pv_power_w)}`,
     `inverter ${formatWh(wh.inverter_ac_power_w)}`,
     `load ${formatWh(wh.load_power_w)}`);
   return `${label}: ${parts.join(" · ")}`;
@@ -2308,12 +2433,18 @@ function renderCommissioning(payload, manual, session) {
         : (item.status_label || functionOperatingLabel(item.status));
       const status = el("span", {className: "control-commission-status",
         dataset: {status: rowStatus}}, rowLabel);
+      const descriptionInfo = FUNCTION_DESCRIPTIONS[item.id];
       const details = [
         ...(Array.isArray(item.reasons) ? item.reasons : []),
         ...(capability.gateway_capability_reason ? [capability.gateway_capability_reason] : []),
+        ...(descriptionInfo?.title ? [descriptionInfo.title] : []),
       ];
       if (details.length) row.title = details.join(", ");
       row.append(label, status);
+      if (descriptionInfo?.text) {
+        row.append(el("span", {className: "control-commissioning-desc"},
+          descriptionInfo.text));
+      }
       e.commissioningFunctions.append(row);
     }
   }
@@ -2491,9 +2622,12 @@ function renderSettings(payload, manual, session) {
   const passiveActive = Number(verifiedMode) === 3 &&
     functionOperatingStatus(payload, "gdes") === "applicable";
   e.scheduleBlock.dataset.applicable = String(passiveActive);
-  // Passive scheduling is hidden completely outside verified Passive mode.
+  // Passive scheduling (Grid PCC Gdes + Battery Blo/Bup) is hidden completely
+  // outside verified Passive mode, while the grid card can still show feed-in.
   e.scheduleBlock.hidden = !passiveActive;
   if (e.scheduleBody) e.scheduleBody.hidden = !passiveActive;
+  if (e.gdesGroup) e.gdesGroup.hidden = !passiveActive;
+  if (e.gridBlock) e.gridBlock.dataset.passive = String(passiveActive);
   const displayValues = scheduleControlValues(payload, manual, session, {clamp: true});
   const rawValues = scheduleControlValues(payload, manual, session);
   const verifiedValues = scheduleVerifiedValues(manual, session);
@@ -2523,7 +2657,8 @@ function renderSettings(payload, manual, session) {
     ? "Requires verified Passive mode."
     : scheduleApplyReason(payload, manual, session, rawValues);
   e.bupApply.disabled = Boolean(scheduleReason || !canControl);
-  e.bupApply.title = scheduleReason;
+  e.bupApply.title = scheduleReason ||
+    "Apply Gdes, Blo and Bup together in one atomic six-word FC16 0x1187/6 block";
   sameText(e.bupModeHint, passiveActive ? scheduleReason : "");
   e.bupModeHint.dataset.required = String(Boolean(passiveActive && scheduleReason));
   const lastApply = session?.last_apply || {};
@@ -2645,6 +2780,9 @@ function renderSettings(payload, manual, session) {
     e.remoteModeSelect.value = remoteMode;
   }
   const spec = remoteModeSpec(payload, remoteMode);
+  if (e.remoteDescription) sameText(e.remoteDescription, spec.description || "");
+  if (e.remoteModeSelect) e.remoteModeSelect.title = spec.tooltip || "";
+  if (e.remoteValue) e.remoteValue.title = spec.tooltip || "";
   const targetValue = remoteEngineeringValue(payload, spec.key);
   const qDraft = state.remoteDraftValue !== null ? state.remoteDraftValue
     : (document.activeElement === e.remoteValue ? Number(e.remoteValue.value) : targetValue);
@@ -2688,7 +2826,7 @@ function renderSettings(payload, manual, session) {
   if (e.remoteMinus) e.remoteMinus.disabled = remoteDisabled;
   if (e.remotePlus) e.remotePlus.disabled = remoteDisabled;
   e.remoteApply.disabled = Boolean(remoteReason || remoteDisabled);
-  e.remoteApply.title = remoteReason;
+  e.remoteApply.title = remoteReason || spec.tooltip || "";
   e.remoteApply.textContent = spec.applyLabel;
   sameText(e.remoteUnit, spec.unit);
   const flagValue = Number(flags ?? 0);
@@ -2713,11 +2851,11 @@ function renderSettings(payload, manual, session) {
   renderKpiValue(e.remoteProposed, `Proposed ${spec.kpiLabel}`,
     Number.isFinite(Number(qDraft))
       ? `${Number(Number(qDraft).toFixed(spec.digits))} ${spec.unit}` : "—",
-    (state.remoteDraftValue === null ? "matches verified" : "requested") +
+    `requested target · ${state.remoteDraftValue === null ? "matches verified" : "edited"}` +
     ` · ${spec.step} ${spec.unit} steps`);
   renderKpiValue(e.remoteVerified, `Verified ${spec.kpiLabel}`,
     formatRemoteTargetValue(spec, targetValue),
-    `command ${spec.unit} sign · readback verified`);
+    `verified command target · command ${spec.unit} sign · readback verified`);
   if (remoteMode === "reactive_q" || remoteMode === "power_factor") {
     const measuredQ = manual.live?.values?.inverter_reactive_power_total_var;
     const qBaseline = baselineForField("inverter_reactive_power_total");
@@ -2727,7 +2865,7 @@ function renderSettings(payload, manual, session) {
         `${qBaseline.difference === null ? "—" : formatSigned(qBaseline.difference, "var")}`;
     renderKpiValue(e.remoteActual, "Measured inverter Q total (reported sign)",
       measuredQ === null || measuredQ === undefined ? "—" : formatSigned(measuredQ, "var"),
-      baselineQText);
+      `actual electrical measurement · ${baselineQText}`);
     e.remoteActual.append(el("span", {className: "sr-only"},
       "Command % sign separate from reported sign · power base not established"));
   } else {
@@ -2739,7 +2877,7 @@ function renderSettings(payload, manual, session) {
         `${pBaseline.difference === null ? "—" : formatSigned(pBaseline.difference, "W")}`;
     renderKpiValue(e.remoteActual, "Measured inverter P total (reported sign)",
       measuredP === null || measuredP === undefined ? "—" : formatSigned(measuredP, "W"),
-      baselinePText);
+      `actual electrical measurement · ${baselinePText}`);
     e.remoteActual.append(el("span", {className: "sr-only"},
       "Aggregate percentage limit · not a PCC watt target or battery charge command"));
   }
@@ -2791,6 +2929,7 @@ function renderSettings(payload, manual, session) {
     !["applicability_not_verified", "not_applicable"].includes(feedInStatus);
   const feedInVisible = Boolean(feedInImplemented && feedInSupported);
   if (e.feedInBlock) e.feedInBlock.hidden = !feedInVisible;
+  if (e.gridBlock) e.gridBlock.hidden = !(passiveActive || feedInVisible);
   if (e.feedInTag) {
     const tagText = !feedInGatewayOk ? "Gateway support unavailable"
       : feedInStatus === "applicable" ? "Commissioned · Self-use"
@@ -2840,7 +2979,8 @@ function renderSettings(payload, manual, session) {
                     : "";
     sameText(e.feedInNote, reason);
     e.feedInNote.hidden = !reason;
-    e.feedInApply.title = reason;
+    e.feedInApply.title = reason ||
+      "Apply Grid (PCC) feed-in limitation as one 0x1023/2 block";
   }
   renderCommissioning(payload, manual, session);
 }
@@ -2861,7 +3001,7 @@ function renderLiveValues(manual, payload = null) {
     const wh = item.energy_wh || {};
     const fmt = value => formatWh(value);
     return `${item.duration_s || 0}s / ${item.sample_count || 0} samples · battery charge ${fmt(wh.battery_charge_power_w)} · ` +
-      `PV ${fmt(wh.pv_power_w)} · grid import ${fmt(wh.grid_import_power_w)} · export ${fmt(wh.grid_export_power_w)} · ` +
+      `DC input ${fmt(wh.pv_power_w)} · grid import ${fmt(wh.grid_import_power_w)} · export ${fmt(wh.grid_export_power_w)} · ` +
       `inverter ${fmt(wh.inverter_ac_power_w)} · load ${fmt(wh.load_power_w)}`;
   };
   sameText(state.elements.energyOne, `Session integrated energy: ${energyText(energy.session)}`);
@@ -3329,7 +3469,7 @@ function renderExperiment(payload, manual, session) {
     "neutral", batteryPower);
   const pvPower = finiteNumber(liveValues.pv_power_w);
   setSummary("pv", pvPower === null ? "—" : formatNumber(pvPower, "W"),
-    pvPower === null ? "no sample" : "PV input total", "neutral", pvPower);
+    pvPower === null ? "no sample" : "experimental DC input", "neutral", pvPower);
   const loadPower = finiteNumber(liveValues.load_active_power_total_w);
   setSummary("load", loadPower === null ? "—" : formatSigned(loadPower, "W"),
     loadPower === null ? "no sample" : "signed AC load", "neutral", loadPower);

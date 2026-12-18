@@ -873,7 +873,7 @@ semantic palette:
   Passive scheduling collapses completely when inactive. The reactive control
   card and experiment observation column are arranged side by side on desktop
   so requested/verified/measured reactive values, grid import/export, battery
-  power/change, PV production, signed LOAD, additional import vs baseline,
+  power/change, DC input power, signed LOAD, additional import vs baseline,
   observation duration and criterion status remain visible during adjustment.
 * Reactive power adjustment adds minus/plus 0.1 % step buttons, keyboard
   ArrowUp/ArrowDown (0.1 %) and PageUp/PageDown (1 %) support, a large 0.1 %
@@ -884,7 +884,7 @@ semantic palette:
   and Δ from baseline remain distinct; the power base is not assumed.
 * Experiment observation now shows a compact readable summary (grid now,
   rolling mean, additional import vs baseline, battery/change, observation
-  duration/samples, PV production, signed LOAD and criteria status). The full
+  duration/samples, DC input power, signed LOAD and criteria status). The full
   quantitative criteria table, raw energy breakdown, protections note and
   criteria margins are available in an expandable section; actual violations
   remain visible in the prominent yellow breach banner and auto-expand the
@@ -989,7 +989,7 @@ instrument baseline toolbar labels/presentation.
 * **Simplified experiment observation.** The summary presents Grid now
   (original SOFAR sign, unvalidated), Battery charging (signed battery power and
   charge/discharge state), Additional import (normalized vs baseline),
-  PV production, Signed LOAD, Duration, Criterion status and normalized rolling
+  DC input power, Signed LOAD, Duration, Criterion status and normalized rolling
   mean. Policy/energy/criteria prose is behind the existing expandable details
   section; detailed rows are unchanged.
 * **Distinct baselines.** The main measurement instrument no longer carries a
@@ -1417,3 +1417,38 @@ with authorization revoked.
   `0x1135/1` remain mask-unsupported on both devices. No new gateway
   permission, physical write or control scope was added; see
   [readiness mechanism selection](research/ac-power-regulation-and-command-readiness.md#7-mechanism-selection-after-compact-authorization-review-2026-12-18).
+
+## 30. Explicit electrical target organization and DC input terminology (2026-12-18)
+
+The Inverter Control interface now names the electrical target location of every
+control without changing command encoding, grouping, authorization, gateway
+permissions, restoration or safety gates:
+
+* **Operating mode** is labelled as the overall energy management strategy.
+* **Grid (PCC)** contains the Passive Gdes target and feed-in limitation; the
+  feed-in block moved out of the Inverter AC card but remains a separate
+  `0x1023/2` command and opt-in scope.
+* **Inverter AC** groups reactive Q target, power factor target, active output
+  limit and active input limit. Requested/verified targets remain distinct from
+  the measured inverter AC electrical value (`actual electrical measurement`
+  meta), and verified readback targets are labelled.
+* **Battery** contains the Passive Blo lower and Bup upper bounds. Gdes remains
+  in Grid (PCC) and Blo/Bup in Battery, but the UI explicitly states and uses
+  one atomic six-word `0x1187/6` Apply schedule write; no separate physical
+  writes or changed command semantics were introduced.
+* **Unbalanced Support** remains in the collapsed Commissioning section with
+  its existing restrictions and now states its purpose: inverter phase
+  compensation using PCC feedback. Unresolved/mode-limited mechanisms remain in
+  Commissioning.
+* **AC LOAD / EPS** is explicitly identified as monitoring only, with no
+  independently commissioned direct power control.
+* Concise plain-language descriptions were added to each group/control; register
+  addresses and protocol caveats remain in tooltips or existing technical
+  details. **PV production** was replaced by **DC input power** where the
+  integrated panel describes the inverter's experimental DC input circuit.
+
+Synthetic browser coverage asserts the organization, descriptions, tooltips,
+monitoring-only scope, Commissioning description/restriction, DC input label,
+and that Passive Gdes/Blo/Bup still produce exactly one six-word schedule write.
+No physical Modbus write or configuration/gateway permission change is part of
+this interface change.
