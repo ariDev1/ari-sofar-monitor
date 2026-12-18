@@ -333,9 +333,12 @@ TOU_TIMED_PEAK_PLAN = DiagnosticPlan(
                      0x1100, "tou_timed_peak")),
     "TOU, timed-operation and Peak Shaving read-only settings; mask-gated "
     "FC03 evidence every 6 h (no polling-rate increase, no writes)")
+# Place the infrequent plan before the longer passive/tail plans so its first
+# 6 h snapshot is not starved by the 5/10 s plans, while preserving the relative
+# order and definitions of every existing candidate10 plan.
 CONTROL_PLANS_CANDIDATE11 = (
-    *CONTROL_PLANS_CANDIDATE10[:12], TOU_TIMED_PEAK_PLAN,
-    *CONTROL_PLANS_CANDIDATE10[12:])
+    *CONTROL_PLANS_CANDIDATE10[:5], TOU_TIMED_PEAK_PLAN,
+    *CONTROL_PLANS_CANDIDATE10[5:])
 PLAN_BY_NAME = {plan.name: plan for plan in PLANS}
 CONTROL_PLAN_BY_NAME = {plan.name: plan for plan in CONTROL_PLANS}
 CONTROL_PLAN_BY_NAME_CANDIDATE9 = {
