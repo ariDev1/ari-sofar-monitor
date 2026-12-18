@@ -1,0 +1,27 @@
+# Additive read-only acquisition definitions over candidate9.
+# A catalogue is not a request list: diagnostics.py contains the reviewed
+# remote-on/off plan and every block still requires its capability mask.
+# Source: SOFAR G3 V1.22 row 610 Remote_On_Off_Control; 2021 PDF row 1104;
+# V1.41/V1.43 power on/off 0x1104. RW labels document manufacturer register
+# attributes; this project implements FC03 reads only and no write
+# authorization from the catalogue.
+catalogue_id = "sofar_g3_aux_122_research"
+version = "0.9.0-candidate10"
+extends = "sofar_g3_aux_122_candidate9.toml"
+
+[[register]]
+id = "remote_on_off_control"
+category = "remote_control"
+address = 0x1104
+count = 1
+data_type = "U16"
+scale = 1
+unit = "mode"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 610 Remote_On_Off_Control; 2021 PDF row 1104; V1.41/V1.43 power on/off 0x1104"
+applicability = "documented 0 power off / 1 power on; read-only FC03 acquisition only; V1.22 write-address note contains apparent typo 0x10A5; firmware write applicability unverified; no write permission"
+
+[register.enum]
+0 = "power_off"
+1 = "power_on"

@@ -3728,6 +3728,25 @@ def evaluate_remote_on_off_preflight(
         if not ok:
             block("remote_on_off_value_not_allowed",
                   f"{label} 0x1104 value invalid: {reason}")
+    restoring_from_operational_stop = bool(
+        action == "restore" and original_value == 1 and
+        last_verified == 0 and proposed_value == 1)
+    if restoring_from_operational_stop:
+        warn("restore_from_remote_operational_stop_documented_remote_restart_unverified",
+             "Manufacturer documentation documents the 0x1104 power on/off "
+             "control and the local LCD Advanced Settings - Switch On/Off - "
+             "Switch On recovery path (manual V13.2 sections 7.4.3 item 10 and "
+             "8.1.1), but does not explicitly establish continued RS485 "
+             "communication or remote restart availability while the inverter "
+             "is operationally stopped. Local LCD recovery and independent "
+             "electrical shutdown must be available.")
+    if action == "apply" and proposed_value == 0:
+        warn("remote_on_off_power_off_rs485_continuity_unverified",
+             "Power off is an operational stop, not electrical isolation. "
+             "Manufacturer documentation does not establish that RS485 "
+             "communication or remote restart remains available while stopped; "
+             "prepare the independent local LCD Switch On/Off recovery path and "
+             "independent electrical shutdown before applying.")
     if not blockers:
         if not scope.validate_words([proposed_value]):
             block("remote_on_off_proposed_outside_authorized_bounds",
@@ -3839,8 +3858,19 @@ def evaluate_remote_on_off_preflight(
     state = frame.measurements.get("inverter_operating_state")
     state_value = state.value if state and state.usable else None
     if state_value != 2:
-        block("operating_state_not_grid_connected",
-              f"Inverter operating state {state_value!r} is not documented on-grid code 2")
+        if restoring_from_operational_stop:
+            warn("restore_from_operational_stop_not_grid_connected",
+                 "Restoring captured original 0x1104=1 (power on) from verified "
+                 "operational stop 0x1104=0; inverter operating state "
+                 f"{state_value!r} is not grid-connected code 2. Grid-connected "
+                 "state 2 is an apply-time precondition and is not required for "
+                 "this power-on restoration; authorization, mask, fault/BMS, "
+                 "freshness and fresh pre-write 0x1104 readback remain required.",
+                 observed_state=state_value)
+        else:
+            block("operating_state_not_grid_connected",
+                  f"Inverter operating state {state_value!r} is not documented "
+                  "on-grid code 2")
     mode_measurement = frame.measurements.get("energy_management_mode")
     mode_value = mode_measurement.value if mode_measurement and mode_measurement.usable else None
     mode_applicability = function_mode_applicability(
@@ -3861,12 +3891,33 @@ def evaluate_remote_on_off_preflight(
         block("fault_evidence_missing",
               "Persisted fault word evidence is missing or not control-fresh")
     else:
-        active = fault_value.get("active") or []
-        unknown_active = fault_value.get("unknown_active") or []
+        active = list(fault_value.get("active") or [])
+        unknown_active = list(fault_value.get("unknown_active") or [])
+        expected_remote_shutdown = []
+        if restoring_from_operational_stop:
+            expected_remote_shutdown = [
+                item for item in active
+                if isinstance(item, Mapping) and
+                item.get("fault_number") == 162 and
+                item.get("name") == "RemoteShutdown"]
+            if expected_remote_shutdown:
+                active = [item for item in active
+                          if not (isinstance(item, Mapping) and
+                                  item.get("fault_number") == 162 and
+                                  item.get("name") == "RemoteShutdown")]
+                warn("expected_remote_shutdown_fault_162_present_on_restore",
+                     "V1.22 fault map fault 162 RemoteShutdown is active while "
+                     "restoring captured original power on 0x1104=1 from "
+                     "verified operational stop; this documented remote-shutdown "
+                     "indication is expected and excluded from the restore "
+                     "blocker only for this stopped-state restore. Any other "
+                     "active/unmapped fault bit still aborts.",
+                     expected_faults=expected_remote_shutdown)
         if active or unknown_active:
             block("confirmed_or_unknown_fault_active",
                   "Active or unmapped fault bits are present; physical command aborted",
-                  active=list(active)[:20], unknown_active=list(unknown_active)[:20])
+                  active=list(active)[:20], unknown_active=list(unknown_active)[:20],
+                  expected_remote_shutdown=expected_remote_shutdown[:5])
         mask_evidence = fault_value.get("mask_evidence") or {}
         supported_words = (mask_evidence.get("supported_fault_words")
                            if isinstance(mask_evidence, Mapping) else None)
@@ -3914,11 +3965,18 @@ def evaluate_remote_on_off_preflight(
             "persisted_observed": persisted,
             "proposed": proposed_value,
             "action": action,
+            "restoring_from_operational_stop": restoring_from_operational_stop,
         },
+        "restoration_from_operational_stop": (
+            restoring_from_operational_stop),
         "note": ("Command-specific preflight for exact single-word FC16 0x1104 "
                  "remote on/off value {0 power off, 1 power on}. This is an "
                  "operational stop/start control, not electrical isolation or a "
-                 "protection setting. V120005/01.36 write acceptance, grouping, "
+                 "protection setting. Restoration of original 0x1104=1 from a "
+                 "verified operational stop 0x1104=0 does not require on-grid "
+                 "state 2 because that is an apply-time precondition; all other "
+                 "authorization, readback, freshness and fault/BMS protections "
+                 "remain in force. V120005/01.36 write acceptance, grouping, "
                  "power-off recovery and interactions remain unverified and "
                  "require supervised commissioning."),
     }

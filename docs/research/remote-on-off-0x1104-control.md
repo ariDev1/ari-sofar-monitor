@@ -64,10 +64,17 @@ control architecture rather than a parallel interface:
   restoration is prepared as remote power block (`0x1105/5`) → feed-in
   limitation (`0x1023/2`) → remote on/off (`0x1104/1`) → Passive schedule/mode
   → Unbalanced Support where present; the order for the new command is a
-  software plan only and requires physical verification. Uncertain-write
-  reconciliation decodes fresh `0x1104` readback, and standalone recovery
+  software plan only and requires physical verification. Restoring original
+  power-on `0x1104=1` from a verified operational stop `0x1104=0` does not
+  require grid-connected state `2` (an apply-time precondition); all other
+  authorization, mask, readback, freshness, fault and BMS protections remain.
+  Only documented `RemoteShutdown` fault 162 is excluded from the restore
+  blocker for that specific stopped-state restore; any other active/unmapped
+  fault or BMS protection bit still blocks. Uncertain-write reconciliation
+  decodes fresh `0x1104` readback, and standalone recovery
   (`command/recovery.py`) supports exact `0x1104` restoration bound to the
-  captured session and authorization.
+  captured session and authorization without requiring unrelated unchanged
+  schedule/mode preflights while recovering from a remote stop.
 * **Gateway rule code (prepared only)**: `gateway/config.py` accepts exact
   `(0x1104, 1, 16)` with `allowed_values = [0, 1]`, rejects other widths or
   values and advertises the rule to capability negotiation. **The deployed
@@ -97,17 +104,22 @@ All new execution remains synthetic/offline verified only.
 
 ## 4. Remaining blockers and next supervised commissioning requirements
 
+See [remote on/off 0x1104 commissioning readiness and deployment plan](remote-on-off-0x1104-commissioning-plan.md)
+for fresh read-only acquisition results, the stopped-state restoration review,
+the prepared gateway source/config diff with backup/rollback procedure, and the
+concise supervised operator procedure.
+
 1. **Deploy an exact gateway rule separately**: the production Omarchy gateway
    currently has no `0x1104/1` command rule. A future separately authorized
    gateway configuration change must add exactly
    `register_address = 0x1104`, `width = 1`, `function_code = 16`,
    `allowed_values = [0, 1]` and be verified read-only before the viewer offers
    authorization opt-in. Do not add broad permissions or a generic write route.
-2. **Acquire a fresh physical readback `[1]`** (power on) for ARI through a
-   separately authorized read-only `0x1104/1` acquisition/allowlist interval
-   (not changed here) and confirm no external change immediately before any
-   supervised command. Without a persisted original readback the session
-   proposal/restoration path correctly refuses to invent one.
+2. **Acquire a fresh physical readback `[1]`** (power on) for ARI through the
+   reviewed read-only `0x1104/1` acquisition/allowlist interval and confirm no
+   external change immediately before any supervised command. Without a
+   persisted original readback the session proposal/restoration path correctly
+   refuses to invent one.
 3. **Confirm write acceptance/grouping**: V120005/01.36 single-word FC16
    acceptance and the V1.22 `0x10A5` typo remain to be demonstrated by one
    supervised write with immediate readback. Start with the original value

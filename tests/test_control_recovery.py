@@ -748,7 +748,9 @@ def test_standalone_remote_on_off_restoration_recovery(tmp_path, monkeypatch):
         capture, base="http://127.0.0.1:8788", authorization_path=auth_path,
         audit_path=audit, journal_path=tmp_path / "attempt-roo.json",
         preflight_check=lambda address, *_: checked.append(address))
-    assert checked == [0x1104, 0x1187, 0x1110]
+    # Restoring power-on from verified operational stop does not require
+    # unchanged schedule/mode preflights that assume grid-connected state 2.
+    assert checked == [0x1104]
     assert registers[0x1104] == [1]
     assert registers[0x1187] == [0] * 6
     assert registers[0x1110] == [0]

@@ -627,12 +627,15 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
             steps.append((FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH,
                           expected_before_feed, target_feed))
     remote_on_off = _captured_remote_on_off_original(capture)
+    restoring_from_remote_stop = False
     if remote_on_off is not None:
         verified_remote_on_off = verified.get(REMOTE_ON_OFF_FIELD)
         if verified_remote_on_off not in REMOTE_ON_OFF_ALLOWED_VALUES:
             raise RecoveryRefused(
                 "Verified remote on/off value is incomplete; cannot reconcile")
         target_remote_on_off = remote_on_off[REMOTE_ON_OFF_FIELD]
+        restoring_from_remote_stop = bool(
+            verified_remote_on_off == 0 and target_remote_on_off == 1)
         if verified_remote_on_off != target_remote_on_off:
             steps.append((REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH,
                           [int(verified_remote_on_off)],
@@ -645,11 +648,20 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
     else:
         verified_schedule = encode_passive_setpoints(
             verified["gdes_w"], verified["blo_w"], verified["bup_w"])
-    steps.extend([
-        (0x1187, schedule_width, verified_schedule, expected_schedule),
-        (0x1110, 1, [verified["energy_storage_mode"]],
-         [exact["energy_storage_mode"]]),
-    ])
+    schedule_step = (0x1187, schedule_width, verified_schedule,
+                     expected_schedule)
+    mode_step = (0x1110, 1, [verified["energy_storage_mode"]],
+                 [exact["energy_storage_mode"]])
+    if restoring_from_remote_stop:
+        # Power-on restoration from an operational stop must not require
+        # unchanged schedule/mode preflights that assume grid-connected state 2.
+        # Only include them if they actually differ and require restoration.
+        if verified_schedule != expected_schedule:
+            steps.append(schedule_step)
+        if verified["energy_storage_mode"] != exact["energy_storage_mode"]:
+            steps.append(mode_step)
+    else:
+        steps.extend([schedule_step, mode_step])
     _atomic_new(journal_path, {
         "contract": "ari_restoration_recovery_attempt_v1",
         "session_id": capture["session_id"],

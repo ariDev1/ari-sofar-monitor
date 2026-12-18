@@ -35,11 +35,13 @@ DIAGNOSTIC_CATALOGUE_ID = "sofar_g3_aux_122_research"
 DIAGNOSTIC_CATALOGUE_VERSION = "0.5.0-candidate6"
 CONTROL_DIAGNOSTIC_CATALOGUE_VERSION = "0.7.0-candidate8"
 EXTENDED_SCHEDULING_CATALOGUE_VERSION = "0.8.0-candidate9"
+REMOTE_ON_OFF_CATALOGUE_VERSION = "0.9.0-candidate10"
 SUPPORTED_DIAGNOSTIC_CATALOGUE_VERSIONS = (
     DIAGNOSTIC_CATALOGUE_VERSION, CONTROL_DIAGNOSTIC_CATALOGUE_VERSION,
-    EXTENDED_SCHEDULING_CATALOGUE_VERSION)
+    EXTENDED_SCHEDULING_CATALOGUE_VERSION, REMOTE_ON_OFF_CATALOGUE_VERSION)
 CONTROL_CATALOGUE_VERSIONS = (
-    CONTROL_DIAGNOSTIC_CATALOGUE_VERSION, EXTENDED_SCHEDULING_CATALOGUE_VERSION)
+    CONTROL_DIAGNOSTIC_CATALOGUE_VERSION, EXTENDED_SCHEDULING_CATALOGUE_VERSION,
+    REMOTE_ON_OFF_CATALOGUE_VERSION)
 CONTROL_MASK_REVALIDATE_S = 300.0
 
 FALLBACK_LATENCY_S = 0.15
@@ -293,13 +295,27 @@ EXTENDED_PASSIVE_PLAN = DiagnosticPlan(
 # later plans in tuple order).
 CONTROL_PLANS_CANDIDATE9 = (
     *CONTROL_PLANS[:5], EXTENDED_PASSIVE_PLAN, *CONTROL_PLANS[5:])
+# Candidate10 adds only the reviewed 0x1104/1 remote on/off read-only interval.
+REMOTE_ON_OFF_PLAN = DiagnosticPlan(
+    "remote_on_off", 10.0,
+    (DiagnosticBlock("remote_on_off_control", 0x1104, 1,
+                     ("remote_on_off_control",), 0x1100, "remote_control",
+                     single=True),),
+    "Remote on/off control 0x1104/1 readback; FC03 only, mask-gated")
+CONTROL_PLANS_CANDIDATE10 = (
+    *CONTROL_PLANS_CANDIDATE9[:4], REMOTE_ON_OFF_PLAN,
+    *CONTROL_PLANS_CANDIDATE9[4:])
 PLAN_BY_NAME = {plan.name: plan for plan in PLANS}
 CONTROL_PLAN_BY_NAME = {plan.name: plan for plan in CONTROL_PLANS}
 CONTROL_PLAN_BY_NAME_CANDIDATE9 = {
     plan.name: plan for plan in CONTROL_PLANS_CANDIDATE9}
+CONTROL_PLAN_BY_NAME_CANDIDATE10 = {
+    plan.name: plan for plan in CONTROL_PLANS_CANDIDATE10}
 
 
 def plans_for_catalogue(catalogue):
+    if catalogue.version == REMOTE_ON_OFF_CATALOGUE_VERSION:
+        return CONTROL_PLANS_CANDIDATE10
     if catalogue.version == EXTENDED_SCHEDULING_CATALOGUE_VERSION:
         return CONTROL_PLANS_CANDIDATE9
     if catalogue.version == CONTROL_DIAGNOSTIC_CATALOGUE_VERSION:
@@ -311,6 +327,10 @@ def plans_for_catalogue(catalogue):
 
 
 def plan_for_version(catalogue_version, plan_name):
+    if catalogue_version == REMOTE_ON_OFF_CATALOGUE_VERSION:
+        return (CONTROL_PLAN_BY_NAME_CANDIDATE10.get(plan_name) or
+                CONTROL_PLAN_BY_NAME_CANDIDATE9.get(plan_name) or
+                PLAN_BY_NAME.get(plan_name))
     if catalogue_version == EXTENDED_SCHEDULING_CATALOGUE_VERSION:
         return (CONTROL_PLAN_BY_NAME_CANDIDATE9.get(plan_name) or
                 PLAN_BY_NAME.get(plan_name))
@@ -328,7 +348,7 @@ HISTORY_FIELDS = {
 CONTROL_HISTORY_FIELDS = {
     f"diagnostics_{plan.name}": tuple(sorted({
         field for block in plan.blocks for field in block.definition_ids}))
-    for plan in CONTROL_PLANS_CANDIDATE9
+    for plan in CONTROL_PLANS_CANDIDATE10
 }
 MASK_DEFINITIONS = {
     0x0400: "realtime_sysinfo_mask",

@@ -245,7 +245,8 @@ COMMAND_PREFLIGHT_ACQUISITION = {
         "diagnostic_blocks": {},
     },
     REMOTE_ON_OFF_ADDRESS: {
-        "diagnostics_plans": ("fault_status", "bms", "energy_storage_mode"),
+        "diagnostics_plans": ("fault_status", "bms", "energy_storage_mode",
+                              "remote_on_off"),
         "diagnostic_blocks": {},
     },
 }

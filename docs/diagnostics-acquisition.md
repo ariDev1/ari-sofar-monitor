@@ -161,6 +161,22 @@ revalidation fails closed rather than reusing stale capability bits. The
 optional per-device `diagnostics_interval_scale` multiplier (default `1.0`) can
 slow plans on a constrained transport without changing freshness deadlines.
 
+### Remote on/off read-only addition (candidate10)
+
+`registers/sofar_g3_aux_122_candidate10.toml` (`0.9.0-candidate10`) extends the
+immutable candidate9 definitions with only `remote_on_off_control` (`0x1104/1`,
+U16: `0 power_off`, `1 power_on`). `DiagnosticsJob` selects the candidate10
+schedule only for that catalogue version, preserving candidate6/8/9 schedules:
+
+| Control plan | Interval | Capability mask | Reviewed FC03 block |
+|---|---:|---|---|
+| `remote_on_off` | 10 s | `0x1100` | `0x1104/1` (single) |
+
+This is read-only acquisition only; the catalogue `RW` documentation label is
+never write authorization. The gateway must authorize the exact `0x1104/1`
+FC03 read interval separately; a rejected read remains a transport error, not
+an inverter communication failure.
+
 Auxiliary/block errors distinguish `modbus_exception`, `communication_error`
 and transport/configuration rejections (`transport_error`, for example a
 gateway read-allowlist rejection). A rejection is never counted as an inverter

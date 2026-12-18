@@ -1089,6 +1089,23 @@ def test_viewer_apply_and_restore_execute_only_exact_authorized_0x1110(tmp_path)
     asyncio.run(run())
 
 
+def _seed_remote_on_off(production, device_id, value, *, at=None):
+    at = at or datetime.now(timezone.utc)
+    store = Store(production)
+    try:
+        _add_aux(store, device_id, at, "diagnostics_remote_on_off", [
+            ("remote_on_off_control", 0x1104, 1, (int(value),), {
+                "fields": {"remote_on_off_control": {
+                    "parameter_id": "remote_on_off_control", "address": 0x1104,
+                    "raw_words": [int(value)], "value": int(value),
+                    "unit": "mode", "scale": 1, "data_type": "U16",
+                    "semantic_status": "documented_unverified"}}},
+             "success"),
+        ])
+    finally:
+        store.close()
+
+
 def _seed_energy_storage_mode(production, device_id, value, *, at=None):
     at = at or datetime.now(timezone.utc)
     store = Store(production)
@@ -6515,6 +6532,188 @@ def test_remote_on_off_refused_in_unverified_mode_and_non_command_change(
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/session/end",
                 json={"revoke_authorization": True})
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_remote_on_off_restore_preflight_operational_stop_state_and_fault162(
+        tmp_path):
+    from dataclasses import replace
+    from ari_sofar.command.unbalanced_support import (
+        evaluate_remote_on_off_preflight, load_physical_command_authorization,
+    )
+    from ari_sofar.control.evidence import read_persisted_control_evidence
+
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_on_off(production, home.id, 0)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="remote-on-off-stopped-preflight",
+        allowed_commands=[{
+            "kind": "remote_on_off", "register_address": 0x1104,
+            "width": 1, "function_code": 16, "allowed_values": [0, 1]}])
+    authorization = load_physical_command_authorization(auth_path)
+    evidence = read_persisted_control_evidence(production, home.id)
+    manager = app[RUNTIME].interactive_control
+    frame = manager._fresh_frame_for_physical(home)
+    state_measurement = frame.measurements["inverter_operating_state"]
+    frame.measurements["inverter_operating_state"] = replace(
+        state_measurement, value=1, quality="valid")
+    base = dict(
+        frame=frame, evidence=evidence, device_id=home.id,
+        firmware="V120005", protocol_version="01.36",
+        gateway_channel="inverter_1", authorization=authorization,
+        original_value=1, proposed_value=1, current_value=0,
+        changes={"remote_on_off": {"original": 0, "proposed": 1}},
+        action="restore")
+    result = evaluate_remote_on_off_preflight(**base)
+    assert result["ready"] is True, result
+    assert result["restoration_from_operational_stop"] is True
+    warning_codes = {item["code"] for item in result["warnings"]}
+    assert "restore_from_operational_stop_not_grid_connected" in warning_codes
+    assert "restore_from_remote_operational_stop_documented_remote_restart_unverified" in warning_codes
+    assert "operating_state_not_grid_connected" not in result["blocker_codes"]
+
+    # Apply still requires documented grid-connected state 2.
+    apply_base = {**base, "action": "apply", "original_value": 1,
+                  "proposed_value": 0, "current_value": 1,
+                  "changes": {"remote_on_off": {"original": 1, "proposed": 0}}}
+    apply_result = evaluate_remote_on_off_preflight(**apply_base)
+    assert "operating_state_not_grid_connected" in apply_result["blocker_codes"]
+
+    # Documented V1.22 RemoteShutdown fault 162 is expected/allowed only for
+    # power-on restoration from verified operational stop.
+    fault_measurement = frame.measurements["fault_indicators"]
+    fault_value = dict(fault_measurement.value)
+    remote_shutdown = {
+        "fault_number": 162, "address": 0x040F, "bit": 1,
+        "name": "RemoteShutdown", "description": "Remote shutdown",
+        "interpreted": True}
+    fault_value["active"] = [dict(remote_shutdown)]
+    frame.measurements["fault_indicators"] = replace(
+        fault_measurement, value=fault_value, quality="valid")
+    result_162 = evaluate_remote_on_off_preflight(**base)
+    assert result_162["ready"] is True, result_162
+    assert "expected_remote_shutdown_fault_162_present_on_restore" in {
+        item["code"] for item in result_162["warnings"]}
+    reason = next(item for item in result_162["warnings"]
+                  if item["code"] ==
+                  "expected_remote_shutdown_fault_162_present_on_restore")
+    assert reason["expected_faults"][0]["fault_number"] == 162
+
+    # Any other active fault bit still blocks restoration.
+    grid_ovp = {
+        "fault_number": 1, "address": 0x0405, "bit": 0,
+        "name": "GridOVP", "description": "Grid over-voltage",
+        "interpreted": True}
+    fault_value["active"] = [dict(remote_shutdown), dict(grid_ovp)]
+    frame.measurements["fault_indicators"] = replace(
+        fault_measurement, value=fault_value, quality="valid")
+    blocked = evaluate_remote_on_off_preflight(**base)
+    assert blocked["ready"] is False
+    assert "confirmed_or_unknown_fault_active" in blocked["blocker_codes"]
+    active = next(item for item in blocked["blockers"]
+                  if item["code"] == "confirmed_or_unknown_fault_active")
+    assert [item["fault_number"] for item in active["active"]] == [1]
+
+    # Unknown fault bits still block even when fault 162 is present.
+    fault_value["active"] = [dict(remote_shutdown)]
+    fault_value["unknown_active"] = [{
+        "fault_number": 999, "address": 0x0430, "bit": 0,
+        "name": None, "description": None, "interpreted": False}]
+    frame.measurements["fault_indicators"] = replace(
+        fault_measurement, value=fault_value, quality="valid")
+    unknown_blocked = evaluate_remote_on_off_preflight(**base)
+    assert unknown_blocked["ready"] is False
+    assert "confirmed_or_unknown_fault_active" in unknown_blocked[
+        "blocker_codes"]
+
+    # Missing/stale mandatory mode evidence still fails closed while stopped.
+    fault_value["active"] = []
+    fault_value["unknown_active"] = []
+    frame.measurements["fault_indicators"] = replace(
+        fault_measurement, value=fault_value, quality="valid")
+    mode_measurement = frame.measurements.get("energy_management_mode")
+    if mode_measurement is not None:
+        frame.measurements["energy_management_mode"] = replace(
+            mode_measurement, value=None, quality="missing")
+    mode_blocked = evaluate_remote_on_off_preflight(**base)
+    assert mode_blocked["ready"] is False
+    assert "operating_mode_outside_command_scope" in mode_blocked[
+        "blocker_codes"]
+
+
+def test_remote_on_off_viewer_restore_from_operational_stop_non_state2(
+        tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_on_off(production, home.id, 1)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="remote-on-off-stopped-restore",
+        allowed_commands=[{
+            "kind": "remote_on_off", "register_address": 0x1104,
+            "width": 1, "function_code": 16, "allowed_values": [0, 1]}])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 4
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.gateway_command_capability_probe = (
+        lambda device: _gateway_status_rules(
+            device, feed_in=True, remote_on_off=True))
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeRemoteOnOffClient(1)
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "remote-on-off-stopped"})).json()
+            assert session["request_status"] == "success", session
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"remote_on_off": 0}})).json()
+            assert proposed["request_status"] == "success", proposed
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert applied["request_status"] == "success", applied
+            assert fake_client.writes == [(0x1104, [0])]
+
+            # Simulate stopped-state operating state code 1 instead of on-grid 2.
+            with sqlite3.connect(production) as db:
+                db.execute(
+                    "UPDATE measurements SET value=1 WHERE device_id=? "
+                    "AND name='inverter_operating_state'", (home.id,))
+                db.commit()
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert [step["kind"] for step in restored["restoration_steps"]] == [
+                "remote_on_off"]
+            assert fake_client.writes[-1] == (0x1104, [1])
+            warning_codes = {item["code"] for item in
+                             restored["preflight"]["warnings"]}
+            assert "restore_from_operational_stop_not_grid_connected" in warning_codes
+            assert "expected_remote_shutdown_fault_162_present_on_restore" not in warning_codes
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
         finally:
             await client.close()
     asyncio.run(run())

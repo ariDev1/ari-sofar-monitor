@@ -817,6 +817,63 @@ def test_candidate9_extended_passive_scheduling_read_only_acquisition(tmp_path):
         store.close()
 
 
+def test_candidate10_remote_on_off_read_only_acquisition(tmp_path):
+    from ari_sofar.diagnostics import REMOTE_ON_OFF_CATALOGUE_VERSION
+    candidate9 = ROOT / "registers/sofar_g3_aux_122_candidate9.toml"
+    candidate10 = ROOT / "registers/sofar_g3_aux_122_candidate10.toml"
+    c9 = load_auxiliary(candidate9)
+    c10 = load_diagnostic_catalogue(candidate10)
+    assert c10.version == REMOTE_ON_OFF_CATALOGUE_VERSION
+    assert c10.definitions[:len(c9.definitions)] == c9.definitions
+    new = {item.id: item for item in c10.definitions[len(c9.definitions):]}
+    assert set(new) == {"remote_on_off_control"}
+    definition = new["remote_on_off_control"]
+    assert (definition.address, definition.count, definition.data_type,
+            definition.unit, definition.scale) == (0x1104, 1, "U16", "mode", 1)
+    assert definition.enum == {0: "power_off", 1: "power_on"}
+    job = DiagnosticsJob(c10)
+    plan = next(p for p in job.plans if p.name == "remote_on_off")
+    assert plan.interval_s == 10.0
+    assert [(block.address, block.count, block.single)
+            for block in plan.blocks] == [(0x1104, 1, True)]
+    assert "remote_on_off_control" in CONTROL_HISTORY_FIELDS[
+        "diagnostics_remote_on_off"]
+    from ari_sofar.control.interactive import COMMAND_PREFLIGHT_ACQUISITION
+    assert "remote_on_off" in COMMAND_PREFLIGHT_ACQUISITION[
+        0x1104]["diagnostics_plans"]
+
+    class RemoteOnOffTransport(FakeControlTransport):
+        def read_holding_registers(self, address, count):
+            if address == 0x1104 and count == 1:
+                self.calls.append((address, count))
+                return [1]
+            return super().read_holding_registers(address, count)
+
+    transport = RemoteOnOffTransport()
+    store = Store(tmp_path / "candidate10.sqlite")
+    try:
+        now = 100.0
+        job = DiagnosticsJob(c10, plan_names=("remote_on_off",),
+                             mask_revalidate_s=600.0)
+        for _ in range(40):
+            job.clock = lambda current=now: current
+            job.step(DEVICE, transport, store,
+                     next_deadline=now + 10.0)
+            now += 0.05
+        assert transport.calls[:2] == [(0x1100, 4), (0x1104, 1)]
+        row = store.db.execute(
+            """SELECT b.parameter_id,b.raw_words_json,v.value_json
+               FROM auxiliary_blocks b JOIN auxiliary_values v
+                 ON v.block_id=b.block_id
+               WHERE b.parameter_id='remote_on_off_control'""").fetchone()
+        assert row is not None
+        assert row[0] == "remote_on_off_control"
+        assert json.loads(row[1]) == [1]
+        assert json.loads(row[2]) == 1
+    finally:
+        store.close()
+
+
 def test_priority_refresh_block_filter_reads_only_reviewed_requested_blocks(tmp_path):
     candidate9 = ROOT / "registers/sofar_g3_aux_122_candidate9.toml"
     catalogue = load_diagnostic_catalogue(candidate9)
