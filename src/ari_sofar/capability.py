@@ -166,44 +166,54 @@ def mask_value(words) -> int:
     return sum(word << (16 * (3 - index)) for index, word in enumerate(words))
 
 
-def ac_capability(block, definitions):
-    """Return mask availability and per-definition support for one stored block."""
+def _span_capability(block, definitions, *, mask_address, mask_span,
+                     block_name, require_self_bits=False):
+    """Shared mask availability/per-definition support for one stored block."""
     if not block or block.get("raw_words") is None:
-        return {"available": False, "reason": "no_raw_ac_block"}
+        return {"available": False, "reason": f"no_raw_{block_name}_block"}
     base = block["start_address"]
     raw = block["raw_words"]
-    if base > AC_MASK_ADDRESS or base + len(raw) < AC_MASK_ADDRESS + AC_MASK_WORDS:
+    if base > mask_address or base + len(raw) < mask_address + AC_MASK_WORDS:
         return {"available": False, "reason": "mask_words_not_in_block",
                 "block_start": base, "block_count": len(raw)}
-    offset = AC_MASK_ADDRESS - base
+    offset = mask_address - base
     mask_words = raw[offset:offset + AC_MASK_WORDS]
     if not _valid_mask_words(mask_words):
         return {"available": False, "reason": "invalid_mask_words",
-                "mask_address": AC_MASK_ADDRESS,
+                "mask_address": mask_address,
                 "raw_words": list(mask_words),
                 "block_id": block.get("block_id"),
                 "response_received_at": block.get("response_received_at"),
                 "catalogue_id": block.get("catalogue_id"),
                 "catalogue_version": block.get("catalogue_version")}
     words = tuple(mask_words)
+    if require_self_bits and not mask_self_bits_set(words, mask_address):
+        return {"available": False, "reason": "mask_self_bits_clear",
+                "mask_address": mask_address,
+                "raw_words": list(words),
+                "block_id": block.get("block_id"),
+                "response_received_at": block.get("response_received_at"),
+                "catalogue_id": block.get("catalogue_id"),
+                "catalogue_version": block.get("catalogue_version")}
     registers = []
     for definition in definitions:
-        if AC_MASK_ADDRESS <= definition.address < AC_MASK_ADDRESS + AC_MASK_SPAN:
+        if mask_address <= definition.address < mask_address + mask_span:
             word_offset = definition.address - base
             registers.append({
                 "measurement_id": definition.id,
                 "address": definition.address,
-                "supported": mask_supports(words, AC_MASK_ADDRESS,
+                "supported": mask_supports(words, mask_address,
                                            definition.address),
                 # The original word from the same response, so an "unsupported"
                 # declaration can be read next to what the device actually sent.
                 "raw_word": (raw[word_offset]
                              if 0 <= word_offset < len(raw) else None),
-                "semantic_status": definition.semantic_status,
+                "semantic_status": getattr(definition, "semantic_status",
+                                           "provisional"),
             })
     return {
         "available": True,
-        "mask_address": AC_MASK_ADDRESS,
+        "mask_address": mask_address,
         "raw_words": list(words),
         "mask_value": f"0x{mask_value(words):016X}",
         "block_id": block.get("block_id"),
@@ -212,6 +222,21 @@ def ac_capability(block, definitions):
         "catalogue_version": block.get("catalogue_version"),
         "registers": registers,
     }
+
+
+def ac_capability(block, definitions):
+    """Return mask availability and per-definition support for one stored block."""
+    return _span_capability(block, definitions,
+                            mask_address=AC_MASK_ADDRESS,
+                            mask_span=AC_MASK_SPAN, block_name="ac")
+
+
+def load_capability(block, definitions):
+    """Return LOAD/EPS mask availability and support for one stored block."""
+    return _span_capability(block, definitions,
+                            mask_address=LOAD_MASK_ADDRESS,
+                            mask_span=LOAD_MASK_SPAN, block_name="load",
+                            require_self_bits=True)
 
 
 def _measurement_summary(measurement):

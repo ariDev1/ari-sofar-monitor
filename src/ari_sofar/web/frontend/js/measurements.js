@@ -11,6 +11,7 @@ let acAnimationFrame = null;
 const GROUP_QUANTITY = {
   inverter_current: "current", pcc_current: "current",
   inverter_active_power: "active", pcc_active_power: "active",
+  load_active_power: "active", load_active_power_total: "active",
   inverter_apparent_power: "apparent", inverter_calculated_pf: "pf",
   pv_voltage: "voltage", pv_current: "current", pv_power: "active",
   pv_total_power: "active", battery_voltage: "voltage",
@@ -21,8 +22,29 @@ const AC_METER_GROUPS = {
   pcc_current: {unit: "A", min: 0.25, signed: false},
   inverter_active_power: {unit: "W", min: 50, signed: true},
   pcc_active_power: {unit: "W", min: 50, signed: true},
+  load_active_power: {unit: "W", min: 50, signed: true},
+  load_active_power_total: {unit: "W", min: 50, signed: true},
   inverter_apparent_power: {unit: "VA", min: 50, signed: false},
   inverter_calculated_pf: {unit: "", min: 1, signed: true, pf: true},
+};
+const LOAD_PROVENANCE_NOTES = {
+  load_active_power_total:
+    "Signed AC LOAD/EPS total 0x0504 (I16 x0.01 kW = 10 W/LSB); " +
+    "documented consumption positive / feedback negative, sign unvalidated locally; " +
+    "register-reported total independent of calculated L1-L3 phase sum; " +
+    "distinct from unsigned system LOAD 0x04AF",
+  load_active_power_l1:
+    "Signed AC LOAD/EPS L1 0x050C (I16 x0.01 kW = 10 W/LSB); " +
+    "documented consumption positive / feedback negative, sign unvalidated locally; " +
+    "one of four sequential AC LOAD/EPS reads; not unsigned system LOAD 0x04AF",
+  load_active_power_l2:
+    "Signed AC LOAD/EPS L2 0x0514 (I16 x0.01 kW = 10 W/LSB); " +
+    "documented consumption positive / feedback negative, sign unvalidated locally; " +
+    "one of four sequential AC LOAD/EPS reads; not unsigned system LOAD 0x04AF",
+  load_active_power_l3:
+    "Signed AC LOAD/EPS L3 0x051C (I16 x0.01 kW = 10 W/LSB); " +
+    "documented consumption positive / feedback negative, sign unvalidated locally; " +
+    "one of four sequential AC LOAD/EPS reads; not unsigned system LOAD 0x04AF",
 };
 const DC_METER_GROUPS = Object.freeze({
   pv_voltage: {unit: "V", min: 50, signed: false},
@@ -82,6 +104,18 @@ const AC_MATRICES = [
         `pcc_apparent_power_${p}`, calc: true},
       {label: "Nonactive N (est.)", channel: p => p === "total" ? null :
         `pcc_non_active_power_${p}`, calc: true},
+    ],
+  },
+  {
+    location: "load", title: "AC LOAD / EPS",
+    rows: [
+      {label: "Active power", channel: p => `load_active_power_${p}`,
+       meter: "signed", group: "load_active_power",
+       totalMeter: true, totalGroup: "load_active_power_total",
+       title: "Signed AC LOAD/EPS active power; 0x0504 total and 0x050C/0x0514/0x051C phases; " +
+         "I16 x0.01 kW = 10 W/LSB; documented consumption positive / feedback negative, " +
+         "sign unvalidated locally; total is register-reported independently of phase sum; " +
+         "distinct from unsigned system LOAD 0x04AF"},
     ],
   },
 ];
@@ -159,6 +193,8 @@ function setValue(element, m, channel) {
   const word = m?.capability_word;
   const diagnosticNote = diagnostic ?
     "; DIAGNOSTIC ONLY: mask-unsupported phase active power; arithmetic consistency only, not physically validated; excluded from production aggregates and energy" : "";
+  const activeLoadChannel = channel.startsWith("load_active_power_");
+  const activeLoadNote = activeLoadChannel ? LOAD_PROVENANCE_NOTES[channel] : null;
   const rawTitle = m ? `${m.semantic_status}; sign: ${m.sign_status}; capability: ${m.capability_status || "unknown"}${
     word == null ? "" : `; original word 0x${word.toString(16).toUpperCase().padStart(4, "0")}`}${
     m.capability_status === "unsupported" && word ?
@@ -167,9 +203,9 @@ function setValue(element, m, channel) {
     m.outside_expected_range ? "; OUTSIDE EXPECTED |PF| ≤ 1 (unchanged)" : ""}${diagnosticNote}` :
     "No acquired measurement in latest cycle";
   const info = measurementIndicator(m, {valueText: number.textContent});
-  number.title = m ? `${rawTitle}; ${info.description}` : rawTitle;
+  number.title = m ? `${rawTitle}; ${info.description}${activeLoadNote ? `; ${activeLoadNote}` : ""}` : rawTitle;
   const label = element.querySelector(".label");
-  if (label) label.title = m?.outside_expected_range ?
+  if (label) label.title = activeLoadNote ? activeLoadNote : m?.outside_expected_range ?
     "Unexpected calculated PF magnitude; original P/S is preserved" :
     diagnostic ?
       "Diagnostic only: mask-unsupported phase active power; not independently validated or calculation-eligible" :
@@ -195,6 +231,11 @@ function setValue(element, m, channel) {
     indicator, info, prefix: rawTitle, separator: "; "});
   element.classList.toggle("unavailable", !m || number.textContent === "—");
   element.dataset.valueAvailable = m && number.textContent !== "—" ? "true" : "false";
+  element.dataset.capability = m?.capability_status || "";
+  const measurementState = m?.capability_status === "unsupported" ? "unsupported" :
+    !m || number.textContent === "—" ? "unavailable" :
+    Number(m.value) === 0 ? "zero" : "measured";
+  element.dataset.measurementState = measurementState;
   element.dataset.diagnostic = diagnostic ? "true" : "false";
   element.dataset.origin = info.origin;
   element.dataset.qualification = info.qualification || "";
@@ -488,7 +529,7 @@ function buildAcWorkspace() {
       const label = document.createElement("th");
       label.scope = "row";
       label.textContent = row.label;
-      label.title = row.label;
+      label.title = row.title || row.label;
       tr.append(label);
       for (const phase of AC_PHASES) {
         const cell = document.createElement("td");
@@ -504,9 +545,13 @@ function buildAcWorkspace() {
         cell.append(strong, unit, indicator);
         if (channel) {
           cell.dataset.channel = channel;
+          const group = phase === "total" ? (row.totalGroup || row.group) : row.group;
+          const meterConfig = row.meter ? AC_METER_GROUPS[group] : null;
+          const hasMeter = Boolean(meterConfig &&
+            (phase !== "total" || row.totalMeter));
           cell.dataset.quantity = quantityOf(channel,
             row.meter ? AC_METER_GROUPS[row.group]?.unit : "");
-          if (row.meter && phase !== "total") {
+          if (hasMeter) {
             cell.dataset.meter = row.meter;
             const meter = document.createElement("span");
             meter.className = "cell-meter";
@@ -523,9 +568,9 @@ function buildAcWorkspace() {
           acCells.push({cell, channel, phase,
                         diagnosticChannel: row.diagnosticChannel ?
                           row.diagnosticChannel(phase) : null,
-                        meter: Boolean(row.meter && phase !== "total"),
-                        group: row.group,
-                        config: row.meter && phase !== "total" ? AC_METER_GROUPS[row.group] : null,
+                        meter: hasMeter,
+                        group,
+                        config: hasMeter ? meterConfig : null,
                         row: `${spec.location}:${row.label}`});
         } else {
           cell.dataset.unavailable = "not_applicable";
@@ -728,6 +773,7 @@ function renderAcWorkspace(snapshot, map, deviceId, stale = false) {
     acPersistence.reset();
     for (const item of acCells) {
       setValue(item.cell, null, item.channel);
+      item.cell.dataset.stale = "false";
       if (item.meter) applyMeter(item, null);
     }
     for (const key of acKeyCells)
@@ -762,6 +808,7 @@ function renderAcWorkspace(snapshot, map, deviceId, stale = false) {
         diagnostic_only: true};
     }
     setValue(item.cell, measurement, item.channel);
+    item.cell.dataset.stale = stale ? "true" : "false";
     if (item.meter) {
       const raw = item.cell.dataset.numeric;
       const value = raw === "" ? null : Number(raw);
@@ -844,6 +891,40 @@ export function renderMeasurements(snapshot, device = null, status = null) {
       diagnostic_reason: legacyDiagnostic ?
         "mask_unsupported_phase_active_power; diagnostic arithmetic only" :
         (measurement.diagnostic_reason ?? null)});
+  }
+  // LOAD mask availability can declare a register unsupported even when no
+  // measurement row exists. Carry that declaration into the load cells so
+  // unsupported is distinct from zero, unavailable and stale.
+  const loadCapability = snapshot?.load_capability;
+  if (Array.isArray(loadCapability?.registers)) {
+    for (const register of loadCapability.registers) {
+      if (!register?.measurement_id?.startsWith("load_active_power_")) continue;
+      const capabilityStatus = register.supported ? "supported" : "unsupported";
+      const existing = map.get(register.measurement_id);
+      if (existing) {
+        map.set(register.measurement_id, {
+          ...existing,
+          capability_status: existing.capability_status ?? capabilityStatus,
+          capability_word: register.raw_word ?? existing.capability_word ?? null,
+          raw_address: existing.raw_address ?? register.address,
+        });
+      } else {
+        map.set(register.measurement_id, {
+          name: register.measurement_id,
+          value: null,
+          unit: "W",
+          capability_status: capabilityStatus,
+          capability_word: register.raw_word ?? null,
+          raw_address: register.address,
+          semantic_status: register.semantic_status || "provisional",
+          sign_status: "unvalidated_preserved",
+          response_received_at: loadCapability.response_received_at || null,
+          catalogue_id: loadCapability.catalogue_id || null,
+          catalogue_version: loadCapability.catalogue_version || null,
+          unavailable: true,
+        });
+      }
+    }
   }
   const deviceId = device?.id || snapshot?.device_id || null;
   const stale = Boolean(status && status.fresh === false) ||
@@ -964,7 +1045,8 @@ export function renderMeasurements(snapshot, device = null, status = null) {
   for (const [name, label] of [["inverter_active_phase_sum", "ΣP INV"],
     ["inverter_active_difference", "ΔP INV"], ["inverter_reactive_phase_sum", "ΣQ INV"],
     ["inverter_reactive_difference", "ΔQ INV"], ["pcc_active_phase_sum", "ΣP PCC"],
-    ["pcc_active_difference", "ΔP PCC"]]) {
+    ["pcc_active_difference", "ΔP PCC"], ["load_active_phase_sum", "ΣP LOAD"],
+    ["load_active_difference", "ΔP LOAD"]]) {
     const span = document.createElement("span");
     const strong = document.createElement("strong");
     const calculation = derived[name] ? {...derived[name], calculated: true,
@@ -972,7 +1054,12 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     strong.textContent = derived[name] ? `${formatValue(derived[name].value, name, derived[name].unit)} ${derived[name].unit}` : "—";
     strong.className = quantityOf(name, derived[name]?.unit) === "active" ?
       powerSignClass(derived[name]?.value) : "";
-    const evidence = name.includes("difference") ?
+    const loadCalculation = name.startsWith("load_active_");
+    const evidence = loadCalculation ?
+      (name.includes("difference") ?
+        "ΔP LOAD = phase sum − register-reported total; sequential AC LOAD/EPS requests in one cycle, not simultaneous" :
+        "ΣP LOAD = sum of reported signed phases from sequential AC LOAD/EPS requests in one cycle; total remains independently reported") :
+      name.includes("difference") ?
       "Δ = sum of three reported phases − independently reported total; only when all inputs share a block" :
       "Σ = sum of all three reported phase values from the same block; unavailable if any input is unavailable";
     const info = measurementIndicator(calculation, {valueText: strong.textContent});

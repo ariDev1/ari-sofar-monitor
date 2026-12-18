@@ -195,3 +195,12 @@ never zero. Normalized signed values (`load_active_power_total_w`,
 `load_l1_active_power_w`, `load_l2_active_power_w`, `load_l3_active_power_w`)
 feed live/control views and historical series; legacy reported system load
 `0x04AF` remains separate as `load_power_w`.
+
+The main monitoring interface shows a collapsible **AC LOAD / EPS** panel
+directly underneath **Grid (PCC)** with signed active power for L1, L2, L3 and
+the independently reported total, using the existing bidirectional bars,
+sign colours and themes. Zero, unavailable, stale and mask-unsupported states
+are distinct, and sign/measurement limitations plus register provenance remain
+available in cell tooltips and the existing History/Diagnostics interfaces. The
+four channels are selectable under History group **Signed AC LOAD**; no
+additional physical request or acquisition policy change is required.

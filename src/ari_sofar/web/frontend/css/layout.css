@@ -201,7 +201,7 @@
 .panel-summary { display: none; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: .60rem var(--mono); }
 [data-workspace-panel][data-collapsed="true"] > .panel-header .panel-summary { display: block; }
 [data-workspace-panel][data-collapsed="true"] > :not(.panel-header) { display: none !important; }
-[data-workspace-panel][data-collapsed="true"] { padding-top: 2px !important; padding-bottom: 2px !important; }
+[data-workspace-panel][data-collapsed="true"] { align-self: start; padding-top: 2px !important; padding-bottom: 2px !important; }
 [data-workspace-panel][data-collapsed="true"] > .panel-header { margin: 0 !important; border-radius: var(--radius-panel); }
 [data-workspace-panel][data-collapsed="true"] > .panel-header { border-bottom: 0; margin-bottom: 0; }
 [data-workspace-panel="history"][data-collapsed="true"] { display: block; }

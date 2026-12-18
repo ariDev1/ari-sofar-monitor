@@ -16,5 +16,6 @@ DIAGNOSTIC_PHASE_ACTIVE_POWER_NAMES = _capability_dict[
     "DIAGNOSTIC_PHASE_ACTIVE_POWER_NAMES"]
 annotate_ac_measurements = _capability_dict["annotate_ac_measurements"]
 ac_capability = _capability_dict["ac_capability"]
+load_capability = _capability_dict["load_capability"]
 internal_status = _capability_dict["internal_status"]
 mask_value = _capability_dict["mask_value"]

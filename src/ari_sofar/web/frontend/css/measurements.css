@@ -13,6 +13,15 @@
 .ac-toggle[aria-expanded=true] { border-color: var(--accent); }
 .ac-matrices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; padding: 0 5px; }
 @container (max-width: 980px) { .ac-matrices { grid-template-columns: 1fr; } }
+/* AC LOAD / EPS sits directly underneath Grid (PCC) in the two-column layout. */
+.ac-matrix[data-location="load"] { grid-column: 2; }
+@container (max-width: 980px) {
+  .ac-matrix[data-location="load"] { grid-column: 1; }
+}
+.ac-matrices[data-expanded-count="1"] .ac-matrix[data-location="load"],
+.ac-matrices[data-expanded-count="0"] .ac-matrix[data-location="load"] { grid-column: 1; }
+.ac-matrix[data-location="load"] td[data-measurement-state="unsupported"] strong { color: var(--muted); font-style: italic; }
+.ac-matrix[data-location="load"] td[data-measurement-state="unavailable"] strong { color: var(--muted); }
 .ac-matrix { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-panel); background: var(--surface); }
 .ac-matrix > header { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 10px; border-bottom: 1px solid var(--border); background: var(--surface-2); border-radius: var(--radius-panel) var(--radius-panel) 0 0; }
 .ac-matrix h2 { font-size: var(--text-title); font-weight: 700; }

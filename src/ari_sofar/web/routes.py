@@ -16,7 +16,7 @@ from ari_sofar.devices import (RETENTION_HOURS,
 from ari_sofar.diagnostics import CONTROL_HISTORY_FIELDS, HISTORY_FIELDS
 from ari_sofar.retention import (RetentionConfirmationRequired,
                                  RetentionError)
-from .capability import ac_capability, internal_status
+from .capability import ac_capability, internal_status, load_capability
 from .keys import RUNTIME
 # Repository-root research catalogue. Installed deployments may not ship it;
 # comparison then reports only stored definitions rather than inventing one.
@@ -563,6 +563,11 @@ async def latest(request):
                      if block["name"] == "ac"), None)
     snapshot["ac_capability"] = ac_capability(
         ac_block, catalogue.definitions if catalogue else ())
+    load_block = next((block for block in snapshot["blocks"]
+                       if block["name"] == "load_mask"
+                       and block["outcome"] == "success"), None)
+    snapshot["load_capability"] = load_capability(
+        load_block, catalogue.definitions if catalogue else ())
     mask_block = next((block for block in snapshot["blocks"]
                        if block["name"] == "internal_mask"
                        and block["outcome"] == "success"), None)

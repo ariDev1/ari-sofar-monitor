@@ -388,7 +388,7 @@ def test_collapsed_panels_and_responsive_layout_keep_the_colour_language(
           }))""")
         by_id = {item["id"]: item for item in summaries}
         assert set(by_id) == set(PANELS)
-        for panel in ("ac-inverter", "ac-pcc", "dc-input", "battery", "quadrant"):
+        for panel in ("ac-inverter", "ac-pcc", "ac-load", "dc-input", "battery", "quadrant"):
             text = by_id[panel]["text"]
             if text == "not available":
                 continue

@@ -7,11 +7,11 @@ import {formatValue} from "./formatting.js";
 import {powerSignClass, quantityOf} from "./color-semantics.js";
 
 export const PANEL_IDS = Object.freeze([
-  "ac-inverter", "ac-pcc", "dc-input", "battery", "internal", "quadrant", "history",
+  "ac-inverter", "ac-pcc", "ac-load", "dc-input", "battery", "internal", "quadrant", "history",
 ]);
 const TITLES = Object.freeze({
-  "ac-inverter": "Inverter AC", "ac-pcc": "Grid (PCC)", "dc-input": "DC input",
-  battery: "Battery", internal: "Internal measurements",
+  "ac-inverter": "Inverter AC", "ac-pcc": "Grid (PCC)", "ac-load": "AC LOAD / EPS",
+  "dc-input": "DC input", battery: "Battery", internal: "Internal measurements",
   quadrant: "Four-quadrant power diagram", history: "Measurement history",
 });
 export const FOCUSABLE_PANELS = Object.freeze(["quadrant", "history"]);
@@ -430,6 +430,17 @@ export function updateSummaries({snapshot, status, quadrant} = {}) {
   if (!isPanelHiddenByFocus("ac-pcc"))
     setPanelSummaryParts("ac-pcc", [
       valuePart(pccPower, "pcc_active_power_total"), statusText(pccPower, status)]);
+  const loadPower = find(snapshot, "load_active_power_total");
+  const loadRegister = (snapshot?.load_capability?.registers || []).find(
+    item => item.measurement_id === "load_active_power_total");
+  if (!isPanelHiddenByFocus("ac-load")) {
+    if (!loadPower && loadRegister?.supported === false)
+      setPanelSummary("ac-load", "unsupported");
+    else
+      setPanelSummaryParts("ac-load", [
+        valuePart(loadPower, "load_active_power_total"),
+        loadPower ? statusText(loadPower, status) : ""]);
+  }
   const combined = snapshot?.derived?.pv_interface_combined_power;
   if (!isPanelHiddenByFocus("dc-input"))
     setPanelSummaryParts("dc-input", combined ? [{

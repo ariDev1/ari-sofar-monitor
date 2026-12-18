@@ -20,7 +20,7 @@ from ari_sofar.web.application import create_app
 from test_history_layers_browser import (ROOT, HistoryTransport,
                                          build_history_database)
 
-PANELS = ("ac-inverter", "ac-pcc", "dc-input", "battery", "internal",
+PANELS = ("ac-inverter", "ac-pcc", "ac-load", "dc-input", "battery", "internal",
           "quadrant", "history")
 STORAGE_KEY = "ari-sofar.workspace.panels.v1"
 

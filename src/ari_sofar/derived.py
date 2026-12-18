@@ -1160,4 +1160,32 @@ def derived(measurements, *, reference_time=None):
             "calculation_eligibility": "calculation_eligible",
             "sources": sources("pv1_power", "pv2_power"),
             "assumption": "Sum of two PV-interface power channels; not solar attribution"}
+    # Signed AC LOAD/EPS phase sum is kept separate from the independently
+    # register-reported total. Each phase is a separate sequential request in
+    # the same acquisition cycle, so the assumption states that explicitly.
+    load_phase_keys = [f"load_active_power_{phase}" for phase in PHASES]
+    if all(key in by_name for key in load_phase_keys):
+        load_sum = phase_power_sum(by_name[key] for key in load_phase_keys)
+        out["load_active_phase_sum"] = {
+            "value": load_sum, "unit": "W",
+            "formula": "ΣP LOAD = P_L1 + P_L2 + P_L3",
+            "source_location": "AC LOAD/EPS phases L1-L3 (same cycle, sequential reads)",
+            "calculation_eligibility": "calculation_eligible",
+            "sources": sources(*load_phase_keys),
+            "assumption": ("Sum of the three reported signed AC LOAD/EPS phases "
+                           "from sequential requests in one cycle; not "
+                           "simultaneous; the register-reported total remains "
+                           "independent")}
+        reported_load = by_name.get("load_active_power_total")
+        if reported_load is not None:
+            out["load_active_difference"] = {
+                "value": total_power_difference(load_sum, reported_load),
+                "unit": "W",
+                "formula": "ΔP LOAD = phase sum − reported total",
+                "source_location": ("AC LOAD/EPS phases L1-L3 and total "
+                                    "(same cycle, sequential reads)"),
+                "calculation_eligibility": "calculation_eligible",
+                "sources": sources(*load_phase_keys, "load_active_power_total"),
+                "assumption": ("Phase sum minus independently reported total; "
+                               "sequential requests may straddle an update")}
     return out

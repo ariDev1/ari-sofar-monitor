@@ -149,6 +149,48 @@ def test_unsupported_load_values_are_unavailable_in_live_adapter_and_history(tmp
     assert samples[0]["capability_status"] == "supported"
 
 
+def test_load_capability_and_derived_load_phase_sum_preserve_reported_total(tmp_path):
+    from ari_sofar.capability import load_capability
+    # Capability object: valid self-bits, only total/L1 declared supported.
+    supported = mask_words(0x0500, [0x0500, 0x0501, 0x0502, 0x0503,
+                                    0x0504, 0x050C])
+    capability = load_capability(
+        {"start_address": 0x0500, "raw_words": list(supported),
+         "block_id": 12, "response_received_at": "2026-01-01T00:00:00+00:00",
+         "catalogue_id": "sofar_hyd_g3_v06", "catalogue_version": "0.6.0"},
+        V06.definitions)
+    assert capability["available"] is True
+    assert capability["mask_address"] == 0x0500
+    by_id = {item["measurement_id"]: item for item in capability["registers"]}
+    assert by_id["load_active_power_total"]["supported"] is True
+    assert by_id["load_active_power_l1"]["supported"] is True
+    assert by_id["load_active_power_l2"]["supported"] is False
+    assert by_id["load_active_power_l3"]["supported"] is False
+    assert load_capability(None, V06.definitions)["available"] is False
+
+    all_supported = mask_words(0x0500, [0x0500, 0x0501, 0x0502, 0x0503,
+                                        0x0504, 0x050C, 0x0514, 0x051C])
+    transport = LoadTransport(
+        load_mask=all_supported,
+        values={0x0504: [7], 0x050C: [3], 0x0514: [0], 0x051C: [0xFFFC]})
+    store = Store(tmp_path / "load-derived.sqlite")
+    dev = device()
+    try:
+        acquire_cycle(dev, transport, V06, store)
+    finally:
+        store.close()
+    latest = EvidenceQueries(tmp_path / "load-derived.sqlite").latest(dev.id)
+    measurements = {item["name"]: item for item in latest["measurements"]}
+    assert measurements["load_active_power_total"]["value"] == 70.0
+    assert measurements["load_active_power_l1"]["value"] == 30.0
+    assert measurements["load_active_power_l2"]["value"] == 0.0
+    assert measurements["load_active_power_l3"]["value"] == -40.0
+    # Total remains independently reported; phase sum/difference is separate.
+    assert latest["derived"]["load_active_phase_sum"]["value"] == -10.0
+    assert latest["derived"]["load_active_difference"]["value"] == -80.0
+    assert measurements["load_active_power_total"]["value"] == 70.0
+
+
 def test_normalizer_preserves_load_sign_and_units():
     channels = {
         "load_active_power_total": {"value": -100.0, "unit": "W",
