@@ -23,10 +23,10 @@ from test_device_details_browser import ROOT, build_operational_database
 
 
 def add_diagnostic_snapshot(store, device_id, kind, *, started, completed=None,
-                            status=None, blocks=()):
+                            status=None, blocks=(), catalogue_version="0.5.0-candidate6"):
     snapshot_id = f"{device_id}-{kind}-{started.timestamp()}"
     store.begin_auxiliary(snapshot_id, device_id, kind, started.isoformat(),
-                          "sofar_g3_aux_122_research", "0.5.0-candidate6",
+                          "sofar_g3_aux_122_research", catalogue_version,
                           "ari-sofar-diagnostics/0.1.0",
                           status="in_progress" if completed is None else "completed")
     for parameter_id, address, count, words, outcome, value in blocks:
@@ -383,6 +383,121 @@ def test_browser_partial_acquisition_preserves_earlier_success(partial_service):
         assert "fault_words_19_30" in text
         assert "communication_error" in text
         assert "Last failed attempt" in text.upper() or "last failed attempt" in text.lower()
+        page.close()
+        browser.close()
+
+
+def add_tou_timed_peak_snapshot(database, device):
+    from ari_sofar.diagnostics import (decode_diagnostic_block,
+                                       load_diagnostic_catalogue)
+    from pathlib import Path
+    candidate = load_diagnostic_catalogue(
+        Path(__file__).parents[1] /
+        "registers/sofar_g3_aux_122_candidate11.toml")
+    definitions = {item.id: item for item in candidate.definitions}
+    plan = next(plan for plan in candidate_plans(candidate)
+                if plan.name == "tou_timed_peak")
+    words = {
+        "tou_timed_selector": (0,),
+        "timed_control_enable": (0,),
+        "timed_tou_rule_block": (0x1600, 0x051E, 0x0600, 0x1500, 0, 1000,
+                                 0, 1000, 0, 0, 0, 0, 0),
+        "tou_rule_block": (0, 1, 0, 0x173B, 0x0014, 0, 1000, 0x0101,
+                           0x0C1F, 0x007F, 0, 0, 0, 0, 0, 0),
+        "peak_shaving_thresholds": (0, 0, 0, 0),
+    }
+    now = datetime.now(timezone.utc)
+    store = Store(database)
+    blocks = [("remote_control_mask", 0x1100, 4, (15, 65535, 65535, 4095),
+               "success", "0x000FFFFFFFFF0FFF")]
+    for block in plan.blocks:
+        raw = words[block.name]
+        payload = decode_diagnostic_block(block, definitions, raw)
+        blocks.append((block.name, block.address, block.count, raw,
+                       "success", payload))
+    add_diagnostic_snapshot(
+        store, device.id, "diagnostics_tou_timed_peak",
+        started=now - timedelta(seconds=20),
+        completed=now - timedelta(seconds=15),
+        blocks=blocks, catalogue_version="0.10.0-candidate11")
+    store.close()
+
+
+def candidate_plans(catalogue):
+    from ari_sofar.diagnostics import plans_for_catalogue
+    return plans_for_catalogue(catalogue)
+
+
+@pytest.fixture
+def tou_diagnostics_service(tmp_path):
+    database = tmp_path / "tou-browser.sqlite"
+    device, catalogue = build_operational_database(database, "ari")
+    add_tou_timed_peak_snapshot(database, device)
+    app = create_app(Settings(str(database), str(ROOT / "registers/sofar_hyd_g3.toml"),
+                              (device,)),
+                     {device.id: catalogue}, database, start_workers=False)
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    result = {}
+
+    def run():
+        asyncio.set_event_loop(loop)
+
+        async def start():
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            result.update(runner=runner,
+                          port=site._server.sockets[0].getsockname()[1])
+
+        loop.run_until_complete(start())
+        ready.set()
+        loop.run_forever()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert ready.wait(10)
+    yield {"url": f"http://127.0.0.1:{result['port']}/", "device": device}
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(5)
+    loop.run_until_complete(result["runner"].cleanup())
+    loop.close()
+
+
+def test_browser_tou_timed_peak_read_only_diagnostics_section(tou_diagnostics_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1366, "height": 900})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda message: errors.append(message.text)
+                if message.type == "error" else None)
+        open_drawer(page, tou_diagnostics_service)
+        diagnostics = select_tab(page, "diagnostics")
+        diagnostics.locator(".diagnostic-tou-timed-peak").wait_for(
+            state="visible", timeout=10000)
+        text = diagnostics.inner_text()
+        assert "Time-of-Use, timed operation & Peak Shaving" in text
+        assert "22:00" in text and "05:30" in text and "23:59" in text
+        assert "01/01" in text and "12/31" in text
+        assert "all 7 weekday bits set" in text
+        assert "high-word-first pair 0x1117–0x1118 = 1000" in text
+        assert "outside documented active range [100,65535] W" in text
+        assert "Candidate interpretation — unverified" in text
+        assert "Manufacturer-documented definition" in text
+        assert "0x1134/1" in text.lower() and "0x1135/1" in text.lower()
+        technical = diagnostics.locator(
+            ".diagnostic-tou-timed-peak details.diagnostic-technical")
+        assert technical.count() == 1
+        assert technical.evaluate("element => element.open") is False
+        technical.locator("> summary").click()
+        technical_text = technical.inner_text()
+        assert "0x1113" in technical_text and "0x1600" in technical_text
+        assert "0x1127" in technical_text and "0x0101" in technical_text
+        assert "tou_timed_selector" in technical_text
+        assert not errors, errors
         page.close()
         browser.close()
 

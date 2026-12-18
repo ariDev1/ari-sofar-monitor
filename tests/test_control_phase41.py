@@ -24,6 +24,7 @@ from ari_sofar.control.readiness import evaluate_control_readiness
 from ari_sofar.devices import Settings, load_settings
 from ari_sofar.diagnostics import (CONTROL_HISTORY_FIELDS, CONTROL_PLANS,
                                    DiagnosticsJob, HISTORY_FIELDS,
+                                   decode_diagnostic_block,
                                    load_diagnostic_catalogue)
 from ari_sofar.auxiliary import load_auxiliary
 from ari_sofar.ems.adapter import ProductionMeasurementAdapter
@@ -872,6 +873,172 @@ def test_candidate10_remote_on_off_read_only_acquisition(tmp_path):
         assert json.loads(row[2]) == 1
     finally:
         store.close()
+
+
+def test_candidate11_tou_timed_peak_read_only_plan_mask_gating_and_candidates(tmp_path):
+    candidate10 = ROOT / "registers/sofar_g3_aux_122_candidate10.toml"
+    candidate11 = ROOT / "registers/sofar_g3_aux_122_candidate11.toml"
+    c10 = load_diagnostic_catalogue(candidate10)
+    c11 = load_diagnostic_catalogue(candidate11)
+    assert c11.version == "0.10.0-candidate11"
+    assert c11.definitions[:len(c10.definitions)] == c10.definitions
+    new = {item.id: item for item in c11.definitions[len(c10.definitions):]}
+    assert len(new) == 33
+    assert new["tou_timed_selector"].address == 0x1111
+    assert new["timed_control_enable"].enum[0] == "disabled"
+    assert new["peak_shaving_max_import_power_w"].data_type == "U32"
+    job = DiagnosticsJob(c11, plan_names=("tou_timed_peak",))
+    plan = next(item for item in job.plans if item.name == "tou_timed_peak")
+    assert plan.interval_s == 21600.0
+    assert [(block.name, block.address, block.count)
+            for block in plan.blocks] == [
+        ("tou_timed_selector", 0x1111, 1),
+        ("timed_control_enable", 0x1112, 1),
+        ("timed_tou_rule_block", 0x1113, 13),
+        ("tou_rule_block", 0x1120, 16),
+        ("peak_shaving_thresholds", 0x1130, 4),
+    ]
+    assert all(block.mask_address == 0x1100 for block in plan.blocks)
+    assert not any(0x1134 <= block.address <= 0x113F
+                   for block in plan.blocks)
+    assert "tou_timed_selector" in CONTROL_HISTORY_FIELDS[
+        "diagnostics_tou_timed_peak"]
+
+    class TouTransport(FakeControlTransport):
+        def read_holding_registers(self, address, count):
+            if address == 0x1111:
+                self.calls.append((address, count))
+                return [0][:count]
+            if address == 0x1112:
+                self.calls.append((address, count))
+                return [0][:count]
+            if address == 0x1113 and count == 13:
+                self.calls.append((address, count))
+                return [0x1600, 0x051E, 0x0600, 0x1500, 0, 1000, 0, 1000,
+                        0, 0, 0, 0, 0]
+            if address == 0x1120 and count == 16:
+                self.calls.append((address, count))
+                return [0, 1, 0, 0x173B, 0x0014, 0, 1000, 0x0101, 0x0C1F,
+                        0x007F, 0, 0, 0, 0, 0, 0]
+            if address == 0x1130 and count == 4:
+                self.calls.append((address, count))
+                return [0, 0, 0, 0]
+            return super().read_holding_registers(address, count)
+
+    transport = TouTransport()
+    store = Store(tmp_path / "candidate11.sqlite")
+    try:
+        now = 100.0
+        job = DiagnosticsJob(c11, plan_names=("tou_timed_peak",),
+                             mask_revalidate_s=600.0)
+        for _ in range(30):
+            job.clock = lambda current=now: current
+            job.step(DEVICE, transport, store,
+                     next_deadline=now + 10.0)
+            now += 0.05
+        assert transport.calls[:2] == [(0x1100, 4), (0x1111, 1)]
+        assert (0x1134, 1) not in transport.calls
+        values = {}
+        for row in store.db.execute(
+                """SELECT b.parameter_id,b.raw_words_json,v.value_json
+                   FROM auxiliary_blocks b JOIN auxiliary_values v
+                     ON v.block_id=b.block_id
+                   WHERE b.parameter_id LIKE 'tou_%'
+                      OR b.parameter_id IN ('timed_control_enable',
+                        'timed_tou_rule_block','peak_shaving_thresholds')"""):
+            values[row[0]] = (json.loads(row[1]), json.loads(row[2]))
+        assert values["timed_control_enable"][0] == [0]
+        timed = {
+            field["address_hex"]: field
+            for field in values["timed_tou_rule_block"][1][
+                "candidate_decoding"]["fields"]}
+        assert timed["0x1113"]["candidate"].startswith("22:00")
+        assert timed["0x1114"]["candidate"].startswith("05:30")
+        assert "1000" in timed["0x1117"]["candidate"]
+        assert "1000" in timed["0x1119"]["candidate"]
+        tou = {
+            field["address_hex"]: field
+            for field in values["tou_rule_block"][1][
+                "candidate_decoding"]["fields"]}
+        assert tou["0x1123"]["candidate"].startswith("23:59")
+        assert "20 %" == tou["0x1124"]["candidate"]
+        assert "1000" in tou["0x1125"]["candidate"]
+        assert tou["0x1127"]["candidate"].startswith("01/01")
+        assert tou["0x1128"]["candidate"].startswith("12/31")
+        assert "all 7 weekday bits" in tou["0x1129"]["candidate"]
+        assert "bit0 clear" in tou["0x112B"]["candidate"]
+        peak = (values["peak_shaving_thresholds"][1]["candidate_decoding"]
+                ["fields"])
+        assert all("outside documented active range" in field["candidate"]
+                   for field in peak)
+    finally:
+        store.close()
+
+    # Reconcile Labor's persisted-ledger arrays directly against the decoder.
+    labor_words = {
+        "tou_timed_selector": [0],
+        "timed_control_enable": [0],
+        "timed_tou_rule_block": [0x1600, 0x051E, 0x0600, 0x1500, 0, 1000,
+                                 0, 1000, 0, 0, 0, 0, 0],
+        "tou_rule_block": [0, 0, 0, 0, 0, 0, 0, 0x0100, 0x0100, 0, 0, 0,
+                           0, 0, 0, 0],
+        "peak_shaving_thresholds": [0, 0, 0, 0],
+    }
+    for block in plan.blocks:
+        payload = decode_diagnostic_block(
+            block, {item.id: item for item in c11.definitions},
+            labor_words[block.name])
+        decoded = {field["address_hex"]: field
+                   for field in payload["candidate_decoding"]["fields"]}
+        if block.name == "timed_tou_rule_block":
+            assert decoded["0x1113"]["candidate"].startswith("22:00")
+            assert decoded["0x1117"]["candidate"].endswith("= 1000")
+        if block.name == "tou_rule_block":
+            assert "ambiguous" in decoded["0x1123"]["candidate"]
+            assert "00:00 (packed bytes" not in decoded["0x1123"]["candidate"]
+            assert "zero/unset" in decoded["0x1124"]["candidate"]
+            assert decoded["0x1127"]["hex"] == "0x0100"
+            assert decoded["0x1128"]["hex"] == "0x0100"
+            assert "month=1, day=0" in decoded["0x1127"]["candidate"]
+            assert decoded["0x1129"]["candidate"] == "no weekday bits set (0x0000)"
+
+    # Mask gating: clear the 0x1120-0x112F bits; no request may be sent there.
+    class UnsupportedMaskTransport(FakeControlTransport):
+        pass
+
+    supported = (list(range(0x1100, 0x110C)) +
+                 list(range(0x1110, 0x1120)) +
+                 list(range(0x1130, 0x1134)))
+    transport2 = UnsupportedMaskTransport(mask_overrides={
+        0x1100: mask_words(0x1100, supported)})
+    transport2.read_holding_registers = (
+        lambda address, count: _tou_mask_gated_read(transport2, address, count))
+    store2 = Store(tmp_path / "candidate11-mask.sqlite")
+    try:
+        now = 100.0
+        job = DiagnosticsJob(c11, plan_names=("tou_timed_peak",),
+                             mask_revalidate_s=600.0)
+        for _ in range(30):
+            job.clock = lambda current=now: current
+            job.step(DEVICE, transport2, store2,
+                     next_deadline=now + 10.0)
+            now += 0.05
+        assert (0x1100, 4) in transport2.calls
+        assert (0x1120, 16) not in transport2.calls
+        rows = store2.db.execute(
+            """SELECT parameter_id,outcome FROM auxiliary_blocks
+               WHERE parameter_id='tou_rule_block'""").fetchall()
+        assert rows and rows[0][0] == "tou_rule_block"
+        assert rows[0][1] == "unsupported_by_mask"
+    finally:
+        store2.close()
+
+
+def _tou_mask_gated_read(transport, address, count):
+    transport.calls.append((address, count))
+    if address == 0x1100:
+        return list(transport._mask(0x1100))
+    return [0] * count
 
 
 def test_priority_refresh_block_filter_reads_only_reviewed_requested_blocks(tmp_path):

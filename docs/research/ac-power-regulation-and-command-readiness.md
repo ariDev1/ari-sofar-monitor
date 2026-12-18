@@ -274,13 +274,22 @@ unchanged.
 
 ## 8. Bounded read-only acquisition plan for TOU, timed and Peak Shaving (2026-12-18)
 
-**Status: prepared for owner approval; no read interval or physical request was
-added by this plan.** Existing deployed gateway read permissions do **not**
-cover the missing blocks. Authenticated status and config inspection on
-2026-12-18 confirmed 35 read intervals and 6 unchanged write rules; the only
-existing remote-control intervals are `0x1100/4`, `0x1110/1`, `0x1104/1`,
-`0x1180/4` and `0x1187/10`. None of `0x1111`, `0x1112`, `0x1113–0x112F` or
-`0x1130–0x1135` is currently allowlisted.
+**Status update: owner approved and deployed the five FC03 read intervals on
+2026-12-18 (40 read intervals, 6 unchanged command write rules), and the
+mask-first single snapshot completed successfully on ARI and Labor.**
+Consolidated address-by-address results, candidate packed-byte interpretations,
+candidate11 infrequent diagnostics plan and Rene's no-change LCD/app
+verification checklist are in
+[TOU/timed/Peak Shaving read-only diagnostics](tou-timed-peak-readonly-diagnostics.md).
+The remainder of this section preserves the pre-acquisition approval plan.
+
+**Original pre-approval status: prepared for owner approval; no read interval
+or physical request was added by this plan.** Existing deployed gateway read
+permissions did **not** cover the missing blocks. Authenticated status and
+config inspection on 2026-12-18 confirmed 35 read intervals and 6 unchanged
+write rules; the only existing remote-control intervals are `0x1100/4`,
+`0x1110/1`, `0x1104/1`, `0x1180/4` and `0x1187/10`. None of `0x1111`,
+`0x1112`, `0x1113–0x112F` or `0x1130–0x1135` was allowlisted before approval.
 
 ### Mask-first classification
 

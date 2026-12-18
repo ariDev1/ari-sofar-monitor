@@ -1,0 +1,445 @@
+# Additive read-only TOU/timed/Peak Shaving definitions over candidate10.
+# A catalogue is not a request list: diagnostics.py contains the infrequent
+# mask-gated plan, and every block still requires remote_control_mask support.
+# Packed-byte candidate interpretations live in diagnostics.py and are NOT
+# manufacturer-verified definitions. RW labels document manufacturer
+# attributes; this project implements FC03 reads only and no write permission.
+catalogue_id = "sofar_g3_aux_122_research"
+version = "0.10.0-candidate11"
+extends = "sofar_g3_aux_122_candidate10.toml"
+
+[[register]]
+id = "tou_timed_selector"
+category = "energy_management"
+address = 0x1111
+count = 1
+data_type = "U16"
+scale = 1
+unit = "selector"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 documented TOU/timed rule selector (0x1111)"
+applicability = "documented selector register; value mapping and write-trigger/shadow semantics unverified; read-only FC03 evidence only; no write permission"
+
+[[register]]
+id = "timed_control_enable"
+category = "energy_management"
+address = 0x1112
+count = 1
+data_type = "U16"
+scale = 1
+unit = "bitmask"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22 row 622 Timing_On_Off_Control; 2021 PDF row 1112"
+applicability = "documented bitfield bit0 charge enable, bit1 discharge enable; read-only FC03 evidence only; schedule selector/rules and write semantics unverified; no write permission"
+[register.enum]
+0 = "disabled"
+1 = "charge_enable"
+2 = "discharge_enable"
+3 = "charge_and_discharge_enable"
+
+[[register]]
+id = "timed_rule_word_1113"
+category = "energy_management"
+address = 0x1113
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed timed/TOU rule region 0x1113-0x111F"
+applicability = "raw U16 word; per-word layout/scaling unverified; packed-byte time candidate is unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "timed_rule_word_1114"
+category = "energy_management"
+address = 0x1114
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed timed/TOU rule region 0x1113-0x111F"
+applicability = "raw U16 word; per-word layout/scaling unverified; packed-byte time candidate is unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "timed_rule_word_1115"
+category = "energy_management"
+address = 0x1115
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed timed/TOU rule region 0x1113-0x111F"
+applicability = "raw U16 word; per-word layout/scaling unverified; packed-byte time candidate is unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "timed_rule_word_1116"
+category = "energy_management"
+address = 0x1116
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed timed/TOU rule region 0x1113-0x111F"
+applicability = "raw U16 word; per-word layout/scaling unverified; packed-byte time candidate is unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "timed_rule_word_1117"
+category = "energy_management"
+address = 0x1117
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed timed/TOU rule region 0x1113-0x111F"
+applicability = "raw U16 word; candidate high word of 2-word pair 0x1117-0x1118; layout/scaling/unit unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "timed_rule_word_1118"
+category = "energy_management"
+address = 0x1118
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed timed/TOU rule region 0x1113-0x111F"
+applicability = "raw U16 word; candidate low word of 2-word pair 0x1117-0x1118; layout/scaling/unit unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "timed_rule_word_1119"
+category = "energy_management"
+address = 0x1119
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed timed/TOU rule region 0x1113-0x111F"
+applicability = "raw U16 word; candidate high word of 2-word pair 0x1119-0x111A; layout/scaling/unit unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "timed_rule_word_111a"
+category = "energy_management"
+address = 0x111A
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed timed/TOU rule region 0x1113-0x111F"
+applicability = "raw U16 word; candidate low word of 2-word pair 0x1119-0x111A; layout/scaling/unit unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "timed_rule_word_111b"
+category = "energy_management"
+address = 0x111B
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed timed/TOU rule region 0x1113-0x111F"
+applicability = "raw U16 word; semantics/scaling unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "timed_rule_word_111c"
+category = "energy_management"
+address = 0x111C
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed timed/TOU rule region 0x1113-0x111F"
+applicability = "raw U16 word; semantics/scaling unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "timed_rule_word_111d"
+category = "energy_management"
+address = 0x111D
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed timed/TOU rule region 0x1113-0x111F"
+applicability = "raw U16 word; semantics/scaling unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "timed_rule_word_111e"
+category = "energy_management"
+address = 0x111E
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed timed/TOU rule region 0x1113-0x111F"
+applicability = "raw U16 word; semantics/scaling unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "timed_rule_word_111f"
+category = "energy_management"
+address = 0x111F
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed timed/TOU rule region 0x1113-0x111F"
+applicability = "raw U16 word; semantics/scaling unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_1120"
+category = "energy_management"
+address = 0x1120
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; candidate time/fields unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_1121"
+category = "energy_management"
+address = 0x1121
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; reviewed note candidate rule enable; layout/activation semantics unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_1122"
+category = "energy_management"
+address = 0x1122
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; candidate time/fields unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_1123"
+category = "energy_management"
+address = 0x1123
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; packed-byte time candidate unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_1124"
+category = "energy_management"
+address = 0x1124
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; reviewed note candidate target SOC; scale/placement unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_1125"
+category = "energy_management"
+address = 0x1125
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; candidate high word of 2-word pair 0x1125-0x1126; unit/scale unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_1126"
+category = "energy_management"
+address = 0x1126
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; candidate low word of 2-word pair 0x1125-0x1126; unit/scale unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_1127"
+category = "energy_management"
+address = 0x1127
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; packed-byte month/day date candidate unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_1128"
+category = "energy_management"
+address = 0x1128
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; packed-byte month/day date candidate unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_1129"
+category = "energy_management"
+address = 0x1129
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; candidate weekday bitmask (bit-to-day order unverified); read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_112a"
+category = "energy_management"
+address = 0x112A
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; reviewed note candidate rule mode; enum mapping unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_112b"
+category = "energy_management"
+address = 0x112B
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; reviewed note candidate grid/force-charge enable bit0; unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_112c"
+category = "energy_management"
+address = 0x112C
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; mapping/scaling unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_112d"
+category = "energy_management"
+address = 0x112D
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; mapping/scaling unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_112e"
+category = "energy_management"
+address = 0x112E
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; mapping/scaling unverified; read-only FC03 evidence only"
+
+[[register]]
+id = "tou_rule_word_112f"
+category = "energy_management"
+address = 0x112F
+count = 1
+data_type = "U16"
+scale = 1
+unit = "raw"
+access = "RW"
+function_code = 3
+source = "SOFAR G3 V1.22/2021 reviewed TOU/Peak-Shaving rule block 0x1120-0x112F"
+applicability = "raw U16 word; reviewed note names active-write/status; read-only FC03 evidence only, never written"
+
+[[register]]
+id = "peak_shaving_max_import_power_w"
+category = "energy_management"
+address = 0x1130
+count = 2
+data_type = "U32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "SOFAR V1.41/V1.43 section 5.10; 2021-10-14 PDF rows 1130-1131 Peak_Shaving_Discharge_Threshold conflict; manual V13.2 section 7.3.5"
+applicability = "V1.41/V1.43 max grid import U32 W [100,65535]; observed raw 0 is outside documented active range; 2021 name/direction conflict unresolved; read-only FC03 evidence only; no write permission"
+
+[[register]]
+id = "peak_shaving_max_export_power_w"
+category = "energy_management"
+address = 0x1132
+count = 2
+data_type = "U32"
+scale = 1
+unit = "W"
+word_order = "high_first"
+access = "RW"
+function_code = 3
+source = "SOFAR V1.41/V1.43 section 5.10; 2021-10-14 PDF rows 1132-1133 Peak_Shaving_Charge_Threshold conflict; manual V13.2 section 7.3.5"
+applicability = "V1.41/V1.43 max grid export U32 W [100,65535]; observed raw 0 is outside documented active range; 2021 name/direction conflict unresolved; read-only FC03 evidence only; no write permission"

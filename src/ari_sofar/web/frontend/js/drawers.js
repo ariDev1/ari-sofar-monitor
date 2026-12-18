@@ -568,6 +568,132 @@ function diagnosticPlanCard(title, plan, note, state) {
   section.append(technical);
   return section;
 }
+function touRawEvidenceTable(plan) {
+  const table = document.createElement("table");
+  table.className = "raw-table diagnostic-tou-raw-table";
+  const head = document.createElement("tr");
+  for (const label of ["Block", "Address", "Raw U16", "Hex", "Outcome", "Observed"]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    head.append(th);
+  }
+  table.append(head);
+  for (const block of plan?.blocks || []) {
+    if (!Array.isArray(block.raw_words)) continue;
+    block.raw_words.forEach((word, index) => {
+      const address = Number(block.start_address) + index;
+      const tr = document.createElement("tr");
+      for (const value of [
+        block.parameter_id,
+        `0x${address.toString(16).toUpperCase().padStart(4, "0")}`,
+        word,
+        `0x${Number(word).toString(16).toUpperCase().padStart(4, "0")}`,
+        block.outcome || "—",
+        block.response_received_at || "—",
+      ]) {
+        const td = document.createElement("td");
+        td.textContent = String(value);
+        tr.append(td);
+      }
+      table.append(tr);
+    });
+  }
+  return table;
+}
+function touCandidateTable(decoding) {
+  const table = document.createElement("table");
+  table.className = "raw-table diagnostic-tou-candidate-table";
+  const head = document.createElement("tr");
+  for (const label of ["Address", "Raw U16", "Hex", "Definition",
+    "Candidate / interpretation", "Status"]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    head.append(th);
+  }
+  table.append(head);
+  for (const field of decoding?.fields || []) {
+    const tr = document.createElement("tr");
+    if (field.detail) tr.title = field.detail;
+    const candidate = field.candidate
+      ? `${field.candidate}${field.unit && field.unit !== "raw" ? ` [${field.unit}]` : ""}`
+      : "—";
+    for (const value of [
+      field.address_hex || `0x${Number(field.address).toString(16).toUpperCase().padStart(4, "0")}`,
+      field.raw_u16,
+      field.hex,
+      field.definition,
+      candidate,
+      field.status_label || field.status || "—",
+    ]) {
+      const td = document.createElement("td");
+      td.textContent = String(value ?? "—");
+      tr.append(td);
+    }
+    table.append(tr);
+  }
+  return table;
+}
+function touTimedPeakCard(plan, state) {
+  const section = document.createElement("section");
+  section.className = "evidence-card diagnostic-plan diagnostic-tou-timed-peak";
+  const heading = document.createElement("h3");
+  heading.textContent = "Time-of-Use, timed operation & Peak Shaving · read-only diagnostics";
+  section.append(heading);
+  if (!plan) {
+    section.append(card("Stored diagnostic evidence", {
+      status: "Not acquired",
+      acquisition_state: state || "No completed diagnostic snapshot is stored.",
+      note: "Mask-gated read-only FC03 plan; no writes or mode changes.",
+    }));
+    return section;
+  }
+  section.append(diagnosticEvidenceCard(plan, "Observation state"));
+  section.append(card("Coverage · reviewed, supported and read words", {
+    State: (plan.coverage?.state || "unknown").replaceAll("_", " "),
+    Words: coverageValue(plan.coverage),
+    "Capability mask observed": plan.coverage?.mask_observed_at || "Not observed",
+  }));
+  const coverageTable = diagnosticCoverageTable(plan);
+  if (coverageTable) {
+    const details = document.createElement("details");
+    details.append(Object.assign(document.createElement("summary"),
+      {textContent: "Capability coverage by reviewed range"}));
+    details.append(coverageTable);
+    section.append(details);
+  }
+  const decodedBlocks = (plan.blocks || []).filter(block =>
+    block.outcome === "success" && block.value &&
+    typeof block.value === "object" && block.value.candidate_decoding);
+  if (!decodedBlocks.length) {
+    section.append(card("Candidate decoding", {
+      status: "No decoded TOU/timed/Peak interpreting evidence in this snapshot.",
+      note: "Raw blocks remain available in the technical register evidence section.",
+    }));
+  }
+  for (const block of decodedBlocks) {
+    const decoding = block.value.candidate_decoding;
+    section.append(card(`Candidate interpretations · 0x${Number(block.start_address)
+      .toString(16).toUpperCase().padStart(4, "0")}/${block.register_count}`, {
+      Decoder: decoding.decoder_version,
+      Status: decoding.status_label,
+      Note: decoding.note,
+    }));
+    section.append(touCandidateTable(decoding));
+  }
+  section.append(card("Mask-unsupported Peak Shaving registers", {
+    "0x1134/1": "Grid-charge enable · capability mask unsupported on both devices; not requested",
+    "0x1135/1": "Backup SOC limit · capability mask unsupported on both devices; not requested",
+    Policy: "Mask-gated FC03 read-only evidence. Candidate byte/pair encodings are not manufacturer-verified definitions; no writes, selector writes or mode changes are implemented.",
+  }));
+  const technical = document.createElement("details");
+  technical.className = "diagnostic-technical";
+  technical.append(Object.assign(document.createElement("summary"),
+    {textContent: "Raw register evidence · addresses, words, mask and provenance"}));
+  technical.append(touRawEvidenceTable(plan));
+  technical.append(blockEvidence(plan));
+  section.append(technical);
+  return section;
+}
 function faultPlanParts(plan) {
   const parts = {active: [], unknown: [], acquiredWords: 0, inactive: 0,
     blocks: [], maskWords: [], unsupported: []};
@@ -690,6 +816,9 @@ function renderDiagnosticSections(panels, result) {
         plans.system,
         "Inverter clock components do not establish a timezone or an energy-counter reset boundary.",
         state),
+      ...(plans.tou_timed_peak ? [
+        touTimedPeakCard(plans.tou_timed_peak, state),
+      ] : []),
     ],
     internal: [diagnosticPlanCard("Extended internal electrical diagnostics", plans.internal,
       "Leakage current, DC components and bus-half values are documented candidates; 0x06CC remains the existing live DC bus.",

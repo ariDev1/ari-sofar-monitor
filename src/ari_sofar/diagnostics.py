@@ -36,12 +36,15 @@ DIAGNOSTIC_CATALOGUE_VERSION = "0.5.0-candidate6"
 CONTROL_DIAGNOSTIC_CATALOGUE_VERSION = "0.7.0-candidate8"
 EXTENDED_SCHEDULING_CATALOGUE_VERSION = "0.8.0-candidate9"
 REMOTE_ON_OFF_CATALOGUE_VERSION = "0.9.0-candidate10"
+TOU_TIMED_PEAK_CATALOGUE_VERSION = "0.10.0-candidate11"
+TOU_TIMED_PEAK_DECODER_VERSION = "tou-timed-peak-candidates/1"
 SUPPORTED_DIAGNOSTIC_CATALOGUE_VERSIONS = (
     DIAGNOSTIC_CATALOGUE_VERSION, CONTROL_DIAGNOSTIC_CATALOGUE_VERSION,
-    EXTENDED_SCHEDULING_CATALOGUE_VERSION, REMOTE_ON_OFF_CATALOGUE_VERSION)
+    EXTENDED_SCHEDULING_CATALOGUE_VERSION, REMOTE_ON_OFF_CATALOGUE_VERSION,
+    TOU_TIMED_PEAK_CATALOGUE_VERSION)
 CONTROL_CATALOGUE_VERSIONS = (
     CONTROL_DIAGNOSTIC_CATALOGUE_VERSION, EXTENDED_SCHEDULING_CATALOGUE_VERSION,
-    REMOTE_ON_OFF_CATALOGUE_VERSION)
+    REMOTE_ON_OFF_CATALOGUE_VERSION, TOU_TIMED_PEAK_CATALOGUE_VERSION)
 CONTROL_MASK_REVALIDATE_S = 300.0
 
 FALLBACK_LATENCY_S = 0.15
@@ -305,15 +308,47 @@ REMOTE_ON_OFF_PLAN = DiagnosticPlan(
 CONTROL_PLANS_CANDIDATE10 = (
     *CONTROL_PLANS_CANDIDATE9[:4], REMOTE_ON_OFF_PLAN,
     *CONTROL_PLANS_CANDIDATE9[4:])
+# Candidate11 adds only an infrequent (6 h) mask-gated read-only plan for
+# TOU/timed/Peak Shaving settings already present in the reviewed 40-interval
+# gateway read allowlist. No write rule, selector write or mode command exists.
+TOU_TIMED_PEAK_PLAN = DiagnosticPlan(
+    "tou_timed_peak", 21600.0,
+    (DiagnosticBlock("tou_timed_selector", 0x1111, 1,
+                     ("tou_timed_selector",), 0x1100, "tou_timed_peak",
+                     single=True),
+     DiagnosticBlock("timed_control_enable", 0x1112, 1,
+                     ("timed_control_enable",), 0x1100, "tou_timed_peak",
+                     single=True),
+     DiagnosticBlock("timed_tou_rule_block", 0x1113, 13,
+                     tuple(f"timed_rule_word_{address:04x}"
+                           for address in range(0x1113, 0x1120)),
+                     0x1100, "tou_timed_peak"),
+     DiagnosticBlock("tou_rule_block", 0x1120, 16,
+                     tuple(f"tou_rule_word_{address:04x}"
+                           for address in range(0x1120, 0x1130)),
+                     0x1100, "tou_timed_peak"),
+     DiagnosticBlock("peak_shaving_thresholds", 0x1130, 4,
+                     ("peak_shaving_max_import_power_w",
+                      "peak_shaving_max_export_power_w"),
+                     0x1100, "tou_timed_peak")),
+    "TOU, timed-operation and Peak Shaving read-only settings; mask-gated "
+    "FC03 evidence every 6 h (no polling-rate increase, no writes)")
+CONTROL_PLANS_CANDIDATE11 = (
+    *CONTROL_PLANS_CANDIDATE10[:12], TOU_TIMED_PEAK_PLAN,
+    *CONTROL_PLANS_CANDIDATE10[12:])
 PLAN_BY_NAME = {plan.name: plan for plan in PLANS}
 CONTROL_PLAN_BY_NAME = {plan.name: plan for plan in CONTROL_PLANS}
 CONTROL_PLAN_BY_NAME_CANDIDATE9 = {
     plan.name: plan for plan in CONTROL_PLANS_CANDIDATE9}
 CONTROL_PLAN_BY_NAME_CANDIDATE10 = {
     plan.name: plan for plan in CONTROL_PLANS_CANDIDATE10}
+CONTROL_PLAN_BY_NAME_CANDIDATE11 = {
+    plan.name: plan for plan in CONTROL_PLANS_CANDIDATE11}
 
 
 def plans_for_catalogue(catalogue):
+    if catalogue.version == TOU_TIMED_PEAK_CATALOGUE_VERSION:
+        return CONTROL_PLANS_CANDIDATE11
     if catalogue.version == REMOTE_ON_OFF_CATALOGUE_VERSION:
         return CONTROL_PLANS_CANDIDATE10
     if catalogue.version == EXTENDED_SCHEDULING_CATALOGUE_VERSION:
@@ -327,6 +362,11 @@ def plans_for_catalogue(catalogue):
 
 
 def plan_for_version(catalogue_version, plan_name):
+    if catalogue_version == TOU_TIMED_PEAK_CATALOGUE_VERSION:
+        return (CONTROL_PLAN_BY_NAME_CANDIDATE11.get(plan_name) or
+                CONTROL_PLAN_BY_NAME_CANDIDATE10.get(plan_name) or
+                CONTROL_PLAN_BY_NAME_CANDIDATE9.get(plan_name) or
+                PLAN_BY_NAME.get(plan_name))
     if catalogue_version == REMOTE_ON_OFF_CATALOGUE_VERSION:
         return (CONTROL_PLAN_BY_NAME_CANDIDATE10.get(plan_name) or
                 CONTROL_PLAN_BY_NAME_CANDIDATE9.get(plan_name) or
@@ -348,7 +388,7 @@ HISTORY_FIELDS = {
 CONTROL_HISTORY_FIELDS = {
     f"diagnostics_{plan.name}": tuple(sorted({
         field for block in plan.blocks for field in block.definition_ids}))
-    for plan in CONTROL_PLANS_CANDIDATE10
+    for plan in CONTROL_PLANS_CANDIDATE11
 }
 MASK_DEFINITIONS = {
     0x0400: "realtime_sysinfo_mask",
@@ -536,12 +576,288 @@ def _field_payload(definition, block_address, words):
     }
 
 
+def _packed_time_candidate(word):
+    if not isinstance(word, int) or not 0 <= word <= 0xFFFF:
+        return None
+    hour, minute = (word >> 8) & 0xFF, word & 0xFF
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return f"{hour:02d}:{minute:02d}"
+    return None
+
+
+def _packed_month_day_candidate(word):
+    if not isinstance(word, int) or not 0 <= word <= 0xFFFF:
+        return None
+    month, day = (word >> 8) & 0xFF, word & 0xFF
+    if 1 <= month <= 12 and 1 <= day <= 31:
+        return f"{month:02d}/{day:02d}"
+    return None
+
+
+def _weekday_mask_candidate(word):
+    if not isinstance(word, int) or not 0 <= word <= 0xFFFF:
+        return None
+    low = word & 0x7F
+    names = [name for bit, name in enumerate(
+        ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")) if low & (1 << bit)]
+    if low == 0 and word == 0:
+        return "no weekday bits set (0x0000)"
+    if low == 0x7F and word == 0x7F:
+        return "all 7 weekday bits set (0x007F; bit-to-day order unverified)"
+    if names:
+        return "bits set: " + ",".join(names) + " (bit-to-day order unverified)"
+    return "no low-7 weekday bits set; high bits " + hex(word & ~0x7F)
+
+
+def _tou_candidate_field(address, word, definition, status, candidate=None,
+                         unit="raw", detail=None):
+    labels = {
+        "manufacturer_documented": "Manufacturer-documented definition",
+        "manufacturer_documented_value_unverified":
+            "Documented register; value mapping unverified",
+        "candidate_unverified": "Candidate interpretation — unverified",
+        "unresolved_conflict": "Documented conflict unresolved",
+        "observed_outside_documented_range":
+            "Documented definition; observed value outside documented range",
+        "unresolved_raw": "Raw value — semantics unresolved",
+    }
+    return {
+        "address": address,
+        "address_hex": f"0x{address:04X}",
+        "raw_u16": word,
+        "hex": f"0x{word:04X}",
+        "definition": definition,
+        "status": status,
+        "status_label": labels.get(status, status),
+        "candidate": candidate,
+        "unit": unit,
+        "detail": detail,
+    }
+
+
+def decode_tou_timed_peak_candidate(block_name, words):
+    """Versioned candidate interpretation for TOU/timed/Peak Shaving words.
+
+    Raw words remain authoritative. Packed-byte times/dates, weekday masks,
+    high-word-first pairs and reviewed map notes are explicitly unverified
+    candidates unless the definition is manufacturer-documented (0x1112 bits
+    and named Peak Shaving fields, whose revision conflict is preserved).
+    """
+    fields = []
+    if block_name == "tou_timed_selector":
+        word = words[0]
+        fields.append(_tou_candidate_field(
+            0x1111, word, "TOU/timed rule selector",
+            "manufacturer_documented_value_unverified",
+            candidate=f"selector/raw index {word}",
+            unit="selector candidate",
+            detail="Register existence documented; selector/value semantics "
+                   "and write-trigger behavior remain unverified."))
+    elif block_name == "timed_control_enable":
+        word = words[0]
+        names = {0: "disabled", 1: "charge enable", 2: "discharge enable",
+                 3: "charge and discharge enable"}
+        candidate = names.get(word, "undefined/unknown bit combination")
+        fields.append(_tou_candidate_field(
+            0x1112, word, "Timing_On_Off_Control bitmask",
+            "manufacturer_documented", candidate=candidate, unit="bitmask",
+            detail="Documented bit0 charge enable, bit1 discharge enable; "
+                   "unknown bits remain raw."))
+    elif block_name == "timed_tou_rule_block":
+        for index, word in enumerate(words):
+            address = 0x1113 + index
+            if address in (0x1113, 0x1114, 0x1115, 0x1116):
+                candidate = _packed_time_candidate(word)
+                fields.append(_tou_candidate_field(
+                    address, word, "Timed/TOU rule field",
+                    "candidate_unverified" if candidate else "unresolved_raw",
+                    candidate=(f"{candidate} (packed bytes 0x{word >> 8:02X}/"
+                               f"0x{word & 0xFF:02X})" if candidate else None),
+                    unit="time candidate" if candidate else "raw",
+                    detail="High byte hour / low byte minute candidate; "
+                           "exact rule role and byte order are unverified."))
+            elif address in (0x1117, 0x1118):
+                pair = (words[0x1117 - 0x1113] << 16) | words[0x1118 - 0x1113]
+                role = ("high word" if address == 0x1117 else "low word")
+                fields.append(_tou_candidate_field(
+                    address, word, f"Timed rule 2-word field {role}",
+                    "candidate_unverified",
+                    candidate=f"high-word-first pair 0x1117–0x1118 = {pair}",
+                    unit="raw pair candidate",
+                    detail="Candidate 2-word high-first value; unit/scale and "
+                           "role (power/other) are unverified."))
+            elif address in (0x1119, 0x111A):
+                pair = (words[0x1119 - 0x1113] << 16) | words[0x111A - 0x1113]
+                role = ("high word" if address == 0x1119 else "low word")
+                fields.append(_tou_candidate_field(
+                    address, word, f"Timed rule 2-word field {role}",
+                    "candidate_unverified",
+                    candidate=f"high-word-first pair 0x1119–0x111A = {pair}",
+                    unit="raw pair candidate",
+                    detail="Candidate 2-word high-first value; unit/scale and "
+                           "role (power/other) are unverified."))
+            else:
+                fields.append(_tou_candidate_field(
+                    address, word, "Timed/TOU rule field", "unresolved_raw",
+                    detail="Raw word preserved; field mapping/scaling unresolved."))
+    elif block_name == "tou_rule_block":
+        for index, word in enumerate(words):
+            address = 0x1120 + index
+            if address in (0x1120, 0x1122):
+                candidate = ("zero — ambiguous between packed 00:00 time, "
+                             "disabled or unused" if word == 0 else
+                             f"packed time candidate {_packed_time_candidate(word)}"
+                             if _packed_time_candidate(word) else None)
+                fields.append(_tou_candidate_field(
+                    address, word, "TOU rule time/field candidate",
+                    "candidate_unverified" if candidate else "unresolved_raw",
+                    candidate=candidate, unit="time/raw candidate",
+                    detail="Role and even whether this word is a time are "
+                           "unverified."))
+            elif address == 0x1121:
+                fields.append(_tou_candidate_field(
+                    address, word, "TOU rule enable candidate",
+                    "candidate_unverified",
+                    candidate=("enabled (1)" if word == 1 else
+                               "disabled (0)" if word == 0 else
+                               f"raw {word}"),
+                    unit="enable candidate",
+                    detail="Reviewed map note assigns rule enable; exact "
+                           "layout/activation semantics not manufacturer-"
+                           "verified in this project."))
+            elif address == 0x1123:
+                if word == 0:
+                    fields.append(_tou_candidate_field(
+                        address, word, "TOU rule time candidate",
+                        "candidate_unverified",
+                        candidate=("zero — ambiguous between packed 00:00 "
+                                   "time, disabled or unused"),
+                        unit="time/raw candidate",
+                        detail="Labor's persisted ledger reads zero here; a "
+                               "zero word cannot distinguish 00:00 from "
+                               "disabled/unused. ARI reads 0x173B (23:59)."))
+                else:
+                    candidate = _packed_time_candidate(word)
+                    fields.append(_tou_candidate_field(
+                        address, word, "TOU rule time candidate",
+                        "candidate_unverified" if candidate else "unresolved_raw",
+                        candidate=(f"{candidate} (packed bytes 0x{word >> 8:02X}/"
+                                   f"0x{word & 0xFF:02X})" if candidate else None),
+                        unit="time candidate" if candidate else "raw",
+                        detail="Packed high-byte hour/low-byte minute candidate; "
+                               "role (start/end) unverified."))
+            elif address == 0x1124:
+                fields.append(_tou_candidate_field(
+                    address, word, "TOU target SOC candidate",
+                    "candidate_unverified",
+                    candidate=(f"{word} % (zero/unset value candidate)"
+                               if word == 0 else f"{word} %"),
+                    unit="% candidate",
+                    detail="Reviewed map note assigns target SOC; scaling 1 % "
+                           "and field placement are not manufacturer-verified."))
+            elif address in (0x1125, 0x1126):
+                pair = (words[0x1125 - 0x1120] << 16) | words[0x1126 - 0x1120]
+                role = ("high word" if address == 0x1125 else "low word")
+                fields.append(_tou_candidate_field(
+                    address, word, f"TOU rule 2-word field {role}",
+                    "candidate_unverified",
+                    candidate=f"high-word-first pair 0x1125–0x1126 = {pair}",
+                    unit="raw pair candidate",
+                    detail="Candidate power/U32 field (reviewed note starts at "
+                           "0x1125); unit likely W but scale/role unverified."))
+            elif address in (0x1127, 0x1128):
+                candidate = _packed_month_day_candidate(word)
+                if candidate:
+                    text = (f"{candidate} (packed bytes 0x{word >> 8:02X}/"
+                            f"0x{word & 0xFF:02X})")
+                    status = "candidate_unverified"
+                else:
+                    text = (f"raw bytes month={word >> 8}, day={word & 0xFF}; "
+                            "not a valid month/day candidate (possibly "
+                            "unconfigured/default sentinel)")
+                    status = "candidate_unverified" if word else "unresolved_raw"
+                fields.append(_tou_candidate_field(
+                    address, word, "TOU rule date candidate", status,
+                    candidate=text, unit="date candidate",
+                    detail="High byte month / low byte day candidate; "
+                           "calendar range/role unverified."))
+            elif address == 0x1129:
+                fields.append(_tou_candidate_field(
+                    address, word, "TOU weekday mask candidate",
+                    "candidate_unverified",
+                    candidate=_weekday_mask_candidate(word),
+                    unit="weekday bitmask candidate",
+                    detail="Low 7 bits candidate weekday set; bit ordering "
+                           "and bit-to-day mapping unverified."))
+            elif address == 0x112A:
+                fields.append(_tou_candidate_field(
+                    address, word, "TOU rule mode candidate",
+                    "candidate_unverified",
+                    candidate=f"raw mode {word} (enum mapping unresolved)",
+                    unit="mode candidate",
+                    detail="Reviewed map note names rule mode; value mapping "
+                           "not established."))
+            elif address == 0x112B:
+                bit0 = "bit0 set" if word & 1 else "bit0 clear"
+                fields.append(_tou_candidate_field(
+                    address, word, "TOU grid/force-charge enable candidate",
+                    "candidate_unverified",
+                    candidate=f"{bit0}; raw 0x{word:04X}",
+                    unit="bitmask candidate",
+                    detail="Reviewed note places grid/force-charge enable at "
+                           "bit0; other bits/scale unverified."))
+            elif address == 0x112F:
+                fields.append(_tou_candidate_field(
+                    address, word, "TOU active-write/status word",
+                    "unresolved_raw",
+                    candidate=f"raw 0x{word:04X} (read-only evidence; never written)",
+                    unit="raw",
+                    detail="Reviewed note names an active-write register; "
+                           "semantics unverified and no write is permitted."))
+            else:
+                fields.append(_tou_candidate_field(
+                    address, word, "TOU rule word", "unresolved_raw",
+                    detail="Raw word preserved; mapping/scaling unresolved."))
+    elif block_name == "peak_shaving_thresholds":
+        max_import = (words[0] << 16) | words[1]
+        max_export = (words[2] << 16) | words[3]
+        for index, word in enumerate(words):
+            address = 0x1130 + index
+            pair_name = ("max grid import 0x1130/2" if address < 0x1132
+                         else "max grid export 0x1132/2")
+            pair_value = max_import if address < 0x1132 else max_export
+            fields.append(_tou_candidate_field(
+                address, word,
+                f"Peak Shaving {pair_name} "
+                f"({'high' if address % 2 == 0 else 'low'} word)",
+                "observed_outside_documented_range",
+                candidate=(f"U32 high-word-first = {pair_value} W; "
+                           "outside documented active range [100,65535] W"
+                           if pair_value < 100 else
+                           f"U32 high-word-first = {pair_value} W"),
+                unit="W",
+                detail="V1.41/V1.43 name/range retained; 2021 PDF name and "
+                       "direction wording conflict remains unresolved."))
+    return {
+        "decoder_version": TOU_TIMED_PEAK_DECODER_VERSION,
+        "status": "candidate_only",
+        "status_label": (
+            "Read-only evidence — candidate interpretations are not "
+            "manufacturer-verified control definitions"),
+        "note": ("Raw words are authoritative. Packed-byte times/dates, "
+                 "weekday masks and 2-word pairings are candidate encodings; "
+                 "no write or mode change is implemented."),
+        "fields": fields,
+    }
+
+
 def decode_diagnostic_block(block, definitions, words):
     """Decode one reviewed block without changing raw words or other sources."""
     if len(words) != block.count:
         raise ValueError("Decoded word count does not match requested block")
     fields = {}
     fault_payload = None
+    candidate_decoding = None
     for definition_id in block.definition_ids:
         definition = definitions[definition_id]
         offset = definition.address - block.address
@@ -559,6 +875,8 @@ def decode_diagnostic_block(block, definitions, words):
             "fault_map_source": FAULT_MAP_SOURCE,
             "firmware_applicability": FAULT_MAP_FIRMWARE_APPLICABILITY,
         })
+    if block.kind == "tou_timed_peak":
+        candidate_decoding = decode_tou_timed_peak_candidate(block.name, words)
     return {
         "block": block.name,
         "address": block.address,
@@ -566,6 +884,7 @@ def decode_diagnostic_block(block, definitions, words):
         "kind": block.kind,
         "fields": fields,
         "faults": fault_payload,
+        "candidate_decoding": candidate_decoding,
         "decoder_version": DIAGNOSTIC_DECODER_VERSION,
         "fault_map_version": FAULT_MAP_VERSION if fault_payload else None,
     }
