@@ -1245,3 +1245,51 @@ authorization opt-in, exact proposed/verified readback, timing, result
 classification, hash-chained physical audit verification records and persistent
 immediate feed-in/remote readback evidence. Labor remains read-only SOLARMAN
 V5 autonomous operation.
+
+
+## 27. Physical commissioning completed and normal-interface integration (2026-12-18)
+
+Rene's supervised ARI commissioning in verified Self-use mode (`inverter_home`,
+`V120005`/`01.36`, channel `inverter_1`, slave `1`) completed all four reviewed
+functions with Modbus acknowledgment, exact immediate readback and exact
+captured-original restoration:
+
+* Power factor 0.98 (`[6,1000,1000,0,98]` → restore `[0,1000,1000,0,100]`);
+* Active output limit 90% (`[1,900,1000,0,100]` → restore original block);
+* Active input limit 90% (`[1,1000,900,0,100]` → restore original block);
+* Feed-in limitation mode 1 / 100 W (`[1,1]` → restore `[0,0]`).
+
+All four audit sessions ended after verified restoration with
+`restoration_verified=true`; physical audit records include identity, gateway
+response, write acknowledgment, immediate readback, timing and verification
+records; immediate readbacks for `0x1105/5` and `0x1023/2` persist in the
+production auxiliary evidence. No active authorization file, unresolved
+restoration or uncertain physical write remains. Exact session/timing evidence
+is in [control commissioning baseline](control-commissioning-baseline.md).
+
+### Capability and UI updates
+
+* `CONTROL_COMMISSIONING_EVIDENCE` records are tied to exact device identity,
+  firmware/protocol, operating mode and command mechanism. ARI Self-use
+  evidence covers Q, PF, active output/input and feed-in; a different inverter
+  identity with matching firmware does not inherit it.
+* Reactive Q, power factor, active output limit and active input limit are in
+  the normal AC regulation selector; feed-in limitation is in the normal panel
+  but remains disabled until an explicit `feed_in_limit` authorization opt-in is
+  selected. Only Unbalanced Support and unresolved extended Passive remain in
+  the collapsed Commissioning section.
+* The active-regulation line explicitly shows Q mode vs PF mode (mutually
+  exclusive) or inactive, plus active-limit enable and values and current mode.
+* The authorization dialog now lists each function with its required
+  authorization scope and explicitly states that authorization scope is not an
+  operating mode; Gdes/Blo/Bup remain Passive-mode dependent and feed-in
+  remains explicit opt-in.
+* The persistent "Limited — BMS unverified" readiness indication is broad
+  read-only readiness disclosure (unknown BMS permission/dynamic limits/alarm
+  bit and fault-map coverage), not an active preflight failure: every physical
+  command preflight was READY with zero blockers and zero BMS protection bits;
+  protections remain unchanged and alarm bit 28 remains a warning.
+* The historical preparation-only audit session `f3beadf8-61d7-4bc0-8c4e-fe56d0933703`
+  was reviewed read-only (three preparation events, zero physical commands or
+  physical audit events, no recovery capture) and left untouched to preserve
+  audit integrity; it is not an active session or unresolved restoration.

@@ -286,6 +286,29 @@
   color: var(--muted); font: 700 0.54rem var(--mono); font-variant-numeric: tabular-nums;
 }
 .control-prepared-row .control-commission-tag { margin-left: 0; font-size: 0.42rem; }
+.control-auth-scope-summary {
+  display: grid; gap: 2px; margin: 3px 0;
+  padding: 3px 5px; border: 1px solid var(--border); background: var(--inset);
+}
+.control-auth-scope-title {
+  margin: 0 0 1px; color: var(--accent);
+  font: 700 0.52rem/1.25 var(--mono);
+}
+.control-auth-scope-row {
+  display: grid; grid-template-columns: minmax(110px, 0.7fr) minmax(0, 1.3fr);
+  gap: 2px 6px; align-items: baseline;
+}
+.control-auth-scope-row strong {
+  color: var(--text); font: 700 0.50rem/1.25 var(--mono);
+}
+.control-auth-scope-row span {
+  color: var(--muted); font: 400 0.50rem/1.25 var(--mono);
+  overflow-wrap: anywhere;
+}
+.control-remote-block .control-prepared-grid { margin-top: 3px; }
+.control-remote-block .control-feed-in-block {
+  margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--row-divider);
+}
 .control-feed-in-block {
   margin-top: 5px; padding-top: 4px; border-top: 1px solid var(--border);
 }
@@ -399,7 +422,30 @@
 .control-commissioning-remote .control-verified[data-status="applicability_not_verified"] { color: var(--warning); }
 .control-commissioning-remote .control-note-compact { color: var(--warning); }
 .control-commissioning .control-prepared-grid { margin-top: 3px; }
-.control-commissioning .control-feed-in-block { margin-top: 3px; }
+.control-commissioning .control-auth-scope-summary {
+  display: grid; gap: 2px; margin: 3px 0;
+  padding: 3px 5px; border: 1px solid var(--border); background: var(--inset);
+}
+.control-auth-scope-title {
+  margin: 0 0 1px; color: var(--accent);
+  font: 700 0.52rem/1.25 var(--mono);
+}
+.control-auth-scope-row {
+  display: grid; grid-template-columns: minmax(110px, 0.7fr) minmax(0, 1.3fr);
+  gap: 2px 6px; align-items: baseline;
+}
+.control-auth-scope-row strong {
+  color: var(--text); font: 700 0.50rem/1.25 var(--mono);
+}
+.control-auth-scope-row span {
+  color: var(--muted); font: 400 0.50rem/1.25 var(--mono);
+  overflow-wrap: anywhere;
+}
+.control-remote-block .control-prepared-grid { margin-top: 3px; }
+.control-remote-block .control-feed-in-block {
+  margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--row-divider);
+}
+.control-feed-in-block { margin-top: 3px; }
 
 /* Experiment observation summary + expandable quantitative detail */
 .control-experiment { display: grid; gap: 2px; padding: 4px 6px; }

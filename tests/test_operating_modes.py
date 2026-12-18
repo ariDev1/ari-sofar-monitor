@@ -30,16 +30,32 @@ def test_operating_mode_matrix_distinguishes_all_required_statuses():
     passive = _functions(caps_passive)
     unknown = _functions(caps_unknown)
 
-    # Self-use: commissioned/applicable Q, not-applicable Passive schedule and
-    # explicitly awaiting-commissioning functions.
+    # Self-use: commissioned/applicable AC regulation functions; Passive
+    # schedule is not applicable; Unbalanced Support remains uncommissioned.
     assert caps_self_use["current_operating_mode"] == 0
-    assert self_use["reactive_power_target"]["operating_mode_status"] == "applicable"
+    for key in ("reactive_power_target", "power_factor_target",
+                "active_output_limit", "active_input_limit"):
+        assert self_use[key]["operating_mode_status"] == "applicable", key
     for key in ("gdes", "blo", "bup", "extended_passive_schedule"):
         assert self_use[key]["operating_mode_status"] == "not_applicable"
-    for key in ("power_factor_target", "active_output_limit",
-                "active_input_limit", "unbalanced_support", "feed_in_limit"):
-        assert self_use[key]["operating_mode_status"] == (
-            "awaiting_physical_commissioning"), key
+    assert self_use["unbalanced_support"]["operating_mode_status"] == (
+        "awaiting_physical_commissioning")
+    # Without a gateway capability probe in this unit call, feed-in remains
+    # unavailable until deployed gateway support is supplied; with gateway
+    # support it is commissioned and applicable in Self-use.
+    assert self_use["feed_in_limit"]["operating_mode_status"] == (
+        "awaiting_physical_commissioning")
+    gateway_commands = {
+        "feed_in_limit": {"available": True, "status": "verified_supported",
+                          "reason": None, "observed_at": None,
+                          "gateway_rule": {"register_address": 0x1023,
+                                           "width": 2, "function_code": 16}}}
+    caps_self_use_gateway = resolve_control_capabilities(
+        device, gateway_commands=gateway_commands, current_operating_mode=0)
+    gateway_functions = _functions(caps_self_use_gateway)
+    assert gateway_functions["feed_in_limit"]["operating_mode_status"] == "applicable"
+    assert gateway_functions["feed_in_limit"]["physical_command_verified"] is True
+    assert gateway_functions["feed_in_limit"]["restoration_verified"] is True
 
     # Passive: Gdes/Blo/Bup applicable; AC regulation and feed-in limitation
     # applicability are not assumed and remain unverified.
@@ -76,7 +92,7 @@ def test_operating_mode_matrix_distinguishes_all_required_statuses():
     assert self_use["feed_in_limit"]["software_implemented"] is True
     assert self_use["feed_in_limit"]["gateway_capability_available"] is False
     assert self_use["feed_in_limit"]["operating_mode_applicability_verified"] is True
-    assert self_use["feed_in_limit"]["physical_commissioning_completed"] is False
+    assert self_use["feed_in_limit"]["physical_commissioning_completed"] is True
     assert self_use["feed_in_limit"]["active_authorization_available"] is False
 
 

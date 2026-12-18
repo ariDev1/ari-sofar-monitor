@@ -129,10 +129,13 @@ immediate readback, audit and ordered restoration architecture:
   was observed `2026-12-18T16:39Z` (disabled, 0 W). **Do not redeploy the
 gateway.** Capability reporting separates software implementation, deployed
 gateway availability, operating-mode applicability, physical commissioning
-and active authorization. Feed-in remains **not physically commanded or
-restored**; the bounded supervised procedure in
-[control-commissioning-baseline](../control-commissioning-baseline.md) is
-ready.
+and active authorization. Supervised ARI Self-use physical commissioning on 2026-12-18 then verified
+`[1,1]` (mode 1 / 100 W) with immediate readback and exact restoration `[0,0]`
+(session `54678d5a-5fa8-49af-a23b-371e6b45b0d2`, ended after physical
+restoration, no unresolved/uncertain write). Feed-in is now **physically
+command-verified and restored** on ARI V120005/01.36 in Self-use mode while
+remaining explicit-authorization opt-in; see
+[control-commissioning-baseline](../control-commissioning-baseline.md).
 
 ## 4. Priority C — regulation dynamics `0x110A` / `0x110B`
 
@@ -209,19 +212,20 @@ not expose it).
 The capability model now distinguishes firmware/profile commissioning from
 per-function physical commissioning:
 
-* ARI commissioned commands: `operating_mode` (`0x1110` {0,3}),
-  `passive_schedule` (`0x1187/6`), and `remote_power_block` for **reactive Q
-  only** inside the physically exercised five-word block.
+* ARI commissioned/physically verified commands: `operating_mode` (`0x1110`
+  {0,3}), `passive_schedule` (`0x1187/6`), `remote_power_block` for reactive Q,
+  power factor target, active output limitation and active input limitation,
+  and `feed_in_limit` (`0x1023/2`) as explicit-authorization opt-in.
 * **Power factor target**, **active output limit** and **active input limit**
-  are software implemented/ready for supervised commissioning but explicitly
-  **not physically commissioned**.
+  were physically command-verified and restored on ARI Self-use on 2026-12-18
+  (`[6,1000,1000,0,98]`, `[1,900,1000,0,100]`, `[1,1000,900,0,100]`, each
+  restored to `[0,1000,1000,0,100]`).
 * **Unbalanced Support** is explicitly **not physically commissioned**
   (`0x1038` write rejected exception `0x04`).
 * **Extended Passive `0x1187/10`** remains implemented but gated/not offered;
-  **feed-in limitation `0x1023/2`** is software implemented behind explicit
-  opt-in and deployed-gateway capability gating, has reviewed modes `{0,1}`
-  only, and is **not physically commissioned**; its gateway rule is prepared
-  but not deployed.
+  **feed-in limitation `0x1023/2`** is physically command-verified and restored
+  on ARI Self-use on 2026-12-18 (`[1,1]` mode 1 / 100 W → `[0,0]`) and remains
+  explicit opt-in; its deployed gateway rule was verified read-only.
 * Labor (`V112351`/`01.08`, SOLARMAN V5) has zero commissioned physical
   commands and no write transport; it remains read-only.
 

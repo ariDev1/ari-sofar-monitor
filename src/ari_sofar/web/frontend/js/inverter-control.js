@@ -920,6 +920,8 @@ function mountSkeleton() {
   authCard.append(authSummary);
   const authForm = el("div", {className: "control-auth-form", id: "control-auth-form"});
   const authSetupNote = el("p", {className: "control-note", id: "control-auth-setup-note"}, "—");
+  const authScopeSummary = el("div", {className: "control-auth-scope-summary",
+    id: "control-auth-scope-summary"});
   const authCompatibilityNote = el("p", {className: "control-note",
     id: "control-auth-compatibility-note"}, "");
   const authFields = el("div", {className: "control-form-grid"});
@@ -949,7 +951,7 @@ function mountSkeleton() {
   const feedInScopeInput = el("select", {id: "control-auth-feed-in"});
   feedInScopeInput.append(
     el("option", {value: "false"}, "Default scopes only"),
-    el("option", {value: "true"}, "Include 0x1023/2 feed-in limitation scope (not commissioned)"),
+    el("option", {value: "true"}, "Include 0x1023/2 feed-in limitation scope (Self-use)"),
   );
   const feedInScopeWrap = el("label", {className: "control-field",
     id: "control-auth-feed-in-wrap", for: feedInScopeInput.id});
@@ -982,8 +984,8 @@ function mountSkeleton() {
   const authValidityDetail = el("p", {className: "control-note", id: "control-auth-validity-detail"}, "");
   authTechnicalBody.append(authTechnicalGrid, authPolicyDescription, authPolicyLimits, authValidityDetail);
   authTechnical.append(authTechnicalBody);
-  authForm.append(authSetupNote, authCompatibilityNote, authFields,
-    authorizeAckLabel, authButtons, authTechnical);
+  authForm.append(authSetupNote, authScopeSummary, authCompatibilityNote,
+    authFields, authorizeAckLabel, authButtons, authTechnical);
   const authStatusDetail = el("p", {className: "control-note", id: "control-auth-status-detail"}, "");
   authCard.append(authForm, authStatusDetail);
   authModal.append(authCard);
@@ -1171,7 +1173,7 @@ function mountSkeleton() {
     id: "control-remote-technical-body"}, "—");
   remoteTechnicalDetails.append(remoteTechnicalBody);
   remoteBlock.append(remoteHeading, remoteModeRow, remoteKpis, reactiveInputRow,
-    fineRow, remoteNote, remoteTechnicalDetails);
+    fineRow, remoteNote, preparedRows, feedInBlock, remoteTechnicalDetails);
 
   // Explicit commissioning section: uncommissioned/mode-limited functions stay
   // accessible here instead of being mixed with normally available controls.
@@ -1209,7 +1211,7 @@ function mountSkeleton() {
   commissioningRemote.append(commissioningRemoteHeading, commissioningRemoteRow,
     commissioningRemoteReadback, commissioningRemoteNote);
   commissioningBody.append(commissioningFunctions, commissioningRemote,
-    preparedRows, feedInBlock, extendedScheduleBlock);
+    extendedScheduleBlock);
   commissioning.append(commissioningSummary, commissioningBody);
 
   // Experiment observation summary + expandable full criteria table.
@@ -1304,7 +1306,8 @@ function mountSkeleton() {
 
   state.elements = {
     statusBadge, statusText, authOpen, authModal, authClose, authCard,
-    authSummary, authForm, authSetupNote, authCompatibilityNote,
+    authSummary, authForm, authSetupNote, authScopeSummary,
+    authCompatibilityNote,
     extendedScopeWrap, operatorInput, experimentInput,
     maxCommandsInput, durationInput, authorizeAck, authorizeAckText,
     authorizeStart, authorizeRestore, startSession, cancelAuth, authStatusDetail,
@@ -1605,6 +1608,46 @@ function renderAuthorization(payload, manual, session) {
   const feedInAvailable = Boolean(feedInCap.available === true && !compatibility.incompatible);
   if (e.feedInScopeWrap) e.feedInScopeWrap.hidden = !feedInAvailable;
   if (!feedInAvailable && e.feedInScopeInput) e.feedInScopeInput.value = "false";
+  const feedInSelected = Boolean(feedInAvailable &&
+    e.feedInScopeInput?.value === "true");
+  if (e.authScopeSummary) {
+    e.authScopeSummary.replaceChildren();
+    const heading = el("p", {className: "control-auth-scope-title"},
+      manual.restoration_renewal_available
+        ? "Restoration authorization scope"
+        : "Authorized functions and required scope (not operating mode)");
+    e.authScopeSummary.append(heading);
+    const rows = manual.restoration_renewal_available
+      ? [
+          ["Restore original configuration",
+           "Exact captured mode, Passive schedule and AC regulation/feed-in block when used. No experimental changes."],
+        ]
+      : [
+          ["Operating mode", "Self-use 0 / Passive 3 — scope 0x1110 (selects mode only)"],
+          ["Reactive power target", "Scope 0x1105/5 · Self-use · Q/PF mutually exclusive"],
+          ["Power factor target", "Scope 0x1105/5 · Self-use · Q/PF mutually exclusive"],
+          ["Active output limit", "Scope 0x1105/5 · Self-use"],
+          ["Active input limit", "Scope 0x1105/5 · Self-use"],
+          ["Gdes / Blo / Bup schedule", "Scope 0x1187/6 · usable only in verified Passive mode"],
+          ["Feed-in limitation",
+           feedInSelected
+             ? "Scope 0x1023/2 included by opt-in · Self-use"
+             : "Requires explicit 0x1023/2 opt-in below · Self-use"],
+        ];
+    for (const [label, detail] of rows) {
+      const row = el("div", {className: "control-auth-scope-row"});
+      row.append(el("strong", {}, label), el("span", {}, detail));
+      e.authScopeSummary.append(row);
+    }
+    if (!manual.restoration_renewal_available && compatibility.extendedAvailable) {
+      const row = el("div", {className: "control-auth-scope-row"});
+      row.append(el("strong", {}, "Extended Passive schedule"),
+        el("span", {}, e.extendedScopeInput?.value === "true"
+          ? "Scope 0x1187/10 included by opt-in · Passive only · not commissioned"
+          : "Optional 0x1187/10 opt-in below · Passive only · not commissioned"));
+      e.authScopeSummary.append(row);
+    }
+  }
   if (e.authCompatibilityNote) {
     sameText(e.authCompatibilityNote, compatibility.note);
     e.authCompatibilityNote.dataset.tone = compatibility.extendedAvailable
@@ -1615,12 +1658,17 @@ function renderAuthorization(payload, manual, session) {
     ? "Restoration only: restore the exact captured original operating mode, Passive schedule " +
       "and AC regulation block. No experimental adjustments are permitted."
     : !capabilityNote && setup.configured
-      ? `Authorized scope: operating mode 0/3, Passive schedule (${scheduleBoundsText(setupBounds)}` +
+      ? `Authorized scope (not an operating mode): mode selection 0x1110, Passive schedule ` +
+        `(${scheduleBoundsText(setupBounds)}` +
         (compatibility.extendedAvailable && e.extendedScopeInput?.value === "true"
           ? "; optional ten-word 0x1187/10 extended scope included" : "") +
-        (feedInAvailable && e.feedInScopeInput?.value === "true"
-          ? "; optional 0x1023/2 feed-in limitation scope included (not commissioned)" : "") +
-        `), and AC regulation 0x1105/5 (Q commissioned; PF/output/input ready for supervised commissioning). Bounded session up to ` +
+        `), AC regulation 0x1105/5,` +
+        (feedInAvailable
+          ? (e.feedInScopeInput?.value === "true"
+            ? " and 0x1023/2 feed-in limitation (explicit opt-in included)."
+            : " feed-in limitation available by opt-in below.")
+          : " no feed-in scope available.") +
+        ` Bounded session up to ` +
         `${formatRemaining(limits.max_session_duration_s ?? 7200)} and ` +
         `${limits.max_commands ?? 30} commands including reserved restoration.`
       : (capabilityNote || `Authorization setup unavailable: ${setup.error || "server template not configured"}`));
@@ -1953,7 +2001,9 @@ function renderStatus(payload, manual, session) {
     const detail = readiness.tone === "danger" ? "active protection evidence"
       : readiness.tone === "warning" ? "action needed before Apply"
         : readiness.tone === "limited" && readiness.text.includes("BMS")
-          ? "not a confirmed fault"
+          ? (session?.last_apply?.result_classification === "verified_readback"
+            ? "provisional BMS disclosure · not a fault · Apply preflight passed"
+            : "provisional BMS disclosure · not a confirmed fault")
           : "fresh evidence checked on Apply";
     sameText(e.readinessDetail, detail);
     e.readinessDetail.dataset.tone = readiness.tone;
@@ -2453,9 +2503,19 @@ function renderSettings(payload, manual, session) {
   e.remoteApply.title = remoteReason;
   e.remoteApply.textContent = spec.applyLabel;
   sameText(e.remoteUnit, spec.unit);
-  sameText(e.remoteState, `Reactive ${(Number(flags) & 2)
-    ? ((Number(flags) & 4) ? "PF mode active" : "Q mode active") : "inactive"}` +
-    ` · Active limits ${(Number(flags) & 1) ? "enabled" : "inactive"}` +
+  const flagValue = Number(flags ?? 0);
+  const reactiveActive = Boolean(flagValue & 2);
+  const pfModeActive = Boolean(flagValue & 4);
+  const activeLimitsEnabled = Boolean(flagValue & 1);
+  sameText(e.remoteState,
+    `Active regulation: ${reactiveActive
+      ? (pfModeActive
+        ? "PF mode (Q/PF mutually exclusive; Q target inactive)"
+        : "Q mode (Q/PF mutually exclusive; PF target inactive)")
+      : "none (reactive control disabled)"}` +
+    ` · Active limits: ${activeLimitsEnabled
+      ? `enabled (out ${exportValue ?? "—"} % / in ${importValue ?? "—"} %)`
+      : "inactive"}` +
     ` · ${modeLabel(displayedActualMode)}`);
   sameText(e.fineLabel,
     `Fine adjustment around verified ${Number(anchor.toFixed(spec.digits))} ${spec.unit} ` +
@@ -2544,9 +2604,10 @@ function renderSettings(payload, manual, session) {
   const feedInVisible = Boolean(feedInImplemented && feedInSupported);
   if (e.feedInBlock) e.feedInBlock.hidden = !feedInVisible;
   if (e.feedInTag) {
-    sameText(e.feedInTag, feedInGatewayOk
-      ? functionOperatingLabel(feedInStatus)
-      : "Gateway support unavailable");
+    const tagText = !feedInGatewayOk ? "Gateway support unavailable"
+      : feedInStatus === "applicable" ? "Commissioned · Self-use"
+        : functionOperatingLabel(feedInStatus);
+    sameText(e.feedInTag, tagText);
     e.feedInTag.dataset.status = feedInGatewayOk
       ? feedInStatus : "gateway_unavailable";
   }

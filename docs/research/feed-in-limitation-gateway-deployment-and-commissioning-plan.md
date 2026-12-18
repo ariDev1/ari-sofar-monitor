@@ -138,7 +138,9 @@ Target: ARI `inverter_home`, HYD 10KTL-3PH, `V120005`/`01.36`, gateway channel
    the viewer; only then can V120005/01.36 two-word FC16 acceptance, electrical
    response and restoration be marked physically/electrically verified.
 
-Current status: **software implemented and synthetic-tested; deployed gateway
-verified supported read-only (do not redeploy); not yet physically commissioned.
-Ready for Rene's supervised viewer test after monitor activation and explicit
-authorization.**
+Current status: **physically command-verified and restored on ARI Self-use on
+2026-12-18** (`[1,1]` mode 1 / 100 W → `[0,0]`, immediate readback, ended
+session `54678d5a-5fa8-49af-a23b-371e6b45b0d2`); deployed gateway verified
+supported read-only and not redeployed; explicit opt-in authorization remains
+mandatory for any future feed-in session. Electrical behavior observations are
+recorded separately from command/readback verification.

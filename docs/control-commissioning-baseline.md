@@ -1,11 +1,10 @@
 # Inverter control software commissioning baseline
 
-Status: 2026-12-18, branch `research/external-energy-management`, base revision
-`8745ad5` plus the focused stability/capability changes described below.
-This is the authoritative software-commissioning baseline for systematic
-electrical research at ARI and Labor. It is **not** a write allowlist. No
-physical Modbus command, gateway deployment/restart, authorization file or
-production permission change was performed during this work.
+Status: 2026-12-18, branch `research/external-energy-management`, revised
+after Rene's supervised ARI physical commissioning. This is the authoritative
+software/physical-commissioning baseline for systematic electrical research at
+ARI and Labor. It is **not** a write allowlist. The gateway was verified
+read-only and was not redeployed or restarted.
 
 Evidence dimensions are deliberately separate and never interchangeable:
 **documented** → **readable/FC03 verified** → **software implemented** →
@@ -22,10 +21,10 @@ electrical regulation, priority, settling or energy-transfer outcome.
 | Self-use / Passive mode `0x1110/1` FC16 `{0,3}` | Yes | Yes (`0x1110/1 {0,3}`) | Self-use `0`, Passive `3` | **Yes** (ARI mode `0↔3`) | **Yes** | Physically commissioned. Electrical Passive/Self-use behaviour remains observational. |
 | Gdes / Blo / Bup `0x1187/6` | Yes | Yes (six-word rule) | Passive `3` only | **Yes** (ARI six-word block) | **Yes** | Physically commissioned. Watchdog remains stored `0/0`; zero targets are not electrically neutral. |
 | Reactive power target Q `0x1108` in `0x1105/5` | Yes | Yes (five-word rule) | Self-use `0` applicable; Passive unverified | **Yes** (supervised Q test) | **Yes** | Physically commissioned for register command/restore; Q sign/effect relation measured only in supervised tests, not fully characterised. |
-| Power factor target `0x1109` in `0x1105/5` | Yes | Yes (same five-word rule) | Self-use `0` applicable; Passive unverified | **No** | **No** | Software-ready, untested. Run bounded PF procedure below. |
-| Active output limitation `0x1106` in `0x1105/5` | Yes | Yes (same five-word rule) | Self-use `0` applicable; Passive unverified | **No** | **No** | Software-ready, untested. Run bounded output-limit procedure below. |
-| Active input limitation `0x1107` in `0x1105/5` | Yes | Yes (same five-word rule) | Self-use `0` applicable; Passive unverified | **No** | **No** | Software-ready, untested. Run bounded input-limit procedure below. |
-| Feed-in limitation `0x1023/2` | Yes | **Yes — deployed `0x1023/2` rule verified read-only 2026-12-18** | Self-use `0` applicable; Passive unverified | **No** | **No** | Ready for supervised commissioning; no gateway redeploy needed. Fresh persisted read `[0,0]` observed; run bounded procedure. |
+| Power factor target `0x1109` in `0x1105/5` | Yes | Yes (same five-word rule) | Self-use `0` applicable; Passive unverified | **Yes** (2026-12-18 `[6,1000,1000,0,98]`) | **Yes** (`[0,1000,1000,0,100]`) | Physically commissioned and restored on ARI Self-use; electrical behaviour observational. |
+| Active output limitation `0x1106` in `0x1105/5` | Yes | Yes (same five-word rule) | Self-use `0` applicable; Passive unverified | **Yes** (2026-12-18 `[1,900,1000,0,100]`) | **Yes** (`[0,1000,1000,0,100]`) | Physically commissioned and restored on ARI Self-use; electrical behaviour observational. |
+| Active input limitation `0x1107` in `0x1105/5` | Yes | Yes (same five-word rule) | Self-use `0` applicable; Passive unverified | **Yes** (2026-12-18 `[1,1000,900,0,100]`) | **Yes** (`[0,1000,1000,0,100]`) | Physically commissioned and restored on ARI Self-use; electrical behaviour observational. |
+| Feed-in limitation `0x1023/2` | Yes | **Yes — deployed `0x1023/2` rule verified read-only 2026-12-18** | Self-use `0` applicable; Passive unverified | **Yes** (2026-12-18 `[1,1]` mode 1 / 100 W) | **Yes** (`[0,0]`) | Physically commissioned and restored on ARI Self-use; explicit opt-in authorization remains mandatory. |
 | Unbalanced Support `0x1038/1` | Legacy scope/implementation retained | Yes (`0x1038/1 {0,1}`) | Self-use `0` applicable; Passive unverified | **No** — one supervised ARI write rejected with Modbus exception `0x04`, unchanged | Not applicable (unchanged) | Not commissioned. Resolve device/firmware/installer/state cause before any retry; do not sweep. |
 | Extended Passive `0x1187/10` (`0x118D`/`0x118F`) | Yes | **Prepared, not deployed**; withheld | Passive only; applicability documented but withheld | **No** | **No** | Requires resolution of `0x118D`/`0x118F` sign/scope and ten-word FC16 grouping/order, gateway rule deployment and explicit scope. |
 | Passive watchdog `0x1184/2` + `0x1185/1` | Read-only only | No write rule | Passive only | **No** | Preserved | No write procedure. Action-1 and watchdog reset/fallback semantics unresolved; keep stored `0/0`. |
@@ -36,11 +35,14 @@ electrical regulation, priority, settling or energy-transfer outcome.
 | Per-phase active/reactive setpoints / future mechanisms | None documented | None | None | **No** | Not modified | No validated API found. Requires manufacturer/evidence validation before implementation; Unbalanced Support is not a per-phase power target. |
 
 Capability responses (`control_capabilities` / `capabilities` / `manual_research`)
-now expose `physical_command_verified`, `restoration_verified` and
-`restoration_verification_status` per command and function in addition to
-`software_implemented`, gateway capability, mode applicability, physical
-commissioning and active authorization. Explicit device commissioning alone
-never marks a function physically verified or restored.
+expose `physical_command_verified`, `restoration_verified`,
+`restoration_verification_status`, `commissioned_in_operating_modes`,
+`commissioning_mechanisms` and per-command/function `commissioning_evidence`
+(`physical_commissioning_evidence_v1`) in addition to `software_implemented`,
+gateway capability, mode applicability, physical commissioning and active
+authorization. Evidence is bound to the exact inverter identity, firmware,
+protocol, operating mode and command mechanism; a different inverter identity
+with matching firmware does not inherit it.
 
 ## 2. Communication verification record
 
@@ -126,31 +128,36 @@ items are evidenced; electrical regulation remains a separate research record.
 **Power factor target (`0x1109` in `0x1105/5`)**
 - [x] Implemented and gateway-supported in reviewed Self-use scope.
 - [x] Mode compatibility Self-use; Passive unverified.
-- [ ] Physically command-verified and restored — **pending supervised
-      procedure below**.
+- [x] Physically command-verified and restored — **completed 2026-12-18**
+      (`[6,1000,1000,0,98]` → restore `[0,1000,1000,0,100]`, session
+      `bc19d742-cf65-4bf2-8868-fbd76ebf578a`).
 
 **Active output limitation (`0x1106` in `0x1105/5`)**
 - [x] Implemented and gateway-supported in reviewed Self-use scope.
 - [x] Mode compatibility Self-use; Passive unverified.
-- [ ] Physically command-verified and restored — **pending supervised
-      procedure below**.
+- [x] Physically command-verified and restored — **completed 2026-12-18**
+      (`[1,900,1000,0,100]` → restore `[0,1000,1000,0,100]`, session
+      `fb7b756b-3b5a-43eb-b49e-802b24820d5e`).
 
 **Active input limitation (`0x1107` in `0x1105/5`)**
 - [x] Implemented and gateway-supported in reviewed Self-use scope.
 - [x] Mode compatibility Self-use; Passive unverified.
-- [ ] Physically command-verified and restored — **pending supervised
-      procedure below**.
+- [x] Physically command-verified and restored — **completed 2026-12-18**
+      (`[1,1000,900,0,100]` → restore `[0,1000,1000,0,100]`, session
+      `4291b2dd-a7ff-4b7c-8443-46ad5f4a1752`).
 
 **Feed-in limitation (`0x1023/2`)**
-- [x] Implemented behind explicit opt-in and capability gate; modes `{0,1}` only.
+- [x] Implemented behind explicit opt-in; modes `{0,1}` only.
 - [x] Deployed gateway read interval/rule — **verified read-only**
       (`command_write_rule_count=5`, exact `0x1023/2` rule mode `[0,1]`, power
       `[0,500]` W, `allowlist_interval_count=34`; gateway healthy). Do not redeploy.
 - [x] Fresh ARI `0x1023/2` persisted readback `[0]`/`[0]` (disabled, 0 W)
       observed `2026-12-18T16:39:09Z` (Labor same). Exact gateway pre-write
       readback remains mandatory per command.
-- [ ] Physically command-verified and restored — **pending supervised
-      procedure below**.
+- [x] Physically command-verified and restored — **completed 2026-12-18**
+      (`[1,1]` mode 1 / 100 W → restore `[0,0]`, session
+      `54678d5a-5fa8-49af-a23b-371e6b45b0d2`). Explicit opt-in authorization
+      remains required for every feed-in session.
 
 **Unbalanced Support (`0x1038/1`)**
 - [x] Software/gateway path exists; mode compatibility Self-use.
@@ -203,6 +210,10 @@ Synthetic/simulated-hardware coverage now includes:
   to reflect active session, verified settings, stale/uncertain warnings,
   restoration requirement, command result classification and verified
   readback; no new physical write path or second acquisition worker was added.
+  Commissioned AC functions are in the normal control block; only unresolved
+  Unbalanced Support / extended Passive remain under Commissioning. The
+  authorization dialog lists each function's required scope and explicitly
+  distinguishes scope from the inverter's operating mode.
 * **Gateway reconnect/capability refresh.** The read-only `/v1/status` probe
   caches successful results for 5 s but transient failure/unauthorized/HTTP
   results for only 1 s, so a gateway reconnect/deployment is observed promptly
@@ -217,12 +228,16 @@ use synthetic clients/fixtures.
 The normal panel keeps the workflow: select inverter → authorize session →
 choose and verify operating mode → see compatible controls → adjust and press
 Apply → receive concise verified-readback confirmation → continue or Restore &
-finish. Requested, transmitted and physically verified values remain visually
-distinct; mode-incompatible/uncommissioned functions stay in the collapsed
-Commissioning section; detailed protocol, raw readback, preflight, verification
-record, timing and audit evidence remain in Diagnostics. Normal refusal text
-stays concise and ends with “No write sent.”; exact status codes/blockers stay
-in Diagnostics/audit.
+finish. Reactive Q, power factor, active output limit, active input limit and
+feed-in limitation now appear in the normal Self-use AC-regulation interface
+(feed-in remains explicit-authorization opt-in). The active regulation line
+shows whether Q mode or PF mode is active and notes their mutual exclusion,
+plus active-limit enable and values. The authorization dialog lists each
+function's required scope separately from the operating-mode selector. Only
+unavailable/unresolved Unbalanced Support and extended Passive remain in the
+collapsed Commissioning section. Requested, transmitted and physically verified
+values stay distinct; detailed protocol, raw readback, preflight, verification
+record, timing and audit evidence remain in Diagnostics.
 
 ## 6. Experimental criteria separation
 
@@ -352,3 +367,47 @@ bias (`0x1069` read-only calibration), Peak Shaving (`0x1110=4`,
 setpoints require documented semantics, reviewed readback/mask evidence,
 implementation and separate authorization before a procedure can be written.
 They remain display/read-only research inventory; no write route is offered.
+
+
+## 8. Supervised ARI physical commissioning results (2026-12-18)
+
+All four commands ran in verified Self-use mode `0` on ARI `inverter_home`,
+firmware `V120005`, protocol `01.36`, channel `inverter_1`, slave `1`.
+Audit confirms exact identities, Modbus write acknowledgments, immediate FC03
+readbacks, captured-original restoration and ended/restored sessions.
+
+| Function | Apply words | Restore words | Physical verification timing | Session / audit |
+|---|---|---|---|---|
+| Power factor 0.98 | `[6,1000,1000,0,98]` | `[0,1000,1000,0,100]` | apply total `0.474 s` (write `0.163 s`, gateway `152.311 ms`, ack `88.764 ms`, readback `63.408 ms`); restore total `0.888 s` (write `0.562 s`, gateway `554.595 ms`, ack `491.353 ms`, readback `63.204 ms`) | `bc19d742-cf65-4bf2-8868-fbd76ebf578a` / ended_after_physical_restoration |
+| Active output limit 90 % | `[1,900,1000,0,100]` | `[0,1000,1000,0,100]` | apply total `0.903 s` (write `0.583 s`, gateway `573.311 ms`, ack `509.937 ms`, readback `63.261 ms`); restore total `0.424 s` (write `0.162 s`, gateway `150.616 ms`, ack `87.310 ms`, readback `63.196 ms`) | `fb7b756b-3b5a-43eb-b49e-802b24820d5e` / ended_after_physical_restoration |
+| Active input limit 90 % | `[1,1000,900,0,100]` | `[0,1000,1000,0,100]` | apply total `0.481 s` (write `0.173 s`, gateway `161.964 ms`, ack `97.666 ms`, readback `64.190 ms`); restore total `0.438 s` (write `0.166 s`, gateway `153.742 ms`, ack `90.198 ms`, readback `63.445 ms`) | `4291b2dd-a7ff-4b7c-8443-46ad5f4a1752` / ended_after_physical_restoration |
+| Feed-in mode 1 / 100 W | `[1,1]` | `[0,0]` | apply total `0.564 s` (write `0.124 s`, gateway `115.246 ms`, ack `51.997 ms`, readback `63.097 ms`); restore total `0.355 s` (write `0.133 s`, gateway `117.883 ms`, ack `53.355 ms`, readback `64.429 ms`) | `54678d5a-5fa8-49af-a23b-371e6b45b0d2` / ended_after_physical_restoration |
+
+All eight physical writes had `result_classification=verified_readback`,
+`modbus_acknowledgment=true`, no Modbus exception, exact immediate readback
+match and persisted verification/timing evidence in the hash-chained physical
+audit. Each session recorded `physical_restoration_sequence_completed` with
+`restoration_verified=true`; all sessions are ended, no active authorization
+file exists, and no unresolved restoration or uncertain physical write remains.
+Immediate readback evidence for `0x1105/5` and `0x1023/2` is also persisted in
+the production auxiliary evidence as `physical_command_verified_readback`.
+
+### BMS readiness finding
+
+The persistent "Limited — BMS unverified" indicator is from the broad
+read-only readiness report (`/control-readiness`), which conservatively lists
+unknown BMS permission/dynamic-limit/alarm-bit-28 and incomplete fault-map
+coverage as `BLOCKED_BY_BMS`. It is **provisional display evidence, not an
+active protection condition and not a command-preflight failure**: every
+successful command preflight was `READY_FOR_EXPLICIT_PHYSICAL_COMMAND` with no
+blockers, fresh electrical/fault/BMS evidence, zero BMS protection bits and
+unresolved alarm bit 28 preserved as a warning. Protections were not weakened.
+
+### Historical preparation-only audit session
+
+The old `in_progress` audit row `f3beadf8-61d7-4bc0-8c4e-fe56d0933703`
+(2026-12-17) was reviewed read-only: it contains only preparation events
+(session requested, proposal updated, review), **zero physical commands and
+zero physical audit events**, with `physical_transmission=false` and no
+matching recovery snapshot. It is not an active session or unresolved
+restoration; its historical audit rows and hash chain were left untouched.

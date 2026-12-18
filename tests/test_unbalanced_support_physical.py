@@ -5770,7 +5770,7 @@ def test_feed_in_limit_gateway_missing_is_unavailable_before_apply(tmp_path):
             assert feed["gateway_capability_status"] == "rule_missing"
             assert "gateway" in feed["gateway_capability_reason"]
             assert feed["operating_mode_applicability_verified"] is True
-            assert feed["physical_commissioning_completed"] is False
+            assert feed["physical_commissioning_completed"] is True
             assert feed["active_authorization_available"] is False
             api_cap = state["manual_research"]["authorization_setup"][
                 "feed_in_limit"]
@@ -5870,7 +5870,7 @@ def test_feed_in_limit_apply_and_exact_restore_synthetic(tmp_path):
             assert feed["software_implemented"] is True
             assert feed["gateway_capability_available"] is True
             assert feed["operating_mode_applicability_verified"] is True
-            assert feed["physical_commissioning_completed"] is False
+            assert feed["physical_commissioning_completed"] is True
             assert feed["active_authorization_available"] is True
             session = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/session",

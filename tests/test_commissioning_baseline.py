@@ -132,29 +132,56 @@ def test_capabilities_expose_physical_command_and_restoration_dimensions():
     caps = resolve_control_capabilities(_device(None), current_operating_mode=0)
     functions = {item["id"]: item for item in caps["functions"]}
     commands = {item["id"]: item for item in caps["commands"]}
+    # Self-use same-installation evidence: operating modes, reactive Q, power
+    # factor, active output/input limits and feed-in limitation are verified.
     for function_id in (
-            "self_use_mode", "passive_mode", "gdes", "blo", "bup",
-            "reactive_power_target"):
+            "self_use_mode", "passive_mode", "reactive_power_target",
+            "power_factor_target", "active_output_limit",
+            "active_input_limit", "feed_in_limit"):
         assert functions[function_id]["physical_command_verified"] is True
         assert functions[function_id]["restoration_verified"] is True
         assert functions[function_id]["restoration_verification_status"] == (
             "verified_exact_original_readback")
     for function_id in (
-            "power_factor_target", "active_output_limit",
-            "active_input_limit", "feed_in_limit", "unbalanced_support",
+            "gdes", "blo", "bup", "unbalanced_support",
             "extended_passive_schedule"):
         assert functions[function_id]["physical_command_verified"] is False
         assert functions[function_id]["restoration_verified"] is False
-    for command_id in ("operating_mode", "passive_schedule", "remote_power_block"):
+    for command_id in ("operating_mode", "remote_power_block", "feed_in_limit"):
         assert commands[command_id]["physical_command_verified"] is True
         assert commands[command_id]["restoration_verified"] is True
-    for command_id in (
-            "feed_in_limit", "unbalanced_support", "passive_schedule_extended"):
+    for command_id in ("unbalanced_support", "passive_schedule_extended"):
         assert commands[command_id]["physical_command_verified"] is False
         assert commands[command_id]["restoration_verified"] is False
+    # Passive schedule evidence is Passive-mode specific.
+    passive_caps = resolve_control_capabilities(
+        _device(None), current_operating_mode=3)
+    passive_functions = {item["id"]: item for item in passive_caps["functions"]}
+    passive_commands = {item["id"]: item for item in passive_caps["commands"]}
+    for function_id in ("gdes", "blo", "bup"):
+        assert passive_functions[function_id]["physical_command_verified"] is True
+        assert passive_functions[function_id]["restoration_verified"] is True
+    assert passive_commands["passive_schedule"]["physical_command_verified"] is True
+    assert passive_functions["power_factor_target"]["physical_command_verified"] is False
+    assert passive_functions["feed_in_limit"]["physical_command_verified"] is False
     profile = caps["firmware_profile"]
     assert "reactive_power_target" in profile["physically_verified_functions"]
-    assert "power_factor_target" not in profile["physically_verified_functions"]
+    assert "power_factor_target" in profile["physically_verified_functions"]
+    assert "feed_in_limit" in profile["physically_verified_functions"]
+    assert any(
+        item["mechanism"] == "fc16_0x1023_2_feed_in_limit" and
+        item["operating_modes"] == [0] and item["verified_words"] == [1, 1]
+        for item in caps["commissioning_evidence"])
+
+    # Different inverter identity with matching firmware never inherits evidence.
+    other = _device(None, device_id="inverter_other", name="Other")
+    other_caps = resolve_control_capabilities(other, current_operating_mode=0)
+    assert all(item["physical_command_verified"] is False
+               for item in other_caps["functions"])
+    assert all(item["commissioning_evidence"] == []
+               for item in other_caps["functions"])
+    assert other_caps["available_commands"] == []
+    assert other_caps["firmware_profile"]["physically_verified_functions"] == []
 
     # Explicit per-device commissioning alone never invents restoration evidence.
     lab = _device(

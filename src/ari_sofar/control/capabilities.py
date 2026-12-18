@@ -46,14 +46,58 @@ class FirmwareProfile:
     firmware_write_verified: bool
     passive_schedule_width: int = 6
     extended_passive_width: int = 10
-    # Explicit per-profile physical commissioning and restoration evidence.
-    # Configuration alone never promotes a function into these tuples; they
-    # are populated only after supervised readback/physical restoration.
-    physically_verified_commands: tuple[str, ...] = ()
-    restored_verified_commands: tuple[str, ...] = ()
-    physically_verified_functions: tuple[str, ...] = ()
-    restored_verified_functions: tuple[str, ...] = ()
+    # Optional per-profile default commissioning is bound to explicit device
+    # identities; an empty tuple means the profile default is not device-bound.
+    default_commissioned_device_ids: tuple[str, ...] = ()
     note: str = ""
+
+
+@dataclass(frozen=True)
+class PhysicalCommissioningEvidence:
+    """Supervised physical command/restoration evidence for one exact scope.
+
+    Evidence is bound to one inverter identity, firmware/protocol, reviewed
+    command mechanism and operating mode. A register/readback capability or
+    configuration flag alone never creates evidence.
+    """
+    id: str
+    device_id: str
+    firmware: str
+    protocol_version: str
+    operating_modes: tuple[int, ...]
+    command_id: str
+    function_ids: tuple[str, ...]
+    mechanism: str
+    verified: bool = True
+    restored: bool = True
+    verified_at: str | None = None
+    restored_at: str | None = None
+    verified_words: tuple[int, ...] = ()
+    restored_words: tuple[int, ...] = ()
+    session_ids: tuple[str, ...] = ()
+    note: str = ""
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "device_id": self.device_id,
+            "firmware": self.firmware,
+            "protocol_version": self.protocol_version,
+            "operating_modes": list(self.operating_modes),
+            "operating_mode_labels": [mode_label(value)
+                                      for value in self.operating_modes],
+            "command_id": self.command_id,
+            "function_ids": list(self.function_ids),
+            "mechanism": self.mechanism,
+            "physical_command_verified": self.verified,
+            "restoration_verified": self.restored,
+            "verified_at": self.verified_at,
+            "restored_at": self.restored_at,
+            "verified_words": list(self.verified_words),
+            "restored_words": list(self.restored_words),
+            "session_ids": list(self.session_ids),
+            "note": self.note,
+        }
 
 
 # ARI's existing reviewed physical profile.  This remains firmware/protocol
@@ -68,30 +112,18 @@ ARI_FIRMWARE_PROFILE = FirmwareProfile(
     ),
     default_commissioned_commands=(
         "operating_mode", "passive_schedule", "remote_power_block",
+        "feed_in_limit",
     ),
     firmware_write_verified=True,
     passive_schedule_width=6,
     extended_passive_width=10,
-    physically_verified_commands=(
-        "operating_mode", "passive_schedule", "remote_power_block",
-    ),
-    restored_verified_commands=(
-        "operating_mode", "passive_schedule", "remote_power_block",
-    ),
-    physically_verified_functions=(
-        "self_use_mode", "passive_mode", "gdes", "blo", "bup",
-        "reactive_power_target",
-    ),
-    restored_verified_functions=(
-        "self_use_mode", "passive_mode", "gdes", "blo", "bup",
-        "reactive_power_target",
-    ),
+    default_commissioned_device_ids=("inverter_home",),
     note=("Existing reviewed ARI remote-RTU commissioning profile; firmware and "
           "protocol matched explicitly, not inherited by other installations. "
-          "Physical command verification covers operating mode, six-word Passive "
-          "schedule, and reactive Q inside the five-word remote power block; "
-          "power factor/active limits, feed-in limitation, extended Passive and "
-          "Unbalanced Support remain uncommissioned."),
+          "Per-device physical verification/restoration evidence is recorded in "
+          "CONTROL_COMMISSIONING_EVIDENCE separately from configuration; "
+          "feed-in limitation is commissioned but remains explicit-authorization "
+          "opt-in. Extended Passive and Unbalanced Support remain uncommissioned."),
 )
 
 # Labor's read-verified firmware/protocol.  Readbacks and masks establish
@@ -133,6 +165,91 @@ FIRMWARE_PROFILES = {
     (LABOR_FIRMWARE_PROFILE.firmware, LABOR_FIRMWARE_PROFILE.protocol_version):
         LABOR_FIRMWARE_PROFILE,
 }
+
+# Supervised physical commissioning evidence. Each record is tied to one exact
+# device/firmware/protocol, operating mode and command mechanism; it never
+# authorizes a write by itself.
+CONTROL_COMMISSIONING_EVIDENCE = (
+    PhysicalCommissioningEvidence(
+        id="ari-operating-mode-0x1110",
+        device_id="inverter_home", firmware="V120005", protocol_version="01.36",
+        operating_modes=(0, 3), command_id="operating_mode",
+        function_ids=("self_use_mode", "passive_mode"),
+        mechanism="fc16_0x1110_1_self_use_passive",
+        note=("Earlier supervised ARI mode 0<->3 transitions and exact inverse "
+              "restoration were readback-verified."),
+    ),
+    PhysicalCommissioningEvidence(
+        id="ari-passive-schedule-0x1187_6",
+        device_id="inverter_home", firmware="V120005", protocol_version="01.36",
+        operating_modes=(3,), command_id="passive_schedule",
+        function_ids=("gdes", "blo", "bup"),
+        mechanism="fc16_0x1187_6_passive",
+        note=("Earlier supervised ARI six-word Passive schedule writes and "
+              "ordered exact restoration were readback-verified."),
+    ),
+    PhysicalCommissioningEvidence(
+        id="ari-reactive-q-0x1105_5",
+        device_id="inverter_home", firmware="V120005", protocol_version="01.36",
+        operating_modes=(0,), command_id="remote_power_block",
+        function_ids=("reactive_power_target",),
+        mechanism="fc16_0x1105_5_reactive_q",
+        note=("Earlier supervised ARI reactive-Q test inside the five-word "
+              "block and exact inverse restoration were readback-verified."),
+    ),
+    PhysicalCommissioningEvidence(
+        id="ari-power-factor-0x1105_5-2026-12-18",
+        device_id="inverter_home", firmware="V120005", protocol_version="01.36",
+        operating_modes=(0,), command_id="remote_power_block",
+        function_ids=("power_factor_target",),
+        mechanism="fc16_0x1105_5_power_factor",
+        verified_at="2026-12-18T17:13:22.687412+00:00",
+        restored_at="2026-12-18T17:14:37.813429+00:00",
+        verified_words=(6, 1000, 1000, 0, 98),
+        restored_words=(0, 1000, 1000, 0, 100),
+        session_ids=("bc19d742-cf65-4bf2-8868-fbd76ebf578a",),
+        note="Supervised ARI Self-use PF 0.98 (0x1105/5) apply + exact restore.",
+    ),
+    PhysicalCommissioningEvidence(
+        id="ari-active-output-limit-0x1105_5-2026-12-18",
+        device_id="inverter_home", firmware="V120005", protocol_version="01.36",
+        operating_modes=(0,), command_id="remote_power_block",
+        function_ids=("active_output_limit",),
+        mechanism="fc16_0x1105_5_active_output_limit",
+        verified_at="2026-12-18T17:15:27.926749+00:00",
+        restored_at="2026-12-18T17:16:14.128061+00:00",
+        verified_words=(1, 900, 1000, 0, 100),
+        restored_words=(0, 1000, 1000, 0, 100),
+        session_ids=("fb7b756b-3b5a-43eb-b49e-802b24820d5e",),
+        note="Supervised ARI Self-use active output limit 90% apply + exact restore.",
+    ),
+    PhysicalCommissioningEvidence(
+        id="ari-active-input-limit-0x1105_5-2026-12-18",
+        device_id="inverter_home", firmware="V120005", protocol_version="01.36",
+        operating_modes=(0,), command_id="remote_power_block",
+        function_ids=("active_input_limit",),
+        mechanism="fc16_0x1105_5_active_input_limit",
+        verified_at="2026-12-18T17:16:38.259655+00:00",
+        restored_at="2026-12-18T17:17:05.649883+00:00",
+        verified_words=(1, 1000, 900, 0, 100),
+        restored_words=(0, 1000, 1000, 0, 100),
+        session_ids=("4291b2dd-a7ff-4b7c-8443-46ad5f4a1752",),
+        note="Supervised ARI Self-use active input limit 90% apply + exact restore.",
+    ),
+    PhysicalCommissioningEvidence(
+        id="ari-feed-in-limit-0x1023_2-2026-12-18",
+        device_id="inverter_home", firmware="V120005", protocol_version="01.36",
+        operating_modes=(0,), command_id="feed_in_limit",
+        function_ids=("feed_in_limit",),
+        mechanism="fc16_0x1023_2_feed_in_limit",
+        verified_at="2026-12-18T17:18:30.172581+00:00",
+        restored_at="2026-12-18T17:19:03.219576+00:00",
+        verified_words=(1, 1),
+        restored_words=(0, 0),
+        session_ids=("54678d5a-5fa8-49af-a23b-371e6b45b0d2",),
+        note="Supervised ARI Self-use feed-in mode 1 / 100 W apply + exact restore.",
+    ),
+)
 
 
 COMMAND_DEFINITIONS = (
@@ -352,6 +469,30 @@ def _function_applicability_map(function_id: str) -> dict[str, str]:
     return mode_public_map(FUNCTION_MODE_APPLICABILITY.get(function_id, {}))
 
 
+def _device_commissioning_evidence(
+        device, profile: FirmwareProfile) -> list[PhysicalCommissioningEvidence]:
+    device_id = getattr(device, "id", None)
+    firmware = str(getattr(device, "firmware", "") or profile.firmware).strip()
+    protocol = str(getattr(device, "protocol_version", "") or
+                   profile.protocol_version).strip()
+    return [
+        item for item in CONTROL_COMMISSIONING_EVIDENCE
+        if item.device_id == str(device_id or "") and
+        item.firmware == firmware and item.protocol_version == protocol
+    ]
+
+
+def _evidence_in_mode(item: PhysicalCommissioningEvidence,
+                      current_mode: int | None) -> bool:
+    return current_mode is None or int(current_mode) in item.operating_modes
+
+
+def _evidence_summary(items: list[PhysicalCommissioningEvidence],
+                      current_mode: int | None) -> list[dict[str, Any]]:
+    return [item.public_dict() for item in items
+            if _evidence_in_mode(item, current_mode)]
+
+
 def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = None,
                                  *, extended_available: bool | None = None,
                                  current_operating_mode: Any = None,
@@ -376,9 +517,17 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
     control_enabled = bool(getattr(device, "control_enabled", True))
     raw_explicit = getattr(device, "control_commissioned_commands", None)
     explicit = None if raw_explicit is None else tuple(raw_explicit)
-    commissioned_ids = (profile.default_commissioned_commands
-                        if explicit is None else explicit)
+    device_id = getattr(device, "id", None)
+    default_commissioning_bound = bool(
+        profile.default_commissioned_commands and
+        (not profile.default_commissioned_device_ids or
+         str(device_id or "") in profile.default_commissioned_device_ids))
+    commissioned_ids = (
+        profile.default_commissioned_commands
+        if explicit is None and default_commissioning_bound else
+        (tuple(explicit) if explicit is not None else ()))
     disabled_reason = str(getattr(device, "control_disabled_reason", "") or "").strip()
+    device_evidence = _device_commissioning_evidence(device, profile)
 
     commands = []
     for definition in COMMAND_DEFINITIONS:
@@ -398,12 +547,26 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             elif extended_available is True and explicit is not None:
                 commissioned = bool(control_enabled and registered and
                                     definition.id in explicit)
+        command_evidence = [
+            item for item in device_evidence
+            if item.command_id == definition.id]
+        mode_command_evidence = [
+            item for item in command_evidence
+            if _evidence_in_mode(item, current_mode)]
         physical_command_verified = bool(
-            commissioned and
-            definition.id in profile.physically_verified_commands)
+            commissioned and any(item.verified
+                                 for item in mode_command_evidence))
         restoration_verified = bool(
             commissioned and physical_command_verified and
-            definition.id in profile.restored_verified_commands)
+            any(item.restored for item in mode_command_evidence))
+        command_functions = [
+            entry["id"] for entry in FUNCTION_COMMANDS
+            if entry["command_id"] == definition.id]
+        verified_functions_for_command = [
+            function_id
+            for function_id in command_functions
+            if any(function_id in item.function_ids and item.verified
+                   for item in mode_command_evidence)]
         gateway_info = ((gateway_commands or {}).get(definition.id)
                         if isinstance(gateway_commands, Mapping) else None)
         if isinstance(gateway_info, Mapping):
@@ -499,12 +662,17 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "status": status,
             "reasons": reasons,
             "note": definition.note,
-            "commissioned_functions": (
-                ["reactive_power_target"] if definition.id == "remote_power_block" and commissioned
-                else []),
-            "not_physically_commissioned_functions": (
-                ["power_factor_target", "active_output_limit", "active_input_limit"]
-                if definition.id == "remote_power_block" else []),
+            "commissioning_evidence": _evidence_summary(
+                command_evidence, current_mode),
+            "commissioned_in_operating_modes": sorted({
+                mode for item in command_evidence if item.verified
+                for mode in item.operating_modes}),
+            "commissioning_mechanisms": sorted({
+                item.mechanism for item in command_evidence}),
+            "commissioned_functions": verified_functions_for_command,
+            "not_physically_commissioned_functions": [
+                function_id for function_id in command_functions
+                if function_id not in verified_functions_for_command],
         })
 
     for command in commands:
@@ -529,21 +697,18 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
         function_commissioned = command["commissioned"]
         function_status = command["status"]
         function_reasons = list(command["reasons"])
+        function_evidence = [
+            record for record in device_evidence
+            if item["id"] in record.function_ids]
+        mode_function_evidence = [
+            record for record in function_evidence
+            if _evidence_in_mode(record, current_mode)]
         function_physical_verified = bool(
-            command["commissioned"] and
-            item["id"] in profile.physically_verified_functions)
+            function_commissioned and any(
+                record.verified for record in mode_function_evidence))
         function_restoration_verified = bool(
-            function_physical_verified and
-            item["id"] in profile.restored_verified_functions)
-        if item["id"] in (
-                "power_factor_target", "active_output_limit",
-                "active_input_limit"):
-            function_commissioned = False
-            function_physical_verified = False
-            function_restoration_verified = False
-            if command["status"] == "physically_commissioned":
-                function_status = "implemented_not_physically_commissioned"
-                function_reasons = ["function_not_physically_commissioned"]
+            function_physical_verified and any(
+                record.restored for record in mode_function_evidence))
         mode_cell_value = function_mode_applicability(item["id"], current_mode)
         mode_status, mode_reasons = resolve_operating_mode_status(
             mode_cell_value, command, function_commissioned)
@@ -578,6 +743,13 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "operating_mode_status_label": STATUS_LABELS[mode_status],
             "operating_mode_reasons": mode_reasons,
             "applicable_in_current_mode": mode_status == "applicable",
+            "commissioning_evidence": _evidence_summary(
+                function_evidence, current_mode),
+            "commissioned_in_operating_modes": sorted({
+                mode for record in function_evidence if record.verified
+                for mode in record.operating_modes}),
+            "commissioning_mechanisms": sorted({
+                record.mechanism for record in function_evidence}),
         })
     mode_functions = [
         {
@@ -665,16 +837,22 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "effective_commissioned_commands": list(commissioned_ids),
             "explicit_commissioned_commands": (None if explicit is None
                                                else list(explicit)),
+            "default_commissioned_device_ids": list(
+                profile.default_commissioned_device_ids),
             "passive_schedule_width": profile.passive_schedule_width,
             "extended_passive_width": profile.extended_passive_width,
-            "physically_verified_commands": list(
-                profile.physically_verified_commands),
-            "restored_verified_commands": list(
-                profile.restored_verified_commands),
-            "physically_verified_functions": list(
-                profile.physically_verified_functions),
-            "restored_verified_functions": list(
-                profile.restored_verified_functions),
+            "physically_verified_commands": sorted({
+                item.command_id for item in device_evidence if item.verified}),
+            "restored_verified_commands": sorted({
+                item.command_id for item in device_evidence if item.restored}),
+            "physically_verified_functions": sorted({
+                function_id for item in device_evidence if item.verified
+                for function_id in item.function_ids}),
+            "restored_verified_functions": sorted({
+                function_id for item in device_evidence if item.restored
+                for function_id in item.function_ids}),
+            "commissioning_evidence": _evidence_summary(
+                device_evidence, current_mode),
             "note": profile.note,
         },
         "transport": transport,
@@ -695,6 +873,11 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
         "current_operating_mode": current_mode,
         "current_operating_mode_label": mode_label(current_mode),
         "operating_mode_compatibility": operating_mode_compatibility,
+        "commissioning_evidence_schema": "physical_commissioning_evidence_v1",
+        "commissioning_evidence": [item.public_dict()
+                                   for item in device_evidence],
+        "commissioning_evidence_current_mode": _evidence_summary(
+            device_evidence, current_mode),
     }
 
 
@@ -717,6 +900,7 @@ def capability_for_scope(capabilities: Mapping[str, Any], kind: str) -> dict[str
 __all__ = [
     "COMMAND_DEFINITIONS", "COMMAND_BY_ID", "FIRMWARE_PROFILES",
     "ARI_FIRMWARE_PROFILE", "LABOR_FIRMWARE_PROFILE",
-    "GENERIC_FIRMWARE_PROFILE", "resolve_firmware_profile",
+    "GENERIC_FIRMWARE_PROFILE", "PhysicalCommissioningEvidence",
+    "CONTROL_COMMISSIONING_EVIDENCE", "resolve_firmware_profile",
     "resolve_control_capabilities", "capability_for_scope",
 ]

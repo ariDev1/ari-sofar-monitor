@@ -382,12 +382,16 @@ def test_integrated_control_panel_keeps_main_instrument_and_removes_duplicates(t
                         page.locator("#control-mode-select option").all()] == ["0", "3"]
                 assert "Reactive power target" in page.locator("#control-remote-block").inner_text()
                 assert [item.get_attribute("value") for item in
-                        page.locator("#control-remote-mode option").all()] == ["reactive_q"]
+                        page.locator("#control-remote-mode option").all()] == [
+                            "reactive_q", "power_factor", "export_limit", "import_limit"]
                 assert page.locator("#control-remote-apply").is_disabled()
-                # Uncommissioned functions are inside the explicit collapsed
-                # commissioning section, not mixed with normally available controls.
+                # Commissioned PF/output/input overview rows live in the normal
+                # AC regulation block, not in Commissioning.
+                assert page.locator("#control-remote-block .control-prepared-row").count() == 3
+                assert page.locator("#control-commissioning .control-prepared-row").count() == 0
+                assert page.locator("#control-feed-in-block").is_visible()
+                # Unresolved functions remain inside the collapsed Commissioning section.
                 assert not page.locator("#control-commissioning").evaluate("e => e.open")
-                assert page.locator("#control-commissioning .control-prepared-row").count() == 3
                 page.locator("#control-commissioning > summary").click()
                 assert "Awaiting physical commissioning" in page.locator(
                     "#control-commissioning-functions").inner_text()
@@ -577,10 +581,10 @@ def test_integrated_control_reactive_q_prepared_rows_and_restore(tmp_path):
                 _authorize_ui(page)
                 assert page.locator("#control-remote-apply").is_enabled()
                 assert "Q 0 %" in page.locator("#control-remote-verified").inner_text()
-                # PF/input/output remain accessible in the commissioning
-                # section as awaiting physical commissioning.
-                page.locator("#control-commissioning > summary").click()
-                assert page.locator("#control-commissioning .control-prepared-row").count() == 3
+                # PF/input/output are commissioned and visible in the normal
+                # AC regulation block.
+                assert page.locator("#control-remote-mode option").count() == 4
+                assert page.locator("#control-remote-block .control-prepared-row").count() == 3
                 assert page.locator("#control-pf-value").inner_text() == "1.00"
                 assert page.locator("#control-import-value").inner_text() == "100"
                 assert page.locator("#control-export-value").inner_text() == "100"
@@ -593,6 +597,9 @@ def test_integrated_control_reactive_q_prepared_rows_and_restore(tmp_path):
                 assert service["fake_client"].writes == [
                     (0x1105, [2, 1000, 1000, 0xFF9C, 100])]
                 assert "Q -10 %" in page.locator("#control-remote-verified").inner_text()
+                remote_state = page.locator("#control-remote-state").inner_text()
+                assert "Q mode" in remote_state
+                assert "Q/PF mutually exclusive" in remote_state
                 assert "Measured inverter Q total" in page.locator(
                     "#control-remote-actual").inner_text()
                 # Main instrument remains visible while the control panel is open.
@@ -1270,50 +1277,59 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
                 _open_control_workspace(page, service)
                 page.locator("#control-authorize-open").click()
                 page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                scope_summary = page.locator("#control-auth-scope-summary").inner_text()
+                for expected in (
+                        "not operating mode", "Operating mode",
+                        "Reactive power target", "Power factor target",
+                        "Active output limit", "Active input limit",
+                        "Gdes / Blo / Bup schedule", "Feed-in limitation"):
+                    assert expected in scope_summary, (expected, scope_summary)
+                assert "Scope 0x1105/5" in scope_summary
+                assert "0x1023/2" in scope_summary
                 page.locator("#control-auth-extended").select_option("true")
                 page.locator("#control-authorize-ack").check()
                 page.locator("#control-authorize-start").click()
                 page.wait_for_function("""() => document.getElementById(
                     'control-status-badge')?.textContent?.trim() === 'Session active'""",
                     timeout=20000)
-                # Uncommissioned AC functions are reachable from the
-                # explicit commissioning section; Q remains the normal control.
-                page.locator("#control-commissioning > summary").click()
-                page.locator("#control-commissioning-remote-mode").select_option("power_factor")
-                page.wait_for_function(r"""() => /Verified PF 1\.00 p\.u\./.test(
-                    document.getElementById('control-commissioning-remote-readback')?.textContent || '')""",
+                # PF/output/input are commissioned normal AC-regulation modes.
+                page.locator("#control-remote-mode").select_option("power_factor")
+                page.wait_for_function(r"""() => /PF 1\.00 p\.u\./.test(
+                    document.getElementById('control-remote-verified')?.textContent || '')""",
                     timeout=5000)
-                page.locator("#control-commissioning-remote-value").fill("0.95")
-                page.locator("#control-commissioning-remote-value").dispatch_event("input")
-                page.locator("#control-commissioning-remote-apply").click()
+                page.locator("#control-remote-value").fill("0.95")
+                page.locator("#control-remote-value").dispatch_event("input")
+                page.locator("#control-remote-apply").click()
                 page.wait_for_function("""() => /Power factor 0.95 p.u. applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
                 assert service["fake_client"].writes[-1] == (
                     0x1105, [6, 1000, 1000, 0, 95])
-                assert "PF 0.95 p.u." in page.locator(
-                    "#control-commissioning-remote-readback").inner_text()
+                assert "PF 0.95 p.u." in page.locator("#control-remote-verified").inner_text()
+                assert "PF mode" in page.locator("#control-remote-state").inner_text()
+                assert "Q/PF mutually exclusive" in page.locator("#control-remote-state").inner_text()
 
                 # Active output limit preserves reactive/PF mode flags.
                 _refresh_control_evidence_timestamps(service["production"],
                                                      service["home"].id)
-                page.locator("#control-commissioning-remote-mode").select_option("export_limit")
-                page.locator("#control-commissioning-remote-value").fill("50")
-                page.locator("#control-commissioning-remote-value").dispatch_event("input")
-                page.locator("#control-commissioning-remote-apply").click()
+                page.locator("#control-remote-mode").select_option("export_limit")
+                page.locator("#control-remote-value").fill("50")
+                page.locator("#control-remote-value").dispatch_event("input")
+                page.locator("#control-remote-apply").click()
                 page.wait_for_function("""() => /Active output limit 50 % applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
                 assert service["fake_client"].writes[-1] == (
                     0x1105, [7, 500, 1000, 0, 95])
+                assert "PF mode" in page.locator("#control-remote-state").inner_text()
 
                 # Active input limit.
                 _refresh_control_evidence_timestamps(service["production"],
                                                      service["home"].id)
-                page.locator("#control-commissioning-remote-mode").select_option("import_limit")
-                page.locator("#control-commissioning-remote-value").fill("75")
-                page.locator("#control-commissioning-remote-value").dispatch_event("input")
-                page.locator("#control-commissioning-remote-apply").click()
+                page.locator("#control-remote-mode").select_option("import_limit")
+                page.locator("#control-remote-value").fill("75")
+                page.locator("#control-remote-value").dispatch_event("input")
+                page.locator("#control-remote-apply").click()
                 page.wait_for_function("""() => /Active import limit 75 % applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -1328,6 +1344,8 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
                 page.wait_for_function("""() => /Mode 3 .*applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
+                if not page.locator("#control-commissioning").evaluate("e => e.open"):
+                    page.locator("#control-commissioning > summary").click()
                 page.locator("#control-extended-schedule").wait_for(
                     state="visible", timeout=5000)
                 assert "not physically commissioned" in page.locator(
@@ -1499,10 +1517,11 @@ def test_operating_mode_dependent_controls_and_restoration_availability(tmp_path
                 assert page.locator("#control-schedule-block").is_hidden()
                 assert page.locator("#control-remote-block").is_visible()
                 assert [item.get_attribute("value") for item in
-                        page.locator("#control-remote-mode option").all()] == ["reactive_q"]
+                        page.locator("#control-remote-mode option").all()] == [
+                            "reactive_q", "power_factor", "export_limit", "import_limit"]
                 assert not page.locator("#control-commissioning").evaluate("e => e.open")
                 assert page.locator("#control-commissioning-functions .control-commissioning-row"
-                                    ).count() == 5
+                                    ).count() == 2
                 page.locator("#control-commissioning > summary").click()
                 assert "Awaiting physical commissioning" in page.locator(
                     "#control-commissioning-functions").inner_text()
@@ -1655,9 +1674,9 @@ def test_feed_in_limit_gateway_supported_apply_and_restore_browser(tmp_path):
                 page.wait_for_function("""() => document.getElementById(
                     'control-status-badge')?.textContent?.trim() === 'Session active'""",
                     timeout=20000)
-                page.locator("#control-commissioning > summary").click()
                 page.locator("#control-feed-in-block").wait_for(
                     state="visible", timeout=5000)
+                assert "Commissioned" in page.locator("#control-feed-in-tag").inner_text()
                 assert [item.get_attribute("value") for item in
                         page.locator("#control-feed-in-mode option").all()] == ["0", "1"]
                 assert page.locator("#control-feed-in-apply").is_enabled()
@@ -1675,7 +1694,7 @@ def test_feed_in_limit_gateway_supported_apply_and_restore_browser(tmp_path):
                 assert control["software_implemented"] is True
                 assert control["gateway_capability_available"] is True
                 assert control["operating_mode_applicability_verified"] is True
-                assert control["physical_commissioning_completed"] is False
+                assert control["physical_commissioning_completed"] is True
                 assert control["active_authorization_available"] is True
                 _refresh_control_evidence_timestamps(service["production"],
                                                      service["home"].id)
