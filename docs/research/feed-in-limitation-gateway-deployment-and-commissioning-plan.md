@@ -1,13 +1,18 @@
-# Feed-in limitation `0x1023/2` — verified semantics, gateway deployment proposal and supervised commissioning plan
+# Feed-in limitation `0x1023/2` — verified semantics, gateway verification and supervised commissioning plan
 
-Status: 2026-12-18, branch `research/external-energy-management`. This is a
-preparation increment only. **No physical Modbus write, Omarchy gateway
-configuration/source change, gateway restart, authorization-file creation or
-deployed-permission change was performed.** The deployed Omarchy gateway was
-inspected read-only and currently has no `0x1023/2` command rule (and no
-`0x1023/2` read allowlist interval). The proposed change below requires
-separate explicit owner approval before deployment and before fresh read-only
-acquisition.
+Status: 2026-12-18, branch `research/external-energy-management`. **Read-only
+diagnostics (`GET /v1/status` through the authenticated tunnel) confirm the
+Omarchy gateway is already correctly configured for `0x1023/2` and must NOT be
+redeployed.** Gateway status: `probe_status=ok`, healthy serial session,
+`command_write_rule_count=5` including exact `0x1023/2` `kind=feed_in_limit`
+FC16 mode bounds `[0,1]` and power bounds `[0,500]` W in 100 W steps,
+`allowlist_interval_count=34`, serial `9600 8N1` / 20 ms gap, no quarantine.
+The other four rules (`0x1038/1 {0,1}`, `0x1105/5`, `0x1110/1 {0,3}`,
+`0x1187/6`) are preserved. Earlier text here describing the rule as
+"not deployed" was stale and is superseded by this read-only verification.
+No physical Modbus write, gateway configuration/source change, gateway restart,
+authorization-file creation or deployed-permission change was performed by
+this verification.
 
 ## 1. Resolved command semantics and limits of authoritative evidence
 
@@ -24,7 +29,7 @@ acquisition.
 | Firmware/protocol | ARI is `V120005` / protocol `01.36`; `config_basic_mask` `0x1000/4` supports `0x1023/2` in persisted evidence (`[16895, 25598, 30, 65535]`), read-verified raw `[0]`/`[0]`. This establishes register readability/mask support, not V120005 FC16 write acceptance. Labor (`V112351`/`01.08`, SOLARMAN V5) is read-only. |
 | Restoration | Capture and restore the exact two-word `0x1023/2` original block by FC16 with immediate FC03 readback verification. Remote `0x1105/5` is restored first if changed, then the feed-in original, then Passive schedule/mode. In the current state the original is `[0,0]` (disabled, 0 W). Restoration software is not electrical isolation. |
 
-## 2. Actual register values and fresh-read status
+## 2. Actual register values and read-only evidence status
 
 Latest successful persisted physical FC03 readbacks (existing
 `targeted_regulation_research` evidence, mask-supported):
@@ -35,39 +40,39 @@ Latest successful persisted physical FC03 readbacks (existing
 | `0x1024` power raw | raw `[0]` = 0 W | raw `[0]` = 0 W | ARI `2026-12-14T17:13:02.151519+00:00`; Labor `2026-12-14T17:13:04.312083+00:00` |
 | `0x1110` current mode | raw `[0]` = Self-use | raw `[0]` = Self-use | live diagnostics |
 
-**Fresh read-only acquisition is currently blocked without changing deployed
-permissions.** The deployed Omarchy gateway read allowlist has 33 intervals and
-does not include `0x1023/2` (nor `0x1000/4`); its command rules contain only
-`0x1038/1`, `0x1105/5`, `0x1110/1` and `0x1187/6`. Because the task forbids
-modifying deployed permissions/restarting Omarchy before owner approval, no
-new physical request was issued. The proposed deployment adds exactly the
-read-only `0x1023/2` interval so the existing reviewed research acquisition
-tool can acquire fresh original words before any authorization/write. If the
-fresh read differs from `[0,0]`, commissioning is aborted for review.
+**Gateway read-only status verification (2026-12-18):** the gateway status
+response advertises 5 command write rules (including exact `0x1023/2`
+feed-in rule with bounds mode `[0,1]`, power `[0,500]` W) and 34 allowlist
+intervals. No gateway deployment or restart is required. Latest persisted
+physical FC03 readback from the reviewed `regulation_refresh` acquisition
+(`2026-12-18T16:39Z`) is ARI `0x1023=[0]`/`0x1024=[0]` and Labor
+`0x1023=[0]`/`0x1024=[0]` (both disabled, 0 W); earlier 2026-12-14 evidence
+remains historical. The command path still requires mandatory fresh exact
+gateway FC03 pre-write readback and aborts if it differs from the captured
+original `[0,0]`.
 
-## 3. Proposed Omarchy gateway configuration (NOT deployed)
+## 3. Verified Omarchy gateway configuration (already deployed — do not redeploy)
 
-Inspect current deployment facts (read-only):
+Verified read-only deployed facts:
 
 * gateway process: existing user service `ari-sofar-gateway.service` on Omarchy;
 * configuration: `~/.config/ari-sofar-gateway/gateway.toml` (owner-only);
-* existing read allowlist: 33 intervals, channel `inverter_1`, slave `1`;
-* existing command rules: exact `0x1038/1 {0,1}`, `0x1105/5`, `0x1110/1 {0,3}`,
-  `0x1187/6`;
-* credentials/serial path/channel identity are already configured and must not
-  be copied into tracked files or changed.
+* verified read allowlist: 34 intervals, channel `inverter_1`, slave `1`;
+* verified command rules (5 total): exact `0x1023/2` `feed_in_limit` FC16
+  bounds `{feed_in_limitation_mode=[0,1], feed_in_power_limit_w=[0,500]}`,
+  `0x1038/1 {0,1}`, `0x1105/5` remote block bounds, `0x1110/1 {0,3}`,
+  `0x1187/6` schedule bounds;
+* serial channel healthy (`9600 8N1`, 20 ms gap, no quarantine/busy),
+  credentials/serial path/channel identity unchanged.
 
-Exact additive changes only (preserve every existing line, rule, token,
-credential, serial path, timeout, rate limit and channel identity):
+The equivalent configuration excerpt (for audit; already deployed):
 
 ```toml
-# Read-only acquisition interval for fresh original 0x1023/2 readback.
-[[channels.inverter_1.allowlist]]
+[[channel.inverter_1.allowlist]]
 slave_id = 1
 address = 0x1023
 quantity = 2
 
-# Additive exact feed-in command rule; keep all four existing command rules.
 [[command.rules]]
 register_address = 0x1023
 width = 2
@@ -75,53 +80,23 @@ function_code = 16
 field_bounds = { feed_in_limitation_mode = [0, 1], feed_in_power_limit_w = [0, 500] }
 ```
 
-* Gateway rule accepts only reviewed modes `0`/`1`, non-negative 100 W steps
-  and `0..500 W` (the configured EMS research maximum grid import/export
-  envelope), exact width 2 and FC16.
-* Existing rules are unchanged; no extra register, width, function code or
-  mode is representable.
+* The existing rules, allowlist intervals, tokens, serial identity and channel
+  ownership are preserved; no redeployment is required.
 * Feed-in remains explicitly opt-in in the monitor: default authorizations
   still contain only `{operating_mode, passive_schedule, remote_power_block}`;
-  `feed_in_limit` requires the explicit opt-in field/selection and a
-  short-lived owner-only authorization file.
+  `feed_in_limit` requires explicit opt-in and a short-lived owner-only
+  authorization file.
 * Monitor pre-write exact readback, single-owner gate, immediate post-write
   readback, hash-chained audit and exact original-word restoration are retained.
-* Gateway source must be updated to the reviewed commit containing the
-  `feed_in_limit` rule parser/validator (local gateway config/endpoint/server
-  changes in this repository). Credentials, token files, serial path and
-  channel identity remain the existing owner-only files/values.
 
-### Backup and deployment procedure (after separate owner approval)
+### Deployment change control (no action required for current commissioning)
 
-1. Record current gateway status (`GET /v1/status` through the authenticated
-   local tunnel) and keep the existing private backup convention under an
-   owner-only directory on Omarchy. Copy the current gateway config
-   (`gateway.toml`) and current gateway source files (or a private source
-   snapshot/tarball) with restrictive permissions; record SHA-256 of config,
-   read token, command token and current source files so preservation can be
-   verified. Do not print/copy token contents into Git or logs.
-2. Produce the proposed config by adding only the two blocks above to a copy of
-   the existing file. Confirm with a diff that no existing rule, allowlist
-   interval, serial setting, token path, channel identity or server setting
-   changed.
-3. Validate the proposed config with the existing gateway CLI/venv:
-   `ari-sofar-gateway --config <proposed-config> --check`. Require exit 0.
-4. Install the reviewed gateway source revision and atomically replace only
-   `gateway.toml` (preserve mode `0600`/owner). Restart only the user gateway
-   service `systemctl --user restart ari-sofar-gateway`; do not change tokens,
-   serial devices or channel ownership.
-5. Verify authenticated `/v1/status`: `command_write_rule_count == 5` with the
-   existing four rules byte-for-byte unchanged plus exact `0x1023/2` rule with
-   bounds `[0,1]`/`[0,500]`; `allowlist_interval_count == 34`; read token hash,
-   command token hash, serial parameters and channel identity unchanged; no
-   gateway failure/quarantine.
-6. Through the existing reviewed read-only acquisition mechanism, acquire fresh
-   ARI `0x1023/2` raw words and persist them. Require exact `[0,0]` before
-   proceeding to commissioning; any other value stops the procedure.
-7. Rollback if validation or post-deploy status differs: restore the backed-up
-   gateway source and config, restart only `ari-sofar-gateway`, verify the
-   original four rules/33 allowlist intervals and healthy read-only
-   acquisition. No physical write is part of deployment verification.
+The gateway source/config already contains the reviewed rule and allows
+`0x1023/2`; **do not redeploy or restart it for feed-in commissioning**. If a
+future independent gateway change is authorized, retain the existing backup,
+validation, atomic config replacement, service-restart and rollback procedure
+and verify all five rules/34 allowlist intervals plus unchanged tokens/serial
+identity afterward. No physical write is part of gateway verification.
 
 ## 4. Supervised commissioning plan (preparation only; no write authorized)
 
@@ -141,27 +116,29 @@ Target: ARI `inverter_home`, HYD 10KTL-3PH, `V120005`/`01.36`, gateway channel
 | Abort conditions | Missing/expired/invalid authorization or operator/shutdown confirmations; authorization lacks exact `0x1023/2` bounds; gateway capability probe missing the exact rule/identity or gateway busy/timeout/uncertain outcome; fresh pre-write readback not `[0,0]` or differs from captured block; operating mode not `0` or state not `2`; missing/stale required measurements or independent PCC; active/unmapped fault bits or BMS protection bits; config_basic mask missing/unsupported; post-write readback mismatch; unexpected electrical response (unexpected import increase, export above limit + tolerance, battery/PV/DC-bus anomaly, operating state leaves `2`, inverter fault/alarm, meter loss) or operator abort/shutdown. No automatic retry. |
 | Required authorization | Explicit opt-in `feed_in_limit: true` short-lived owner-only device authorization file with exact scope `0x1023/2` mode `[0,1]` power `[0,100]`, bounded command count/time and `operator_on_site`, `independent_shutdown_ready`, `explicit_write_authorization` true. None is created in this preparation. |
 
-## 5. Remaining prerequisites before supervised physical commissioning
+## 5. Readiness before supervised physical commissioning
 
-1. **Owner approval and separate deployment** of the exact gateway source/
-   configuration changes above (including the read-only `0x1023/2` interval)
-   while preserving credentials/tokens/serial/channel identity; restart only
-   after approval.
-2. **Fresh read-only `0x1023/2` acquisition** through the existing reviewed
-   mechanism after deployment; require exact `[0,0]` and persist evidence.
-3. **Deploy the updated monitor capability gating** (software implementation,
-   gateway capability, mode applicability, physical commissioning and active
-   authorization are separate; missing gateway rule disables Apply and shows
-   “Gateway support unavailable”).
+1. ~~Gateway approval/deployment and fresh read allowlist interval~~ —
+   **verified already deployed**: 5 rules including exact `0x1023/2` and 34
+   allowlist intervals; no redeploy.
+2. **Fresh persisted readback evidence:** ARI/Labor `0x1023/2` `[0]`/`[0]`
+   observed `2026-12-18T16:39Z`; the live gateway pre-write FC03 readback must
+   still confirm exact `[0,0]` immediately before any write.
+3. **Monitor software activation:** activate the verified software revision
+   through the existing lifecycle mechanism so the viewer exposes verified
+   capability dimensions, persistent verification/timing evidence and stale-
+   evidence handling.
 4. **Explicit short-lived owner-only authorization/grant** for the bounded
-   first command above, with independent electrical shutdown ready and
-   independent Emonio PCC validation complete.
+   first command above (`feed_in_limit` opt-in; exact `0x1023/2` mode `[0,1]`
+   power `[0,100]`), with independent electrical shutdown ready and independent
+   Emonio PCC validation complete.
 5. **Qualified operator on site**, fresh electrical/fault/BMS/meter preflight
    and monitoring health; no other control changes concurrent.
-6. **Supervised execution** of the one bounded apply/observe/restore sequence;
-   only then can V120005/01.36 two-word FC16 acceptance, electrical response
-   and restoration be marked physically/electrically verified.
+6. **Supervised execution** of one bounded apply/observe/restore sequence via
+   the viewer; only then can V120005/01.36 two-word FC16 acceptance, electrical
+   response and restoration be marked physically/electrically verified.
 
-Current status: **software implemented and synthetic-tested; gateway rule
-prepared but not deployed; not physically commissioned; not ready to transmit
-a physical write until prerequisites 1–6 are satisfied.**
+Current status: **software implemented and synthetic-tested; deployed gateway
+verified supported read-only (do not redeploy); not yet physically commissioned.
+Ready for Rene's supervised viewer test after monitor activation and explicit
+authorization.**

@@ -450,6 +450,131 @@ RETRYABLE_FRESHNESS_BLOCKER_CODES = frozenset({
     "battery_current_limit_missing_or_stale",
 })
 
+GATEWAY_REJECTION_CATEGORIES = frozenset({
+    "gateway_capability_unavailable", "command_not_configured",
+    "device_not_allowed", "firmware_not_allowed", "protocol_not_allowed",
+    "channel_not_allowed", "slave_not_allowed", "register_not_allowed",
+    "value_not_allowed", "function_not_allowed", "rate_limited",
+    "request_id_conflict", "duplicate_in_flight", "replay_nonce_detected",
+    "unauthorized", "authentication_error", "forbidden_client",
+    "payload_too_large", "invalid_request", "invalid_json",
+})
+COMMUNICATION_FAILURE_CATEGORIES = frozenset({
+    "network_timeout", "timeout", "transport_error", "connection_error",
+    "connection_lost", "device_unavailable", "gateway_unavailable",
+    "gateway_timeout", "gateway_busy", "invalid_response", "protocol_error",
+    "gateway_internal_error", "uncertain_write_readback_failed",
+})
+
+
+def _classify_physical_outcome(outcome: Mapping[str, Any]) -> str:
+    """Classify a command outcome into the commissioning failure taxonomy."""
+    status = str(outcome.get("status") or "")
+    error_category = str(outcome.get("error_category") or "")
+    transmission = outcome.get("transmission_result")
+    transmission = transmission if isinstance(transmission, Mapping) else {}
+    readback = outcome.get("readback")
+    readback = readback if isinstance(readback, Mapping) else {}
+    if status == "ALREADY_ORIGINAL_NO_WRITE":
+        return "already_original_no_write"
+    if status == "PHYSICAL_READBACK_MISMATCH" or error_category == "readback_mismatch":
+        return "readback_mismatch"
+    if (error_category == "modbus_exception" or
+            transmission.get("error_category") == "modbus_exception" or
+            transmission.get("modbus_exception_code") is not None):
+        return "inverter_rejection"
+    if outcome.get("request_status") == "success" and \
+            outcome.get("physical_transmission") is True and \
+            readback.get("match") is True:
+        return "verified_readback"
+    if (error_category in GATEWAY_REJECTION_CATEGORIES or
+            str(outcome.get("readback_error_category") or "") in
+            GATEWAY_REJECTION_CATEGORIES):
+        return "gateway_refusal"
+    if (error_category in COMMUNICATION_FAILURE_CATEGORIES or
+            transmission.get("error_category") in
+            COMMUNICATION_FAILURE_CATEGORIES or
+            outcome.get("outcome_unknown") is True):
+        return "communication_failure"
+    if outcome.get("physical_transmission") is not True and \
+            not outcome.get("executed"):
+        return "software_refusal"
+    if outcome.get("request_status") == "failure":
+        return "communication_failure"
+    return "verified_readback"
+
+
+def _physical_verification_record(outcome: Mapping[str, Any], device=None
+                                  ) -> dict[str, Any]:
+    plan = outcome.get("command")
+    plan = plan if isinstance(plan, Mapping) else {}
+    transmission = outcome.get("transmission_result")
+    transmission = transmission if isinstance(transmission, Mapping) else {}
+    preflight = outcome.get("preflight")
+    preflight = preflight if isinstance(preflight, Mapping) else {}
+    readback = outcome.get("readback")
+    readback = readback if isinstance(readback, Mapping) else None
+    gateway_fields = (
+        "request_status", "error_category", "error_message", "outcome",
+        "outcome_unknown", "write_acknowledged", "applied",
+        "physical_transmission", "serial_transmission",
+        "raw_request_hex", "raw_response_hex", "modbus_exception_code",
+        "quarantined", "recovery_remaining_ms", "gateway_session_id",
+    )
+    gateway_response = {
+        key: transmission.get(key) for key in gateway_fields
+        if key in transmission
+    }
+    if isinstance(transmission.get("timing"), Mapping):
+        gateway_response["timing"] = dict(transmission["timing"])
+    exception_code = transmission.get("modbus_exception_code")
+    if exception_code is None:
+        exception_code = outcome.get("modbus_exception_code")
+    return {
+        "contract": "physical_command_verification_v1",
+        "result_classification": outcome.get("result_classification"),
+        "selected_inverter": {
+            "device_id": plan.get("device_id") or getattr(device, "id", None),
+            "firmware": plan.get("firmware") or getattr(device, "firmware", None),
+            "protocol_version": (plan.get("protocol_version") or
+                                 getattr(device, "protocol_version", None)),
+            "gateway_channel": (plan.get("gateway_channel") or
+                                (getattr(device, "gateway_channel", None) or None)),
+            "slave_id": (plan.get("slave_id") if plan.get("slave_id") is not None
+                         else getattr(device, "slave_id", None)),
+        },
+        "verified_operating_mode_before": outcome.get(
+            "verified_operating_mode_before"),
+        "verified_operating_mode_after": outcome.get(
+            "verified_operating_mode_after"),
+        "proposed_value": plan.get("proposed_value"),
+        "encoded_words": plan.get("raw_encoded_words"),
+        "register_address": outcome.get(
+            "register_address", plan.get("register_address")),
+        "register_width": outcome.get(
+            "register_width", plan.get("register_width")),
+        "gateway_response": gateway_response,
+        "modbus_acknowledgment": bool(
+            transmission.get("write_acknowledged") is True or
+            outcome.get("write_acknowledged") is True),
+        "modbus_exception": exception_code,
+        "modbus_exception_category": (
+            "modbus_exception" if (
+                outcome.get("error_category") == "modbus_exception" or
+                transmission.get("error_category") == "modbus_exception")
+            else None),
+        "pre_write_readback": outcome.get("pre_write_readback"),
+        "immediate_readback": readback,
+        "readback_match": (readback.get("match")
+                           if isinstance(readback, Mapping) else None),
+        "execution_timing": outcome.get("timing"),
+        "preflight_status": preflight.get("status"),
+        "preflight_blocker_codes": list(preflight.get("blocker_codes") or []),
+        "outcome_unknown": bool(outcome.get("outcome_unknown")),
+        "no_automatic_retry": True,
+        "requested_at": outcome.get("requested_at"),
+    }
+
 PARAMETERS = (
     {
         "key": "energy_storage_mode",
@@ -2522,6 +2647,20 @@ def _session_original_feed_in_limit(
     return values if ok else None
 
 
+def _session_uses_unbalanced(session: Mapping[str, Any]) -> bool:
+    explicit = session.get("unbalanced_support_used")
+    if explicit:
+        return True
+    original = session.get("original") or {}
+    current = session.get("current_verified") or original
+    if original.get("unbalanced_support") != current.get("unbalanced_support"):
+        return True
+    return any(
+        isinstance(item, Mapping) and
+        item.get("register_address") == COMMAND_REGISTER_ADDRESS
+        for item in session.get("uncertain_physical_writes") or ())
+
+
 def _session_restoration_exact(session: Mapping[str, Any]) -> dict[str, int]:
     """Exact original restoration binding; remote/feed-in blocks only if captured."""
     original = session.get("original") or {}
@@ -2530,6 +2669,8 @@ def _session_restoration_exact(session: Mapping[str, Any]) -> dict[str, int]:
     exact = {
         key: original.get(key)
         for key in ("energy_storage_mode", *fields)}
+    if _session_uses_unbalanced(session):
+        exact["unbalanced_support"] = original.get("unbalanced_support")
     remote = _session_original_remote_power(session)
     if remote is not None:
         exact.update(remote)
@@ -2537,6 +2678,50 @@ def _session_restoration_exact(session: Mapping[str, Any]) -> dict[str, int]:
     if feed_in is not None:
         exact.update(feed_in)
     return exact
+
+
+def _restoration_step_kinds(original: Mapping[str, Any],
+                            current: Mapping[str, Any]) -> list[str]:
+    """Ordered restoration step kinds including a required temporary Passive step.
+
+    A schedule write requires verified Passive mode. If a session was switched
+    back to Self-use while the non-original schedule remained, restoration
+    therefore needs an explicit temporary Passive write before restoring the
+    schedule block and finally the captured original mode.
+    """
+    kinds: list[str] = []
+    if any(original.get(field) != current.get(field)
+           for field in REMOTE_POWER_KEYS):
+        kinds.append("remote_power_block")
+    if any(original.get(field) != current.get(field)
+           for field in FEED_IN_LIMIT_KEYS):
+        kinds.append("feed_in_limit")
+    schedule_changed = any(
+        original.get(field) != current.get(field)
+        for field in PASSIVE_EXTENDED_FIELDS)
+    original_mode = original.get("energy_storage_mode")
+    current_mode = current.get("energy_storage_mode")
+    mode_changed = original_mode != current_mode
+    if schedule_changed:
+        if current_mode != 3:
+            if original_mode == 3:
+                # Restoring the original Passive mode itself satisfies the
+                # schedule prerequisite; the schedule then needs no further mode step.
+                kinds.append("operating_mode")
+                kinds.append("passive_schedule")
+            else:
+                kinds.append("operating_mode_temporary_passive")
+                kinds.append("passive_schedule")
+                kinds.append("operating_mode")
+        else:
+            kinds.append("passive_schedule")
+            if mode_changed:
+                kinds.append("operating_mode")
+    elif mode_changed:
+        kinds.append("operating_mode")
+    if original.get("unbalanced_support") != current.get("unbalanced_support"):
+        kinds.append("unbalanced_support")
+    return kinds
 
 
 def _feed_in_limit_scope_bounds(authorization) -> tuple[dict[str, list[int]], str]:
@@ -3126,6 +3311,7 @@ class InteractiveControlManager:
                                   "exclusive_control_ownership": False},
                     "recovery_capture_path": str(path),
                     "recovery_requires_reconciliation": True,
+                    "uncertain_physical_writes": [],
                 }
                 self._sessions[capture["device_id"]] = session
         finally:
@@ -3630,26 +3816,59 @@ class InteractiveControlManager:
                 for key in RESEARCH_RESTORATION_TRACKED_KEYS
                 if original.get(key) != current.get(key)}
 
+    @staticmethod
+    def _uncertain_writes(session: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+        if not isinstance(session, Mapping):
+            return []
+        return [dict(item) for item in session.get("uncertain_physical_writes") or []
+                if isinstance(item, Mapping)]
+
+    @classmethod
+    def _has_uncertain_writes(cls, session: Mapping[str, Any] | None) -> bool:
+        return bool(cls._uncertain_writes(session))
+
+    def _register_uncertain_write(
+            self, session: dict[str, Any], *, register: int, width: int,
+            action: str, status: str, error_category: str | None,
+            proposed_value: Any, last_verified_value: Any,
+            readback: Any = None, transmission: Any = None) -> None:
+        entry = {
+            "register_address": register,
+            "register_width": width,
+            "action": action,
+            "status": status,
+            "error_category": error_category,
+            "proposed_value": proposed_value,
+            "last_verified_value": last_verified_value,
+            "readback": readback,
+            "physical_transmission": bool(
+                (transmission or {}).get("physical_transmission", False)),
+            "outcome_unknown": bool((transmission or {}).get("outcome_unknown", False)),
+            "recorded_at": iso_now(),
+            "no_automatic_retry": True,
+        }
+        with self._lock:
+            existing = [
+                item for item in session.get("uncertain_physical_writes") or []
+                if not (isinstance(item, Mapping) and
+                        item.get("register_address") == register and
+                        item.get("register_width") == width)]
+            existing.append(entry)
+            session["uncertain_physical_writes"] = existing
+
+    def _clear_uncertain_write(
+            self, session: dict[str, Any], register: int, width: int) -> None:
+        with self._lock:
+            session["uncertain_physical_writes"] = [
+                item for item in session.get("uncertain_physical_writes") or []
+                if not (isinstance(item, Mapping) and
+                        item.get("register_address") == register and
+                        item.get("register_width") == width)]
+
     def _restoration_steps_needed(self, session: Mapping[str, Any]) -> int:
         original = session.get("original") or {}
         current = session.get("current_verified") or original
-        steps = 0
-        if any(original.get(field) != current.get(field)
-               for field in PASSIVE_EXTENDED_FIELDS):
-            steps += 1
-        if original.get("energy_storage_mode") != current.get(
-                "energy_storage_mode"):
-            steps += 1
-        if original.get("unbalanced_support") != current.get(
-                "unbalanced_support"):
-            steps += 1
-        if any(original.get(field) != current.get(field)
-               for field in REMOTE_POWER_KEYS):
-            steps += 1
-        if any(original.get(field) != current.get(field)
-               for field in FEED_IN_LIMIT_KEYS):
-            steps += 1
-        return steps
+        return len(_restoration_step_kinds(original, current))
 
     def _authorization_can_complete_restoration(
         self, session: Mapping[str, Any] | None,
@@ -3658,7 +3877,8 @@ class InteractiveControlManager:
         if session is None or authorization is None:
             return False
         steps = self._restoration_steps_needed(session)
-        if steps <= 0:
+        uncertain = self._has_uncertain_writes(session)
+        if steps <= 0 and not uncertain:
             return False
         now = now or datetime.now(timezone.utc)
         if authorization.purpose == "restore_only":
@@ -3676,7 +3896,7 @@ class InteractiveControlManager:
         count = int(execution.get("command_count", 0))
         command_limit = min(int(authorization.max_commands),
                             MAX_SESSION_COMMANDS)
-        if count + steps > command_limit:
+        if steps > 0 and count + steps > command_limit:
             return False
         expires = parse_timestamp(authorization.expires_at)
         started = parse_timestamp(execution.get("started_at"))
@@ -3700,7 +3920,8 @@ class InteractiveControlManager:
     def _restoration_renewal_state(self, session, authorization, auth_error):
         if (session is None or not session.get("snapshot_complete") or
                 not session.get("snapshot_integrity_sha256") or
-                not self._restoration_differences(session)):
+                (not self._restoration_differences(session) and
+                 not self._has_uncertain_writes(session))):
             return False, None
         now = datetime.now(timezone.utc)
         if self._authorization_can_complete_restoration(
@@ -4153,7 +4374,8 @@ class InteractiveControlManager:
                 if (session is None or
                         not session.get("snapshot_complete") or
                         not session.get("snapshot_integrity_sha256") or
-                        not self._restoration_differences(session)):
+                        (not self._restoration_differences(session) and
+                         not self._has_uncertain_writes(session))):
                     return {"request_status": "failure", "error_category": "recovery_not_required",
                             "error_message": "Restoration-only renewal requires an unresolved physical session",
                             "state": self.state(device_id)}
@@ -4164,6 +4386,9 @@ class InteractiveControlManager:
                 original_restore = {
                     key: session["original"].get(key)
                     for key in ("energy_storage_mode", *restore_schedule_fields)}
+                if _session_uses_unbalanced(session):
+                    original_restore["unbalanced_support"] = session["original"].get(
+                        "unbalanced_support")
                 captured_remote = _session_original_remote_power(session)
                 if captured_remote is not None:
                     original_restore.update(captured_remote)
@@ -4177,9 +4402,23 @@ class InteractiveControlManager:
                             "error_category": "invalid_restoration_snapshot",
                             "error_message": "Captured original is incomplete",
                             "state": self.state(device_id)}
-                max_commands = (RESTORATION_MAX_COMMANDS +
-                                (1 if captured_remote is not None else 0) +
-                                (1 if captured_feed_in is not None else 0))
+                schedule_changed = any(
+                    (session.get("current_verified") or session["original"]).get(
+                        field) != session["original"].get(field)
+                    for field in PASSIVE_EXTENDED_FIELDS)
+                current_verified_mode = (
+                    session.get("current_verified") or session["original"]
+                ).get("energy_storage_mode")
+                original_mode = session["original"].get("energy_storage_mode")
+                temporary_passive_step = int(
+                    schedule_changed and current_verified_mode != 3 and
+                    original_mode != 3)
+                max_commands = (
+                    RESTORATION_MAX_COMMANDS +
+                    (1 if captured_remote is not None else 0) +
+                    (1 if captured_feed_in is not None else 0) +
+                    (1 if _session_uses_unbalanced(session) else 0) +
+                    temporary_passive_step)
                 max_session_duration_s = RESTORATION_MAX_SESSION_DURATION_S
                 validity_s = min(validity_s, RESTORATION_MAX_VALIDITY_S)
                 if "experimental_policy" not in body:
@@ -4350,6 +4589,19 @@ class InteractiveControlManager:
                             field: [captured_feed_in[field],
                                     captured_feed_in[field]]
                             for field in FEED_IN_LIMIT_FIELDS}})
+                if _session_uses_unbalanced(session):
+                    restore_unbalanced = original_restore.get("unbalanced_support")
+                    if restore_unbalanced not in COMMAND_ALLOWED_VALUES:
+                        return {"request_status": "failure",
+                                "error_category": "invalid_restoration_snapshot",
+                                "error_message": "Captured original is incomplete",
+                                "state": self.state(device_id)}
+                    restore_scopes.append({
+                        "kind": "unbalanced_support",
+                        "register_address": COMMAND_REGISTER_ADDRESS,
+                        "width": COMMAND_REGISTER_WIDTH,
+                        "function_code": COMMAND_FUNCTION_CODE,
+                        "allowed_values": list(COMMAND_ALLOWED_VALUES)})
                 authorization.update({
                     "purpose": "restore_only",
                     "recovery_session_id": session["session_id"],
@@ -4623,16 +4875,23 @@ class InteractiveControlManager:
             original = session.get("original") or {}
             current = session.get("current_verified") or original
             differences = self._restoration_differences(session)
+            uncertain_writes = self._uncertain_writes(session)
             last_restore = session.get("last_restore") or {}
             renewal_available, renewal_reason = (
                 self._restoration_renewal_state(
                     session, authorization, auth_error))
             restoration = {
-                "required": bool(differences),
-                "verified_original": not bool(differences),
+                "required": bool(differences or uncertain_writes),
+                "verified_original": not bool(differences or uncertain_writes),
                 "restore_available": self._authorization_can_complete_restoration(
                     session, authorization, now),
                 "differences": differences,
+                "uncertain_writes": [
+                    {key: item.get(key) for key in (
+                        "register_address", "register_width", "action", "status",
+                        "error_category", "proposed_value", "recorded_at")}
+                    for item in uncertain_writes],
+                "requires_reconciliation": bool(uncertain_writes),
                 "last_restore_status": last_restore.get("status"),
                 "restoration_verified": last_restore.get(
                     "restoration_verified"),
@@ -4818,6 +5077,10 @@ class InteractiveControlManager:
             "execution_enabled": bool(session.get("physical_execution")),
             "recovery_requires_reconciliation": bool(
                 session.get("recovery_requires_reconciliation")),
+            "uncertain_physical_writes": [
+                dict(item) for item in (
+                    session.get("uncertain_physical_writes") or [])
+                if isinstance(item, Mapping)],
             "physical_execution": session.get("physical_execution"),
             "research_violation_history": list(
                 session.get("research_violation_history") or []),
@@ -5163,6 +5426,7 @@ class InteractiveControlManager:
                 "last_review": None,
                 "last_apply": None,
                 "last_restore": None,
+                "uncertain_physical_writes": [],
                 "ownership": {
                     "status": "monitoring_acquisition_active",
                     "exclusive_control_ownership": False,
@@ -6551,7 +6815,9 @@ class InteractiveControlManager:
                 gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
                 authorization=authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
-                current_value=current_value, action=action)
+                current_value=current_value,
+                current_verified_at=session.get("current_verified_at"),
+                action=action)
         elif register == PASSIVE_SCHEDULE_REGISTER_ADDRESS:
             extended = bool(
                 isinstance(proposed_value, Mapping) and
@@ -6566,6 +6832,7 @@ class InteractiveControlManager:
                                else original_value),
                 proposed_value=proposed_value, changes=changes, action=action,
                 current_mode=current_mode, original_value=original_value,
+                current_verified_at=session.get("current_verified_at"),
                 extended=extended)
         elif register == REMOTE_POWER_BLOCK_ADDRESS:
             preflight = evaluate_remote_power_block_preflight(
@@ -6650,6 +6917,10 @@ class InteractiveControlManager:
             "post_write_refresh_s": 0.0,
             "post_write_cycle_wait_s": 0.0,
         }
+        with self._lock:
+            mode_before = ((session.get("current_verified") or
+                            session.get("original") or {})
+                           .get("energy_storage_mode"))
         outcome = self._execute_physical_command_body(
             device, session, authorization, proposed_value=proposed_value,
             action=action, changes=changes, review=review,
@@ -6657,7 +6928,31 @@ class InteractiveControlManager:
             recovery_wait_s=recovery_wait_s, timing=timing)
         timing["total_s"] = round(time.perf_counter() - started, 3)
         outcome = dict(outcome)
+        with self._lock:
+            mode_after = ((session.get("current_verified") or
+                           session.get("original") or {})
+                          .get("energy_storage_mode"))
         outcome["timing"] = timing
+        outcome["verified_operating_mode_before"] = mode_before
+        outcome["verified_operating_mode_after"] = mode_after
+        classification = _classify_physical_outcome(outcome)
+        outcome["result_classification"] = classification
+        outcome["verification_record"] = _physical_verification_record(
+            outcome, device)
+        self._physical_audit_event(
+            session, "physical_command_verification_recorded", {
+                "action": action,
+                "status": outcome.get("status"),
+                "result_classification": classification,
+                "verification_record": outcome["verification_record"],
+                "timing": timing,
+                "summary": (f"Physical {action} {classification}: "
+                            f"{outcome.get('status')}"),
+                "display_label": "Command verification recorded",
+                "physical_transmission": bool(
+                    outcome.get("physical_transmission")),
+                "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+            })
         return outcome
 
     def _persist_verified_remote_power_readback(
@@ -6726,6 +7021,79 @@ class InteractiveControlManager:
             store.finish_auxiliary(snapshot_id, observed.isoformat(), status="completed")
             return {"persisted": True, "snapshot_id": snapshot_id,
                     "observed_at": observed.isoformat(), "raw_words": words}
+        except Exception as exc:
+            try:
+                store.finish_auxiliary(snapshot_id, iso_now(), status="failed")
+            except Exception:
+                pass
+            return {"persisted": False,
+                    "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            store.close()
+
+    def _persist_verified_feed_in_limit_readback(
+            self, device, readback_words: Sequence[int]) -> dict[str, Any]:
+        """Persist immediate gateway FC03 readback of 0x1023/2 as evidence.
+
+        Raw words are stored before decoded values using the existing additive
+        auxiliary-evidence tables so later preflight/session capture and the
+        viewer's actual readback reflect the verified physical state.
+        """
+        words = [int(word) for word in readback_words]
+        decoded = decode_feed_in_limit_block(words)
+        observed = datetime.now(timezone.utc)
+        snapshot_id = str(uuid.uuid4())
+        entries = (
+            ("export_limitation_mode", 0x1023, words[0],
+             decoded["feed_in_limitation_mode"], "mode", 1, "U16"),
+            ("export_power_limit", 0x1024, words[1],
+             decoded["feed_in_power_limit_w"], "W", 100, "U16"),
+        )
+        try:
+            from ari_sofar.measurements import BlockResult
+            from ari_sofar.storage import Store
+        except Exception as exc:  # pragma: no cover - import safety
+            return {"persisted": False, "error": f"{type(exc).__name__}: {exc}"}
+        store = Store(self.runtime.queries.path)
+        try:
+            store.begin_auxiliary(
+                snapshot_id, device.id, "physical_command_verified_readback",
+                observed.isoformat(), "sofar_g3_aux_122_research",
+                "physical-command-readback-v1",
+                "ari-sofar-physical-command-readback/1.0.0",
+                compatibility_status="documented_unverified", status="in_progress")
+            for key, address, word, value, unit, scale, data_type in entries:
+                block = BlockResult(
+                    name=key, address=address, count=1,
+                    request_started_at=observed, response_received_at=observed,
+                    latency_ms=None, raw=(word,), outcome="success")
+                block_id = store.add_auxiliary_block(snapshot_id, key, block)
+                payload = {
+                    "block": key, "device_id": device.id, "address": address,
+                    "count": 1, "function_code": 3, "raw_words": [word],
+                    "fields": {key: {
+                        "parameter_id": key, "address": address, "word_offset": 0,
+                        "word_count": 1, "raw_words": [word],
+                        "decoded_candidate": value, "value": value,
+                        "unit": unit, "scale": scale, "data_type": data_type,
+                        "access": "R",
+                        "definition_source": ("Immediate gateway FC03 readback after "
+                                              "verified physical command"),
+                        "firmware_applicability": (
+                            f"{_device_firmware(device)}/"
+                            f"{_device_protocol_version(device)}"),
+                        "semantic_status": "documented_unverified",
+                    }},
+                }
+                store.add_auxiliary_value(
+                    block_id, payload, unit, "physical_command_readback",
+                    "documented_unverified",
+                    "gateway immediate FC03 readback after FC16 verified write",
+                    "ari-sofar-physical-command-readback/1.0.0")
+            store.finish_auxiliary(snapshot_id, observed.isoformat(), status="completed")
+            return {"persisted": True, "snapshot_id": snapshot_id,
+                    "observed_at": observed.isoformat(), "raw_words": words,
+                    "decoded": decoded}
         except Exception as exc:
             try:
                 store.finish_auxiliary(snapshot_id, iso_now(), status="failed")
@@ -7012,7 +7380,13 @@ class InteractiveControlManager:
             else:
                 expected = {field: authorization.recovery_original[field]
                             for field in block_fields}
-            if proposed_value != expected:
+            temporary_passive_restore = bool(
+                register == OPERATING_MODE_REGISTER_ADDRESS and
+                action == "restore" and expected != 3 and proposed_value == 3 and
+                current_verified.get("energy_storage_mode") != 3 and
+                any(current_verified.get(field) != authorization.recovery_original.get(field)
+                    for field in PASSIVE_EXTENDED_FIELDS))
+            if proposed_value != expected and not temporary_passive_restore:
                 return refused(
                     "REFUSED_AUTHORIZATION_INVALID", "physical_authorization_rejected",
                     "Restoration-only authorization permits captured original values only",
@@ -7100,18 +7474,8 @@ class InteractiveControlManager:
             elif register == OPERATING_MODE_REGISTER_ADDRESS:
                 projected["energy_storage_mode"] = proposed_value
             original_snapshot = session["original"]
-            reserve = int(any(projected.get(field) != original_snapshot.get(field)
-                              for field in PASSIVE_EXTENDED_FIELDS))
-            reserve += int(projected.get("energy_storage_mode") !=
-                           original_snapshot.get("energy_storage_mode"))
-            reserve += int(projected.get("unbalanced_support") !=
-                           original_snapshot.get("unbalanced_support"))
-            reserve += int(any(
-                projected.get(field) != original_snapshot.get(field)
-                for field in REMOTE_POWER_KEYS))
-            reserve += int(any(
-                projected.get(field) != original_snapshot.get(field)
-                for field in FEED_IN_LIMIT_FIELDS))
+            reserve = len(_restoration_step_kinds(
+                original_snapshot, projected))
             if count + 1 + reserve > limit_commands:
                 return refused(
                     "REFUSED_RESTORATION_BUDGET_RESERVED",
@@ -7616,6 +7980,15 @@ class InteractiveControlManager:
                             "no automatic retry was performed. " + str(error)),
                 "no_automatic_retry": True,
             }
+            if actual_transmission or outcome["outcome_unknown"]:
+                self._register_uncertain_write(
+                    session, register=register, width=width,
+                    action=action, status=outcome["status"],
+                    error_category=error.category,
+                    proposed_value=proposed_value,
+                    last_verified_value=(
+                        current_block if is_block else current_value),
+                    readback=None, transmission=transmission)
             self._record_physical_command_audit(
                 session, plan, preflight, transmission, None,
                 electrical_before, electrical_after, actual_transmission)
@@ -7747,6 +8120,14 @@ class InteractiveControlManager:
                             "does not match the written value; no automatic retry/restore"),
                 "no_automatic_retry": True,
             }
+            self._register_uncertain_write(
+                session, register=register, width=width,
+                action=action, status=outcome["status"],
+                error_category=outcome["error_category"],
+                proposed_value=proposed_value,
+                last_verified_value=(
+                    current_block if is_block else current_value),
+                readback=readback, transmission=envelope)
             self._physical_audit_event(session, "physical_command_completed", {
                 "action": action, "request_id": request_id,
                 "status": outcome["status"], "physical_transmission": True,
@@ -7760,6 +8141,9 @@ class InteractiveControlManager:
         persisted_readback = None
         if is_remote_power:
             persisted_readback = self._persist_verified_remote_power_readback(
+                device, readback_words)
+        elif is_feed_in_limit:
+            persisted_readback = self._persist_verified_feed_in_limit_readback(
                 device, readback_words)
         # Update current verified state only after readback matches.
         updated_verified = dict(current_verified)
@@ -7775,6 +8159,11 @@ class InteractiveControlManager:
                 else "configuration restoration")
             session["current_verified"] = updated_verified
             session["current_verified_at"] = iso_now()
+            session["uncertain_physical_writes"] = [
+                item for item in session.get("uncertain_physical_writes") or []
+                if not (isinstance(item, Mapping) and
+                        item.get("register_address") == register and
+                        item.get("register_width") == width)]
             if is_schedule and extended_schedule:
                 session["extended_schedule_used"] = True
                 self._mark_recovery_capture_extended(session)
@@ -8130,6 +8519,12 @@ class InteractiveControlManager:
                     "error_category": outcome.get("error_category"),
                     "error_message": outcome.get("message"),
                     "executed": bool(outcome.get("executed")),
+                    "result_classification": outcome.get("result_classification"),
+                    "timing": outcome.get("timing"),
+                    "verification_record_contract": (
+                        (outcome.get("verification_record") or {}).get("contract")
+                        if isinstance(outcome.get("verification_record"), Mapping)
+                        else None),
                     "blocker_codes": [item.get("code") for item in outcome.get("blockers") or []
                                       if isinstance(item, Mapping)],
                     "blockers": [dict(item) for item in outcome.get("blockers") or []
@@ -8245,6 +8640,144 @@ class InteractiveControlManager:
             outcome["audit_command_ids"] = audit_commands
         return {**outcome, "state": self.state(device_id)}
 
+    @staticmethod
+    def _decode_uncertain_readback(register: int, width: int, words: Any):
+        if not isinstance(words, list) or len(words) != width or any(
+                isinstance(word, bool) or not isinstance(word, int) or
+                not 0 <= word <= 0xFFFF for word in words):
+            raise PhysicalCommandError(
+                "Fresh reconciliation readback words are invalid")
+        if register == PASSIVE_SCHEDULE_REGISTER_ADDRESS and width == 6:
+            return decode_passive_setpoints(words)
+        if register == PASSIVE_SCHEDULE_REGISTER_ADDRESS and width == 10:
+            return decode_passive_scheduling(words)
+        if register == REMOTE_POWER_BLOCK_ADDRESS and width == REMOTE_POWER_BLOCK_WIDTH:
+            decoded = decode_remote_power_block(words)
+            ok, reason = validate_remote_power_values(decoded)
+            if not ok:
+                raise PhysicalCommandError(
+                    f"Fresh remote power readback is invalid: {reason}")
+            return decoded
+        if register == FEED_IN_LIMIT_ADDRESS and width == FEED_IN_LIMIT_WIDTH:
+            decoded = decode_feed_in_limit_block(words)
+            ok, reason = validate_feed_in_limit_values(decoded)
+            if not ok:
+                raise PhysicalCommandError(
+                    f"Fresh feed-in limit readback is invalid: {reason}")
+            return decoded
+        if width == 1 and register == OPERATING_MODE_REGISTER_ADDRESS:
+            if words[0] not in OPERATING_MODE_ALLOWED_VALUES:
+                raise PhysicalCommandError(
+                    f"Fresh 0x1110 readback {words[0]} is outside {{0, 3}}")
+            return words[0]
+        if width == 1 and register == COMMAND_REGISTER_ADDRESS:
+            if words[0] not in COMMAND_ALLOWED_VALUES:
+                raise PhysicalCommandError(
+                    f"Fresh 0x1038 readback {words[0]} is outside {{0, 1}}")
+            return words[0]
+        raise PhysicalCommandError(
+            f"Unsupported reconciliation readback {register:#06x}/{width}")
+
+    def _reconcile_uncertain_writes(self, device, session, authorization):
+        """Fresh read-only gateway reconciliation before restoration/finish.
+
+        A failed or uncertain physical write never counts as restored merely
+        because the in-memory last-verified state is unchanged. Before any
+        restoration write, an exact fresh FC03 readback is compared with the
+        live device for every uncertain register; the result updates the
+        session's observed current state and is hash-chained into the audit.
+        No write or automatic retry occurs in this step.
+        """
+        with self._lock:
+            uncertain = self._uncertain_writes(session)
+        if not uncertain:
+            return {"attempted": False, "reconciled": True, "entries": []}
+        try:
+            client = self._physical_client_for(device, authorization)
+        except (PhysicalCommandError, OSError, ValueError) as exc:
+            return {
+                "attempted": True, "reconciled": False,
+                "error_category": "physical_command_client_unavailable",
+                "error_message": str(exc), "entries": [],
+            }
+        control, should_resume, gate_note = self._acquire_acquisition_gate(device.id)
+        gate_released = False
+
+        def release_gate():
+            nonlocal gate_released
+            if not gate_released:
+                self._release_acquisition_gate(control, should_resume)
+                gate_released = True
+
+        entries = []
+        try:
+            for item in uncertain:
+                register = int(item.get("register_address"))
+                width = int(item.get("register_width"))
+                observed_at = iso_now()
+                try:
+                    readback = self._readback_with_scope(client, register, width)
+                    words = readback.get("raw_words")
+                    decoded = self._decode_uncertain_readback(
+                        register, width, words)
+                except (PhysicalCommandTransportError, PhysicalCommandError,
+                        ValueError, KeyError, TypeError) as exc:
+                    return {
+                        "attempted": True, "reconciled": False,
+                        "error_category": "uncertain_write_readback_failed",
+                        "readback_error_category": getattr(exc, "category", None),
+                        "error_message": str(exc),
+                        "entries": entries,
+                        "acquisition_gate": gate_note,
+                        "no_automatic_retry": True,
+                    }
+                with self._lock:
+                    updated = dict(
+                        session.get("current_verified") or
+                        session.get("original") or {})
+                    if isinstance(decoded, Mapping):
+                        for key, value in decoded.items():
+                            updated[key] = value
+                    elif register == OPERATING_MODE_REGISTER_ADDRESS:
+                        updated["energy_storage_mode"] = decoded
+                    elif register == COMMAND_REGISTER_ADDRESS:
+                        updated["unbalanced_support"] = decoded
+                    session["current_verified"] = updated
+                    session["last_reconciled_at"] = observed_at
+                    session["uncertain_physical_writes"] = [
+                        pending for pending in (
+                            session.get("uncertain_physical_writes") or [])
+                        if not (isinstance(pending, Mapping) and
+                                pending.get("register_address") == register and
+                                pending.get("register_width") == width)]
+                entries.append({
+                    "register_address": register,
+                    "register_width": width,
+                    "raw_words": list(words),
+                    "decoded": decoded,
+                    "observed_at": observed_at,
+                    "source": "fresh_gateway_fc03_reconciliation_readback",
+                    "physical_transmission": False,
+                })
+        finally:
+            release_gate()
+        reconciliation = {
+            "attempted": True, "reconciled": True, "entries": entries,
+            "acquisition_gate": gate_note,
+            "physical_transmission": False,
+            "no_automatic_retry": True,
+        }
+        self._physical_audit_event(
+            session, "physical_uncertain_write_reconciled", {
+                **reconciliation,
+                "summary": ("Fresh read-only gateway readback reconciled "
+                            "uncertain physical write state"),
+                "display_label": "Uncertain write reconciled (read-only)",
+                "physical_transmission": False,
+                "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+            })
+        return reconciliation
+
     def restore(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         restore_started = time.perf_counter()
         with self._command_lock:
@@ -8343,12 +8876,77 @@ class InteractiveControlManager:
                         recovery_wait_s = DEFAULT_RESTORE_RECOVERY_WAIT_S
                 recovery_wait_s = max(0.0, min(recovery_wait_s, MAX_RECOVERY_WAIT_S))
 
+                reconciliation = self._reconcile_uncertain_writes(
+                    device, session, authorization)
+                if not reconciliation.get("reconciled"):
+                    blocker = {
+                        "code": "uncertain_write_readback_failed",
+                        "detail": reconciliation.get("error_message") or
+                                  "Fresh read-only readback failed",
+                    }
+                    outcome = {
+                        "request_status": "failure",
+                        "error_category": "uncertain_write_readback_failed",
+                        "status": "REFUSED_UNCERTAIN_WRITE_READBACK_FAILED",
+                        "requested_at": iso_now(),
+                        "executed": False,
+                        "applied": False,
+                        "physical_transmission": False,
+                        "physical_write_authorized": True,
+                        "command_category": "configuration_restoration",
+                        "restoration_plan": plan,
+                        "restoration_verified": False,
+                        "uncertain_write_reconciliation": reconciliation,
+                        "readback_error_category": reconciliation.get(
+                            "readback_error_category"),
+                        "blockers": [blocker],
+                        "message": ("Uncertain physical write could not be "
+                                    "reconciled by fresh readback; no restoration "
+                                    "write was transmitted and no automatic retry "
+                                    "was performed."),
+                        "no_automatic_retry": True,
+                    }
+                    with self._lock:
+                        session["last_restore"] = outcome
+                    self._physical_audit_event(
+                        session, "physical_command_refused", {
+                            "action": "restore",
+                            "status": outcome["status"],
+                            "error_category": outcome["error_category"],
+                            "blocker_codes": ["uncertain_write_readback_failed"],
+                            "blockers": [blocker],
+                            "uncertain_write_reconciliation": reconciliation,
+                            "summary": ("Physical restore refused: uncertain "
+                                        "write reconciliation readback failed"),
+                            "display_label": "Physical command refused",
+                            "physical_transmission": False,
+                            "execution_classification":
+                                COMMAND_EXECUTION_CLASSIFICATION,
+                        })
+                    self._record_event(
+                        session, "interactive_control_restore_requested", {
+                            "status": outcome["status"],
+                            "executed": False,
+                            "error_category": outcome["error_category"],
+                            "physical_transmission": False,
+                            "blocker_codes": ["uncertain_write_readback_failed"],
+                            "summary": ("Physical restore refused: uncertain "
+                                        "write readback failed"),
+                            "display_label": "Physical restore refused",
+                            "physical_transmission": False,
+                        })
+                    return {**outcome, "state": self.state(device_id)}
+                with self._lock:
+                    current_verified = dict(
+                        session.get("current_verified") or original)
+
                 steps_plan = []
                 missing_scopes = []
                 invalid_original = []
                 schedule_changed = any(
                     current_verified.get(field) != original.get(field)
                     for field in PASSIVE_EXTENDED_FIELDS)
+                schedule_step = None
                 if schedule_changed:
                     extended_scope = authorization.scope_for(
                         PASSIVE_EXTENDED_REGISTER_ADDRESS,
@@ -8386,7 +8984,7 @@ class InteractiveControlManager:
                         if not ok:
                             invalid_original.append(
                                 f"captured original schedule outside authorized bounds: {reason}")
-                    steps_plan.append({
+                    schedule_step = {
                         "kind": "passive_schedule",
                         "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
                         "register_width": restore_width,
@@ -8396,28 +8994,62 @@ class InteractiveControlManager:
                         "proposed_value": original_block,
                         "current_value": {field: current_verified.get(field)
                                           for field in restore_fields},
-                    })
-                if current_verified.get("energy_storage_mode") != \
-                        original.get("energy_storage_mode"):
+                    }
+                current_mode = current_verified.get("energy_storage_mode")
+                original_mode = original.get("energy_storage_mode")
+                mode_scope_missing = False
+
+                def append_mode_step(target_mode: int, *,
+                                     temporary: bool = False) -> None:
+                    nonlocal mode_scope_missing
                     if not authorization.has_scope(
                             OPERATING_MODE_REGISTER_ADDRESS,
                             OPERATING_MODE_REGISTER_WIDTH,
                             OPERATING_MODE_ALLOWED_VALUES):
-                        missing_scopes.append("0x1110/1 operating mode scope")
-                    original_mode = original.get("energy_storage_mode")
-                    if isinstance(original_mode, bool) or original_mode not in (0, 3):
-                        invalid_original.append(
-                            "captured original 0x1110 mode is missing/outside {0,3}")
+                        if not mode_scope_missing:
+                            missing_scopes.append(
+                                "0x1110/1 operating mode scope" +
+                                (" (required to enter Passive before schedule restoration)"
+                                 if temporary else ""))
+                            mode_scope_missing = True
+                    if not temporary and (
+                            isinstance(original_mode, bool) or
+                            original_mode not in (0, 3)):
+                        message = ("captured original 0x1110 mode is "
+                                   "missing/outside {0,3}")
+                        if message not in invalid_original:
+                            invalid_original.append(message)
                     steps_plan.append({
                         "kind": "operating_mode",
                         "register_address": OPERATING_MODE_REGISTER_ADDRESS,
                         "register_width": OPERATING_MODE_REGISTER_WIDTH,
                         "parameter": "energy_storage_mode",
-                        "proposed_value": original_mode,
-                        "current_value": current_verified.get("energy_storage_mode"),
+                        "proposed_value": target_mode,
+                        "current_value": current_mode,
+                        "temporary_restoration_prerequisite": temporary,
                     })
-                if current_verified.get("unbalanced_support") != \
-                        original.get("unbalanced_support"):
+
+                if schedule_changed:
+                    if current_mode != 3:
+                        if original_mode == 3:
+                            # Restore the captured Passive mode first; it is
+                            # also the required schedule prerequisite.
+                            append_mode_step(3)
+                            steps_plan.append(schedule_step)
+                        else:
+                            append_mode_step(3, temporary=True)
+                            steps_plan.append(schedule_step)
+                            append_mode_step(original_mode)
+                    else:
+                        steps_plan.append(schedule_step)
+                        if original_mode != current_mode:
+                            append_mode_step(original_mode)
+                elif original_mode != current_mode:
+                    append_mode_step(original_mode)
+                unbalanced_changed = (
+                    current_verified.get("unbalanced_support") !=
+                    original.get("unbalanced_support"))
+                if unbalanced_changed:
                     if not authorization.has_scope(
                             COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
                             COMMAND_ALLOWED_VALUES):
@@ -8508,11 +9140,17 @@ class InteractiveControlManager:
                         "command_category": "configuration_restoration",
                         "restoration_plan": plan,
                         "restoration_verified": True,
+                        "result_classification": "already_original_no_write",
                         "steps": [],
                         "current_verified_values": dict(current_verified),
                         "original_values": dict(original),
                         "recovery_wait_s": recovery_wait_s,
-                        "message": "Current verified configuration already equals captured original.",
+                        "uncertain_write_reconciliation": reconciliation,
+                        "message": (
+                            "Fresh readback reconciled the uncertain physical write; "
+                            "configuration matches captured original. No write needed."
+                            if reconciliation.get("attempted") else
+                            "Current verified configuration already equals captured original."),
                         "no_automatic_retry": True,
                     }
                     with self._lock:
@@ -8618,6 +9256,8 @@ class InteractiveControlManager:
                         "kind": step["kind"],
                         "register_address": register,
                         "register_width": width,
+                        "temporary_restoration_prerequisite": bool(
+                            step.get("temporary_restoration_prerequisite")),
                         "status": step_outcome.get("status"),
                         "request_status": step_outcome.get("request_status"),
                         "executed": step_outcome.get("executed"),
@@ -8626,6 +9266,10 @@ class InteractiveControlManager:
                             "physical_transmission"),
                         "write_acknowledged": step_outcome.get("write_acknowledged"),
                         "error_category": step_outcome.get("error_category"),
+                        "result_classification": step_outcome.get(
+                            "result_classification"),
+                        "verification_record": step_outcome.get(
+                            "verification_record"),
                         "message": step_outcome.get("message"),
                         "readback": step_outcome.get("readback"),
                         "pre_write_readback": step_outcome.get("pre_write_readback"),
@@ -8647,6 +9291,8 @@ class InteractiveControlManager:
                         outcome["completed_steps"] = completed_steps
                         outcome["partial_restore"] = bool(completed_steps)
                         outcome["restoration_verified"] = False
+                        if reconciliation.get("attempted"):
+                            outcome["uncertain_write_reconciliation"] = reconciliation
                         with self._lock:
                             outcome["current_verified_values"] = dict(
                                 session.get("current_verified") or original)
@@ -8663,8 +9309,13 @@ class InteractiveControlManager:
                                               outcome.get("blockers") or []
                                               if isinstance(item, Mapping)],
                             "step_statuses": [
-                                {"kind": item["kind"], "status": item["status"]}
+                                {"kind": item["kind"], "status": item["status"],
+                                 "result_classification": item.get(
+                                     "result_classification")}
                                 for item in step_outcomes],
+                            "result_classification": outcome.get(
+                                "result_classification"),
+                            "timing": outcome.get("timing"),
                             "summary": (f"Physical restore {outcome.get('status')} "
                                         f"(step {len(step_outcomes)}/{len(steps_plan)}); "
                                         f"physical_transmission={bool(outcome.get('physical_transmission'))}"),
@@ -8673,6 +9324,28 @@ class InteractiveControlManager:
                                               "Physical restore partial/failed"),
                             "physical_transmission": False,
                         })
+                        self._physical_audit_event(
+                            session, "physical_restoration_sequence_failed", {
+                                "status": outcome.get("status"),
+                                "error_category": outcome.get("error_category"),
+                                "result_classification": outcome.get(
+                                    "result_classification"),
+                                "restoration_verified": False,
+                                "partial_restore": bool(completed_steps),
+                                "completed_steps": completed_steps,
+                                "restoration_steps": step_outcomes,
+                                "timing": outcome.get("timing"),
+                                "uncertain_write_reconciliation":
+                                    reconciliation if reconciliation.get(
+                                        "attempted") else None,
+                                "summary": ("Physical restoration sequence "
+                                            "stopped without automatic retry"),
+                                "display_label": "Physical restoration failed/partial",
+                                "physical_transmission": bool(
+                                    outcome.get("physical_transmission")),
+                                "execution_classification":
+                                    COMMAND_EXECUTION_CLASSIFICATION,
+                            })
                         return {**outcome, "state": self.state(device_id)}
                     # Update current verified state for completed restoration step,
                     # including ALREADY_ORIGINAL_NO_WRITE where device already matches.
@@ -8716,6 +9389,8 @@ class InteractiveControlManager:
                 outcome["partial_restore"] = False
                 outcome["restoration_verified"] = True
                 outcome["restored_original_values"] = dict(original)
+                if reconciliation.get("attempted"):
+                    outcome["uncertain_write_reconciliation"] = reconciliation
                 with self._lock:
                     outcome["current_verified_values"] = dict(
                         session.get("current_verified") or original)
@@ -8731,6 +9406,8 @@ class InteractiveControlManager:
                     "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED"
                     if any(item.get("executed") for item in step_outcomes) else
                     "ALREADY_ORIGINAL_NO_WRITE")
+                if not any(item.get("executed") for item in step_outcomes):
+                    outcome["result_classification"] = "already_original_no_write"
                 outcome["message"] = (
                     f"Ordered restoration sequence verified ({len(step_outcomes)} step(s)): "
                     "exact original remote-power/scheduling/mode words restored with "
@@ -8745,8 +9422,13 @@ class InteractiveControlManager:
                     "command_category": "configuration_restoration",
                     "blocker_codes": [],
                     "step_statuses": [
-                        {"kind": item["kind"], "status": item["status"]}
+                        {"kind": item["kind"], "status": item["status"],
+                         "result_classification": item.get(
+                             "result_classification")}
                         for item in step_outcomes],
+                    "result_classification": outcome.get(
+                        "result_classification"),
+                    "timing": outcome.get("timing"),
                     "recovery_wait_s": recovery_wait_s,
                     "summary": (f"Physical restore {outcome.get('status')}; "
                                 f"physical_transmission={bool(outcome.get('physical_transmission'))}"),
@@ -8755,6 +9437,30 @@ class InteractiveControlManager:
                                       "Already original"),
                     "physical_transmission": False,
                 })
+                self._physical_audit_event(
+                    session, "physical_restoration_sequence_completed", {
+                        "status": outcome.get("status"),
+                        "result_classification": outcome.get(
+                            "result_classification"),
+                        "restoration_verified": True,
+                        "restoration_plan": plan,
+                        "restoration_steps": step_outcomes,
+                        "completed_steps": completed_steps,
+                        "restored_original_values": dict(original),
+                        "current_verified_values": outcome.get(
+                            "current_verified_values"),
+                        "timing": outcome.get("timing"),
+                        "uncertain_write_reconciliation":
+                            reconciliation if reconciliation.get(
+                                "attempted") else None,
+                        "summary": ("Exact captured original configuration "
+                                    "restored and verified"),
+                        "display_label": "Physical restoration verified",
+                        "physical_transmission": bool(
+                            outcome.get("physical_transmission")),
+                        "execution_classification":
+                            COMMAND_EXECUTION_CLASSIFICATION,
+                    })
                 return {**outcome, "state": self.state(device_id)}
 
             result = {
@@ -9289,16 +9995,31 @@ class InteractiveControlManager:
                 session = self._sessions.get(device.id)
                 if session is not None:
                     differences = self._restoration_differences(session)
-                    if not differences and not session.get(
+                    uncertain_writes = self._uncertain_writes(session)
+                    if not differences and not uncertain_writes and not session.get(
                             "recovery_requires_reconciliation"):
                         self._sessions.pop(device.id, None)
                         session["status"] = "ended"
                 else:
                     differences = None
+                    uncertain_writes = []
             if session is None:
                 return {"request_status": "failure", "error_category": "session_not_active",
                         "error_message": "No active interactive control session",
                         "state": self.state(device_id)}
+            if uncertain_writes:
+                return {
+                    "request_status": "failure",
+                    "error_category": "uncertain_physical_write_requires_reconciliation",
+                    "status": "REFUSED_UNCERTAIN_PHYSICAL_WRITE",
+                    "error_message": ("An uncertain physical write is unresolved; Restore "
+                                      "and finish must reconcile it by fresh readback "
+                                      "and verify exact original values before ending "
+                                      "the session"),
+                    "differences": differences,
+                    "uncertain_writes": uncertain_writes,
+                    "state": self.state(device_id),
+                }
             if differences or session.get("recovery_requires_reconciliation"):
                 return {
                     "request_status": "failure",

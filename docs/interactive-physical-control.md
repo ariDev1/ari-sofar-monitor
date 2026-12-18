@@ -1169,6 +1169,79 @@ review/apply preflight and execution refuse before any pre-write readback or
 serial transmission. Detailed probe status, per-command gateway capability,
 control/family capability JSON and command preflight remain in Diagnostics.
 Feed-in mode selectors expose only `0` Disabled and `1` Default feed-in /
-anti-backflow. The prepared gateway rule is **not deployed** and no Omarchy
-permission or restart was performed; see
+anti-backflow. Later read-only authenticated `/v1/status` verification on
+2026-12-18 confirmed the Omarchy gateway **already** advertises the exact
+`0x1023/2` rule (5 rules total; bounds mode `[0,1]`, power `[0,500]` W; 34
+allowlist intervals) and is healthy; no redeploy or Omarchy restart is needed.
+Feed-in remains not physically commissioned; see
 [feed-in-limitation-gateway-deployment-and-commissioning-plan](research/feed-in-limitation-gateway-deployment-and-commissioning-plan.md).
+
+
+## 25. Software commissioning baseline and stability corrections (2026-12-18)
+
+The authoritative status matrix, per-function commissioning checklist, bounded
+procedures for remaining uncommissioned functions and communication-verification
+contract are in
+[control commissioning baseline](control-commissioning-baseline.md). No
+physical write or gateway deployment was performed by this software pass; the
+existing deployed gateway was verified read-only as already advertising the
+exact `0x1023/2` rule plus `0x1105/5`, `0x1110/1`, `0x1187/6`, `0x1038/1` and
+34 read allowlist intervals.
+
+* Capability output now exposes explicit `physical_command_verified` and
+  `restoration_verified` dimensions alongside implementation, deployed gateway
+  capability, mode applicability, physical commissioning and active
+  authorization. Configured commissioning alone never implies verification or
+  restoration.
+* Apply/restore outcomes now carry `result_classification`
+  (`software_refusal`, `gateway_refusal`, `communication_failure`,
+  `inverter_rejection`, `readback_mismatch`, `verified_readback`,
+  `already_original_no_write`) and a `physical_command_verification_v1` record
+  containing selected inverter identity, verified mode before/after, proposed
+  value, encoded words, gateway response/Modbus ack or exception, pre-write and
+  immediate readback, timing and preflight status. The same record is stored
+  in the hash-chained physical audit and shown in Diagnostics.
+* Persisted mode/schedule evidence older than the session's last verified
+  physical command is handled as a stale-evidence warning rather than blocking
+  repeated operations; the mandatory fresh gateway FC03 pre-write readback
+  still verifies the live device, and genuinely newer mismatches still block.
+* Restoration planning and command-budget reservation include an explicit
+  temporary Passive prerequisite when a session returned to Self-use while a
+  non-original schedule remained; restoration-only renewal permits this one
+  bounded temporary step and still ends at the exact captured original values.
+* Readback-mismatched or uncertain transmitted writes are tracked in session
+  `uncertain_physical_writes`. Ending the session is refused until Restore &
+  finish performs a fresh read-only gateway FC03 reconciliation readback and
+  restores exact original words; reconciliation failure refuses without a
+  write or automatic retry.
+* The read-only deployed-gateway status probe caches transient failure
+  results for 1 s (successful status 5 s), so gateway reconnect/deployment
+  changes are observed promptly at the existing bounded probe rate.
+
+
+## 26. Gateway read-only verification and commissioning readiness (2026-12-18)
+
+Read-only authenticated `GET /v1/status` through the existing tunnel confirmed
+the deployed Omarchy gateway is healthy and already supports all four
+supervised viewer commissioning scopes:
+
+* `0x1105/5` `remote_power_block` FC16 with exact bounds flags `0..7`,
+  export/import `0..1000` (×0.1 %), reactive-Q `-1000..1000` (×0.1 %), PF
+  `-100..100` (×0.01 p.u.) — used for reactive Q, power factor target, active
+  output limit and active input limit;
+* `0x1023/2` `feed_in_limit` FC16 with mode `[0,1]` and power `[0,500]` W in
+  100 W steps;
+* existing `0x1038/1 {0,1}`, `0x1110/1 {0,3}` and six-word `0x1187/6`
+  schedule rules;
+* 34 read allowlist intervals, serial `9600 8N1`, 20 ms gap, no quarantine or
+  busy transaction.
+
+No gateway redeploy/restart was performed or is required. ARI latest persisted
+`0x1023/2` readback is `[0]`/`[0]` (disabled, 0 W) observed
+`2026-12-18T16:39Z`; exact live pre-write gateway FC03 verification remains
+mandatory. Viewer commissioning controls expose PF/active-output/active-input
+under the existing Commissioning section and feed-in limitation with explicit
+authorization opt-in, exact proposed/verified readback, timing, result
+classification, hash-chained physical audit verification records and persistent
+immediate feed-in/remote readback evidence. Labor remains read-only SOLARMAN
+V5 autonomous operation.

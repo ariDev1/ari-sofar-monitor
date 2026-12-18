@@ -1,11 +1,12 @@
 # Feed-in limitation implementation, manual V13.2 review and control inventory corrections
 
 Status: 2026-12-18, branch `research/external-energy-management`, base commit
-`60c172d`; updated 2026-12-18 after the deployed-gateway
-`REFUSED_PREWRITE_READBACK_FAILED` (`register_not_allowed`) investigation. No
-physical Modbus write, gateway/config deployment, Omarchy restart, production
-permission change, authorization-file creation, Labor control or capacitor
-change was performed. All new execution paths are synthetic/offline verified
+`8745ad5`; updated 2026-12-18 after read-only `/v1/status` verification
+confirmed the Omarchy gateway **already** advertises the exact `0x1023/2`
+feed-in rule and 34-interval allowlist. Earlier missing-rule evidence was
+stale/superseded; no redeploy was performed. No physical Modbus write,
+gateway/config deployment, Omarchy restart, production permission change,
+authorization-file creation, Labor control or capacitor change was performed. All new execution paths are synthetic/offline verified
 only and remain subject to explicit short-lived owner authorization, fresh
 electrical/fault/BMS preflight, immediate readback and exact restoration. The
 reviewed gateway deployment proposal and supervised commissioning plan are in
@@ -114,23 +115,24 @@ immediate readback, audit and ordered restoration architecture:
   mask-eligible command; it is not offered on read-only SOLARMAN devices. The
   existing AC Power Regulation section reveals a compact feed-in row only when
   the active authorization includes the scope.
-* **Status and deployed-gateway finding:** software implemented and tested
-  synthetically, including complete simulated-hardware gateway write/readback/
-  restoration; the reviewed two-word gateway rule code exists but is **not
-  deployed on Omarchy**. The deployed gateway advertises only `0x1038/1`,
-  `0x1105/5`, `0x1110/1` and `0x1187/6`, so the previous Apply attempt's fresh
-  command pre-write `0x1023/2` readback was rejected with `register_not_allowed`
-  before any serial communication (not an inverter refusal). Capability
-  reporting now separates software implementation, deployed gateway rule
-  availability, operating-mode applicability, physical commissioning and
-  active authorization; when gateway support is missing the viewer disables
-  Apply and shows “Gateway support unavailable”. The proposed additive gateway
-  read interval `0x1023/2` and command rule (modes `[0,1]`, power `[0,500]` W,
-  100 W steps) await owner approval and have not been deployed. Fresh read-only
-  original acquisition is blocked until that read interval is approved and
-  deployed; latest persisted physical readback remains ARI/Labor `[0]`/`[0]`
-  (mode disabled, 0 W, observed 2026-12-14). **Not physically commissioned**;
-  no electrical behavior verified on hardware.
+* **Status and deployed-gateway finding (updated 2026-12-18):** software
+  implemented and tested synthetically, including complete simulated-hardware
+  gateway write/readback/restoration. Read-only authenticated `GET /v1/status`
+  diagnostics now confirm the Omarchy gateway is healthy and **already
+  deployed** with `command_write_rule_count=5`: existing `0x1038/1`,
+  `0x1105/5`, `0x1110/1`, `0x1187/6` plus exact
+  `0x1023/2` `kind=feed_in_limit` FC16 bounds mode `[0,1]`, power `[0,500]` W;
+  `allowlist_interval_count=34`; serial parameters `9600 8N1`, 20 ms gap; no
+  quarantine. The earlier `REFUSED_PREWRITE_READBACK_FAILED`
+  (`register_not_allowed`) evidence was from before deployment and is
+  superseded. Fresh persisted `0x1023/2` readback `[0]`/`[0]` on ARI and Labor
+  was observed `2026-12-18T16:39Z` (disabled, 0 W). **Do not redeploy the
+gateway.** Capability reporting separates software implementation, deployed
+gateway availability, operating-mode applicability, physical commissioning
+and active authorization. Feed-in remains **not physically commanded or
+restored**; the bounded supervised procedure in
+[control-commissioning-baseline](../control-commissioning-baseline.md) is
+ready.
 
 ## 4. Priority C — regulation dynamics `0x110A` / `0x110B`
 
@@ -225,15 +227,13 @@ per-function physical commissioning:
 
 ## 9. Required acquisitions/commissioning steps
 
-1. Owner approval and separate deployment of the reviewed Omarchy gateway
-   change (preserve all existing rules/credentials/serial/channel identity):
-   additive read-only `0x1023/2` interval for fresh acquisition and additive
-   command rule `0x1023/2` FC16 modes `[0,1]`, power `[0,500]` W in 100 W
-   steps. Do not activate expanded permissions without approval.
-2. After deployment, fresh read-only ARI `0x1023/2` acquisition through the
-   existing reviewed mechanism (require exact `[0,0]`), then authorized
-   ARI/Labor read-only FC03 of `0x110A`, `0x110B` (and separately allowlisted
-   `0x1130/2`, `0x1132/2`) as separately approved.
+1. Gateway deployment is **already complete and verified read-only** (5 rules
+   including exact `0x1023/2`; 34 allowlist intervals). Do not redeploy.
+2. Fresh persisted ARI/Labor `0x1023/2` readback `[0]`/`[0]` was observed
+   `2026-12-18T16:39Z`; the command path still requires the mandatory exact
+   fresh gateway pre-write readback. Separately authorized ARI/Labor read-only
+   FC03 of `0x110A`, `0x110B` (and separately allowlisted `0x1130/2`,
+   `0x1132/2`) remains outstanding.
 3. Manufacturer/V120005 confirmation for any remaining mode-to-label map,
    `0x1024` signedness/range beyond the reviewed non-negative range,
    `0x118D`/`0x118F` sign/scope and ten-word FC16 grouping, timeout action-1/

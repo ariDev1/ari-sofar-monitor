@@ -22,6 +22,7 @@ case "$mode" in
     exec "$PY" -m pytest -q \
       tests/test_multidevice_control.py \
       tests/test_interactive_control.py \
+      tests/test_commissioning_baseline.py \
       tests/test_control_recovery.py \
       tests/test_command_phase6.py \
       tests/test_devices.py \

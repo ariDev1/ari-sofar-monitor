@@ -1084,11 +1084,17 @@ def load_physical_command_authorization(
             extended_original_keys | remote_original_keys | feed_in_original_keys,
         )
         original_set = set(original) if isinstance(original, Mapping) else set()
+        has_unbalanced_original = "unbalanced_support" in original_set
+        original_set_without_unbalanced = (
+            original_set - {"unbalanced_support"}
+            if has_unbalanced_original else original_set)
         if not isinstance(original, Mapping) or \
-                original_set not in allowed_original_key_sets or \
+                original_set_without_unbalanced not in allowed_original_key_sets or \
                 any(isinstance(v, bool) or not isinstance(v, int)
                     for v in original.values()) or \
-                original["energy_storage_mode"] not in OPERATING_MODE_ALLOWED_VALUES:
+                original["energy_storage_mode"] not in OPERATING_MODE_ALLOWED_VALUES or \
+                (has_unbalanced_original and
+                 original.get("unbalanced_support") not in COMMAND_ALLOWED_VALUES):
             raise PhysicalCommandError("Restoration authorization requires exact original mode and schedule")
         has_remote_original = bool(original_set & remote_original_keys)
         has_extended_original = (
@@ -1125,11 +1131,15 @@ def load_physical_command_authorization(
             expected_addresses.add(REMOTE_POWER_BLOCK_ADDRESS)
         if has_feed_in_original:
             expected_addresses.add(FEED_IN_LIMIT_ADDRESS)
+        if has_unbalanced_original:
+            expected_addresses.add(COMMAND_REGISTER_ADDRESS)
         if set((scope.register_address for scope in scopes)) != expected_addresses:
             raise PhysicalCommandError(
                 "Restoration authorization requires only mode and schedule scopes"
                 + (" plus exact remote power block" if has_remote_original else "")
-                + (" plus exact feed-in limit block" if has_feed_in_original else ""))
+                + (" plus exact feed-in limit block" if has_feed_in_original else "")
+                + (" plus exact Unbalanced Support scope"
+                   if has_unbalanced_original else ""))
         schedule_scope = next(scope for scope in scopes
                               if scope.register_address == PASSIVE_SCHEDULE_REGISTER_ADDRESS)
         if has_extended_original:
@@ -1167,13 +1177,27 @@ def load_physical_command_authorization(
                     for field in FEED_IN_LIMIT_FIELDS):
                 raise PhysicalCommandError(
                     "Restoration feed-in limit scope must match exact captured original")
+        if has_unbalanced_original:
+            unbalanced_scope = next(
+                scope for scope in scopes
+                if scope.register_address == COMMAND_REGISTER_ADDRESS)
+            if unbalanced_scope.kind != "unbalanced_support" or \
+                    unbalanced_scope.allowed_values != tuple(
+                        sorted(COMMAND_ALLOWED_VALUES)):
+                raise PhysicalCommandError(
+                    "Restoration Unbalanced Support scope is invalid")
         expected_commands = (RESTORATION_MAX_COMMANDS +
                              (1 if has_remote_original else 0) +
-                             (1 if has_feed_in_original else 0))
-        if data["max_commands"] != expected_commands:
+                             (1 if has_feed_in_original else 0) +
+                             (1 if has_unbalanced_original else 0))
+        # One additional command is permitted when an explicit temporary
+        # Passive transition is required before restoring a non-original
+        # schedule while the session already returned to Self-use.
+        if data["max_commands"] not in (expected_commands, expected_commands + 1):
             raise PhysicalCommandError(
                 "Restoration authorization permits at most "
-                f"{expected_commands} physical writes")
+                f"{expected_commands} physical writes"
+                " (plus one temporary Passive prerequisite when required)")
     elif any(key in data for key in ("recovery_session_id", "recovery_snapshot_sha256",
                                       "recovery_original")):
         raise PhysicalCommandError("Experiment authorization must not carry restoration binding")
@@ -1853,6 +1877,7 @@ def evaluate_operating_mode_preflight(
     gateway_channel: str | None = None,
     original_value: Any, proposed_value: Any, changes: Mapping[str, Any],
     current_value: Any = None,
+    current_verified_at: str | None = None,
     action: str = "apply", now: datetime | None = None,
 ) -> dict[str, Any]:
     """Command-specific safety/evidence preflight for exact ``0x1110/1`` FC16 {0,3}.
@@ -1951,6 +1976,14 @@ def evaluate_operating_mode_preflight(
     persisted_mode_record = (config.get("energy_storage_mode") or
                              config.get("energy_management_mode"))
     persisted_mode = _record_int(persisted_mode_record)
+    persisted_mode_observed_at = (
+        persisted_mode_record.get("observed_at")
+        if isinstance(persisted_mode_record, Mapping) else None)
+    persisted_mode_at = parse_timestamp(persisted_mode_observed_at)
+    verified_at = parse_timestamp(current_verified_at)
+    stale_persisted_mode = bool(
+        verified_at is not None and persisted_mode_at is not None and
+        persisted_mode_at <= verified_at)
     if action == "restore":
         if persisted_mode not in (last_verified, proposed_value):
             block("unexpected_physical_operating_mode_difference",
@@ -1961,10 +1994,20 @@ def evaluate_operating_mode_preflight(
                   restoration_target=proposed_value,
                   snapshot_original=original_value)
     elif persisted_mode != last_verified:
-        block("persisted_operating_mode_mismatch",
-              "Current physical 0x1110 readback does not match last verified applied mode",
-              persisted=persisted_mode, last_verified_applied=last_verified,
-              snapshot_original=original_value)
+        if stale_persisted_mode and persisted_mode in OPERATING_MODE_ALLOWED_VALUES:
+            warn("persisted_operating_mode_evidence_stale",
+                 "Persisted 0x1110 readback predates the last verified physical "
+                 "command; fresh pre-write gateway readback will verify the live "
+                 "mode against the session's last verified state",
+                 persisted=persisted_mode, last_verified_applied=last_verified,
+                 snapshot_original=original_value,
+                 persisted_observed_at=persisted_mode_observed_at,
+                 current_verified_at=current_verified_at)
+        else:
+            block("persisted_operating_mode_mismatch",
+                  "Current physical 0x1110 readback does not match last verified applied mode",
+                  persisted=persisted_mode, last_verified_applied=last_verified,
+                  snapshot_original=original_value)
 
     # Persisted stored Passive scheduling parameters: never assume zeros neutral.
     schedule_keys = {
@@ -2112,14 +2155,31 @@ def evaluate_operating_mode_preflight(
               f"Inverter operating state {state_value!r} is not documented on-grid code 2")
     mode = frame.measurements.get("energy_management_mode")
     mode_value = mode.value if mode and mode.usable else None
+    mode_observed_at = mode.observed_at if mode else None
+    mode_observed_at_ts = parse_timestamp(mode_observed_at)
+    stale_frame_mode = bool(
+        verified_at is not None and mode_observed_at_ts is not None and
+        mode_observed_at_ts <= verified_at)
     if mode_value not in OPERATING_MODE_ALLOWED_VALUES:
         block("operating_mode_outside_command_scope",
               f"Energy storage mode {mode_value!r} is outside documented self-use/Passive scope")
     elif action == "apply" and mode_value != last_verified:
-        block("current_operating_mode_mismatch",
-              f"Fresh frame mode {mode_value!r} does not match last verified applied "
-              f"mode {last_verified!r}", observed=mode_value,
-              expected=last_verified, snapshot_original=original_value)
+        if stale_frame_mode:
+            warn("operating_mode_frame_evidence_stale",
+                 "Persisted measurement frame mode predates the last verified "
+                 "physical command; fresh pre-write gateway readback will verify "
+                 "the live mode against the session's last verified state",
+                 observed=mode_value, expected=last_verified,
+                 observed_at=mode_observed_at,
+                 current_verified_at=current_verified_at,
+                 snapshot_original=original_value)
+        else:
+            block("current_operating_mode_mismatch",
+                  f"Fresh frame mode {mode_value!r} does not match last verified applied "
+                  f"mode {last_verified!r}", observed=mode_value,
+                  expected=last_verified, snapshot_original=original_value,
+                  observed_at=mode_observed_at,
+                  current_verified_at=current_verified_at)
     elif action == "restore" and mode_value not in (last_verified, proposed_value):
         block("unexpected_physical_operating_mode_difference",
               "Fresh frame mode differs from last verified applied mode and "
@@ -2308,6 +2368,7 @@ def evaluate_passive_schedule_preflight(
     changes: Mapping[str, Any], action: str = "apply",
     current_mode: int | None = None,
     original_value: Mapping[str, Any] | None = None,
+    current_verified_at: str | None = None,
     now: datetime | None = None,
     extended: bool = False,
 ) -> dict[str, Any]:
@@ -2470,19 +2531,45 @@ def evaluate_passive_schedule_preflight(
     if current_schedule is not None and all(
             persisted.get(field) is not None for field in schedule_fields):
         if persisted != current_schedule:
+            persisted_times = []
+            for observation in persisted_observed.values():
+                parsed = parse_timestamp(observation.get("observed_at"))
+                if parsed is not None:
+                    persisted_times.append(parsed)
+            verified_at = parse_timestamp(current_verified_at)
+            persisted_at = max(persisted_times) if persisted_times else None
+            stale_persisted = bool(
+                verified_at is not None and persisted_at is not None and
+                persisted_at <= verified_at)
             if action == "restore" and proposed_schedule is not None and \
                     persisted == proposed_schedule:
                 warn("passive_schedule_already_at_restoration_target",
                      "Persisted 0x1187/6 readback already equals the restoration "
                      "target; gateway pre-readback will confirm ALREADY_ORIGINAL_NO_WRITE",
                      persisted=persisted, current=current_schedule)
+            elif stale_persisted:
+                # Persisted diagnostics may lag behind a readback-verified
+                # physical command. This is stale evidence, not proof of an
+                # external device change; the mandatory fresh gateway FC03
+                # pre-write readback still verifies the live block against the
+                # session's last verified state before any write.
+                warn("persisted_passive_schedule_evidence_stale",
+                     "Persisted 0x1187/6 readback predates the last verified "
+                     "physical command; fresh pre-write gateway readback will "
+                     "verify the live configuration",
+                     persisted=persisted, current=current_schedule,
+                     restoration_target=proposed_schedule,
+                     persisted_observed=persisted_observed,
+                     current_verified_at=current_verified_at)
             else:
                 block("persisted_passive_schedule_mismatch",
                       "Persisted 0x1187/6 readback does not match current verified "
                       "schedule block", persisted=persisted,
                       current=current_schedule,
                       last_verified_applied=current_schedule,
-                      restoration_target=proposed_schedule)
+                      restoration_target=proposed_schedule,
+                      persisted_observed=persisted_observed,
+                      current_verified_at=current_verified_at)
 
     # Watchdog/fallback semantics: for this reviewed scheduling experiment the
     # stored watchdog remains disabled at exact 0/0 and is not written.

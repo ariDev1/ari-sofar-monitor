@@ -20,6 +20,10 @@ from ari_sofar.gateway.security import TokenFileError, load_owner_only_token
 from ari_sofar.transport.channel import is_loopback_host
 
 _STATUS_CACHE_TTL_S = 5.0
+# Transient unreachable/HTTP/auth probe results are cached only briefly so a
+# gateway reconnect or restored tunnel is observed promptly without probing on
+# every request. Successful status payloads keep the bounded 5 s cache.
+_STATUS_FAILURE_CACHE_TTL_S = 1.0
 _STATUS_CACHE_MAX_ENTRIES = 32
 _STATUS_MAX_RESPONSE_BYTES = 262144
 _cache_lock = threading.Lock()
@@ -84,8 +88,11 @@ def probe_gateway_status(device, *, timeout_s: float | None = None) -> dict[str,
     now = time.monotonic()
     with _cache_lock:
         cached = _status_cache.get(cache_key)
-        if cached is not None and now - cached[0] < _STATUS_CACHE_TTL_S:
-            return dict(cached[1])
+        if cached is not None:
+            cached_ok = (cached[1].get("probe_status") == "ok")
+            ttl = _STATUS_CACHE_TTL_S if cached_ok else _STATUS_FAILURE_CACHE_TTL_S
+            if now - cached[0] < ttl:
+                return dict(cached[1])
     connection = None
     try:
         if use_tls:
@@ -146,6 +153,12 @@ def probe_gateway_status(device, *, timeout_s: float | None = None) -> dict[str,
             _status_cache.pop(oldest, None)
         _status_cache[cache_key] = (time.monotonic(), dict(envelope))
     return envelope
+
+
+def clear_gateway_status_cache() -> None:
+    """Drop cached status probe results (e.g. explicit reconnect verification)."""
+    with _cache_lock:
+        _status_cache.clear()
 
 
 default_gateway_command_capability_probe = probe_gateway_status

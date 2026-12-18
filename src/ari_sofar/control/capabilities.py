@@ -46,6 +46,13 @@ class FirmwareProfile:
     firmware_write_verified: bool
     passive_schedule_width: int = 6
     extended_passive_width: int = 10
+    # Explicit per-profile physical commissioning and restoration evidence.
+    # Configuration alone never promotes a function into these tuples; they
+    # are populated only after supervised readback/physical restoration.
+    physically_verified_commands: tuple[str, ...] = ()
+    restored_verified_commands: tuple[str, ...] = ()
+    physically_verified_functions: tuple[str, ...] = ()
+    restored_verified_functions: tuple[str, ...] = ()
     note: str = ""
 
 
@@ -65,8 +72,26 @@ ARI_FIRMWARE_PROFILE = FirmwareProfile(
     firmware_write_verified=True,
     passive_schedule_width=6,
     extended_passive_width=10,
+    physically_verified_commands=(
+        "operating_mode", "passive_schedule", "remote_power_block",
+    ),
+    restored_verified_commands=(
+        "operating_mode", "passive_schedule", "remote_power_block",
+    ),
+    physically_verified_functions=(
+        "self_use_mode", "passive_mode", "gdes", "blo", "bup",
+        "reactive_power_target",
+    ),
+    restored_verified_functions=(
+        "self_use_mode", "passive_mode", "gdes", "blo", "bup",
+        "reactive_power_target",
+    ),
     note=("Existing reviewed ARI remote-RTU commissioning profile; firmware and "
-          "protocol matched explicitly, not inherited by other installations."),
+          "protocol matched explicitly, not inherited by other installations. "
+          "Physical command verification covers operating mode, six-word Passive "
+          "schedule, and reactive Q inside the five-word remote power block; "
+          "power factor/active limits, feed-in limitation, extended Passive and "
+          "Unbalanced Support remain uncommissioned."),
 )
 
 # Labor's read-verified firmware/protocol.  Readbacks and masks establish
@@ -373,6 +398,12 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             elif extended_available is True and explicit is not None:
                 commissioned = bool(control_enabled and registered and
                                     definition.id in explicit)
+        physical_command_verified = bool(
+            commissioned and
+            definition.id in profile.physically_verified_commands)
+        restoration_verified = bool(
+            commissioned and physical_command_verified and
+            definition.id in profile.restored_verified_commands)
         gateway_info = ((gateway_commands or {}).get(definition.id)
                         if isinstance(gateway_commands, Mapping) else None)
         if isinstance(gateway_info, Mapping):
@@ -458,6 +489,11 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "commissioned": commissioned,
             "physical_commissioning_completed": bool(commissioned),
             "physical_commissioning_status": status,
+            "physical_command_verified": physical_command_verified,
+            "restoration_verified": restoration_verified,
+            "restoration_verification_status": (
+                "verified_exact_original_readback" if restoration_verified
+                else "not_physically_verified"),
             "active_authorization_available": bool(definition.id in authorized_kinds),
             "available": status == "physically_commissioned",
             "status": status,
@@ -493,10 +529,18 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
         function_commissioned = command["commissioned"]
         function_status = command["status"]
         function_reasons = list(command["reasons"])
+        function_physical_verified = bool(
+            command["commissioned"] and
+            item["id"] in profile.physically_verified_functions)
+        function_restoration_verified = bool(
+            function_physical_verified and
+            item["id"] in profile.restored_verified_functions)
         if item["id"] in (
                 "power_factor_target", "active_output_limit",
                 "active_input_limit"):
             function_commissioned = False
+            function_physical_verified = False
+            function_restoration_verified = False
             if command["status"] == "physically_commissioned":
                 function_status = "implemented_not_physically_commissioned"
                 function_reasons = ["function_not_physically_commissioned"]
@@ -514,6 +558,11 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "gateway_rule": command["gateway_rule"],
             "physical_commissioning_completed": bool(function_commissioned),
             "physical_commissioning_status": function_status,
+            "physical_command_verified": function_physical_verified,
+            "restoration_verified": function_restoration_verified,
+            "restoration_verification_status": (
+                "verified_exact_original_readback" if function_restoration_verified
+                else "not_physically_verified"),
             "active_authorization_available": command["active_authorization_available"],
             "commissioned": function_commissioned,
             "available": bool(command["available"] and function_commissioned),
@@ -548,6 +597,8 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
                 item["operating_mode_applicability_verified"],
             "physical_commissioning_completed":
                 item["physical_commissioning_completed"],
+            "physical_command_verified": item["physical_command_verified"],
+            "restoration_verified": item["restoration_verified"],
             "active_authorization_available": item["active_authorization_available"],
             "reasons": item["operating_mode_reasons"],
         }
@@ -570,6 +621,8 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
                 item["operating_mode_applicability_verified"],
             "physical_commissioning_completed":
                 item["physical_commissioning_completed"],
+            "physical_command_verified": item["physical_command_verified"],
+            "restoration_verified": item["restoration_verified"],
             "active_authorization_available": item["active_authorization_available"],
             "reasons": item["operating_mode_reasons"],
         }
@@ -614,6 +667,14 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
                                                else list(explicit)),
             "passive_schedule_width": profile.passive_schedule_width,
             "extended_passive_width": profile.extended_passive_width,
+            "physically_verified_commands": list(
+                profile.physically_verified_commands),
+            "restored_verified_commands": list(
+                profile.restored_verified_commands),
+            "physically_verified_functions": list(
+                profile.physically_verified_functions),
+            "restored_verified_functions": list(
+                profile.restored_verified_functions),
             "note": profile.note,
         },
         "transport": transport,

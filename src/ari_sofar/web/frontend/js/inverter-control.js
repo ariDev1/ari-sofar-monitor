@@ -1991,9 +1991,13 @@ function renderStatus(payload, manual, session) {
   const restorationDiff = restoration.differences || {};
   const diffKeys = Object.keys(restorationDiff);
   const diffLabels = diffKeys.map(restorationFieldLabel);
+  const uncertainWrites = restoration.uncertain_writes || [];
   let restorationText;
   let restorationActionable = false;
-  if (restoration.required) {
+  if (uncertainWrites.length) {
+    restorationText = "Uncertain physical write — Restore & finish reconciles by fresh readback before restoring";
+    restorationActionable = true;
+  } else if (restoration.required) {
     if (manual.restoration_renewal_available) {
       restorationText = `Original configuration differs (${diffLabels.join(", ")}) — restoration authorization required`;
       restorationActionable = true;
@@ -2805,7 +2809,7 @@ function renderAdvanced(payload, manual, session) {
       reviewLines.push("Review: not yet requested for this session.");
     }
     if (session.last_apply) {
-      reviewLines.push("", `Last apply: ${session.last_apply.status} · error_category=${session.last_apply.error_category || "—"} · executed=${session.last_apply.executed} · physical_transmission=${session.last_apply.physical_transmission}`);
+      reviewLines.push("", `Last apply: ${session.last_apply.status} · error_category=${session.last_apply.error_category || "—"} · result_classification=${session.last_apply.result_classification || "—"} · executed=${session.last_apply.executed} · physical_transmission=${session.last_apply.physical_transmission}`);
       reviewLines.push(`Message: ${session.last_apply.message || ""}`);
       if (session.last_apply.readback_error_category)
         reviewLines.push(`Readback error category: ${session.last_apply.readback_error_category}`);
@@ -2814,14 +2818,23 @@ function renderAdvanced(payload, manual, session) {
       if (session.last_apply.pre_write_readback)
         reviewLines.push(`Pre-write readback: ${JSON.stringify(session.last_apply.pre_write_readback)}`);
       if (session.last_apply.readback) reviewLines.push(`Readback: ${JSON.stringify(session.last_apply.readback)}`);
+      if (session.last_apply.verification_record)
+        reviewLines.push(`Verification record: ${JSON.stringify(session.last_apply.verification_record)}`);
     }
     if (session.last_restore) {
-      reviewLines.push("", `Last restore: ${session.last_restore.status} · executed=${session.last_restore.executed} · physical_transmission=${session.last_restore.physical_transmission}`);
+      reviewLines.push("", `Last restore: ${session.last_restore.status} · error_category=${session.last_restore.error_category || "—"} · result_classification=${session.last_restore.result_classification || "—"} · executed=${session.last_restore.executed} · physical_transmission=${session.last_restore.physical_transmission}`);
       if (session.last_restore.message) reviewLines.push(`Message: ${session.last_restore.message}`);
       if (session.last_restore.readback) reviewLines.push(`Readback: ${JSON.stringify(session.last_restore.readback)}`);
+      if (session.last_restore.uncertain_write_reconciliation)
+        reviewLines.push(`Uncertain-write reconciliation: ${JSON.stringify(session.last_restore.uncertain_write_reconciliation)}`);
+      if (session.last_restore.verification_record)
+        reviewLines.push(`Verification record: ${JSON.stringify(session.last_restore.verification_record)}`);
       if (session.last_restore.restoration_steps?.length) {
-        reviewLines.push(`Restoration steps: ${JSON.stringify(session.last_restore.restoration_steps.map(step => ({kind: step.kind, status: step.status, readback: step.readback})))}`);
+        reviewLines.push(`Restoration steps: ${JSON.stringify(session.last_restore.restoration_steps.map(step => ({kind: step.kind, status: step.status, result_classification: step.result_classification, readback: step.readback})))}`);
       }
+    }
+    if (session.uncertain_physical_writes?.length) {
+      reviewLines.push("", `Uncertain physical writes: ${JSON.stringify(session.uncertain_physical_writes)}`);
     }
     if (session.restoration_plan_preview) reviewLines.push("", `Restoration plan: ${JSON.stringify(session.restoration_plan_preview)}`);
   } else {
