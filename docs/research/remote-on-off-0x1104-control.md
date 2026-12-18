@@ -1,13 +1,13 @@
 # Remote on/off control `0x1104/1` — software implementation, evidence and blockers
 
-Status: 2026-12-18, branch `research/external-energy-management`. This
-increment implements the reviewed single-word remote on/off control path in
-software and prepares its exact gateway rule, but **no physical Modbus write,
-gateway configuration deployment, production restart, authorization-file
-creation or Labor change was performed**. The deployed gateway does not yet
-advertise an `0x1104/1` command rule, so the new path fails closed and remains
-inside the collapsed Commissioning section. Supervised physical commissioning
-is separate, explicitly authorized work.
+Status: 2026-12-18, branch `research/external-energy-management`. The reviewed
+single-word remote on/off control path is implemented, and the reviewed
+read-only acquisition interval plus exact FC16 `0x1104/1 {0,1}` gateway rule
+and matching gateway source patch are deployed and verified. **No physical
+Modbus write, authorization-file creation, active session or Labor change is
+present.** The control remains uncommissioned inside the collapsed
+Commissioning section and still requires explicit `remote_on_off` opt-in
+authorization and supervised physical commissioning.
 
 ## 1. Manufacturer and local evidence
 
@@ -15,7 +15,7 @@ is separate, explicitly authorized work.
 |---|---|
 | Address / type | `0x1104`, single U16 holding register, `Remote_On_Off_Control` (V1.22 row 610; 2021-10-14 PDF row 1104) |
 | Enum | `0 = power off`, `1 = power on`; documented in 2021 PDF and V1.22 workbook and listed in newer remote-control tables |
-| Local readback | Physically read `[1]` (`power on`) on both ARI (`V120005`/`01.36`) and Labor (`V112351`/`01.08`) during the 2026-12-16 read-only research run. On 2026-12-18 the reviewed read-only candidate10 `remote_on_off` plan and the exact `0x1104/1` gateway read interval were deployed; fresh ARI persisted acquisition at `18:16:51Z` read raw `[1]` (`power_on`), with capability mask `0x000FFFFFFFFF0FFF` supporting offset 4. Labor remains candidate8/read-only and did not acquire `0x1104` in this increment. Fresh preflight acquisition and immediate pre-write readback remain mandatory before any command. |
+| Local readback | Physically read `[1]` (`power on`) on both ARI (`V120005`/`01.36`) and Labor (`V112351`/`01.08`) during the 2026-12-16 read-only research run. On 2026-12-18 the reviewed read-only candidate10 `remote_on_off` plan and the exact `0x1104/1` gateway read interval were deployed; fresh ARI persisted acquisition read raw `[1]` (`power_on`) at `18:16:51Z` and again post-write-rule at `18:23:28Z`, with capability mask `0x000FFFFFFFFF0FFF` supporting offset 4. Labor remains candidate8/read-only and did not acquire `0x1104` in this increment. Fresh preflight acquisition and immediate pre-write readback remain mandatory before any command. |
 | Capability mask | `remote1_mask` `0x1100–0x1103` = `0x000FFFFFFFFF0FFF` on both devices; offset 4 (`0x1104`) is declared supported |
 | Write note conflict | V1.22 row 610 prints write address `0x10A5`; this is inconsistent with the readable/documented `0x1104` and is treated as an apparent documentation typo, not an alternate write target. No `0x10A5` access is implemented. |
 | Unverified items | V120005/01.36 FC16 single-word acceptance, exact grouping expectations, interaction/priority with Passive scheduling, feed-in limitation, real-time `0x1105/5` regulation, BMS limits and recovery after power-off are unverified locally |
@@ -75,19 +75,24 @@ control architecture rather than a parallel interface:
   (`command/recovery.py`) supports exact `0x1104` restoration bound to the
   captured session and authorization without requiring unrelated unchanged
   schedule/mode preflights while recovering from a remote stop.
-* **Gateway rule code (prepared only)**: `gateway/config.py` accepts exact
+* **Gateway rule deployed**: `gateway/config.py` accepts exact
   `(0x1104, 1, 16)` with `allowed_values = [0, 1]`, rejects other widths or
-  values and advertises the rule to capability negotiation. **The deployed
-  production gateway was not reconfigured or redeployed**; it still advertises
-  its existing 5 rules without `0x1104/1`. The monitor therefore reports
-  `gateway_capability_available = false`, `rule_missing` and withholds
-  authorization opt-in on production.
+  values and advertises the rule to capability negotiation. On
+  2026-12-18T18:22:24Z the exact rule and matching source patch were deployed
+  on Omarchy with backups, checksums, staged validation and rollback script in
+  `~/.config/ari-sofar-gateway/remote-on-off-write-deploy-20261218T182224Z/`.
+  Authenticated `/v1/status` verified exactly 6 command rules (all five prior
+  rules preserved plus exact `0x1104/1 {0,1}`), 35 read intervals, unchanged
+  serial/auth/channel ownership and no quarantine. The monitor reports
+  `gateway_capability_available = true`, `gateway_capability_status =
+  verified_supported`, and explicit `remote_on_off` opt-in
+  `available = true`/`offered = true`.
 * **UI**: a compact **Remote on/off (0x1104/1)** block lives inside the
   collapsed **Commissioning** section, never in normal AC regulation. It shows
-  power on/off state, gateway/physical-commissioning status, a disabled
-  diagnostic/apply path when gateway support is unavailable, and the
-  “not electrical isolation” warning. Authorization opt-in appears only when
-  the backend reports exact gateway support.
+  fresh power state, gateway/physical-commissioning status and the “not
+  electrical isolation” warning. Authorization opt-in is offered because the
+  backend reports exact gateway support; the control remains uncommissioned
+  until supervised physical verification.
 
 ## 3. Synthetic verification
 
@@ -109,15 +114,18 @@ for fresh read-only acquisition results, the stopped-state restoration review,
 the prepared gateway source/config diff with backup/rollback procedure, and the
 concise supervised operator procedure.
 
-1. **Deploy an exact gateway rule separately**: the production Omarchy gateway
-   currently has no `0x1104/1` command rule. A future separately authorized
-   gateway configuration change must add exactly
-   `register_address = 0x1104`, `width = 1`, `function_code = 16`,
-   `allowed_values = [0, 1]` and be verified read-only before the viewer offers
-   authorization opt-in. Do not add broad permissions or a generic write route.
-2. **Fresh physical readback `[1]` (power on)** is now persisted for ARI
-   through the deployed candidate10 `remote_on_off` plan and exact read-only
-   `0x1104/1` gateway interval (latest verified `2026-12-18T18:16:51Z`).
+1. **Gateway write rule deployed and verified read-only**: production Omarchy
+   gateway was read-only verified after deployment with exactly 6 command
+   rules including exact `register_address = 0x1104`, `width = 1`,
+   `function_code = 16`, `allowed_values = [0, 1]`, 35 read intervals, all
+   prior rules/serial/auth/ownership preserved, no quarantine. Backups,
+   diffs, checksums and `rollback.sh` are in
+   `~/.config/ari-sofar-gateway/remote-on-off-write-deploy-20261218T182224Z/`.
+   The control remains uncommissioned; do not add broad permissions or a
+   generic write route.
+2. **Fresh physical readback `[1]` (power on)** is persisted for ARI through
+   the deployed candidate10 `remote_on_off` plan and exact read-only
+   `0x1104/1` gateway interval (latest verified `2026-12-18T18:23:28Z`).
    Confirm freshness and no external change immediately before any supervised
    command; without a fresh original readback the proposal/restoration path
    correctly refuses to invent one.
@@ -139,7 +147,7 @@ concise supervised operator procedure.
 
 | Mechanism | Current evidence / software state | Remaining blocker |
 |---|---|---|
-| Remote on/off `0x1104/1` | **Implemented/gated, uncommissioned**; read-only gateway interval and candidate10 acquisition deployed (fresh ARI `[1]`); gateway write rule code/patch prepared, not deployed | Separate owner-approved gateway write-rule deployment, fresh pre-write readback, write acceptance/recovery and supervised commissioning |
+| Remote on/off `0x1104/1` | **Implemented/gated, uncommissioned**; read-only gateway interval, candidate10 acquisition and exact `0x1104/1 {0,1}` gateway write rule/patch deployed and verified (fresh ARI `[1]`, capability `verified_supported`, opt-in available) | Fresh pre-write readback, supervised write acceptance/recovery and physical commissioning |
 | Extended Passive `0x1187/10` (`0x118D`/`0x118F`) | Implemented behind explicit scope/recovery; withheld | `0x118D`/`0x118F` sign/scope conflict and ten-word FC16 grouping/order unverified; gateway rule not deployed |
 | Unbalanced Support `0x1038/1` | Legacy explicit scope retained; not commissioned | Single ARI FC16 write rejected exception `0x04`; cause unresolved; no retry without new evidence |
 | Regulation dynamics `0x110A`/`0x110B` | Read-only research/display | `0x110A` units/range conflict (`%` vs Pn/min), missing current persisted rows, grouping/interaction and protection-vs-transition effects unresolved |

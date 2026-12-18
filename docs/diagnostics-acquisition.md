@@ -176,9 +176,11 @@ This is read-only acquisition only; the catalogue `RW` documentation label is
 never write authorization. The gateway must authorize the exact `0x1104/1`
 FC03 read interval separately; a rejected read remains a transport error, not
 an inverter communication failure. On 2026-12-18 the exact interval was added
-to the gateway read allowlist (read intervals `34 → 35`, five command rules
-preserved) and production ARI candidate10 acquisition verified fresh raw `[1]`
-(`power_on`) at `18:16:51Z`; Labor remains candidate8/read-only.
+to the gateway read allowlist (read intervals `34 → 35`; later the exact
+`0x1104/1 {0,1}` write rule was separately deployed, making six command rules
+with the prior five preserved) and production ARI candidate10 acquisition
+verified fresh raw `[1]` (`power_on`) at `18:16:51Z` and post-write-rule at
+`18:23:28Z`; Labor remains candidate8/read-only.
 
 Auxiliary/block errors distinguish `modbus_exception`, `communication_error`
 and transport/configuration rejections (`transport_error`, for example a

@@ -274,14 +274,19 @@ block) and is never presented as electrical isolation or independent shutdown.
   applicability is verified; Passive/other modes fail closed; physical
   commissioning remains false.
 * `gateway/config.py` and capability matching know the exact `0x1104/1` rule
-  shape. On 2026-12-18 only the reviewed read-only `0x1104/1` FC03 interval was
-  deployed (gateway read intervals `34 → 35`, five command rules preserved) and
-  production monitor candidate10 acquisition was deployed; fresh ARI readback
-  `[1]` (power on) was verified at `18:16:51Z` with `remote1_mask
-  0x000FFFFFFFFF0FFF` supporting offset 4. The **gateway write rule remains
-  undeployed** (prepared/staged-validated config and source patch retained with
-  backup/rollback evidence; explicit owner approval required), so production
-  still reports gateway write support unavailable and refuses opt-in.
+  shape. On 2026-12-18 the reviewed read-only `0x1104/1` FC03 interval was
+  deployed (gateway read intervals `34 → 35`) and production monitor
+  candidate10 acquisition was deployed, followed by the exact
+  `0x1104/1 {0,1}` FC16 write rule and matching gateway source patch at
+  `18:22:24Z` (exactly 6 command rules preserving all five prior rules, 35
+  read intervals, unchanged serial/auth/channel ownership, no quarantine).
+  Fresh post-deployment ARI readback `[1]` (power on) was verified at
+  `18:23:28Z` with `remote1_mask 0x000FFFFFFFFF0FFF` supporting offset 4.
+  Production capability reports `gateway_capability_available=true`,
+  `verified_supported`; explicit `remote_on_off` opt-in is
+  `available=true`/`offered=true` and included in `request_fields`. Backups,
+  diffs, checksums, staged validation and `rollback.sh` are retained in the
+  owner-only `remote-on-off-write-deploy-20261218T182224Z` directory.
 * Preflight requires exact scope, only the `remote_on_off` change, remote1 mask
   support, persisted/fresh `0x1104` readback, fresh electrical/fault/BMS
   evidence, on-grid state 2 and verified Self-use mode for apply. Restoring

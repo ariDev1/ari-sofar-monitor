@@ -247,12 +247,12 @@ per-function physical commissioning:
    `0x1132/2`) remains outstanding.
 3. Remote on/off `0x1104/1` is implemented/gated but uncommissioned. At the
    time of the feed-in inventory no `0x1104/1` read interval or rule existed.
-   A later 2026-12-18 read-only increment deployed the exact FC03 interval and
-   candidate10 acquisition (fresh ARI `[1]` verified at `18:16:51Z`); the
-   gateway still has no `0x1104/1` write rule. A separate owner approval is
-   required to deploy that exact write rule, and then for one supervised
-   `[1] -> [0]` apply → observation → exact `[1]` restoration sequence. No
-   `0x1104` write permission was deployed in the feed-in increment.
+   A later 2026-12-18 increment deployed the exact FC03 interval, candidate10
+   acquisition and (with explicit owner approval) the exact `0x1104/1 {0,1}`
+   FC16 write rule plus matching source patch (6 command rules, 35 read
+   intervals; fresh ARI `[1]` verified `18:23:28Z`); physical commissioning and
+   exact `[1]` restoration remain supervised work, with no physical write
+   performed in the feed-in increment.
 3. Manufacturer/V120005 confirmation for any remaining mode-to-label map,
    `0x1024` signedness/range beyond the reviewed non-negative range,
    `0x118D`/`0x118F` sign/scope and ten-word FC16 grouping, timeout action-1/

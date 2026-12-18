@@ -1,10 +1,11 @@
-# Remote on/off `0x1104/1` — commissioning readiness, restoration review and gateway deployment plan
+# Remote on/off `0x1104/1` — commissioning readiness, restoration review and gateway deployment
 
-Status: 2026-12-18, branch `research/external-energy-management`. This is a
-**preparation and read-only evidence** increment. No physical Modbus write was
-performed. The reviewed gateway **write** rule for `0x1104/1` is prepared but
-**not deployed and requires Rene's explicit approval before deployment**.
-Labor remains read-only/autonomous and no viewer layout changes were made.
+Status: 2026-12-18, branch `research/external-energy-management`. The reviewed
+read-only interval and exact FC16 write rule for `0x1104/1` are deployed with
+the matching gateway source patch, verified read-only. **No physical Modbus
+write was performed.** The control remains gated behind explicit
+`remote_on_off` authorization and is not yet physically commissioned. Labor
+remains read-only/autonomous and no viewer layout changes were made.
 
 ## 1. Fresh read-only acquisition (`0x1104/1`)
 
@@ -51,16 +52,20 @@ Fresh ARI (`inverter_home`) evidence acquired through the production worker:
 * **Fresh `0x1104/1` value:** candidate10 `remote_on_off` plan snapshot
   `66563a6b-6fe0-4012-b3d4-2e061edd8f3e` completed
   `2026-12-18T18:16:51.018787Z` (request `18:16:50.959289Z`, response
-  `18:16:51.012929Z`, FC03 latency `53.64 ms`): outcome `success`, raw words
-  `[1]`, decoded U16 value `1` (`power_on`, enum interpretation), unit `mode`,
-  `semantic_status=documented_unverified`. Earlier candidate10 cycles at
-  `18:16:29.983Z` and `18:16:39.988Z` also returned `[1]` successfully.
+  `18:16:51.012929Z`, FC03 latency `53.64 ms`), and post-write-rule-deployment
+  snapshot `aa5239bc-c59d-4a86-81fd-16960b94533f` completed
+  `2026-12-18T18:23:28.015314Z` (response `18:23:28.013820Z`, FC03 latency
+  `60.72 ms`): outcome `success`, raw words `[1]`, decoded U16 value `1`
+  (`power_on`, enum interpretation), unit `mode`,
+  `semantic_status=documented_unverified`.
 * **Control API:** `remote_on_off_control.actual = 1`,
-  `actual_raw_words = [1]`, `physical_readback_complete = true`;
-  gateway write capability remains `available = false` / `rule_missing`
-  (`deployed_gateway_command_rule_missing`) because the `0x1104` write rule is
-  intentionally not deployed. No active authorization or session exists; Labor
-  remains online/read-only with candidate8 and no `remote_on_off` plan.
+  `actual_raw_words = [1]`, `physical_readback_complete = true`,
+  `gateway_capability_available = true`,
+  `gateway_capability_status = verified_supported`. The authorization setup
+  exposes `remote_on_off.available = true`, `offered = true`,
+  `gateway_rule_verified = true`, and `remote_on_off` in `request_fields`.
+  No active authorization or session exists; Labor remains online/read-only
+  with candidate8 and no `remote_on_off` plan.
 * **Boundary:** no physical Modbus write was performed. This `[1]` is fresh
   read-only evidence; the operator procedure still requires fresh preflight
   acquisition and exact immediate pre-write readback before any command.
@@ -126,32 +131,24 @@ Modbus protocol definitions:
 * Software restoration is not an electrical isolation or an independent
   shutdown mechanism.
 
-## 3. Gateway deployment status (read-only applied; write permission NOT deployed)
+## 3. Gateway deployment status (read-only interval and exact write rule deployed)
 
 Before this increment the gateway had 5 command rules
 (`0x1038/1 {0,1}`, `0x1105/5`, `0x1110/1 {0,3}`, `0x1187/6`, `0x1023/2
-feed_in_limit`) and 34 read intervals. The read-only proposal (35 read
-intervals; still 5 command rules) was applied and verified on
-2026-12-18T18:14:38Z; backup, diff, checksum and validation evidence are in
-the owner-only `~/.config/ari-sofar-gateway/remote-on-off-read-20261218T180640Z/`
-directory on Omarchy. The full write-capable proposal, source patch, backup of
-the deployed source/config, diff and staged validation output are retained
-separately in the owner-only
-`~/.config/ari-sofar-gateway/remote-on-off-write-prep-20261218T181128Z/`
-directory; **that write-capable directory was not applied**, and no gateway
-write permission is deployed.
+feed_in_limit`) and 34 read intervals. The read-only interval was deployed on
+2026-12-18T18:14:38Z (35 read intervals, 5 rules), with evidence in
+`~/.config/ari-sofar-gateway/remote-on-off-read-20261218T180640Z/`.
 
-### Prepared full config change (NOT APPLIED)
-
-Preserve all five existing `[[command.rules]]` unchanged and append only:
+On 2026-12-18T18:22:24Z the exact reviewed FC16 rule and matching source patch
+were deployed from the owner-approved preparations. The deployment directory
+`~/.config/ari-sofar-gateway/remote-on-off-write-deploy-20261218T182224Z/`
+contains the current 35-interval/5-rule config backup, prior `config.py`
+backup, proposed config/source, diffs, checksums, staged validation output and
+`rollback.sh`. The earlier preparation directory
+`remote-on-off-write-prep-20261218T181128Z/` remains untouched as the review
+artifact. The applied gateway diff is only:
 
 ```toml
-# Remote on/off 0x1104/1 read-only acquisition interval (reviewed; FC03 only).
-[[channels.inverter_1.allowlist]]
-slave_id = 1
-address = 0x1104
-quantity = 1
-
 # Remote on/off 0x1104/1 reviewed power off=0 / power on=1 FC16 rule.
 [[command.rules]]
 register_address = 0x1104
@@ -160,45 +157,32 @@ function_code = 16
 allowed_values = [0, 1]
 ```
 
-Deployment also requires the exact reviewed gateway source update for
-`config.py`: add `(0x1104, 1, 16): (0, 1)` to `REVIEWED_COMMAND_RULES` and
-extend the validation error message. No other gateway source behavior changes.
-The production Omarchy source currently predates this rule and would reject
-it until that exact file is updated.
+and the source diff adds `(0x1104, 1, 16): (0, 1)` to
+`REVIEWED_COMMAND_RULES` plus the validation message update. Verified after
+restart:
 
-### Backup, validation and rollback procedure (for after explicit approval)
-
-Before deployment, on Omarchy:
-
-1. Create an owner-only timestamped directory under
-   `~/.config/ari-sofar-gateway/remote-on-off-write-<UTC>/`.
-2. Copy `gateway.toml` to `gateway.toml.before`; record `before.sha256`;
-   back up `src/ari_sofar/gateway/config.py` too.
-3. Write `gateway.toml.proposed` containing the current five rules plus exact
-   `0x1104/1` rule and the already-present 35 read intervals; diff and
-   validate with the **updated** gateway source:
-   `ari-sofar-gateway --config .../gateway.toml.proposed --check`.
-4. Apply atomically (owner-only temp file in same directory, `chmod 600`,
-   rename), restart `ari-sofar-gateway.service`, and verify authenticated
-   `GET /v1/status`: exactly 6 command rules including exact `0x1104/1
-   {0,1}`, five prior rules preserved, 35 allowlist intervals, serial
-   parameters/tokens unchanged, not quarantined, and monitor acquisition
-   resumed. Gateway status does not itself perform a register read/write.
-5. Rollback if validation/restart/status fails: restore
-   `gateway.toml.before` and the prior `config.py`, restart
-   `ari-sofar-gateway.service`, verify the original 5 rules/35 intervals and
-   monitor acquisition. Gateway rollback does not require any physical write.
+* Authenticated `/v1/status`: gateway reachable; **exactly 6 command rules** —
+  existing `0x1023/2`, `0x1038/1 {0,1}`, `0x1105/5`, `0x1110/1 {0,3}`,
+  `0x1187/6` all preserved plus exact `0x1104/1 {0,1}` (`register_address=4356`,
+  `width=1`, `function_code=16`, `allowed_values=[0,1]`).
+* **35 read intervals** unchanged, serial parameters identical, no quarantine,
+  no last failure. Monitor reports ARI gateway capability
+  `verified_supported`, explicit `remote_on_off` opt-in `available=true`,
+  `gateway_rule_verified=true`.
+* No physical Modbus write occurred. Rollback via the deploy directory's
+  `rollback.sh` restores the 35-interval/5-rule config and prior source, then
+  restarts the gateway; it does not require any physical write.
 
 ## 4. Concise supervised operator commissioning procedure (ARI only)
 
-**Preconditions / NO-GO resolution:** Rene explicitly approves and deploys the
-gateway write rule; fresh persisted and immediate pre-write `0x1104` readback
-is `[1]` (power on); ARI `inverter_home` `V120005`/`01.36`, channel
-`inverter_1`, slave `1`; verified Self-use `0x1110=0` and grid-connected state
-`2`; fresh electrical/fault/BMS/mask evidence; `remote1_mask` valid/supporting;
-**independent electrical shutdown/isolation ready** and the on-site operator
-has confirmed the local LCD recovery path. Never treat `0x1104=0` as
-electrical isolation.
+**Preconditions / NO-GO resolution:** The gateway write rule is deployed and
+verified read-only (`verified_supported`, explicit opt-in available); fresh
+persisted and immediate pre-write `0x1104` readback is `[1]` (power on); ARI
+`inverter_home` `V120005`/`01.36`, channel `inverter_1`, slave `1`; verified
+Self-use `0x1110=0` and grid-connected state `2`; fresh electrical/fault/BMS/
+mask evidence; `remote1_mask` valid/supporting; **independent electrical
+shutdown/isolation ready** and the on-site operator has confirmed the local
+LCD recovery path. Never treat `0x1104=0` as electrical isolation.
 
 1. **Authorize:** create a short-lived owner-only authorization with explicit
    `remote_on_off` opt-in and exact `0x1104/1 {0,1}` scope, bounded commands
@@ -230,22 +214,24 @@ power-on restore as specified above); BMS protection bits; post-write
 readback mismatch; unexpected electrical/protection/BMS behavior; loss of
 communication with no safe remote restore; operator stop. No automatic retry.
 
-## 5. Blockers before supervised physical commissioning
+## 5. Remaining blockers before supervised physical commissioning
 
-1. **Gateway write rule + matching gateway `config.py` not yet deployed** —
-   awaiting Rene's explicit approval. Production gateway currently has the
-   read-only `0x1104/1` interval (35 read intervals) and only the original five
-   write rules, so viewer authorization opt-in remains unavailable. The
-   prepared write-capable config is validated against the exact patched gateway
-   source only in a temporary staged copy.
-2. **Fresh physical readback evidence:** current candidate10 acquisition at
-   `2026-12-18T18:16:51Z` returned `[1]`. Fresh preflight acquisition and
+Gateway write-rule and read-only acquisition blockers are resolved: six exact
+rules and 35 read intervals are deployed and verified, capability is
+`verified_supported`, and explicit `remote_on_off` opt-in is available.
+
+1. **Fresh physical readback evidence:** current candidate10 acquisition at
+   `2026-12-18T18:23:28Z` returned `[1]`. Fresh preflight acquisition and
    immediate pre-write readback remain mandatory immediately before
    authorization/apply; any changed/ambiguous/stale value blocks.
-3. **Manufacturer documentation does not guarantee RS485/remote restart while
+2. **Manufacturer documentation does not guarantee RS485/remote restart while
    stopped**; local LCD recovery and independent electrical shutdown must be
    physically available; unknown remote-stop behavior remains a supervised
    commissioning risk, not an assumed capability.
-4. **V120005/01.36 FC16 acceptance and the V1.22 `0x10A5` write-address typo**
+3. **V120005/01.36 FC16 acceptance and the V1.22 `0x10A5` write-address typo**
    remain to be demonstrated by the supervised single write/readback; no
    automatic retry or broad write permission exists.
+4. **No physical commissioning yet:** the control remains uncommissioned with
+   `physical_readback_complete=true` but `physical_commissioning_completed=false`;
+   explicit short-lived owner authorization with `remote_on_off` opt-in is
+   still required for every session.
