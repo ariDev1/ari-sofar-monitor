@@ -1616,6 +1616,7 @@ class FakeSchedulePhysicalClient:
         self.registers = {
             0x1110: [mode_value],
             0x1023: [0, 0],
+            0x1104: [1],
             0x1187: list(schedule_words or [0] * 6),
             0x1105: list(remote_words or [0, 1000, 1000, 0, 100]),
         }
@@ -5570,7 +5571,7 @@ def test_feed_in_limit_scope_codec_and_gateway_validation(tmp_path):
             load_gateway_config(bad)
 
 
-def _gateway_status_rules(device=None, *, feed_in=True,
+def _gateway_status_rules(device=None, *, feed_in=True, remote_on_off=False,
                           mode_bounds=(0, 1), power_bounds=(0, 500)):
     rules = [
         {"register_address": 0x1038, "width": 1, "function_code": 16,
@@ -5599,6 +5600,10 @@ def _gateway_status_rules(device=None, *, feed_in=True,
             "field_bounds": {
                 "feed_in_limitation_mode": list(mode_bounds),
                 "feed_in_power_limit_w": list(power_bounds)}})
+    if remote_on_off:
+        rules.append({
+            "register_address": 0x1104, "width": 1, "function_code": 16,
+            "kind": "single_u16", "allowed_values": [0, 1]})
     return {
         "probe_status": "ok", "observed_at": "2026-12-18T00:00:00+00:00",
         "error": None,
@@ -5814,6 +5819,47 @@ class FakeFeedInLimitClient:
     def write_words(self, words, *, register_address=None, register_width=None,
                     nonce=None, request_id=None):
         assert (register_address, register_width) == (0x1023, 2)
+        words = list(words)
+        self.writes.append((register_address, words))
+        self.registers[register_address] = list(words)
+        return {
+            "request_status": "success", "operation": "write",
+            "request_id": request_id, "gateway_session_id": "fake",
+            "device_id": "inverter_home", "firmware": "V120005",
+            "protocol_version": "01.36", "channel": "inverter_1",
+            "slave_id": 1, "register_address": register_address,
+            "quantity": register_width, "function_code": 16,
+            "words": words, "write_acknowledged": True, "applied": True,
+            "physical_transmission": True, "serial_transmission": True,
+            "readback_address": register_address,
+            "readback_quantity": register_width,
+            "readback_raw_words": list(words),
+            "readback_match": True,
+            "outcome": "write_acknowledged_readback_verified",
+            "outcome_unknown": False,
+        }
+
+
+class FakeRemoteOnOffClient:
+    def __init__(self, value=1):
+        self.registers = {0x1104: [int(value)], 0x1110: [0]}
+        self.writes = []
+        self.readbacks = 0
+
+    def readback(self, *, register_address=None, register_width=None,
+                 request_id=None, **kwargs):
+        assert (register_address, register_width) == (0x1104, 1)
+        self.readbacks += 1
+        return {
+            "request_status": "success", "operation": "readback",
+            "register_address": register_address, "quantity": register_width,
+            "raw_words": list(self.registers[register_address]),
+            "physical_transmission": False,
+        }
+
+    def write_words(self, words, *, register_address=None, register_width=None,
+                    nonce=None, request_id=None):
+        assert (register_address, register_width) == (0x1104, 1)
         words = list(words)
         self.writes.append((register_address, words))
         self.registers[register_address] = list(words)
@@ -6078,3 +6124,482 @@ def test_feed_in_limit_authorization_opt_in_and_restore_only_renewal(tmp_path):
         finally:
             await client.close()
     asyncio.run(run())
+
+
+def test_remote_on_off_scope_codec_gateway_rule_and_capability(tmp_path):
+    from ari_sofar.command.unbalanced_support import (
+        PhysicalCommandError, parse_physical_command_scope,
+        validate_remote_on_off_value,
+    )
+    from ari_sofar.control.gateway_capability import (
+        gateway_status_command_capability,
+    )
+    scope_raw = {
+        "kind": "remote_on_off", "register_address": 0x1104,
+        "width": 1, "function_code": 16, "allowed_values": [0, 1]}
+    scope = parse_physical_command_scope(scope_raw)
+    assert scope.kind == "remote_on_off"
+    assert scope.range_key == (0x1104, 1)
+    assert scope.validate_words([0]) is True
+    assert scope.validate_words([1]) is True
+    assert scope.validate_words([2]) is False
+    assert scope.validate_words([1, 0]) is False
+    assert scope.parameter == "remote_on_off"
+    assert validate_remote_on_off_value(0) == (True, None)
+    assert validate_remote_on_off_value(1) == (True, None)
+    assert validate_remote_on_off_value(2)[0] is False
+    assert validate_remote_on_off_value(True)[0] is False
+    for bad in (
+            {k: v for k, v in scope_raw.items() if k != "allowed_values"},
+            {**scope_raw, "width": 2},
+            {**scope_raw, "register_address": 0x1105},
+            {**scope_raw, "kind": "operating_mode"},
+            {**scope_raw, "allowed_values": [0, 2]},
+            {**scope_raw, "allowed_values": [0, 1, 2]}):
+        with pytest.raises(PhysicalCommandError):
+            parse_physical_command_scope(bad)
+
+    rule = {
+        "register_address": 0x1104, "width": 1, "function_code": 16,
+        "allowed_values": [0, 1]}
+    config_path, _, _, _ = _gateway_config_files(tmp_path, rules=[rule])
+    config = load_gateway_config(config_path)
+    gateway_rule = config.command.rule_for(0x1104, 1)
+    assert gateway_rule is not None
+    assert gateway_rule.kind == "single_u16"
+    assert gateway_rule.allowed_values == (0, 1)
+    assert gateway_rule.validate_words([0]) is True
+    assert gateway_rule.validate_words([1]) is True
+    assert gateway_rule.validate_words([2]) is False
+    assert gateway_rule.to_public_dict()["allowed_values"] == [0, 1]
+    for bad_rule in (
+            {**rule, "width": 2},
+            {**rule, "register_address": 0x1105},
+            {**rule, "allowed_values": [0, 2]},
+            {**rule, "allowed_values": [1]},
+            {**rule, "allowed_values": [0, 1, 2]}):
+        bad_dir = tmp_path / uuid.uuid4().hex
+        bad_dir.mkdir()
+        bad, _, _, _ = _gateway_config_files(bad_dir, rules=[bad_rule])
+        with pytest.raises(GatewayConfigurationError):
+            load_gateway_config(bad)
+
+    present = _gateway_status_rules(None, feed_in=False, remote_on_off=True)
+    capability = gateway_status_command_capability(
+        present, "remote_on_off")
+    assert capability["available"] is True
+    assert capability["status"] == "verified_supported"
+    assert capability["gateway_rule"]["register_address"] == 0x1104
+    absent = _gateway_status_rules(None, feed_in=False, remote_on_off=False)
+    capability_missing = gateway_status_command_capability(
+        absent, "remote_on_off")
+    assert capability_missing["available"] is False
+    assert capability_missing["status"] == "rule_missing"
+    assert capability_missing["reason"] == "deployed_gateway_command_rule_missing"
+
+
+def test_remote_on_off_apply_exact_restore_and_audit_synthetic(tmp_path):
+    from ari_sofar.command.unbalanced_support import (
+        remote_on_off_value_from_config,
+    )
+    from ari_sofar.control.audit import ControlAuditStore
+    from ari_sofar.control.evidence import read_persisted_control_evidence
+
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="remote-on-off-auth",
+        allowed_commands=[{
+            "kind": "remote_on_off", "register_address": 0x1104,
+            "width": 1, "function_code": 16, "allowed_values": [0, 1]}])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 4
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.gateway_command_capability_probe = (
+        lambda device: _gateway_status_rules(
+            device, feed_in=True, remote_on_off=True))
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeRemoteOnOffClient(1)
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            control = state["remote_on_off_control"]
+            assert control["register_address"] == 0x1104
+            assert control["width"] == 1
+            assert control["actual"] == 1
+            assert control["actual_raw_words"] == [1]
+            assert control["actual_observed_at"]
+            assert control["available"] is True
+            assert control["software_implemented"] is True
+            assert control["gateway_capability_available"] is True
+            assert control["operating_mode_applicability_verified"] is True
+            assert control["physical_commissioning_completed"] is False
+            assert control["active_authorization_available"] is True
+            assert "not electrical isolation" in control["semantics_note"].lower()
+            setup = state["manual_research"]["authorization_setup"]
+            assert setup["remote_on_off"]["available"] is True
+            assert "remote_on_off" in setup["request_fields"]
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "remote-on-off"})).json()
+            assert session["request_status"] == "success", session
+            audit_id = session["session"]["audit_session_id"]
+            original = session["session"]["original_values"]
+            assert original["remote_on_off"] == 1
+            assert session["session"]["restoration_plan_preview"][
+                "remote_on_off_restoration"]["raw_encoded_words"] == [1]
+            bad = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"remote_on_off": 2}})).json()
+            assert bad["request_status"] == "failure"
+            assert "remote_on_off_must_be_0_or_1" in bad["error_message"]
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"remote_on_off": 0}})).json()
+            assert proposed["request_status"] == "success", proposed
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert reviewed["review"]["executable"] is True, reviewed
+            command = reviewed["review"]["commands"][0]
+            assert command["command_type"] == "prepare_remote_on_off_control"
+            assert command["register_address"] == 0x1104
+            assert command["register_width"] == 1
+            assert command["raw_encoded_words"] == [0]
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert applied["request_status"] == "success", applied
+            assert applied["result_classification"] == "verified_readback"
+            assert applied["readback"]["value"] == 0
+            assert applied["readback"]["raw_words"] == [0]
+            assert applied["current_verified_values"]["remote_on_off"] == 0
+            assert applied["persisted_readback"]["persisted"] is True
+            assert applied["persisted_readback"]["raw_words"] == [0]
+            assert fake_client.writes == [(0x1104, [0])]
+            evidence = read_persisted_control_evidence(production, home.id)
+            assert remote_on_off_value_from_config(
+                evidence["configuration_readback"]) == 0
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert [step["kind"] for step in restored["restoration_steps"]] == [
+                "remote_on_off"]
+            assert fake_client.writes[-1] == (0x1104, [1])
+            evidence = read_persisted_control_evidence(production, home.id)
+            assert remote_on_off_value_from_config(
+                evidence["configuration_readback"]) == 1
+            audit = ControlAuditStore(
+                tmp_path / "ari-sofar-control-audit.sqlite")
+            try:
+                assert audit.verify_chain(audit_id) is True
+                events = audit.physical_events(audit_id)
+                verification = [event["payload"] for event in events
+                                if event["event_type"] ==
+                                "physical_command_verification_recorded"]
+                assert len(verification) == 2
+                assert verification[0]["verification_record"][
+                    "immediate_readback"]["raw_words"] == [0]
+                completed = [event["payload"] for event in events
+                             if event["event_type"] ==
+                             "physical_restoration_sequence_completed"]
+                assert len(completed) == 1
+                assert completed[0]["restoration_verified"] is True
+            finally:
+                audit.close()
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+            assert not auth_path.exists()
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_remote_on_off_authorization_opt_in_restore_only_and_gateway_gate(
+        tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    auth_path = tmp_path / "physical-command-authorization.json"
+    template_path = tmp_path / "physical-authorization-template.json"
+    template_path.write_text(json.dumps({
+        "gateway_channel": "inverter_1",
+        "gateway_address": "127.0.0.1",
+        "gateway_port": 18080,
+        "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+        "command_token_file": str(tmp_path / "command.token"),
+    }))
+    template_path.chmod(0o600)
+    manager.physical_authorization_path = auth_path
+    manager.physical_authorization_template_path = template_path
+    manager.physical_post_write_wait_s = 0.0
+    fake_client = FakeRemoteOnOffClient(1)
+    manager.physical_client_factory = lambda auth: fake_client
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+    base_auth = {
+        "operator": "owner-on-site",
+        "experiment_id": "remote-on-off-opt-in",
+        "max_commands": 8,
+        "max_session_duration_s": 300,
+        "validity_s": 1200,
+        "operator_on_site": True,
+        "independent_shutdown_ready": True,
+        "explicit_write_authorization": True,
+    }
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            # Deployed gateway lacks the 0x1104 rule: fail closed before write.
+            manager.gateway_command_capability_probe = (
+                lambda device: _gateway_status_rules(
+                    device, feed_in=False, remote_on_off=False))
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            control = state["remote_on_off_control"]
+            assert control["software_implemented"] is True
+            assert control["gateway_capability_available"] is False
+            assert control["gateway_capability_status"] == "rule_missing"
+            assert control["status"] == "gateway_support_unavailable"
+            assert control["active_authorization_available"] is False
+            setup_cap = state["manual_research"]["authorization_setup"][
+                "remote_on_off"]
+            assert setup_cap["available"] is False
+            assert setup_cap["gateway_rule_verified"] is False
+            refused_missing = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_auth, "remote_on_off": True})).json()
+            assert refused_missing["request_status"] == "failure"
+            assert refused_missing["error_category"] == "remote_on_off_unavailable"
+            assert "Gateway support unavailable" in refused_missing["error_message"]
+            assert not auth_path.exists()
+
+            # With exact gateway rule, explicit opt-in creates only that extra scope.
+            manager.gateway_command_capability_probe = (
+                lambda device: _gateway_status_rules(
+                    device, feed_in=True, remote_on_off=True))
+            legacy = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json=base_auth)).json()
+            assert legacy["request_status"] == "success", legacy
+            assert "remote_on_off" not in {
+                scope["kind"] for scope in legacy["authorization"][
+                    "allowed_commands"]}
+            revoked = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
+                json={})).json()
+            assert revoked["request_status"] == "success", revoked
+            created = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_auth, "remote_on_off": True})).json()
+            assert created["request_status"] == "success", created
+            scopes = {scope["kind"]: scope for scope in
+                      created["authorization"]["allowed_commands"]}
+            assert scopes["remote_on_off"]["allowed_values"] == [0, 1]
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "owner-on-site",
+                      "experiment_id": "remote-on-off-opt-in"})).json()
+            assert started["request_status"] == "success", started
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"remote_on_off": 0}})
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert reviewed["review"]["executable"] is True, reviewed
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert applied["request_status"] == "success", applied
+            assert fake_client.writes == [(0x1104, [0])]
+            expired = json.loads(auth_path.read_text())
+            expired["issued_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+            expired["expires_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+            auth_path.write_text(json.dumps(expired))
+            auth_path.chmod(0o600)
+            renewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/restore",
+                json={"operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert renewed["request_status"] == "success", renewed
+            renewed_scopes = {scope["kind"] for scope in renewed[
+                "authorization"]["allowed_commands"]}
+            assert "remote_on_off" in renewed_scopes
+            raw_renewed = json.loads(auth_path.read_text())
+            assert raw_renewed["recovery_original"]["remote_on_off"] == 1
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert fake_client.writes[-1] == (0x1104, [1])
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_remote_on_off_refused_in_unverified_mode_and_non_command_change(
+        tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_energy_storage_mode(production, home.id, 3)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="remote-on-off-mode-check",
+        allowed_commands=[{
+            "kind": "remote_on_off", "register_address": 0x1104,
+            "width": 1, "function_code": 16, "allowed_values": [0, 1]}])
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.gateway_command_capability_probe = (
+        lambda device: _gateway_status_rules(
+            device, feed_in=True, remote_on_off=True))
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeRemoteOnOffClient(1)
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "remote-on-off-mode"})).json()
+            assert session["request_status"] == "success", session
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"remote_on_off": 0}})).json()
+            assert proposed["request_status"] == "success", proposed
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert refused["request_status"] == "failure"
+            codes = {item["code"] for item in refused["blockers"]}
+            assert "operating_mode_applicability_not_verified" in codes
+            assert refused["physical_transmission"] is False
+            assert refused.get("readback") is None
+            assert fake_client.writes == []
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_remote_on_off_gateway_command_path_simulated_hardware(tmp_path):
+    rules = [
+        {"register_address": 0x1038, "allowed_values": [0, 1]},
+        {"register_address": 0x1104, "allowed_values": [0, 1]},
+        {"register_address": 0x1110, "allowed_values": [0, 3]},
+    ]
+    config_path, _, _, _ = _gateway_config_files(tmp_path, rules=rules)
+    config = load_gateway_config(config_path)
+    assert [rule.register_address for rule in config.command.rules] == [
+        0x1038, 0x1104, 0x1110]
+    fake_serial = CommandSerial()
+    fake_serial.registers[0x1104] = 1
+    app = create_gateway_app(
+        config, token="read-token", command_token="write-token",
+        serial_factories={
+            "inverter_1": CommandSerialFactory(fake_serial)})
+    loop = asyncio.new_event_loop()
+    ready = {}
+
+    def run():
+        asyncio.set_event_loop(loop)
+
+        async def start():
+            runner = TestServer(app)
+            await runner.start_server()
+            ready["port"] = runner.port
+            ready["runner"] = runner
+
+        loop.run_until_complete(start())
+        loop.run_forever()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if "port" in ready:
+            break
+        time.sleep(0.02)
+    port = ready["port"]
+    base = {
+        "protocol": PROTOCOL_VERSION, "device_id": "inverter_home",
+        "firmware": "V120005", "protocol_version": "01.36",
+        "channel": "inverter_1", "slave_id": 1,
+        "register_address": 0x1104, "quantity": 1,
+    }
+    try:
+        status, envelope = _http(port, "POST", READBACK_ENDPOINT,
+                                 token="write-token",
+                                 body={**base, "request_id": "roo-rb-1"})
+        assert status == 200 and envelope["raw_words"] == [1]
+        status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                 token="write-token",
+                                 body={**base, "request_id": "roo-w-1",
+                                       "nonce": "roo-n-1", "function_code": 16,
+                                       "words": [0]})
+        assert status == 200 and envelope["request_status"] == "success"
+        assert envelope["write_acknowledged"] is True
+        assert envelope["readback_raw_words"] == [0]
+        assert envelope["readback_match"] is True
+        assert envelope["raw_request_hex"].startswith("01 10 11 04 00 01 02 00 00")
+        assert fake_serial.registers[0x1104] == 0
+        writes_before = len(fake_serial.requests)
+        for index, value in enumerate((2, 0xFFFF)):
+            status, envelope = _http(
+                port, "POST", WRITE_ENDPOINT, token="write-token",
+                body={**base, "request_id": f"roo-bad-{index}",
+                      "nonce": f"roo-bad-n-{index}",
+                      "function_code": 16, "words": [value]})
+            assert envelope["request_status"] == "failure"
+            assert envelope["error_category"] == "value_not_allowed"
+        assert len(fake_serial.requests) == writes_before
+        status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                 token="write-token",
+                                 body={**base, "request_id": "roo-restore-1",
+                                       "nonce": "roo-restore-n-1",
+                                       "function_code": 16, "words": [1]})
+        assert status == 200 and envelope["readback_match"] is True
+        assert envelope["readback_raw_words"] == [1]
+        assert fake_serial.registers[0x1104] == 1
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.run_until_complete(ready["runner"].close())
+        loop.close()

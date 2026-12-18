@@ -45,23 +45,26 @@ from ari_sofar.command.unbalanced_support import (
     PHYSICAL_PROTOCOL_VERSION, PHYSICAL_SLAVE_ID,
     REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH, REMOTE_POWER_FIELDS,
     REMOTE_POWER_MAX_BOUNDS, SUPPORTED_COMMAND_POLICIES,
+    REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH, REMOTE_ON_OFF_FIELD,
+    REMOTE_ON_OFF_ALLOWED_VALUES,
     FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH, FEED_IN_LIMIT_FIELDS,
     FEED_IN_LIMIT_MAX_BOUNDS, FEED_IN_LIMIT_MAX_POWER_RAW,
     FEED_IN_LIMIT_REVIEWED_MODES,
     PhysicalCommandClient, PhysicalCommandError,
     PhysicalCommandTransportError, authorization_path, authorization_path_for,
     build_physical_command_plan, build_remote_power_block_plan,
-    build_feed_in_limit_plan,
+    build_feed_in_limit_plan, build_remote_on_off_plan,
     decode_remote_power_block, decode_feed_in_limit_block,
     encode_remote_power_block, encode_feed_in_limit_block,
     evaluate_operating_mode_preflight,
     evaluate_passive_schedule_preflight,
     evaluate_remote_power_block_preflight, evaluate_feed_in_limit_preflight,
+    evaluate_remote_on_off_preflight,
     evaluate_unbalanced_support_preflight, exact_changes_summary,
     load_physical_command_authorization, remote_power_values_from_config,
-    feed_in_limit_values_from_config,
+    feed_in_limit_values_from_config, remote_on_off_value_from_config,
     validate_command_token_file, validate_remote_power_values,
-    validate_feed_in_limit_values,
+    validate_feed_in_limit_values, validate_remote_on_off_value,
 )
 from ari_sofar.command.authorization_template import (
     authorization_template_candidates,
@@ -95,8 +98,8 @@ AUTHORIZATION_REQUEST_CONTRACT = "interactive_authorization_v2"
 AUTHORIZATION_REQUEST_FIELDS = (
     "operator", "experiment_id", "max_commands", "max_session_duration_s",
     "validity_s", "experimental_policy", "extended_passive_schedule",
-    "feed_in_limit", "operator_on_site", "independent_shutdown_ready",
-    "explicit_write_authorization",
+    "feed_in_limit", "remote_on_off", "operator_on_site",
+    "independent_shutdown_ready", "explicit_write_authorization",
 )
 # The V1.41/V1.43 0x118D/0x118F physical semantics remain unresolved. The
 # authorization UI must not offer the ten-word scope until both this flag is
@@ -184,6 +187,16 @@ PHYSICAL_COMMAND_POLICIES = (
         "fields": list(FEED_IN_LIMIT_FIELDS),
         "command_category": "ac_power_regulation",
     },
+    {
+        "command_type": "prepare_remote_on_off_control",
+        "parameter": REMOTE_ON_OFF_FIELD,
+        "register_address": REMOTE_ON_OFF_ADDRESS,
+        "register_hex": "0x1104",
+        "width": REMOTE_ON_OFF_WIDTH,
+        "function_code": COMMAND_FUNCTION_CODE,
+        "allowed_values": list(REMOTE_ON_OFF_ALLOWED_VALUES),
+        "command_category": "ac_power_regulation",
+    },
 )
 MAX_RECOVERY_WAIT_S = 120.0
 RESTORATION_TIME_RESERVE_S = 60.0
@@ -228,6 +241,10 @@ COMMAND_PREFLIGHT_ACQUISITION = {
         "diagnostic_blocks": {},
     },
     FEED_IN_LIMIT_ADDRESS: {
+        "diagnostics_plans": ("fault_status", "bms", "energy_storage_mode"),
+        "diagnostic_blocks": {},
+    },
+    REMOTE_ON_OFF_ADDRESS: {
         "diagnostics_plans": ("fault_status", "bms", "energy_storage_mode"),
         "diagnostic_blocks": {},
     },
@@ -1732,6 +1749,7 @@ RESEARCH_RESTORATION_TRACKED_KEYS = (
     "gdes_w", "blo_w", "bup_w", "allowed_feed_in_w",
     "allowed_grid_import_w", "unbalanced_support",
     "feed_in_limitation_mode", "feed_in_power_limit_w",
+    REMOTE_ON_OFF_FIELD,
     *REMOTE_POWER_KEYS,
 )
 
@@ -2647,6 +2665,25 @@ def _session_original_feed_in_limit(
     return values if ok else None
 
 
+def _session_uses_remote_on_off(session: Mapping[str, Any]) -> bool:
+    if session.get("remote_on_off_used"):
+        return True
+    original = session.get("original") or {}
+    current = session.get("current_verified") or original
+    return original.get(REMOTE_ON_OFF_FIELD) != current.get(REMOTE_ON_OFF_FIELD)
+
+
+def _session_original_remote_on_off(
+        session: Mapping[str, Any] | None) -> dict[str, int] | None:
+    if not isinstance(session, Mapping) or \
+            not _session_uses_remote_on_off(session):
+        return None
+    original = session.get("original") or {}
+    value = original.get(REMOTE_ON_OFF_FIELD)
+    ok, _reason = validate_remote_on_off_value(value)
+    return {REMOTE_ON_OFF_FIELD: int(value)} if ok else None
+
+
 def _session_uses_unbalanced(session: Mapping[str, Any]) -> bool:
     explicit = session.get("unbalanced_support_used")
     if explicit:
@@ -2677,6 +2714,9 @@ def _session_restoration_exact(session: Mapping[str, Any]) -> dict[str, int]:
     feed_in = _session_original_feed_in_limit(session)
     if feed_in is not None:
         exact.update(feed_in)
+    remote_on_off = _session_original_remote_on_off(session)
+    if remote_on_off is not None:
+        exact.update(remote_on_off)
     return exact
 
 
@@ -2696,6 +2736,8 @@ def _restoration_step_kinds(original: Mapping[str, Any],
     if any(original.get(field) != current.get(field)
            for field in FEED_IN_LIMIT_KEYS):
         kinds.append("feed_in_limit")
+    if original.get(REMOTE_ON_OFF_FIELD) != current.get(REMOTE_ON_OFF_FIELD):
+        kinds.append("remote_on_off")
     schedule_changed = any(
         original.get(field) != current.get(field)
         for field in PASSIVE_EXTENDED_FIELDS)
@@ -2822,6 +2864,111 @@ def _public_feed_in_limit_control(
         "note": ("Not physically commissioned. Requires deployed gateway "
                  "support, explicit feed_in_limit authorization scope, verified "
                  "Self-use operating mode and exact original two-word restoration."),
+    }
+
+
+def _remote_on_off_scope_bounds(authorization) -> tuple[list[int], str]:
+    if authorization is not None:
+        scope = authorization.scope_for(REMOTE_ON_OFF_ADDRESS,
+                                        REMOTE_ON_OFF_WIDTH)
+        if scope is not None and scope.kind == "remote_on_off":
+            return list(scope.allowed_values), "active_authorization_scope"
+    return list(REMOTE_ON_OFF_ALLOWED_VALUES), "reviewed_documentary_bounds"
+
+
+def _public_remote_on_off_control(
+        evidence: Mapping[str, Any], session: Mapping[str, Any] | None,
+        authorization, proposed_values: Mapping[str, Any] | None = None,
+        capabilities: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    config = evidence.get("configuration_readback") or {}
+    actual = remote_on_off_value_from_config(config)
+    record = config.get(REMOTE_ON_OFF_FIELD)
+    if record is None:
+        record = config.get("remote_on_off_control")
+    actual_observed_at = (record.get("observed_at")
+                          if isinstance(record, Mapping) else None)
+    actual_raw_words = (record.get("raw_words")
+                        if isinstance(record, Mapping) else None)
+    original = (dict(session.get("original") or {}) if session else
+                {REMOTE_ON_OFF_FIELD: actual})
+    current = ((session.get("current_verified") or original)
+               if session else original)
+    proposed = (dict(proposed_values or {}) if proposed_values is not None
+                else dict(original if session else
+                          {REMOTE_ON_OFF_FIELD: actual}))
+    bounds, bounds_source = _remote_on_off_scope_bounds(authorization)
+    scope = (authorization.scope_for(REMOTE_ON_OFF_ADDRESS,
+                                     REMOTE_ON_OFF_WIDTH)
+             if authorization is not None else None)
+    available = bool(scope is not None and scope.kind == "remote_on_off")
+    capability_command = next(
+        (item for item in (capabilities or {}).get("commands") or ()
+         if item.get("id") == "remote_on_off"), None) or {}
+    capability_function = next(
+        (item for item in (capabilities or {}).get("functions") or ()
+         if item.get("id") == "remote_on_off"), None) or {}
+    return {
+        "register_address": REMOTE_ON_OFF_ADDRESS,
+        "register_hex": "0x1104",
+        "width": REMOTE_ON_OFF_WIDTH,
+        "fields": [REMOTE_ON_OFF_FIELD],
+        "actual": actual,
+        "actual_raw_words": (list(actual_raw_words)
+                             if isinstance(actual_raw_words, (list, tuple))
+                             else None),
+        "actual_observed_at": actual_observed_at,
+        "original": {REMOTE_ON_OFF_FIELD:
+                     original.get(REMOTE_ON_OFF_FIELD)},
+        "current_verified": {REMOTE_ON_OFF_FIELD:
+                             current.get(REMOTE_ON_OFF_FIELD)},
+        "proposed": {REMOTE_ON_OFF_FIELD:
+                     proposed.get(REMOTE_ON_OFF_FIELD)},
+        "bounds": bounds,
+        "bounds_source": bounds_source,
+        "authorized_bounds": bounds if available else None,
+        "available": available,
+        "physical_readback_complete": isinstance(actual, int),
+        "value_choices": [
+            {"value": 0, "label": "0 · Power off (operational stop only)"},
+            {"value": 1, "label": "1 · Power on"},
+        ],
+        "software_implemented": bool(capability_command.get(
+            "software_implemented", capability_command.get("implemented", False))),
+        "gateway_capability_available": capability_command.get(
+            "gateway_capability_available"),
+        "gateway_capability_status": capability_command.get(
+            "gateway_capability_status"),
+        "gateway_capability_reason": capability_command.get(
+            "gateway_capability_reason"),
+        "gateway_capability_observed_at": capability_command.get(
+            "gateway_capability_observed_at"),
+        "operating_mode_applicability_verified": bool(
+            capability_function.get("operating_mode_applicability_verified")),
+        "operating_mode_applicability": capability_function.get(
+            "current_mode_applicability"),
+        "physical_commissioning_completed": bool(capability_command.get(
+            "physical_commissioning_completed")),
+        "physical_commissioning_status": capability_command.get(
+            "physical_commissioning_status"),
+        "active_authorization_available": available,
+        "status": ("implemented_ready_for_supervised_commissioning"
+                   if available else
+                   ("gateway_support_unavailable"
+                    if capability_command.get("gateway_capability_available")
+                    is False else
+                    "unavailable_without_explicit_remote_on_off_scope")),
+        "semantics_note": (
+            "Single-word U16 0x1104: 0 power off, 1 power on. V1.22 prints "
+            "write address 0x10A5 (apparent typo vs readable 0x1104). This is "
+            "an operational stop/start control, not electrical isolation or a "
+            "protection setting. V120005/01.36 FC16 acceptance, grouping and "
+            "recovery behavior remain unverified."),
+        "physical_executable": False,
+        "note": ("Not physically commissioned; kept in the collapsed "
+                 "Commissioning section. Requires exact deployed gateway rule, "
+                 "explicit remote_on_off opt-in scope, verified Self-use mode "
+                 "and exact original value restoration."),
     }
 
 
@@ -3071,7 +3218,8 @@ def _command_readiness(restrictions: list[dict[str, Any]],
         {
             "category": "ac_power_regulation",
             "label": "AC power regulation settings",
-            "registers": ["0x1023/1 + 0x1024/1", "0x1038/1", "0x1069/1", "0x106A/1 + 0x106B/1", "0x1130-0x1135"],
+            "registers": ["0x1023/1 + 0x1024/1", "0x1038/1", "0x1069/1",
+                          "0x106A/0x106B", "0x1104/1", "0x1130-0x1135"],
             "specific_codes": [
                 "feed_in_limitation_mode_semantics_conflict",
                 "feed_in_power_limit_type_range_conflict",
@@ -3092,6 +3240,7 @@ def _command_readiness(restrictions: list[dict[str, Any]],
                 "Parallel Control 0x1035=0 is physically read on both devices, resolving the manual's 'parallel disabled' prerequisite for Unbalanced Support",
                 "ARI 0x1060=1 (power meter selected) and CT ratio 0x1062=40 are known configured values; physical CT phase/orientation correlation remains unverified",
                 "persisted physical readbacks: ARI/Labor 0x1023=0, 0x1024=0, 0x1038=1, 0x1069-0x106B=[0,0,0]",
+                "remote on/off 0x1104/1 is software-implemented behind explicit remote_on_off opt-in and exact gateway rule; production gateway rule is not deployed and physical commissioning remains pending",
                 "PCC Power Bias remains read-only; peak-shaving parameters are not exposed as executable controls",
             ],
             "missing_evidence": [
@@ -3108,7 +3257,8 @@ def _command_readiness(restrictions: list[dict[str, Any]],
         {
             "category": "configuration_restoration",
             "label": "Configuration restoration",
-            "registers": ["0x1184/2", "0x1187/6 (and 10-word preview)", "0x1110/1", "AC-regulation original candidates"],
+            "registers": ["0x1184/2", "0x1187/6 (and 10-word preview)",
+                          "0x1110/1", "0x1104/1", "AC-regulation original candidates"],
             "specific_codes": [
                 "firmware_write_width_unverified",
                 "timeout_action_semantics_conflict",
@@ -3186,7 +3336,7 @@ def _scope_capability_available(capabilities: Mapping[str, Any],
     if kind == "passive_schedule_extended":
         extended = capabilities.get("extended_passive_schedule") or {}
         return bool(extended.get("available"))
-    if kind == "feed_in_limit":
+    if kind in ("feed_in_limit", "remote_on_off"):
         if command.get("gateway_capability_available") is not True:
             return False
         profile = capabilities.get("firmware_profile") or {}
@@ -3292,6 +3442,7 @@ class InteractiveControlManager:
                     "original_ac_power_regulation": {
                         key: original.get(key) for key in AC_PROPOSAL_KEYS},
                     "feed_in_limit_used": bool(capture.get("feed_in_limit_used")),
+                    "remote_on_off_used": bool(capture.get("remote_on_off_used")),
                     "extended_schedule_used": bool(capture.get("extended_schedule_used")),
                     "snapshot_complete": True,
                     "snapshot_integrity_sha256": capture["snapshot_integrity_sha256"],
@@ -3375,7 +3526,7 @@ class InteractiveControlManager:
     def _gateway_capability_for_command(self, device, command_id: str):
         probe_result = self._probe_gateway_capability_result(device)
         if probe_result is None:
-            if command_id == "feed_in_limit":
+            if command_id in ("feed_in_limit", "remote_on_off"):
                 return {
                     "available": False,
                     "status": "not_verified",
@@ -3429,6 +3580,10 @@ class InteractiveControlManager:
         }
         capabilities["feed_in_limit"] = (
             self._feed_in_limit_authorization_capability(
+                device, capabilities=capabilities,
+                authorization=authorization))
+        capabilities["remote_on_off"] = (
+            self._remote_on_off_authorization_capability(
                 device, capabilities=capabilities,
                 authorization=authorization))
         return capabilities
@@ -3549,6 +3704,9 @@ class InteractiveControlManager:
                 for key in AC_PROPOSAL_KEYS:
                     proposed_values[key] = _actual_number(ac_records.get(key))
                 proposed_values.update(_remote_power_original(evidence))
+                proposed_values[REMOTE_ON_OFF_FIELD] = \
+                    remote_on_off_value_from_config(
+                        evidence.get("configuration_readback") or {})
                 session_public = None
                 manual_research = self._manual_research_payload(
                     device, None, live, physical_authorization,
@@ -3606,6 +3764,7 @@ class InteractiveControlManager:
                 PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
                 REMOTE_POWER_BLOCK_ADDRESS: "ac_power_regulation",
                 FEED_IN_LIMIT_ADDRESS: "ac_power_regulation",
+                REMOTE_ON_OFF_ADDRESS: "ac_power_regulation",
             }[active_address]
             active_width = active_scope.register_width
             active_scope_public = active_scope.to_public_dict()
@@ -3627,6 +3786,7 @@ class InteractiveControlManager:
                          else "prepare_combined_passive_target"),
                      REMOTE_POWER_BLOCK_ADDRESS: REMOTE_POWER_BLOCK_COMMAND_TYPE,
                      FEED_IN_LIMIT_ADDRESS: "prepare_ac_feed_in_limit_block",
+                     REMOTE_ON_OFF_ADDRESS: "prepare_remote_on_off_control",
                  }[scope.register_address],
                  "command_category": {
                      COMMAND_REGISTER_ADDRESS: "ac_power_regulation",
@@ -3634,6 +3794,7 @@ class InteractiveControlManager:
                      PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
                      REMOTE_POWER_BLOCK_ADDRESS: "ac_power_regulation",
                      FEED_IN_LIMIT_ADDRESS: "ac_power_regulation",
+                     REMOTE_ON_OFF_ADDRESS: "ac_power_regulation",
                  }[scope.register_address]}
                 for scope in physical_authorization.command_scopes]
         else:
@@ -3659,6 +3820,7 @@ class InteractiveControlManager:
                                              PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_schedule",
                                              REMOTE_POWER_BLOCK_ADDRESS: "remote_power_block",
                                              FEED_IN_LIMIT_ADDRESS: "feed_in_limit",
+                                             REMOTE_ON_OFF_ADDRESS: "remote_on_off",
                                          }.get(policy["register_address"])), {}).get("available", False))}
                 for policy in PHYSICAL_COMMAND_POLICIES]
         return {
@@ -3727,6 +3889,9 @@ class InteractiveControlManager:
             "remote_power_control": _public_remote_power_control(
                 evidence, session, physical_authorization, proposed_values),
             "feed_in_limit_control": _public_feed_in_limit_control(
+                evidence, session, physical_authorization, proposed_values,
+                capabilities),
+            "remote_on_off_control": _public_remote_on_off_control(
                 evidence, session, physical_authorization, proposed_values,
                 capabilities),
             "ac_power_regulation_note": (
@@ -4123,6 +4288,74 @@ class InteractiveControlManager:
                 "unresolved modes 2/3 are not offered."),
         }
 
+    def _remote_on_off_authorization_capability(
+            self, device=None, *, capabilities=None, authorization=None
+            ) -> dict[str, Any]:
+        available = False
+        reasons: list[str] = []
+        capabilities = (capabilities if isinstance(capabilities, Mapping)
+                        else (self._capabilities_for(
+                            device, authorization=authorization)
+                              if device is not None else {}))
+        command = next((item for item in capabilities.get("commands") or ()
+                        if item.get("id") == "remote_on_off"), None) or {}
+        function = next((item for item in capabilities.get("functions") or ()
+                         if item.get("id") == "remote_on_off"), None) or {}
+        profile = capabilities.get("firmware_profile") or {}
+        gateway_available = command.get("gateway_capability_available")
+        gateway_status = command.get("gateway_capability_status")
+        gateway_reason = command.get("gateway_capability_reason")
+        gateway_observed_at = command.get("gateway_capability_observed_at")
+        if device is None:
+            reasons.append("device_required")
+        elif not bool(getattr(device, "control_enabled", True)):
+            reasons.append("control_disabled_for_device")
+        elif not profile.get("firmware_write_verified"):
+            reasons.append("firmware_write_compatibility_unverified")
+        elif not command.get("implemented"):
+            reasons.append("command_not_implemented")
+        elif not command.get("firmware_registered"):
+            reasons.append("firmware_profile_does_not_define_command")
+        elif not command.get("transport_supported"):
+            reasons.append("physical_write_transport_unavailable")
+        elif command.get("capability_mask") == "declared_unsupported":
+            reasons.append("capability_mask_declares_register_unsupported")
+        elif gateway_available is not True:
+            reasons.append("Gateway support unavailable: " + str(
+                gateway_reason or gateway_status or
+                "deployed_gateway_command_rule_not_verified"))
+        else:
+            available = True
+        return {
+            "field_supported": True,
+            "explicit_opt_in": True,
+            "default_enabled": False,
+            "software_implemented": bool(command.get("software_implemented")),
+            "gateway_capability_available": bool(gateway_available),
+            "gateway_capability_status": gateway_status,
+            "gateway_capability_reason": gateway_reason,
+            "gateway_capability_observed_at": gateway_observed_at,
+            "gateway_rule_verified": gateway_available is True,
+            "operating_mode_applicability_verified": bool(
+                function.get("operating_mode_applicability_verified")),
+            "physical_commissioning_completed": bool(
+                command.get("physical_commissioning_completed")),
+            "active_authorization_available": bool(
+                command.get("active_authorization_available")),
+            "available": available,
+            "offered": available,
+            "status": "available" if available else "unavailable",
+            "gateway_message": ("Gateway support available" if available
+                                else "Gateway support unavailable"),
+            "reason": "; ".join(reasons) if reasons else None,
+            "physical_commissioning_status": "not_physically_commissioned",
+            "semantics_note": (
+                "Single-word U16 0x1104 {0 power off, 1 power on}. V1.22 "
+                "write note address 0x10A5 is an apparent typo; FC16 acceptance, "
+                "grouping and power-off recovery are unverified. Operational "
+                "power control only, never electrical isolation."),
+        }
+
     def _authorization_setup_status(self, device=None, *,
                                     authorization=None) -> dict[str, Any]:
         limits = {
@@ -4205,6 +4438,9 @@ class InteractiveControlManager:
             "feed_in_limit": capabilities.get("feed_in_limit") or (
                 self._feed_in_limit_authorization_capability(
                     device, capabilities=capabilities)),
+            "remote_on_off": capabilities.get("remote_on_off") or (
+                self._remote_on_off_authorization_capability(
+                    device, capabilities=capabilities)),
             "default_experimental_policy": DEFAULT_EXPERIMENTAL_POLICY,
             "experimental_policies": _public_experimental_policies(),
             "restoration_allowance_s": RESTORATION_VALIDITY_ALLOWANCE_S,
@@ -4254,7 +4490,7 @@ class InteractiveControlManager:
         allowed = {"operator", "experiment_id", "max_commands",
                    "max_session_duration_s", "validity_s",
                    "experimental_policy", "extended_passive_schedule",
-                   "feed_in_limit",
+                   "feed_in_limit", "remote_on_off",
                    "operator_on_site", "independent_shutdown_ready",
                    "explicit_write_authorization"}
         unknown = sorted(set(body) - allowed)
@@ -4306,6 +4542,31 @@ class InteractiveControlManager:
                             "Feed-in limitation is not available for "
                             "authorization: " + reason),
                         "feed_in_limit": feed_in_capability,
+                        "state": self.state(device_id)}
+        include_remote_on_off = body.get("remote_on_off", False)
+        if not isinstance(include_remote_on_off, bool):
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error_message": "remote_on_off must be boolean",
+                    "state": self.state(device_id)}
+        if restore_only and include_remote_on_off:
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error_message": ("Restoration authorization is derived "
+                                      "from the captured session; remote_on_off "
+                                      "cannot be set on a restoration-only request"),
+                    "state": self.state(device_id)}
+        remote_on_off_capability = None
+        if include_remote_on_off and not restore_only:
+            remote_on_off_capability = (
+                self._remote_on_off_authorization_capability(device))
+            if not remote_on_off_capability["available"]:
+                reason = remote_on_off_capability.get("reason") or (
+                    "remote on/off control is not available for this device")
+                return {"request_status": "failure",
+                        "error_category": "remote_on_off_unavailable",
+                        "error_message": (
+                            "Remote on/off control is not available for "
+                            "authorization: " + reason),
+                        "remote_on_off": remote_on_off_capability,
                         "state": self.state(device_id)}
         extended_capability = None
         if include_extended_schedule and not restore_only:
@@ -4395,6 +4656,9 @@ class InteractiveControlManager:
                 captured_feed_in = _session_original_feed_in_limit(session)
                 if captured_feed_in is not None:
                     original_restore.update(captured_feed_in)
+                captured_remote_on_off = _session_original_remote_on_off(session)
+                if captured_remote_on_off is not None:
+                    original_restore.update(captured_remote_on_off)
                 if (original_restore["energy_storage_mode"] not in (0, 3) or
                         any(isinstance(v, bool) or not isinstance(v, int)
                             for v in original_restore.values())):
@@ -4417,6 +4681,7 @@ class InteractiveControlManager:
                     RESTORATION_MAX_COMMANDS +
                     (1 if captured_remote is not None else 0) +
                     (1 if captured_feed_in is not None else 0) +
+                    (1 if captured_remote_on_off is not None else 0) +
                     (1 if _session_uses_unbalanced(session) else 0) +
                     temporary_passive_step)
                 max_session_duration_s = RESTORATION_MAX_SESSION_DURATION_S
@@ -4509,6 +4774,16 @@ class InteractiveControlManager:
                         "feed_in_power_limit_w": [0, max_feed_w],
                     },
                 })
+            if (include_remote_on_off and not restore_only and
+                    remote_on_off_capability is not None and
+                    remote_on_off_capability["available"]):
+                experiment_allowed_commands.append({
+                    "kind": "remote_on_off",
+                    "register_address": REMOTE_ON_OFF_ADDRESS,
+                    "width": REMOTE_ON_OFF_WIDTH,
+                    "function_code": COMMAND_FUNCTION_CODE,
+                    "allowed_values": list(REMOTE_ON_OFF_ALLOWED_VALUES),
+                })
             experiment_allowed_commands = [
                 scope for scope in experiment_allowed_commands
                 if _scope_capability_available(capabilities, scope)
@@ -4589,6 +4864,13 @@ class InteractiveControlManager:
                             field: [captured_feed_in[field],
                                     captured_feed_in[field]]
                             for field in FEED_IN_LIMIT_FIELDS}})
+                if captured_remote_on_off is not None:
+                    restore_scopes.append({
+                        "kind": "remote_on_off",
+                        "register_address": REMOTE_ON_OFF_ADDRESS,
+                        "width": REMOTE_ON_OFF_WIDTH,
+                        "function_code": COMMAND_FUNCTION_CODE,
+                        "allowed_values": list(REMOTE_ON_OFF_ALLOWED_VALUES)})
                 if _session_uses_unbalanced(session):
                     restore_unbalanced = original_restore.get("unbalanced_support")
                     if restore_unbalanced not in COMMAND_ALLOWED_VALUES:
@@ -5061,6 +5343,7 @@ class InteractiveControlManager:
             "remote_power_snapshot_sha256": session.get(
                 "remote_power_snapshot_sha256"),
             "feed_in_limit_used": bool(session.get("feed_in_limit_used")),
+            "remote_on_off_used": bool(session.get("remote_on_off_used")),
             "extended_schedule_used": bool(session.get("extended_schedule_used")),
             "snapshot_complete": bool(session.get("snapshot_complete")),
             "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
@@ -5188,6 +5471,25 @@ class InteractiveControlManager:
                     original_raw[field] = None
                 original_observed[field] = _remote_power_observed_at(
                     evidence, field)
+            config_readback = evidence.get("configuration_readback") or {}
+            remote_on_off_original = remote_on_off_value_from_config(
+                config_readback)
+            original[REMOTE_ON_OFF_FIELD] = remote_on_off_original
+            remote_on_off_record = (
+                config_readback.get(REMOTE_ON_OFF_FIELD) or
+                config_readback.get("remote_on_off_control"))
+            if remote_on_off_original is not None:
+                raw_words = (remote_on_off_record.get("raw_words")
+                             if isinstance(remote_on_off_record, Mapping)
+                             else None)
+                original_raw[REMOTE_ON_OFF_FIELD] = (
+                    list(raw_words) if isinstance(raw_words, (list, tuple))
+                    and len(raw_words) == 1 else [remote_on_off_original])
+            else:
+                original_raw[REMOTE_ON_OFF_FIELD] = None
+            original_observed[REMOTE_ON_OFF_FIELD] = (
+                remote_on_off_record.get("observed_at")
+                if isinstance(remote_on_off_record, Mapping) else None)
             original_remote = {field: original.get(field)
                                for field in REMOTE_POWER_KEYS}
             original_ac = {key: original.get(key) for key in AC_PROPOSAL_KEYS}
@@ -5310,6 +5612,26 @@ class InteractiveControlManager:
                             "order_physically_unverified": True,
                         })
                     restoration_plan["ac_power_regulation_restoration"] = ac_restore
+                    if isinstance(original.get(REMOTE_ON_OFF_FIELD), int):
+                        restoration_plan.setdefault("expected_readback", {})[
+                            REMOTE_ON_OFF_FIELD] = original[REMOTE_ON_OFF_FIELD]
+                        restoration_plan["remote_on_off_restoration"] = {
+                            "register_address": REMOTE_ON_OFF_ADDRESS,
+                            "register_width": REMOTE_ON_OFF_WIDTH,
+                            "register_hex": "0x1104",
+                            "raw_encoded_words": [original[REMOTE_ON_OFF_FIELD]],
+                            "decoded": {REMOTE_ON_OFF_FIELD:
+                                        original[REMOTE_ON_OFF_FIELD]},
+                            "note": ("Restore exact original 0x1104 remote on/off "
+                                     "value after remote power block/feed-in and "
+                                     "before schedule/mode where present; "
+                                     "operational power control only, not "
+                                     "electrical isolation."),
+                            "executable": False,
+                            "physical_transmission": False,
+                            "order_physically_unverified": True,
+                            "supervised_recovery_required": True,
+                        }
                     if all(isinstance(original.get(field), int)
                            for field in REMOTE_POWER_KEYS):
                         remote_words = encode_remote_power_block(original_remote)
@@ -5414,6 +5736,7 @@ class InteractiveControlManager:
                        for key in PARAMETER_BY_KEY},
                     **{key: original.get(key) for key in AC_PROPOSAL_KEYS},
                     **{key: original.get(key) for key in REMOTE_POWER_KEYS},
+                    REMOTE_ON_OFF_FIELD: original.get(REMOTE_ON_OFF_FIELD),
                 },
                 "baseline": {
                     "captured_at": live["timestamp"],
@@ -5459,6 +5782,7 @@ class InteractiveControlManager:
                     "experimental_policy": experimental_policy,
                     "extended_schedule_used": False,
                     "feed_in_limit_used": False,
+                    "remote_on_off_used": False,
                     "original_values": dict(original),
                     "original_raw_words": dict(original_raw),
                     "original_observed_at": dict(original_observed),
@@ -5535,13 +5859,28 @@ class InteractiveControlManager:
             for key, raw_value in values.items():
                 spec = PARAMETER_BY_KEY.get(key)
                 remote_key = key in REMOTE_POWER_KEYS
-                ac_spec = (None if remote_key else
+                remote_on_off_key = key == REMOTE_ON_OFF_FIELD
+                ac_spec = (None if (remote_key or remote_on_off_key) else
                            AC_REGULATION_BY_KEY.get(key) if spec is None else None)
-                if spec is None and ac_spec is None and not remote_key:
+                if spec is None and ac_spec is None and not remote_key and \
+                        not remote_on_off_key:
                     errors.append(f"unknown parameter {key!r}")
                     continue
                 if isinstance(raw_value, bool) or not isinstance(raw_value, int):
                     errors.append(f"{key} must be an integer")
+                    continue
+                if remote_on_off_key:
+                    if original_snapshot.get(key) is None:
+                        errors.append(
+                            f"{key} has no verified original remote on/off readback; "
+                            "cannot prepare a proposal or restoration value")
+                        continue
+                    ok_value, reason_value = validate_remote_on_off_value(raw_value)
+                    if not ok_value:
+                        errors.append(
+                            f"{key}={raw_value} invalid: {reason_value}")
+                        continue
+                    proposed[key] = raw_value
                     continue
                 if remote_key:
                     if original_snapshot.get(key) is None:
@@ -5653,7 +5992,7 @@ class InteractiveControlManager:
             "slave_id": getattr(device, "slave_id", None),
         }
         editable_keys = (tuple(PARAMETER_BY_KEY) + tuple(AC_PROPOSAL_KEYS)
-                         + tuple(REMOTE_POWER_KEYS))
+                         + tuple(REMOTE_POWER_KEYS) + (REMOTE_ON_OFF_FIELD,))
         changes = {key: {"original": current_verified.get(key),
                          "proposed": proposed.get(key),
                          "captured_original": original.get(key)}
@@ -5902,6 +6241,41 @@ class InteractiveControlManager:
                         width_candidate="two_word_feed_in_limit_block_fc16",
                         command_category="ac_power_regulation",
                         extra_restrictions=["exact_two_word_feed_in_limit_scope"])
+        remote_on_off_changed = (
+            proposed.get(REMOTE_ON_OFF_FIELD) !=
+            current_verified.get(REMOTE_ON_OFF_FIELD))
+        if remote_on_off_changed:
+            value = proposed.get(REMOTE_ON_OFF_FIELD)
+            current_value = current_verified.get(REMOTE_ON_OFF_FIELD)
+            try:
+                plan = build_remote_on_off_plan(
+                    device.id, firmware, proposed=value,
+                    current=current_value, **identity_kwargs)
+            except PhysicalCommandError as exc:
+                commands.append({
+                    "command_id": str(uuid.uuid4()),
+                    "command_type": "prepare_remote_on_off_control",
+                    "command_category": "ac_power_regulation",
+                    "category": "ac_power_regulation",
+                    "device_id": device.id, "firmware": firmware,
+                    "register_address": REMOTE_ON_OFF_ADDRESS,
+                    "register_width": REMOTE_ON_OFF_WIDTH,
+                    "prepared_only": True, "physical_transmission": False,
+                    "executable": False,
+                    "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
+                    "width_candidate": "single_register_fc16",
+                    "status": "invalid_remote_on_off",
+                    "restrictions": [str(exc)],
+                })
+            else:
+                add_plan(
+                    plan,
+                    width_candidate="single_register_fc16",
+                    command_category="ac_power_regulation",
+                    extra_restrictions=[
+                        "exact_remote_on_off_scope",
+                        "remote_on_off_not_electrical_isolation",
+                        "remote_on_off_semantics_and_grouping_unverified"])
         if proposed.get("unbalanced_support") != current_verified.get("unbalanced_support"):
             value = proposed.get("unbalanced_support")
             command = {
@@ -5970,6 +6344,8 @@ class InteractiveControlManager:
             set(REMOTE_POWER_KEYS))
         only_feed_in_limit = bool(changes) and set(changes).issubset(
             set(FEED_IN_LIMIT_KEYS))
+        only_remote_on_off = bool(changes) and set(changes) == {
+            REMOTE_ON_OFF_FIELD}
         exact_unbalanced = bool(
             physical_authorization is not None and only_unbalanced and
             physical_authorization.has_scope(
@@ -6084,9 +6460,38 @@ class InteractiveControlManager:
             feed_in_scope is not None and feed_in_scope.kind == "feed_in_limit" and
             feed_in_bounds_ok and len(feed_in_commands) == 1 and
             feed_in_commands[0].get("function_code") == COMMAND_FUNCTION_CODE)
+        remote_on_off_scope = (physical_authorization.scope_for(
+            REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH)
+            if physical_authorization is not None else None)
+        remote_on_off_commands = [
+            item for item in commands
+            if item.get("command_type") == "prepare_remote_on_off_control"
+            and item.get("register_address") == REMOTE_ON_OFF_ADDRESS
+            and item.get("register_width") == REMOTE_ON_OFF_WIDTH]
+        proposed_remote_on_off = proposed.get(REMOTE_ON_OFF_FIELD)
+        remote_on_off_value_ok = validate_remote_on_off_value(
+            proposed_remote_on_off)[0]
+        remote_on_off_bounds_ok = bool(
+            remote_on_off_value_ok and
+            remote_on_off_scope is not None and
+            remote_on_off_scope.kind == "remote_on_off" and
+            remote_on_off_scope.validate_words([proposed_remote_on_off]))
+        remote_on_off_gateway_capability = (
+            self._gateway_capability_for_command(device, "remote_on_off")
+            if only_remote_on_off else None)
+        remote_on_off_gateway_available = bool(
+            remote_on_off_gateway_capability is not None and
+            remote_on_off_gateway_capability.get("available") is True)
+        exact_remote_on_off = bool(
+            physical_authorization is not None and only_remote_on_off and
+            remote_on_off_gateway_available and
+            remote_on_off_scope is not None and
+            remote_on_off_scope.kind == "remote_on_off" and
+            remote_on_off_bounds_ok and len(remote_on_off_commands) == 1 and
+            remote_on_off_commands[0].get("function_code") == COMMAND_FUNCTION_CODE)
         physical_executable = bool(
             exact_unbalanced or exact_mode or exact_schedule or
-            exact_remote_power or exact_feed_in_limit)
+            exact_remote_power or exact_feed_in_limit or exact_remote_on_off)
         non_executable_reasons = []
         if not physical_executable:
             if physical_authorization is None:
@@ -6127,6 +6532,28 @@ class InteractiveControlManager:
                 else:
                     non_executable_reasons.append(
                         "Feed-in limitation command is not in the exact reviewed scope.")
+            elif only_remote_on_off:
+                if not remote_on_off_gateway_available:
+                    non_executable_reasons.append(
+                        "Gateway support unavailable: " + str(
+                            (remote_on_off_gateway_capability or {}).get("reason") or
+                            "deployed gateway does not advertise the exact "
+                            "0x1104/1 remote on/off command rule."))
+                elif remote_on_off_scope is None or \
+                        remote_on_off_scope.kind != "remote_on_off":
+                    non_executable_reasons.append(
+                        "Active authorization lacks the exact 0x1104/1 remote "
+                        "on/off scope.")
+                elif not remote_on_off_bounds_ok:
+                    non_executable_reasons.append(
+                        "Proposed 0x1104 value is outside the active authorization "
+                        "scope.")
+                elif len(remote_on_off_commands) != 1:
+                    non_executable_reasons.append(
+                        "Proposal did not resolve to one exact single-word 0x1104 command.")
+                else:
+                    non_executable_reasons.append(
+                        "Remote on/off command is not in the exact reviewed scope.")
             elif only_schedule:
                 scope_label = (f"0x1187/{schedule_width}")
                 if schedule_scope is None or schedule_scope.kind != schedule_kind:
@@ -6157,7 +6584,8 @@ class InteractiveControlManager:
         if physical_executable:
             target_command = (
                 schedule_commands[0] if exact_schedule else
-                feed_in_commands[0] if exact_feed_in_limit else commands[0])
+                feed_in_commands[0] if exact_feed_in_limit else
+                remote_on_off_commands[0] if exact_remote_on_off else commands[0])
             target_command["executable"] = True
             target_command["physical_transmission"] = False
             target_command["physical_execution_available"] = True
@@ -6234,6 +6662,32 @@ class InteractiveControlManager:
                     "and immediate readback verification required; grid-code "
                     "profile and mandatory protections unchanged; restore exact "
                     "original two-word block.")
+            elif exact_remote_on_off:
+                target_command["firmware_write_applicability"] = (
+                    "reviewed single-word 0x1104/1 remote on/off control selected "
+                    f"for supervised {_device_firmware(device)}/{_device_protocol_version(device)} "
+                    "commissioning; FC16 acceptance and grouping are confirmed "
+                    "only by the supervised command/readback")
+                target_command["write_width_verified"] = False
+                target_command["restrictions"] = [
+                    code for code in target_command.get("restrictions", [])
+                    if code not in (
+                        "feed_in_limitation_mode_semantics_conflict",
+                        "feed_in_power_limit_type_range_conflict",
+                        "unbalanced_support_effectiveness_unverified",
+                        "pcc_purchase_control_capability_mask_unsupported",
+                        "pcc_power_bias_read_only_calibration",
+                        "peak_shaving_parameters_unverified",
+                        "mode_peak_shaving_behavior_unverified",
+                    )
+                ]
+                target_command["command_specific_note"] = (
+                    "Exact authorized physical command candidate: FC16 0x1104/1 "
+                    "power off (0) / power on (1). Operational stop/start control "
+                    "only, not electrical isolation; require fresh 0x1104 "
+                    "readback, immediate readback verification, protected on-grid "
+                    "state and exact original value restoration. V1.22 0x10A5 "
+                    "write note is treated as an apparent typo.")
             elif target_command.get("register_width") == PASSIVE_EXTENDED_REGISTER_WIDTH:
                 target_command["firmware_write_applicability"] = (
                     "reviewed ten-word 0x1187/10 extended block selected by explicit "
@@ -6295,6 +6749,7 @@ class InteractiveControlManager:
             "reviewed_at": iso_now(),
             "status": status,
             "feed_in_limit_gateway_capability": feed_in_gateway_capability,
+            "remote_on_off_gateway_capability": remote_on_off_gateway_capability,
             "changes": changes,
             "changed_categories": active_categories,
             "commands": commands,
@@ -6317,9 +6772,10 @@ class InteractiveControlManager:
                      "authorized 0x1038/1 FC16 {0,1}, 0x1110/1 FC16 {0,3}, "
                      "six-word 0x1187/6 FC16 Gdes/Blo/Bup block, explicitly "
                      "authorized ten-word 0x1187/10 extended block, contiguous "
-                     "five-word 0x1105/5 remote-power block or explicitly authorized "
-                     "two-word 0x1023/2 feed-in limitation block can be executable; "
-                     "0x110A/0x110B and other AC-regulation writes remain "
+                     "five-word 0x1105/5 remote-power block, explicitly authorized "
+                     "two-word 0x1023/2 feed-in limitation block or explicitly "
+                     "authorized single-word 0x1104 remote on/off control can be "
+                     "executable; 0x110A/0x110B and other AC-regulation writes remain "
                      "prepared-only/refused. Apply one "
                      "reviewed command at a time; restoration preserves captured "
                      "original words and ordering."),
@@ -6426,11 +6882,11 @@ class InteractiveControlManager:
             gateway_required_ok = bool(
                 command is not None and
                 command.get("gateway_capability_available") is not False and
-                (scope.kind != "feed_in_limit" or
+                (scope.kind not in ("feed_in_limit", "remote_on_off") or
                  command.get("gateway_capability_available") is True))
             explicit_uncommissioned_allowed = bool(
                 scope.kind in ("passive_schedule_extended", "feed_in_limit",
-                               "unbalanced_support") and
+                               "unbalanced_support", "remote_on_off") and
                 firmware_verified and command is not None and
                 command.get("implemented") and
                 command.get("firmware_registered") and
@@ -6571,6 +7027,11 @@ class InteractiveControlManager:
     def _mark_recovery_capture_feed_in(self, session: Mapping[str, Any]) -> None:
         """Record that the captured session uses the feed-in limit path."""
         self._mark_recovery_capture(session, "feed_in_limit_used")
+
+    def _mark_recovery_capture_remote_on_off(
+            self, session: Mapping[str, Any]) -> None:
+        """Record that the captured session uses the 0x1104 remote on/off path."""
+        self._mark_recovery_capture(session, "remote_on_off_used")
 
     def _physical_audit_event(self, session, event_type: str,
                               payload: Mapping[str, Any]) -> None:
@@ -6856,6 +7317,17 @@ class InteractiveControlManager:
                 current_value=current_value,
                 current_verified_at=session.get("current_verified_at"),
                 action=action)
+        elif register == REMOTE_ON_OFF_ADDRESS:
+            preflight = evaluate_remote_on_off_preflight(
+                frame=frame, evidence=evidence, device_id=device.id,
+                firmware=_device_firmware(device),
+                protocol_version=_device_protocol_version(device) or None,
+                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
+                authorization=authorization, original_value=original_value,
+                proposed_value=proposed_value, changes=changes,
+                current_value=current_value,
+                current_verified_at=session.get("current_verified_at"),
+                action=action)
         else:
             preflight = evaluate_unbalanced_support_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
@@ -7104,6 +7576,77 @@ class InteractiveControlManager:
         finally:
             store.close()
 
+    def _persist_verified_remote_on_off_readback(
+            self, device, readback_words: Sequence[int]) -> dict[str, Any]:
+        """Persist immediate gateway FC03 readback of 0x1104 as evidence."""
+        words = [int(word) for word in readback_words]
+        if len(words) != REMOTE_ON_OFF_WIDTH:
+            return {"persisted": False,
+                    "error": "remote_on_off_readback_requires_one_word"}
+        ok, reason = validate_remote_on_off_value(words[0])
+        if not ok:
+            return {"persisted": False,
+                    "error": f"remote_on_off_readback_invalid:{reason}"}
+        value = int(words[0])
+        decoded = {REMOTE_ON_OFF_FIELD: value}
+        observed = datetime.now(timezone.utc)
+        snapshot_id = str(uuid.uuid4())
+        key = "remote_on_off_control"
+        try:
+            from ari_sofar.measurements import BlockResult
+            from ari_sofar.storage import Store
+        except Exception as exc:  # pragma: no cover - import safety
+            return {"persisted": False, "error": f"{type(exc).__name__}: {exc}"}
+        store = Store(self.runtime.queries.path)
+        try:
+            store.begin_auxiliary(
+                snapshot_id, device.id, "physical_command_verified_readback",
+                observed.isoformat(), "sofar_g3_aux_122_research",
+                "physical-command-readback-v1",
+                "ari-sofar-physical-command-readback/1.0.0",
+                compatibility_status="documented_unverified", status="in_progress")
+            block = BlockResult(
+                name=key, address=REMOTE_ON_OFF_ADDRESS, count=1,
+                request_started_at=observed, response_received_at=observed,
+                latency_ms=None, raw=(value,), outcome="success")
+            block_id = store.add_auxiliary_block(snapshot_id, key, block)
+            payload = {
+                "block": key, "device_id": device.id,
+                "address": REMOTE_ON_OFF_ADDRESS,
+                "count": 1, "function_code": 3, "raw_words": [value],
+                "fields": {key: {
+                    "parameter_id": key, "address": REMOTE_ON_OFF_ADDRESS,
+                    "word_offset": 0, "word_count": 1, "raw_words": [value],
+                    "decoded_candidate": value, "value": value,
+                    "unit": "mode", "scale": 1, "data_type": "U16",
+                    "access": "R",
+                    "definition_source": ("Immediate gateway FC03 readback after "
+                                          "verified physical command"),
+                    "firmware_applicability": (
+                        f"{_device_firmware(device)}/"
+                        f"{_device_protocol_version(device)}"),
+                    "semantic_status": "documented_unverified",
+                }},
+            }
+            store.add_auxiliary_value(
+                block_id, payload, "mode", "physical_command_readback",
+                "documented_unverified",
+                "gateway immediate FC03 readback after FC16 verified write",
+                "ari-sofar-physical-command-readback/1.0.0")
+            store.finish_auxiliary(snapshot_id, observed.isoformat(), status="completed")
+            return {"persisted": True, "snapshot_id": snapshot_id,
+                    "observed_at": observed.isoformat(), "raw_words": words,
+                    "decoded": decoded}
+        except Exception as exc:
+            try:
+                store.finish_auxiliary(snapshot_id, iso_now(), status="failed")
+            except Exception:
+                pass
+            return {"persisted": False,
+                    "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            store.close()
+
     def _execute_physical_command_body(
         self, device, session, authorization, *, proposed_value,
         action: str, changes: Mapping[str, Any], review=None,
@@ -7122,6 +7665,7 @@ class InteractiveControlManager:
         is_schedule = register == PASSIVE_SCHEDULE_REGISTER_ADDRESS
         is_remote_power = register == REMOTE_POWER_BLOCK_ADDRESS
         is_feed_in_limit = register == FEED_IN_LIMIT_ADDRESS
+        is_remote_on_off = register == REMOTE_ON_OFF_ADDRESS
         if is_schedule and register_width is None and authorization is not None:
             schedule_scope_for_width = authorization.scope_for(
                 register, PASSIVE_EXTENDED_REGISTER_WIDTH)
@@ -7161,6 +7705,7 @@ class InteractiveControlManager:
                 if extended_schedule else "prepare_combined_passive_target"),
             REMOTE_POWER_BLOCK_ADDRESS: REMOTE_POWER_BLOCK_COMMAND_TYPE,
             FEED_IN_LIMIT_ADDRESS: "prepare_ac_feed_in_limit_block",
+            REMOTE_ON_OFF_ADDRESS: "prepare_remote_on_off_control",
         }[register]
         apply_category = {
             COMMAND_REGISTER_ADDRESS: "ac_power_regulation",
@@ -7168,6 +7713,7 @@ class InteractiveControlManager:
             PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
             REMOTE_POWER_BLOCK_ADDRESS: "ac_power_regulation",
             FEED_IN_LIMIT_ADDRESS: "ac_power_regulation",
+            REMOTE_ON_OFF_ADDRESS: "ac_power_regulation",
         }[register]
         outcome_category = apply_category if action == "apply" else "configuration_restoration"
         if timing is not None:
@@ -7377,6 +7923,12 @@ class InteractiveControlManager:
                 expected = {
                     field: authorization.recovery_original.get(field)
                     for field in FEED_IN_LIMIT_FIELDS}
+            elif is_remote_on_off:
+                expected = authorization.recovery_original.get(
+                    REMOTE_ON_OFF_FIELD)
+            elif register == COMMAND_REGISTER_ADDRESS and not is_block:
+                expected = authorization.recovery_original.get(
+                    "unbalanced_support")
             else:
                 expected = {field: authorization.recovery_original[field]
                             for field in block_fields}
@@ -7406,6 +7958,16 @@ class InteractiveControlManager:
             scope_ok = bool(
                 scope is not None and scope.kind == "feed_in_limit" and
                 scope.validate_feed_in_limit_values(proposed_value)[0])
+        elif is_remote_on_off:
+            remote_on_off_scope = authorization.scope_for(
+                REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH)
+            scope_ok = bool(
+                authorization.has_scope(
+                    REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH,
+                    REMOTE_ON_OFF_ALLOWED_VALUES) and
+                validate_remote_on_off_value(proposed_value)[0] and
+                remote_on_off_scope is not None and
+                remote_on_off_scope.kind == "remote_on_off")
         else:
             scope_ok = authorization.has_scope(register, width, allowed_values)
         if not scope_ok:
@@ -7420,6 +7982,7 @@ class InteractiveControlManager:
             if is_schedule and extended_schedule else
             "passive_schedule" if is_schedule else
             "feed_in_limit" if is_feed_in_limit else
+            "remote_on_off" if is_remote_on_off else
             "remote_power_block" if is_remote_power else
             {OPERATING_MODE_REGISTER_ADDRESS: "operating_mode",
              COMMAND_REGISTER_ADDRESS: "unbalanced_support"}.get(register))
@@ -7428,7 +7991,7 @@ class InteractiveControlManager:
                 device, gateway_command_id)
             gateway_unavailable = bool(
                 gateway_capability.get("available") is False or
-                (gateway_command_id == "feed_in_limit" and
+                (gateway_command_id in ("feed_in_limit", "remote_on_off") and
                  gateway_capability.get("available") is not True))
             if gateway_unavailable:
                 detail = ("Gateway support unavailable: " + str(
@@ -8145,6 +8708,10 @@ class InteractiveControlManager:
         elif is_feed_in_limit:
             persisted_readback = self._persist_verified_feed_in_limit_readback(
                 device, readback_words)
+        elif is_remote_on_off:
+            persisted_readback = \
+                self._persist_verified_remote_on_off_readback(
+                    device, readback_words)
         # Update current verified state only after readback matches.
         updated_verified = dict(current_verified)
         if is_block:
@@ -8170,6 +8737,9 @@ class InteractiveControlManager:
             if is_feed_in_limit:
                 session["feed_in_limit_used"] = True
                 self._mark_recovery_capture_feed_in(session)
+            if is_remote_on_off:
+                session["remote_on_off_used"] = True
+                self._mark_recovery_capture_remote_on_off(session)
             session["research_window_started_at"] = iso_now()
             session["research_window_samples"] = []
             session["research_breach_tracking"] = {}
@@ -8255,7 +8825,8 @@ class InteractiveControlManager:
             parameter_changes = {
                 parameter: {"from": current_scalar, "to": proposed_value}}
             title = {"energy_storage_mode": "Mode",
-                     "unbalanced_support": "Unbalanced Support"}.get(
+                     "unbalanced_support": "Unbalanced Support",
+                     REMOTE_ON_OFF_FIELD: "Remote on/off"}.get(
                          parameter, parameter)
             change_text = f"{title} {current_scalar} → {proposed_value}"
         marker_label = (f"Restore {change_text}" if action == "restore"
@@ -8458,6 +9029,12 @@ class InteractiveControlManager:
                             changed_keys & set(FEED_IN_LIMIT_KEYS):
                         register = FEED_IN_LIMIT_ADDRESS
                         register_width = FEED_IN_LIMIT_WIDTH
+                    elif authorization.has_scope(
+                            REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH,
+                            REMOTE_ON_OFF_ALLOWED_VALUES) and \
+                            REMOTE_ON_OFF_FIELD in changed_keys:
+                        register = REMOTE_ON_OFF_ADDRESS
+                        register_width = REMOTE_ON_OFF_WIDTH
                     elif len(authorization.command_scopes) == 1:
                         register = authorization.command_scopes[0].register_address
                         register_width = authorization.command_scopes[0].register_width
@@ -8486,6 +9063,9 @@ class InteractiveControlManager:
                         proposed_payload = {
                             field: proposed_snapshot.get(field)
                             for field in FEED_IN_LIMIT_FIELDS}
+                    elif register == REMOTE_ON_OFF_ADDRESS:
+                        proposed_payload = proposed_snapshot.get(
+                            REMOTE_ON_OFF_FIELD)
                     elif register == OPERATING_MODE_REGISTER_ADDRESS:
                         proposed_payload = proposed_snapshot.get(
                             "energy_storage_mode")
@@ -8665,6 +9245,12 @@ class InteractiveControlManager:
                 raise PhysicalCommandError(
                     f"Fresh feed-in limit readback is invalid: {reason}")
             return decoded
+        if width == 1 and register == REMOTE_ON_OFF_ADDRESS:
+            ok, reason = validate_remote_on_off_value(words[0])
+            if not ok:
+                raise PhysicalCommandError(
+                    f"Fresh 0x1104 readback is invalid: {reason}")
+            return words[0]
         if width == 1 and register == OPERATING_MODE_REGISTER_ADDRESS:
             if words[0] not in OPERATING_MODE_ALLOWED_VALUES:
                 raise PhysicalCommandError(
@@ -8742,6 +9328,8 @@ class InteractiveControlManager:
                         updated["energy_storage_mode"] = decoded
                     elif register == COMMAND_REGISTER_ADDRESS:
                         updated["unbalanced_support"] = decoded
+                    elif register == REMOTE_ON_OFF_ADDRESS:
+                        updated[REMOTE_ON_OFF_FIELD] = decoded
                     session["current_verified"] = updated
                     session["last_reconciled_at"] = observed_at
                     session["uncertain_physical_writes"] = [
@@ -9126,6 +9714,34 @@ class InteractiveControlManager:
                     }
                     insert_at = 1 if remote_changed else 0
                     steps_plan.insert(insert_at, feed_in_step)
+                remote_on_off_changed = (
+                    current_verified.get(REMOTE_ON_OFF_FIELD) !=
+                    original.get(REMOTE_ON_OFF_FIELD))
+                if remote_on_off_changed:
+                    remote_on_off_scope_for_restore = authorization.scope_for(
+                        REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH)
+                    original_remote_on_off = original.get(REMOTE_ON_OFF_FIELD)
+                    if remote_on_off_scope_for_restore is None or \
+                            remote_on_off_scope_for_restore.kind != "remote_on_off":
+                        missing_scopes.append("0x1104/1 remote on/off scope")
+                    elif not validate_remote_on_off_value(
+                            original_remote_on_off)[0] or \
+                            not remote_on_off_scope_for_restore.validate_words(
+                                [original_remote_on_off]):
+                        invalid_original.append(
+                            "captured original remote on/off value is invalid")
+                    remote_on_off_step = {
+                        "kind": "remote_on_off",
+                        "register_address": REMOTE_ON_OFF_ADDRESS,
+                        "register_width": REMOTE_ON_OFF_WIDTH,
+                        "parameter": REMOTE_ON_OFF_FIELD,
+                        "proposed_value": original_remote_on_off,
+                        "current_value": current_verified.get(
+                            REMOTE_ON_OFF_FIELD),
+                    }
+                    insert_at = ((1 if remote_changed else 0) +
+                                 (1 if feed_in_changed else 0))
+                    steps_plan.insert(insert_at, remote_on_off_step)
 
                 if not steps_plan:
                     outcome = {
@@ -9234,6 +9850,12 @@ class InteractiveControlManager:
                                            "proposed": proposed_value.get(field)}
                                    for field in FEED_IN_LIMIT_FIELDS
                                    if current_value.get(field) != proposed_value.get(field)}
+                    elif step["kind"] == "remote_on_off":
+                        proposed_value = step["proposed_value"]
+                        current_value = step["current_value"]
+                        changes = {REMOTE_ON_OFF_FIELD: {
+                            "original": current_value,
+                            "proposed": proposed_value}}
                     else:
                         proposed_value = step["proposed_value"]
                         current_value = step["current_value"]
@@ -9362,8 +9984,11 @@ class InteractiveControlManager:
                             for field in REMOTE_POWER_KEYS:
                                 updated[field] = step["proposed_value"][field]
                         elif step["kind"] == "feed_in_limit":
-                            for field in FEED_IN_LIMIT_FIELDS:
+                            for field in FEED_IN_LIMIT_KEYS:
                                 updated[field] = step["proposed_value"][field]
+                        elif step["kind"] == "remote_on_off":
+                            updated[REMOTE_ON_OFF_FIELD] = \
+                                step["proposed_value"]
                         else:
                             updated[step["parameter"]] = step["proposed_value"]
                         _archive_breach_tracking(

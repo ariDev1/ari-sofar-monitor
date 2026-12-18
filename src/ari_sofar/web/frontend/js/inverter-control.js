@@ -150,6 +150,7 @@ const state = {
   commissioningRemoteDraftValue: null,
   feedInDraftMode: null,
   feedInDraftPower: null,
+  remoteOnOffDraft: null,
   criteriaDirty: false,
   lastBreach: null,
   authFormInitialized: false,
@@ -400,6 +401,7 @@ function conciseRefusal(label, result) {
   const blockerCodes = new Set((result?.blockers || [])
     .map(item => item?.code).filter(Boolean));
   const shortLabel = label.startsWith("Feed-in limit") ? "Feed-in limit"
+    : label.startsWith("Remote power") ? "Remote on/off"
     : label.startsWith("Mode ") ? label.replace(/^Mode \d+ · /, "") + " mode"
     : label.startsWith("Extended schedule") ? "Extended schedule"
     : label;
@@ -957,6 +959,15 @@ function mountSkeleton() {
     id: "control-auth-feed-in-wrap", for: feedInScopeInput.id});
   feedInScopeWrap.append(el("span", {}, "Feed-in limitation scope"), feedInScopeInput);
   authFields.append(feedInScopeWrap);
+  const remoteOnOffScopeInput = el("select", {id: "control-auth-remote-on-off"});
+  remoteOnOffScopeInput.append(
+    el("option", {value: "false"}, "Default scopes only"),
+    el("option", {value: "true"}, "Include 0x1104/1 remote on/off scope (Self-use, not commissioned)"),
+  );
+  const remoteOnOffScopeWrap = el("label", {className: "control-field",
+    id: "control-auth-remote-on-off-wrap", for: remoteOnOffScopeInput.id});
+  remoteOnOffScopeWrap.append(el("span", {}, "Remote on/off scope"), remoteOnOffScopeInput);
+  authFields.append(remoteOnOffScopeWrap);
   const authorizeAck = el("input", {type: "checkbox", id: "control-authorize-ack"});
   const authorizeAckText = el("span", {id: "control-authorize-ack-text"}, "");
   const authorizeAckLabel = el("label", {className: "control-check", for: "control-authorize-ack"});
@@ -1210,8 +1221,30 @@ function mountSkeleton() {
     id: "control-commissioning-remote-readback"}, "Verified: —");
   commissioningRemote.append(commissioningRemoteHeading, commissioningRemoteRow,
     commissioningRemoteReadback, commissioningRemoteNote);
+  const remoteOnOffBlock = el("div", {className: "control-remote-on-off-block",
+    id: "control-remote-on-off-block", hidden: true});
+  const remoteOnOffHeading = el("div", {className: "control-setting-heading"});
+  remoteOnOffHeading.append(el("strong", {}, "Remote on/off (0x1104/1)"),
+    el("span", {className: "control-commission-tag",
+      id: "control-remote-on-off-tag"}, "Awaiting commissioning"));
+  const remoteOnOffRow = el("div", {className: "control-setting-row control-remote-on-off-row"});
+  const remoteOnOffSelect = el("select", {id: "control-remote-on-off-value",
+    "aria-label": "Remote on/off control value"});
+  remoteOnOffSelect.append(
+    el("option", {value: "1"}, "1 · Power on"),
+    el("option", {value: "0"}, "0 · Power off (operational stop only)"),
+  );
+  const remoteOnOffApply = el("button", {type: "button", className: "control-apply",
+    id: "control-remote-on-off-apply"}, "Apply remote on/off");
+  remoteOnOffRow.append(remoteOnOffSelect, remoteOnOffApply);
+  const remoteOnOffReadback = el("span", {className: "control-verified",
+    id: "control-remote-on-off-readback"}, "Verified: —");
+  const remoteOnOffNote = el("p", {className: "control-note control-note-compact",
+    id: "control-remote-on-off-note"}, "");
+  remoteOnOffBlock.append(remoteOnOffHeading, remoteOnOffRow,
+    remoteOnOffReadback, remoteOnOffNote);
   commissioningBody.append(commissioningFunctions, commissioningRemote,
-    extendedScheduleBlock);
+    remoteOnOffBlock, extendedScheduleBlock);
   commissioning.append(commissioningSummary, commissioningBody);
 
   // Experiment observation summary + expandable full criteria table.
@@ -1328,6 +1361,10 @@ function mountSkeleton() {
     feedInScopeInput, feedInScopeWrap,
     feedInBlock, feedInMode, feedInPower, feedInApply, feedInNote,
     feedInTag: document.getElementById("control-feed-in-tag"),
+    remoteOnOffScopeInput, remoteOnOffScopeWrap,
+    remoteOnOffBlock, remoteOnOffSelect, remoteOnOffApply,
+    remoteOnOffNote, remoteOnOffReadback,
+    remoteOnOffTag: document.getElementById("control-remote-on-off-tag"),
     bupApply, bupModeHint, bupReadback,
     remoteBlock, remoteSlider, remoteValue, remoteUnit, remoteApply, remoteVerified,
     remoteModeSelect,
@@ -1438,6 +1475,12 @@ function mountSkeleton() {
     });
   }
   extendedApply.addEventListener("click", () => applyExtendedSchedule());
+  remoteOnOffSelect?.addEventListener("change", () => {
+    const value = Number(remoteOnOffSelect.value);
+    state.remoteOnOffDraft = [0, 1].includes(value) ? value : null;
+    queueRender();
+  });
+  remoteOnOffApply?.addEventListener("click", () => applyRemoteOnOff());
   bupApply.addEventListener("click", () => applyBup());
   modeApply.addEventListener("click", () => applyMode());
   authOpen.addEventListener("click", () => {
@@ -1475,6 +1518,7 @@ function resetWorkspaceForDevice(deviceId) {
   clearScheduleDrafts();
   state.feedInDraftMode = null;
   state.feedInDraftPower = null;
+  state.remoteOnOffDraft = null;
   state.modeDraft = null;
   state.criteriaDirty = false;
   state.lastBreach = null;
@@ -1580,6 +1624,7 @@ function renderAuthorization(payload, manual, session) {
     e.durationInput.value = String(defaultMinutes);
     if (e.extendedScopeInput) e.extendedScopeInput.value = "false";
     if (e.feedInScopeInput) e.feedInScopeInput.value = "false";
+    if (e.remoteOnOffScopeInput) e.remoteOnOffScopeInput.value = "false";
     state.authFormInitialized = true;
   }
   const limits = setup.limits || {};
@@ -1610,6 +1655,17 @@ function renderAuthorization(payload, manual, session) {
   if (!feedInAvailable && e.feedInScopeInput) e.feedInScopeInput.value = "false";
   const feedInSelected = Boolean(feedInAvailable &&
     e.feedInScopeInput?.value === "true");
+  const remoteOnOffCap = setup.remote_on_off || {};
+  const remoteOnOffAvailable = Boolean(
+    remoteOnOffCap.available === true && !compatibility.incompatible);
+  if (e.remoteOnOffScopeWrap) {
+    e.remoteOnOffScopeWrap.hidden = !remoteOnOffAvailable;
+  }
+  if (!remoteOnOffAvailable && e.remoteOnOffScopeInput) {
+    e.remoteOnOffScopeInput.value = "false";
+  }
+  const remoteOnOffSelected = Boolean(remoteOnOffAvailable &&
+    e.remoteOnOffScopeInput?.value === "true");
   if (e.authScopeSummary) {
     e.authScopeSummary.replaceChildren();
     const heading = el("p", {className: "control-auth-scope-title"},
@@ -1633,6 +1689,12 @@ function renderAuthorization(payload, manual, session) {
            feedInSelected
              ? "Scope 0x1023/2 included by opt-in · Self-use"
              : "Requires explicit 0x1023/2 opt-in below · Self-use"],
+          ["Remote on/off",
+           remoteOnOffSelected
+             ? "Scope 0x1104/1 included by opt-in · Self-use · not commissioned"
+             : remoteOnOffAvailable
+               ? "Optional 0x1104/1 opt-in below · Self-use · not commissioned"
+               : "Requires deployed 0x1104/1 gateway rule and explicit opt-in · not commissioned"],
         ];
     for (const [label, detail] of rows) {
       const row = el("div", {className: "control-auth-scope-row"});
@@ -1668,6 +1730,11 @@ function renderAuthorization(payload, manual, session) {
             ? " and 0x1023/2 feed-in limitation (explicit opt-in included)."
             : " feed-in limitation available by opt-in below.")
           : " no feed-in scope available.") +
+        (remoteOnOffAvailable
+          ? (remoteOnOffSelected
+            ? " Remote on/off 0x1104/1 explicit opt-in included (not commissioned)."
+            : " Remote on/off 0x1104/1 available by opt-in below (not commissioned).")
+          : " Remote on/off 0x1104/1 unavailable without deployed gateway rule.") +
         ` Bounded session up to ` +
         `${formatRemaining(limits.max_session_duration_s ?? 7200)} and ` +
         `${limits.max_commands ?? 30} commands including reserved restoration.`
@@ -1717,6 +1784,11 @@ function renderAuthorization(payload, manual, session) {
     e.feedInScopeInput.disabled = Boolean(busy || !allowed ||
       ((session || auth.granted) && !manual.restoration_renewal_available) ||
       !setup.configured || compatibility.incompatible || !feedInAvailable);
+  }
+  if (e.remoteOnOffScopeInput) {
+    e.remoteOnOffScopeInput.disabled = Boolean(busy || !allowed ||
+      ((session || auth.granted) && !manual.restoration_renewal_available) ||
+      !setup.configured || compatibility.incompatible || !remoteOnOffAvailable);
   }
   updateAuthorizationButtons();
   const sessionAuth = payload.session?.authorization || {};
@@ -1803,6 +1875,7 @@ function collectAlerts(payload, session) {
     } else if (apply.request_status === "failure") {
       const commandType = String(apply.command?.command_type || "");
       const label = commandType.includes("feed_in_limit") ? "Feed-in limit"
+        : commandType.includes("remote_on_off") ? "Remote on/off"
         : commandType.includes("operating_mode") ? "Operating mode"
         : commandType.includes("passive") ? "Passive schedule"
         : commandType.includes("unbalanced") ? "Unbalanced Support"
@@ -1940,6 +2013,7 @@ function restorationFieldLabel(key) {
     unbalanced_support: "Unbalanced Support",
     feed_in_limitation_mode: "feed-in limitation mode",
     feed_in_power_limit_w: "feed-in power limit",
+    remote_on_off: "remote on/off",
   };
   return labels[key] || key.replaceAll("_", " ");
 }
@@ -2157,6 +2231,7 @@ function renderCommissioning(payload, manual, session) {
       ["active_output_limit", "Active output limit"],
       ["active_input_limit", "Active input limit"],
       ["feed_in_limit", "Feed-in limitation"],
+      ["remote_on_off", "Remote on/off control"],
       ["unbalanced_support", "Unbalanced Support"],
       ...(Number(activeMode) === 3
         ? [["extended_passive_schedule", "Extended Passive scheduling"]] : []),
@@ -2247,6 +2322,66 @@ function renderCommissioning(payload, manual, session) {
     sameText(e.commissioningRemoteNote, reason);
     e.commissioningRemoteNote.hidden = !reason;
     e.commissioningRemoteApply.textContent = spec.applyLabel;
+  }
+
+  // Remote on/off 0x1104/1: explicitly uncommissioned and kept collapsible.
+  const remoteOnOff = payload.remote_on_off_control || {};
+  const remoteOnOffCapability = capabilityFunction(payload, "remote_on_off") || {};
+  const remoteOnOffScope = (payload.physical_command?.authorization?.allowed_commands || [])
+    .some(scope => scope.kind === "remote_on_off");
+  const remoteOnOffStatus = functionOperatingStatus(payload, "remote_on_off");
+  const remoteOnOffModeBlocked = ["applicability_not_verified", "not_applicable",
+    "unsupported"].includes(remoteOnOffStatus);
+  const remoteOnOffImplemented = remoteOnOff.software_implemented ??
+    remoteOnOffCapability.software_implemented ?? true;
+  const remoteOnOffGatewayOk = (remoteOnOff.gateway_capability_available ??
+    remoteOnOffCapability.gateway_capability_available) === true;
+  const remoteOnOffGatewayReason = remoteOnOff.gateway_capability_reason ||
+    remoteOnOffCapability.gateway_capability_reason ||
+    remoteOnOffCapability.gateway_capability_status || "gateway command rule missing";
+  const remoteOnOffAuthorized = Boolean(remoteOnOff.available || remoteOnOffScope);
+  const remoteOnOffVisible = Boolean(remoteOnOffImplemented &&
+    remoteOnOffStatus !== "unsupported");
+  if (e.remoteOnOffBlock) e.remoteOnOffBlock.hidden = !remoteOnOffVisible;
+  if (e.remoteOnOffTag) {
+    const tagText = !remoteOnOffGatewayOk ? "Gateway support unavailable"
+      : functionOperatingLabel(remoteOnOffStatus);
+    sameText(e.remoteOnOffTag, tagText);
+    e.remoteOnOffTag.dataset.status = remoteOnOffGatewayOk
+      ? remoteOnOffStatus : "gateway_unavailable";
+  }
+  if (remoteOnOffVisible) {
+    const current = session?.current_verified_values?.["remote_on_off"] ??
+      remoteOnOff.current_verified?.remote_on_off ?? remoteOnOff.actual;
+    const numeric = Number.isInteger(Number(current)) ? Number(current) : 1;
+    const value = state.remoteOnOffDraft !== null
+      ? state.remoteOnOffDraft : ([0, 1].includes(numeric) ? numeric : 1);
+    if (e.remoteOnOffSelect) e.remoteOnOffSelect.value = String(value);
+    const remoteOnOffDisabled = Boolean(!canControl || !session ||
+      !remoteOnOffAuthorized || !remoteOnOffGatewayOk || remoteOnOffModeBlocked);
+    if (e.remoteOnOffSelect) e.remoteOnOffSelect.disabled = remoteOnOffDisabled;
+    if (e.remoteOnOffApply) e.remoteOnOffApply.disabled = remoteOnOffDisabled;
+    const reason = !remoteOnOffImplemented
+      ? "Not implemented."
+      : !remoteOnOffGatewayOk
+        ? `Gateway support unavailable (${String(remoteOnOffGatewayReason).replaceAll("_", " ")}).`
+        : remoteOnOffStatus === "applicability_not_verified"
+          ? `Not verified in ${modeLabel(activeMode)} mode.`
+          : remoteOnOffStatus === "not_applicable"
+            ? `Not applicable in ${modeLabel(activeMode)} mode.`
+            : remoteOnOffStatus === "unsupported"
+              ? "Unsupported by this device or firmware."
+              : !remoteOnOffAuthorized ? "Authorization required"
+                : !session ? "Session required"
+                  : !canControl ? "Authorization required"
+                    : "";
+    sameText(e.remoteOnOffNote, reason);
+    if (e.remoteOnOffNote) e.remoteOnOffNote.hidden = !reason;
+    if (e.remoteOnOffApply) e.remoteOnOffApply.title = reason;
+    sameText(e.remoteOnOffReadback,
+      `Verified: ${[0, 1].includes(numeric)
+        ? `${numeric} · ${numeric === 1 ? "Power on" : "Power off (operational stop only)"}`
+        : "—"} · not electrical isolation`);
   }
 }
 
@@ -3646,6 +3781,9 @@ async function authorizeAndStart() {
   if (setup.feed_in_limit?.available) {
     body.feed_in_limit = e.feedInScopeInput?.value === "true";
   }
+  if (setup.remote_on_off?.available) {
+    body.remote_on_off = e.remoteOnOffScopeInput?.value === "true";
+  }
   state.busy = true;
   state.message = "Creating short-lived owner-only authorization and starting session…";
   render();
@@ -3675,6 +3813,7 @@ async function authorizeAndStart() {
     clearScheduleDrafts();
     state.feedInDraftMode = null;
     state.feedInDraftPower = null;
+    state.remoteOnOffDraft = null;
     state.modeDraft = null;
     state.authDialogOpen = false;
     state.authDialogDismissed = false;
@@ -3754,6 +3893,9 @@ async function runPhysicalSequence(values, label) {
         Object.prototype.hasOwnProperty.call(values, key))) {
         state.feedInDraftMode = null;
         state.feedInDraftPower = null;
+      }
+      if (values && Object.prototype.hasOwnProperty.call(values, "remote_on_off")) {
+        state.remoteOnOffDraft = null;
       }
       const readback = applied.readback || {};
       const value = readback.decoded !== undefined ? readback.decoded : readback.value;
@@ -3919,6 +4061,47 @@ async function applyFeedInLimit() {
   }, `Feed-in limit mode ${mode} · ${power} W`);
 }
 
+async function applyRemoteOnOff() {
+  const payload = currentPayload();
+  if (!payload) return;
+  const e = state.elements;
+  const status = functionOperatingStatus(payload, "remote_on_off");
+  if (["applicability_not_verified", "not_applicable", "unsupported"].includes(status)) {
+    state.message = "Remote on/off not applied — " +
+      (status === "applicability_not_verified"
+        ? "not verified in the current operating mode"
+        : status === "not_applicable"
+          ? "not applicable in the current operating mode"
+          : "unsupported by this device or firmware") +
+      ". No write sent.";
+    render();
+    return;
+  }
+  const control = payload.remote_on_off_control || {};
+  const capability = capabilityFunction(payload, "remote_on_off") || {};
+  const gatewayAvailable = (control.gateway_capability_available ??
+    capability.gateway_capability_available) === true;
+  if (!gatewayAvailable) {
+    state.message = "Remote on/off not applied — Gateway support unavailable. No write sent.";
+    render();
+    return;
+  }
+  if (!control.available) {
+    state.message = "Remote on/off not applied — Authorization required. No write sent.";
+    render();
+    return;
+  }
+  const value = Number(e.remoteOnOffSelect?.value);
+  if (![0, 1].includes(value)) {
+    state.message = "Remote on/off value must be 0 (power off) or 1 (power on).";
+    render();
+    return;
+  }
+  state.remoteOnOffDraft = value;
+  await runPhysicalSequence({remote_on_off: value},
+    value === 0 ? "Remote power off (0)" : "Remote power on (1)");
+}
+
 async function applyExtendedSchedule() {
   const payload = currentPayload();
   if (!payload) return;
@@ -4041,6 +4224,7 @@ async function restoreAndFinish() {
     clearScheduleDrafts();
     state.feedInDraftMode = null;
     state.feedInDraftPower = null;
+    state.remoteOnOffDraft = null;
     state.modeDraft = null;
     state.remoteDraftMode = "reactive_q";
     state.remoteDraftValue = null;
@@ -4214,6 +4398,8 @@ export async function loadControlTechnicalDiagnostics(deviceId, host) {
     lines.push(`Remote power control: ${JSON.stringify(payload.remote_power_control || {})}`);
     lines.push(`Feed-in limitation capability: ${JSON.stringify(setup.feed_in_limit || {})}`);
     lines.push(`Feed-in limitation control: ${JSON.stringify(payload.feed_in_limit_control || {})}`);
+    lines.push(`Remote on/off capability: ${JSON.stringify(setup.remote_on_off || {})}`);
+    lines.push(`Remote on/off control: ${JSON.stringify(payload.remote_on_off_control || {})}`);
     lines.push(`Gateway capability probe: ${JSON.stringify((payload.control_capabilities || payload.capabilities || {}).gateway_capability_probe || {})}`);
     lines.push(`Restrictions: ${(payload.restrictions || []).map(item => item.code).join(", ") || "(none)"}`);
     if (session) {

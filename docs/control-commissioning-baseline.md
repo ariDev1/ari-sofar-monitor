@@ -31,7 +31,8 @@ electrical regulation, priority, settling or energy-transfer outcome.
 | PCC purchase `0x106A/1`, `0x106B/1`; bias `0x1069/1` | Display only | No write rule | Unverified | **No** | Not modified | Mask declares unsupported; `0x1069` strictly read-only calibration. No procedure. |
 | Peak Shaving `0x1110=4`, `0x1130–0x1135` | Display/matrix only | No write rule | Unverified | **No** | Not modified | Parameters unread/conflicting/mask-unsupported; not offered. Needs read-only acquisition and semantics first. |
 | TOU `0x1110=1` / timed `0x1110=2`, `0x1112`, `0x1113–0x112F` | Display/matrix only | No write rule | Unverified | **No** | Not modified | Rule/selector semantics not acquired; not exposed. |
-| Remote on/off `0x1104/1`; SVG `0x110C/1`; ramp `0x110A`, response `0x110B` | Display/research only | No write rule | Unverified | **No** | Not modified | `0x1104` not electrical isolation; `0x110C` mask-unsupported; `0x110A` units/grouping conflict. |
+| Remote on/off `0x1104/1` | **Yes — software implemented, gated, uncommissioned** | **Prepared, not deployed**; exact `0x1104/1 {0,1}` rule code only | Self-use applicable; Passive/others fail closed | **No** | **No** (native `[1]` preserved) | Kept in collapsed Commissioning. Not electrical isolation. Requires separately authorized gateway rule deployment, fresh readback, FC16 acceptance/grouping/recovery verification and exact original `[1]`/`[0]` restoration. |
+| SVG `0x110C/1`; ramp `0x110A`, response `0x110B` | Display/research only | No write rule | Unverified | **No** | Not modified | `0x110C` mask-unsupported; `0x110A` units/grouping conflict; `0x110B` interaction/fresh readback unresolved. |
 | Per-phase active/reactive setpoints / future mechanisms | None documented | None | None | **No** | Not modified | No validated API found. Requires manufacturer/evidence validation before implementation; Unbalanced Support is not a per-phase power target. |
 
 Capability responses (`control_capabilities` / `capabilities` / `manual_research`)
@@ -159,6 +160,19 @@ items are evidenced; electrical regulation remains a separate research record.
       `54678d5a-5fa8-49af-a23b-371e6b45b0d2`). Explicit opt-in authorization
       remains required for every feed-in session.
 
+**Remote on/off (`0x1104/1`)**
+- [x] Software implementation, exact `{0,1}` scope, explicit opt-in
+      authorization, preflight, readback persistence, audit, ordered
+      restoration and standalone recovery implemented synthetically.
+- [x] Kept in collapsed Commissioning; not presented as electrical isolation;
+      Passive/other-mode operation fails closed.
+- [ ] Exact deployed gateway `0x1104/1 {0,1}` rule — **not deployed**
+      (production gateway remains at 5 command rules).
+- [ ] Supervised ARI physical write/readback/observation/restoration — **not
+      physically commissioned**. V1.22 write-address note `0x10A5` is treated
+      as an apparent typo; FC16 acceptance/grouping and power-off recovery
+      remain unverified.
+
 **Unbalanced Support (`0x1038/1`)**
 - [x] Software/gateway path exists; mode compatibility Self-use.
 - [x] Single supervised write rejection (`0x04`) and unchanged readback recorded.
@@ -221,7 +235,11 @@ Synthetic/simulated-hardware coverage now includes:
   verification before serial transmission.
 
 No faults were injected into the live inverter; all negative/uncertain cases
-use synthetic clients/fixtures.
+use synthetic clients/fixtures. The new `0x1104` remote on/off path includes
+synthetic coverage for scope/gateway validation, missing-gateway refusal,
+explicit opt-in and restoration-only renewal, Self-use apply/readback/audit,
+Passive-mode refusal, exact restoration and standalone recovery; it remains
+uncommissioned and is not offered until a separate gateway rule deployment.
 
 ## 5. Comfortable operator workflow
 
@@ -233,9 +251,10 @@ feed-in limitation now appear in the normal Self-use AC-regulation interface
 (feed-in remains explicit-authorization opt-in). The active regulation line
 shows whether Q mode or PF mode is active and notes their mutual exclusion,
 plus active-limit enable and values. The authorization dialog lists each
-function's required scope separately from the operating-mode selector. Only
-unavailable/unresolved Unbalanced Support and extended Passive remain in the
-collapsed Commissioning section. Requested, transmitted and physically verified
+function's required scope separately from the operating-mode selector.
+Unavailable/unresolved Unbalanced Support, extended Passive and the new
+uncommissioned remote on/off `0x1104/1` control remain in the collapsed
+Commissioning section. Requested, transmitted and physically verified
 values stay distinct; detailed protocol, raw readback, preflight, verification
 record, timing and audit evidence remain in Diagnostics.
 
@@ -358,15 +377,42 @@ bounded schedule rules apply: Passive `3` prerequisite, exact ten-word block
 proposal within explicit scope, immediate readback, measured sign/scope
 verification and exact ten-word original restoration before mode restoration.
 
-### 7.7 Future validated mechanisms
+### 7.7 Remote on/off `0x1104/1` — implemented, withheld pending gateway rule
+
+1. No gateway permission is deployed for this command. A separate owner
+   authorization is required before adding exactly one `0x1104/1` FC16 rule
+   with `allowed_values = [0, 1]`; verify read-only `/v1/status` afterward.
+   Do not add a generic write route or broaden any other rule.
+2. Preconditions after that separate deployment: ARI selected
+   (`inverter_home`, `V120005`/`01.36`, channel `inverter_1`, slave 1);
+   verified Self-use mode `0x1110=0`, on-grid state `2`; fresh
+   electrical/fault/BMS/remote1-mask and fresh `0x1104` readback `[1]`; explicit
+   `remote_on_off` opt-in authorization with exact `{0,1}` scope. Confirm
+   `independent_shutdown_ready` and keep independent electrical shutdown ready
+   — `0x1104=0` is an operational stop, **not electrical isolation**.
+3. First bounded command: target `0` (power off) from `[1]`; verify gateway
+   ACK, immediate FC03 readback `[0]`, classification `verified_readback`;
+   observe inverter operating state, PCC L1/L2/L3/total, inverter AC, battery,
+   PV, DC bus, faults/BMS and communication continuity over a bounded window.
+   Power-off may stop conversion/export and protocol/communication behaviour is
+   not guaranteed.
+4. Restore exact captured original `[1]` (power on); verify readback,
+   classification and recovery/start behavior; then finish session and confirm
+   no active authorization remains. No automatic retries.
+5. Abort on preflight failure, readback mismatch, exception, unexpected
+   fault/BMS/state change, loss of control communication, or operator stop. If
+   readback/communication fails after transmission, treat as uncertain write
+   and use explicit reconciliation/restoration; never retry blindly.
+
+### 7.8 Future validated mechanisms
 
 Watchdog/fallback (`0x1184`/`0x1185`), PCC purchase (`0x106A`/`0x106B`), PCC
 bias (`0x1069` read-only calibration), Peak Shaving (`0x1110=4`,
-`0x1130–0x1135`), TOU/timed modes and rule blocks, remote start/stop
-(`0x1104`), SVG (`0x110C`), ramp/response (`0x110A`/`0x110B`) and per-phase
-setpoints require documented semantics, reviewed readback/mask evidence,
-implementation and separate authorization before a procedure can be written.
-They remain display/read-only research inventory; no write route is offered.
+`0x1130–0x1135`), TOU/timed modes and rule blocks, SVG (`0x110C`),
+ramp/response (`0x110A`/`0x110B`) and per-phase setpoints require documented
+semantics, reviewed readback/mask evidence, implementation and separate
+authorization before a procedure can be written. They remain display/read-only
+research inventory; no write route is offered.
 
 
 ## 8. Supervised ARI physical commissioning results (2026-12-18)
@@ -411,3 +457,17 @@ The old `in_progress` audit row `f3beadf8-61d7-4bc0-8c4e-fe56d0933703`
 zero physical audit events**, with `physical_transmission=false` and no
 matching recovery snapshot. It is not an active session or unresolved
 restoration; its historical audit rows and hash chain were left untouched.
+
+### Remote on/off `0x1104/1` increment (software-only, no physical write)
+
+The remote on/off mechanism is now implemented in software behind an explicit
+`remote_on_off` opt-in, exact gateway rule gating, preflight, immediate-readback
+persistence, audit, ordered restoration and standalone recovery. **No gateway
+rule deployment, physical Modbus write, authorization-file creation, service
+restart or Labor change was performed.** The deployed production gateway still
+advertises its five existing rules and no `0x1104/1` rule, so the control is
+shown only in collapsed Commissioning as gateway-support-unavailable and
+authorization opt-in is refused. See
+[remote on/off 0x1104 control](research/remote-on-off-0x1104-control.md) and
+`docs/research/control-coverage-and-latency.md` for remaining blockers and the
+next separately authorized commissioning steps.

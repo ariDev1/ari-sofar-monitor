@@ -258,6 +258,41 @@ restore returned `ALREADY_ORIGINAL_NO_WRITE` without transmitting, the session
 ended, and the temporary authorization was removed. No retry or additional
 register write occurred.
 
+## 10. Remote on/off 0x1104/1 — implemented, gated and uncommissioned
+
+Status 2026-12-18: the exact single-word FC16 `0x1104/1` `{0 power off, 1 power
+on}` control is software-implemented behind an explicit `remote_on_off`
+authorization opt-in and exact deployed gateway rule verification. It is kept
+inside the collapsed **Commissioning** section (not the normal AC regulation
+block) and is never presented as electrical isolation or independent shutdown.
+
+* Scope kind `remote_on_off`, register `0x1104`, width `1`, allowed values
+  `{0, 1}`; explicit opt-in field `remote_on_off` adds only this scope.
+* Capability resolution exposes software implementation, firmware registration,
+  gateway rule availability, operating-mode applicability, physical
+  commissioning and active authorization separately. Self-use/on-grid
+  applicability is verified; Passive/other modes fail closed; physical
+  commissioning remains false.
+* `gateway/config.py` and capability matching know the exact `0x1104/1` rule
+  shape, but **the deployed gateway was not changed or redeployed** and does
+  not yet advertise it. Production therefore reports gateway support
+  unavailable and refuses opt-in until a separately authorized gateway
+  deployment.
+* Preflight requires exact scope, only the `remote_on_off` change, remote1 mask
+  support, persisted/fresh `0x1104` readback, fresh electrical/fault/BMS
+  evidence, on-grid state 2 and verified Self-use mode for apply. It warns that
+  the V1.22 write-address note `0x10A5` is an apparent typo, that power-off is
+  operational only, and that interactions/power-off recovery are unverified.
+* Verified execution requires FC16 acknowledgment plus exact immediate FC03
+  readback; readback is persisted as auxiliary evidence and audit/verification
+  records. Restoration uses exact captured original `[0]`/`[1]`; ordered
+  restoration places it after remote power block/feed-in and before
+  schedule/mode where present. Uncertain-write reconciliation and standalone
+  recovery support `0x1104` synthetically. No automatic retries.
+* Browser tests confirm collapsed Commissioning placement, missing-gateway
+  disabled state and a synthetic gateway-supported apply/restore flow.
+  Detailed evidence/blockers: [remote on/off 0x1104 control](research/remote-on-off-0x1104-control.md).
+
 
 ## 10. Restricted authorized execution for exact 0x1110 operating mode
 

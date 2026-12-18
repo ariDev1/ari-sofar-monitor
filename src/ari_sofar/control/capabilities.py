@@ -109,6 +109,7 @@ ARI_FIRMWARE_PROFILE = FirmwareProfile(
     implemented_commands=(
         "operating_mode", "passive_schedule", "unbalanced_support",
         "remote_power_block", "passive_schedule_extended", "feed_in_limit",
+        "remote_on_off",
     ),
     default_commissioned_commands=(
         "operating_mode", "passive_schedule", "remote_power_block",
@@ -135,6 +136,7 @@ LABOR_FIRMWARE_PROFILE = FirmwareProfile(
     implemented_commands=(
         "operating_mode", "passive_schedule", "unbalanced_support",
         "remote_power_block", "passive_schedule_extended", "feed_in_limit",
+        "remote_on_off",
     ),
     default_commissioned_commands=(),
     firmware_write_verified=False,
@@ -151,7 +153,7 @@ GENERIC_FIRMWARE_PROFILE = FirmwareProfile(
     protocol_version="",
     implemented_commands=(
         "operating_mode", "passive_schedule", "unbalanced_support",
-        "remote_power_block", "feed_in_limit",
+        "remote_power_block", "feed_in_limit", "remote_on_off",
     ),
     default_commissioned_commands=(),
     firmware_write_verified=False,
@@ -311,6 +313,20 @@ COMMAND_DEFINITIONS = (
               "1 default feed-in/anti-backflow are available; unresolved modes "
               "2/3 are not offered. Non-negative multiples of 100 W within "
               "signed-safe raw 0..32767.")),
+    CommandDefinition(
+        id="remote_on_off",
+        label="Remote on/off control (0x1104/1)",
+        kind="remote_on_off",
+        register_address=0x1104, width=1, allowed_values=(0, 1),
+        category="ac_power_regulation",
+        mask_name="remote1_mask", mask_address=0x1100,
+        implemented=True,
+        note=("Single-word FC16 0x1104 {0 power off, 1 power on} implemented "
+              "behind explicit remote_on_off opt-in and exact gateway rule; "
+              "not physically commissioned and kept in Commissioning. V1.22 "
+              "write note address 0x10A5 is an apparent typo. This is an "
+              "operational stop/start control, never electrical isolation; "
+              "grouping, firmware write acceptance and recovery are unverified.")),
 )
 
 COMMAND_BY_ID = {item.id: item for item in COMMAND_DEFINITIONS}
@@ -328,6 +344,7 @@ FUNCTION_COMMANDS = (
     {"id": "extended_passive_schedule", "label": "Extended Passive scheduling", "command_id": "passive_schedule_extended"},
     {"id": "unbalanced_support", "label": "Unbalanced Support", "command_id": "unbalanced_support"},
     {"id": "feed_in_limit", "label": "Feed-in limitation", "command_id": "feed_in_limit"},
+    {"id": "remote_on_off", "label": "Remote on/off control", "command_id": "remote_on_off"},
 )
 
 
@@ -586,7 +603,8 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             gateway_reason = "deployed_gateway_command_rule_not_verified"
             gateway_observed_at = None
             gateway_rule = None
-        if definition.id == "feed_in_limit" and gateway_available is not True:
+        if definition.id in ("feed_in_limit", "remote_on_off") and \
+                gateway_available is not True:
             gateway_available = False
         reasons: list[str] = []
         if not definition.implemented:
@@ -609,7 +627,8 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             status = "unavailable"
             reasons.append("extended_passive_semantics_or_gateway_rule_unverified")
         elif gateway_available is False or (
-                definition.id == "feed_in_limit" and gateway_available is not True):
+                definition.id in ("feed_in_limit", "remote_on_off") and
+                gateway_available is not True):
             status = "unavailable"
             reasons.append(gateway_reason or "gateway_capability_unavailable")
         elif not commissioned:
@@ -889,6 +908,7 @@ def capability_for_scope(capabilities: Mapping[str, Any], kind: str) -> dict[str
         "unbalanced_support": "unbalanced_support",
         "remote_power_block": "remote_power_block",
         "feed_in_limit": "feed_in_limit",
+        "remote_on_off": "remote_on_off",
         "single_u16": "unbalanced_support",
     }.get(kind, kind)
     for item in capabilities.get("commands") or ():

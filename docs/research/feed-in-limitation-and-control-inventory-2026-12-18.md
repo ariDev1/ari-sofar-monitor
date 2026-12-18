@@ -173,9 +173,13 @@ distinct measurements; readback is never treated as proof of settling.
   No mode selector is exposed and no register in that block is writable.
 * **Off-grid/generator modes 5/6/7:** conflicting/unresolved enums remain
   unavailable.
-* **Remote start/stop `0x1104`:** documented 0/1, readable `[1]` on both, but
-  no reviewed physical command route is enabled and it is never presented as
-  independent electrical isolation.
+* **Remote start/stop `0x1104`:** documented 0/1, readable `[1]` on both.
+  Software implementation is now added behind explicit `remote_on_off` opt-in
+  and exact gateway rule gating, kept in collapsed Commissioning and never
+  presented as independent electrical isolation. The production gateway does
+  **not** yet advertise the `0x1104/1` rule (no deployment was performed), so
+  opt-in remains refused; physical write/readback/recovery are unverified. See
+  [remote on/off 0x1104 control](remote-on-off-0x1104-control.md).
 * **SVG `0x110C`:** mask-unsupported on both devices; no request or write.
 
 ## 6. Priority E — Unbalanced Support `0x1038`
@@ -238,6 +242,11 @@ per-function physical commissioning:
    fresh gateway pre-write readback. Separately authorized ARI/Labor read-only
    FC03 of `0x110A`, `0x110B` (and separately allowlisted `0x1130/2`,
    `0x1132/2`) remains outstanding.
+3. Remote on/off `0x1104/1` is implemented/gated but uncommissioned. The
+   production gateway still has no `0x1104/1` rule; a separate owner
+   authorization is required first for deployment of that exact rule and then
+   for one supervised `[1] -> [0]` apply → observation → exact `[1]`
+   restoration sequence. No gateway permission was deployed in this increment.
 3. Manufacturer/V120005 confirmation for any remaining mode-to-label map,
    `0x1024` signedness/range beyond the reviewed non-negative range,
    `0x118D`/`0x118F` sign/scope and ten-word FC16 grouping, timeout action-1/

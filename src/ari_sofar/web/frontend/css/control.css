@@ -446,6 +446,18 @@
   margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--row-divider);
 }
 .control-feed-in-block { margin-top: 3px; }
+.control-remote-on-off-block {
+  display: grid; gap: 2px; margin-top: 3px; padding-top: 3px;
+  border-top: 1px solid var(--row-divider); min-width: 0;
+}
+.control-remote-on-off-block[hidden] { display: none; }
+.control-remote-on-off-row { gap: 3px; flex-wrap: wrap; }
+.control-remote-on-off-row select {
+  flex: 1 1 150px; min-height: 23px; padding: 1px 4px;
+  background: var(--input); color: var(--text); border: 1px solid var(--border-strong);
+  font: 600 0.54rem var(--mono);
+}
+.control-remote-on-off-block .control-note-compact { color: var(--warning); }
 
 /* Experiment observation summary + expandable quantitative detail */
 .control-experiment { display: grid; gap: 2px; padding: 4px 6px; }
@@ -594,7 +606,8 @@
 .control-auth-dialog #control-auth-compatibility-note[data-tone="warning"] { color: var(--warning); }
 .control-auth-dialog #control-auth-compatibility-note[data-tone="danger"] { color: var(--danger); }
 .control-auth-dialog #control-auth-extended-wrap[hidden],
-.control-auth-dialog #control-auth-feed-in-wrap[hidden] { display: none; }
+.control-auth-dialog #control-auth-feed-in-wrap[hidden],
+.control-auth-dialog #control-auth-remote-on-off-wrap[hidden] { display: none; }
 .control-auth-dialog .control-field { color: var(--muted); font: 600 0.68rem var(--sans); }
 .control-auth-dialog .control-field input,
 .control-auth-dialog .control-field select {

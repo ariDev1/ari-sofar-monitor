@@ -455,6 +455,7 @@ def _parse_channel(channel_id, raw, config_path: Path) -> GatewayChannelConfig:
 
 REVIEWED_COMMAND_RULES = {
     (0x1038, 1, 16): (0, 1),
+    (0x1104, 1, 16): (0, 1),
     (0x1110, 1, 16): (0, 3),
 }
 PASSIVE_SCHEDULE_KEY = (0x1187, 6, 16)
@@ -619,8 +620,9 @@ def _validate_command_rule(raw_rule, *, prefix: str) -> GatewayCommandRule:
             feed_in_bounds=tuple(bounds))
     if key not in REVIEWED_COMMAND_RULES:
         raise GatewayConfigurationError(
-            f"{prefix}.register_address is restricted to exact 0x1038, 0x1110, "
-            "six-word 0x1187, five-word 0x1105 or two-word 0x1023")
+            f"{prefix}.register_address is restricted to exact 0x1038, 0x1104, "
+            "0x1110, six-word 0x1187, ten-word 0x1187, five-word 0x1105 or "
+            "two-word 0x1023")
     allowed = {"register_address", "width", "function_code", "allowed_values"}
     unknown = sorted(set(raw_rule) - allowed)
     if unknown:

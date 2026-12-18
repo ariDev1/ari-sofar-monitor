@@ -61,6 +61,10 @@ def _rule_matches(rule: Mapping[str, Any], command_id: str) -> bool:
         values = rule.get("allowed_values")
         return (address == 0x1038 and width == 1 and
                 isinstance(values, list) and sorted(values) == [0, 1])
+    if command_id == "remote_on_off":
+        values = rule.get("allowed_values")
+        return (address == 0x1104 and width == 1 and
+                isinstance(values, list) and sorted(values) == [0, 1])
     if command_id == "feed_in_limit":
         if not (address == 0x1023 and width == 2 and
                 rule.get("kind") == "feed_in_limit"):

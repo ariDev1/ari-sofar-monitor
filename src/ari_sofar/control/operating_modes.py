@@ -164,6 +164,14 @@ FUNCTION_MODE_APPLICABILITY: dict[str, dict[int, str]] = {
         1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
         4: APPLICABILITY_NOT_VERIFIED,
     },
+    # Remote on/off is documented in the remote-control block without a mode
+    # prerequisite. Supervised commissioning is restricted to verified
+    # Self-use/on-grid; Passive and other mode interactions fail closed.
+    "remote_on_off": {
+        0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
 }
 
 COMMAND_MODE_APPLICABILITY: dict[str, dict[int, str]] = {
@@ -197,6 +205,11 @@ COMMAND_MODE_APPLICABILITY: dict[str, dict[int, str]] = {
         1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
         4: APPLICABILITY_NOT_VERIFIED,
     },
+    "remote_on_off": {
+        0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
 }
 
 EVIDENCE_NOTES = (
@@ -205,11 +218,12 @@ EVIDENCE_NOTES = (
     "ARI V120005/01.36 commissioning evidence: Self-use<->Passive transitions, "
     "reactive Q in Self-use/on-grid and six-word Passive Gdes/Blo/Bup writes "
     "readback-verified.",
-    "No commissioning evidence establishes AC regulation, feed-in limitation or "
-    "Unbalanced Support behavior in Passive or other operating modes; those "
-    "cells remain applicability_not_verified and fail closed.",
+    "No commissioning evidence establishes AC regulation, feed-in limitation, "
+    "remote on/off or Unbalanced Support behavior in Passive or other operating "
+    "modes; those cells remain applicability_not_verified and fail closed.",
     "PF/active limits, Unbalanced Support (once rejected 0x04), extended Passive "
-    "scheduling and feed-in limitation remain awaiting physical commissioning.",
+    "scheduling, feed-in limitation and remote on/off remain awaiting physical "
+    "commissioning where applicable.",
 )
 
 

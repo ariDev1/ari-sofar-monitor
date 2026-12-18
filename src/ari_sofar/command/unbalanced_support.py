@@ -128,6 +128,10 @@ REMOTE_POWER_MAX_BOUNDS = {
     "reactive_power_setpoint_raw": (-1000, 1000),
     "power_factor_setpoint_raw": (-100, 100),
 }
+REMOTE_ON_OFF_ADDRESS = 0x1104
+REMOTE_ON_OFF_WIDTH = 1
+REMOTE_ON_OFF_FIELD = "remote_on_off"
+REMOTE_ON_OFF_ALLOWED_VALUES = (0, 1)
 FEED_IN_LIMIT_ADDRESS = 0x1023
 FEED_IN_LIMIT_WIDTH = 2
 FEED_IN_LIMIT_FIELDS = (
@@ -177,6 +181,13 @@ SUPPORTED_COMMAND_POLICIES = {
         "allowed_values": None,
         "fields": REMOTE_POWER_FIELDS,
         "hex": "0x1105",
+    },
+    REMOTE_ON_OFF_ADDRESS: {
+        "kind": "remote_on_off",
+        "parameter": "remote_on_off",
+        "width": REMOTE_ON_OFF_WIDTH,
+        "allowed_values": REMOTE_ON_OFF_ALLOWED_VALUES,
+        "hex": "0x1104",
     },
     FEED_IN_LIMIT_ADDRESS: {
         "kind": "feed_in_limit",
@@ -245,8 +256,8 @@ def command_policy_for(register_address: int, allowed_values=None,
         policy = SUPPORTED_COMMAND_POLICIES.get(register_address)
     if policy is None:
         raise PhysicalCommandError(
-            "Physical command register must be exact 0x1038, 0x1110, 0x1187 "
-            "(6 or 10 words), 0x1105 or 0x1023")
+            "Physical command register must be exact 0x1038, 0x1104, 0x1110, "
+            "0x1187 (6 or 10 words), 0x1105 or 0x1023")
     expected = policy.get("allowed_values")
     if expected is not None:
         if allowed_values is None or tuple(sorted(allowed_values)) != tuple(sorted(expected)):
@@ -390,6 +401,46 @@ def decode_feed_in_limit_block(words: Any) -> dict[str, int]:
         "feed_in_limitation_mode": mode,
         "feed_in_power_limit_w": raw_power * 100,
     }
+
+
+def validate_remote_on_off_value(value: Any) -> tuple[bool, str | None]:
+    """Validate the documented 0x1104 remote on/off enum {0 power off, 1 on}."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False, "remote_on_off_must_be_integer"
+    if value not in REMOTE_ON_OFF_ALLOWED_VALUES:
+        return False, "remote_on_off_must_be_0_or_1"
+    return True, None
+
+
+def remote_on_off_value_from_config(
+        config: Mapping[str, Any] | None) -> int | None:
+    """Return the reviewed 0x1104 value from persisted FC03 configuration evidence."""
+    config = config or {}
+    record = config.get(REMOTE_ON_OFF_FIELD)
+    if record is None:
+        record = config.get("remote_on_off_control")
+    if not isinstance(record, Mapping):
+        return None
+    raw = record.get("raw_words")
+    if isinstance(raw, (list, tuple)) and len(raw) == 1:
+        candidate = raw[0]
+        if not isinstance(candidate, bool) and candidate in REMOTE_ON_OFF_ALLOWED_VALUES:
+            return int(candidate)
+    value = record.get("value")
+    if isinstance(value, Mapping) and isinstance(value.get("fields"), Mapping):
+        fields = value.get("fields") or {}
+        field = fields.get(REMOTE_ON_OFF_FIELD) or fields.get("remote_on_off_control")
+        if isinstance(field, Mapping):
+            value = field.get("value", field.get("decoded_candidate"))
+            field_raw = field.get("raw_words")
+            if isinstance(field_raw, (list, tuple)) and len(field_raw) == 1:
+                candidate = field_raw[0]
+                if not isinstance(candidate, bool) and \
+                        candidate in REMOTE_ON_OFF_ALLOWED_VALUES:
+                    return int(candidate)
+    if not isinstance(value, bool) and value in REMOTE_ON_OFF_ALLOWED_VALUES:
+        return int(value)
+    return None
 
 
 @dataclass(frozen=True)
@@ -549,7 +600,7 @@ def parse_physical_command_scope(raw: Any) -> PhysicalCommandScope:
     function_code = raw.get("function_code", COMMAND_FUNCTION_CODE)
     if function_code != COMMAND_FUNCTION_CODE or isinstance(function_code, bool):
         raise PhysicalCommandError("Physical authorization function code must be FC16")
-    if kind in (None, "unbalanced_support", "operating_mode"):
+    if kind in (None, "unbalanced_support", "operating_mode", "remote_on_off"):
         allowed = {"kind", "register_address", "width", "function_code",
                    "allowed_values"}
         unknown = sorted(set(raw) - allowed)
@@ -562,9 +613,14 @@ def parse_physical_command_scope(raw: Any) -> PhysicalCommandScope:
         elif register_address == OPERATING_MODE_REGISTER_ADDRESS:
             expected_kind, expected_width, expected_values = (
                 "operating_mode", 1, OPERATING_MODE_ALLOWED_VALUES)
+        elif register_address == REMOTE_ON_OFF_ADDRESS:
+            expected_kind, expected_width, expected_values = (
+                "remote_on_off", REMOTE_ON_OFF_WIDTH,
+                REMOTE_ON_OFF_ALLOWED_VALUES)
         else:
             raise PhysicalCommandError(
-                "Physical authorization register must be exact 0x1038, 0x1110 or 0x1187")
+                "Physical authorization register must be exact 0x1038, 0x1104, "
+                "0x1110 or 0x1187")
         if kind not in (None, expected_kind):
             raise PhysicalCommandError(
                 f"Physical command kind {kind!r} does not match 0x{register_address:04X}")
@@ -878,6 +934,8 @@ class PhysicalCommandAuthorization:
                   else SUPPORTED_COMMAND_POLICIES[primary.register_address])
         if primary.kind == "feed_in_limit":
             policy = SUPPORTED_COMMAND_POLICIES[FEED_IN_LIMIT_ADDRESS]
+        elif primary.kind == "remote_on_off":
+            policy = SUPPORTED_COMMAND_POLICIES[REMOTE_ON_OFF_ADDRESS]
         return {
             "authorization_id": self.authorization_id,
             "operator": self.operator,
@@ -1085,16 +1143,23 @@ def load_physical_command_authorization(
         )
         original_set = set(original) if isinstance(original, Mapping) else set()
         has_unbalanced_original = "unbalanced_support" in original_set
-        original_set_without_unbalanced = (
-            original_set - {"unbalanced_support"}
-            if has_unbalanced_original else original_set)
+        has_remote_on_off_original = REMOTE_ON_OFF_FIELD in original_set
+        optional_original_keys = set()
+        if has_unbalanced_original:
+            optional_original_keys.add("unbalanced_support")
+        if has_remote_on_off_original:
+            optional_original_keys.add(REMOTE_ON_OFF_FIELD)
+        original_set_without_optional = original_set - optional_original_keys
         if not isinstance(original, Mapping) or \
-                original_set_without_unbalanced not in allowed_original_key_sets or \
+                original_set_without_optional not in allowed_original_key_sets or \
                 any(isinstance(v, bool) or not isinstance(v, int)
                     for v in original.values()) or \
                 original["energy_storage_mode"] not in OPERATING_MODE_ALLOWED_VALUES or \
                 (has_unbalanced_original and
-                 original.get("unbalanced_support") not in COMMAND_ALLOWED_VALUES):
+                 original.get("unbalanced_support") not in COMMAND_ALLOWED_VALUES) or \
+                (has_remote_on_off_original and
+                 validate_remote_on_off_value(
+                     original.get(REMOTE_ON_OFF_FIELD))[0] is False):
             raise PhysicalCommandError("Restoration authorization requires exact original mode and schedule")
         has_remote_original = bool(original_set & remote_original_keys)
         has_extended_original = (
@@ -1133,13 +1198,17 @@ def load_physical_command_authorization(
             expected_addresses.add(FEED_IN_LIMIT_ADDRESS)
         if has_unbalanced_original:
             expected_addresses.add(COMMAND_REGISTER_ADDRESS)
+        if has_remote_on_off_original:
+            expected_addresses.add(REMOTE_ON_OFF_ADDRESS)
         if set((scope.register_address for scope in scopes)) != expected_addresses:
             raise PhysicalCommandError(
                 "Restoration authorization requires only mode and schedule scopes"
                 + (" plus exact remote power block" if has_remote_original else "")
                 + (" plus exact feed-in limit block" if has_feed_in_original else "")
                 + (" plus exact Unbalanced Support scope"
-                   if has_unbalanced_original else ""))
+                   if has_unbalanced_original else "")
+                + (" plus exact remote on/off scope"
+                   if has_remote_on_off_original else ""))
         schedule_scope = next(scope for scope in scopes
                               if scope.register_address == PASSIVE_SCHEDULE_REGISTER_ADDRESS)
         if has_extended_original:
@@ -1186,10 +1255,21 @@ def load_physical_command_authorization(
                         sorted(COMMAND_ALLOWED_VALUES)):
                 raise PhysicalCommandError(
                     "Restoration Unbalanced Support scope is invalid")
+        if has_remote_on_off_original:
+            remote_on_off_scope = next(
+                scope for scope in scopes
+                if scope.register_address == REMOTE_ON_OFF_ADDRESS)
+            if remote_on_off_scope.kind != "remote_on_off" or \
+                    remote_on_off_scope.register_width != REMOTE_ON_OFF_WIDTH or \
+                    remote_on_off_scope.allowed_values != tuple(
+                        sorted(REMOTE_ON_OFF_ALLOWED_VALUES)):
+                raise PhysicalCommandError(
+                    "Restoration remote on/off scope is invalid")
         expected_commands = (RESTORATION_MAX_COMMANDS +
                              (1 if has_remote_original else 0) +
                              (1 if has_feed_in_original else 0) +
-                             (1 if has_unbalanced_original else 0))
+                             (1 if has_unbalanced_original else 0) +
+                             (1 if has_remote_on_off_original else 0))
         # One additional command is permitted when an explicit temporary
         # Passive transition is required before restoring a non-original
         # schedule while the session already returned to Self-use.
@@ -3578,6 +3658,366 @@ def build_feed_in_limit_plan(device_id: str, firmware: str, *,
     }
 
 
+def evaluate_remote_on_off_preflight(
+    *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
+    authorization: PhysicalCommandAuthorization | None,
+    protocol_version: str | None = None,
+    gateway_channel: str | None = None,
+    original_value: Any, proposed_value: Any, changes: Mapping[str, Any],
+    current_value: Any = None, current_verified_at: str | None = None,
+    action: str = "apply", now: datetime | None = None,
+) -> dict[str, Any]:
+    """Command-specific safety/evidence preflight for exact FC16 0x1104/1."""
+    blockers: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+
+    def block(code: str, detail: str, **extra):
+        blockers.append({"code": code, "detail": detail, **extra})
+
+    def warn(code: str, detail: str, **extra):
+        warnings.append({"code": code, "detail": detail, **extra})
+
+    if authorization is None:
+        block("physical_authorization_missing",
+              "No short-lived owner-only physical write authorization file exists")
+    else:
+        _identity_blockers(
+            block, authorization, device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version,
+            gateway_channel=gateway_channel)
+        scope = authorization.scope_for(REMOTE_ON_OFF_ADDRESS,
+                                        REMOTE_ON_OFF_WIDTH)
+        if authorization.function_code != COMMAND_FUNCTION_CODE or \
+                scope is None or scope.kind != "remote_on_off":
+            block("physical_authorization_scope_mismatch",
+                  "Physical authorization does not include exact 0x1104/1 "
+                  "remote on/off scope")
+        if not authorization.operator_on_site or not \
+                authorization.independent_shutdown_ready or not \
+                authorization.explicit_write_authorization:
+            block("physical_authorization_operator_confirmations_missing",
+                  "operator_on_site, independent_shutdown_ready and "
+                  "explicit_write_authorization must all be true")
+        issued = parse_timestamp(authorization.issued_at)
+        expires = parse_timestamp(authorization.expires_at)
+        if issued is None or expires is None or not issued <= current < expires:
+            block("physical_authorization_not_current",
+                  "Physical authorization is expired or not yet valid")
+
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
+        block("physical_target_identity_mismatch",
+              "Physical command target device_id and firmware must be configured")
+
+    unexpected = sorted(set(changes) - {REMOTE_ON_OFF_FIELD})
+    if unexpected:
+        block("only_remote_on_off_change_permitted",
+              "Physical execution refuses because other parameters also changed: " +
+              ", ".join(unexpected), changed_parameters=unexpected)
+    if REMOTE_ON_OFF_FIELD not in changes:
+        block("no_remote_on_off_change",
+              "No proposed 0x1104 remote on/off change is present")
+    last_verified = original_value if current_value is None else current_value
+    for label, value in (("original", original_value),
+                         ("last_verified_applied", last_verified),
+                         ("proposed", proposed_value)):
+        ok, reason = validate_remote_on_off_value(value)
+        if not ok:
+            block("remote_on_off_value_not_allowed",
+                  f"{label} 0x1104 value invalid: {reason}")
+    if not blockers:
+        if not scope.validate_words([proposed_value]):
+            block("remote_on_off_proposed_outside_authorized_bounds",
+                  "Proposed 0x1104 value is outside the authorization scope")
+        if action == "restore":
+            if proposed_value != original_value:
+                block("restoration_value_must_equal_captured_original",
+                      "Restoration must write the exact captured original 0x1104 value")
+        elif proposed_value == last_verified:
+            block("remote_on_off_no_change",
+                  "Proposed 0x1104 value equals last verified state; no write needed")
+
+    capability = evidence.get("capability_evidence") or {}
+    config = evidence.get("configuration_readback") or {}
+    remote1 = parse_mask_evidence(capability.get("remote1_mask"))
+    if not _mask_supports_address(remote1, 0x1100, REMOTE_ON_OFF_ADDRESS,
+                                  REMOTE_ON_OFF_WIDTH):
+        block("remote1_mask_missing_or_unsupported",
+              "remote1_mask is missing/invalid or does not declare 0x1104 supported")
+    persisted = remote_on_off_value_from_config(config)
+    record = config.get(REMOTE_ON_OFF_FIELD)
+    if record is None:
+        record = config.get("remote_on_off_control")
+    persisted_observed_at = (record.get("observed_at")
+                             if isinstance(record, Mapping) else None)
+    if persisted is None:
+        block("remote_on_off_readback_missing",
+              "Persisted 0x1104 readback is missing; cannot verify current state")
+    else:
+        verified_at = parse_timestamp(current_verified_at)
+        persisted_at = parse_timestamp(persisted_observed_at)
+        stale_persisted = (verified_at is not None and persisted_at is not None
+                           and persisted_at <= verified_at)
+        if action == "restore":
+            if persisted not in (last_verified, proposed_value):
+                if stale_persisted:
+                    warn("persisted_remote_on_off_evidence_stale",
+                         "Persisted 0x1104 readback predates the last verified "
+                         "physical command; fresh pre-write gateway readback will "
+                         "verify the live configuration before restoration",
+                         persisted=persisted, last_verified_applied=last_verified,
+                         restoration_target=proposed_value)
+                else:
+                    block("unexpected_physical_remote_on_off_difference",
+                          "Current persisted 0x1104 readback differs from last "
+                          "verified applied state and from capture/restoration target",
+                          persisted=persisted, last_verified_applied=last_verified,
+                          restoration_target=proposed_value)
+        elif persisted != last_verified:
+            if stale_persisted:
+                warn("persisted_remote_on_off_evidence_stale",
+                     "Persisted 0x1104 readback predates the last verified "
+                     "physical command; fresh pre-write gateway readback will "
+                     "verify the live configuration",
+                     persisted=persisted, last_verified_applied=last_verified)
+            else:
+                block("persisted_remote_on_off_mismatch",
+                      "Current published 0x1104 readback does not match last "
+                      "verified state",
+                      persisted=persisted, last_verified_applied=last_verified,
+                      snapshot_original=original_value)
+
+    warn("remote_on_off_grouping_and_address_notes",
+         "0x1104 is documented as single-word U16 {0 power off, 1 power on} in "
+         "2021/V1.22/V1.41/V1.43 and physically reads [1] on ARI/Labor. The "
+         "V1.22 write note prints 0x10A5 (apparent documentation typo vs readable "
+         "0x1104); V120005/01.36 FC16 acceptance/grouping remains unverified.")
+    warn("remote_on_off_not_electrical_isolation",
+         "0x1104 is a remote operational power on/off control, not electrical "
+         "isolation or a protection setting. It must never be presented as "
+         "independent electrical shutdown; grid-code profile and mandatory "
+         "protections are not modified.")
+    warn("remote_on_off_interactions_unverified",
+         "Interaction/priority with Passive scheduling, feed-in limitation, "
+         "real-time 0x1105/5 regulation, battery BMS limits and recovery after "
+         "power-off is not documented locally and requires supervised measurement.")
+
+    validation = getattr(frame, "validation", None)
+    if validation is None or not validation.identity_valid or validation.errors:
+        block("measurement_frame_not_valid",
+              "Read-only measurement frame is missing or has validation errors")
+    required = (
+        "pcc_active_power_total_w", "pcc_l1_active_power_w",
+        "pcc_l2_active_power_w", "pcc_l3_active_power_w",
+        "inverter_active_power_total_w", "l1_active_power_w",
+        "l2_active_power_w", "l3_active_power_w",
+        "battery_power_w", "battery_voltage_v", "battery_current_a",
+        "battery_soc_pct", "battery_temperature_c", "pv_power_w",
+        "dc_bus_voltage_v", "inverter_operating_state",
+        "fault_indicators", "bms_alarm_raw")
+    load_measurement = frame.measurements.get("load_active_power_total_w")
+    if load_measurement is None or load_measurement.quality != "unsupported":
+        required = required + ("load_active_power_total_w",)
+    else:
+        warn("load_capability_unsupported",
+             "Signed AC LOAD total is declared unsupported by the 0x0500 mask; unavailable")
+    freshness = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
+        frame, reference_time=frame.reference_time)
+    for name in required:
+        measurement = frame.measurements.get(name)
+        evaluation = freshness.get(name)
+        if measurement is None or evaluation is None or \
+                not evaluation.usable_for_control:
+            block("required_measurement_not_control_fresh",
+                  f"Required measurement {name} is missing/stale/unsupported for control",
+                  measurement=name,
+                  quality=(measurement.quality if measurement else "missing"),
+                  classification=(evaluation.classification if evaluation else "unknown"))
+    state = frame.measurements.get("inverter_operating_state")
+    state_value = state.value if state and state.usable else None
+    if state_value != 2:
+        block("operating_state_not_grid_connected",
+              f"Inverter operating state {state_value!r} is not documented on-grid code 2")
+    mode_measurement = frame.measurements.get("energy_management_mode")
+    mode_value = mode_measurement.value if mode_measurement and mode_measurement.usable else None
+    mode_applicability = function_mode_applicability(
+        "remote_on_off", mode_value)
+    if mode_value not in (0, 3):
+        block("operating_mode_outside_command_scope",
+              f"Energy storage mode {mode_value!r} is outside Self-use/Passive scope")
+    elif action == "apply" and mode_applicability != APPLICABLE:
+        block("operating_mode_applicability_not_verified",
+              f"Remote on/off applicability in verified operating mode "
+              f"{mode_value!r} is not verified; no write permitted without "
+              "mode-specific commissioning evidence.",
+              observed_mode=mode_value, mode_applicability=mode_applicability)
+    faults = frame.measurements.get("fault_indicators")
+    fault_value = (faults.value if faults and
+                   faults.quality in ("valid", "derived") else None)
+    if not isinstance(fault_value, Mapping):
+        block("fault_evidence_missing",
+              "Persisted fault word evidence is missing or not control-fresh")
+    else:
+        active = fault_value.get("active") or []
+        unknown_active = fault_value.get("unknown_active") or []
+        if active or unknown_active:
+            block("confirmed_or_unknown_fault_active",
+                  "Active or unmapped fault bits are present; physical command aborted",
+                  active=list(active)[:20], unknown_active=list(unknown_active)[:20])
+        mask_evidence = fault_value.get("mask_evidence") or {}
+        supported_words = (mask_evidence.get("supported_fault_words")
+                           if isinstance(mask_evidence, Mapping) else None)
+        read_words = fault_value.get("read_word_count")
+        if not isinstance(read_words, int) or read_words < 24 or (
+                isinstance(supported_words, int) and read_words < supported_words):
+            block("fault_word_coverage_incomplete",
+                  "Supported fault word coverage is incomplete; fault-free not established")
+    bms = frame.measurements.get("bms_alarm_raw")
+    bms_value = (bms.value if bms and
+                 bms.quality in ("valid", "derived") else None)
+    if not isinstance(bms_value, Mapping):
+        block("bms_protection_evidence_missing",
+              "Persisted BMS protection/raw alarm evidence is missing or stale")
+    else:
+        protection_words = bms_value.get("protection_words") or {}
+        protection_bits = bms_value.get("protection_bits") or []
+        if not protection_words or not isinstance(protection_words, Mapping):
+            block("bms_protection_words_missing",
+                  "BMS protection words are missing; protection interlock fails closed")
+        elif protection_bits:
+            block("bms_protection_bits_active",
+                  "BMS protection words contain set bits; physical command aborted",
+                  bits=list(protection_bits)[:20])
+        alarm_bits = bms_value.get("alarm_bits") or []
+        if alarm_bits:
+            warn("bms_alarm_bits_unresolved",
+                 "BMS alarm raw bits are set; meanings remain unresolved and are "
+                 "preserved. Bit 28 is not an established unconditional charging "
+                 "prohibition; this command does not alter battery charge permission.",
+                 alarm_bits=list(alarm_bits)[:20])
+    return {
+        "status": "READY_FOR_EXPLICIT_PHYSICAL_COMMAND" if not blockers else "BLOCKED",
+        "ready": not blockers,
+        "physical_execution_available": not blockers,
+        "command_scope": "0x1104/1 FC16 remote on/off control",
+        "blockers": blockers,
+        "blocker_codes": [item["code"] for item in blockers],
+        "warnings": warnings,
+        "required_measurements": list(required),
+        "checked_at": current.isoformat(),
+        "state_tracking": {
+            "immutable_original": original_value,
+            "last_verified_applied": last_verified,
+            "persisted_observed": persisted,
+            "proposed": proposed_value,
+            "action": action,
+        },
+        "note": ("Command-specific preflight for exact single-word FC16 0x1104 "
+                 "remote on/off value {0 power off, 1 power on}. This is an "
+                 "operational stop/start control, not electrical isolation or a "
+                 "protection setting. V120005/01.36 write acceptance, grouping, "
+                 "power-off recovery and interactions remain unverified and "
+                 "require supervised commissioning."),
+    }
+
+
+def build_remote_on_off_plan(device_id: str, firmware: str, *,
+                             proposed: int, current: int,
+                             protocol_version: str | None = None,
+                             gateway_channel: str | None = None,
+                             slave_id: int | None = None) -> dict[str, Any]:
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
+        raise PhysicalCommandError("Plan identity requires configured device_id and firmware")
+    protocol_version = protocol_version or PHYSICAL_PROTOCOL_VERSION
+    gateway_channel = gateway_channel or PHYSICAL_CHANNEL
+    slave_id = slave_id if slave_id is not None else PHYSICAL_SLAVE_ID
+    for label, value in (("Proposed", proposed), ("Current", current)):
+        ok, reason = validate_remote_on_off_value(value)
+        if not ok:
+            raise PhysicalCommandError(f"{label} 0x1104 value invalid: {reason}")
+    return {
+        "command_id": str(uuid.uuid4()),
+        "command_type": "prepare_remote_on_off_control",
+        "device_id": device_id,
+        "firmware": firmware,
+        "protocol_version": protocol_version,
+        "transport": "remote_rtu",
+        "gateway_channel": gateway_channel,
+        "slave_id": slave_id,
+        "function_code": COMMAND_FUNCTION_CODE,
+        "register_address": REMOTE_ON_OFF_ADDRESS,
+        "register_width": REMOTE_ON_OFF_WIDTH,
+        "register_hex": "0x1104",
+        "proposed_value": {REMOTE_ON_OFF_FIELD: proposed},
+        "raw_encoded_words": [proposed],
+        "encoding": "U16 0 power off / 1 power on",
+        "unit": "mode",
+        "original_value": {REMOTE_ON_OFF_FIELD: current},
+        "expected_readback": {
+            "raw_words": [proposed],
+            "decoded": {REMOTE_ON_OFF_FIELD: proposed}},
+        "expected_electrical_response": (
+            "Remote power off may stop inverter power conversion/export and power "
+            "on may resume autonomous conversion. This is an operational control, "
+            "not electrical isolation; actual battery/PV/grid behavior, timing "
+            "and recovery are not guaranteed by documentation and must be measured "
+            "under supervision."),
+        "documented_sources": [
+            "SOFAR 2021-10-14 PDF Remote Control 0x1104",
+            "SOFAR G3 V1.22 sheet 3 row 610 Remote_On_Off_Control",
+            "SOFAR V1.41/V1.43 remote control tables",
+        ],
+        "write_group": {
+            "selected_register_address": REMOTE_ON_OFF_ADDRESS,
+            "selected_width": REMOTE_ON_OFF_WIDTH,
+            "registers": "0x1104",
+            "basis": ("single documented U16 register; V1.22 write note address "
+                      "0x10A5 is treated as an apparent typo, not a write target; "
+                      "exact original value restoration"),
+            "documentation_typo_note": "V1.22 row 610 write note says 0x10A5",
+        },
+        "required_authorization": {
+            "scope": "remote_on_off_0x1104_1",
+            "explicit_owner_write_authorization_required": True,
+            "short_lived_owner_only_file": True,
+            "gateway_command_token_separate_from_read_token": True,
+            "operator_on_site": True,
+            "independent_electrical_shutdown_ready": True,
+        },
+        "abort_conditions": [
+            "owner authorization missing/invalid/expired or confirmations false",
+            "authorization lacks exact 0x1104 {0,1} scope",
+            "pre-write fresh 0x1104 readback does not match current verified value",
+            "remote1 mask missing/unsupported for 0x1104",
+            "any other proposed parameter change",
+            "fault/BMS protection or required fresh electrical evidence missing/active",
+            "verified operating mode not Self-use for apply",
+            "gateway timeout/uncertain outcome; no automatic retry",
+            "post-write readback mismatch",
+        ],
+        "timeout_policy": {
+            "no_automatic_retry": True,
+            "outcome_unknown_on_timeout": True,
+            "on_timeout": "stop_and_require_explicit_operator_reconciliation",
+        },
+        "restoration_action": {
+            "action": "write_captured_original_remote_on_off_0x1104",
+            "restore_value": current,
+            "expected_readback": {REMOTE_ON_OFF_FIELD: current},
+            "software_rollback_not_electrical_shutdown": True,
+            "supervised_recovery_required": True,
+        },
+        "prepared_only": True,
+        "executable": False,
+        "physical_transmission": False,
+        "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+    }
+
+
 def evaluate_remote_power_block_preflight(
     *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
     authorization: PhysicalCommandAuthorization | None,
@@ -4034,10 +4474,14 @@ def build_physical_command_plan(device_id: str, firmware: str, *, value: int,
         return build_feed_in_limit_plan(
             device_id, firmware, proposed=value, current=original_value,
             **identity)
+    if register_address == REMOTE_ON_OFF_ADDRESS:
+        return build_remote_on_off_plan(
+            device_id, firmware, proposed=value, current=original_value,
+            **identity)
     if register_address != COMMAND_REGISTER_ADDRESS:
         raise PhysicalCommandError(
-            "Physical command register must be exact 0x1038, 0x1110, 0x1187, "
-            "0x1105 or 0x1023")
+            "Physical command register must be exact 0x1038, 0x1104, 0x1110, "
+            "0x1187, 0x1105 or 0x1023")
     if isinstance(value, bool) or value not in COMMAND_ALLOWED_VALUES:
         raise PhysicalCommandError("Unbalanced Support value must be 0 or 1")
     if not isinstance(device_id, str) or not device_id.strip() or \
@@ -4119,7 +4563,10 @@ __all__ = [
     "PASSIVE_EXTENDED_MAX_ABS_W", "PASSIVE_EXTENDED_POLICY",
     "REMOTE_POWER_BLOCK_ADDRESS",
     "REMOTE_POWER_BLOCK_WIDTH", "REMOTE_POWER_FIELDS",
-    "REMOTE_POWER_MAX_BOUNDS", "FEED_IN_LIMIT_ADDRESS",
+    "REMOTE_POWER_MAX_BOUNDS", "REMOTE_ON_OFF_ADDRESS",
+    "REMOTE_ON_OFF_WIDTH", "REMOTE_ON_OFF_FIELD",
+    "REMOTE_ON_OFF_ALLOWED_VALUES",
+    "FEED_IN_LIMIT_ADDRESS",
     "FEED_IN_LIMIT_WIDTH", "FEED_IN_LIMIT_FIELDS",
     "FEED_IN_LIMIT_MAX_BOUNDS", "FEED_IN_LIMIT_REVIEWED_MODES",
     "FEED_IN_LIMIT_UNRESOLVED_MODES", "SUPPORTED_COMMAND_POLICIES",
@@ -4145,6 +4592,8 @@ __all__ = [
     "validate_feed_in_limit_values", "encode_feed_in_limit_block",
     "decode_feed_in_limit_block", "feed_in_limit_values_from_config",
     "evaluate_feed_in_limit_preflight", "build_feed_in_limit_plan",
+    "validate_remote_on_off_value", "remote_on_off_value_from_config",
+    "evaluate_remote_on_off_preflight", "build_remote_on_off_plan",
     "build_physical_operating_mode_plan", "build_passive_schedule_plan",
     "build_passive_schedule_extended_plan",
     "build_remote_power_block_plan", "build_physical_command_plan",

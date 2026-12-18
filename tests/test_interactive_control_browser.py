@@ -1521,7 +1521,7 @@ def test_operating_mode_dependent_controls_and_restoration_availability(tmp_path
                             "reactive_q", "power_factor", "export_limit", "import_limit"]
                 assert not page.locator("#control-commissioning").evaluate("e => e.open")
                 assert page.locator("#control-commissioning-functions .control-commissioning-row"
-                                    ).count() == 2
+                                    ).count() == 3
                 page.locator("#control-commissioning > summary").click()
                 assert "Awaiting physical commissioning" in page.locator(
                     "#control-commissioning-functions").inner_text()
@@ -1608,9 +1608,23 @@ def test_refusal_feedback_is_concise_and_diagnostics_keep_technical_evidence(tmp
                 assert "Gateway support unavailable" in row.inner_text()
                 assert row.locator(".control-commission-status").get_attribute(
                     "data-status") == "gateway_unavailable"
+                remote_row = page.locator(
+                    "#control-commissioning-functions "
+                    ".control-commissioning-row[data-function='remote_on_off']")
+                remote_row.wait_for(state="visible", timeout=5000)
+                assert "Gateway support unavailable" in remote_row.inner_text()
+                assert remote_row.locator(".control-commission-status").get_attribute(
+                    "data-status") == "gateway_unavailable"
+                assert page.locator("#control-remote-on-off-block").is_visible()
+                assert page.locator("#control-remote-on-off-apply").is_disabled()
+                assert "Gateway support unavailable" in page.locator(
+                    "#control-remote-on-off-note").inner_text()
+                assert "not electrical isolation" in page.locator(
+                    "#control-remote-on-off-readback").inner_text()
                 page.locator("#control-authorize-open").click()
                 page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
                 assert page.locator("#control-auth-feed-in").is_hidden()
+                assert page.locator("#control-auth-remote-on-off").is_hidden()
                 page.locator("#control-authorize-ack").check()
                 page.locator("#control-authorize-start").click()
                 page.wait_for_function("""() => document.getElementById(
@@ -1712,6 +1726,73 @@ def test_feed_in_limit_gateway_supported_apply_and_restore_browser(tmp_path):
                 browser.close()
     finally:
         service["stop"]()
+
+def test_remote_on_off_gateway_supported_commissioning_apply_and_restore_browser(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    manager = service["manager"]
+    manager.gateway_command_capability_probe = (
+        lambda device: _gateway_status_rules(
+            device, feed_in=True, remote_on_off=True))
+    fake_client = service["fake_client"]
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.locator("#control-commissioning > summary").click()
+                page.locator("#control-remote-on-off-block").wait_for(
+                    state="visible", timeout=5000)
+                assert "Awaiting physical commissioning" in page.locator(
+                    "#control-remote-on-off-tag").inner_text()
+                assert page.locator("#control-remote-on-off-apply").is_disabled()
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(
+                    state="visible", timeout=5000)
+                page.locator("#control-auth-remote-on-off").select_option("true")
+                page.locator("#control-authorize-ack").check()
+                page.locator("#control-authorize-start").click()
+                page.wait_for_function("""() => document.getElementById(
+                    'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                    timeout=20000)
+                page.locator("#control-remote-on-off-value").select_option("0")
+                assert page.locator("#control-remote-on-off-apply").is_enabled()
+                page.locator("#control-remote-on-off-apply").click()
+                page.wait_for_function("""() => /Remote power off \\(0\\) applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert fake_client.writes == [(0x1104, [0])]
+                state = page.evaluate("""async () => await (await fetch(
+                    '/api/v1/ems/devices/inverter_home/control')).json()""")
+                control = state["remote_on_off_control"]
+                assert control["gateway_capability_available"] is True
+                assert control["operating_mode_applicability_verified"] is True
+                assert control["physical_commissioning_completed"] is False
+                assert control["active_authorization_available"] is True
+                assert state["session"]["current_verified_values"]["remote_on_off"] == 0
+                _refresh_control_evidence_timestamps(service["production"],
+                                                     service["home"].id)
+                page.locator("#control-restore-finish").click()
+                page.wait_for_function("""() => /restored and verified/.test(
+                    document.getElementById('control-message')?.textContent || '') &&
+                    /session finished/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert fake_client.writes[-1] == (0x1104, [1])
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
 
 def test_operating_mode_controls_have_no_overlap_at_1024_and_1920(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
