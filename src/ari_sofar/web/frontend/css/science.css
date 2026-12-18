@@ -26,7 +26,7 @@
 .pq-evidence #pq-diagnostics { max-height: 170px; overflow: auto; overflow-wrap: anywhere; padding: 6px; line-height: 1.6; }
 .inline-controls input[type=number] { width: 68px; min-height: 27px; padding: 3px 5px; background: var(--inset); color: var(--text); border: 1px solid var(--border); }
 .axis-control { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
-.history-panel { display: grid; grid-template-rows: repeat(4, auto) minmax(340px, auto); gap: 5px; container-type: inline-size; }
+.history-panel { display: grid; grid-template-rows: repeat(5, auto) minmax(340px, auto); gap: 5px; container-type: inline-size; }
 .energy-meta { padding: 5px 7px; border-left: 2px solid var(--accent); color: var(--muted); font: .60rem var(--mono); overflow-x: auto; }
 .energy-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px 8px; margin-bottom: 3px; }
 .energy-heading strong { color: var(--text); font-family: var(--sans); font-size: .72rem; }

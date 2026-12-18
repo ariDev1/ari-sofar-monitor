@@ -574,6 +574,57 @@ def test_history_browser_trend_hierarchy_and_selected_sample(history_service):
         browser.close()
 
 
+def test_history_browser_baseline_comparison_is_optional_and_preserves_history(history_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        errors = []
+        page.on("console", lambda message: errors.append(message.text)
+                if message.type == "error" else None)
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        open_history(page, history_service)
+        assert page.locator(".ac-section #baseline-strip").count() == 0
+        assert page.locator(".history-panel #baseline-strip").count() == 1
+        details = page.locator("#baseline-strip")
+        assert not details.evaluate("e => e.open")
+        assert page.locator("#baseline-capture").is_hidden()
+        assert page.locator("#baseline-comparison").is_hidden()
+        assert page.locator("#baseline-comparison .baseline-card").count() == 0
+        assert page.locator("#baseline-clear").is_disabled()
+        assert "not captured" in page.locator("#baseline-state").inner_text().lower()
+        assert details.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+        history_points = page.locator("#history-plot circle").count()
+        assert history_points > 0
+        page.wait_for_timeout(1100)
+        page.locator("#baseline-strip > summary").click()
+        assert page.locator("#baseline-capture").inner_text().strip() == "Capture"
+        assert page.locator("#baseline-clear").inner_text().strip() == "Clear"
+        page.locator("#baseline-capture").click()
+        page.locator("#baseline-comparison .baseline-card").first.wait_for(
+            state="visible", timeout=5000)
+        assert page.locator("#baseline-comparison .baseline-card").count() == 14
+        assert page.locator("#baseline-capture").inner_text().strip() == "Recapture"
+        assert details.get_attribute("data-active") == "true"
+        assert "active" in page.locator("#baseline-state").inner_text().lower()
+        page.locator("#baseline-capture").click()
+        assert page.locator("#baseline-comparison .baseline-card").count() == 14
+        assert page.locator("#history-plot circle").count() > 0
+        page.locator("#baseline-clear").click()
+        assert page.locator("#baseline-comparison").is_hidden()
+        assert page.locator("#baseline-comparison .baseline-card").count() == 0
+        assert page.locator("#baseline-capture").inner_text().strip() == "Capture"
+        assert page.locator("#baseline-clear").is_disabled()
+        assert details.get_attribute("data-active") == "false"
+        assert "not captured" in page.locator("#baseline-state").inner_text().lower()
+        assert page.locator("#history-plot circle").count() > 0
+        page.locator("#baseline-strip > summary").click()
+        assert details.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+        assert not errors, errors
+        page.close()
+        browser.close()
+
+
 def test_history_browser_controls_are_compact_at_operator_viewport(history_service):
     playwright = pytest.importorskip("playwright.sync_api")
     with playwright.sync_playwright() as tool:

@@ -191,10 +191,11 @@ def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy
                     "grid_import_criteria"]["envelope"]
                 assert "baseline_window_duration_s" in envelope
                 assert envelope["baseline_sample_count"] >= 1
-                # Instrument baseline is naturally reachable beside controls and
-                # feeds the reactive baseline/Δ presentation without claiming a
-                # power base.
+                # The optional Baseline comparison in Measurement History is
+                # reachable from controls and feeds the reactive baseline/Δ
+                # presentation without claiming a power base.
                 page.wait_for_timeout(1100)
+                page.locator("#baseline-strip > summary").click()
                 page.locator("#baseline-capture").click()
                 page.wait_for_function("""() => /Baseline Q:/.test(
                     document.getElementById('control-remote-actual')?.textContent || '')""",
@@ -355,7 +356,11 @@ def test_integrated_control_panel_keeps_main_instrument_and_removes_duplicates(t
                 assert page.locator("#internal-bus-value").is_visible()
                 assert page.locator("#pq-plot").is_visible()
                 assert page.locator("#history-plot").is_visible()
-                assert page.locator("#baseline-capture").is_visible()
+                assert page.locator(".ac-section #baseline-strip").count() == 0
+                assert page.locator(".history-panel #baseline-strip").count() == 1
+                assert not page.locator("#baseline-strip").evaluate("e => e.open")
+                assert page.locator("#baseline-capture").is_hidden()
+                assert page.locator("#baseline-comparison").is_hidden()
                 # No duplicated control-overlay measurement cards or graphs.
                 assert page.locator(".control-live-grid").count() == 0
                 assert page.locator(".control-chart").count() == 0
@@ -387,13 +392,27 @@ def test_integrated_control_panel_keeps_main_instrument_and_removes_duplicates(t
                 page.locator("#theme-toggle").click()
                 assert page.locator("html").get_attribute("data-theme") != theme_before
                 page.locator("#theme-toggle").click()
-                # Baseline comparison captures timestamped window and renders cards.
+                # Optional Baseline comparison captures timestamped window,
+                # shows active state, and clears back to inactive without cards.
                 page.wait_for_timeout(1200)
+                page.locator("#baseline-strip > summary").click()
+                assert page.locator("#baseline-capture").inner_text().strip() == "Capture"
+                assert page.locator("#baseline-clear").inner_text().strip() == "Clear"
+                assert "not captured" in page.locator("#baseline-state").inner_text().lower()
                 page.locator("#baseline-capture").click()
                 page.locator("#baseline-comparison .baseline-card").first.wait_for(
                     state="visible", timeout=5000)
                 assert page.locator("#baseline-comparison .baseline-card").count() == 14
                 assert "Baseline" in page.locator("#baseline-status").inner_text()
+                assert page.locator("#baseline-capture").inner_text().strip() == "Recapture"
+                assert "active" in page.locator("#baseline-state").inner_text().lower()
+                assert page.locator("#baseline-strip").get_attribute("data-active") == "true"
+                page.locator("#baseline-clear").click()
+                assert page.locator("#baseline-comparison").is_hidden()
+                assert page.locator("#baseline-comparison .baseline-card").count() == 0
+                assert page.locator("#baseline-capture").inner_text().strip() == "Capture"
+                assert "not captured" in page.locator("#baseline-state").inner_text().lower()
+                assert page.locator("#baseline-strip").get_attribute("data-active") == "false"
                 # History offers short windows and signed LOAD group.
                 groups = page.locator("#history-group option").all_text_contents()
                 assert any("Signed AC LOAD" in item for item in groups)
@@ -1028,21 +1047,27 @@ def test_integrated_control_pcc_sign_matches_instrument_and_details_stay_expanda
                     assert label in summary_text
                 assert page.locator("#control-restore-finish").is_hidden()
                 assert page.locator("#control-message").inner_text() == ""
-                # Baseline controls are compact and have distinct purposes.
-                assert "instrument baseline" in page.locator(
-                    ".baseline-toolbar-label").inner_text().lower()
-                assert "instrument baseline" in page.locator(
-                    "#baseline-capture").inner_text().lower()
+                # Baseline comparison is optional/collapsed in Measurement
+                # History with concise actions, distinct from research baseline.
+                assert "baseline comparison" in page.locator(
+                    "#baseline-strip > summary").inner_text().lower()
+                assert not page.locator("#baseline-strip").evaluate("e => e.open")
                 assert "research baseline" in page.locator(
                     "#control-baseline-recapture").inner_text().lower()
+                page.locator("#baseline-strip > summary").click()
+                assert page.locator("#baseline-capture").inner_text().strip() == "Capture"
+                assert page.locator("#baseline-clear").inner_text().strip() == "Clear"
                 baseline_style = page.evaluate("""() => {
                   const strip = document.querySelector('#baseline-strip');
+                  const summary = document.querySelector('#baseline-strip > summary');
                   const button = document.querySelector('#baseline-capture');
                   return {height: strip.getBoundingClientRect().height,
+                          summaryHeight: summary.getBoundingClientRect().height,
                           buttonHeight: button.getBoundingClientRect().height,
                           fontSize: parseFloat(getComputedStyle(button).fontSize)};
                 }""")
                 assert baseline_style["height"] < 80
+                assert baseline_style["summaryHeight"] <= 30
                 assert baseline_style["buttonHeight"] <= 26
                 assert baseline_style["fontSize"] <= 11
                 # Lengthy policy/energy prose is behind the existing expandable details.

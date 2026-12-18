@@ -209,28 +209,34 @@ function renderComparison() {
   if (!state.setup) return;
   const e = state.elements;
   const baseline = state.baseline;
-  const cutoff = Date.parse(baseline?.captured_at || "");
-  const obsSamples = baseline && Number.isFinite(cutoff)
+  const active = Boolean(baseline);
+  if (e.root) {
+    e.root.dataset.active = active ? "true" : "false";
+    e.root.classList.toggle("is-active", active);
+  }
+  if (e.stateLabel) e.stateLabel.textContent = active
+    ? `Active · ${formatUtc(baseline.window_ended_at || baseline.captured_at)}`
+    : "Not captured";
+  e.capture.textContent = active ? "Recapture" : "Capture";
+  e.capture.title = active
+    ? "Recapture the timestamped display-comparison baseline from the current instrument measurements; separate from the server-side experimental research baseline"
+    : "Capture a timestamped display-comparison baseline from the current instrument measurements; separate from the server-side experimental research baseline";
+  e.clear.textContent = "Clear";
+  e.clear.disabled = !active;
+  e.body.replaceChildren();
+  e.body.hidden = !active;
+  if (!active) {
+    e.status.textContent = "No baseline captured.";
+    return;
+  }
+  const cutoff = Date.parse(baseline.captured_at || "");
+  const obsSamples = Number.isFinite(cutoff)
     ? state.samples.filter(sample => sample.t > cutoff) : [];
   const obsSeconds = obsSamples.length > 1
     ? (obsSamples[obsSamples.length - 1].t - obsSamples[0].t) / 1000 : 0;
-  e.status.textContent = baseline
-    ? `Baseline ${formatTime(baseline.window_ended_at || baseline.captured_at)} · ` +
-      `instrument comparison · ${formatNum(baseline.window_seconds, "s")} / ${baseline.sample_count} samples · ` +
-      `observation ${formatNum(obsSeconds, "s")} / ${obsSamples.length} samples`
-    : "Baseline not captured (instrument comparison) — observe a stable interval, then capture.";
-  e.capture.textContent = baseline ? "Recapture instrument baseline" : "Capture instrument baseline";
-  e.capture.title = "Capture a timestamped display-comparison baseline from the current instrument measurements; separate from the server-side experimental research baseline";
-  e.clear.textContent = "Clear instrument baseline";
-  e.clear.disabled = !baseline;
-  e.body.replaceChildren();
-  if (!baseline) {
-    const row = document.createElement("div");
-    row.className = "baseline-empty";
-    row.textContent = "Timestamped comparison appears after baseline capture.";
-    e.body.append(row);
-    return;
-  }
+  e.status.textContent = `Baseline ${formatTime(baseline.window_ended_at || baseline.captured_at)} · ` +
+    `${formatNum(baseline.window_seconds, "s")} / ${baseline.sample_count} samples · ` +
+    `observation ${formatNum(obsSeconds, "s")} / ${obsSamples.length} samples`;
   for (const [key, label, unit] of BASELINE_FIELDS) {
     const c = comparisonFor(key);
     const card = document.createElement("div");
@@ -269,12 +275,14 @@ function renderComparison() {
 export function setupBaseline() {
   if (state.setup) return;
   state.setup = true;
+  const root = document.getElementById("baseline-strip");
+  const stateLabel = document.getElementById("baseline-state");
   const capture = document.getElementById("baseline-capture");
   const clear = document.getElementById("baseline-clear");
   const status = document.getElementById("baseline-status");
   const body = document.getElementById("baseline-comparison");
   if (!capture || !clear || !status || !body) return;
-  state.elements = {capture, clear, status, body};
+  state.elements = {root, stateLabel, capture, clear, status, body};
   maybeRestore();
   capture.addEventListener("click", () => captureBaseline());
   clear.addEventListener("click", () => clearBaseline());

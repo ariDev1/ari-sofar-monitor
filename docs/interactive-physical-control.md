@@ -700,11 +700,15 @@ session state, remaining time/commands, Restore & finish and a compact
 authorization dialog; neutral experimental states are separated from
 actionable warnings and critical alerts (see section 18).
 
-The existing measurement section includes a timestamped baseline comparison
-(captured from a recent window of persisted snapshots; baseline mean, current,
-observation mean and Δ for battery, PV, inverter P/Q, phase powers, PCC P/Q,
-signed LOAD and DC bus). Baselines persist locally until explicitly
-recalculated or cleared and are never silently recaptured. The existing history
+Measurement History includes an optional, collapsed **Baseline comparison**
+feature with concise Capture/Recapture and Clear actions and an immediately
+visible active/inactive state. It compares a captured recent window of
+persisted snapshots (baseline mean, current, observation mean and Δ for
+battery, PV, inverter P/Q, phase powers, PCC P/Q, signed LOAD and DC bus);
+comparison cards and horizontal scrolling appear only when a comparison is
+active and expanded. Baselines persist locally until explicitly recalculated
+or cleared and are never silently recaptured or tied to measurement
+acquisition/persistence. The existing history
 chart adds a Signed AC LOAD group, baseline reference markers and uses existing
 gap-aware samples, auto/manual scaling, zero reference, event markers and
 30 s/1 min/5 min windows. Technical control diagnostics, timing and audit
@@ -934,14 +938,16 @@ instrument baseline toolbar labels/presentation.
   PV production, Signed LOAD, Duration, Criterion status and normalized rolling
   mean. Policy/energy/criteria prose is behind the existing expandable details
   section; detailed rows are unchanged.
-* **Distinct baselines.** The toolbar above the AC instrument remains the
-  display-only **Instrument baseline** (timestamped comparison; restored compact
-  button/typography styling and horizontal comparison strip). The server-side
-  **Research baseline** used by experimental criteria remains a separate
-  explicit **Capture/Recapture research baseline** action in Experiment
-  observation. Neither baseline is merged, silently recaptured or calculated
-  differently, and experimental evidence is unaffected by clearing the
-  instrument comparison.
+* **Distinct baselines.** The main measurement instrument no longer carries a
+  permanent baseline panel. Measurement History contains the optional,
+  collapsed, display-only **Baseline comparison** (timestamped comparison;
+  concise Capture/Recapture and Clear actions; active state shown on the
+  summary; no comparison cards or horizontal scrolling while inactive). The
+  server-side **Research baseline** used by experimental criteria remains a
+  separate explicit **Capture/Recapture research baseline** action in
+  Experiment observation. Neither baseline is merged, silently recaptured or
+  calculated differently, and experimental evidence is unaffected by clearing
+  the instrument comparison.
 * **Consolidated status.** Session, authorization, readiness, command
   permission and restoration remain compact inline states; repetitive default
   instruction text is no longer permanently shown, routine states stay neutral

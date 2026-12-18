@@ -80,15 +80,6 @@
               title="Phase sums and differences; reported totals are independent">Σ / Δ</button>
     </div>
     <div id="measurement-indicator-legend" class="measurement-indicator-legend" role="note"></div>
-    <section class="baseline-strip" id="baseline-strip" aria-label="Instrument baseline comparison">
-      <div class="baseline-toolbar">
-        <span class="baseline-toolbar-label">Instrument baseline</span>
-        <button type="button" id="baseline-capture" title="Capture a timestamped display-comparison baseline from the current instrument measurements; separate from the server-side experimental research baseline">Capture instrument baseline</button>
-        <button type="button" id="baseline-clear" disabled title="Clear the display-comparison baseline; experimental evidence and the research baseline are not changed">Clear instrument baseline</button>
-        <span id="baseline-status" role="status" aria-live="polite">Baseline not captured.</span>
-      </div>
-      <div id="baseline-comparison" class="baseline-comparison"></div>
-    </section>
     <div id="ac-matrices" class="ac-matrices"></div>
     <div id="ac-consistency" class="ac-consistency" hidden>
       <div id="phase-sums" class="derived-values" aria-label="Calculated phase-sum comparisons"></div>
@@ -181,6 +172,18 @@
            <button id="history-older" type="button" disabled title="No loaded history window yet">Earlier</button></div>
          </div>
        </div>
+       <details class="baseline-strip" id="baseline-strip" aria-label="Baseline comparison">
+         <summary class="baseline-summary">
+           <span class="baseline-toolbar-label">Baseline comparison</span>
+           <span class="baseline-state" id="baseline-state">Not captured</span>
+         </summary>
+         <div class="baseline-toolbar">
+           <button type="button" id="baseline-capture" title="Capture a timestamped display-comparison baseline from the current instrument measurements; separate from the server-side experimental research baseline">Capture</button>
+           <button type="button" id="baseline-clear" disabled title="Clear the display-comparison baseline; experimental evidence and the research baseline are not changed">Clear</button>
+           <span id="baseline-status" role="status" aria-live="polite">No baseline captured.</span>
+         </div>
+         <div id="baseline-comparison" class="baseline-comparison" hidden></div>
+       </details>
         <section id="energy-meta" class="energy-meta" aria-label="Calculated energy from stored power samples">
           <div class="energy-heading"><strong>Energy over selected time range</strong><span>Sample-derived · not device counters</span></div>
           <div id="energy-summary">Select P(t)</div>
