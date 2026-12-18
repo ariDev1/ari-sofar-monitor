@@ -283,6 +283,11 @@
   color: var(--muted); font: 700 0.54rem var(--mono); font-variant-numeric: tabular-nums;
 }
 .control-prepared-row .control-commission-tag { margin-left: 0; font-size: 0.42rem; }
+.control-feed-in-block {
+  margin-top: 5px; padding-top: 4px; border-top: 1px solid var(--border);
+}
+.control-feed-in-row { gap: 4px; flex-wrap: wrap; }
+.control-feed-in-row input[type="number"] { width: 76px; }
 
 .control-technical-details {
   margin-top: 2px; border-top: 1px solid var(--row-divider); padding-top: 1px;

@@ -25,6 +25,9 @@ from ari_sofar.command.unbalanced_support import (
     PASSIVE_EXTENDED_FIELDS, PASSIVE_EXTENDED_REGISTER_WIDTH,
     decode_remote_power_block, encode_remote_power_block,
     evaluate_remote_power_block_preflight, validate_remote_power_values,
+    FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH, FEED_IN_LIMIT_FIELDS,
+    decode_feed_in_limit_block, encode_feed_in_limit_block,
+    evaluate_feed_in_limit_preflight, validate_feed_in_limit_values,
 )
 from ari_sofar.command.physical import verify_physical_snapshot
 from ari_sofar.control.audit import ControlAuditStore
@@ -98,6 +101,21 @@ def _captured_remote_original(capture) -> dict[str, int] | None:
     return remote
 
 
+def _captured_feed_in_original(capture) -> dict[str, int] | None:
+    """Return captured 0x1023/2 original only when the session used it."""
+    if not capture.get("feed_in_limit_used"):
+        return None
+    original = capture.get("original_values") or {}
+    if not all(field in original and original.get(field) is not None
+               for field in FEED_IN_LIMIT_FIELDS):
+        return None
+    values = {field: original.get(field) for field in FEED_IN_LIMIT_FIELDS}
+    ok, reason = validate_feed_in_limit_values(values)
+    if not ok:
+        raise RecoveryRefused(f"Captured feed-in limit block is invalid: {reason}")
+    return values
+
+
 def _capture_schedule_fields(capture) -> tuple[str, ...]:
     return (PASSIVE_EXTENDED_FIELDS if capture.get("extended_schedule_used")
             else ("gdes_w", "blo_w", "bup_w"))
@@ -115,6 +133,9 @@ def _capture_exact_original(capture) -> dict[str, int]:
     remote = _captured_remote_original(capture)
     if remote is not None:
         exact.update(remote)
+    feed_in = _captured_feed_in_original(capture)
+    if feed_in is not None:
+        exact.update(feed_in)
     return exact
 
 
@@ -141,6 +162,7 @@ def load_capture(path):
                     ("energy_storage_mode", "gdes_w", "blo_w", "bup_w"))):
             raise RecoveryRefused("Captured identity/original incomplete")
         _captured_remote_original(capture)
+        _captured_feed_in_original(capture)
         if capture.get("extended_schedule_used"):
             original = capture.get("original_values") or {}
             for field in PASSIVE_EXTENDED_FIELDS:
@@ -205,6 +227,19 @@ def derive_verified_from_audit(capture, store):
                     value = decoded.get(field)
                     if isinstance(value, int) and not isinstance(value, bool):
                         verified[field] = value
+        elif register == FEED_IN_LIMIT_ADDRESS:
+            decoded = readback.get("decoded") or readback.get("value")
+            if not isinstance(decoded, Mapping):
+                raw_words = readback.get("raw_words")
+                try:
+                    decoded = decode_feed_in_limit_block(raw_words)
+                except Exception:
+                    decoded = None
+            if isinstance(decoded, Mapping):
+                for field in FEED_IN_LIMIT_FIELDS:
+                    value = decoded.get(field)
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        verified[field] = value
         elif register == 0x1110:
             value = readback.get("value")
             if isinstance(value, int) and not isinstance(value, bool):
@@ -238,6 +273,9 @@ def prepare_authorization(capture, *, template_path, authorization_path,
     remote = _captured_remote_original(capture)
     if remote is not None:
         exact.update(remote)
+    feed_in = _captured_feed_in_original(capture)
+    if feed_in is not None:
+        exact.update(feed_in)
     if exact["energy_storage_mode"] not in (0, 3) or any(
             isinstance(value, bool) or not isinstance(value, int)
             for value in exact.values()):
@@ -263,6 +301,14 @@ def prepare_authorization(capture, *, template_path, authorization_path,
             "field_bounds": {
                 field: [remote[field], remote[field]]
                 for field in REMOTE_POWER_FIELDS}})
+    if feed_in is not None:
+        allowed_commands.append({
+            "kind": "feed_in_limit",
+            "register_address": FEED_IN_LIMIT_ADDRESS,
+            "width": FEED_IN_LIMIT_WIDTH, "function_code": 16,
+            "field_bounds": {
+                field: [feed_in[field], feed_in[field]]
+                for field in FEED_IN_LIMIT_FIELDS}})
     device_id = capture.get("device_id")
     firmware = capture.get("firmware")
     protocol_version = capture.get("protocol_version")
@@ -291,7 +337,9 @@ def prepare_authorization(capture, *, template_path, authorization_path,
         "recovery_original": exact,
         "issued_at": now.isoformat(),
         "expires_at": (now + timedelta(minutes=15)).isoformat(),
-        "max_commands": RESTORATION_MAX_COMMANDS + (1 if remote is not None else 0),
+        "max_commands": (RESTORATION_MAX_COMMANDS +
+                         (1 if remote is not None else 0) +
+                         (1 if feed_in is not None else 0)),
         "max_session_duration_s": 600,
         "operator_on_site": True, "independent_shutdown_ready": True,
         "explicit_write_authorization": True, "function_code": 16,
@@ -381,6 +429,25 @@ def production_preflight(base, *, config_path, ems_config_path,
                                  "proposed": remote_original[field]}
                          for field in REMOTE_POWER_FIELDS
                          if remote_current[field] != remote_original[field]},
+                action="restore")
+        elif address == FEED_IN_LIMIT_ADDRESS:
+            feed_original = {field: original[field]
+                             for field in FEED_IN_LIMIT_FIELDS}
+            feed_current = {field: verified[field]
+                            for field in FEED_IN_LIMIT_FIELDS}
+            result = evaluate_feed_in_limit_preflight(
+                frame=frame, evidence=evidence, device_id=device.id,
+                firmware=getattr(device, "firmware", "") or "",
+                protocol_version=getattr(device, "protocol_version", "") or None,
+                gateway_channel=getattr(device, "gateway_channel", "") or None,
+                authorization=auth,
+                original_value=feed_original,
+                proposed_value=feed_original,
+                current_value=feed_current,
+                changes={field: {"original": feed_current[field],
+                                 "proposed": feed_original[field]}
+                         for field in FEED_IN_LIMIT_FIELDS
+                         if feed_current[field] != feed_original[field]},
                 action="restore")
         elif address == 0x1187:
             ext_scope = auth.scope_for(0x1187, PASSIVE_EXTENDED_REGISTER_WIDTH)
@@ -488,6 +555,23 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
                     f"Remote power block cannot be encoded for restoration: {exc}") from exc
             steps.append((REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH,
                           expected_before_remote, target_remote))
+    feed_in = _captured_feed_in_original(capture)
+    if feed_in is not None:
+        verified_feed = {field: verified.get(field)
+                         for field in FEED_IN_LIMIT_FIELDS}
+        if any(isinstance(value, bool) or not isinstance(value, int)
+               for value in verified_feed.values()):
+            raise RecoveryRefused(
+                "Verified feed-in limit block is incomplete; cannot reconcile")
+        if verified_feed != feed_in:
+            try:
+                expected_before_feed = encode_feed_in_limit_block(verified_feed)
+                target_feed = encode_feed_in_limit_block(feed_in)
+            except Exception as exc:
+                raise RecoveryRefused(
+                    f"Feed-in limit block cannot be encoded for restoration: {exc}") from exc
+            steps.append((FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH,
+                          expected_before_feed, target_feed))
     if extended:
         verified_schedule = encode_passive_scheduling(
             verified["gdes_w"], verified["blo_w"], verified["bup_w"],
@@ -557,7 +641,7 @@ def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
             if raw != expected_before and raw != target:
                 raise RecoveryRefused(
                     f"Pre-write 0x{address:04X} does not match verified state or original")
-            if address == 0x1187 and raw == expected_before and \
+            if address == 0x1187 and raw != target and \
                     verified["energy_storage_mode"] != 3:
                 raise RecoveryRefused("Schedule restoration requires verified Passive mode")
             if raw != target:

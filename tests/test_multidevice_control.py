@@ -114,8 +114,16 @@ def test_independent_capabilities_firmware_transport_and_commissioning():
     assert ari_caps["device_id"] == "inverter_home"
     assert ari_caps["transport"]["available"] is True
     assert set(ari_caps["available_commands"]) == {
-        "operating_mode", "passive_schedule", "unbalanced_support",
-        "remote_power_block"}
+        "operating_mode", "passive_schedule", "remote_power_block"}
+    by_function = {item["id"]: item for item in ari_caps["functions"]}
+    assert by_function["reactive_power_target"]["commissioned"] is True
+    for key in ("power_factor_target", "active_output_limit",
+                "active_input_limit", "unbalanced_support",
+                "extended_passive_schedule"):
+        assert by_function[key]["commissioned"] is False
+        assert by_function[key]["available"] is False
+    assert by_function["power_factor_target"]["status"] == (
+        "implemented_not_physically_commissioned")
     # Different firmware/protocol profile; never inherit ARI commissioning.
     assert resolve_firmware_profile(home).id != resolve_firmware_profile(lab_solarman).id
     assert lab_solar_caps["control_allowed"] is True

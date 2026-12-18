@@ -76,16 +76,19 @@ insufficient or the device rejected the write; preserving them read-only is a
 contract, not an interface omission:
 
 * `0x110A` active ramp / `0x110B` reactive response: unit conflict for
-  `0x110A` (`%` vs `Pn/min`) and missing current persisted rows for both;
-  separate restoration/grouping under `0x1105/5` is unverified.
+  `0x110A` (`%` vs `Pn/min`), missing current persisted rows for both, and
+  unresolved grouping (separate vs `0x1105/7`); read-only research until fresh
+  read-only acquisition and manufacturer confirmation.
 * `0x1184`/`0x1185` Passive timeout/action: action `1` semantics conflict
   (restore previous mode vs hold last state) and watchdog refresh/fallback
   physics unverified; timeout remains stored `0/0` in reviewed experiments.
-* `0x1023`/`0x1024` feed-in limitation: enum-to-manual-label mapping, signed
-  type/range and grouping conflict; `0x1038` Unbalanced Support was physically
-  rejected once with exception `0x04` and must not be retried blindly; `0x106A`/
-  `0x106B` PCC purchase are mask-declared unsupported; `0x1069` PCC bias remains
-  read-only calibration.
+* `0x1023`/`0x1024` feed-in limitation: now implemented as explicit opt-in
+  two-word `feed_in_limit` scope with non-negative 100 W steps within signed-safe
+  raw `0..32767`; mode 2/3 and manual-label mapping conflicts remain, and it is
+  not physically commissioned; `0x1038` Unbalanced Support was physically
+  rejected once with exception `0x04`, is not physically commissioned and must
+  not be retried blindly; `0x106A`/`0x106B` PCC purchase are mask-declared
+  unsupported; `0x1069` PCC bias remains read-only calibration.
 * Peak Shaving/TOU/timed modes: `0x1130`/`0x1132` have no persisted physical
   readback and `0x1134`/`0x1135` are mask-unsupported; TOU/timed rule blocks
   are unread. The mode selector therefore keeps these disabled/unavailable.

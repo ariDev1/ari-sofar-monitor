@@ -118,9 +118,12 @@ catalogue = "sofar_hyd_g3"
 # protocol_version = "01.36"
 # control_enabled = true
 # control_commissioned_commands = [
-#   "operating_mode", "passive_schedule", "unbalanced_support",
-#   "remote_power_block",
+#   "operating_mode", "passive_schedule", "remote_power_block",
 # ]
+# Note: remote_power_block commissioning covers reactive Q only; PF and active
+# input/output limits are implemented but not physically commissioned.
+# Unbalanced Support 0x1038 was physically rejected with exception 0x04 and is
+# not physically commissioned.
 # Enable only after reviewing applicability on this specific device.
 # metadata_catalogue = "registers/sofar_g3_aux_122_candidate4.toml"
 # metadata_interval_s = 3600

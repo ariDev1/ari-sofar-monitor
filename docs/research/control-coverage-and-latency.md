@@ -1,39 +1,61 @@
-# ARI V120005 / 01.36 — control coverage and read-only latency check
+# ARI V120005 / 01.36 — authoritative control coverage inventory and latency
 
-This is a commissioning inventory, **not** a write allowlist. All addresses are
-holding registers; widths are words. A capability mask and FC03 readback do not
-prove FC16 write acceptance. Restore means exact captured original words,
-verified by immediate physical readback; no automatic Passive fallback is assumed.
-Only ARI is a control target; Labor remains read-only.
+This is the single authoritative commissioning inventory, **not** a write
+allowlist. All addresses are holding registers; widths are words. A capability
+mask and FC03 readback do not prove FC16 write acceptance. Restore means exact
+captured original words, verified by immediate physical readback; no automatic
+Passive fallback is assumed. Only ARI is a physical control target; Labor
+(`V112351`/`01.08`, SOLARMAN V5) remains read-only with no commissioned write
+transport.
 
-| Parameter / register (width) | Function and evidence | Status / viewer / dependencies / restoration | Priority |
-|---|---|---|---|
-| Mode `0x1110` (1) | U16 Self-use 0 / Passive 3; mask and readback, FC16 physically verified | **Physically commissioned**; viewer mode selector; restore captured Self-use with FC03 verification | High |
-| Gdes `0x1187` (2), Blo `0x1189` (2), Bup `0x118B` (2) | Signed I32 W, exact six-word block mask/read/write verified | **Physically commissioned**; viewer sliders; Passive required, bounds Gdes/Blo −200..400 W, Bup 0..400 W, Blo≤Bup; restore six captured words before mode | High |
-| Remote enable `0x1105` (1) | U16 bits 0 active, 1 reactive, 2 PF-vs-Q; documented RW volatile (V1.17/V1.22); mask and FC03 `[0]` | **Prepared for separately authorized supervised commissioning** as part of exact five-word `0x1105/5` block; viewer Advanced controls; reviewed bits 0–2 only, higher bits excluded; exact original five-word block restored **first** to disable remote control before schedule/mode | Highest |
-| Active output `0x1106` / input `0x1107` (1 each) | U16 ×0.1%, 0..100.0% on older manuals; FC03 `[1000]`; aggregate inverter limits, **not** PCC-W target | **Implemented and ready for supervised commissioning** in viewer/backend/gateway inside `0x1105/5`; selectable output and input limits; bit0 required; preserves unrelated reactive/PF bits; exact five-word acceptance/electrical behavior need commissioning | High |
-| Reactive Q `0x1108` (1) | I16 ×0.1%, −100..100%; positive leading/negative lagging at inverter end; FC03 `[0]` | **Prepared as recommended first supervised command** inside `0x1105/5` (Q target -10.0% words `[2,1000,1000,0xFF9C,100]`); sign/electrical effect and exact restore unverified until measured | Highest: test relation to capacitive LOAD, *not* substitute for measuring grid import |
-| PF `0x1109` (1) | I16 ×0.01 p.u., −1..1; FC03 `[100]` | **Implemented and ready for supervised commissioning** in viewer/backend/gateway inside `0x1105/5`; bit1+bit2 select PF target, mutually exclusive with Q mode; preserves unrelated words; restore exact original PF/flags; not physically commissioned | Medium |
-| Active ramp `0x110A` / reactive response `0x110B` (1 each) | U16: older guide 1..65535 % and ×0.1 s (0..6553.5 s); earlier FC03 `[100]` / `[1]` | **Documented and read-verified, awaiting physical commissioning**; read-only research; ramp units differ in V1.43 (`Pn/min`), so no editable setpoint yet; preserve/restore original words | Medium |
-| Passive timeout/action `0x1184/0x1185` (1 each) | FC03 `[0,0]`; disabled watchdog, inert fallback | **Documented and read-verified, awaiting physical commissioning**; viewer read-only; no assumed automatic recovery; exact fallback semantics must be established before writes | Safety |
-| Passive feed-in/import `0x118D/0x118F` (2 each) | I32 extension in ten-word block FC03-verified; older definitions conflict on direction/sign | **Implemented and ready for supervised commissioning** only via separate explicit `passive_schedule_extended` `0x1187/10` scope; default six-word path unchanged; exact original ten-word restoration/recovery; sign/scope and ten-word FC16 acceptance unresolved, not physically commissioned | High after conflict resolution |
-| Unbalanced Support `0x1038` (1) | U16 0/1, mask and readback; earlier physical rejection recorded | **Unsupported for physical control on current evidence**; viewer research-only; not independent phase targets | Low |
-| Self-use / ToU / Timing / Peak Shaving `0x1110` modes and mode-specific blocks `0x1111`, `0x1120`, `0x1130` | Manufacturer mode families; mode-specific schedules/thresholds vary by firmware | **Documented but firmware applicability unresolved** for mode-specific writes; viewer research-only; snapshot/restore and mode authorization separately required | Medium |
-| Feed-in `0x1023/0x1024`, grid import `0x1069–0x106B` | Autonomous aggregate limits; config-battery mask declares `0x1069` unsupported despite FC03 `[0]`; definitions conflict | **Documented but firmware applicability unresolved** / mask-unsupported `0x1069`; viewer research-only, no writable route | High if applicable |
-| Battery held charge/discharge maxima `0x104B/0x104C`, pack limits `0x0644/0x0645` | U16 ×0.01 A, configured vs measured pack limits respectively | **Read-only in this application**; never change protection settings to manufacture an effect | Safety |
-| EPS, AC coupling, external EMS, remote on/off, per-phase measured registers | Documented capabilities/measurements; no verified independent per-phase power setpoint on V120005 | **Documented but firmware applicability unresolved** for EPS/AC-coupling/remote start; **read-only** per-phase measurements; no per-phase write UI | Medium |
+Evidence levels are distinct and are not interchangeable:
+**documented** (manufacturer text) → **readable/FC03 verified** → **software
+implemented** → **supported by deployed gateway** → **physically commissioned**
+(write accepted + exact readback) → **electrical behavior verified** (measured
+independent electrical response). Feed-in details and manual V13.2 findings are
+recorded in
+[feed-in-limitation-and-control-inventory-2026-12-18](feed-in-limitation-and-control-inventory-2026-12-18.md).
+
+| Function / register (group width) | Meaning, units, resolution | Firmware/protocol applicability | Mask evidence / modes / prerequisites | Software & gateway status | Verified physical readback | Physical commissioning / electrical behavior | Restoration / blockers / manufacturer ref |
+|---|---|---|---|---|---|---|---|
+| Operating mode `0x1110` (1) | U16: 0 Self-use, 3 Passive (4 Peak Shaving documented, not exposed) | ARI V120005/01.36; Labor same read | remote1 mask supports; Passive needs stored schedule/watchdog; no automatic fallback | Implemented + gateway rule `0x1110/1` FC16 {0,3} | `[0]` both | **Physically commissioned** mode 0↔3; electrical behavior of Passive with capacitors monitored but not fully characterized | Restore captured 0 with immediate FC03; V1.22 row 620 / 2021 0x1110 / manual V13.2 §7.3.4 |
+| Passive Gdes/Blo/Bup `0x1187/2,0x1189/2,0x118B/2` (6) | Signed I32 W high-word first; Gdes + import/− export; Blo/Bup + charge/− discharge; 1 W | ARI/Labor read identical; six-word FC16 physically accepted on ARI | remote3 supports; Passive required; reviewed bounds Gdes/Blo −200..400 W, Bup 0..400 W, Blo≤Bup | Implemented + gateway six-word rule; default six-word path unchanged | `[0,0,0,0,0,0]` both | **Physically commissioned** six-word path on ARI; `Blo/Bup` clamping/BMS priority measured only in supervised tests | Restore exact six words before mode; V1.22 rows 657–661 / 2021 / community corroboration |
+| Extended Passive `0x118D/2,0x118F/2` in `0x1187/10` | V1.41/V1.43 signed I32 W Allowed feed-in/import; sign conflicts with 2021 Gdzup/Gdzlo upper/lower usage | Read via 10-word block on ARI; ten-word write grouping/firmware applicability unresolved | remote3 supports; only separate opt-in `passive_schedule_extended` scope; withheld from authorization until semantics+gateway rule verified | Software implemented + gateway ten-word rule code; not offered by default | 10-word block all zeros; field reads `[0,0]` each (ARI) | **Not physically commissioned**; zero cannot distinguish sign convention | Exact ten-word restore/recovery; unresolved sign/scope, grouping/order, FC16 acceptance; V1.41/V1.43 §5.12 + 2021 conflict |
+| Passive watchdog `0x1184/2` timeout + `0x1185/1` action (2) | U16 seconds (0 disables) + U16 enum 0 standby/1 restore-previous vs hold-last-state | Read on ARI/Labor; write grouping length 2 documented; action-1 conflict | remote3 supports; stored `0/0` disabled/inert | Documented/read-only; no writable route | `[0,0]` both | **Not physically commissioned**; fallback physics/reset cadence unverified | Preserve/restore original; V1.22 rows 654–655 / V1.41 §5.11 |
+| Real-time enable `0x1105/1` | U16 flags: bit0 active limits, bit1 reactive, bit2 Q/PF mode; higher bits version-dependent | Read on ARI/Labor; contiguous 5-word block; bits 0–2 reviewed | remote1 supports; part of atomic `0x1105/5` | Implemented + gateway five-word rule | `[0]` both (inactive) | **Physically commissioned** as part of Q test block; nonzero flags behavior measured only for supervised Q | Exact five-word original restored first to disable remote; V1.22 row 611 / 2021 / V1.43 |
+| Reactive Q target `0x1108/1` | Signed I16 ×0.1 %, −1000..1000; positive leading/negative lagging documented at inverter end | Read on both; FC16 accepted inside 5-word block on ARI | remote1 supports; bit1 set, bit2 clear, bit0 preserved | Implemented + gateway rule + viewer/backend/gateway | `[0]` both | **Physically commissioned** (supervised -10% test with readback); electrical sign/effect relation to capacitors measured, not assumed | Restore exact original block; V1.22 row 614 / 2021 / V1.43 |
+| Power factor `0x1109/1` | Signed I16 ×0.01 p.u., −100..100; positive leading/negative lagging | Read on both; bit1+bit2 mode; exact PF electrical acceptance unproven | remote1 supports; mutually exclusive with Q target | Implemented + gateway/viewer as part of `0x1105/5` | `[100]` both | **Not physically commissioned** (implemented/ready only) | Restore exact original block; V1.22 row 615 / 2021 / V1.43 |
+| Active output `0x1106/1` / input `0x1107/1` limits | U16 ×0.1 %, 0..1000 (V1.43 output extends 1100); aggregate inverter % limits, not PCC-W targets | Read on both; exact behavioral/priority acceptance unproven | remote1 supports; bit0 required; preserves reactive/PF bits | Implemented + gateway/viewer as part of `0x1105/5` | `[1000]` each both (100.0 %) | **Not physically commissioned** (implemented/ready only) | Restore exact original block; V1.22 rows 612–613 / 2021 / V1.41/V1.43 |
+| Active ramp `0x110A` / reactive response `0x110B` (1 each) | `0x110A`: U16 1..65535 % (2021/V1.22) vs 0..65535 `1 Pn/min` (V1.41/V1.43); `0x110B`: U16 ×0.1 s 0..6553.5 s | Mask-supported both; earlier read `[100]`/`[1]`; current persisted rows missing | remote1 supports; interaction with Q/PF/active flags, grouping (`/7`?) unresolved | Read-only research; no editable/writable route | Earlier `[100]` / `[1]` only, not current persisted | **Not physically commissioned**; protection-vs-transition effects unknown | Preserve/restore original words; required fresh FC03 acquisition; V1.22 rows 616–617 / V1.41/V1.43 |
+| Feed-in limitation `0x1023/2` mode + power (2) | Mode U16 0..3; power raw ×100 W (U16) or ×0.1 kW (I16) numerically identical non-negative raw 0..32767; W/100 resolution | Read `[0]`/`[0]` on ARI/Labor; V120005 two-word FC16 acceptance unproven | config_basic mask supports; atomic grouped write; modes 2/3 revision conflict warned | **Software implemented**, gateway two-word rule, explicit opt-in `feed_in_limit` scope only | `[0,0]` both (disabled, 0 W) | **Not physically commissioned**; mode-to-manual-label, mode 2/3 meaning and interaction with Gdes/0x1105/Unbalanced unverified | Exact two-word restore; blocking conflicts documented; grid-code/protection untouched; manual V13.2 §5.11/§7.4.3 item 3, V1.22 rows 506–507, V1.41/V1.43 |
+| Unbalanced Support `0x1038/1` | U16 0/1 per-phase current response for local load/zero-export; not per-phase active setpoint | Read `[1]` both; Parallel Control `0x1035=0` prerequisite satisfied | config_basic supports; single-word FC16 {0,1} | Implemented legacy explicit scope; capability reports **not physically commissioned** | `[1]` both | **Physical write rejected** on ARI: exception `0x04` (slave device failure), no change/fault, not retried; not commissioned | Exact inverse restore only if ever changed; cause (firmware refusal vs installer/state gate) unresolved; manual V13.2 §3.5.7/§7.4.3 item 11 |
+| Grid import/PCC purchase `0x106A/1, 0x106B/1` and bias `0x1069/1` | 0x106A enable, 0x106B max total purchase (×100 W / ×0.1 kW), 0x1069 ±300 W calibration (V1.22 only) | Research read `[0,0,0]` both | config_battery mask declares all three unsupported | Read-only/display only; no write route | `[0,0,0]` both (bounded research reads) | **Not physically usable**; mask contradiction and behavior unverified | 0x1069 strictly read-only calibration, must not falsify PCC/bypass limits; V1.22 rows 569–571 / V1.41/V1.43 §5.7 / manual item 12–13 |
+| Peak Shaving mode/shape `0x1110=4`, params `0x1130/2,0x1132/2,0x1134/1,0x1135/1` | V1.41/V1.43 U32 W max import/export; 0x1134 grid-charge enable; 0x1135 backup SOC %; 2021 names conflict | Mask supports 0x1130/0x1132; 0x1134/0x1135 unsupported both | remote1 supports supported pair; mode prerequisite/parameter readback missing | Read-only/display; mode 4 disabled in selector | `0x1130/2`,`0x1132/2` not acquired; `0x1134/5` never requested | **Not available**; no mode write or params exposed | Required authorized read-only acquisition and semantic confirmation; manual V13.2 §7.3.5 / V1.41 §5.10 |
+| TOU/timed modes `0x1110=1/2`, enable `0x1112`, selectors/rules `0x1111,0x1113–0x112F` | Mode-specific schedules/time-of-use rules; enable bit0 charge/bit1 discharge | Only `0x1110` and `0x1112` readable/read; selector/rules intentionally unacquired | remote1 supports `0x1110/0x1112`; rule/selector semantics unresolved | Read-only; modes 1/2 disabled in selector | `0x1112=[0]` both; rules not read | **Not available**; not exposed | Separate snapshot/restore/mode authorization required; V1.22/2021 |
+| Remote on/off `0x1104/1` | U16 0 power off / 1 power on | Read `[1]` both; V1.22 write-address typo 0x10A5 noted | remote1 supports | Read-only display; no command route | `[1]` both | **Not physically commissioned**; never presented as independent electrical isolation | Preserve/restore original; V1.22 row 610 / 2021 0x1104 |
+| SVG fixed reactive `0x110C/1` | I16 ×0.1 kvar; V1.22 marks not used; absent in 2021 | Mask-unsupported on both; never requested | remote1 bit clear both | None | Not acquired | **Not available** | Do not request/write without mask exception; V1.22 row 618 |
+| Battery limits `0x104B/0x104C`, pack limits `0x0644/0x0645` | U16 ×0.01 A configured vs measured pack limits | Read on ARI; authority unresolved | config_battery supports configured pair; pack mask supports | Read-only preflight evidence; never writable | configured `[3500,3500]`; pack `[266,1333]` ARI | Read-only protection evidence; never change protection settings to manufacture an effect | Preserve original; dynamic BMS authority unresolved |
+| Per-phase active/reactive targets & EPS/AC-coupling | No documented independent per-phase active-power setpoint; per-phase telemetry read-only | ARI/Labor read differences; EPS 0 ARI / 1 Labor known | no documented writable per-phase API | Detector/display only; no per-phase write UI | per-phase telemetry available subject to masks | **Not available**; Unbalanced Support is current-response, not per-phase target | Investigate manufacturer confirmation; do not invent per-phase commands |
 
 Other mode-specific controls remain in `passive-mode-registers.md` and the
-existing research catalogue; they are not independently commissioned. The next
-concrete write candidate is the **separately authorized** exact five-word
-`0x1105/5` block (first supervised command reactive Q -10.0%, words
-`[2,1000,1000,0xFF9C,100]`) with captured original words, signed I16/readback
-verification, gateway `remote_power_block` rule review, exact original block
-restore first and explicit owner authorization. No new permission is enabled by
-this inventory; see
-[remote-power-block-0x1105-commissioning](remote-power-block-0x1105-commissioning.md).
+existing research catalogue; they are not independently commissioned. Any new
+physical commissioning still requires explicitly authorized short-lived
+owner-only scope, fresh electrical/fault/BMS preflight, immediate readback,
+exact ordered restoration, gateway ownership and separate owner approval.
+Default authorization scopes remain operating mode, six-word schedule and
+`0x1105/5`; `feed_in_limit` is explicit opt-in and not physically commissioned.
+See [remote-power-block-0x1105-commissioning](remote-power-block-0x1105-commissioning.md)
+and [feed-in-limitation-and-control-inventory-2026-12-18](feed-in-limitation-and-control-inventory-2026-12-18.md).
 
 ## Control-path latency and live observability (2026-12-17)
+
+### Feed-in limitation `0x1023/2` (2026-12-18)
+
+The explicit opt-in two-word feed-in limit scope is now implemented with
+gateway config/endpoint validation, viewer proposal/review/apply/readback and
+exact restoration/recovery. It is **not physically commissioned**; no physical
+write or timing was measured for it in this increment. The existing latency
+figures below remain the prior measured baseline.
 
 All figures below are measured with the single existing acquisition worker
 and existing WebSocket; no second acquisition worker, new physical write or

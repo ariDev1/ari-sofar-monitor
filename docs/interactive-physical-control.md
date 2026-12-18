@@ -1036,3 +1036,34 @@ active communication transport and per-device commissioning:
   inverter; unavailable physical controls display a concise reason (for
   example SOLARMAN V5 read-only / dedicated RS485 required) while actual
   verified readbacks remain visible and technical details stay in Diagnostics.
+
+
+## 11. Feed-in limitation 0x1023/2 and commissioning-label corrections (2026-12-18)
+
+The existing AC Power Regulation section now integrates an explicit opt-in
+**Feed-in limitation** control in the same compact panel (no new workspace or
+overlay). It is visible only when the active authorization includes the
+`feed_in_limit` scope and the selected device has a firmware-verified command
+profile/transport; Labor's read-only SOLARMAN V5 path cannot request it.
+Authorization remains default-off (`feed_in_limit: false`) and legacy payloads
+keep the unchanged scopes `{operating_mode, passive_schedule,
+remote_power_block}`.
+
+The scope is exact atomic two-word FC16 `0x1023/2`: mode `0..3` and power limit
+in non-negative multiples of 100 W within signed-safe raw `0..32767` (identical
+under U16 ×100 W and I16 ×0.1 kW). Gateway preflight rejects other widths,
+modes, non-100 W steps, out-of-bounds values or extra fields. Apply uses the
+existing propose → review → fresh electrical/fault/BMS/mask/pre-write readback
+→ single FC16 write + immediate FC03 readback → audit flow; restore writes the
+exact captured original two-word block, and restoration-only renewal preserves
+it only when the session actually used this scope. Grid-code profile and
+mandatory protections are never written.
+
+Capability/function status now explicitly distinguishes:
+operating mode and six-word schedule are physically commissioned; reactive Q
+inside `0x1105/5` is physically commissioned; **PF, active output/input limits
+and Unbalanced Support are not physically commissioned** (PF/limits are
+implemented/ready for supervised commissioning; `0x1038` was rejected once
+with exception `0x04`); extended ten-word scheduling and feed-in limitation
+are implemented but gated/not commissioned. Technical register details remain
+in expandable Diagnostics.

@@ -51,11 +51,10 @@ ARI_FIRMWARE_PROFILE = FirmwareProfile(
     protocol_version="01.36",
     implemented_commands=(
         "operating_mode", "passive_schedule", "unbalanced_support",
-        "remote_power_block", "passive_schedule_extended",
+        "remote_power_block", "passive_schedule_extended", "feed_in_limit",
     ),
     default_commissioned_commands=(
-        "operating_mode", "passive_schedule", "unbalanced_support",
-        "remote_power_block",
+        "operating_mode", "passive_schedule", "remote_power_block",
     ),
     firmware_write_verified=True,
     passive_schedule_width=6,
@@ -72,7 +71,7 @@ LABOR_FIRMWARE_PROFILE = FirmwareProfile(
     protocol_version="01.08",
     implemented_commands=(
         "operating_mode", "passive_schedule", "unbalanced_support",
-        "remote_power_block", "passive_schedule_extended",
+        "remote_power_block", "passive_schedule_extended", "feed_in_limit",
     ),
     default_commissioned_commands=(),
     firmware_write_verified=False,
@@ -89,7 +88,7 @@ GENERIC_FIRMWARE_PROFILE = FirmwareProfile(
     protocol_version="",
     implemented_commands=(
         "operating_mode", "passive_schedule", "unbalanced_support",
-        "remote_power_block",
+        "remote_power_block", "feed_in_limit",
     ),
     default_commissioned_commands=(),
     firmware_write_verified=False,
@@ -157,8 +156,11 @@ COMMAND_DEFINITIONS = (
         register_address=0x1023, width=2,
         category="ac_power_regulation",
         mask_name="config_basic_mask", mask_address=0x1000,
-        implemented=False,
-        note="Preparation/review candidate only; not implemented for physical execution."),
+        implemented=True,
+        note=("Exact two-word FC16 0x1023/2 block implemented behind explicit "
+              "feed_in_limit authorization; not physically commissioned. "
+              "Non-negative multiples of 100 W within signed-safe raw 0..32767; "
+              "mode 2/3 revision ambiguity preserved.")),
 )
 
 COMMAND_BY_ID = {item.id: item for item in COMMAND_DEFINITIONS}
@@ -366,6 +368,8 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
                 reasons.append("firmware_write_compatibility_unverified")
         else:
             status = "physically_commissioned"
+        if definition.id == "unbalanced_support" and status == "unavailable":
+            reasons.append("not_physically_commissioned_physical_write_rejected_exception_0x04")
         if mask is None:
             mask_status = "unknown"
         elif mask:
@@ -393,19 +397,35 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "status": status,
             "reasons": reasons,
             "note": definition.note,
+            "commissioned_functions": (
+                ["reactive_power_target"] if definition.id == "remote_power_block" and commissioned
+                else []),
+            "not_physically_commissioned_functions": (
+                ["power_factor_target", "active_output_limit", "active_input_limit"]
+                if definition.id == "remote_power_block" else []),
         })
 
     by_command = {item["id"]: item for item in commands}
     functions = []
     for item in FUNCTION_COMMANDS:
         command = by_command[item["command_id"]]
+        function_commissioned = command["commissioned"]
+        function_status = command["status"]
+        function_reasons = list(command["reasons"])
+        if item["id"] in (
+                "power_factor_target", "active_output_limit",
+                "active_input_limit"):
+            function_commissioned = False
+            if command["status"] == "physically_commissioned":
+                function_status = "implemented_not_physically_commissioned"
+                function_reasons = ["function_not_physically_commissioned"]
         functions.append({
             **item,
             "implemented": command["implemented"],
-            "commissioned": command["commissioned"],
-            "available": command["available"],
-            "status": command["status"],
-            "reasons": list(command["reasons"]),
+            "commissioned": function_commissioned,
+            "available": bool(command["available"] and function_commissioned),
+            "status": function_status,
+            "reasons": function_reasons,
             "register_address": command["register_address"],
             "register_hex": command["register_hex"],
             "width": command["width"],
@@ -463,6 +483,7 @@ def capability_for_scope(capabilities: Mapping[str, Any], kind: str) -> dict[str
         "passive_schedule_extended": "passive_schedule_extended",
         "unbalanced_support": "unbalanced_support",
         "remote_power_block": "remote_power_block",
+        "feed_in_limit": "feed_in_limit",
         "single_u16": "unbalanced_support",
     }.get(kind, kind)
     for item in capabilities.get("commands") or ():

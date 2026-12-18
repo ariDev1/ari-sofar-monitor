@@ -147,6 +147,8 @@ const state = {
   remoteDraftMode: "reactive_q",
   remoteDraftValue: null,
   remoteInputsInitialized: false,
+  feedInDraftMode: null,
+  feedInDraftPower: null,
   criteriaDirty: false,
   lastBreach: null,
   authFormInitialized: false,
@@ -847,6 +849,15 @@ function mountSkeleton() {
     id: "control-auth-extended-wrap", for: extendedScopeInput.id});
   extendedScopeWrap.append(el("span", {}, "Passive scheduling scope"), extendedScopeInput);
   authFields.append(extendedScopeWrap);
+  const feedInScopeInput = el("select", {id: "control-auth-feed-in"});
+  feedInScopeInput.append(
+    el("option", {value: "false"}, "Default scopes only"),
+    el("option", {value: "true"}, "Include 0x1023/2 feed-in limitation scope (not commissioned)"),
+  );
+  const feedInScopeWrap = el("label", {className: "control-field",
+    id: "control-auth-feed-in-wrap", for: feedInScopeInput.id});
+  feedInScopeWrap.append(el("span", {}, "Feed-in limitation scope"), feedInScopeInput);
+  authFields.append(feedInScopeWrap);
   const authorizeAck = el("input", {type: "checkbox", id: "control-authorize-ack"});
   const authorizeAckText = el("span", {id: "control-authorize-ack-text"}, "");
   const authorizeAckLabel = el("label", {className: "control-check", for: "control-authorize-ack"});
@@ -1056,6 +1067,30 @@ function mountSkeleton() {
     preparedRows.append(row);
     preparedInputs[id] = value;
   }
+  const feedInBlock = el("div", {className: "control-feed-in-block",
+    id: "control-feed-in-block", hidden: true});
+  const feedInHeading = el("div", {className: "control-setting-heading"});
+  feedInHeading.append(el("strong", {}, "Feed-in limitation 0x1023/2"),
+    el("span", {className: "control-commission-tag",
+      id: "control-feed-in-tag"}, "implemented · not commissioned"));
+  const feedInRow = el("div", {className: "control-setting-row control-feed-in-row"});
+  const feedInMode = el("select", {id: "control-feed-in-mode",
+    "aria-label": "Feed-in limitation mode"});
+  feedInMode.append(
+    el("option", {value: "0"}, "0 · Disabled"),
+    el("option", {value: "1"}, "1 · Default feed-in / anti-backflow"),
+    el("option", {value: "2"}, "2 · Average / total-power (revision conflict)"),
+    el("option", {value: "3"}, "3 · Phase power (revision conflict)"),
+  );
+  const feedInPower = el("input", {type: "number", id: "control-feed-in-power",
+    step: "100", min: "0", value: "0", "aria-label": "Feed-in power limit watts"});
+  const feedInApply = el("button", {type: "button", className: "control-apply",
+    id: "control-feed-in-apply"}, "Apply feed-in limit");
+  feedInRow.append(feedInMode, feedInPower, el("span", {className: "control-unit"}, "W"),
+    feedInApply);
+  const feedInNote = el("p", {className: "control-note control-note-compact",
+    id: "control-feed-in-note"}, "");
+  feedInBlock.append(feedInHeading, feedInRow, feedInNote);
   const remoteTechnicalDetails = el("details", {className: "control-technical-details",
     id: "control-remote-technical"});
   remoteTechnicalDetails.append(el("summary", {}, "Technical target & raw readback details"));
@@ -1063,7 +1098,7 @@ function mountSkeleton() {
     id: "control-remote-technical-body"}, "—");
   remoteTechnicalDetails.append(remoteTechnicalBody);
   remoteBlock.append(remoteHeading, remoteModeRow, remoteKpis, reactiveInputRow,
-    fineRow, remoteNote, preparedRows, remoteTechnicalDetails);
+    fineRow, remoteNote, preparedRows, feedInBlock, remoteTechnicalDetails);
 
   // Experiment observation summary + expandable full criteria table.
   const experimentCard = el("section", {
@@ -1169,6 +1204,8 @@ function mountSkeleton() {
     scheduleBlock, scheduleBody, scheduleRows, scheduleHint,
     extendedScopeInput, extendedScheduleBlock, extendedRows,
     extendedApply, extendedReadback,
+    feedInScopeInput, feedInScopeWrap,
+    feedInBlock, feedInMode, feedInPower, feedInApply, feedInNote,
     bupApply, bupModeHint, bupReadback,
     remoteBlock, remoteSlider, remoteValue, remoteUnit, remoteApply, remoteVerified,
     remoteModeSelect,
@@ -1238,6 +1275,17 @@ function mountSkeleton() {
   remoteMinus.addEventListener("click", () => nudgeRemote(-1));
   remotePlus.addEventListener("click", () => nudgeRemote(1));
   remoteApply.addEventListener("click", () => applyRemotePower());
+  feedInMode.addEventListener("change", () => {
+    const value = Number(feedInMode.value);
+    state.feedInDraftMode = Number.isInteger(value) ? value : 0;
+    queueRender();
+  });
+  feedInPower.addEventListener("input", () => {
+    const value = Number(feedInPower.value);
+    if (Number.isFinite(value)) state.feedInDraftPower = value;
+    queueRender();
+  });
+  feedInApply.addEventListener("click", () => applyFeedInLimit());
   criteriaSave.addEventListener("click", () => saveResearchEnvelope(false));
   baselineRecapture.addEventListener("click", () => saveResearchEnvelope(true));
   for (const input of Object.values(criteriaInputs)) {
@@ -1288,6 +1336,8 @@ function resetWorkspaceForDevice(deviceId) {
   state.busy = false;
   state.message = "";
   clearScheduleDrafts();
+  state.feedInDraftMode = null;
+  state.feedInDraftPower = null;
   state.modeDraft = null;
   state.criteriaDirty = false;
   state.lastBreach = null;
@@ -1390,6 +1440,7 @@ function renderAuthorization(payload, manual, session) {
       Math.round(Number(setup.defaults.max_session_duration_s ?? 3600) / 60);
     e.durationInput.value = String(defaultMinutes);
     if (e.extendedScopeInput) e.extendedScopeInput.value = "false";
+    if (e.feedInScopeInput) e.feedInScopeInput.value = "false";
     state.authFormInitialized = true;
   }
   const limits = setup.limits || {};
@@ -1414,6 +1465,10 @@ function renderAuthorization(payload, manual, session) {
   if (!compatibility.extendedAvailable && e.extendedScopeInput) {
     e.extendedScopeInput.value = "false";
   }
+  const feedInCap = setup.feed_in_limit || {};
+  const feedInAvailable = Boolean(feedInCap.available === true && !compatibility.incompatible);
+  if (e.feedInScopeWrap) e.feedInScopeWrap.hidden = !feedInAvailable;
+  if (!feedInAvailable && e.feedInScopeInput) e.feedInScopeInput.value = "false";
   if (e.authCompatibilityNote) {
     sameText(e.authCompatibilityNote, compatibility.note);
     e.authCompatibilityNote.dataset.tone = compatibility.extendedAvailable
@@ -1427,6 +1482,8 @@ function renderAuthorization(payload, manual, session) {
       ? `Authorized scope: operating mode 0/3, Passive schedule (${scheduleBoundsText(setupBounds)}` +
         (compatibility.extendedAvailable && e.extendedScopeInput?.value === "true"
           ? "; optional ten-word 0x1187/10 extended scope included" : "") +
+        (feedInAvailable && e.feedInScopeInput?.value === "true"
+          ? "; optional 0x1023/2 feed-in limitation scope included (not commissioned)" : "") +
         `), and AC regulation 0x1105/5 (Q commissioned; PF/output/input ready for supervised commissioning). Bounded session up to ` +
         `${formatRemaining(limits.max_session_duration_s ?? 7200)} and ` +
         `${limits.max_commands ?? 30} commands including reserved restoration.`
@@ -1471,6 +1528,11 @@ function renderAuthorization(payload, manual, session) {
       ((session || auth.granted) && !manual.restoration_renewal_available) ||
       !setup.configured || compatibility.incompatible ||
       !compatibility.extendedAvailable);
+  }
+  if (e.feedInScopeInput) {
+    e.feedInScopeInput.disabled = Boolean(busy || !allowed ||
+      ((session || auth.granted) && !manual.restoration_renewal_available) ||
+      !setup.configured || compatibility.incompatible || !feedInAvailable);
   }
   updateAuthorizationButtons();
   const sessionAuth = payload.session?.authorization || {};
@@ -2130,6 +2192,44 @@ function renderSettings(payload, manual, session) {
     sameText(e.preparedInputs["control-pf"], pfValue === null ? "—" : pfValue.toFixed(2));
     sameText(e.preparedInputs["control-import"], importValue === null ? "—" : String(importValue));
     sameText(e.preparedInputs["control-export"], exportValue === null ? "—" : String(exportValue));
+  }
+  // Feed-in limitation 0x1023/2 — visible only when explicitly authorized.
+  const feedIn = payload.feed_in_limit_control || {};
+  const feedScope = (payload.physical_command?.authorization?.allowed_commands || [])
+    .some(scope => scope.kind === "feed_in_limit");
+  const feedInAvailable = Boolean(feedIn.available || feedScope);
+  if (e.feedInBlock) e.feedInBlock.hidden = !feedInAvailable;
+  if (feedInAvailable) {
+    const feedCurrent = session?.current_verified_values ||
+      feedIn.current_verified || feedIn.actual || {};
+    const modeBounds = feedIn.authorized_bounds?.feed_in_limitation_mode ||
+      feedIn.bounds?.feed_in_limitation_mode || [0, 3];
+    const powerBounds = feedIn.authorized_bounds?.feed_in_power_limit_w ||
+      feedIn.bounds?.feed_in_power_limit_w || [0, 3276700];
+    const modeValue = state.feedInDraftMode !== null
+      ? state.feedInDraftMode
+      : Number(feedCurrent.feed_in_limitation_mode ?? 0);
+    const powerValue = state.feedInDraftPower !== null
+      ? state.feedInDraftPower
+      : Number(feedCurrent.feed_in_power_limit_w ?? 0);
+    if (document.activeElement !== e.feedInMode) {
+      e.feedInMode.value = String([0, 1, 2, 3].includes(Number(modeValue)) ? Number(modeValue) : 0);
+    }
+    if (document.activeElement !== e.feedInPower && state.feedInDraftPower === null) {
+      e.feedInPower.value = String(Number.isFinite(powerValue) ? powerValue : 0);
+    }
+    e.feedInPower.min = String(Number(powerBounds[0]));
+    e.feedInPower.max = String(Number(powerBounds[1]));
+    e.feedInPower.step = "100";
+    const feedDisabled = Boolean(!canControl || !session || !feedInAvailable);
+    e.feedInMode.disabled = feedDisabled;
+    e.feedInPower.disabled = feedDisabled;
+    e.feedInApply.disabled = feedDisabled;
+    const reason = !session ? "Start an authorized session to apply feed-in limitation."
+      : !canControl ? "Feed-in limitation requires active session authorization."
+      : `0x1023/2 · authorized mode ${modeBounds[0]}..${modeBounds[1]}, power ` +
+        `${powerBounds[0]}..${powerBounds[1]} W in 100 W steps · original two-word block restored at finish`;
+    sameText(e.feedInNote, reason);
   }
 }
 
@@ -2957,7 +3057,8 @@ function render() {
     sameText(e.message, state.message || "");
     for (const key of ["authorizeStart", "startSession", "cancelAuth", "modeSelect",
                        "modeApply", "bupApply", "restoreFinish", "remoteApply",
-                       "remoteMinus", "remotePlus", "criteriaSave", "baselineRecapture"]) {
+                       "feedInApply", "remoteMinus", "remotePlus", "criteriaSave",
+                       "baselineRecapture"]) {
       if (e[key]) e[key].disabled = true;
     }
     if (e.remoteValue) e.remoteValue.disabled = true;
@@ -3103,6 +3204,10 @@ async function authorizeAndStart() {
     body.extended_passive_schedule = Boolean(compatibility.extendedAvailable &&
       e.extendedScopeInput?.value === "true");
   }
+  const setup = currentPayload()?.manual_research?.authorization_setup || {};
+  if (setup.feed_in_limit?.available) {
+    body.feed_in_limit = e.feedInScopeInput?.value === "true";
+  }
   state.busy = true;
   state.message = "Creating short-lived owner-only authorization and starting session…";
   render();
@@ -3130,6 +3235,8 @@ async function authorizeAndStart() {
       return;
     }
     clearScheduleDrafts();
+    state.feedInDraftMode = null;
+    state.feedInDraftPower = null;
     state.modeDraft = null;
     state.authDialogOpen = false;
     state.authDialogDismissed = false;
@@ -3204,6 +3311,12 @@ async function runPhysicalSequence(values, label) {
                      "active_import_limit_raw"].some(key =>
         Object.prototype.hasOwnProperty.call(values, key))) {
         state.remoteDraftValue = null;
+      }
+      if (values && ["feed_in_limitation_mode",
+                     "feed_in_power_limit_w"].some(key =>
+        Object.prototype.hasOwnProperty.call(values, key))) {
+        state.feedInDraftMode = null;
+        state.feedInDraftPower = null;
       }
       const readback = applied.readback || {};
       const value = readback.decoded !== undefined ? readback.decoded : readback.value;
@@ -3292,6 +3405,35 @@ async function applyRemotePower() {
   const labels = {reactive_q: "Reactive Q", power_factor: "Power factor",
     export_limit: "Active output limit", import_limit: "Active import limit"};
   await runPhysicalSequence(values, `${labels[mode]} ${engineeringValue} ${spec.unit}`);
+}
+
+async function applyFeedInLimit() {
+  const payload = currentPayload();
+  if (!payload) return;
+  const e = state.elements;
+  const feedIn = payload.feed_in_limit_control || {};
+  const bounds = feedIn.authorized_bounds || feedIn.bounds || {};
+  const powerBounds = bounds.feed_in_power_limit_w || [0, 3276700];
+  const mode = Number(e.feedInMode.value);
+  const power = Number(e.feedInPower.value);
+  if (![0, 1, 2, 3].includes(mode)) {
+    state.message = "Feed-in limitation mode must be 0..3.";
+    render();
+    return;
+  }
+  if (!Number.isInteger(power) || power < Number(powerBounds[0]) ||
+      power > Number(powerBounds[1]) || power % 100 !== 0) {
+    state.message = `Feed-in power limit must be a multiple of 100 W within ` +
+      `${powerBounds[0]}..${powerBounds[1]} W.`;
+    render();
+    return;
+  }
+  state.feedInDraftMode = mode;
+  state.feedInDraftPower = power;
+  await runPhysicalSequence({
+    feed_in_limitation_mode: mode,
+    feed_in_power_limit_w: power,
+  }, `Feed-in limit mode ${mode} · ${power} W`);
 }
 
 async function applyExtendedSchedule() {
@@ -3414,6 +3556,8 @@ async function restoreAndFinish() {
       return;
     }
     clearScheduleDrafts();
+    state.feedInDraftMode = null;
+    state.feedInDraftPower = null;
     state.modeDraft = null;
     state.remoteDraftMode = "reactive_q";
     state.remoteDraftValue = null;

@@ -125,6 +125,19 @@ REMOTE_POWER_MAX_BOUNDS = {
     "reactive_power_setpoint_raw": (-1000, 1000),
     "power_factor_setpoint_raw": (-100, 100),
 }
+FEED_IN_LIMIT_ADDRESS = 0x1023
+FEED_IN_LIMIT_WIDTH = 2
+FEED_IN_LIMIT_FIELDS = (
+    "feed_in_limitation_mode", "feed_in_power_limit_w")
+# 0x1024 is documented as U16 x100 W (2021/V1.22) and I16 x0.1 kW
+# (V1.41/V1.43). Restricting reviewed values to non-negative multiples of
+# 100 W with raw 0..32767 makes both encodings numerically identical and
+# avoids the signed-range ambiguity; modes 2/3 retain a revision warning.
+FEED_IN_LIMIT_MAX_POWER_RAW = 0x7FFF
+FEED_IN_LIMIT_MAX_BOUNDS = {
+    "feed_in_limitation_mode": (0, 3),
+    "feed_in_power_limit_w": (0, FEED_IN_LIMIT_MAX_POWER_RAW * 100),
+}
 SUPPORTED_COMMAND_POLICIES = {
     COMMAND_REGISTER_ADDRESS: {
         "kind": "unbalanced_support",
@@ -155,6 +168,14 @@ SUPPORTED_COMMAND_POLICIES = {
         "allowed_values": None,
         "fields": REMOTE_POWER_FIELDS,
         "hex": "0x1105",
+    },
+    FEED_IN_LIMIT_ADDRESS: {
+        "kind": "feed_in_limit",
+        "parameter": "feed_in_limit_block",
+        "width": FEED_IN_LIMIT_WIDTH,
+        "allowed_values": None,
+        "fields": FEED_IN_LIMIT_FIELDS,
+        "hex": "0x1023",
     },
 }
 PASSIVE_EXTENDED_POLICY = {
@@ -216,7 +237,7 @@ def command_policy_for(register_address: int, allowed_values=None,
     if policy is None:
         raise PhysicalCommandError(
             "Physical command register must be exact 0x1038, 0x1110, 0x1187 "
-            "(6 or 10 words) or 0x1105")
+            "(6 or 10 words), 0x1105 or 0x1023")
     expected = policy.get("allowed_values")
     if expected is not None:
         if allowed_values is None or tuple(sorted(allowed_values)) != tuple(sorted(expected)):
@@ -300,6 +321,63 @@ def decode_remote_power_block(words: Any) -> dict[str, int]:
     }
 
 
+def validate_feed_in_limit_values(
+        values: Any, *, bounds: Mapping[str, tuple[int, int]] | None = None
+) -> tuple[bool, str | None]:
+    """Validate exact 0x1023/2 feed-in limitation mode + power limit fields."""
+    if not isinstance(values, Mapping):
+        return False, "feed_in_values_must_be_mapping"
+    if set(values) != set(FEED_IN_LIMIT_FIELDS):
+        return False, "feed_in_fields_mismatch"
+    active_bounds = dict(FEED_IN_LIMIT_MAX_BOUNDS)
+    if bounds is not None:
+        if set(bounds) != set(FEED_IN_LIMIT_FIELDS):
+            return False, "feed_in_bounds_fields_mismatch"
+        active_bounds = {key: tuple(value) for key, value in bounds.items()}
+    for field in FEED_IN_LIMIT_FIELDS:
+        value = values.get(field)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return False, f"{field}_must_be_integer"
+        low, high = active_bounds[field]
+        if not low <= value <= high:
+            return False, f"{field}_outside_authorized_bounds"
+    if values["feed_in_limitation_mode"] not in (0, 1, 2, 3):
+        return False, "feed_in_limitation_mode_not_documented_enum"
+    if values["feed_in_power_limit_w"] < 0 or \
+            values["feed_in_power_limit_w"] % 100 != 0:
+        return False, "feed_in_power_limit_must_be_nonnegative_multiple_of_100_w"
+    raw = values["feed_in_power_limit_w"] // 100
+    if raw > FEED_IN_LIMIT_MAX_POWER_RAW:
+        return False, "feed_in_power_limit_exceeds_signed_safe_maximum"
+    return True, None
+
+
+def encode_feed_in_limit_block(values: Mapping[str, Any]) -> list[int]:
+    ok, reason = validate_feed_in_limit_values(values)
+    if not ok:
+        raise PhysicalCommandError(f"Invalid 0x1023/2 feed-in limit values: {reason}")
+    return [
+        int(values["feed_in_limitation_mode"]),
+        int(values["feed_in_power_limit_w"]) // 100,
+    ]
+
+
+def decode_feed_in_limit_block(words: Any) -> dict[str, int]:
+    if not isinstance(words, (list, tuple)) or len(words) != FEED_IN_LIMIT_WIDTH:
+        raise PhysicalCommandError("Feed-in limit block requires exact two words")
+    if any(isinstance(w, bool) or not isinstance(w, int) or not 0 <= w <= 0xFFFF
+           for w in words):
+        raise PhysicalCommandError("Feed-in limit block words must be 0..65535 integers")
+    mode, raw_power = int(words[0]), int(words[1])
+    if raw_power > FEED_IN_LIMIT_MAX_POWER_RAW:
+        raise PhysicalCommandError(
+            "Feed-in power raw word is outside reviewed non-negative signed-safe range")
+    return {
+        "feed_in_limitation_mode": mode,
+        "feed_in_power_limit_w": raw_power * 100,
+    }
+
+
 @dataclass(frozen=True)
 class PhysicalCommandScope:
     """One exact reviewed physical command scope from the authorization file."""
@@ -312,6 +390,7 @@ class PhysicalCommandScope:
     schedule_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
     remote_power_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
     remote_allowed_blocks: tuple[tuple[tuple[str, int], ...], ...] = ()
+    feed_in_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
 
     @property
     def schedule_fields(self) -> tuple[str, ...]:
@@ -330,6 +409,7 @@ class PhysicalCommandScope:
     @property
     def bounds_dict(self) -> dict[str, tuple[int, int]]:
         source = (self.remote_power_bounds if self.remote_power_bounds
+                  else self.feed_in_bounds if self.feed_in_bounds
                   else self.schedule_bounds)
         return {name: tuple(bounds) for name, bounds in source}
 
@@ -364,6 +444,12 @@ class PhysicalCommandScope:
                     {field: value for field, value in block}
                     for block in self.remote_allowed_blocks]
             data["block_width"] = REMOTE_POWER_BLOCK_WIDTH
+        elif self.kind == "feed_in_limit":
+            data["fields"] = list(FEED_IN_LIMIT_FIELDS)
+            data["field_bounds"] = {
+                field: list(bounds) for field, bounds in self.bounds_dict.items()}
+            data["block_width"] = FEED_IN_LIMIT_WIDTH
+            data["power_scale"] = 100
         return data
 
     def validate_schedule_values(self, values: Mapping[str, Any]):
@@ -408,6 +494,13 @@ class PhysicalCommandScope:
                 return False
             ok, _reason = self.validate_remote_power_values(decoded)
             return ok
+        if self.kind == "feed_in_limit":
+            try:
+                decoded = decode_feed_in_limit_block(list(words))
+            except PhysicalCommandError:
+                return False
+            ok, _reason = self.validate_feed_in_limit_values(decoded)
+            return ok
         return (len(words) == 1 and not isinstance(words[0], bool) and
                 isinstance(words[0], int) and words[0] in self.allowed_values)
 
@@ -422,6 +515,11 @@ class PhysicalCommandScope:
             if key not in self.remote_allowed_blocks:
                 return False, "remote_power_block_not_in_exact_authorized_blocks"
         return True, None
+
+    def validate_feed_in_limit_values(self, values: Mapping[str, Any]):
+        if self.kind != "feed_in_limit":
+            return False, "not_a_feed_in_limit_scope"
+        return validate_feed_in_limit_values(values, bounds=self.bounds_dict)
 
     @property
     def range_key(self) -> tuple[int, int]:
@@ -633,6 +731,61 @@ def parse_physical_command_scope(raw: Any) -> PhysicalCommandScope:
             function_code=COMMAND_FUNCTION_CODE,
             remote_power_bounds=tuple(bounds),
             remote_allowed_blocks=tuple(exact_blocks))
+    if kind == "feed_in_limit":
+        allowed = {"kind", "register_address", "width", "function_code",
+                   "field_bounds"}
+        unknown = sorted(set(raw) - allowed)
+        if unknown:
+            raise PhysicalCommandError(
+                "Physical feed_in_limit scope has unsupported field(s): "
+                + ", ".join(unknown))
+        if register_address != FEED_IN_LIMIT_ADDRESS or \
+                isinstance(register_address, bool):
+            raise PhysicalCommandError(
+                "Physical feed_in_limit scope requires register 0x1023")
+        if isinstance(width, bool) or width != FEED_IN_LIMIT_WIDTH:
+            raise PhysicalCommandError(
+                "Physical feed_in_limit scope requires exact two-word width 2")
+        raw_bounds = raw.get("field_bounds")
+        if not isinstance(raw_bounds, Mapping) or \
+                set(raw_bounds) != set(FEED_IN_LIMIT_FIELDS):
+            raise PhysicalCommandError(
+                "Physical feed_in_limit scope requires exact field_bounds "
+                "for " + ", ".join(FEED_IN_LIMIT_FIELDS))
+        bounds = []
+        for field in FEED_IN_LIMIT_FIELDS:
+            item = raw_bounds.get(field)
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise PhysicalCommandError(
+                    f"Physical feed_in_limit scope requires [min,max] for {field}")
+            low, high = item
+            if isinstance(low, bool) or isinstance(high, bool) or \
+                    not isinstance(low, int) or not isinstance(high, int):
+                raise PhysicalCommandError(
+                    f"Physical feed_in_limit scope requires integer bounds for {field}")
+            if low > high:
+                raise PhysicalCommandError(
+                    f"Physical feed_in_limit scope has {field} min > max")
+            max_low, max_high = FEED_IN_LIMIT_MAX_BOUNDS[field]
+            if low < max_low or high > max_high:
+                raise PhysicalCommandError(
+                    f"Physical feed_in_limit {field} bounds must stay within "
+                    f"{max_low}..{max_high}")
+            if field == "feed_in_limitation_mode" and (low < 0 or high > 3):
+                raise PhysicalCommandError(
+                    "Physical feed_in_limit mode bounds must stay within 0..3")
+            if field == "feed_in_power_limit_w" and (low < 0 or low % 100 != 0 or
+                                                     high % 100 != 0):
+                raise PhysicalCommandError(
+                    "Physical feed_in_limit power bounds must be non-negative "
+                    "multiples of 100 W")
+            bounds.append((field, (low, high)))
+        return PhysicalCommandScope(
+            kind="feed_in_limit",
+            register_address=FEED_IN_LIMIT_ADDRESS,
+            register_width=FEED_IN_LIMIT_WIDTH,
+            function_code=COMMAND_FUNCTION_CODE,
+            feed_in_bounds=tuple(bounds))
     raise PhysicalCommandError(f"Unsupported physical command scope kind {kind!r}")
 
 
@@ -673,7 +826,8 @@ class PhysicalCommandAuthorization:
         if self.allowed_commands:
             return self.allowed_commands
         if self.allowed_register_address in (
-                PASSIVE_SCHEDULE_REGISTER_ADDRESS, REMOTE_POWER_BLOCK_ADDRESS):
+                PASSIVE_SCHEDULE_REGISTER_ADDRESS, REMOTE_POWER_BLOCK_ADDRESS,
+                FEED_IN_LIMIT_ADDRESS):
             raise PhysicalCommandError(
                 "Bounded block physical authorization requires allowed_commands scopes")
         return (parse_physical_command_scope({
@@ -706,6 +860,8 @@ class PhysicalCommandAuthorization:
         policy = (PASSIVE_EXTENDED_POLICY
                   if primary.kind == "passive_schedule_extended"
                   else SUPPORTED_COMMAND_POLICIES[primary.register_address])
+        if primary.kind == "feed_in_limit":
+            policy = SUPPORTED_COMMAND_POLICIES[FEED_IN_LIMIT_ADDRESS]
         return {
             "authorization_id": self.authorization_id,
             "operator": self.operator,
@@ -900,24 +1056,29 @@ def load_physical_command_authorization(
         base_original_keys = {"energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS}
         extended_original_keys = {"energy_storage_mode", *PASSIVE_EXTENDED_FIELDS}
         remote_original_keys = set(REMOTE_POWER_FIELDS)
+        feed_in_original_keys = set(FEED_IN_LIMIT_FIELDS)
         allowed_original_key_sets = (
             base_original_keys,
             base_original_keys | remote_original_keys,
             extended_original_keys,
             extended_original_keys | remote_original_keys,
+            base_original_keys | feed_in_original_keys,
+            base_original_keys | remote_original_keys | feed_in_original_keys,
+            extended_original_keys | feed_in_original_keys,
+            extended_original_keys | remote_original_keys | feed_in_original_keys,
         )
+        original_set = set(original) if isinstance(original, Mapping) else set()
         if not isinstance(original, Mapping) or \
-                set(original) not in allowed_original_key_sets or \
+                original_set not in allowed_original_key_sets or \
                 any(isinstance(v, bool) or not isinstance(v, int)
                     for v in original.values()) or \
                 original["energy_storage_mode"] not in OPERATING_MODE_ALLOWED_VALUES:
             raise PhysicalCommandError("Restoration authorization requires exact original mode and schedule")
-        has_remote_original = set(original) in (
-            base_original_keys | remote_original_keys,
-            extended_original_keys | remote_original_keys)
-        has_extended_original = set(original) in (
-            extended_original_keys,
-            extended_original_keys | remote_original_keys)
+        has_remote_original = bool(original_set & remote_original_keys)
+        has_extended_original = (
+            "allowed_feed_in_w" in original_set and
+            "allowed_grid_import_w" in original_set)
+        has_feed_in_original = bool(original_set & feed_in_original_keys)
         if has_remote_original:
             remote_original = {field: original[field]
                                for field in REMOTE_POWER_FIELDS}
@@ -925,6 +1086,14 @@ def load_physical_command_authorization(
             if not ok:
                 raise PhysicalCommandError(
                     "Restoration authorization remote original is invalid: " + str(reason))
+        if has_feed_in_original:
+            feed_in_original = {field: original[field]
+                                for field in FEED_IN_LIMIT_FIELDS}
+            ok, reason = validate_feed_in_limit_values(feed_in_original)
+            if not ok:
+                raise PhysicalCommandError(
+                    "Restoration authorization feed-in limit original is invalid: "
+                    + str(reason))
         if has_extended_original and original["blo_w"] > original["bup_w"]:
             raise PhysicalCommandError(
                 "Restoration authorization original Blo must be <= Bup")
@@ -938,10 +1107,13 @@ def load_physical_command_authorization(
             OPERATING_MODE_REGISTER_ADDRESS, PASSIVE_SCHEDULE_REGISTER_ADDRESS}
         if has_remote_original:
             expected_addresses.add(REMOTE_POWER_BLOCK_ADDRESS)
+        if has_feed_in_original:
+            expected_addresses.add(FEED_IN_LIMIT_ADDRESS)
         if set((scope.register_address for scope in scopes)) != expected_addresses:
             raise PhysicalCommandError(
                 "Restoration authorization requires only mode and schedule scopes"
-                + (" plus exact remote power block" if has_remote_original else ""))
+                + (" plus exact remote power block" if has_remote_original else "")
+                + (" plus exact feed-in limit block" if has_feed_in_original else ""))
         schedule_scope = next(scope for scope in scopes
                               if scope.register_address == PASSIVE_SCHEDULE_REGISTER_ADDRESS)
         if has_extended_original:
@@ -971,8 +1143,17 @@ def load_physical_command_authorization(
                     for field in REMOTE_POWER_FIELDS):
                 raise PhysicalCommandError(
                     "Restoration remote power scope must match exact captured original")
+        if has_feed_in_original:
+            feed_in_scope = next(scope for scope in scopes
+                                 if scope.register_address == FEED_IN_LIMIT_ADDRESS)
+            if feed_in_scope.kind != "feed_in_limit" or any(
+                    feed_in_scope.bounds_dict[field] != (original[field], original[field])
+                    for field in FEED_IN_LIMIT_FIELDS):
+                raise PhysicalCommandError(
+                    "Restoration feed-in limit scope must match exact captured original")
         expected_commands = (RESTORATION_MAX_COMMANDS +
-                             (1 if has_remote_original else 0))
+                             (1 if has_remote_original else 0) +
+                             (1 if has_feed_in_original else 0))
         if data["max_commands"] != expected_commands:
             raise PhysicalCommandError(
                 "Restoration authorization permits at most "
@@ -982,7 +1163,8 @@ def load_physical_command_authorization(
         raise PhysicalCommandError("Experiment authorization must not carry restoration binding")
     register_address = scopes[0].register_address
     expected_values = list(scopes[0].allowed_values)
-    if scopes[0].kind in ("passive_schedule", "passive_schedule_extended"):
+    if scopes[0].kind in ("passive_schedule", "passive_schedule_extended",
+                          "remote_power_block", "feed_in_limit"):
         expected_values = []
     for key in ("operator_on_site", "independent_shutdown_ready",
                 "explicit_write_authorization"):
@@ -1056,6 +1238,7 @@ class PhysicalCommandClient:
                  register_width: int = 1,
                  command_scopes: tuple[PhysicalCommandScope, ...] | None = None,
                  schedule_bounds: Mapping[str, tuple[int, int]] | None = None,
+                 feed_in_bounds: Mapping[str, tuple[int, int]] | None = None,
                  use_tls: bool = False, ca_file: str | None = None,
                  network_timeout_s: float = 4.0):
         if command_scopes is not None:
@@ -1087,10 +1270,23 @@ class PhysicalCommandClient:
                 raise PhysicalCommandError(
                     f"Physical command width for 0x{register_address:04X} must be exact "
                     f"{policy['width']}")
-            scope = parse_physical_command_scope({
-                "kind": policy["kind"], "register_address": register_address,
-                "width": register_width, "function_code": COMMAND_FUNCTION_CODE,
-                "allowed_values": list(allowed_values)})
+            if policy["kind"] == "feed_in_limit":
+                if feed_in_bounds is None:
+                    raise PhysicalCommandError(
+                        "Physical feed-in limit client requires explicit field_bounds")
+                scope = parse_physical_command_scope({
+                    "kind": "feed_in_limit",
+                    "register_address": register_address,
+                    "width": register_width,
+                    "function_code": COMMAND_FUNCTION_CODE,
+                    "field_bounds": {
+                        field: list(bounds)
+                        for field, bounds in feed_in_bounds.items()}})
+            else:
+                scope = parse_physical_command_scope({
+                    "kind": policy["kind"], "register_address": register_address,
+                    "width": register_width, "function_code": COMMAND_FUNCTION_CODE,
+                    "allowed_values": list(allowed_values)})
             scopes = (scope,)
         if not is_loopback_host(address) and not use_tls:
             raise PhysicalCommandError(
@@ -1214,7 +1410,9 @@ class PhysicalCommandClient:
         if scalar_only:
             candidates = [scope for scope in candidates
                           if scope.kind not in ("passive_schedule",
-                                                "passive_schedule_extended")]
+                                                "passive_schedule_extended",
+                                                "remote_power_block",
+                                                "feed_in_limit")]
         if len(candidates) != 1:
             raise PhysicalCommandError(
                 "Physical command client scope is missing or ambiguous")
@@ -2845,6 +3043,419 @@ def remote_power_values_from_config(config: Mapping[str, Any] | None
     return result
 
 
+FEED_IN_LIMIT_EVIDENCE_KEYS = {
+    "feed_in_limitation_mode": "export_limitation_mode",
+    "feed_in_power_limit_w": "export_power_limit",
+}
+
+
+def feed_in_limit_values_from_config(config: Mapping[str, Any] | None
+                                     ) -> dict[str, int | None]:
+    """Return reviewed 0x1023/2 values from persisted FC03 configuration evidence."""
+    result: dict[str, int | None] = {}
+    config = config or {}
+    mode_record = config.get("export_limitation_mode")
+    mode_raw = mode_record.get("raw_words") if isinstance(mode_record, Mapping) else None
+    mode = None
+    if isinstance(mode_raw, (list, tuple)) and len(mode_raw) == 1 and \
+            isinstance(mode_raw[0], int) and not isinstance(mode_raw[0], bool) and \
+            0 <= mode_raw[0] <= 0xFFFF:
+        mode = int(mode_raw[0])
+    elif isinstance(mode_record, Mapping):
+        candidate = mode_record.get("value")
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and \
+                0 <= candidate <= 3:
+            mode = candidate
+    result["feed_in_limitation_mode"] = mode
+
+    power_record = config.get("export_power_limit")
+    power_raw = power_record.get("raw_words") if isinstance(power_record, Mapping) else None
+    power_w = None
+    if isinstance(power_raw, (list, tuple)) and len(power_raw) == 1 and \
+            isinstance(power_raw[0], int) and not isinstance(power_raw[0], bool) and \
+            0 <= power_raw[0] <= FEED_IN_LIMIT_MAX_POWER_RAW:
+        power_w = int(power_raw[0]) * 100
+    elif isinstance(power_record, Mapping):
+        candidate = power_record.get("value")
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and \
+                0 <= candidate <= FEED_IN_LIMIT_MAX_BOUNDS["feed_in_power_limit_w"] and \
+                candidate % 100 == 0:
+            power_w = candidate
+    result["feed_in_power_limit_w"] = power_w
+    return result
+
+
+def evaluate_feed_in_limit_preflight(
+    *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
+    authorization: PhysicalCommandAuthorization | None,
+    protocol_version: str | None = None,
+    gateway_channel: str | None = None,
+    original_value: Any, proposed_value: Any, changes: Mapping[str, Any],
+    current_value: Any = None, current_verified_at: str | None = None,
+    action: str = "apply", now: datetime | None = None,
+) -> dict[str, Any]:
+    """Command-specific safety/evidence preflight for exact FC16 0x1023/2."""
+    blockers: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+
+    def block(code: str, detail: str, **extra):
+        blockers.append({"code": code, "detail": detail, **extra})
+
+    def warn(code: str, detail: str, **extra):
+        warnings.append({"code": code, "detail": detail, **extra})
+
+    if authorization is None:
+        block("physical_authorization_missing",
+              "No short-lived owner-only physical write authorization file exists")
+    else:
+        _identity_blockers(
+            block, authorization, device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version,
+            gateway_channel=gateway_channel)
+        scope = authorization.scope_for(FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH)
+        if authorization.function_code != COMMAND_FUNCTION_CODE or \
+                scope is None or scope.kind != "feed_in_limit":
+            block("physical_authorization_scope_mismatch",
+                  "Physical authorization does not include exact 0x1023/2 "
+                  "feed-in limitation block scope")
+        if not authorization.operator_on_site or not \
+                authorization.independent_shutdown_ready or not \
+                authorization.explicit_write_authorization:
+            block("physical_authorization_operator_confirmations_missing",
+                  "operator_on_site, independent_shutdown_ready and "
+                  "explicit_write_authorization must all be true")
+        issued = parse_timestamp(authorization.issued_at)
+        expires = parse_timestamp(authorization.expires_at)
+        if issued is None or expires is None or not issued <= current < expires:
+            block("physical_authorization_not_current",
+                  "Physical authorization is expired or not yet valid")
+
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
+        block("physical_target_identity_mismatch",
+              "Physical command target device_id and firmware must be configured")
+
+    unexpected = sorted(set(changes) - set(FEED_IN_LIMIT_FIELDS))
+    if unexpected:
+        block("only_feed_in_limit_change_permitted",
+              "Physical execution refuses because other parameters also changed: " +
+              ", ".join(unexpected), changed_parameters=unexpected)
+    if not any(key in changes for key in FEED_IN_LIMIT_FIELDS):
+        block("no_feed_in_limit_change",
+              "No proposed 0x1023/2 feed-in limitation change is present")
+    last_verified = original_value if current_value is None else current_value
+    for label, value in (("original", original_value),
+                         ("last_verified_applied", last_verified),
+                         ("proposed", proposed_value)):
+        ok, reason = validate_feed_in_limit_values(value)
+        if not ok:
+            block("feed_in_limit_value_not_allowed",
+                  f"{label} 0x1023/2 values invalid: {reason}")
+    if not blockers:
+        scope_ok, scope_reason = scope.validate_feed_in_limit_values(proposed_value)
+        if not scope_ok:
+            block("feed_in_limit_proposed_outside_authorized_bounds",
+                  "Proposed 0x1023/2 block is outside authorization bounds: "
+                  f"{scope_reason}")
+        if action == "restore":
+            if proposed_value != original_value:
+                block("restoration_value_must_equal_captured_original",
+                      "Restoration must write the exact captured original 0x1023/2 block")
+        elif proposed_value == last_verified:
+            block("feed_in_limit_no_change",
+                  "Proposed 0x1023/2 block equals last verified state; no write needed")
+
+    capability = evidence.get("capability_evidence") or {}
+    config = evidence.get("configuration_readback") or {}
+    basic = parse_mask_evidence(capability.get("config_basic_mask"))
+    if not _mask_supports_address(basic, 0x1000, FEED_IN_LIMIT_ADDRESS,
+                                  FEED_IN_LIMIT_WIDTH):
+        block("config_basic_mask_missing_or_unsupported",
+              "config_basic_mask is missing/invalid or does not declare "
+              "0x1023-0x1024 supported")
+    persisted = feed_in_limit_values_from_config(config)
+    persisted_times = []
+    for evidence_key in FEED_IN_LIMIT_EVIDENCE_KEYS.values():
+        record = config.get(evidence_key)
+        if isinstance(record, Mapping):
+            parsed = parse_timestamp(record.get("observed_at"))
+            if parsed is not None:
+                persisted_times.append(parsed)
+    persisted_observed_at = (max(persisted_times).isoformat()
+                             if persisted_times else None)
+    missing_persisted = [field for field, value in persisted.items()
+                         if value is None]
+    if missing_persisted:
+        block("feed_in_limit_readback_missing",
+              "Persisted 0x1023/2 readback is incomplete; cannot verify current state",
+              missing=missing_persisted)
+    else:
+        verified_at = parse_timestamp(current_verified_at)
+        persisted_at = parse_timestamp(persisted_observed_at)
+        stale_persisted = (verified_at is not None and persisted_at is not None
+                           and persisted_at <= verified_at)
+        if action == "restore":
+            if persisted not in (last_verified, proposed_value):
+                if stale_persisted:
+                    warn("persisted_feed_in_limit_evidence_stale",
+                         "Persisted 0x1023/2 readback predates the last verified "
+                         "physical command; fresh pre-write gateway readback will "
+                         "verify the live configuration before restoration",
+                         persisted=persisted, last_verified_applied=last_verified,
+                         restoration_target=proposed_value)
+                else:
+                    block("unexpected_physical_feed_in_limit_difference",
+                          "Current persisted 0x1023/2 readback differs from last "
+                          "verified applied state and from capture/restoration target",
+                          persisted=persisted, last_verified_applied=last_verified,
+                          restoration_target=proposed_value)
+        elif persisted != last_verified:
+            if stale_persisted:
+                warn("persisted_feed_in_limit_evidence_stale",
+                     "Persisted 0x1023/2 readback predates the last verified "
+                     "physical command; fresh pre-write gateway readback will "
+                     "verify the live configuration",
+                     persisted=persisted, last_verified_applied=last_verified)
+            else:
+                block("persisted_feed_in_limit_mismatch",
+                      "Current published 0x1023/2 readback does not match last "
+                      "verified state",
+                      persisted=persisted, last_verified_applied=last_verified,
+                      snapshot_original=original_value)
+
+    if action == "apply" and isinstance(proposed_value, Mapping):
+        mode = proposed_value.get("feed_in_limitation_mode")
+        if mode in (2, 3):
+            warn("feed_in_mode_2_3_revision_semantics_conflict",
+                 "Mode 2/3 meanings differ between 2021/V1.22 (average/phase) "
+                 "and V1.41/V1.43 (total-power/phase-power); raw enum value is "
+                 "preserved and requires supervised electrical verification.")
+    warn("feed_in_limit_grouping_and_type_notes",
+         "0x1023/2 is written atomically. Power is restricted to non-negative "
+         "multiples of 100 W with raw 0..32767 so U16 x100 W and I16 x0.1 kW "
+         "interpretations are identical; negative values are not written.")
+    warn("feed_in_limit_requires_meter_and_no_protection_change",
+         "Manual V13.2 requires an external meter/CT for feed-in limitation. "
+         "This command does not modify grid-code profile, mandatory protections, "
+         "PCC source selection or calibration.")
+
+    validation = getattr(frame, "validation", None)
+    if validation is None or not validation.identity_valid or validation.errors:
+        block("measurement_frame_not_valid",
+              "Read-only measurement frame is missing or has validation errors")
+    required = (
+        "pcc_active_power_total_w", "pcc_l1_active_power_w",
+        "pcc_l2_active_power_w", "pcc_l3_active_power_w",
+        "inverter_active_power_total_w", "l1_active_power_w",
+        "l2_active_power_w", "l3_active_power_w",
+        "battery_power_w", "battery_voltage_v", "battery_current_a",
+        "battery_soc_pct", "battery_temperature_c", "pv_power_w",
+        "dc_bus_voltage_v", "inverter_operating_state",
+        "fault_indicators", "bms_alarm_raw")
+    load_measurement = frame.measurements.get("load_active_power_total_w")
+    if load_measurement is None or load_measurement.quality != "unsupported":
+        required = required + ("load_active_power_total_w",)
+    else:
+        warn("load_capability_unsupported",
+             "Signed AC LOAD total is declared unsupported by the 0x0500 mask; unavailable")
+    freshness = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
+        frame, reference_time=frame.reference_time)
+    for name in required:
+        measurement = frame.measurements.get(name)
+        evaluation = freshness.get(name)
+        if measurement is None or evaluation is None or \
+                not evaluation.usable_for_control:
+            block("required_measurement_not_control_fresh",
+                  f"Required measurement {name} is missing/stale/unsupported for control",
+                  measurement=name,
+                  quality=(measurement.quality if measurement else "missing"),
+                  classification=(evaluation.classification if evaluation else "unknown"))
+    state = frame.measurements.get("inverter_operating_state")
+    state_value = state.value if state and state.usable else None
+    if state_value != 2:
+        block("operating_state_not_grid_connected",
+              f"Inverter operating state {state_value!r} is not documented on-grid code 2")
+    mode_measurement = frame.measurements.get("energy_management_mode")
+    mode_value = mode_measurement.value if mode_measurement and mode_measurement.usable else None
+    if mode_value not in (0, 3):
+        block("operating_mode_outside_command_scope",
+              f"Energy storage mode {mode_value!r} is outside Self-use/Passive scope")
+    faults = frame.measurements.get("fault_indicators")
+    fault_value = (faults.value if faults and
+                   faults.quality in ("valid", "derived") else None)
+    if not isinstance(fault_value, Mapping):
+        block("fault_evidence_missing",
+              "Persisted fault word evidence is missing or not control-fresh")
+    else:
+        active = fault_value.get("active") or []
+        unknown_active = fault_value.get("unknown_active") or []
+        if active or unknown_active:
+            block("confirmed_or_unknown_fault_active",
+                  "Active or unmapped fault bits are present; physical command aborted",
+                  active=list(active)[:20], unknown_active=list(unknown_active)[:20])
+        mask_evidence = fault_value.get("mask_evidence") or {}
+        supported_words = (mask_evidence.get("supported_fault_words")
+                           if isinstance(mask_evidence, Mapping) else None)
+        read_words = fault_value.get("read_word_count")
+        if not isinstance(read_words, int) or read_words < 24 or (
+                isinstance(supported_words, int) and read_words < supported_words):
+            block("fault_word_coverage_incomplete",
+                  "Supported fault word coverage is incomplete; fault-free not established")
+    bms = frame.measurements.get("bms_alarm_raw")
+    bms_value = (bms.value if bms and
+                 bms.quality in ("valid", "derived") else None)
+    if not isinstance(bms_value, Mapping):
+        block("bms_protection_evidence_missing",
+              "Persisted BMS protection/raw alarm evidence is missing or stale")
+    else:
+        protection_words = bms_value.get("protection_words") or {}
+        protection_bits = bms_value.get("protection_bits") or []
+        if not protection_words or not isinstance(protection_words, Mapping):
+            block("bms_protection_words_missing",
+                  "BMS protection words are missing; protection interlock fails closed")
+        elif protection_bits:
+            block("bms_protection_bits_active",
+                  "BMS protection words contain set bits; physical command aborted",
+                  bits=list(protection_bits)[:20])
+        alarm_bits = bms_value.get("alarm_bits") or []
+        if alarm_bits:
+            warn("bms_alarm_bits_unresolved",
+                 "BMS alarm raw bits are set; meanings remain unresolved and are "
+                 "preserved. Bit 28 is not an established unconditional charging "
+                 "prohibition; this command does not alter battery charge permission.",
+                 alarm_bits=list(alarm_bits)[:20])
+    return {
+        "status": "READY_FOR_EXPLICIT_PHYSICAL_COMMAND" if not blockers else "BLOCKED",
+        "ready": not blockers,
+        "physical_execution_available": not blockers,
+        "command_scope": "0x1023/2 FC16 feed-in limitation mode + power limit block",
+        "blockers": blockers,
+        "blocker_codes": [item["code"] for item in blockers],
+        "warnings": warnings,
+        "required_measurements": list(required),
+        "checked_at": current.isoformat(),
+        "state_tracking": {
+            "immutable_original": original_value,
+            "last_verified_applied": last_verified,
+            "persisted_observed": persisted,
+            "proposed": proposed_value,
+            "action": action,
+        },
+        "note": ("Command-specific preflight for exact two-word FC16 0x1023/2 "
+                 "feed-in limitation mode/power block. Mode/power are atomic; "
+                 "power is non-negative multiple of 100 W within signed-safe raw "
+                 "0..32767. Grid-code profile and mandatory protections are not "
+                 "modified."),
+    }
+
+
+def build_feed_in_limit_plan(device_id: str, firmware: str, *,
+                             proposed: Mapping[str, Any],
+                             current: Mapping[str, Any],
+                             protocol_version: str | None = None,
+                             gateway_channel: str | None = None,
+                             slave_id: int | None = None) -> dict[str, Any]:
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
+        raise PhysicalCommandError("Plan identity requires configured device_id and firmware")
+    protocol_version = protocol_version or PHYSICAL_PROTOCOL_VERSION
+    gateway_channel = gateway_channel or PHYSICAL_CHANNEL
+    slave_id = slave_id if slave_id is not None else PHYSICAL_SLAVE_ID
+    ok, reason = validate_feed_in_limit_values(proposed)
+    if not ok:
+        raise PhysicalCommandError(f"Proposed 0x1023/2 block invalid: {reason}")
+    ok, reason = validate_feed_in_limit_values(current)
+    if not ok:
+        raise PhysicalCommandError(f"Current 0x1023/2 block invalid: {reason}")
+    words = encode_feed_in_limit_block(proposed)
+    return {
+        "command_id": str(uuid.uuid4()),
+        "command_type": "prepare_feed_in_limit_block",
+        "device_id": device_id,
+        "firmware": firmware,
+        "protocol_version": protocol_version,
+        "transport": "remote_rtu",
+        "gateway_channel": gateway_channel,
+        "slave_id": slave_id,
+        "function_code": COMMAND_FUNCTION_CODE,
+        "register_address": FEED_IN_LIMIT_ADDRESS,
+        "register_width": FEED_IN_LIMIT_WIDTH,
+        "register_hex": "0x1023",
+        "proposed_value": dict(proposed),
+        "raw_encoded_words": words,
+        "encoding": (
+            "two U16/I16 words at 0x1023-0x1024: feed-in limitation mode + "
+            "power limit raw where raw=W/100 (reviewed non-negative 0..32767, "
+            "identical under U16 x100 W and I16 x0.1 kW)"),
+        "unit": "mode/W",
+        "original_value": dict(current),
+        "expected_readback": {"raw_words": list(words), "decoded": dict(proposed)},
+        "expected_electrical_response": (
+            "Feed-in limitation constrains aggregate inverter grid export "
+            "according to mode. Manual V13.2 distinguishes feeding-phase-only "
+            "Feed-in Limit from total three-phase limit, but the app-label to "
+            "0x1023 enum mapping and interactions with Passive scheduling, "
+            "Unbalanced Support and real-time AC regulation require supervised "
+            "measurement. This is not a battery charge command or grid-code change."),
+        "documented_sources": [
+            "SOFAR 2021-10-14 PDF 0x1023/0x1024; G3 V1.22 sheet 3 rows 506-507",
+            "SOFAR V1.41/V1.43 section 5.5 feed-in limitation fields",
+            "HYD manual V13.2 sections 5.11 and 7.4.3 item 3",
+            "sofar-modbus v0.34.0 FeedInLimit grouped two-word write note",
+        ],
+        "write_group": {
+            "selected_register_address": FEED_IN_LIMIT_ADDRESS,
+            "selected_width": FEED_IN_LIMIT_WIDTH,
+            "registers": "0x1023-0x1024",
+            "basis": ("atomic mode + power block; both registers written together; "
+                      "exact original two-word restoration"),
+            "power_type_resolution": (
+                "positive raw 0..32767 is identical for U16 x100 W and I16 x0.1 kW; "
+                "negative raw values are excluded"),
+        },
+        "required_authorization": {
+            "scope": "feed_in_limit_0x1023_2",
+            "explicit_owner_write_authorization_required": True,
+            "short_lived_owner_only_file": True,
+            "gateway_command_token_separate_from_read_token": True,
+            "operator_on_site": True,
+            "independent_electrical_shutdown_ready": True,
+        },
+        "abort_conditions": [
+            "owner authorization missing/invalid/expired or confirmations false",
+            "authorization lacks exact 0x1023/2 bounds",
+            "pre-write fresh 0x1023/2 readback does not match current verified block",
+            "config_basic mask missing/unsupported for 0x1023-0x1024",
+            "power limit not non-negative multiple of 100 W or raw > 32767",
+            "any other proposed parameter change",
+            "fault/BMS protection or required fresh electrical evidence missing/active",
+            "gateway timeout/uncertain outcome; no automatic retry",
+            "post-write readback mismatch",
+        ],
+        "timeout_policy": {
+            "no_automatic_retry": True,
+            "outcome_unknown_on_timeout": True,
+            "on_timeout": "stop_and_require_explicit_operator_reconciliation",
+        },
+        "restoration_action": {
+            "action": "write_captured_original_feed_in_limit_block_0x1023_2",
+            "restore_value": dict(current),
+            "expected_readback": {
+                "raw_words": encode_feed_in_limit_block(current),
+                "decoded": dict(current)},
+            "software_rollback_not_electrical_shutdown": True,
+            "supervised_recovery_required": True,
+        },
+        "prepared_only": True,
+        "executable": False,
+        "physical_transmission": False,
+        "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+    }
+
+
 def evaluate_remote_power_block_preflight(
     *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
     authorization: PhysicalCommandAuthorization | None,
@@ -3297,9 +3908,14 @@ def build_physical_command_plan(device_id: str, firmware: str, *, value: int,
         return build_remote_power_block_plan(
             device_id, firmware, proposed=value, current=original_value,
             **identity)
+    if register_address == FEED_IN_LIMIT_ADDRESS:
+        return build_feed_in_limit_plan(
+            device_id, firmware, proposed=value, current=original_value,
+            **identity)
     if register_address != COMMAND_REGISTER_ADDRESS:
         raise PhysicalCommandError(
-            "Physical command register must be exact 0x1038, 0x1110, 0x1187 or 0x1105")
+            "Physical command register must be exact 0x1038, 0x1110, 0x1187, "
+            "0x1105 or 0x1023")
     if isinstance(value, bool) or value not in COMMAND_ALLOWED_VALUES:
         raise PhysicalCommandError("Unbalanced Support value must be 0 or 1")
     if not isinstance(device_id, str) or not device_id.strip() or \
@@ -3381,7 +3997,9 @@ __all__ = [
     "PASSIVE_EXTENDED_MAX_ABS_W", "PASSIVE_EXTENDED_POLICY",
     "REMOTE_POWER_BLOCK_ADDRESS",
     "REMOTE_POWER_BLOCK_WIDTH", "REMOTE_POWER_FIELDS",
-    "REMOTE_POWER_MAX_BOUNDS", "SUPPORTED_COMMAND_POLICIES",
+    "REMOTE_POWER_MAX_BOUNDS", "FEED_IN_LIMIT_ADDRESS",
+    "FEED_IN_LIMIT_WIDTH", "FEED_IN_LIMIT_FIELDS",
+    "FEED_IN_LIMIT_MAX_BOUNDS", "SUPPORTED_COMMAND_POLICIES",
     "MAX_AUTHORIZATION_VALIDITY_S", "MAX_SESSION_COMMANDS",
     "MAX_SESSION_DURATION_S", "DEFAULT_SESSION_COMMANDS",
     "DEFAULT_SESSION_DURATION_S", "DEFAULT_AUTHORIZATION_VALIDITY_S",
@@ -3401,6 +4019,9 @@ __all__ = [
     "evaluate_remote_power_block_preflight",
     "validate_remote_power_values", "encode_remote_power_block",
     "decode_remote_power_block", "remote_power_values_from_config",
+    "validate_feed_in_limit_values", "encode_feed_in_limit_block",
+    "decode_feed_in_limit_block", "feed_in_limit_values_from_config",
+    "evaluate_feed_in_limit_preflight", "build_feed_in_limit_plan",
     "build_physical_operating_mode_plan", "build_passive_schedule_plan",
     "build_passive_schedule_extended_plan",
     "build_remote_power_block_plan", "build_physical_command_plan",

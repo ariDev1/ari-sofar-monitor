@@ -5448,3 +5448,356 @@ def test_authorization_contract_capabilities_legacy_false_true_and_restoration_o
         finally:
             await client.close()
     asyncio.run(run())
+
+
+def test_feed_in_limit_scope_codec_and_gateway_validation(tmp_path):
+    from ari_sofar.command.unbalanced_support import (
+        PhysicalCommandError, decode_feed_in_limit_block,
+        encode_feed_in_limit_block, parse_physical_command_scope,
+        validate_feed_in_limit_values,
+    )
+    scope_raw = {
+        "kind": "feed_in_limit", "register_address": 0x1023,
+        "width": 2, "function_code": 16,
+        "field_bounds": {
+            "feed_in_limitation_mode": [0, 3],
+            "feed_in_power_limit_w": [0, 500]}}
+    scope = parse_physical_command_scope(scope_raw)
+    assert scope.kind == "feed_in_limit"
+    assert scope.range_key == (0x1023, 2)
+    assert scope.validate_words([2, 2]) is True
+    assert scope.validate_words([0, 0]) is True
+    assert scope.validate_words([2, 6]) is False
+    assert scope.validate_words([2, 0x8000]) is False
+    assert scope.validate_words([4, 0]) is False
+    assert scope.to_public_dict()["field_bounds"] == scope_raw["field_bounds"]
+    for bad in (
+            {k: v for k, v in scope_raw.items() if k != "field_bounds"},
+            {**scope_raw, "width": 1},
+            {**scope_raw, "register_address": 0x1024},
+            {**scope_raw, "field_bounds": {
+                "feed_in_limitation_mode": [0, 3]}},
+            {**scope_raw, "field_bounds": {
+                "feed_in_limitation_mode": [0, 4],
+                "feed_in_power_limit_w": [0, 500]}},
+            {**scope_raw, "field_bounds": {
+                "feed_in_limitation_mode": [0, 3],
+                "feed_in_power_limit_w": [0, 550]}},
+            {**scope_raw, "field_bounds": {
+                "feed_in_limitation_mode": [2, 1],
+                "feed_in_power_limit_w": [0, 500]}}):
+        with pytest.raises(PhysicalCommandError):
+            parse_physical_command_scope(bad)
+    values = {"feed_in_limitation_mode": 2,
+              "feed_in_power_limit_w": 200}
+    assert encode_feed_in_limit_block(values) == [2, 2]
+    assert decode_feed_in_limit_block([2, 2]) == values
+    assert validate_feed_in_limit_values(
+        {"feed_in_limitation_mode": 1,
+         "feed_in_power_limit_w": 150}) == (
+        False, "feed_in_power_limit_must_be_nonnegative_multiple_of_100_w")
+    with pytest.raises(PhysicalCommandError):
+        encode_feed_in_limit_block(
+            {"feed_in_limitation_mode": 0,
+             "feed_in_power_limit_w": -100})
+    with pytest.raises(PhysicalCommandError):
+        decode_feed_in_limit_block([0, 0x8000])
+
+    rule = {
+        "register_address": 0x1023, "width": 2, "function_code": 16,
+        "field_bounds": {
+            "feed_in_limitation_mode": [0, 3],
+            "feed_in_power_limit_w": [0, 500]}}
+    config_path, _, _, _ = _gateway_config_files(tmp_path, rules=[rule])
+    config = load_gateway_config(config_path)
+    gateway_rule = config.command.rule_for(0x1023, 2)
+    assert gateway_rule is not None and gateway_rule.kind == "feed_in_limit"
+    assert gateway_rule.validate_words([2, 2]) is True
+    assert gateway_rule.validate_words([0, 0]) is True
+    assert gateway_rule.validate_words([2, 6]) is False
+    assert gateway_rule.validate_words([2, 0x8000]) is False
+    assert gateway_rule.validate_words([4, 0]) is False
+    assert gateway_rule.to_public_dict()["field_bounds"] == rule["field_bounds"]
+    for bad_rule in (
+            {**rule, "width": 1},
+            {**rule, "field_bounds": {
+                "feed_in_limitation_mode": [0, 3]}},
+            {**rule, "field_bounds": {
+                "feed_in_limitation_mode": [0, 4],
+                "feed_in_power_limit_w": [0, 500]}},
+            {**rule, "field_bounds": {
+                "feed_in_limitation_mode": [0, 3],
+                "feed_in_power_limit_w": [0, 550]}},
+            {**rule, "allowed_values": [0, 1]}):
+        bad_dir = tmp_path / uuid.uuid4().hex
+        bad_dir.mkdir()
+        bad, _, _, _ = _gateway_config_files(bad_dir, rules=[bad_rule])
+        with pytest.raises(GatewayConfigurationError):
+            load_gateway_config(bad)
+
+
+class FakeFeedInLimitClient:
+    def __init__(self, words=None):
+        self.registers = {0x1023: list(words or [0, 0]), 0x1110: 0}
+        self.writes = []
+
+    def readback(self, *, register_address=None, register_width=None,
+                 request_id=None, **kwargs):
+        assert (register_address, register_width) == (0x1023, 2)
+        return {
+            "request_status": "success", "operation": "readback",
+            "register_address": register_address, "quantity": register_width,
+            "raw_words": list(self.registers[register_address]),
+            "physical_transmission": False,
+        }
+
+    def write_words(self, words, *, register_address=None, register_width=None,
+                    nonce=None, request_id=None):
+        assert (register_address, register_width) == (0x1023, 2)
+        words = list(words)
+        self.writes.append((register_address, words))
+        self.registers[register_address] = list(words)
+        return {
+            "request_status": "success", "operation": "write",
+            "request_id": request_id, "gateway_session_id": "fake",
+            "device_id": "inverter_home", "firmware": "V120005",
+            "protocol_version": "01.36", "channel": "inverter_1",
+            "slave_id": 1, "register_address": register_address,
+            "quantity": register_width, "function_code": 16,
+            "words": words, "write_acknowledged": True, "applied": True,
+            "physical_transmission": True, "serial_transmission": True,
+            "readback_address": register_address,
+            "readback_quantity": register_width,
+            "readback_raw_words": list(words),
+            "readback_match": True,
+            "outcome": "write_acknowledged_readback_verified",
+            "outcome_unknown": False,
+        }
+
+
+def test_feed_in_limit_apply_and_exact_restore_synthetic(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="feed-in-auth",
+        allowed_commands=[{
+            "kind": "feed_in_limit", "register_address": 0x1023,
+            "width": 2, "function_code": 16,
+            "field_bounds": {
+                "feed_in_limitation_mode": [0, 3],
+                "feed_in_power_limit_w": [0, 500]}}])
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeFeedInLimitClient([0, 0])
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            feed = state["feed_in_limit_control"]
+            assert feed["available"] is True
+            assert feed["authorized_bounds"] == {
+                "feed_in_limitation_mode": [0, 3],
+                "feed_in_power_limit_w": [0, 500]}
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "feed-in"})).json()
+            assert session["request_status"] == "success", session
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"feed_in_limitation_mode": 2,
+                                 "feed_in_power_limit_w": 200}})).json()
+            assert proposed["request_status"] == "success", proposed
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert reviewed["review"]["executable"] is True, reviewed
+            command = reviewed["review"]["commands"][0]
+            assert command["command_type"] == "prepare_ac_feed_in_limit_block"
+            assert command["register_address"] == 0x1023
+            assert command["register_width"] == 2
+            assert command["raw_encoded_words"] == [2, 2]
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert applied["request_status"] == "success", applied
+            assert applied["readback"]["match"] is True
+            assert applied["readback"]["decoded"] == {
+                "feed_in_limitation_mode": 2,
+                "feed_in_power_limit_w": 200}
+            assert applied["current_verified_values"][
+                "feed_in_limitation_mode"] == 2
+            assert applied["current_verified_values"][
+                "feed_in_power_limit_w"] == 200
+            assert fake_client.writes == [(0x1023, [2, 2])]
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert [step["kind"] for step in restored["restoration_steps"]] == [
+                "feed_in_limit"]
+            assert fake_client.writes[-1] == (0x1023, [0, 0])
+            assert restored["current_verified_values"][
+                "feed_in_limitation_mode"] == 0
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_feed_in_limit_rejects_non_feed_changes_and_bad_power(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="feed-in-invalid",
+        allowed_commands=[{
+            "kind": "feed_in_limit", "register_address": 0x1023,
+            "width": 2, "function_code": 16,
+            "field_bounds": {
+                "feed_in_limitation_mode": [0, 1],
+                "feed_in_power_limit_w": [0, 500]}}])
+    manager = app[RUNTIME].interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeFeedInLimitClient([0, 0])
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    app[RUNTIME].ownership = DummyOwnership()
+    app[RUNTIME].controls[home.id] = RecordingAcquisitionControl()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "feed-in-bad"})).json()
+            assert session["request_status"] == "success"
+            bad = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"feed_in_power_limit_w": 150}})).json()
+            assert bad["request_status"] == "failure"
+            assert "multiple of 100 W" in bad["error_message"]
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"feed_in_limitation_mode": 3,
+                                 "feed_in_power_limit_w": 200}})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert refused["request_status"] == "failure"
+            assert refused["physical_transmission"] is False
+            assert fake_client.writes == []
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_feed_in_limit_authorization_opt_in_and_restore_only_renewal(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_power_evidence(production, home.id)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    auth_path = tmp_path / "physical-command-authorization.json"
+    template_path = tmp_path / "physical-authorization-template.json"
+    template_path.write_text(json.dumps({
+        "gateway_channel": "inverter_1",
+        "gateway_address": "127.0.0.1",
+        "gateway_port": 18080,
+        "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+        "command_token_file": str(tmp_path / "command.token"),
+    }))
+    template_path.chmod(0o600)
+    manager.physical_authorization_path = auth_path
+    manager.physical_authorization_template_path = template_path
+    manager.physical_post_write_wait_s = 0.0
+    fake_client = FakeFeedInLimitClient([0, 0])
+    manager.physical_client_factory = lambda auth: fake_client
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            created = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={"operator": "owner-on-site",
+                      "experiment_id": "feed-in-opt-in",
+                      "max_commands": 8, "max_session_duration_s": 300,
+                      "validity_s": 1200, "feed_in_limit": True,
+                      "operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert created["request_status"] == "success", created
+            scopes = {scope["kind"]: scope for scope in
+                      created["authorization"]["allowed_commands"]}
+            assert "feed_in_limit" in scopes
+            assert scopes["feed_in_limit"]["field_bounds"] == {
+                "feed_in_limitation_mode": [0, 3],
+                "feed_in_power_limit_w": [0, 500]}
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "owner-on-site",
+                      "experiment_id": "feed-in-opt-in"})).json()
+            assert started["request_status"] == "success", started
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"feed_in_limitation_mode": 1,
+                                 "feed_in_power_limit_w": 100}})
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert reviewed["review"]["executable"] is True, reviewed
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={})).json()
+            assert applied["request_status"] == "success", applied
+            assert fake_client.writes == [(0x1023, [1, 1])]
+            expired = json.loads(auth_path.read_text())
+            expired["issued_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+            expired["expires_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+            auth_path.write_text(json.dumps(expired))
+            auth_path.chmod(0o600)
+            renewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/restore",
+                json={"operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert renewed["request_status"] == "success", renewed
+            renewed_scopes = {scope["kind"] for scope in
+                              renewed["authorization"]["allowed_commands"]}
+            assert "feed_in_limit" in renewed_scopes
+            raw_renewed = json.loads(auth_path.read_text())
+            assert raw_renewed["recovery_original"][
+                "feed_in_limitation_mode"] == 0
+            assert raw_renewed["recovery_original"][
+                "feed_in_power_limit_w"] == 0
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert fake_client.writes[-1] == (0x1023, [0, 0])
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+        finally:
+            await client.close()
+    asyncio.run(run())

@@ -613,6 +613,9 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                  "FC16 five-word remote power block is outside the exact "
                  f"authorized flags/field bounds for 0x{rule.register_address:04X}"
                  if rule.kind == "remote_power_block" else
+                 "FC16 two-word feed-in limitation block is outside the exact "
+                 f"authorized mode/power bounds for 0x{rule.register_address:04X}"
+                 if rule.kind == "feed_in_limit" else
                  f"FC16 value is outside the exact "
                  f"{set(rule.allowed_values)} allowlist for "
                  f"0x{rule.register_address:04X}"))

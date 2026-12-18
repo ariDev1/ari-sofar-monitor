@@ -45,16 +45,22 @@ from ari_sofar.command.unbalanced_support import (
     PHYSICAL_PROTOCOL_VERSION, PHYSICAL_SLAVE_ID,
     REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH, REMOTE_POWER_FIELDS,
     REMOTE_POWER_MAX_BOUNDS, SUPPORTED_COMMAND_POLICIES,
+    FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH, FEED_IN_LIMIT_FIELDS,
+    FEED_IN_LIMIT_MAX_BOUNDS, FEED_IN_LIMIT_MAX_POWER_RAW,
     PhysicalCommandClient, PhysicalCommandError,
     PhysicalCommandTransportError, authorization_path, authorization_path_for,
     build_physical_command_plan, build_remote_power_block_plan,
-    decode_remote_power_block,
-    encode_remote_power_block, evaluate_operating_mode_preflight,
+    build_feed_in_limit_plan,
+    decode_remote_power_block, decode_feed_in_limit_block,
+    encode_remote_power_block, encode_feed_in_limit_block,
+    evaluate_operating_mode_preflight,
     evaluate_passive_schedule_preflight,
-    evaluate_remote_power_block_preflight,
+    evaluate_remote_power_block_preflight, evaluate_feed_in_limit_preflight,
     evaluate_unbalanced_support_preflight, exact_changes_summary,
     load_physical_command_authorization, remote_power_values_from_config,
+    feed_in_limit_values_from_config,
     validate_command_token_file, validate_remote_power_values,
+    validate_feed_in_limit_values,
 )
 from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.control.capabilities import (
@@ -80,7 +86,7 @@ AUTHORIZATION_REQUEST_CONTRACT = "interactive_authorization_v2"
 AUTHORIZATION_REQUEST_FIELDS = (
     "operator", "experiment_id", "max_commands", "max_session_duration_s",
     "validity_s", "experimental_policy", "extended_passive_schedule",
-    "operator_on_site", "independent_shutdown_ready",
+    "feed_in_limit", "operator_on_site", "independent_shutdown_ready",
     "explicit_write_authorization",
 )
 # The V1.41/V1.43 0x118D/0x118F physical semantics remain unresolved. The
@@ -90,6 +96,7 @@ AUTHORIZATION_REQUEST_FIELDS = (
 EXTENDED_PASSIVE_SEMANTICS_RESOLVED = False
 REMOTE_POWER_KEYS = tuple(REMOTE_POWER_FIELDS)
 EXTENDED_SCHEDULE_KEYS = ("allowed_feed_in_w", "allowed_grid_import_w")
+FEED_IN_LIMIT_KEYS = tuple(FEED_IN_LIMIT_FIELDS)
 LABOR_DEVICE_ID = "inverter_lab"
 
 
@@ -157,6 +164,17 @@ PHYSICAL_COMMAND_POLICIES = (
         "fields": list(REMOTE_POWER_KEYS),
         "command_category": "ac_power_regulation",
     },
+    {
+        "command_type": "prepare_feed_in_limit_block",
+        "parameter": "feed_in_limit_block",
+        "register_address": FEED_IN_LIMIT_ADDRESS,
+        "register_hex": "0x1023",
+        "width": FEED_IN_LIMIT_WIDTH,
+        "function_code": COMMAND_FUNCTION_CODE,
+        "allowed_values": [],
+        "fields": list(FEED_IN_LIMIT_FIELDS),
+        "command_category": "ac_power_regulation",
+    },
 )
 MAX_RECOVERY_WAIT_S = 120.0
 RESTORATION_TIME_RESERVE_S = 60.0
@@ -197,6 +215,10 @@ COMMAND_PREFLIGHT_ACQUISITION = {
         "diagnostic_blocks": {},
     },
     REMOTE_POWER_BLOCK_ADDRESS: {
+        "diagnostics_plans": ("fault_status", "bms", "energy_storage_mode"),
+        "diagnostic_blocks": {},
+    },
+    FEED_IN_LIMIT_ADDRESS: {
         "diagnostics_plans": ("fault_status", "bms", "energy_storage_mode"),
         "diagnostic_blocks": {},
     },
@@ -2466,8 +2488,30 @@ def _session_uses_extended_schedule(session: Mapping[str, Any]) -> bool:
                for field in EXTENDED_SCHEDULE_KEYS)
 
 
+def _session_uses_feed_in_limit(session: Mapping[str, Any]) -> bool:
+    if session.get("feed_in_limit_used"):
+        return True
+    original = session.get("original") or {}
+    current = session.get("current_verified") or original
+    return any(original.get(field) != current.get(field)
+               for field in FEED_IN_LIMIT_KEYS)
+
+
+def _session_original_feed_in_limit(
+        session: Mapping[str, Any] | None) -> dict[str, int] | None:
+    if not isinstance(session, Mapping) or not _session_uses_feed_in_limit(session):
+        return None
+    original = session.get("original") or {}
+    values = {field: original.get(field) for field in FEED_IN_LIMIT_KEYS}
+    if not all(isinstance(value, int) and not isinstance(value, bool)
+               for value in values.values()):
+        return None
+    ok, _reason = validate_feed_in_limit_values(values)
+    return values if ok else None
+
+
 def _session_restoration_exact(session: Mapping[str, Any]) -> dict[str, int]:
-    """Exact original restoration binding; remote block only if captured."""
+    """Exact original restoration binding; remote/feed-in blocks only if captured."""
     original = session.get("original") or {}
     fields = (PASSIVE_EXTENDED_FIELDS if _session_uses_extended_schedule(session)
               else PASSIVE_SCHEDULE_FIELDS)
@@ -2477,7 +2521,80 @@ def _session_restoration_exact(session: Mapping[str, Any]) -> dict[str, int]:
     remote = _session_original_remote_power(session)
     if remote is not None:
         exact.update(remote)
+    feed_in = _session_original_feed_in_limit(session)
+    if feed_in is not None:
+        exact.update(feed_in)
     return exact
+
+
+def _feed_in_limit_scope_bounds(authorization) -> tuple[dict[str, list[int]], str]:
+    if authorization is not None:
+        scope = authorization.scope_for(FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH)
+        if scope is not None and scope.kind == "feed_in_limit":
+            return ({field: list(bounds)
+                     for field, bounds in scope.bounds_dict.items()},
+                    "active_authorization_scope")
+    return ({field: list(bounds)
+             for field, bounds in FEED_IN_LIMIT_MAX_BOUNDS.items()},
+            "reviewed_documentary_bounds")
+
+
+def _public_feed_in_limit_control(
+        evidence: Mapping[str, Any], session: Mapping[str, Any] | None,
+        authorization, proposed_values: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    actual = feed_in_limit_values_from_config(
+        evidence.get("configuration_readback") or {})
+    original = (dict(session.get("original") or {}) if session else dict(actual))
+    current = ((session.get("current_verified") or original)
+               if session else original)
+    proposed = (dict(proposed_values or {}) if proposed_values is not None
+                else dict(original if session else actual))
+    bounds, bounds_source = _feed_in_limit_scope_bounds(authorization)
+    scope = (authorization.scope_for(FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH)
+             if authorization is not None else None)
+    available = bool(scope is not None and scope.kind == "feed_in_limit")
+    complete = all(isinstance(actual.get(field), int)
+                   for field in FEED_IN_LIMIT_KEYS)
+    return {
+        "register_address": FEED_IN_LIMIT_ADDRESS,
+        "register_hex": "0x1023",
+        "width": FEED_IN_LIMIT_WIDTH,
+        "registers": "0x1023-0x1024",
+        "fields": list(FEED_IN_LIMIT_KEYS),
+        "actual": actual,
+        "original": {field: original.get(field) for field in FEED_IN_LIMIT_KEYS},
+        "current_verified": {field: current.get(field)
+                             for field in FEED_IN_LIMIT_KEYS},
+        "proposed": {field: proposed.get(field) for field in FEED_IN_LIMIT_KEYS},
+        "bounds": bounds,
+        "field_bounds_source": bounds_source,
+        "authorized_bounds": ({field: list(bounds)
+                               for field, bounds in scope.bounds_dict.items()}
+                              if available else None),
+        "available": available,
+        "physical_readback_complete": complete,
+        "mode_choices": [
+            {"value": 0, "label": "0 · Disabled (all revisions)"},
+            {"value": 1, "label": "1 · Default feed-in / anti-backflow (all revisions)"},
+            {"value": 2, "label": "2 · Average (2021/V1.22) / total-power (V1.41+)"},
+            {"value": 3, "label": "3 · Phase power mode (revision-dependent)"},
+        ],
+        "power_scale_w": 100,
+        "power_step_w": 100,
+        "status": ("implemented_ready_for_supervised_commissioning"
+                   if available else
+                   "unavailable_without_explicit_feed_in_limit_scope"),
+        "semantics_note": (
+            "0x1023/2 atomic block. Power restricted to non-negative multiples "
+            "of 100 W with raw 0..32767 so U16 x100 W and I16 x0.1 kW are "
+            "identical. Modes 2/3 retain revision semantic conflicts and "
+            "require supervised measurement. Grid-code profile/protections "
+            "are never modified."),
+        "physical_executable": False,
+        "note": ("Not physically commissioned. Requires explicit feed_in_limit "
+                 "authorization scope and exact original two-word restoration."),
+    }
 
 
 def _remote_power_scope_bounds(authorization) -> tuple[dict[str, list[int]], str]:
@@ -2832,7 +2949,19 @@ def _scope_capability_available(capabilities: Mapping[str, Any],
                                 scope: Mapping[str, Any]) -> bool:
     kind = scope.get("kind")
     command = capability_for_scope(capabilities, str(kind))
-    return bool(command and command.get("available"))
+    if not command:
+        return False
+    if command.get("available"):
+        return True
+    if kind == "feed_in_limit":
+        profile = capabilities.get("firmware_profile") or {}
+        return bool(
+            command.get("implemented") and
+            command.get("firmware_registered") and
+            command.get("transport_supported") and
+            command.get("capability_mask") != "declared_unsupported" and
+            profile.get("firmware_write_verified"))
+    return False
 
 
 class InteractiveControlManager:
@@ -2925,7 +3054,10 @@ class InteractiveControlManager:
                         "remote_power_control": {
                             field: original.get(field)
                             for field in REMOTE_POWER_KEYS}},
-                    "original_ac_power_regulation": {},
+                    "original_ac_power_regulation": {
+                        key: original.get(key) for key in AC_PROPOSAL_KEYS},
+                    "feed_in_limit_used": bool(capture.get("feed_in_limit_used")),
+                    "extended_schedule_used": bool(capture.get("extended_schedule_used")),
                     "snapshot_complete": True,
                     "snapshot_integrity_sha256": capture["snapshot_integrity_sha256"],
                     "physical_snapshot": capture["physical_snapshot"],
@@ -3137,6 +3269,7 @@ class InteractiveControlManager:
                 OPERATING_MODE_REGISTER_ADDRESS: "operating_mode_selection",
                 PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
                 REMOTE_POWER_BLOCK_ADDRESS: "ac_power_regulation",
+                FEED_IN_LIMIT_ADDRESS: "ac_power_regulation",
             }[active_address]
             active_width = active_scope.register_width
             active_scope_public = active_scope.to_public_dict()
@@ -3157,12 +3290,14 @@ class InteractiveControlManager:
                          if scope.kind == "passive_schedule_extended"
                          else "prepare_combined_passive_target"),
                      REMOTE_POWER_BLOCK_ADDRESS: REMOTE_POWER_BLOCK_COMMAND_TYPE,
+                     FEED_IN_LIMIT_ADDRESS: "prepare_ac_feed_in_limit_block",
                  }[scope.register_address],
                  "command_category": {
                      COMMAND_REGISTER_ADDRESS: "ac_power_regulation",
                      OPERATING_MODE_REGISTER_ADDRESS: "operating_mode_selection",
                      PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
                      REMOTE_POWER_BLOCK_ADDRESS: "ac_power_regulation",
+                     FEED_IN_LIMIT_ADDRESS: "ac_power_regulation",
                  }[scope.register_address]}
                 for scope in physical_authorization.command_scopes]
         else:
@@ -3187,6 +3322,7 @@ class InteractiveControlManager:
                                              OPERATING_MODE_REGISTER_ADDRESS: "operating_mode",
                                              PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_schedule",
                                              REMOTE_POWER_BLOCK_ADDRESS: "remote_power_block",
+                                             FEED_IN_LIMIT_ADDRESS: "feed_in_limit",
                                          }.get(policy["register_address"])), {}).get("available", False))}
                 for policy in PHYSICAL_COMMAND_POLICIES]
         return {
@@ -3253,6 +3389,8 @@ class InteractiveControlManager:
             "parameters": parameters,
             "ac_power_regulation": ac_power_regulation,
             "remote_power_control": _public_remote_power_control(
+                evidence, session, physical_authorization, proposed_values),
+            "feed_in_limit_control": _public_feed_in_limit_control(
                 evidence, session, physical_authorization, proposed_values),
             "ac_power_regulation_note": (
                 "AC Power Regulation settings from manual V13.2 and protocol "
@@ -3356,6 +3494,9 @@ class InteractiveControlManager:
             steps += 1
         if any(original.get(field) != current.get(field)
                for field in REMOTE_POWER_KEYS):
+            steps += 1
+        if any(original.get(field) != current.get(field)
+               for field in FEED_IN_LIMIT_KEYS):
             steps += 1
         return steps
 
@@ -3552,6 +3693,46 @@ class InteractiveControlManager:
             "reason": "; ".join(reasons) if reasons else None,
         }
 
+    def _feed_in_limit_authorization_capability(
+            self, device=None) -> dict[str, Any]:
+        available = False
+        reasons: list[str] = []
+        capabilities = (self._capabilities_for(device) if device is not None
+                        else {})
+        command = next((item for item in capabilities.get("commands") or ()
+                        if item.get("id") == "feed_in_limit"), None)
+        profile = capabilities.get("firmware_profile") or {}
+        if device is None:
+            reasons.append("device_required")
+        elif not bool(getattr(device, "control_enabled", True)):
+            reasons.append("control_disabled_for_device")
+        elif not profile.get("firmware_write_verified"):
+            reasons.append("firmware_write_compatibility_unverified")
+        elif command is None or not command.get("implemented"):
+            reasons.append("command_not_implemented")
+        elif not command.get("firmware_registered"):
+            reasons.append("firmware_profile_does_not_define_command")
+        elif not command.get("transport_supported"):
+            reasons.append("physical_write_transport_unavailable")
+        elif command.get("capability_mask") == "declared_unsupported":
+            reasons.append("capability_mask_declares_register_unsupported")
+        else:
+            available = True
+        return {
+            "field_supported": True,
+            "explicit_opt_in": True,
+            "default_enabled": False,
+            "available": available,
+            "offered": available,
+            "status": "available" if available else "unavailable",
+            "reason": "; ".join(reasons) if reasons else None,
+            "physical_commissioning_status": "not_physically_commissioned",
+            "semantics_note": (
+                "Exact atomic 0x1023/2 block; power restricted to non-negative "
+                "multiples of 100 W with raw 0..32767. Modes 0/1 are common "
+                "across revisions; modes 2/3 retain revision conflicts."),
+        }
+
     def _authorization_setup_status(self, device=None) -> dict[str, Any]:
         limits = {
             "max_commands": MAX_SESSION_COMMANDS,
@@ -3612,6 +3793,8 @@ class InteractiveControlManager:
             "request_fields": list(AUTHORIZATION_REQUEST_FIELDS),
             "extended_passive_schedule": (
                 self._extended_schedule_authorization_capability(device)),
+            "feed_in_limit": (
+                self._feed_in_limit_authorization_capability(device)),
             "default_experimental_policy": DEFAULT_EXPERIMENTAL_POLICY,
             "experimental_policies": _public_experimental_policies(),
             "restoration_allowance_s": RESTORATION_VALIDITY_ALLOWANCE_S,
@@ -3661,6 +3844,7 @@ class InteractiveControlManager:
         allowed = {"operator", "experiment_id", "max_commands",
                    "max_session_duration_s", "validity_s",
                    "experimental_policy", "extended_passive_schedule",
+                   "feed_in_limit",
                    "operator_on_site", "independent_shutdown_ready",
                    "explicit_write_authorization"}
         unknown = sorted(set(body) - allowed)
@@ -3688,6 +3872,31 @@ class InteractiveControlManager:
                                       "extended_passive_schedule cannot be set "
                                       "on a restoration-only request"),
                     "state": self.state(device_id)}
+        include_feed_in_limit = body.get("feed_in_limit", False)
+        if not isinstance(include_feed_in_limit, bool):
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error_message": "feed_in_limit must be boolean",
+                    "state": self.state(device_id)}
+        if restore_only and include_feed_in_limit:
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error_message": ("Restoration authorization is derived "
+                                      "from the captured session; feed_in_limit "
+                                      "cannot be set on a restoration-only request"),
+                    "state": self.state(device_id)}
+        feed_in_capability = None
+        if include_feed_in_limit and not restore_only:
+            feed_in_capability = self._feed_in_limit_authorization_capability(
+                device)
+            if not feed_in_capability["available"]:
+                reason = feed_in_capability.get("reason") or (
+                    "feed-in limitation is not available for this device")
+                return {"request_status": "failure",
+                        "error_category": "feed_in_limit_unavailable",
+                        "error_message": (
+                            "Feed-in limitation is not available for "
+                            "authorization: " + reason),
+                        "feed_in_limit": feed_in_capability,
+                        "state": self.state(device_id)}
         extended_capability = None
         if include_extended_schedule and not restore_only:
             extended_capability = self._extended_schedule_authorization_capability(
@@ -3769,6 +3978,9 @@ class InteractiveControlManager:
                 captured_remote = _session_original_remote_power(session)
                 if captured_remote is not None:
                     original_restore.update(captured_remote)
+                captured_feed_in = _session_original_feed_in_limit(session)
+                if captured_feed_in is not None:
+                    original_restore.update(captured_feed_in)
                 if (original_restore["energy_storage_mode"] not in (0, 3) or
                         any(isinstance(v, bool) or not isinstance(v, int)
                             for v in original_restore.values())):
@@ -3777,7 +3989,8 @@ class InteractiveControlManager:
                             "error_message": "Captured original is incomplete",
                             "state": self.state(device_id)}
                 max_commands = (RESTORATION_MAX_COMMANDS +
-                                (1 if captured_remote is not None else 0))
+                                (1 if captured_remote is not None else 0) +
+                                (1 if captured_feed_in is not None else 0))
                 max_session_duration_s = RESTORATION_MAX_SESSION_DURATION_S
                 validity_s = min(validity_s, RESTORATION_MAX_VALIDITY_S)
                 if "experimental_policy" not in body:
@@ -3850,6 +4063,24 @@ class InteractiveControlManager:
                        for side in ("min", "max")},
                     "require_blo_le_bup": True,
                 })
+            if (include_feed_in_limit and not restore_only and
+                    feed_in_capability is not None and
+                    feed_in_capability["available"]):
+                max_grid_w = max(int(limits_for_auth.get("max_grid_import_w", 0)),
+                                 int(limits_for_auth.get("max_grid_export_w", 0)))
+                max_feed_w = min(
+                    FEED_IN_LIMIT_MAX_BOUNDS["feed_in_power_limit_w"][1],
+                    max(0, (max_grid_w // 100) * 100))
+                experiment_allowed_commands.append({
+                    "kind": "feed_in_limit",
+                    "register_address": FEED_IN_LIMIT_ADDRESS,
+                    "width": FEED_IN_LIMIT_WIDTH,
+                    "function_code": COMMAND_FUNCTION_CODE,
+                    "field_bounds": {
+                        "feed_in_limitation_mode": [0, 3],
+                        "feed_in_power_limit_w": [0, max_feed_w],
+                    },
+                })
             experiment_allowed_commands = [
                 scope for scope in experiment_allowed_commands
                 if _scope_capability_available(capabilities, scope)
@@ -3920,6 +4151,16 @@ class InteractiveControlManager:
                             field: [captured_remote[field],
                                     captured_remote[field]]
                             for field in REMOTE_POWER_KEYS}})
+                if captured_feed_in is not None:
+                    restore_scopes.append({
+                        "kind": "feed_in_limit",
+                        "register_address": FEED_IN_LIMIT_ADDRESS,
+                        "width": FEED_IN_LIMIT_WIDTH,
+                        "function_code": COMMAND_FUNCTION_CODE,
+                        "field_bounds": {
+                            field: [captured_feed_in[field],
+                                    captured_feed_in[field]]
+                            for field in FEED_IN_LIMIT_FIELDS}})
                 authorization.update({
                     "purpose": "restore_only",
                     "recovery_session_id": session["session_id"],
@@ -4369,6 +4610,8 @@ class InteractiveControlManager:
             "original_remote_power": dict(session.get("original_remote_power") or {}),
             "remote_power_snapshot_sha256": session.get(
                 "remote_power_snapshot_sha256"),
+            "feed_in_limit_used": bool(session.get("feed_in_limit_used")),
+            "extended_schedule_used": bool(session.get("extended_schedule_used")),
             "snapshot_complete": bool(session.get("snapshot_complete")),
             "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
             "physical_snapshot": session.get("physical_snapshot"),
@@ -4760,11 +5003,14 @@ class InteractiveControlManager:
                     "started_at": started_at,
                     "experimental_policy": experimental_policy,
                     "extended_schedule_used": False,
+                    "feed_in_limit_used": False,
                     "original_values": dict(original),
                     "original_raw_words": dict(original_raw),
                     "original_observed_at": dict(original_observed),
                     "original_remote_power": dict(original_remote),
                     "remote_power_snapshot_sha256": remote_snapshot_sha256,
+                    "original_ac_power_regulation": dict(original_ac),
+                    "ac_power_regulation_snapshot_sha256": ac_snapshot_sha256,
                     "current_verified_values": dict(original),
                     "current_verified_at": started_at,
                     "snapshot_integrity_sha256": session["snapshot_integrity_sha256"],
@@ -5164,43 +5410,43 @@ class InteractiveControlManager:
                     "restrictions": ["feed_in_power_limit_type_range_conflict"],
                 })
             else:
-                raw_words = [mode_value, power_value // 100]
-                command = {
-                    "command_id": str(uuid.uuid4()),
-                    "command_type": "prepare_ac_feed_in_limit_block",
-                    "device_id": device.id, "firmware": firmware,
-                    "protocol_version": _device_protocol_version(device),
-                    "transport": "remote_rtu",
-                    "function_code": 16,
-                    "register_address": 0x1023, "register_width": 2,
-                    "register_hex": "0x1023",
-                    "proposed_value": {
-                        "feed_in_limitation_mode": mode_value,
-                        "feed_in_power_limit_w": power_value,
-                    },
-                    "raw_encoded_words": raw_words,
-                    "encoding": ("0x1023 mode U16 + 0x1024 power raw word "
-                                 "(100 W/LSB); grouped 0x1023/2 candidate"),
-                    "unit": "mode/W",
-                    "expected_readback": {
-                        "raw_words": raw_words,
-                        "decoded": {
-                            "feed_in_limitation_mode": mode_value,
-                            "feed_in_power_limit_w": power_value,
-                        },
-                    },
-                    "documented_source": (
-                        "SOFAR 2021/V1.22/V1.41/V1.43; manual V13.2 section "
-                        "7.4.3 item 3; sofar-modbus 0.34 grouped write note"),
-                    "write_group": {
-                        "documented_grouping": "0x1023/2 (mode + power)",
-                        "individual_word_write_permitted": False,
-                        "requires_atomic_group_write": True,
-                    },
+                feed_in_current = {field: current_verified.get(field)
+                                   for field in FEED_IN_LIMIT_FIELDS}
+                feed_in_proposed = {
+                    "feed_in_limitation_mode": mode_value,
+                    "feed_in_power_limit_w": power_value,
                 }
-                add_plan(command,
-                         width_candidate="two_word_feed_in_limit_block_fc16",
-                         command_category="ac_power_regulation")
+                try:
+                    plan = build_feed_in_limit_plan(
+                        device.id, firmware,
+                        proposed=feed_in_proposed,
+                        current=feed_in_current,
+                        **identity_kwargs)
+                except PhysicalCommandError as exc:
+                    commands.append({
+                        "command_id": str(uuid.uuid4()),
+                        "command_type": "prepare_feed_in_limit_block",
+                        "command_category": "ac_power_regulation",
+                        "category": "ac_power_regulation",
+                        "device_id": device.id, "firmware": firmware,
+                        "register_address": 0x1023, "register_width": 2,
+                        "prepared_only": True, "physical_transmission": False,
+                        "executable": False,
+                        "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
+                        "width_candidate": "two_word_feed_in_limit_block_fc16",
+                        "status": "invalid_feed_in_limit_block",
+                        "restrictions": [str(exc)],
+                    })
+                else:
+                    plan["command_type"] = "prepare_ac_feed_in_limit_block"
+                    plan["documented_source"] = (
+                        "SOFAR 2021/V1.22/V1.41/V1.43; manual V13.2 section "
+                        "7.4.3 item 3; sofar-modbus 0.34 grouped write note")
+                    add_plan(
+                        plan,
+                        width_candidate="two_word_feed_in_limit_block_fc16",
+                        command_category="ac_power_regulation",
+                        extra_restrictions=["exact_two_word_feed_in_limit_scope"])
         if proposed.get("unbalanced_support") != current_verified.get("unbalanced_support"):
             value = proposed.get("unbalanced_support")
             command = {
@@ -5267,6 +5513,8 @@ class InteractiveControlManager:
                          set(changes).issubset(set(PASSIVE_EXTENDED_FIELDS)))
         only_remote_power = bool(changes) and set(changes).issubset(
             set(REMOTE_POWER_KEYS))
+        only_feed_in_limit = bool(changes) and set(changes).issubset(
+            set(FEED_IN_LIMIT_KEYS))
         exact_unbalanced = bool(
             physical_authorization is not None and only_unbalanced and
             physical_authorization.has_scope(
@@ -5354,9 +5602,29 @@ class InteractiveControlManager:
             remote_scope is not None and remote_scope.kind == "remote_power_block" and
             remote_bounds_ok and len(remote_commands) == 1 and
             remote_commands[0].get("function_code") == COMMAND_FUNCTION_CODE)
+        feed_in_scope = (physical_authorization.scope_for(
+            FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH)
+            if physical_authorization is not None else None)
+        feed_in_commands = [
+            item for item in commands
+            if item.get("command_type") == "prepare_ac_feed_in_limit_block"
+            and item.get("register_address") == FEED_IN_LIMIT_ADDRESS
+            and item.get("register_width") == FEED_IN_LIMIT_WIDTH]
+        proposed_feed_in = {field: proposed.get(field)
+                            for field in FEED_IN_LIMIT_FIELDS}
+        feed_in_bounds_ok = False
+        feed_in_bounds_reason = None
+        if feed_in_scope is not None and feed_in_scope.kind == "feed_in_limit":
+            feed_in_bounds_ok, feed_in_bounds_reason = \
+                feed_in_scope.validate_feed_in_limit_values(proposed_feed_in)
+        exact_feed_in_limit = bool(
+            physical_authorization is not None and only_feed_in_limit and
+            feed_in_scope is not None and feed_in_scope.kind == "feed_in_limit" and
+            feed_in_bounds_ok and len(feed_in_commands) == 1 and
+            feed_in_commands[0].get("function_code") == COMMAND_FUNCTION_CODE)
         physical_executable = bool(
             exact_unbalanced or exact_mode or exact_schedule or
-            exact_remote_power)
+            exact_remote_power or exact_feed_in_limit)
         non_executable_reasons = []
         if not physical_executable:
             if physical_authorization is None:
@@ -5376,6 +5644,21 @@ class InteractiveControlManager:
                 else:
                     non_executable_reasons.append(
                         "Remote power block command is not in the exact reviewed scope.")
+            elif only_feed_in_limit:
+                if feed_in_scope is None or feed_in_scope.kind != "feed_in_limit":
+                    non_executable_reasons.append(
+                        "Active authorization lacks the exact 0x1023/2 feed-in "
+                        "limitation block scope.")
+                elif not feed_in_bounds_ok:
+                    non_executable_reasons.append(
+                        "Proposed 0x1023/2 values are outside the active authorization "
+                        f"bounds ({feed_in_bounds_reason}).")
+                elif len(feed_in_commands) != 1:
+                    non_executable_reasons.append(
+                        "Proposal did not resolve to one exact two-word 0x1023/2 command.")
+                else:
+                    non_executable_reasons.append(
+                        "Feed-in limitation command is not in the exact reviewed scope.")
             elif only_schedule:
                 scope_label = (f"0x1187/{schedule_width}")
                 if schedule_scope is None or schedule_scope.kind != schedule_kind:
@@ -5404,7 +5687,9 @@ class InteractiveControlManager:
             if not commands:
                 non_executable_reasons.append("No changed command was generated.")
         if physical_executable:
-            target_command = (schedule_commands[0] if exact_schedule else commands[0])
+            target_command = (
+                schedule_commands[0] if exact_schedule else
+                feed_in_commands[0] if exact_feed_in_limit else commands[0])
             target_command["executable"] = True
             target_command["physical_transmission"] = False
             target_command["physical_execution_available"] = True
@@ -5456,6 +5741,31 @@ class InteractiveControlManager:
                     "preflight, fresh 0x1105/5 readback and immediate readback "
                     "verification required; 0x110A/0x110B excluded; restore exact "
                     "original five-word block first.")
+            elif exact_feed_in_limit:
+                target_command["firmware_write_applicability"] = (
+                    "reviewed two-word 0x1023/2 feed-in limitation block selected "
+                    f"for supervised {_device_firmware(device)}/{_device_protocol_version(device)} "
+                    "commissioning; exact two-word acceptance is confirmed only by "
+                    "the supervised command/readback")
+                target_command["write_width_verified"] = False
+                target_command["restrictions"] = [
+                    code for code in target_command.get("restrictions", [])
+                    if code not in (
+                        "feed_in_limitation_mode_semantics_conflict",
+                        "feed_in_power_limit_type_range_conflict",
+                        "unbalanced_support_effectiveness_unverified",
+                        "pcc_purchase_control_capability_mask_unsupported",
+                        "pcc_power_bias_read_only_calibration",
+                        "peak_shaving_parameters_unverified",
+                        "mode_peak_shaving_behavior_unverified",
+                    )
+                ]
+                target_command["command_specific_note"] = (
+                    "Exact authorized physical command candidate: FC16 0x1023/2 "
+                    "feed-in limitation mode/power block; fresh 0x1023/2 readback "
+                    "and immediate readback verification required; grid-code "
+                    "profile and mandatory protections unchanged; restore exact "
+                    "original two-word block.")
             elif target_command.get("register_width") == PASSIVE_EXTENDED_REGISTER_WIDTH:
                 target_command["firmware_write_applicability"] = (
                     "reviewed ten-word 0x1187/10 extended block selected by explicit "
@@ -5537,8 +5847,9 @@ class InteractiveControlManager:
                      "physical command is transmitted by review. Only the exact "
                      "authorized 0x1038/1 FC16 {0,1}, 0x1110/1 FC16 {0,3}, "
                      "six-word 0x1187/6 FC16 Gdes/Blo/Bup block, explicitly "
-                     "authorized ten-word 0x1187/10 extended block or contiguous "
-                     "five-word 0x1105/5 remote-power block can be executable; "
+                     "authorized ten-word 0x1187/10 extended block, contiguous "
+                     "five-word 0x1105/5 remote-power block or explicitly authorized "
+                     "two-word 0x1023/2 feed-in limitation block can be executable; "
                      "0x110A/0x110B and other AC-regulation writes remain "
                      "prepared-only/refused. Apply one "
                      "reviewed command at a time; restoration preserves captured "
@@ -5641,15 +5952,26 @@ class InteractiveControlManager:
             extended_unverified_other_device = bool(
                 scope.kind == "passive_schedule_extended" and
                 not command.get("commissioned") if command else False)
-            if (not allowed_explicit_scope or blocking_reasons & {
+            firmware_verified = bool(
+                capabilities["firmware_profile"].get("firmware_write_verified"))
+            explicit_uncommissioned_allowed = bool(
+                scope.kind in ("passive_schedule_extended", "feed_in_limit",
+                               "unbalanced_support") and
+                firmware_verified and command is not None and
+                command.get("implemented") and
+                command.get("firmware_registered") and
+                command.get("transport_supported") and
+                command.get("capability_mask") != "declared_unsupported")
+            effective_blocking = set(blocking_reasons)
+            if explicit_uncommissioned_allowed:
+                effective_blocking.discard("device_not_physically_commissioned")
+            if (not allowed_explicit_scope or effective_blocking & {
                     "device_not_physically_commissioned",
                     "firmware_profile_does_not_define_command",
                     "command_not_implemented_for_physical_execution",
                     "capability_mask_declares_register_unsupported",
                     "control_disabled_for_device"} or
-                    (extended_unverified_other_device and
-                     not capabilities["firmware_profile"].get(
-                         "firmware_write_verified"))):
+                    (extended_unverified_other_device and not firmware_verified)):
                 reason = "; ".join((command or {}).get("reasons") or []) or \
                     "command_not_commissioned_for_device"
                 return None, (
@@ -5735,8 +6057,8 @@ class InteractiveControlManager:
             network_timeout_s=max(4.0, float(getattr(device, "network_timeout_s", 4.0))),
         )
 
-    def _mark_recovery_capture_extended(self, session: Mapping[str, Any]) -> None:
-        """Record that the captured session uses the ten-word schedule path."""
+    def _mark_recovery_capture(self, session: Mapping[str, Any],
+                               field: str) -> None:
         capture_path = (Path(self.runtime.queries.path).parent /
                         "control-recovery-snapshots" /
                         (str(session.get("session_id")) + ".json"))
@@ -5747,7 +6069,7 @@ class InteractiveControlManager:
             digest = data.pop("capture_sha256", None)
             if not isinstance(data, dict) or digest is None:
                 return
-            data["extended_schedule_used"] = True
+            data[field] = True
             data["capture_sha256"] = hashlib.sha256(
                 json.dumps(data, sort_keys=True, separators=(",", ":"))
                 .encode("utf-8")).hexdigest()
@@ -5761,6 +6083,14 @@ class InteractiveControlManager:
             os.chmod(capture_path, 0o600)
         except (OSError, ValueError):
             return
+
+    def _mark_recovery_capture_extended(self, session: Mapping[str, Any]) -> None:
+        """Record that the captured session uses the ten-word schedule path."""
+        self._mark_recovery_capture(session, "extended_schedule_used")
+
+    def _mark_recovery_capture_feed_in(self, session: Mapping[str, Any]) -> None:
+        """Record that the captured session uses the feed-in limit path."""
+        self._mark_recovery_capture(session, "feed_in_limit_used")
 
     def _physical_audit_event(self, session, event_type: str,
                               payload: Mapping[str, Any]) -> None:
@@ -6032,6 +6362,17 @@ class InteractiveControlManager:
                 current_value=current_value,
                 current_verified_at=session.get("current_verified_at"),
                 action=action)
+        elif register == FEED_IN_LIMIT_ADDRESS:
+            preflight = evaluate_feed_in_limit_preflight(
+                frame=frame, evidence=evidence, device_id=device.id,
+                firmware=_device_firmware(device),
+                protocol_version=_device_protocol_version(device) or None,
+                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
+                authorization=authorization, original_value=original_value,
+                proposed_value=proposed_value, changes=changes,
+                current_value=current_value,
+                current_verified_at=session.get("current_verified_at"),
+                action=action)
         else:
             preflight = evaluate_unbalanced_support_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
@@ -6060,6 +6401,8 @@ class InteractiveControlManager:
                 fields = PASSIVE_EXTENDED_FIELDS
             elif any(key in value for key in PASSIVE_SCHEDULE_FIELDS):
                 fields = PASSIVE_SCHEDULE_FIELDS
+            elif any(key in value for key in FEED_IN_LIMIT_KEYS):
+                fields = FEED_IN_LIMIT_FIELDS
             else:
                 fields = REMOTE_POWER_KEYS
             return ",".join(f"{key}={value.get(key)}"
@@ -6194,6 +6537,7 @@ class InteractiveControlManager:
             register = COMMAND_REGISTER_ADDRESS
         is_schedule = register == PASSIVE_SCHEDULE_REGISTER_ADDRESS
         is_remote_power = register == REMOTE_POWER_BLOCK_ADDRESS
+        is_feed_in_limit = register == FEED_IN_LIMIT_ADDRESS
         if is_schedule and register_width is None and authorization is not None:
             schedule_scope_for_width = authorization.scope_for(
                 register, PASSIVE_EXTENDED_REGISTER_WIDTH)
@@ -6224,7 +6568,7 @@ class InteractiveControlManager:
             schedule_fields = PASSIVE_EXTENDED_FIELDS
             policy = PASSIVE_EXTENDED_POLICY
             parameter = policy["parameter"]
-        is_block = is_schedule or is_remote_power
+        is_block = is_schedule or is_remote_power or is_feed_in_limit
         command_type = {
             COMMAND_REGISTER_ADDRESS: "prepare_unbalanced_support_mode",
             OPERATING_MODE_REGISTER_ADDRESS: "prepare_operating_mode_transition",
@@ -6232,12 +6576,14 @@ class InteractiveControlManager:
                 "prepare_extended_passive_scheduling_block"
                 if extended_schedule else "prepare_combined_passive_target"),
             REMOTE_POWER_BLOCK_ADDRESS: REMOTE_POWER_BLOCK_COMMAND_TYPE,
+            FEED_IN_LIMIT_ADDRESS: "prepare_ac_feed_in_limit_block",
         }[register]
         apply_category = {
             COMMAND_REGISTER_ADDRESS: "ac_power_regulation",
             OPERATING_MODE_REGISTER_ADDRESS: "operating_mode_selection",
             PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_scheduling",
             REMOTE_POWER_BLOCK_ADDRESS: "ac_power_regulation",
+            FEED_IN_LIMIT_ADDRESS: "ac_power_regulation",
         }[register]
         outcome_category = apply_category if action == "apply" else "configuration_restoration"
         if timing is not None:
@@ -6252,7 +6598,8 @@ class InteractiveControlManager:
                 session.get("current_verified") or session["original"])
             original_snapshot = dict(session["original"])
         block_fields = (schedule_fields if is_schedule else
-                        REMOTE_POWER_KEYS if is_remote_power else ())
+                        REMOTE_POWER_KEYS if is_remote_power else
+                        FEED_IN_LIMIT_FIELDS if is_feed_in_limit else ())
         if is_block:
             current_value = {field: current_verified.get(field)
                              for field in block_fields}
@@ -6294,6 +6641,11 @@ class InteractiveControlManager:
             elif is_remote_power and isinstance(proposed_value, Mapping):
                 try:
                     fallback_words = encode_remote_power_block(proposed_value)
+                except Exception:
+                    fallback_words = []
+            elif is_feed_in_limit and isinstance(proposed_value, Mapping):
+                try:
+                    fallback_words = encode_feed_in_limit_block(proposed_value)
                 except Exception:
                     fallback_words = []
             plan = {
@@ -6430,6 +6782,10 @@ class InteractiveControlManager:
                 expected = {
                     field: authorization.recovery_original.get(field)
                     for field in REMOTE_POWER_KEYS}
+            elif is_feed_in_limit:
+                expected = {
+                    field: authorization.recovery_original.get(field)
+                    for field in FEED_IN_LIMIT_FIELDS}
             else:
                 expected = {field: authorization.recovery_original[field]
                             for field in block_fields}
@@ -6449,6 +6805,10 @@ class InteractiveControlManager:
             scope_ok = bool(
                 scope is not None and scope.kind == "remote_power_block" and
                 scope.validate_remote_power_values(proposed_value)[0])
+        elif is_feed_in_limit:
+            scope_ok = bool(
+                scope is not None and scope.kind == "feed_in_limit" and
+                scope.validate_feed_in_limit_values(proposed_value)[0])
         else:
             scope_ok = authorization.has_scope(register, width, allowed_values)
         if not scope_ok:
@@ -6500,6 +6860,9 @@ class InteractiveControlManager:
             reserve += int(any(
                 projected.get(field) != original_snapshot.get(field)
                 for field in REMOTE_POWER_KEYS))
+            reserve += int(any(
+                projected.get(field) != original_snapshot.get(field)
+                for field in FEED_IN_LIMIT_FIELDS))
             if count + 1 + reserve > limit_commands:
                 return refused(
                     "REFUSED_RESTORATION_BUDGET_RESERVED",
@@ -6768,6 +7131,15 @@ class InteractiveControlManager:
                     valid_words = False
             except (PhysicalCommandError, ValueError):
                 valid_words = False
+        elif valid_words and is_feed_in_limit:
+            try:
+                current_block = decode_feed_in_limit_block(current_words)
+                current_block_ok, _reason = validate_feed_in_limit_values(
+                    current_block)
+                if not current_block_ok:
+                    valid_words = False
+            except (PhysicalCommandError, ValueError):
+                valid_words = False
         elif valid_words:
             current_scalar = current_words[0]
         if not valid_words or (
@@ -6834,7 +7206,8 @@ class InteractiveControlManager:
                     extra={"pre_write_readback": prewrite_info,
                            "recovery_wait": recovery_wait_info})
         else:
-            block_label = "remote power" if is_remote_power else "schedule"
+            block_label = ("remote power" if is_remote_power else
+                           "feed-in limit" if is_feed_in_limit else "schedule")
             if action == "apply" and current_block != current_value:
                 release_gate()
                 return refused(
@@ -6896,7 +7269,9 @@ class InteractiveControlManager:
                 proposed_value["bup_w"])
             if is_schedule else
             encode_remote_power_block(proposed_value)
-            if is_remote_power else [proposed_value])
+            if is_remote_power else
+            encode_feed_in_limit_block(proposed_value)
+            if is_feed_in_limit else [proposed_value])
         nonce = str(uuid.uuid4())
         request_id = str(uuid.uuid4())
         attempt_before = self._electrical_snapshot(
@@ -7048,6 +7423,15 @@ class InteractiveControlManager:
             readback_match = bool(envelope.get("readback_match")) and \
                 readback_words == desired_words and readback_decoded == proposed_value
             readback_value = readback_decoded
+        elif is_feed_in_limit:
+            try:
+                readback_decoded = (decode_feed_in_limit_block(readback_words)
+                                    if readback_valid else None)
+            except PhysicalCommandError:
+                readback_decoded = None
+            readback_match = bool(envelope.get("readback_match")) and \
+                readback_words == desired_words and readback_decoded == proposed_value
+            readback_value = readback_decoded
         else:
             readback_scalar = (readback_words[0]
                                if readback_valid and len(readback_words) == 1
@@ -7145,6 +7529,9 @@ class InteractiveControlManager:
             if is_schedule and extended_schedule:
                 session["extended_schedule_used"] = True
                 self._mark_recovery_capture_extended(session)
+            if is_feed_in_limit:
+                session["feed_in_limit_used"] = True
+                self._mark_recovery_capture_feed_in(session)
             session["research_window_started_at"] = iso_now()
             session["research_window_samples"] = []
             session["research_breach_tracking"] = {}
@@ -7209,6 +7596,22 @@ class InteractiveControlManager:
                         f"{REMOTE_POWER_DISPLAY[field]['label']} "
                         f"{parameter_changes[field]['from']} → "
                         f"{proposed_value[field]} raw")
+            change_text = ", ".join(label_parts)
+        elif is_feed_in_limit:
+            parameter_changes = {
+                field: {"from": (current_block or {}).get(field),
+                        "to": proposed_value[field]}
+                for field in FEED_IN_LIMIT_FIELDS
+                if (current_block or {}).get(field) != proposed_value[field]}
+            label_parts = []
+            if "feed_in_limitation_mode" in parameter_changes:
+                label_parts.append(
+                    f"Feed-in mode {parameter_changes['feed_in_limitation_mode']['from']} → "
+                    f"{proposed_value['feed_in_limitation_mode']}")
+            if "feed_in_power_limit_w" in parameter_changes:
+                label_parts.append(
+                    f"Feed-in power {parameter_changes['feed_in_power_limit_w']['from']} → "
+                    f"{proposed_value['feed_in_power_limit_w']} W")
             change_text = ", ".join(label_parts)
         else:
             parameter_changes = {
@@ -7411,6 +7814,12 @@ class InteractiveControlManager:
                             REMOTE_POWER_BLOCK_WIDTH) is not None and \
                             changed_keys & set(REMOTE_POWER_KEYS):
                         register = REMOTE_POWER_BLOCK_ADDRESS
+                    elif authorization.scope_for(
+                            FEED_IN_LIMIT_ADDRESS,
+                            FEED_IN_LIMIT_WIDTH) is not None and \
+                            changed_keys & set(FEED_IN_LIMIT_KEYS):
+                        register = FEED_IN_LIMIT_ADDRESS
+                        register_width = FEED_IN_LIMIT_WIDTH
                     elif len(authorization.command_scopes) == 1:
                         register = authorization.command_scopes[0].register_address
                         register_width = authorization.command_scopes[0].register_width
@@ -7435,6 +7844,10 @@ class InteractiveControlManager:
                         proposed_payload = {
                             field: proposed_snapshot.get(field)
                             for field in REMOTE_POWER_KEYS}
+                    elif register == FEED_IN_LIMIT_ADDRESS:
+                        proposed_payload = {
+                            field: proposed_snapshot.get(field)
+                            for field in FEED_IN_LIMIT_FIELDS}
                     elif register == OPERATING_MODE_REGISTER_ADDRESS:
                         proposed_payload = proposed_snapshot.get(
                             "energy_storage_mode")
@@ -7792,6 +8205,38 @@ class InteractiveControlManager:
                             field: current_verified.get(field)
                             for field in REMOTE_POWER_KEYS},
                     })
+                feed_in_changed = any(
+                    current_verified.get(field) != original.get(field)
+                    for field in FEED_IN_LIMIT_KEYS)
+                if feed_in_changed:
+                    feed_in_scope_for_restore = authorization.scope_for(
+                        FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH)
+                    original_feed_in = {
+                        field: original.get(field)
+                        for field in FEED_IN_LIMIT_FIELDS}
+                    if feed_in_scope_for_restore is None or \
+                            feed_in_scope_for_restore.kind != "feed_in_limit":
+                        missing_scopes.append("0x1023/2 feed-in limit scope")
+                    else:
+                        ok, reason = \
+                            feed_in_scope_for_restore.validate_feed_in_limit_values(
+                                original_feed_in)
+                        if not ok:
+                            invalid_original.append(
+                                "captured original feed-in limit block outside "
+                                f"authorized bounds: {reason}")
+                    feed_in_step = {
+                        "kind": "feed_in_limit",
+                        "register_address": FEED_IN_LIMIT_ADDRESS,
+                        "register_width": FEED_IN_LIMIT_WIDTH,
+                        "parameter": "feed_in_limit_block",
+                        "proposed_value": original_feed_in,
+                        "current_value": {
+                            field: current_verified.get(field)
+                            for field in FEED_IN_LIMIT_FIELDS},
+                    }
+                    insert_at = 1 if remote_changed else 0
+                    steps_plan.insert(insert_at, feed_in_step)
 
                 if not steps_plan:
                     outcome = {
@@ -7887,6 +8332,13 @@ class InteractiveControlManager:
                                            "proposed": proposed_value.get(field)}
                                    for field in REMOTE_POWER_KEYS
                                    if current_value.get(field) != proposed_value.get(field)}
+                    elif step["kind"] == "feed_in_limit":
+                        proposed_value = dict(step["proposed_value"])
+                        current_value = dict(step["current_value"])
+                        changes = {field: {"original": current_value.get(field),
+                                           "proposed": proposed_value.get(field)}
+                                   for field in FEED_IN_LIMIT_FIELDS
+                                   if current_value.get(field) != proposed_value.get(field)}
                     else:
                         proposed_value = step["proposed_value"]
                         current_value = step["current_value"]
@@ -7978,6 +8430,9 @@ class InteractiveControlManager:
                                 updated[field] = step["proposed_value"][field]
                         elif step["kind"] == "remote_power_block":
                             for field in REMOTE_POWER_KEYS:
+                                updated[field] = step["proposed_value"][field]
+                        elif step["kind"] == "feed_in_limit":
+                            for field in FEED_IN_LIMIT_FIELDS:
                                 updated[field] = step["proposed_value"][field]
                         else:
                             updated[step["parameter"]] = step["proposed_value"]

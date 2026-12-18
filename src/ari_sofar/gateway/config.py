@@ -115,6 +115,7 @@ class GatewayCommandRule:
     allowed_values: tuple[int, ...] = ()
     schedule_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
     remote_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
+    feed_in_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
 
     @property
     def range_key(self) -> tuple[int, int]:
@@ -128,6 +129,8 @@ class GatewayCommandRule:
             return "passive_schedule_extended"
         if self.register_address == 0x1105 and self.width == 5:
             return "remote_power_block"
+        if self.register_address == 0x1023 and self.width == 2:
+            return "feed_in_limit"
         return "single_u16"
 
     @property
@@ -137,6 +140,24 @@ class GatewayCommandRule:
     @property
     def remote_bounds_dict(self) -> dict[str, tuple[int, int]]:
         return {name: tuple(bounds) for name, bounds in self.remote_bounds}
+
+    @property
+    def feed_in_bounds_dict(self) -> dict[str, tuple[int, int]]:
+        return {name: tuple(bounds) for name, bounds in self.feed_in_bounds}
+
+    @staticmethod
+    def _feed_in_words(words) -> dict[str, int] | None:
+        if not isinstance(words, (list, tuple)) or len(words) != 2:
+            return None
+        if any(isinstance(word, bool) or not isinstance(word, int) or
+               not 0 <= word <= 0xFFFF for word in words):
+            return None
+        if words[1] > 0x7FFF:
+            return None
+        return {
+            "feed_in_limitation_mode": words[0],
+            "feed_in_power_limit_w": words[1] * 100,
+        }
 
     @staticmethod
     def _remote_words(words) -> dict[str, int] | None:
@@ -185,6 +206,17 @@ class GatewayCommandRule:
                 if field not in values or not low <= values[field] <= high:
                     return False
             return True
+        if self.kind == "feed_in_limit":
+            values = self._feed_in_words(words)
+            if values is None:
+                return False
+            mode = values["feed_in_limitation_mode"]
+            if mode not in (0, 1, 2, 3):
+                return False
+            for field, (low, high) in self.feed_in_bounds_dict.items():
+                if field not in values or not low <= values[field] <= high:
+                    return False
+            return True
         return len(words) == 1 and words[0] in self.allowed_values
 
     def to_public_dict(self) -> dict:
@@ -205,6 +237,10 @@ class GatewayCommandRule:
         elif self.kind == "remote_power_block":
             data["field_bounds"] = {
                 field: list(bounds) for field, bounds in self.remote_bounds_dict.items()}
+        elif self.kind == "feed_in_limit":
+            data["field_bounds"] = {
+                field: list(bounds) for field, bounds in self.feed_in_bounds_dict.items()}
+            data["block_width"] = 2
         return data
 
 
@@ -446,6 +482,13 @@ REMOTE_POWER_MAX_BOUNDS = {
     "reactive_power_setpoint_raw": (-1000, 1000),
     "power_factor_setpoint_raw": (-100, 100),
 }
+FEED_IN_LIMIT_KEY = (0x1023, 2, 16)
+FEED_IN_LIMIT_FIELDS = (
+    "feed_in_limitation_mode", "feed_in_power_limit_w")
+FEED_IN_LIMIT_MAX_BOUNDS = {
+    "feed_in_limitation_mode": (0, 3),
+    "feed_in_power_limit_w": (0, 0x7FFF * 100),
+}
 
 
 def _validate_command_rule(raw_rule, *, prefix: str) -> GatewayCommandRule:
@@ -530,10 +573,53 @@ def _validate_command_rule(raw_rule, *, prefix: str) -> GatewayCommandRule:
         return GatewayCommandRule(
             address, width, function_code,
             remote_bounds=tuple(bounds))
+    if key == FEED_IN_LIMIT_KEY:
+        allowed = {"register_address", "width", "function_code",
+                   "field_bounds"}
+        unknown = sorted(set(raw_rule) - allowed)
+        if unknown:
+            raise GatewayConfigurationError(
+                f"Unsupported {prefix} field(s): " + ", ".join(unknown))
+        raw_bounds = raw_rule.get("field_bounds")
+        if not isinstance(raw_bounds, dict) or \
+                set(raw_bounds) != set(FEED_IN_LIMIT_FIELDS):
+            raise GatewayConfigurationError(
+                f"{prefix}.field_bounds must define exact "
+                + ", ".join(FEED_IN_LIMIT_FIELDS))
+        bounds = []
+        for field in FEED_IN_LIMIT_FIELDS:
+            item = raw_bounds.get(field)
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise GatewayConfigurationError(
+                    f"{prefix}.{field} bounds must be [min,max]")
+            low, high = item
+            if isinstance(low, bool) or isinstance(high, bool) or \
+                    not isinstance(low, int) or not isinstance(high, int):
+                raise GatewayConfigurationError(
+                    f"{prefix}.{field} bounds must be integers")
+            if low > high:
+                raise GatewayConfigurationError(
+                    f"{prefix}.{field} min must be <= max")
+            max_low, max_high = FEED_IN_LIMIT_MAX_BOUNDS[field]
+            if low < max_low or high > max_high:
+                raise GatewayConfigurationError(
+                    f"{prefix}.{field} bounds must stay within {max_low}..{max_high}")
+            if field == "feed_in_limitation_mode" and (low < 0 or high > 3):
+                raise GatewayConfigurationError(
+                    f"{prefix}.feed_in_limitation_mode bounds must stay within 0..3")
+            if field == "feed_in_power_limit_w" and (
+                    low < 0 or low % 100 != 0 or high % 100 != 0):
+                raise GatewayConfigurationError(
+                    f"{prefix}.feed_in_power_limit_w bounds must be non-negative "
+                    "multiples of 100 W")
+            bounds.append((field, (low, high)))
+        return GatewayCommandRule(
+            address, width, function_code,
+            feed_in_bounds=tuple(bounds))
     if key not in REVIEWED_COMMAND_RULES:
         raise GatewayConfigurationError(
             f"{prefix}.register_address is restricted to exact 0x1038, 0x1110, "
-            "six-word 0x1187 or five-word 0x1105")
+            "six-word 0x1187, five-word 0x1105 or two-word 0x1023")
     allowed = {"register_address", "width", "function_code", "allowed_values"}
     unknown = sorted(set(raw_rule) - allowed)
     if unknown:
