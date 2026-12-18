@@ -114,11 +114,11 @@ export function renderQuadrant(snapshot) {
   lastQuadrantKey = geometry.focused
     ? `focused:${Math.round(geometry.width)}x${Math.round(geometry.height)}` : "normal";
   svg.setAttribute("viewBox", geometry.viewBox);
-  svg.dataset.plotWidth = (geometry.radius * 2).toFixed(2);
-  svg.dataset.plotHeight = (geometry.radius * 2).toFixed(2);
-  svg.dataset.originX = geometry.cx.toFixed(2);
-  svg.dataset.originY = geometry.cy.toFixed(2);
-  svg.dataset.radius = geometry.radius.toFixed(2);
+  svg.dataset.plotWidth = String(geometry.radius * 2);
+  svg.dataset.plotHeight = String(geometry.radius * 2);
+  svg.dataset.originX = String(geometry.cx);
+  svg.dataset.originY = String(geometry.cy);
+  svg.dataset.radius = String(geometry.radius);
   const location = document.getElementById("pq-location").value;
   const phase = ["l1", "l2", "l3", "total"].find(p =>
     document.getElementById(`show-${p}`).checked) || "total";

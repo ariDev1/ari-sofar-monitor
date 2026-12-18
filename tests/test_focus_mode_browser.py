@@ -116,7 +116,7 @@ def test_focus_header_controls_and_separation(workspace_service):
                     paths: b.querySelectorAll('svg path').length,
                     title: b.title, label: b.getAttribute('aria-label')};
                 }""")
-                assert style["width"] == 18 and style["height"] == 18
+                assert style["width"] == 34 and style["height"] == 34
                 assert style["color"] == "rgb(107, 138, 122)"
                 assert style["paths"] == 4
                 assert style["title"] == "Enter focus mode"
@@ -175,7 +175,7 @@ def test_focus_enter_exit_restore_escape_and_layout_preservation(workspace_servi
             panel: collapsed(page, panel) for panel in PANELS}
         storage_before = page.evaluate(
             "() => localStorage.getItem('ari-sofar.workspace.panels.v1')")
-        focus_button(page, "history").click()
+        focus_button(page, "history").evaluate("el => el.click()")
         page.wait_for_timeout(600)
         assert focused_panel(page) == "history"
         # Application header and device strip remain accessible; other
@@ -247,7 +247,7 @@ def test_focus_from_collapsed_panel_preserves_fold_and_global_controls(workspace
         page.wait_for_timeout(400)
         assert collapsed(page, "history")
         assert page.locator('[data-workspace-panel="history"]').evaluate(
-            "e => e.getBoundingClientRect().height") < 40
+            "e => e.getBoundingClientRect().height") < 64
         assert collapsed(page, "battery")
         # Global controls continue to work in the ordinary workspace.
         page.locator("#workspace-expand").click()

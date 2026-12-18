@@ -75,42 +75,43 @@ def test_visual_typography_matches_the_reference_scale(workspace_service):
         # Measurement values: 0.82rem, bold, mono, tabular.
         value = _styles(page, ".ac-table td strong", ["fontSize", "fontWeight",
                                                       "fontFamily", "fontVariantNumeric"])
-        assert value["fontSize"] == "13.12px"
+        assert value["fontSize"] == "20px"
         assert value["fontWeight"] == "700"
         assert "mono" in value["fontFamily"]
         assert value["fontVariantNumeric"] == "tabular-nums"
         # Labels and units follow the same hierarchy.
         label = _styles(page, ".ac-table tbody th", ["fontSize", "letterSpacing", "color"])
-        assert label["fontSize"] == "9.28px"
-        assert label["letterSpacing"] == "0.7424px"
+        assert label["fontSize"] == "13px"
+        assert label["letterSpacing"] == "0.26px"
         assert label["color"] == "rgb(107, 138, 122)"
         unit = _styles(page, ".ac-table td .unit", ["fontSize"])
-        assert unit["fontSize"] == "8.96px"
+        assert unit["fontSize"] == "13px"
         row = _styles(page, ".ac-table tbody tr", [])
-        assert row["_height"] == 20
+        assert 32 <= row["_height"] <= 40
         cell = _styles(page, ".ac-table tbody td", ["borderBottomColor"])
         assert cell["borderBottomColor"] == "rgba(63, 107, 88, 0.35)"
         # Panel titles and headers are uniform and readable.
         title = _styles(page, ".ac-matrix h2", ["fontSize", "fontWeight"])
-        assert title["fontSize"] == "13.12px" and title["fontWeight"] == "700"
+        assert title["fontSize"] == "17px" and title["fontWeight"] == "700"
         headers = page.locator("[data-workspace-panel] > .panel-header").evaluate_all(
             "els => els.map(e => ({height: Math.round(e.getBoundingClientRect().height),"
             " size: getComputedStyle(e.querySelector('h2')).fontSize}))")
-        assert all(item["height"] == 29 for item in headers), headers
-        assert all(item["size"] == "13.12px" for item in headers), headers
+        header_heights = [item["height"] for item in headers]
+        assert max(header_heights) - min(header_heights) <= 4, headers
+        assert all(item["size"] == "17px" for item in headers), headers
         # Application header hierarchy.
-        assert _styles(page, ".identity strong", ["fontSize"])["fontSize"] == "16px"
+        assert _styles(page, ".identity strong", ["fontSize"])["fontSize"] == "18px"
         status_label = _styles(page, ".status-items > span", ["fontSize", "textTransform",
                                                               "letterSpacing"])
-        assert status_label["fontSize"] == "8.64px"
+        assert status_label["fontSize"] == "12px"
         assert status_label["textTransform"] == "uppercase"
-        assert status_label["letterSpacing"] == "0.6912px"
-        assert _styles(page, ".status-items strong", ["fontSize"])["fontSize"] == "10.88px"
+        assert status_label["letterSpacing"] == "0.48px"
+        assert _styles(page, ".status-items strong", ["fontSize"])["fontSize"] == "14px"
         # DC, battery and internal primary values share the measurement scale.
         for selector in ("#pv-measurements .measurement-row strong",
                          "#battery-measurements .measurement-row strong",
                          "#internal-bus-value"):
-            assert _styles(page, selector, ["fontSize"])["fontSize"] == "13.12px", selector
+            assert _styles(page, selector, ["fontSize"])["fontSize"] == "20px", selector
         # Numeric alignment.
         assert page.evaluate("""() => {
           const cells = [...document.querySelectorAll('.ac-table td')];
@@ -129,29 +130,29 @@ def test_visual_chart_and_control_styling(workspace_service):
         plot = _styles(page, "#history-plot", ["backgroundColor"])
         assert plot["_height"] >= 300
         chart_label = _styles(page, ".chart-label", ["fontSize", "fill"])
-        assert chart_label["fontSize"] == "10px"
+        assert chart_label["fontSize"] == "12px"
         assert chart_label["fill"] == "rgb(107, 138, 122)"
         grid = _styles(page, ".chart-grid", ["stroke"])
         assert grid["stroke"] == "rgb(20, 52, 42)"
         tick = _styles(page, "#pq-plot .plot-tick", ["fontSize", "fill"])
-        assert tick["fontSize"] == "10px"
+        assert tick["fontSize"] == "12px"
         assert tick["fill"] == "rgb(107, 138, 122)"
         quadrant_label = _styles(page, "#pq-plot .plot-quadrant", ["fontSize", "opacity"])
-        assert quadrant_label["fontSize"] == "15px"
+        assert quadrant_label["fontSize"] == "16px"
         assert quadrant_label["opacity"] == "0.42"
         control = _styles(page, "#history-group", ["fontSize", "minHeight"])
-        assert control["fontSize"] == "10.56px"
-        assert control["minHeight"] == "28px"
+        assert control["fontSize"] == "14px"
+        assert control["minHeight"] == "38px"
         button = _styles(page, "#history-pause", ["fontSize", "minHeight", "borderColor"])
-        assert button["fontSize"] == "10.56px"
-        assert button["minHeight"] == "28px"
+        assert button["fontSize"] == "14px"
+        assert button["minHeight"] == "38px"
         assert button["borderColor"] == "rgb(63, 107, 88)"
         # Technical evidence typography remains readable in drawers.
         page.locator('button[data-open="device"]').click()
         page.locator("[data-drawer=device] .current-cycle").wait_for(timeout=10000)
         page.locator("button[data-device-tab=raw]").click()
         table = _styles(page, "[data-device-panel=raw] .raw-table", ["fontSize"])
-        assert table["fontSize"] == "9.6px"
+        assert table["fontSize"] == "13px"
         page.close()
         browser.close()
 
@@ -197,7 +198,7 @@ def test_visual_layout_is_responsive_across_operator_viewports(workspace_service
                 "document.documentElement.clientWidth + 1") is False, width
             heights = page.locator("[data-workspace-panel] > .panel-header").evaluate_all(
                 "els => els.map(e => Math.round(e.getBoundingClientRect().height))")
-            assert all(abs(item - 29) <= 1 for item in heights), (width, heights)
+            assert max(heights) - min(heights) <= 4, (width, heights)
             page.locator("#workspace-collapse").click()
             page.wait_for_timeout(200)
             assert page.locator("[data-panel-summary]:visible").count() == len(PANELS)

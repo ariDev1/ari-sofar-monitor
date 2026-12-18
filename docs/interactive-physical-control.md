@@ -761,3 +761,57 @@ diagnostics, persisted immediate readback evidence, fresh external mismatch
 blocking, quantitative current/historical criterion tracking, workflow phases,
 neutral/actionable/critical alert separation, 0.1 % validation, baseline Q
 presentation and DOM cleanup.
+
+## 19. Readable professional instrument pass
+
+The existing integrated instrument (no new workspace, overlay, dashboard or
+parallel measurement system) was audited at computed-style level and updated
+to a readable operator scale while preserving the three themes and their
+semantic palette:
+
+* Ordinary text uses sans-serif at 14–16 px where appropriate; secondary text
+  is at least 12–13 px; section headings are 16–18 px; important electrical
+  measurements, reactive setpoints, baseline values and control summaries use
+  20–26 px; inputs and buttons are 14–16 px with approximately 36–44 px
+  operator control heights. Monospace is retained for numerical measurements,
+  register values and technical data. No visible text remains below 12 px at
+  100% zoom.
+* The integrated panel separates Authorization, Active session, Electrical
+  readiness, Command permission and Restoration status. Broad readiness is
+  shown as limited when BMS diagnostics are unverified, with the explicit
+  operator clarification that this is not a confirmed active fault; command
+  permission remains conditional on fresh electrical/protection preflight for
+  every Apply. Raw readiness codes, blockers and authorization metadata remain
+  in Diagnostics. A green/ready claim is never shown while protection evidence
+  is limited.
+* Layout removes duplicated descriptions and nested card borders. In Self-use
+  the compact operating-mode card no longer consumes half the panel width;
+  Passive scheduling collapses completely when inactive. The reactive control
+  card and experiment observation column are arranged side by side on desktop
+  so requested/verified/measured reactive values, grid import/export, battery
+  power/change, PV production, signed LOAD, additional import vs baseline,
+  observation duration and criterion status remain visible during adjustment.
+* Reactive power adjustment adds minus/plus 0.1 % step buttons, keyboard
+  ArrowUp/ArrowDown (0.1 %) and PageUp/PageDown (1 %) support, a large 0.1 %
+  numeric input, and a fine-adjustment slider window around the verified
+  setpoint clamped to the existing authorized bounds. Changes never transmit a
+  physical command automatically; the explicit Apply button remains mandatory.
+  Requested/verified command percent, measured inverter Q in var, baseline Q
+  and Δ from baseline remain distinct; the power base is not assumed.
+* Experiment observation now shows a compact readable summary (grid now,
+  rolling mean, additional import vs baseline, battery/change, observation
+  duration/samples, PV production, signed LOAD and criteria status). The full
+  quantitative criteria table, raw energy breakdown, protections note and
+  criteria margins are available in an expandable section; actual violations
+  remain visible in the prominent yellow breach banner and auto-expand the
+  detailed table. Session-wide energy and current-setting energy remain
+  separate.
+* The authorization dialog is larger (up to 900 px wide at desktop), with
+  20 px title, 14–15 px fields/check text, 40–44 px inputs/buttons and 18 px
+  checkboxes. All existing consent confirmations and restrictions are
+  preserved.
+* Verification covers 100 % browser zoom at 1024×1024, 1280×800 and 1920×1080
+  in Dark, Light and Instrument themes, with screenshots captured outside Git
+  in `/tmp/opencode/readability-*.png`; the full regression suite is run
+  before publication. No physical writes are performed during interface
+  verification; Labor and delta capacitors remain untouched.

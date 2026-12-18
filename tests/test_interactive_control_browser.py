@@ -151,7 +151,8 @@ def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy
                 mode_box = page.locator("#control-settings-card").bounding_box()
                 remote_box = page.locator("#control-remote-block").bounding_box()
                 assert abs(mode_box["y"] - remote_box["y"]) < 2
-                assert mode_box["width"] > 400 and remote_box["width"] > 400
+                assert mode_box["width"] < remote_box["width"]
+                assert remote_box["width"] > 400
 
                 _authorize_ui(page)
                 page.wait_for_timeout(400)
@@ -164,6 +165,13 @@ def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy
                 summary = page.locator("#control-workflow-summary").inner_text()
                 assert "Baseline captured" in summary and "samples" in summary
                 assert page.locator(".control-criteria-table tbody tr").count() == 9
+                assert not page.locator("#control-criteria-details").evaluate("e => e.open")
+                for summary_id in ("control-summary-now", "control-summary-rolling",
+                                   "control-summary-additional", "control-summary-battery",
+                                   "control-summary-observation", "control-summary-pv",
+                                   "control-summary-load", "control-summary-criteria"):
+                    assert page.locator(f"#{summary_id}").inner_text().strip()
+                page.locator("#control-criteria-details > summary").click()
                 assert "baseline phase" in page.locator(
                     "#control-criteria-rows").inner_text().lower()
                 # Neutral experimental difference uses no actionable warning
@@ -209,9 +217,13 @@ def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy
                 assert service["fake_client"].writes == []
                 page.locator("#control-remote-value").fill("-2.3")
                 page.locator("#control-remote-value").dispatch_event("input")
-                page.wait_for_function("""() => /Proposed Q target.*-2.3 %.*raw -23/.test(
+                page.wait_for_function("""() => /Proposed Q target.*-2.3 %/.test(
                     document.getElementById('control-remote-proposed')?.textContent || '')""",
                     timeout=5000)
+                page.locator("#control-remote-technical > summary").click()
+                assert "0x1105" in page.locator("#control-remote-technical-body").inner_text()
+                assert "Raw proposed Q: -23" in page.locator(
+                    "#control-remote-technical-body").inner_text()
                 _refresh_control_evidence_timestamps(service["production"],
                                                      service["home"].id)
                 page.locator("#control-remote-apply").click()
@@ -220,8 +232,11 @@ def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy
                     timeout=25000)
                 message = page.locator("#control-message").inner_text()
                 assert "{" not in message and "match=" not in message
+                assert "raw" not in page.locator("#control-remote-verified").inner_text().lower()
                 assert "Q -2.3 %" in page.locator("#control-remote-verified").inner_text()
                 assert "Last verified" in page.locator("#control-workflow-summary").inner_text()
+                if not page.locator("#control-criteria-details").evaluate("e => e.open"):
+                    page.locator("#control-criteria-details > summary").click()
                 criteria_text = page.locator("#control-criteria-rows").inner_text()
                 assert "baseline phase" not in criteria_text.lower()
                 assert "within threshold" in criteria_text.lower() or \
@@ -552,6 +567,151 @@ def test_integrated_control_reactive_q_prepared_rows_and_restore(tmp_path):
                 assert service["fake_client"].writes[-1] == (
                     0x1105, [0, 1000, 1000, 0, 100])
                 assert not service["auth_path"].exists()
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_integrated_control_readability_fine_adjustment_and_dialog(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                # All visible operator text is at least 12 px; key hierarchy uses
+                # readable measurement/setpoint/heading scales.
+                tiny = page.evaluate("""() => {
+                  const out = [];
+                  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                  let node; const seen = new Set();
+                  while ((node = walker.nextNode())) {
+                    const text = (node.textContent || '').trim();
+                    if (!text) continue;
+                    const el = node.parentElement;
+                    if (!el || seen.has(el)) continue;
+                    const style = getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden') continue;
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    if (style.position === 'absolute' && el.offsetWidth <= 1 &&
+                        el.offsetHeight <= 1) continue;
+                    seen.add(el);
+                    if (parseFloat(style.fontSize) < 12)
+                      out.push({tag: el.tagName, id: el.id, text: text.slice(0, 40),
+                                size: style.fontSize});
+                  }
+                  return out;
+                }""")
+                assert tiny == [], tiny
+                sizes = page.evaluate("""() => {
+                  const pick = selector => {
+                    const el = document.querySelector(selector);
+                    if (!el) return null;
+                    const st = getComputedStyle(el);
+                    const r = el.getBoundingClientRect();
+                    return {size: parseFloat(st.fontSize), height: r.height,
+                            width: r.width};
+                  };
+                  return {
+                    mode: pick('#control-mode-actual'),
+                    setpoint: pick('#control-remote-value'),
+                    setpointButton: pick('#control-remote-apply'),
+                    stepButton: pick('#control-reactive-plus'),
+                    kpi: pick('#control-remote-verified .control-kpi-number'),
+                    summary: pick('#control-summary-now'),
+                    state: pick('#control-authorization-state'),
+                    primaryValue: pick('.ac-table td strong'),
+                    matrixHeading: pick('.ac-matrix h2'),
+                    panelHeading: pick('.control-panel-head strong'),
+                  };
+                }""")
+                assert sizes["mode"]["size"] >= 20
+                assert sizes["setpoint"]["size"] >= 20
+                assert sizes["setpointButton"]["size"] >= 14
+                assert sizes["setpointButton"]["height"] >= 36
+                assert sizes["stepButton"]["size"] >= 14
+                assert sizes["stepButton"]["height"] >= 40
+                assert sizes["kpi"]["size"] >= 20
+                assert sizes["summary"]["size"] >= 20
+                assert sizes["state"]["size"] >= 14
+                assert sizes["primaryValue"]["size"] >= 20
+                assert sizes["matrixHeading"]["size"] >= 16
+                assert sizes["panelHeading"]["size"] >= 16
+
+                # Authorization dialog keeps all consent controls readable and
+                # comfortably sized at the operator viewport.
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                dialog = page.evaluate("""() => {
+                  const root = document.querySelector('#control-authorization-card');
+                  const fields = [...root.querySelectorAll('input, select, button')]
+                    .filter(el => { const r = el.getBoundingClientRect();
+                      return r.width > 0 && r.height > 0 && el.type !== 'checkbox'; })
+                    .map(el => ({id: el.id, size: parseFloat(getComputedStyle(el).fontSize),
+                                 height: el.getBoundingClientRect().height}));
+                  const checks = [...root.querySelectorAll('input[type=checkbox]')]
+                    .map(el => ({w: el.getBoundingClientRect().width,
+                                 h: el.getBoundingClientRect().height}));
+                  const notes = [...root.querySelectorAll('.control-field > span, .control-check span')]
+                    .map(el => parseFloat(getComputedStyle(el).fontSize));
+                  const box = root.getBoundingClientRect();
+                  return {fields, checks, notes, width: box.width, height: box.height};
+                }""")
+                assert all(item["size"] >= 14 and item["height"] >= 36
+                           for item in dialog["fields"]), dialog["fields"]
+                assert all(item["w"] >= 16 and item["h"] >= 16
+                           for item in dialog["checks"]), dialog["checks"]
+                assert min(dialog["notes"]) >= 13
+                assert dialog["width"] <= 1024 and dialog["height"] <= 1024
+                page.locator("#control-auth-close").click()
+                page.locator("#control-auth-modal").wait_for(state="hidden", timeout=5000)
+
+                _authorize_ui(page)
+                page.wait_for_timeout(300)
+                # Fine adjustment around the verified setpoint: 0.1 % step
+                # controls and keyboard adjustment never transmit a write.
+                slider = page.locator("#control-reactive-slider")
+                assert float(slider.get_attribute("min")) >= -100
+                assert float(slider.get_attribute("max")) <= 100
+                assert float(slider.get_attribute("min")) >= -5.1
+                assert float(slider.get_attribute("max")) <= 5.1
+                assert slider.get_attribute("step") == "0.1"
+                assert "Fine adjustment around verified" in page.locator(
+                    "#control-reactive-fine-label").inner_text()
+                page.locator("#control-reactive-plus").click()
+                page.wait_for_function("""() => document.getElementById(
+                    'control-remote-value')?.value === '0.1'""", timeout=3000)
+                page.locator("#control-remote-value").press("ArrowUp")
+                page.wait_for_function("""() => document.getElementById(
+                    'control-remote-value')?.value === '0.2'""", timeout=3000)
+                page.locator("#control-reactive-minus").click()
+                page.wait_for_function("""() => document.getElementById(
+                    'control-remote-value')?.value === '0.1'""", timeout=3000)
+                assert service["fake_client"].writes == []
+                assert "Proposed Q target" in page.locator(
+                    "#control-remote-proposed").inner_text()
+                assert "0.1 %" in page.locator("#control-remote-proposed").inner_text()
+                # Full criteria table is collapsed by default while the readable
+                # experiment summary remains visible; a violation still surfaces
+                # in the prominent breach banner.
+                assert page.locator("#control-criteria-details").evaluate("e => e.open") is False
+                for summary_id in ("control-summary-now", "control-summary-additional",
+                                   "control-summary-battery", "control-summary-observation",
+                                   "control-summary-pv", "control-summary-load",
+                                   "control-summary-criteria"):
+                    assert page.locator(f"#{summary_id}").inner_text().strip()
                 assert not errors, errors
             finally:
                 page.close()
