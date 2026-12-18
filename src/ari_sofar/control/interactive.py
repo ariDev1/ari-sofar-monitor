@@ -62,6 +62,11 @@ from ari_sofar.command.unbalanced_support import (
     validate_command_token_file, validate_remote_power_values,
     validate_feed_in_limit_values,
 )
+from ari_sofar.command.authorization_template import (
+    authorization_template_candidates,
+    authorization_template_directory,
+    read_authorization_template,
+)
 from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.control.capabilities import (
     capability_for_scope, resolve_control_capabilities, resolve_firmware_profile)
@@ -3577,74 +3582,69 @@ class InteractiveControlManager:
             return True, "command_budget_exhausted"
         return True, "session_time_or_authorization_expired"
 
-    def _authorization_template_file(self, device=None) -> Path:
+    def _authorization_template_candidates(self, device=None) -> tuple[Path, ...]:
         if self.physical_authorization_template_path is not None:
-            return Path(self.physical_authorization_template_path).expanduser()
+            return (Path(self.physical_authorization_template_path).expanduser(),)
         device_id = getattr(device, "id", None)
-        if device is None or device_id == ARI_DEVICE_ID:
-            auth_path = authorization_path(self.physical_authorization_path)
-            return auth_path.with_name("physical-authorization-template.json")
-        safe = "".join(ch if ch.isalnum() or ch in "._-" else "_"
-                       for ch in str(device_id)) or "device"
-        auth_path = authorization_path_for(device_id,
-                                           self.physical_authorization_path)
-        return auth_path.with_name(f"physical-authorization-template-{safe}.json")
+        if not device_id:
+            return (authorization_template_directory(
+                authorization_base=self.physical_authorization_path) /
+                "physical-authorization-template.json",)
+        return authorization_template_candidates(
+            str(device_id),
+            authorization_base=self.physical_authorization_path)
+
+    def _authorization_template_file(self, device=None) -> Path:
+        candidates = self._authorization_template_candidates(device)
+        existing = [path for path in candidates if path.is_file()]
+        if existing:
+            return existing[0]
+        device_id = getattr(device, "id", None)
+        if str(device_id) == ARI_DEVICE_ID and len(candidates) > 1:
+            # Preserve the historical ARI default filename when neither file
+            # exists yet; canonical device-specific naming remains supported.
+            return candidates[-1]
+        return candidates[0]
 
     def _load_authorization_template(self, device=None) -> dict[str, Any]:
-        path = self._authorization_template_file(device)
-        if not path.is_file():
+        device_id = getattr(device, "id", None)
+        candidates = self._authorization_template_candidates(device)
+        existing = [path for path in candidates if path.is_file()]
+        if not existing:
+            expected = ", ".join(str(path) for path in candidates)
+            selected = str(device_id) if device_id else "unknown device"
             raise PhysicalCommandError(
-                "Physical authorization template is not configured on this workstation")
-        try:
-            info = path.stat()
-            if info.st_mode & 0o077:
+                "Physical authorization template is not configured on this "
+                f"workstation for selected inverter {selected!r}. Expected "
+                f"workstation-local template: {expected}. Create a local "
+                "owner-only template for this inverter; do not copy an active "
+                "authorization file.")
+        active_path = (authorization_path_for(device.id,
+                                              self.physical_authorization_path)
+                       if device is not None else None)
+        if active_path is not None:
+            active_resolved = active_path.expanduser().resolve(strict=False)
+            if any(path.expanduser().resolve(strict=False) == active_resolved
+                   for path in existing):
                 raise PhysicalCommandError(
-                    "Physical authorization template permissions must be owner-only")
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except PhysicalCommandError:
-            raise
-        except (OSError, ValueError) as exc:
-            raise PhysicalCommandError(
-                f"Cannot read physical authorization template: {exc}") from exc
-        if not isinstance(data, Mapping):
-            raise PhysicalCommandError(
-                "Physical authorization template must be a JSON object")
-        allowed = {"gateway_channel", "gateway_address", "gateway_port",
-                   "expected_serial_path", "command_token_file",
-                   "device_id", "firmware", "protocol_version"}
-        unknown = sorted(set(data) - allowed)
-        if unknown:
-            raise PhysicalCommandError(
-                "Physical authorization template has unsupported field(s): " +
-                ", ".join(unknown))
-        if device is not None:
-            expectations = {
-                "device_id": getattr(device, "id", None),
-                "firmware": _device_firmware(device),
-                "protocol_version": _device_protocol_version(device),
-            }
-            for key, expected in expectations.items():
-                observed = data.get(key)
-                if observed is not None and expected and observed != expected:
-                    raise PhysicalCommandError(
-                        f"Physical authorization template {key} does not match "
-                        "the selected inverter")
-            configured_channel = str(getattr(device, "gateway_channel", "") or "")
-            template_channel = data.get("gateway_channel")
-            if configured_channel and template_channel is not None and \
-                    template_channel != configured_channel:
+                    "Physical authorization template must be separate from the "
+                    "active authorization file")
+        loaded = []
+        for path in existing:
+            loaded.append((path, read_authorization_template(
+                path, device=device,
+                expected_device_id=(str(device_id) if device_id else None))))
+        if len(loaded) > 1:
+            first = loaded[0][1]
+            if any(payload != first for _path, payload in loaded[1:]):
+                paths = ", ".join(str(path) for path, _payload in loaded)
                 raise PhysicalCommandError(
-                    "Physical authorization template gateway_channel does not "
-                    "match the configured inverter channel")
-        serial = data.get("expected_serial_path")
-        token = data.get("command_token_file")
-        if not isinstance(serial, str) or not serial.startswith("/dev/serial/by-id/"):
-            raise PhysicalCommandError(
-                "Physical authorization template requires exact persistent serial path")
-        if not isinstance(token, str) or not token.strip():
-            raise PhysicalCommandError(
-                "Physical authorization template requires command_token_file")
-        return dict(data)
+                    "Conflicting physical authorization templates for selected "
+                    f"inverter {str(device_id)!r} on this workstation: {paths}. "
+                    "Remove the obsolete duplicate or set an explicit template "
+                    "path.")
+            # Identical duplicate files are unambiguous; use canonical first.
+        return dict(loaded[0][1])
 
     def _extended_schedule_authorization_capability(
             self, device=None) -> dict[str, Any]:
@@ -3765,8 +3765,13 @@ class InteractiveControlManager:
              "field_bounds": {field: list(REMOTE_POWER_MAX_BOUNDS[field])
                               for field in REMOTE_POWER_KEYS}},
         ]
+        template_candidates = [
+            str(path) for path in self._authorization_template_candidates(device)]
+        configured_path = None
         try:
-            self._load_authorization_template(device)
+            template = self._load_authorization_template(device)
+            configured_path = str(self._authorization_template_file(device))
+            validate_command_token_file(template["command_token_file"])
             configured = True
             error = None
         except PhysicalCommandError as exc:
@@ -3780,6 +3785,18 @@ class InteractiveControlManager:
         return {
             "configured": configured,
             "error": error,
+            "authorization_template": {
+                "workstation_local": True,
+                "configured": configured,
+                "selected_device_id": getattr(device, "id", None),
+                "configured_path": configured_path,
+                "expected_paths": template_candidates,
+                "note": (
+                    "Template is local to this workstation/service user; the "
+                    "selected inverter identity is matched separately. Operator "
+                    "physical location is confirmed explicitly per authorization "
+                    "and is not inferred from workstation identity."),
+            },
             "limits": limits,
             "defaults": defaults,
             "scopes": scopes,

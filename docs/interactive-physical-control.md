@@ -1026,9 +1026,16 @@ active communication transport and per-device commissioning:
   commissioning. No write is attempted over SOLARMAN V5.
 * Authorizations use per-device paths (`...-<device_id>.json`; ARI keeps the
   legacy default path), and templates may pin `device_id`/`firmware`/
-  `protocol_version`. Sessions, snapshots, recovery captures, audit sessions,
-  command plans, preflight checks and restoration all bind the selected
-  inverter/identity/channel. Cross-device authorization reuse is refused.
+  `protocol_version`. Workstation-local templates use
+  `physical-authorization-template-<device_id>.json` (canonical for ARI too,
+  with legacy ARI `physical-authorization-template.json` fallback) under the
+  service user's local config directory or
+  `ARI_SOFAR_PHYSICAL_AUTHORIZATION_TEMPLATE_DIR`; see
+  [workstation authorization setup](workstation-authorization-setup.md) for
+  the provisioning procedure. Sessions, snapshots, recovery captures, audit
+  sessions, command plans, preflight checks and restoration all bind the
+  selected inverter/identity/channel. Cross-device authorization reuse is
+  refused.
 * The gateway `[command]` identity fields are configurable instead of fixed to
   ARI, while retaining exact FC16 allowlists, channel/serial binding and
   separate read/write tokens.
