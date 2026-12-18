@@ -243,10 +243,12 @@ per-function physical commissioning:
    FC03 of `0x110A`, `0x110B` (and separately allowlisted `0x1130/2`,
    `0x1132/2`) remains outstanding.
 3. Remote on/off `0x1104/1` is implemented/gated but uncommissioned. The
-   production gateway still has no `0x1104/1` rule; a separate owner
-   authorization is required first for deployment of that exact rule and then
-   for one supervised `[1] -> [0]` apply → observation → exact `[1]`
-   restoration sequence. No gateway permission was deployed in this increment.
+   production gateway still has no `0x1104/1` rule and production diagnostics
+   currently lack a persisted `0x1104` row (`actual: null`); a separate owner
+   authorization is required first for fresh read-only acquisition and
+   deployment of that exact rule, and then for one supervised `[1] -> [0]`
+   apply → observation → exact `[1]` restoration sequence. No gateway
+   permission or read interval was deployed in this increment.
 3. Manufacturer/V120005 confirmation for any remaining mode-to-label map,
    `0x1024` signedness/range beyond the reviewed non-negative range,
    `0x118D`/`0x118F` sign/scope and ten-word FC16 grouping, timeout action-1/

@@ -168,6 +168,10 @@ items are evidenced; electrical regulation remains a separate research record.
       Passive/other-mode operation fails closed.
 - [ ] Exact deployed gateway `0x1104/1 {0,1}` rule — **not deployed**
       (production gateway remains at 5 command rules).
+- [ ] Fresh persisted ARI/Labor `0x1104/1` readback — current production
+      diagnostics plan does not acquire `0x1104` (`actual: null` after
+      deployment; 2026-12-16 research read `[1]` both); requires separately
+      authorized read-only acquisition/allowlist before session capture.
 - [ ] Supervised ARI physical write/readback/observation/restoration — **not
       physically commissioned**. V1.22 write-address note `0x10A5` is treated
       as an apparent typo; FC16 acceptance/grouping and power-off recovery

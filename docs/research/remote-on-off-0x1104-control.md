@@ -15,7 +15,7 @@ is separate, explicitly authorized work.
 |---|---|
 | Address / type | `0x1104`, single U16 holding register, `Remote_On_Off_Control` (V1.22 row 610; 2021-10-14 PDF row 1104) |
 | Enum | `0 = power off`, `1 = power on`; documented in 2021 PDF and V1.22 workbook and listed in newer remote-control tables |
-| Local readback | Physically read `[1]` (`power on`) on both ARI (`V120005`/`01.36`) and Labor (`V112351`/`01.08`) during the 2026-12-16 read-only research run; persisted diagnostic evidence continues to show `[1]` on ARI |
+| Local readback | Physically read `[1]` (`power on`) on both ARI (`V120005`/`01.36`) and Labor (`V112351`/`01.08`) during the 2026-12-16 read-only research run. The current production diagnostics plan does not request `0x1104`, so the deployed control API reports no current persisted `0x1104` row (`actual: null`); a fresh separately authorized FC03 readback/acquisition is required before a session can capture the original value and before preflight can pass. |
 | Capability mask | `remote1_mask` `0x1100–0x1103` = `0x000FFFFFFFFF0FFF` on both devices; offset 4 (`0x1104`) is declared supported |
 | Write note conflict | V1.22 row 610 prints write address `0x10A5`; this is inconsistent with the readable/documented `0x1104` and is treated as an apparent documentation typo, not an alternate write target. No `0x10A5` access is implemented. |
 | Unverified items | V120005/01.36 FC16 single-word acceptance, exact grouping expectations, interaction/priority with Passive scheduling, feed-in limitation, real-time `0x1105/5` regulation, BMS limits and recovery after power-off are unverified locally |
@@ -103,8 +103,11 @@ All new execution remains synthetic/offline verified only.
    `register_address = 0x1104`, `width = 1`, `function_code = 16`,
    `allowed_values = [0, 1]` and be verified read-only before the viewer offers
    authorization opt-in. Do not add broad permissions or a generic write route.
-2. **Confirm fresh physical readback `[1]`** (power on) for ARI and confirm
-   no external change immediately before any supervised command.
+2. **Acquire a fresh physical readback `[1]`** (power on) for ARI through a
+   separately authorized read-only `0x1104/1` acquisition/allowlist interval
+   (not changed here) and confirm no external change immediately before any
+   supervised command. Without a persisted original readback the session
+   proposal/restoration path correctly refuses to invent one.
 3. **Confirm write acceptance/grouping**: V120005/01.36 single-word FC16
    acceptance and the V1.22 `0x10A5` typo remain to be demonstrated by one
    supervised write with immediate readback. Start with the original value
