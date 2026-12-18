@@ -12,6 +12,12 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from ari_sofar.control.registers import parse_mask_evidence, mask_self_bits_set
+from ari_sofar.control.operating_modes import (
+    COMMAND_MODE_APPLICABILITY, EVIDENCE_NOTES, FUNCTION_MODE_APPLICABILITY,
+    OPERATING_MODES, STATUS_LABELS, command_mode_applicability,
+    function_mode_applicability, mode_label, mode_public_map, normalize_mode,
+    resolve_operating_mode_status,
+)
 
 
 @dataclass(frozen=True)
@@ -177,6 +183,7 @@ FUNCTION_COMMANDS = (
     {"id": "active_input_limit", "label": "Active input limit", "command_id": "remote_power_block"},
     {"id": "extended_passive_schedule", "label": "Extended Passive scheduling", "command_id": "passive_schedule_extended"},
     {"id": "unbalanced_support", "label": "Unbalanced Support", "command_id": "unbalanced_support"},
+    {"id": "feed_in_limit", "label": "Feed-in limitation", "command_id": "feed_in_limit"},
 )
 
 
@@ -310,11 +317,21 @@ def _transport_capability(device, profile: FirmwareProfile | None = None) -> dic
     }
 
 
+def _command_applicability_map(command_id: str) -> dict[str, str]:
+    return mode_public_map(COMMAND_MODE_APPLICABILITY.get(command_id, {}))
+
+
+def _function_applicability_map(function_id: str) -> dict[str, str]:
+    return mode_public_map(FUNCTION_MODE_APPLICABILITY.get(function_id, {}))
+
+
 def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = None,
-                                 *, extended_available: bool | None = None
+                                 *, extended_available: bool | None = None,
+                                 current_operating_mode: Any = None
                                  ) -> dict[str, Any]:
     """Return a complete per-device capability matrix (never grants writes)."""
     profile = resolve_firmware_profile(device)
+    current_mode = normalize_mode(current_operating_mode)
     transport = _transport_capability(device, profile)
     control_enabled = bool(getattr(device, "control_enabled", True))
     raw_explicit = getattr(device, "control_commissioned_commands", None)
@@ -405,6 +422,20 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
                 if definition.id == "remote_power_block" else []),
         })
 
+    for command in commands:
+        applicability_map = _command_applicability_map(command["id"])
+        current_cell = command_mode_applicability(command["id"], current_mode)
+        mode_status, mode_reasons = resolve_operating_mode_status(
+            current_cell, command, bool(command["commissioned"]))
+        command.update({
+            "mode_applicability": applicability_map,
+            "current_mode_applicability": current_cell,
+            "operating_mode_status": mode_status,
+            "operating_mode_status_label": STATUS_LABELS[mode_status],
+            "operating_mode_reasons": mode_reasons,
+            "applicable_in_current_mode": mode_status == "applicable",
+        })
+
     by_command = {item["id"]: item for item in commands}
     functions = []
     for item in FUNCTION_COMMANDS:
@@ -419,6 +450,9 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             if command["status"] == "physically_commissioned":
                 function_status = "implemented_not_physically_commissioned"
                 function_reasons = ["function_not_physically_commissioned"]
+        mode_cell_value = function_mode_applicability(item["id"], current_mode)
+        mode_status, mode_reasons = resolve_operating_mode_status(
+            mode_cell_value, command, function_commissioned)
         functions.append({
             **item,
             "implemented": command["implemented"],
@@ -429,7 +463,53 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "register_address": command["register_address"],
             "register_hex": command["register_hex"],
             "width": command["width"],
+            "mode_applicability": _function_applicability_map(item["id"]),
+            "current_mode_applicability": mode_cell_value,
+            "operating_mode_status": mode_status,
+            "operating_mode_status_label": STATUS_LABELS[mode_status],
+            "operating_mode_reasons": mode_reasons,
+            "applicable_in_current_mode": mode_status == "applicable",
         })
+    mode_functions = [
+        {
+            "id": item["id"],
+            "label": item["label"],
+            "command_id": item["command_id"],
+            "applicability_by_mode": item["mode_applicability"],
+            "current_mode_applicability": item["current_mode_applicability"],
+            "status": item["operating_mode_status"],
+            "status_label": item["operating_mode_status_label"],
+            "commissioned": item["commissioned"],
+            "reasons": item["operating_mode_reasons"],
+        }
+        for item in functions
+    ]
+    mode_commands = [
+        {
+            "id": item["id"],
+            "label": item["label"],
+            "applicability_by_mode": item["mode_applicability"],
+            "current_mode_applicability": item["current_mode_applicability"],
+            "status": item["operating_mode_status"],
+            "status_label": item["operating_mode_status_label"],
+            "commissioned": item["commissioned"],
+            "reasons": item["operating_mode_reasons"],
+        }
+        for item in commands
+    ]
+    operating_mode_compatibility = {
+        "schema": "operating_mode_compatibility_v1",
+        "current_mode": current_mode,
+        "current_mode_label": mode_label(current_mode),
+        "current_mode_verified": current_mode is not None,
+        "status_labels": dict(STATUS_LABELS),
+        "modes": [dict(item) for item in OPERATING_MODES],
+        "functions": mode_functions,
+        "commands": mode_commands,
+        "evidence": list(EVIDENCE_NOTES),
+        "note": ("Applicability is resolved for the verified operating mode only; "
+                 "unverified combinations fail closed and never grant write authority."),
+    }
     return {
         "device_id": getattr(device, "id", None),
         "device_name": getattr(device, "name", None),
@@ -473,6 +553,9 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
                                   if item["commissioned"]],
         "available_commands": [item["id"] for item in commands
                                if item["available"]],
+        "current_operating_mode": current_mode,
+        "current_operating_mode_label": mode_label(current_mode),
+        "operating_mode_compatibility": operating_mode_compatibility,
     }
 
 

@@ -13,8 +13,7 @@ import {baselineForField, getBaselineState} from "./baseline.js";
 const SVG_NS = "http://www.w3.org/2000/svg";
 const REFRESH_MS = 5000;
 const MAX_SAMPLES = 240;
-const PASSIVE_REQUIRED_MESSAGE =
-  "Passive Mode (mode 3) is required: apply Passive Mode and wait for verified readback before Apply Bup.";
+const PASSIVE_REQUIRED_MESSAGE = "Requires verified Passive mode.";
 const POLICY_STRICT = "battery_charging_no_additional_grid_import";
 const POLICY_CHARACTERIZATION = "inverter_characterization";
 const BACKEND_AUTHORIZATION_CONTRACT = "interactive_authorization_v2";
@@ -114,9 +113,9 @@ const SCHEDULE_FIELDS = [
 ];
 const EXTENDED_SCHEDULE_FIELDS = [
   {key: "allowed_feed_in_w", short: "allowed-feed-in", title: "Allowed feed-in power",
-   semantics: "0x118D · sign conflict unresolved"},
+   semantics: "sign conflict unresolved"},
   {key: "allowed_grid_import_w", short: "allowed-grid-import", title: "Allowed grid import power",
-   semantics: "0x118F · sign conflict unresolved"},
+   semantics: "sign conflict unresolved"},
 ];
 const CRITERIA_SPECS = [
   ["total_margin_w", "Total margin", "W", "0.1"],
@@ -147,6 +146,8 @@ const state = {
   remoteDraftMode: "reactive_q",
   remoteDraftValue: null,
   remoteInputsInitialized: false,
+  commissioningRemoteMode: "power_factor",
+  commissioningRemoteDraftValue: null,
   feedInDraftMode: null,
   feedInDraftPower: null,
   criteriaDirty: false,
@@ -335,11 +336,97 @@ function verifiedActualMode(payload, manual) {
 }
 
 function modeLabel(value) {
-  if (value === null || value === undefined || !Number.isFinite(Number(value))) return "unverified";
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return "Unverified";
   const number = Number(value);
   if (number === 3) return "Passive";
   if (number === 0) return "Self-use";
-  return `other (${number})`;
+  return `Unknown (${number})`;
+}
+
+const MODE_FUNCTION_LABELS = {
+  applicable: "Applicable",
+  not_applicable: "Not applicable",
+  applicability_not_verified: "Applicability not verified",
+  awaiting_physical_commissioning: "Awaiting physical commissioning",
+  unsupported: "Unsupported",
+};
+
+const REMOTE_MODE_FUNCTIONS = [
+  ["reactive_q", "reactive_power_target"],
+  ["power_factor", "power_factor_target"],
+  ["export_limit", "active_output_limit"],
+  ["import_limit", "active_input_limit"],
+];
+
+function operatingCompatibility(payload) {
+  const capabilities = payload?.control_capabilities || payload?.capabilities || {};
+  return capabilities.operating_mode_compatibility || {};
+}
+
+function compatibilityFunction(payload, functionId) {
+  const compatibility = operatingCompatibility(payload);
+  return (compatibility.functions || []).find(item => item.id === functionId) || null;
+}
+
+function functionOperatingStatus(payload, functionId) {
+  const item = compatibilityFunction(payload, functionId);
+  if (item?.status) return item.status;
+  // Conservative fallback for an older backend: only the already-verified
+  // Self-use/Passive controls are inferred from the verified mode.
+  const mode = verifiedActualMode(payload, payload?.manual_research || {});
+  if (["gdes", "blo", "bup"].includes(functionId))
+    return mode === 3 ? "applicable" : mode === 0 ? "not_applicable" : "applicability_not_verified";
+  if (functionId === "reactive_power_target")
+    return mode === 0 ? "applicable" : "applicability_not_verified";
+  return "applicability_not_verified";
+}
+
+function functionOperatingLabel(status) {
+  return MODE_FUNCTION_LABELS[status] || "Applicability not verified";
+}
+
+function conciseRefusal(label, result) {
+  const status = String(result?.status || result?.error_category || "");
+  const blockerCodes = new Set((result?.blockers || [])
+    .map(item => item?.code).filter(Boolean));
+  const shortLabel = label.startsWith("Feed-in limit") ? "Feed-in limit"
+    : label.startsWith("Mode ") ? label.replace(/^Mode \d+ · /, "") + " mode"
+    : label.startsWith("Extended schedule") ? "Extended schedule"
+    : label;
+  if (status === "REFUSED_PREWRITE_READBACK_FAILED" ||
+      blockerCodes.has("prewrite_readback_failed") ||
+      blockerCodes.has("prewrite_readback_invalid")) {
+    return `${shortLabel} not applied — current setting could not be verified. No write sent.`;
+  }
+  if (status === "REFUSED_PREWRITE_READBACK_MISMATCH" ||
+      blockerCodes.has("prewrite_readback_mismatch")) {
+    return `${shortLabel} not applied — current setting differs from the verified value. No write sent.`;
+  }
+  if (blockerCodes.has("operating_mode_applicability_not_verified")) {
+    return `${shortLabel} not applied — not verified in the current operating mode. No write sent.`;
+  }
+  if (blockerCodes.has("passive_mode_required_for_schedule_write")) {
+    return `${shortLabel} not applied — requires verified Passive mode. No write sent.`;
+  }
+  if (blockerCodes.has("operating_mode_outside_command_scope")) {
+    return `${shortLabel} not applied — not applicable in the current operating mode. No write sent.`;
+  }
+  if (status === "REFUSED_AUTHORIZATION_INVALID" || result?.error_category === "physical_authorization_rejected") {
+    return `${shortLabel} not applied — authorization is not valid for this command. No write sent.`;
+  }
+  if (status === "REFUSED_SESSION_DURATION_EXCEEDED") {
+    return `${shortLabel} not applied — session duration reached. No write sent.`;
+  }
+  if (status === "REFUSED_COMMAND_BUDGET_EXHAUSTED" || status === "REFUSED_RESTORATION_BUDGET_RESERVED") {
+    return `${shortLabel} not applied — command budget reserved for restoration. No write sent.`;
+  }
+  if (status === "REFUSED_PRECONDITIONS_NOT_SATISFIED" || result?.error_category === "physical_execution_restricted") {
+    return `${shortLabel} not applied — safety or readiness preconditions not met. No write sent.`;
+  }
+  if (result?.physical_transmission !== true && result?.executed !== true) {
+    return `${shortLabel} not applied — command refused before any write. No write sent.`;
+  }
+  return `${shortLabel} failed — verify readback and restore if required. No automatic retry.`;
 }
 
 function clearScheduleDrafts() {
@@ -896,28 +983,20 @@ function mountSkeleton() {
   const settingsStatus = el("p", {className: "control-note control-inline-status",
     id: "control-settings-status"}, "—");
 
-  // Operating mode — compact card; Passive scheduling appears only when relevant.
+  // Operating mode — first control; controls follow the verified mode.
   const settingsCard = el("section", {className: "control-card", id: "control-settings-card"});
   const modeHeading = el("div", {className: "control-setting-heading"});
   modeHeading.append(el("h4", {}, "Operating mode"),
-    el("span", {className: "control-actual-line", id: "control-mode-actual"}, "Actual: —"));
+    el("strong", {className: "control-mode-actual", id: "control-mode-actual"}, "—"));
   const modeRow = el("div", {className: "control-setting-row"});
   const modeSelect = el("select", {id: "control-mode-select", "aria-label": "Inverter operating mode"});
-  modeSelect.append(el("option", {value: "0"}, "0 · Self-use (commissioned)"),
-                     el("option", {value: "3"}, "3 · Passive (commissioned)"),
-                     el("option", {value: "4", disabled: true}, "4 · Peak Shaving (unavailable: parameters unverified)"),
-                     el("option", {value: "1", disabled: true}, "1 · Time-of-use (unavailable: blocks unread)"),
-                     el("option", {value: "2", disabled: true}, "2 · Timed charge/discharge (unavailable: blocks unread)"));
+  modeSelect.append(el("option", {value: "0"}, "Self-use"),
+                     el("option", {value: "3"}, "Passive"));
   const modeApply = el("button", {type: "button", className: "control-apply", id: "control-mode-apply"}, "Apply mode");
   const modeVerified = el("span", {className: "control-verified", id: "control-mode-verified"}, "Verified: —");
   modeRow.append(modeSelect, modeApply);
-  const scheduleHint = el("span", {className: "control-inline-hint",
-    id: "control-schedule-hint"}, "Only in Passive mode");
-  const modeNote = el("p", {className: "control-note control-note-compact"}, "");
-  modeNote.append(scheduleHint,
-    el("span", {id: "control-mode-availability"},
-      " · Self-use/Passive commissioned · Peak Shaving/TOU/timed & remote on/off unavailable (firmware parameters unverified)"));
-  modeNote.title = "Modes beyond Self-use/Passive remain uncommissioned; no unverified mode or remote-off command path is exposed.";
+  const scheduleHint = el("span", {className: "control-inline-hint", id: "control-schedule-hint", hidden: true}, "");
+  const modeNote = el("p", {className: "control-note control-note-compact", id: "control-mode-availability", hidden: true}, "");
   settingsCard.append(modeHeading, modeRow, modeVerified, modeNote);
 
   // Battery and grid scheduling (Passive)
@@ -952,9 +1031,7 @@ function mountSkeleton() {
     id: "control-extended-schedule", hidden: true});
   extendedScheduleBlock.append(el("p", {className: "control-note control-note-compact",
     id: "control-extended-schedule-note"},
-    "Extended 10-word block 0x1187/10 (implemented · ready for supervised commissioning, " +
-    "not physically commissioned). 0x118D/0x118F sign/scope conflicts with 2021 definitions; " +
-    "values are written and read back exactly as entered."));
+    "Not physically commissioned · sign/scope unverified."));
   const extendedRows = {};
   for (const spec of EXTENDED_SCHEDULE_FIELDS) {
     const actual = el("span", {className: "control-schedule-actual",
@@ -982,7 +1059,6 @@ function mountSkeleton() {
   const extendedActions = el("div", {className: "control-schedule-actions"});
   extendedActions.append(extendedApply, extendedReadback);
   extendedScheduleBlock.append(extendedActions);
-  scheduleBody.append(extendedScheduleBlock);
 
   const bupApply = el("button", {type: "button", className: "control-apply",
     id: "control-bup-apply"}, "Apply schedule");
@@ -1000,8 +1076,7 @@ function mountSkeleton() {
   const remoteBlock = el("section", {className: "control-card control-remote-block", id: "control-remote-block"});
   const remoteHeading = el("div", {className: "control-setting-heading"});
   remoteHeading.append(el("h4", {}, "AC power regulation"),
-    el("span", {className: "control-commission-tag control-commissioned"}, "Q commissioned · PF/output/input ready"),
-    el("span", {className: "control-actual-line", id: "control-remote-state"}, "Reactive control —"));
+    el("span", {className: "control-actual-line", id: "control-remote-state"}, "—"));
   const remoteProposed = el("div", {className: "control-kpi-value control-verified-proposed",
     id: "control-remote-proposed"}, "Proposed Q target: —");
   const remoteVerified = el("div", {className: "control-kpi-value control-verified-command",
@@ -1019,14 +1094,6 @@ function mountSkeleton() {
 
   const remoteModeSelect = el("select", {
     id: "control-remote-mode", "aria-label": "AC power regulation function"});
-  for (const [value, label] of [
-    ["reactive_q", "Reactive power target (Q)"],
-    ["power_factor", "Power factor target (PF)"],
-    ["export_limit", "Active output limit"],
-    ["import_limit", "Active input limit"],
-  ]) {
-    remoteModeSelect.append(el("option", {value}, label));
-  }
   const remoteModeRow = el("div", {className: "control-setting-row control-remote-mode-row"});
   remoteModeRow.append(el("label", {className: "control-fine-label", for: "control-remote-mode"},
     "Regulation function"), remoteModeSelect);
@@ -1061,18 +1128,16 @@ function mountSkeleton() {
     const row = el("div", {className: "control-prepared-row"});
     const name = el("span", {className: "control-prepared-label"}, label);
     const value = el("strong", {className: "control-prepared-value", id: `${id}-value`}, "—");
-    const tag = el("span", {className: "control-commission-tag"},
-      "ready for supervised · prepared · not commissioned");
-    row.append(name, value, el("span", {className: "control-unit"}, unit), tag);
+    row.append(name, value, el("span", {className: "control-unit"}, unit));
     preparedRows.append(row);
     preparedInputs[id] = value;
   }
   const feedInBlock = el("div", {className: "control-feed-in-block",
     id: "control-feed-in-block", hidden: true});
   const feedInHeading = el("div", {className: "control-setting-heading"});
-  feedInHeading.append(el("strong", {}, "Feed-in limitation 0x1023/2"),
+  feedInHeading.append(el("strong", {}, "Feed-in limitation"),
     el("span", {className: "control-commission-tag",
-      id: "control-feed-in-tag"}, "implemented · not commissioned"));
+      id: "control-feed-in-tag"}, "Awaiting commissioning"));
   const feedInRow = el("div", {className: "control-setting-row control-feed-in-row"});
   const feedInMode = el("select", {id: "control-feed-in-mode",
     "aria-label": "Feed-in limitation mode"});
@@ -1098,7 +1163,46 @@ function mountSkeleton() {
     id: "control-remote-technical-body"}, "—");
   remoteTechnicalDetails.append(remoteTechnicalBody);
   remoteBlock.append(remoteHeading, remoteModeRow, remoteKpis, reactiveInputRow,
-    fineRow, remoteNote, preparedRows, feedInBlock, remoteTechnicalDetails);
+    fineRow, remoteNote, remoteTechnicalDetails);
+
+  // Explicit commissioning section: uncommissioned/mode-limited functions stay
+  // accessible here instead of being mixed with normally available controls.
+  const commissioning = el("details", {className: "control-card control-commissioning",
+    id: "control-commissioning"});
+  const commissioningSummary = el("summary", {className: "control-commissioning-summary"});
+  commissioningSummary.append(el("strong", {}, "Commissioning"),
+    el("span", {className: "control-commissioning-count",
+      id: "control-commissioning-count"}, ""));
+  const commissioningBody = el("div", {className: "control-commissioning-body"});
+  const commissioningFunctions = el("div", {className: "control-commissioning-list",
+    id: "control-commissioning-functions"});
+  const commissioningRemote = el("div", {className: "control-commissioning-remote",
+    id: "control-commissioning-remote"});
+  const commissioningRemoteHeading = el("div", {className: "control-setting-heading"});
+  commissioningRemoteHeading.append(el("strong", {}, "AC regulation commissioning"),
+    el("span", {className: "control-verified", id: "control-commissioning-remote-status"}, "—"));
+  const commissioningRemoteRow = el("div", {className: "control-setting-row"});
+  const commissioningRemoteMode = el("select", {
+    id: "control-commissioning-remote-mode",
+    "aria-label": "Commissioning AC regulation function"});
+  const commissioningRemoteValue = el("input", {type: "number",
+    id: "control-commissioning-remote-value", step: "0.1", value: "0",
+    inputmode: "decimal", "aria-label": "Commissioning AC regulation target"});
+  const commissioningRemoteUnit = el("span", {className: "control-unit",
+    id: "control-commissioning-remote-unit"}, "%");
+  const commissioningRemoteApply = el("button", {type: "button",
+    className: "control-apply", id: "control-commissioning-remote-apply"}, "Apply");
+  commissioningRemoteRow.append(commissioningRemoteMode, commissioningRemoteValue,
+    commissioningRemoteUnit, commissioningRemoteApply);
+  const commissioningRemoteNote = el("p", {className: "control-note control-note-compact",
+    id: "control-commissioning-remote-note"}, "");
+  const commissioningRemoteReadback = el("span", {className: "control-verified",
+    id: "control-commissioning-remote-readback"}, "Verified: —");
+  commissioningRemote.append(commissioningRemoteHeading, commissioningRemoteRow,
+    commissioningRemoteReadback, commissioningRemoteNote);
+  commissioningBody.append(commissioningFunctions, commissioningRemote,
+    preparedRows, feedInBlock, extendedScheduleBlock);
+  commissioning.append(commissioningSummary, commissioningBody);
 
   // Experiment observation summary + expandable full criteria table.
   const experimentCard = el("section", {
@@ -1182,9 +1286,9 @@ function mountSkeleton() {
     criteriaDetails);
 
   const controlsColumn = el("div", {className: "control-controls-column"});
-  controlsColumn.append(remoteBlock, scheduleBlock);
+  controlsColumn.append(settingsCard, scheduleBlock, remoteBlock);
   const observationColumn = el("div", {className: "control-observation-column"});
-  observationColumn.append(settingsCard, experimentCard);
+  observationColumn.append(experimentCard, commissioning);
   const mainGrid = el("div", {className: "control-main-grid"});
   mainGrid.append(controlsColumn, observationColumn);
   shell.append(statusBand, settingsStatus, mainGrid, authModal);
@@ -1198,7 +1302,13 @@ function mountSkeleton() {
     authorizeStart, authorizeRestore, startSession, cancelAuth, authStatusDetail,
     authTechnical, authTechnicalBody, authValidityDetail,
     settingsStatus, modeHeading, modeActual: document.getElementById("control-mode-actual"),
-    modeSelect, modeApply, modeVerified,
+    modeSelect, modeApply, modeVerified, modeNote,
+    commissioning, commissioningCount: document.getElementById("control-commissioning-count"),
+    commissioningFunctions, commissioningRemote, commissioningRemoteMode,
+    commissioningRemoteValue, commissioningRemoteUnit, commissioningRemoteApply,
+    commissioningRemoteStatus: document.getElementById("control-commissioning-remote-status"),
+    commissioningRemoteNote,
+    commissioningRemoteReadback: document.getElementById("control-commissioning-remote-readback"),
     authPolicyDescription, authPolicyLimits,
     experimentPolicy, policySummary, policyDetails, criteriaConfigSummary,
     scheduleBlock, scheduleBody, scheduleRows, scheduleHint,
@@ -1206,6 +1316,7 @@ function mountSkeleton() {
     extendedApply, extendedReadback,
     feedInScopeInput, feedInScopeWrap,
     feedInBlock, feedInMode, feedInPower, feedInApply, feedInNote,
+    feedInTag: document.getElementById("control-feed-in-tag"),
     bupApply, bupModeHint, bupReadback,
     remoteBlock, remoteSlider, remoteValue, remoteUnit, remoteApply, remoteVerified,
     remoteModeSelect,
@@ -1243,7 +1354,10 @@ function mountSkeleton() {
       sameText(row.proposed, `Proposed ${value} W`);
     });
   }
-  modeSelect.addEventListener("change", () => { state.modeDraft = Number(modeSelect.value); });
+  modeSelect.addEventListener("change", () => {
+    state.modeDraft = Number(modeSelect.value);
+    queueRender();
+  });
   remoteModeSelect.addEventListener("change", () => {
     state.remoteDraftMode = validRemoteMode(remoteModeSelect.value);
     state.remoteDraftValue = null;
@@ -1275,6 +1389,18 @@ function mountSkeleton() {
   remoteMinus.addEventListener("click", () => nudgeRemote(-1));
   remotePlus.addEventListener("click", () => nudgeRemote(1));
   remoteApply.addEventListener("click", () => applyRemotePower());
+  commissioningRemoteMode.addEventListener("change", () => {
+    state.commissioningRemoteMode = validRemoteMode(commissioningRemoteMode.value);
+    state.commissioningRemoteDraftValue = null;
+    queueRender();
+  });
+  commissioningRemoteValue.addEventListener("input", () => {
+    const value = Number(commissioningRemoteValue.value);
+    if (!Number.isFinite(value)) return;
+    state.commissioningRemoteDraftValue = value;
+    queueRender();
+  });
+  commissioningRemoteApply.addEventListener("click", () => applyCommissioningRemotePower());
   feedInMode.addEventListener("change", () => {
     const value = Number(feedInMode.value);
     state.feedInDraftMode = Number.isInteger(value) ? value : 0;
@@ -1352,6 +1478,8 @@ function resetWorkspaceForDevice(deviceId) {
   state.remoteDraftMode = "reactive_q";
   state.remoteDraftValue = null;
   state.remoteInputsInitialized = false;
+  state.commissioningRemoteMode = "power_factor";
+  state.commissioningRemoteDraftValue = null;
   // Live metric nodes and advanced table row maps are populated once by
   // mountSkeleton() and updated in place; never clear them on device switches.
 }
@@ -1617,9 +1745,13 @@ function collectAlerts(payload, session) {
         detail: `${apply.message || status || "Write failed"}. No automatic retry was performed.`,
       });
     } else if (apply.request_status === "failure") {
-      const blockers = (apply.blockers || []).map(item => item.code).filter(Boolean);
-      warnings.push(`Last command refused before any write (${status || apply.error_category || "refused"}` +
-        `${blockers.length ? `: ${blockers.join(", ")}` : ""}).`);
+      const commandType = String(apply.command?.command_type || "");
+      const label = commandType.includes("feed_in_limit") ? "Feed-in limit"
+        : commandType.includes("operating_mode") ? "Operating mode"
+        : commandType.includes("passive") ? "Passive schedule"
+        : commandType.includes("unbalanced") ? "Unbalanced Support"
+        : commandType.includes("remote_power") ? "AC regulation" : "Command";
+      warnings.push(conciseRefusal(label, apply));
     }
   }
   const restore = session?.last_restore || null;
@@ -1903,6 +2035,152 @@ function remoteDisabledCheck(payload, session, auth, allowed, canControl) {
   return Boolean(!canControl || !remoteAuthReady || !remoteComplete);
 }
 
+function syncSelectOptions(select, options) {
+  if (!select) return;
+  const signature = options.map(item => `${item.value}:${item.label}`).join("|");
+  if (select.dataset.optionsSignature === signature) return;
+  select.replaceChildren(...options.map(item =>
+    el("option", {value: item.value}, item.label)));
+  select.dataset.optionsSignature = signature;
+}
+
+function remoteModeTitle(mode) {
+  const normalized = validRemoteMode(mode);
+  return {
+    reactive_q: "Reactive power target (Q)",
+    power_factor: "Power factor target (PF)",
+    export_limit: "Active output limit",
+    import_limit: "Active input limit",
+  }[normalized] || remoteModeSpec({}, normalized).title;
+}
+
+function remoteAuthorizationState(payload, session, auth, allowed, busy) {
+  const remote = payload?.remote_power_control || {};
+  const authReady = Boolean(
+    auth.purpose !== "restore_only" && auth.granted &&
+    payload?.physical_write_authorized &&
+    auth.session_authorization_bound !== false && remote.authorization_bounds);
+  const complete = Boolean(remote.physical_readback_complete);
+  const disabled = Boolean(!allowed || !session || !authReady || !complete || busy);
+  let reason = "";
+  if (!allowed) reason = payload?.control_forbidden_reason || "Control forbidden";
+  else if (!(payload?.control_capabilities?.write_path?.available ?? true))
+    reason = controlCapabilityNote(payload);
+  else if (!session) reason = "Session required";
+  else if (!authReady) reason = "Authorization required";
+  else if (!complete) reason = "Readback incomplete";
+  else if (busy) reason = "Command in progress";
+  return {disabled, reason, authReady, complete};
+}
+
+function renderCommissioning(payload, manual, session) {
+  const e = state.elements;
+  if (!e.commissioning) return;
+  const auth = manual.authorization || {};
+  const allowed = Boolean(payload.control_allowed);
+  const busy = state.busy;
+  const canControl = Boolean(allowed && session && auth.purpose !== "restore_only" &&
+    auth.granted && payload.physical_write_authorized &&
+    auth.session_authorization_bound !== false && !busy);
+  const compatibility = operatingCompatibility(payload);
+  const activeMode = compatibility.current_mode ?? verifiedActualMode(payload, manual);
+  const hiddenOperating = new Set(["self_use_mode", "passive_mode"]);
+  const passiveOnly = new Set(["gdes", "blo", "bup", "extended_passive_schedule"]);
+  let functions = (compatibility.functions || []).filter(item =>
+    !hiddenOperating.has(item.id) && item.status !== "applicable" &&
+    !(passiveOnly.has(item.id) && Number(activeMode) !== 3));
+  if (!(compatibility.functions || []).length) {
+    functions = [
+      ["power_factor_target", "Power factor target"],
+      ["active_output_limit", "Active output limit"],
+      ["active_input_limit", "Active input limit"],
+      ["feed_in_limit", "Feed-in limitation"],
+      ["unbalanced_support", "Unbalanced Support"],
+      ...(Number(activeMode) === 3
+        ? [["extended_passive_schedule", "Extended Passive scheduling"]] : []),
+    ].map(([id, label]) => ({id, label, status: functionOperatingStatus(payload, id)}));
+  }
+  sameText(e.commissioningCount,
+    `${functions.length} not in normal operation · verified ${modeLabel(activeMode)}`);
+  if (e.commissioningFunctions) {
+    e.commissioningFunctions.replaceChildren();
+    if (!functions.length) {
+      e.commissioningFunctions.append(el("p", {className: "control-note"}, "No uncommissioned functions for this device."));
+    }
+    for (const item of functions) {
+      const row = el("div", {className: "control-commissioning-row",
+        dataset: {function: item.id, status: item.status || "applicability_not_verified"}});
+      const label = el("span", {className: "control-commissioning-label"}, item.label || item.id);
+      const status = el("span", {className: "control-commission-status",
+        dataset: {status: item.status || "applicability_not_verified"}},
+        item.status_label || functionOperatingLabel(item.status));
+      if (Array.isArray(item.reasons) && item.reasons.length)
+        row.title = item.reasons.join(", ");
+      row.append(label, status);
+      e.commissioningFunctions.append(row);
+    }
+  }
+
+  // Explicit commissioning controls for non-normal remote-power functions.
+  const commissioningModes = REMOTE_MODE_FUNCTIONS.filter(([, functionId]) => {
+    const status = functionOperatingStatus(payload, functionId);
+    return status !== "applicable" && status !== "unsupported";
+  }).map(([mode]) => mode);
+  if (e.commissioningRemote) e.commissioningRemote.hidden = commissioningModes.length === 0;
+  if (commissioningModes.length) {
+    const requested = validRemoteMode(state.commissioningRemoteMode);
+    const mode = commissioningModes.includes(requested) ? requested : commissioningModes[0];
+    if (state.commissioningRemoteMode !== mode) state.commissioningRemoteMode = mode;
+    syncSelectOptions(e.commissioningRemoteMode,
+      commissioningModes.map(item => ({value: item, label: remoteModeTitle(item)})));
+    if (e.commissioningRemoteMode && document.activeElement !== e.commissioningRemoteMode)
+      e.commissioningRemoteMode.value = mode;
+    const functionId = REMOTE_MODE_FUNCTIONS.find(([item]) => item === mode)?.[1];
+    const status = functionOperatingStatus(payload, functionId);
+    const modeBlocked = ["applicability_not_verified", "not_applicable", "unsupported"].includes(status);
+    const spec = remoteModeSpec(payload, mode);
+    const targetValue = remoteEngineeringValue(payload, spec.key);
+    const draftValue = state.commissioningRemoteDraftValue !== null
+      ? state.commissioningRemoteDraftValue
+      : (document.activeElement === e.commissioningRemoteValue
+        ? Number(e.commissioningRemoteValue.value) : targetValue);
+    e.commissioningRemoteValue.min = String(spec.min);
+    e.commissioningRemoteValue.max = String(spec.max);
+    e.commissioningRemoteValue.step = String(spec.step);
+    e.commissioningRemoteValue.setAttribute("aria-label",
+      `${spec.title} in ${spec.unit}, ${spec.step} ${spec.unit} steps`);
+    if (state.commissioningRemoteDraftValue === null &&
+        document.activeElement !== e.commissioningRemoteValue) {
+      e.commissioningRemoteValue.value = targetValue === null ? "" :
+        String(Number(Number(targetValue).toFixed(spec.digits)));
+    }
+    sameText(e.commissioningRemoteUnit, spec.unit);
+    sameText(e.commissioningRemoteStatus,
+      `${spec.title} · ${functionOperatingLabel(status)}`);
+    e.commissioningRemoteStatus.dataset.status = status || "applicability_not_verified";
+    sameText(e.commissioningRemoteReadback,
+      `Proposed ${Number.isFinite(Number(draftValue))
+        ? `${Number(Number(draftValue).toFixed(spec.digits))} ${spec.unit}` : "—"}` +
+      ` · Verified ${formatRemoteTargetValue(spec, targetValue)}`);
+    const remoteState = remoteAuthorizationState(payload, session, auth, allowed, busy);
+    const reason = modeBlocked
+      ? (status === "applicability_not_verified"
+        ? `Not verified in ${modeLabel(verifiedActualMode(payload, manual))} mode.`
+        : status === "not_applicable"
+          ? `Not applicable in ${modeLabel(verifiedActualMode(payload, manual))} mode.`
+          : "Unsupported by this device or firmware.")
+      : remoteState.reason;
+    e.commissioningRemoteMode.disabled = Boolean(modeBlocked);
+    e.commissioningRemoteValue.disabled = Boolean(modeBlocked || remoteState.disabled);
+    e.commissioningRemoteApply.disabled = Boolean(modeBlocked || Boolean(reason) ||
+      remoteState.disabled);
+    e.commissioningRemoteApply.title = reason;
+    sameText(e.commissioningRemoteNote, reason);
+    e.commissioningRemoteNote.hidden = !reason;
+    e.commissioningRemoteApply.textContent = spec.applyLabel;
+  }
+}
+
 function renderSettings(payload, manual, session) {
   const e = state.elements;
   const auth = manual.authorization || {};
@@ -1929,20 +2207,34 @@ function renderSettings(payload, manual, session) {
   const liveMode = liveValues.energy_management_mode;
   const actualPhysicalMode = mode.actual_physical_mode;
   const displayedActualMode = actualPhysicalMode ?? liveMode;
-  const verifiedMode = mode.current_verified_mode;
+  const verifiedMode = verifiedActualMode(payload, manual);
   const modeDraft = state.modeDraft !== null ? state.modeDraft : verifiedMode;
-  e.modeSelect.value = String([0, 3].includes(Number(modeDraft)) ? Number(modeDraft) : 0);
+  const selectedMode = [0, 3].includes(Number(modeDraft)) ? Number(modeDraft) : 0;
+  e.modeSelect.value = String(selectedMode);
   e.modeSelect.disabled = !canControl;
   e.modeApply.disabled = !canControl;
-  sameText(e.modeActual, `Actual: ${displayedActualMode ?? "—"} · ${modeLabel(displayedActualMode)}`);
-  sameText(e.modeVerified, `Verified: ${verifiedMode ?? "—"} · ${modeLabel(verifiedMode)}`);
+  sameText(e.modeActual, verifiedMode === null
+    ? "Mode unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`);
+  e.modeActual.dataset.mode = verifiedMode === null ? "" : String(verifiedMode);
+  const pendingMode = state.modeDraft !== null &&
+    Number(state.modeDraft) !== Number(verifiedMode);
+  sameText(e.modeVerified, pendingMode
+    ? `Verified: ${modeLabel(verifiedMode)} (${verifiedMode}) · proposed ${modeLabel(state.modeDraft)} (${state.modeDraft}) pending apply`
+    : `Verified: ${verifiedMode === null ? "unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`}`);
+  e.modeVerified.dataset.pending = String(pendingMode);
+  if (e.modeNote) {
+    sameText(e.modeNote, "");
+    e.modeNote.hidden = true;
+  }
+  if (e.scheduleHint) {
+    sameText(e.scheduleHint, "");
+    e.scheduleHint.hidden = true;
+  }
 
-  const passiveActive = Number(verifiedActualMode(payload, manual)) === 3;
-  sameText(e.scheduleHint,
-    passiveActive ? "Passive mode active" : "Only in Passive mode");
+  const passiveActive = Number(verifiedMode) === 3 &&
+    functionOperatingStatus(payload, "gdes") === "applicable";
   e.scheduleBlock.dataset.applicable = String(passiveActive);
-  // Collapse the whole unavailable Passive scheduling group in Self-use so
-  // the adaptive grid does not reserve an empty column.
+  // Passive scheduling is hidden completely outside verified Passive mode.
   e.scheduleBlock.hidden = !passiveActive;
   if (e.scheduleBody) e.scheduleBody.hidden = !passiveActive;
   const displayValues = scheduleControlValues(payload, manual, session, {clamp: true});
@@ -1971,7 +2263,7 @@ function renderSettings(payload, manual, session) {
     row.row.dataset.verified = verifiedValue === null ? "" : String(verifiedValue);
   }
   const scheduleReason = !passiveActive
-    ? "Passive mode only — inactive in Self-use."
+    ? "Requires verified Passive mode."
     : scheduleApplyReason(payload, manual, session, rawValues);
   e.bupApply.disabled = Boolean(scheduleReason || !canControl);
   e.bupApply.title = scheduleReason;
@@ -2077,11 +2369,24 @@ function renderSettings(payload, manual, session) {
   const pfValue = remoteEngineeringValue(payload, "power_factor_setpoint_raw");
   const exportValue = remoteEngineeringValue(payload, "active_export_limit_raw");
   const importValue = remoteEngineeringValue(payload, "active_import_limit_raw");
-  const remoteMode = validRemoteMode(state.remoteDraftMode);
+  const normalRemoteModes = REMOTE_MODE_FUNCTIONS
+    .filter(([, functionId]) =>
+      functionOperatingStatus(payload, functionId) === "applicable")
+    .map(([mode]) => mode);
+  const normalRemoteAvailable = normalRemoteModes.length > 0;
+  if (e.remoteBlock) e.remoteBlock.hidden = !normalRemoteAvailable;
+  syncSelectOptions(e.remoteModeSelect,
+    normalRemoteModes.map(mode => ({value: mode, label: remoteModeTitle(mode)})));
+  if (normalRemoteModes.length &&
+      !normalRemoteModes.includes(validRemoteMode(state.remoteDraftMode))) {
+    state.remoteDraftMode = normalRemoteModes[0];
+  }
+  const remoteMode = normalRemoteModes.includes(validRemoteMode(state.remoteDraftMode))
+    ? validRemoteMode(state.remoteDraftMode)
+    : (normalRemoteModes[0] || validRemoteMode(state.remoteDraftMode));
   if (e.remoteModeSelect && document.activeElement !== e.remoteModeSelect) {
     e.remoteModeSelect.value = remoteMode;
   }
-  if (e.remoteModeSelect) e.remoteModeSelect.disabled = remoteDisabledCheck(payload, session, auth, allowed, canControl);
   const spec = remoteModeSpec(payload, remoteMode);
   const targetValue = remoteEngineeringValue(payload, spec.key);
   const qDraft = state.remoteDraftValue !== null ? state.remoteDraftValue
@@ -2108,15 +2413,19 @@ function renderSettings(payload, manual, session) {
   } else if (Number.isFinite(Number(qDraft))) {
     e.remoteSlider.value = String(Math.min(fineMax, Math.max(fineMin, Number(qDraft))));
   }
-  const remoteReason = !allowed ? (payload.control_forbidden_reason || "Control forbidden")
+  const remoteReason = !normalRemoteAvailable
+    ? "Not available in the current operating mode"
+    : !allowed ? (payload.control_forbidden_reason || "Control forbidden")
     : !(payload.control_capabilities?.write_path?.available ?? true)
       ? controlCapabilityNote(payload)
-    : !session ? "Start a session to apply"
-    : !remoteAuthReady ? "No remote-power authorization"
-    : !remoteComplete ? "Verified readback incomplete"
+    : !session ? "Session required"
+    : !remoteAuthReady ? "Authorization required"
+    : !remoteComplete ? "Readback incomplete"
     : busy ? "Command in progress"
     : "";
-  const remoteDisabled = remoteDisabledCheck(payload, session, auth, allowed, canControl);
+  const remoteDisabled = Boolean(remoteDisabledCheck(
+    payload, session, auth, allowed, canControl) || !normalRemoteAvailable);
+  if (e.remoteModeSelect) e.remoteModeSelect.disabled = remoteDisabled;
   e.remoteSlider.disabled = remoteDisabled;
   e.remoteValue.disabled = remoteDisabled;
   if (e.remoteMinus) e.remoteMinus.disabled = remoteDisabled;
@@ -2170,8 +2479,8 @@ function renderSettings(payload, manual, session) {
   const proposedRaw = Number.isFinite(Number(qDraft))
     ? Math.round(Number(qDraft) / spec.scale) : null;
   sameText(e.remoteNote, remoteReason);
-  e.remoteNote.title = remoteReason ? "" :
-    `Authorized ${spec.min}…${spec.max} ${spec.unit} · ${spec.step} ${spec.unit} steps · exact original 0x1105/5 block restored at finish`;
+  e.remoteNote.hidden = !remoteReason;
+  e.remoteNote.title = "";
   if (e.remoteTechnicalBody) {
     const exportRaw = remoteRawValue(payload, "active_export_limit_raw");
     const importRaw = remoteRawValue(payload, "active_import_limit_raw");
@@ -2193,12 +2502,21 @@ function renderSettings(payload, manual, session) {
     sameText(e.preparedInputs["control-import"], importValue === null ? "—" : String(importValue));
     sameText(e.preparedInputs["control-export"], exportValue === null ? "—" : String(exportValue));
   }
-  // Feed-in limitation 0x1023/2 — visible only when explicitly authorized.
+  // Feed-in limitation — explicit commissioning scope; mode applicability is
+  // enforced by the backend capability matrix and never assumed.
   const feedIn = payload.feed_in_limit_control || {};
   const feedScope = (payload.physical_command?.authorization?.allowed_commands || [])
     .some(scope => scope.kind === "feed_in_limit");
-  const feedInAvailable = Boolean(feedIn.available || feedScope);
+  const feedInStatus = functionOperatingStatus(payload, "feed_in_limit");
+  const feedInModeBlocked = ["applicability_not_verified", "not_applicable",
+    "unsupported"].includes(feedInStatus);
+  const feedInAvailable = Boolean(feedIn.available || feedScope) &&
+    feedInStatus !== "unsupported";
   if (e.feedInBlock) e.feedInBlock.hidden = !feedInAvailable;
+  if (e.feedInTag) {
+    sameText(e.feedInTag, functionOperatingLabel(feedInStatus));
+    e.feedInTag.dataset.status = feedInStatus;
+  }
   if (feedInAvailable) {
     const feedCurrent = session?.current_verified_values ||
       feedIn.current_verified || feedIn.actual || {};
@@ -2221,16 +2539,25 @@ function renderSettings(payload, manual, session) {
     e.feedInPower.min = String(Number(powerBounds[0]));
     e.feedInPower.max = String(Number(powerBounds[1]));
     e.feedInPower.step = "100";
-    const feedDisabled = Boolean(!canControl || !session || !feedInAvailable);
+    const feedDisabled = Boolean(!canControl || !session || !feedInAvailable ||
+      feedInModeBlocked);
     e.feedInMode.disabled = feedDisabled;
     e.feedInPower.disabled = feedDisabled;
     e.feedInApply.disabled = feedDisabled;
-    const reason = !session ? "Start an authorized session to apply feed-in limitation."
-      : !canControl ? "Feed-in limitation requires active session authorization."
-      : `0x1023/2 · authorized mode ${modeBounds[0]}..${modeBounds[1]}, power ` +
-        `${powerBounds[0]}..${powerBounds[1]} W in 100 W steps · original two-word block restored at finish`;
+    const reason = feedInStatus === "applicability_not_verified"
+      ? `Not verified in ${modeLabel(verifiedMode)} mode.`
+      : feedInStatus === "not_applicable"
+        ? `Not applicable in ${modeLabel(verifiedMode)} mode.`
+        : feedInStatus === "unsupported"
+          ? "Unsupported by this device or firmware."
+          : !session ? "Session required"
+            : !canControl ? "Authorization required"
+              : "";
     sameText(e.feedInNote, reason);
+    e.feedInNote.hidden = !reason;
+    e.feedInApply.title = reason;
   }
+  renderCommissioning(payload, manual, session);
 }
 
 function renderLiveValues(manual, payload = null) {
@@ -2446,9 +2773,14 @@ function renderAdvanced(payload, manual, session) {
       reviewLines.push("Review: not yet requested for this session.");
     }
     if (session.last_apply) {
-      reviewLines.push("", `Last apply: ${session.last_apply.status} · executed=${session.last_apply.executed} · physical_transmission=${session.last_apply.physical_transmission}`);
+      reviewLines.push("", `Last apply: ${session.last_apply.status} · error_category=${session.last_apply.error_category || "—"} · executed=${session.last_apply.executed} · physical_transmission=${session.last_apply.physical_transmission}`);
       reviewLines.push(`Message: ${session.last_apply.message || ""}`);
-      if (session.last_apply.blockers?.length) reviewLines.push(`Blockers: ${session.last_apply.blockers.map(item => item.code).join(", ")}`);
+      if (session.last_apply.readback_error_category)
+        reviewLines.push(`Readback error category: ${session.last_apply.readback_error_category}`);
+      if (session.last_apply.blockers?.length)
+        reviewLines.push(`Blockers: ${JSON.stringify(session.last_apply.blockers)}`);
+      if (session.last_apply.pre_write_readback)
+        reviewLines.push(`Pre-write readback: ${JSON.stringify(session.last_apply.pre_write_readback)}`);
       if (session.last_apply.readback) reviewLines.push(`Readback: ${JSON.stringify(session.last_apply.readback)}`);
     }
     if (session.last_restore) {
@@ -3295,9 +3627,7 @@ async function runPhysicalSequence(values, label) {
     const reviewed = await interactiveControlReview(deviceId);
     applyControlResult(reviewed);
     if (reviewed.review?.executable !== true) {
-      const reasons = (reviewed.review?.non_executable_reasons || []).filter(Boolean);
-      state.message = `${label} review not executable: ${reviewed.review?.status || "review only"}` +
-        (reasons.length ? ` — ${reasons.join(" ")}` : "");
+      state.message = `${label} not applied — prerequisites not met. No write sent.`;
       return;
     }
     const applied = await interactiveControlApply(deviceId);
@@ -3311,6 +3641,7 @@ async function runPhysicalSequence(values, label) {
                      "active_import_limit_raw"].some(key =>
         Object.prototype.hasOwnProperty.call(values, key))) {
         state.remoteDraftValue = null;
+        state.commissioningRemoteDraftValue = null;
       }
       if (values && ["feed_in_limitation_mode",
                      "feed_in_power_limit_w"].some(key =>
@@ -3326,9 +3657,7 @@ async function runPhysicalSequence(values, label) {
     } else if (applied.request_status === "success") {
       state.message = `${label} completed without physical transmission (${applied.status || "already original"}).`;
     } else {
-      const blockers = (applied.blockers || []).map(item => item.code).filter(Boolean);
-      state.message = `${label} not applied: ${applied.status || applied.error_category || "restricted"}` +
-        (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "");
+      state.message = conciseRefusal(label, applied);
     }
   } catch (error) {
     state.message = `${label} failed: ${error?.message || error}`;
@@ -3375,13 +3704,25 @@ function nudgeRemote(steps) {
   queueRender();
 }
 
-async function applyRemotePower() {
+async function applyRemoteTarget(modeValue, rawEngineeringValue) {
   const payload = currentPayload();
   if (!payload) return;
-  const e = state.elements;
-  const mode = validRemoteMode(state.remoteDraftMode);
-  const engineeringValue = Number(e.remoteValue.value);
+  const mode = validRemoteMode(modeValue);
+  const functionId = REMOTE_MODE_FUNCTIONS.find(([item]) => item === mode)?.[1];
+  const status = functionOperatingStatus(payload, functionId);
   const spec = remoteModeSpec(payload, mode);
+  if (["applicability_not_verified", "not_applicable", "unsupported"].includes(status)) {
+    state.message = `${spec.title} not applied — ` +
+      (status === "applicability_not_verified"
+        ? "not verified in the current operating mode"
+        : status === "not_applicable"
+          ? "not applicable in the current operating mode"
+          : "unsupported by this device or firmware") +
+      ". No write sent.";
+    render();
+    return;
+  }
+  const engineeringValue = Number(rawEngineeringValue);
   if (!Number.isFinite(engineeringValue) ||
       engineeringValue < spec.min - 1e-9 ||
       engineeringValue > spec.max + 1e-9) {
@@ -3398,7 +3739,7 @@ async function applyRemotePower() {
   }
   const values = buildRemoteProposal(payload, mode, engineeringValue);
   if (!values) {
-    state.message = "Verified 0x1105–0x1109 readbacks are incomplete; AC regulation proposal refused.";
+    state.message = `${spec.title} not applied — current setting could not be verified. No write sent.`;
     render();
     return;
   }
@@ -3407,10 +3748,33 @@ async function applyRemotePower() {
   await runPhysicalSequence(values, `${labels[mode]} ${engineeringValue} ${spec.unit}`);
 }
 
+async function applyRemotePower() {
+  const e = state.elements;
+  await applyRemoteTarget(state.remoteDraftMode, e.remoteValue.value);
+}
+
+async function applyCommissioningRemotePower() {
+  const e = state.elements;
+  await applyRemoteTarget(state.commissioningRemoteMode,
+    e.commissioningRemoteValue.value);
+}
+
 async function applyFeedInLimit() {
   const payload = currentPayload();
   if (!payload) return;
   const e = state.elements;
+  const status = functionOperatingStatus(payload, "feed_in_limit");
+  if (["applicability_not_verified", "not_applicable", "unsupported"].includes(status)) {
+    state.message = "Feed-in limit not applied — " +
+      (status === "applicability_not_verified"
+        ? "not verified in the current operating mode"
+        : status === "not_applicable"
+          ? "not applicable in the current operating mode"
+          : "unsupported by this device or firmware") +
+      ". No write sent.";
+    render();
+    return;
+  }
   const feedIn = payload.feed_in_limit_control || {};
   const bounds = feedIn.authorized_bounds || feedIn.bounds || {};
   const powerBounds = bounds.feed_in_power_limit_w || [0, 3276700];
@@ -3562,6 +3926,8 @@ async function restoreAndFinish() {
     state.remoteDraftMode = "reactive_q";
     state.remoteDraftValue = null;
     state.remoteInputsInitialized = false;
+    state.commissioningRemoteMode = "power_factor";
+    state.commissioningRemoteDraftValue = null;
     state.samples = [];
     state.lastSampleKey = null;
     state.eventSignature = null;
@@ -3735,8 +4101,14 @@ export async function loadControlTechnicalDiagnostics(deviceId, host) {
       lines.push(`Current verified values: ${JSON.stringify(session.current_verified_values)}`);
       lines.push(`Proposed values: ${JSON.stringify(session.proposed_values)}`);
       if (session.last_apply) {
-        lines.push("", `Last apply: ${session.last_apply.status} · executed=${session.last_apply.executed} · physical_transmission=${session.last_apply.physical_transmission}`);
+        lines.push("", `Last apply: ${session.last_apply.status} · error_category=${session.last_apply.error_category || "—"} · executed=${session.last_apply.executed} · physical_transmission=${session.last_apply.physical_transmission}`);
         lines.push(`Message: ${session.last_apply.message || ""}`);
+        if (session.last_apply.readback_error_category)
+          lines.push(`Readback error category: ${session.last_apply.readback_error_category}`);
+        if (session.last_apply.blockers?.length)
+          lines.push(`Blockers: ${JSON.stringify(session.last_apply.blockers)}`);
+        if (session.last_apply.pre_write_readback)
+          lines.push(`Pre-write readback: ${JSON.stringify(session.last_apply.pre_write_readback)}`);
         if (session.last_apply.readback) lines.push(`Readback: ${JSON.stringify(session.last_apply.readback)}`);
         if (session.last_apply.preflight) lines.push(`Preflight: ${JSON.stringify(session.last_apply.preflight)}`);
         if (session.last_apply.persisted_readback) lines.push(`Persisted readback: ${JSON.stringify(session.last_apply.persisted_readback)}`);

@@ -150,8 +150,8 @@ def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy
                 assert page.locator("#control-schedule-block").is_hidden()
                 mode_box = page.locator("#control-settings-card").bounding_box()
                 remote_box = page.locator("#control-remote-block").bounding_box()
-                assert abs(mode_box["y"] - remote_box["y"]) < 2
-                assert mode_box["width"] < remote_box["width"]
+                # Operating mode is the first control; AC regulation follows it.
+                assert mode_box["y"] < remote_box["y"]
                 assert remote_box["width"] > 400
 
                 _authorize_ui(page)
@@ -370,15 +370,28 @@ def test_integrated_control_panel_keeps_main_instrument_and_removes_duplicates(t
                                  "#control-remote-value", "#control-remote-apply",
                                  "#control-reactive-slider", "#control-bup-apply"):
                     assert page.locator(selector).count() == 1
-                # Reactive Q is commissioned; PF and active limits are prepared only.
+                # Operating mode is the first control and actual verified mode
+                # is prominent. Only mode-applicable commissioned controls are
+                # mixed into normal operation.
+                assert page.locator("#control-settings-card").is_visible()
+                assert page.locator("#control-mode-actual").inner_text().strip() == "Self-use (0)"
+                assert [item.get_attribute("value") for item in
+                        page.locator("#control-mode-select option").all()] == ["0", "3"]
                 assert "Reactive power target" in page.locator("#control-remote-block").inner_text()
+                assert [item.get_attribute("value") for item in
+                        page.locator("#control-remote-mode option").all()] == ["reactive_q"]
                 assert page.locator("#control-remote-apply").is_disabled()
+                # Uncommissioned functions are inside the explicit collapsed
+                # commissioning section, not mixed with normally available controls.
+                assert not page.locator("#control-commissioning").evaluate("e => e.open")
+                assert page.locator("#control-commissioning .control-prepared-row").count() == 3
+                page.locator("#control-commissioning > summary").click()
+                assert "Awaiting physical commissioning" in page.locator(
+                    "#control-commissioning-functions").inner_text()
                 assert page.locator("#control-pf-value").inner_text() == "1.00"
-                assert "prepared · not commissioned" in page.locator(
-                    "#control-remote-block").inner_text().lower()
-                # Self-use hides Passive scheduling unobtrusively; no yellow warning wall.
+                # Self-use hides Passive scheduling completely; no warning wall.
+                assert page.locator("#control-schedule-block").is_hidden()
                 assert page.locator("#control-schedule-body").is_hidden()
-                assert "Only in Passive mode" in page.locator("#control-schedule-hint").inner_text()
                 assert page.locator("#control-bup-mode-hint").inner_text() == ""
                 # Authorization stays in a compact dialog.
                 assert page.locator("#control-auth-modal").is_hidden()
@@ -561,11 +574,13 @@ def test_integrated_control_reactive_q_prepared_rows_and_restore(tmp_path):
                 _authorize_ui(page)
                 assert page.locator("#control-remote-apply").is_enabled()
                 assert "Q 0 %" in page.locator("#control-remote-verified").inner_text()
-                # PF/input/output remain visibly prepared but cannot be changed.
+                # PF/input/output remain accessible in the commissioning
+                # section as awaiting physical commissioning.
+                page.locator("#control-commissioning > summary").click()
+                assert page.locator("#control-commissioning .control-prepared-row").count() == 3
                 assert page.locator("#control-pf-value").inner_text() == "1.00"
                 assert page.locator("#control-import-value").inner_text() == "100"
                 assert page.locator("#control-export-value").inner_text() == "100"
-                assert page.locator("#control-remote-block .control-prepared-row").count() == 3
                 page.locator("#control-remote-value").fill("-10")
                 page.locator("#control-remote-value").dispatch_event("input")
                 page.locator("#control-remote-apply").click()
@@ -1258,29 +1273,31 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
                 page.wait_for_function("""() => document.getElementById(
                     'control-status-badge')?.textContent?.trim() === 'Session active'""",
                     timeout=20000)
-                # Power factor mode selected explicitly and applied.
-                page.locator("#control-remote-mode").select_option("power_factor")
-                page.wait_for_function("""() => /Verified PF target/.test(
-                    document.getElementById('control-remote-verified')?.textContent || '')""",
+                # Uncommissioned AC functions are reachable from the
+                # explicit commissioning section; Q remains the normal control.
+                page.locator("#control-commissioning > summary").click()
+                page.locator("#control-commissioning-remote-mode").select_option("power_factor")
+                page.wait_for_function(r"""() => /Verified PF 1\.00 p\.u\./.test(
+                    document.getElementById('control-commissioning-remote-readback')?.textContent || '')""",
                     timeout=5000)
-                page.locator("#control-remote-value").fill("0.95")
-                page.locator("#control-remote-value").dispatch_event("input")
-                page.locator("#control-remote-apply").click()
+                page.locator("#control-commissioning-remote-value").fill("0.95")
+                page.locator("#control-commissioning-remote-value").dispatch_event("input")
+                page.locator("#control-commissioning-remote-apply").click()
                 page.wait_for_function("""() => /Power factor 0.95 p.u. applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
                 assert service["fake_client"].writes[-1] == (
                     0x1105, [6, 1000, 1000, 0, 95])
                 assert "PF 0.95 p.u." in page.locator(
-                    "#control-remote-verified").inner_text()
+                    "#control-commissioning-remote-readback").inner_text()
 
                 # Active output limit preserves reactive/PF mode flags.
                 _refresh_control_evidence_timestamps(service["production"],
                                                      service["home"].id)
-                page.locator("#control-remote-mode").select_option("export_limit")
-                page.locator("#control-remote-value").fill("50")
-                page.locator("#control-remote-value").dispatch_event("input")
-                page.locator("#control-remote-apply").click()
+                page.locator("#control-commissioning-remote-mode").select_option("export_limit")
+                page.locator("#control-commissioning-remote-value").fill("50")
+                page.locator("#control-commissioning-remote-value").dispatch_event("input")
+                page.locator("#control-commissioning-remote-apply").click()
                 page.wait_for_function("""() => /Active output limit 50 % applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -1290,10 +1307,10 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
                 # Active input limit.
                 _refresh_control_evidence_timestamps(service["production"],
                                                      service["home"].id)
-                page.locator("#control-remote-mode").select_option("import_limit")
-                page.locator("#control-remote-value").fill("75")
-                page.locator("#control-remote-value").dispatch_event("input")
-                page.locator("#control-remote-apply").click()
+                page.locator("#control-commissioning-remote-mode").select_option("import_limit")
+                page.locator("#control-commissioning-remote-value").fill("75")
+                page.locator("#control-commissioning-remote-value").dispatch_event("input")
+                page.locator("#control-commissioning-remote-apply").click()
                 page.wait_for_function("""() => /Active import limit 75 % applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -1450,5 +1467,255 @@ def test_authorization_extended_option_unavailable_and_legacy_backend_compatibil
                 legacy_page.close()
                 legacy_context.close()
                 legacy_browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_operating_mode_dependent_controls_and_restoration_availability(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                # Operating mode is the first control card and shows the
+                # actual verified mode prominently; only offered modes appear.
+                card_ids = page.locator("#control-body .control-card").evaluate_all(
+                    "els => els.map(e => e.id).filter(Boolean)")
+                assert card_ids[0] == "control-settings-card", card_ids
+                assert page.locator("#control-mode-actual").inner_text().strip() == "Self-use (0)"
+                assert [item.get_attribute("value") for item in
+                        page.locator("#control-mode-select option").all()] == ["0", "3"]
+                assert page.locator("#control-schedule-block").is_hidden()
+                assert page.locator("#control-remote-block").is_visible()
+                assert [item.get_attribute("value") for item in
+                        page.locator("#control-remote-mode option").all()] == ["reactive_q"]
+                assert not page.locator("#control-commissioning").evaluate("e => e.open")
+                assert page.locator("#control-commissioning-functions .control-commissioning-row"
+                                    ).count() == 5
+                page.locator("#control-commissioning > summary").click()
+                assert "Awaiting physical commissioning" in page.locator(
+                    "#control-commissioning-functions").inner_text()
+
+                _authorize_ui(page)
+                # Proposed mode does not activate Passive controls before a
+                # verified apply/readback; restoration stays available.
+                page.locator("#control-mode-select").select_option("3")
+                page.wait_for_timeout(250)
+                assert page.locator("#control-mode-actual").inner_text().strip() == "Self-use (0)"
+                assert "proposed Passive (3)" in page.locator(
+                    "#control-mode-verified").inner_text()
+                assert page.locator("#control-schedule-block").is_hidden()
+                assert page.locator("#control-remote-block").is_visible()
+                assert service["fake_client"].writes == []
+                page.locator("#control-mode-apply").click()
+                page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                assert page.locator("#control-mode-actual").inner_text().strip() == "Passive (3)"
+                assert page.locator("#control-schedule-block").is_visible()
+                assert page.locator("#control-schedule-body").is_visible()
+                assert page.locator("#control-remote-block").is_hidden()
+                assert page.locator("#control-restore-finish").is_visible()
+                assert page.locator("#control-restore-finish").is_enabled()
+                assert "Applicability not yet verified" in page.locator(
+                    "#control-commissioning-functions").inner_text()
+                assert page.locator("#control-commissioning-remote-mode").is_disabled()
+                assert "Not verified in Passive mode" in page.locator(
+                    "#control-commissioning-remote-note").inner_text()
+                # Changing the proposed mode again never disables restoration.
+                page.locator("#control-mode-select").select_option("0")
+                page.wait_for_timeout(200)
+                assert page.locator("#control-mode-actual").inner_text().strip() == "Passive (3)"
+                assert page.locator("#control-schedule-block").is_visible()
+                assert page.locator("#control-restore-finish").is_visible()
+                assert page.locator("#control-restore-finish").is_enabled()
+                assert service["fake_client"].writes == [(0x1110, [3])]
+                # Restoration remains available and returns to the captured original.
+                _refresh_control_evidence_timestamps(service["production"],
+                                                     service["home"].id)
+                page.locator("#control-restore-finish").click()
+                page.wait_for_function("""() => /restored and verified/.test(
+                    document.getElementById('control-message')?.textContent || '') &&
+                    /session finished/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert service["fake_client"].writes == [
+                    (0x1110, [3]), (0x1110, [0])]
+                assert page.locator("#control-mode-actual").inner_text().strip() == "Self-use (0)"
+                assert page.locator("#control-schedule-block").is_hidden()
+                assert page.locator("#control-remote-block").is_visible()
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_refusal_feedback_is_concise_and_diagnostics_keep_technical_evidence(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    fake_client = service["fake_client"]
+    original_readback = fake_client.readback
+
+    def missing_feed_in_gateway_rule(*args, **kwargs):
+        if kwargs.get("register_address") == 0x1023:
+            from ari_sofar.command.unbalanced_support import (
+                PhysicalCommandTransportError,
+            )
+            raise PhysicalCommandTransportError(
+                "Command register/width is outside the exact allowlist",
+                category="register_not_allowed",
+                physical_transmission=False, outcome_unknown=False)
+        return original_readback(*args, **kwargs)
+
+    fake_client.readback = missing_feed_in_gateway_rule
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.locator("#control-commissioning > summary").click()
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                if page.locator("#control-auth-feed-in").is_visible():
+                    page.locator("#control-auth-feed-in").select_option("true")
+                page.locator("#control-authorize-ack").check()
+                page.locator("#control-authorize-start").click()
+                page.wait_for_function("""() => document.getElementById(
+                    'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                    timeout=20000)
+                page.locator("#control-feed-in-block").wait_for(
+                    state="visible", timeout=5000)
+                page.locator("#control-feed-in-mode").select_option("1")
+                page.locator("#control-feed-in-power").fill("0")
+                page.locator("#control-feed-in-apply").click()
+                page.wait_for_function("""() => (
+                    document.getElementById('control-message')?.textContent || ''
+                    ).includes('Feed-in limit not applied — current setting could not be verified. No write sent.')""",
+                    timeout=15000)
+                message = page.locator("#control-message").inner_text()
+                assert "REFUSED_" not in message and "{" not in message
+                assert fake_client.writes == []
+                warning = page.locator("#control-warning-banner").inner_text()
+                assert "REFUSED_" not in warning and "register_not_allowed" not in warning
+                page.locator('button[data-open="diagnostics"]').click()
+                page.locator('[data-drawer="diagnostics"]').wait_for(
+                    state="visible", timeout=10000)
+                page.locator("#control-technical-diagnostics summary").wait_for(
+                    state="visible", timeout=10000)
+                page.locator("#control-technical-diagnostics summary").click()
+                page.wait_for_function("""() => /REFUSED_PREWRITE_READBACK_FAILED/.test(
+                    document.querySelector('#control-technical-diagnostics pre')?.textContent || '')""",
+                    timeout=10000)
+                diagnostic_text = page.locator(
+                    "#control-technical-diagnostics pre").inner_text()
+                assert "REFUSED_PREWRITE_READBACK_FAILED" in diagnostic_text
+                assert "Readback error category: register_not_allowed" in diagnostic_text
+                assert "prewrite_readback_failed" in diagnostic_text
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_operating_mode_controls_have_no_overlap_at_1024_and_1920(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                _authorize_ui(page)
+                page.locator("#control-commissioning > summary").click()
+                page.locator("#control-mode-select").select_option("3")
+                page.locator("#control-mode-apply").click()
+                page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                for width, height in ((1024, 1024), (1920, 1080)):
+                    page.set_viewport_size({"width": width, "height": height})
+                    page.wait_for_timeout(250)
+                    metrics = page.evaluate("""() => {
+                      const panel = document.querySelector('#inverter-control-panel');
+                      const panelRect = panel.getBoundingClientRect();
+                      const visible = [...panel.querySelectorAll('*')].filter(el => {
+                        const r = el.getBoundingClientRect();
+                        const st = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0 && st.visibility !== 'hidden'
+                          && st.display !== 'none' && !el.closest('details:not([open])')
+                          && !el.classList.contains('sr-only');
+                      });
+                      const overflow = visible.filter(el => {
+                        const r = el.getBoundingClientRect();
+                        return r.left < panelRect.left - 1 || r.right > panelRect.right + 1;
+                      }).map(el => el.id || el.className || el.tagName);
+                      const textLeaves = visible.filter(el =>
+                        el.children.length === 0 &&
+                        (el.textContent || '').trim() &&
+                        (el.textContent || '').trim().length > 1);
+                      const tiny = textLeaves.filter(el =>
+                        parseFloat(getComputedStyle(el).fontSize) < 7).map(el =>
+                          `${el.id || el.className}:${getComputedStyle(el).fontSize}`);
+                      const overlaps = [];
+                      for (let i = 0; i < textLeaves.length; i++) {
+                        const a = textLeaves[i].getBoundingClientRect();
+                        for (let j = i + 1; j < textLeaves.length; j++) {
+                          const b = textLeaves[j].getBoundingClientRect();
+                          const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                          const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                          if (ox > 2 && oy > 2 && !textLeaves[i].contains(textLeaves[j])
+                              && !textLeaves[j].contains(textLeaves[i])) {
+                            overlaps.push([
+                              textLeaves[i].id || textLeaves[i].className,
+                              textLeaves[j].id || textLeaves[j].className,
+                              Math.round(ox), Math.round(oy)]);
+                          }
+                        }
+                      }
+                      return {
+                        panelOverflowX: panel.scrollWidth > panel.clientWidth + 1,
+                        pageOverflowX: document.documentElement.scrollWidth >
+                          document.documentElement.clientWidth + 1,
+                        overflow: overflow.slice(0, 12),
+                        tiny: tiny.slice(0, 12),
+                        overlaps: overlaps.slice(0, 12),
+                      };
+                    }""")
+                    assert not metrics["panelOverflowX"], (width, metrics)
+                    assert not metrics["pageOverflowX"], (width, metrics)
+                    assert not metrics["overflow"], (width, metrics)
+                    assert not metrics["tiny"], (width, metrics)
+                    assert not metrics["overlaps"], (width, metrics)
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
     finally:
         service["stop"]()

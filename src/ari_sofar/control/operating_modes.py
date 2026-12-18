@@ -1,0 +1,298 @@
+"""Operating-mode compatibility matrix for reviewed inverter control functions.
+
+The matrix is evidence-based and fail-closed.  It distinguishes functions that
+are applicable in a verified operating mode from functions that are not
+applicable, whose applicability is not yet verified, that still await physical
+commissioning, or that are unsupported by the configured device/firmware.
+
+The matrix never grants write authority.  It is attached to the existing
+per-device capability resolution and is also used by command preflight checks
+so hiding a frontend control can never substitute for backend enforcement.
+"""
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+APPLICABLE = "applicable"
+NOT_APPLICABLE = "not_applicable"
+APPLICABILITY_NOT_VERIFIED = "applicability_not_verified"
+AWAITING_PHYSICAL_COMMISSIONING = "awaiting_physical_commissioning"
+UNSUPPORTED = "unsupported"
+
+STATUS_LABELS = {
+    APPLICABLE: "Applicable in current mode",
+    NOT_APPLICABLE: "Not applicable in current mode",
+    APPLICABILITY_NOT_VERIFIED: "Applicability not yet verified",
+    AWAITING_PHYSICAL_COMMISSIONING: "Awaiting physical commissioning",
+    UNSUPPORTED: "Unsupported by device or firmware",
+}
+
+# Mode values are the documented 0x1110 enum values.  Only modes 0 and 3 are
+# offered/physically commissioned for these installations.  Modes 1/2/4 remain
+# in the matrix so an unexpectedly observed mode fails closed explicitly.
+OPERATING_MODES = (
+    {
+        "value": 0,
+        "key": "self_use",
+        "label": "Self-use",
+        "offered": True,
+        "commissioned": True,
+        "status": APPLICABLE,
+        "documentation": (
+            "HYD manual V13.2 section 7.3.1; 0x1110=0 read-verified on ARI and "
+            "Labor; ARI mode 0<->3 transitions readback-verified."),
+    },
+    {
+        "value": 3,
+        "key": "passive",
+        "label": "Passive",
+        "offered": True,
+        "commissioned": True,
+        "status": APPLICABLE,
+        "documentation": (
+            "HYD manual V13.2 section 7.3.3 and Modbus protocol: externally "
+            "controlled via Gdes/Blo/Bup; ARI mode 3 transitions and six-word "
+            "schedule writes readback-verified."),
+    },
+    {
+        "value": 1,
+        "key": "time_of_use",
+        "label": "Time-of-use",
+        "offered": False,
+        "commissioned": False,
+        "status": APPLICABILITY_NOT_VERIFIED,
+        "documentation": (
+            "Manual documents the mode, but its rule/selector blocks are not "
+            "read or commissioned and no reviewed command scope exists."),
+    },
+    {
+        "value": 2,
+        "key": "timed",
+        "label": "Timed charge/discharge",
+        "offered": False,
+        "commissioned": False,
+        "status": APPLICABILITY_NOT_VERIFIED,
+        "documentation": (
+            "Manual documents the mode, but timed rule registers are unread and "
+            "no reviewed command scope exists."),
+    },
+    {
+        "value": 4,
+        "key": "peak_shaving",
+        "label": "Peak Shaving",
+        "offered": False,
+        "commissioned": False,
+        "status": APPLICABILITY_NOT_VERIFIED,
+        "documentation": (
+            "Manual documents the mode, but Peak Shaving parameters/transition "
+            "semantics are not persisted or physically verified; no reviewed "
+            "command scope is offered."),
+    },
+)
+
+MODE_BY_VALUE = {item["value"]: item for item in OPERATING_MODES}
+
+# Per-function applicability for each documented operating mode.  Values at
+# this layer are applicablity evidence only; commissioning/unsupported status
+# is composed from the existing device/firmware capability result.
+FUNCTION_MODE_APPLICABILITY: dict[str, dict[int, str]] = {
+    "self_use_mode": {
+        0: APPLICABLE, 3: APPLICABLE,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "passive_mode": {
+        0: APPLICABLE, 3: APPLICABLE,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    # Gdes/Blo/Bup are the manufacturer's Passive-mode external-control fields.
+    "gdes": {
+        0: NOT_APPLICABLE, 3: APPLICABLE,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "blo": {
+        0: NOT_APPLICABLE, 3: APPLICABLE,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "bup": {
+        0: NOT_APPLICABLE, 3: APPLICABLE,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "extended_passive_schedule": {
+        0: NOT_APPLICABLE, 3: APPLICABLE,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    # Manufacturer describes 0x1105..0x110B as an independent real-time Power
+    # Scheduling block gated by 0x1105 flags without stating a Passive-mode
+    # requirement.  Existing ARI commissioning evidence is Self-use/on-grid
+    # only; Passive interaction/precedence remains unverified.
+    "reactive_power_target": {
+        0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "power_factor_target": {
+        0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "active_output_limit": {
+        0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "active_input_limit": {
+        0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "unbalanced_support": {
+        0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    # Manual V13.2 describes feed-in limitation for grid-connected/Self-use
+    # export restriction, but Passive-mode interaction/precedence is not
+    # documented or commissioned; do not assume it works in every mode.
+    "feed_in_limit": {
+        0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+}
+
+COMMAND_MODE_APPLICABILITY: dict[str, dict[int, str]] = {
+    "operating_mode": {
+        0: APPLICABLE, 3: APPLICABLE,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "passive_schedule": {
+        0: NOT_APPLICABLE, 3: APPLICABLE,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "passive_schedule_extended": {
+        0: NOT_APPLICABLE, 3: APPLICABLE,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "remote_power_block": {
+        0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "unbalanced_support": {
+        0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "feed_in_limit": {
+        0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: APPLICABILITY_NOT_VERIFIED,
+    },
+}
+
+EVIDENCE_NOTES = (
+    "HYD manual V13.2 sections 7.3.1-7.3.8 and 5.11/7.4.3; V1.22/V1.41/V1.43 "
+    "Modbus sheets and 2021 PDF.",
+    "ARI V120005/01.36 commissioning evidence: Self-use<->Passive transitions, "
+    "reactive Q in Self-use/on-grid and six-word Passive Gdes/Blo/Bup writes "
+    "readback-verified.",
+    "No commissioning evidence establishes AC regulation, feed-in limitation or "
+    "Unbalanced Support behavior in Passive or other operating modes; those "
+    "cells remain applicability_not_verified and fail closed.",
+    "PF/active limits, Unbalanced Support (once rejected 0x04), extended Passive "
+    "scheduling and feed-in limitation remain awaiting physical commissioning.",
+)
+
+
+def mode_label(value: int | None) -> str:
+    if value is None:
+        return "Unverified"
+    item = MODE_BY_VALUE.get(int(value))
+    return item["label"] if item else f"Unknown ({value})"
+
+
+def normalize_mode(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number in MODE_BY_VALUE else None
+
+
+def mode_cell(matrix: Mapping[str, Mapping[int, str]], key: str,
+              mode: int | None) -> str:
+    if mode is None:
+        return APPLICABILITY_NOT_VERIFIED
+    return matrix.get(key, {}).get(int(mode), APPLICABILITY_NOT_VERIFIED)
+
+
+def function_mode_applicability(function_id: str, mode: Any) -> str:
+    return mode_cell(FUNCTION_MODE_APPLICABILITY, function_id,
+                     normalize_mode(mode))
+
+
+def command_mode_applicability(command_id: str, mode: Any) -> str:
+    return mode_cell(COMMAND_MODE_APPLICABILITY, command_id,
+                     normalize_mode(mode))
+
+
+def resolve_operating_mode_status(
+        applicability: str, command: Mapping[str, Any],
+        commissioned: bool) -> tuple[str, list[str]]:
+    """Compose mode applicability with implementation/commissioning evidence."""
+    reasons: list[str] = []
+    if (not command.get("implemented") or
+            not command.get("firmware_registered") or
+            command.get("status") == "unsupported"):
+        reasons.extend(command.get("reasons") or ["unsupported"])
+        return UNSUPPORTED, list(dict.fromkeys(reasons))
+    if applicability == NOT_APPLICABLE:
+        return NOT_APPLICABLE, ["not_applicable_in_current_operating_mode"]
+    if applicability == APPLICABILITY_NOT_VERIFIED:
+        return APPLICABILITY_NOT_VERIFIED, [
+            "operating_mode_applicability_not_verified"]
+    if applicability == UNSUPPORTED:
+        reasons.extend(command.get("reasons") or [])
+        return UNSUPPORTED, list(dict.fromkeys(reasons))
+    command_reasons = list(command.get("reasons") or [])
+    if not commissioned or command.get("status") != "physically_commissioned":
+        reasons.extend(command_reasons)
+        if not reasons:
+            reasons.append("physical_commissioning_required")
+        if any(reason in reasons for reason in (
+                "device_not_physically_commissioned",
+                "firmware_write_compatibility_unverified",
+                "extended_passive_semantics_or_gateway_rule_unverified",
+                "function_not_physically_commissioned")):
+            return AWAITING_PHYSICAL_COMMISSIONING, list(dict.fromkeys(reasons))
+        if command.get("status") in ("unsupported", "unavailable"):
+            return UNSUPPORTED, list(dict.fromkeys(reasons))
+        return AWAITING_PHYSICAL_COMMISSIONING, list(dict.fromkeys(reasons))
+    return APPLICABLE, []
+
+
+def mode_public_map(matrix: Mapping[int, str]) -> dict[str, str]:
+    return {str(value): matrix.get(value, APPLICABILITY_NOT_VERIFIED)
+            for value in sorted(MODE_BY_VALUE)}
+
+
+__all__ = [
+    "APPLICABLE", "NOT_APPLICABLE", "APPLICABILITY_NOT_VERIFIED",
+    "AWAITING_PHYSICAL_COMMISSIONING", "UNSUPPORTED", "STATUS_LABELS",
+    "OPERATING_MODES", "MODE_BY_VALUE", "FUNCTION_MODE_APPLICABILITY",
+    "COMMAND_MODE_APPLICABILITY", "EVIDENCE_NOTES", "mode_label",
+    "normalize_mode", "function_mode_applicability",
+    "command_mode_applicability", "resolve_operating_mode_status",
+    "mode_public_map",
+]

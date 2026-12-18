@@ -1080,3 +1080,62 @@ implemented/ready for supervised commissioning; `0x1038` was rejected once
 with exception `0x04`); extended ten-word scheduling and feed-in limitation
 are implemented but gated/not commissioned. Technical register details remain
 in expandable Diagnostics.
+
+
+## 23. Operating-mode-dependent controls and refusal clarity (2026-12-18)
+
+The Inverter Control panel now resolves control availability from the selected
+device/firmware capability profile, the current **verified** operating mode and
+the existing authorized control scope. Capabilities expose an
+`operating_mode_compatibility` matrix (`operating_mode_compatibility_v1`) with
+all documented modes (`0` Self-use, `1` Time-of-use, `2` Timed, `3` Passive,
+`4` Peak Shaving) and every reviewed control function. Each cell/function
+distinguishes `applicable`, `not_applicable`, `applicability_not_verified`,
+`awaiting_physical_commissioning` and `unsupported`.
+
+* **Evidence-based mode matrix.** Self-use and Passive are offered and
+  physically commissioned. Time-of-use, Timed and Peak Shaving remain off the
+  ordinary mode selector (parameters/transition semantics unverified).
+  Gdes/Blo/Bup are Passive-only; AC regulation (`0x1105/5`) is commissioned/
+  applicable in verified Self-use only, with Passive interaction/precedence
+  left `applicability_not_verified`. Feed-in limitation is documented for
+  Self-use export restriction but its Passive behavior is not assumed
+  (`applicability_not_verified`). PF/active limits, feed-in limitation,
+  extended Passive scheduling and Unbalanced Support remain awaiting physical
+  commissioning (Unbalanced Support was rejected once with exception `0x04`).
+  Backend preflight enforces the matrix, including refusal of feed-in and
+  Unbalanced Support apply in Passive/unverified modes; restoration remains
+  available independently of mode changes.
+* **Logical panel workflow.** Operating mode is the first control card and the
+  actual verified mode is shown prominently. A changed proposed mode is shown
+  as pending and does not activate controls until the physical mode write and
+  readback verification complete. Passive scheduling is hidden completely in
+  Self-use and shown in verified Passive. Normal operation shows only
+  applicable/commissioned functions; uncommissioned or mode-limited functions
+  are in an explicit collapsed **Commissioning** section with per-function
+  status and accessible supervised commissioning controls (PF/output/input,
+  opt-in feed-in limitation, opt-in extended Passive scheduling, plus
+  read-only status for unsupported/rejected functions). Raw register
+  addresses, repeated commissioning tags, long bounds prose and disabled
+  unavailable mode options were removed from the main panel; technical details
+  remain in expandable Technical details and Diagnostics.
+* **Concise refusal feedback with exact Diagnostics evidence.** Pre-write/
+  precondition/mode/authorization refusals in the main panel are short,
+  human-readable messages ending in “No write sent.” The exact status code,
+  category, blocker objects, `readback_error_category`, pre-write readback and
+  timing remain in the live session Diagnostics and newly recorded audit event
+  fields. No pre-write verification or protection was bypassed.
+* **Observed `REFUSED_PREWRITE_READBACK_FAILED` investigation.** The two
+  observed feed-in-limit attempts (one in verified Self-use, one after a
+  readback-verified Passive transition) both refused with
+  `readback_error_category=register_not_allowed` during the mandatory fresh
+  command pre-write readback. The deployed gateway status advertised exact
+  command rules for `0x1038/1`, `0x1110/1`, `0x1105/5` and `0x1187/6` but no
+  `0x1023/2` rule, so the gateway rejected the command-readback request before
+  any serial FC03 transaction. This was missing deployed gateway command
+  capability/config for the uncommissioned feed-in scope, not an operating-mode
+  restriction, not a failed FC03 acquisition and not evidence that the
+  firmware lacks the function. The refusal remains fail-closed and the mode
+  matrix keeps feed-in limitation uncommissioned (and Passive applicability
+  unverified) until supervised gateway/readback commissioning is explicitly
+  completed.

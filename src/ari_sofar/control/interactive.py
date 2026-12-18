@@ -3103,11 +3103,13 @@ class InteractiveControlManager:
             }
         return None
 
-    def _capabilities_for(self, device, evidence=None):
+    def _capabilities_for(self, device, evidence=None, *,
+                          current_operating_mode=None):
         extended = self._extended_schedule_authorization_capability(device)
         capabilities = resolve_control_capabilities(
             device, evidence,
-            extended_available=bool(extended.get("available")))
+            extended_available=bool(extended.get("available")),
+            current_operating_mode=current_operating_mode)
         capabilities["extended_passive_schedule"] = extended
         return capabilities
 
@@ -3160,7 +3162,6 @@ class InteractiveControlManager:
         device = self._device(device_id)
         forbidden = self._forbidden(device)
         evidence, ari_evidence, labor_evidence = self._evidence_pair(device)
-        capabilities = self._capabilities_for(device, evidence)
         device_protocol = _device_protocol_version(device)
         device_firmware = _device_firmware(device)
         records = _actual_records(evidence)
@@ -3234,6 +3235,15 @@ class InteractiveControlManager:
                     physical_auth_error,
                     actual_physical_mode=_actual_int(
                         records.get("energy_storage_mode")))
+        verified_mode_for_capabilities = _actual_int(
+            records.get("energy_storage_mode"))
+        if isinstance(session, Mapping):
+            session_mode = (session.get("current_verified") or {}).get(
+                "energy_storage_mode")
+            if isinstance(session_mode, int) and not isinstance(session_mode, bool):
+                verified_mode_for_capabilities = session_mode
+        capabilities = self._capabilities_for(
+            device, evidence, current_operating_mode=verified_mode_for_capabilities)
         parameters = [
             _public_parameter(self.runtime, spec, records.get(spec["key"]),
                               proposed_values.get(spec["key"]),
@@ -6718,11 +6728,18 @@ class InteractiveControlManager:
             }
             if extra:
                 result.update(extra)
+            refusal_extra = dict(extra or {})
             self._physical_audit_event(session, "physical_command_refused", {
                 "action": action, "status": status,
                 "error_category": category,
+                "error_message": message,
                 "blocker_codes": [item.get("code") for item in blockers
                                   if isinstance(item, Mapping)],
+                "blockers": [dict(item) for item in blockers
+                             if isinstance(item, Mapping)],
+                "readback_error_category": refusal_extra.get(
+                    "readback_error_category"),
+                "pre_write_readback": refusal_extra.get("pre_write_readback"),
                 "command": plan,
                 "authorization_id": (authorization.authorization_id
                                      if authorization else None),
@@ -7896,9 +7913,14 @@ class InteractiveControlManager:
                     "review_id": review.get("review_id"),
                     "status": outcome.get("status"),
                     "error_category": outcome.get("error_category"),
+                    "error_message": outcome.get("message"),
                     "executed": bool(outcome.get("executed")),
                     "blocker_codes": [item.get("code") for item in outcome.get("blockers") or []
                                       if isinstance(item, Mapping)],
+                    "blockers": [dict(item) for item in outcome.get("blockers") or []
+                                 if isinstance(item, Mapping)],
+                    "readback_error_category": outcome.get("readback_error_category"),
+                    "pre_write_readback": outcome.get("pre_write_readback"),
                     "changed_categories": review.get("changed_categories") or [],
                     "changes": review.get("changes"),
                     "commands": [
@@ -7949,9 +7971,12 @@ class InteractiveControlManager:
                 "review_id": review.get("review_id"),
                 "status": outcome["status"],
                 "error_category": outcome["error_category"],
+                "error_message": outcome.get("message"),
                 "executed": False,
                 "physical_transmission": False,
                 "blocker_codes": applicable_codes,
+                "blockers": [dict(item) for item in applicable_blockers
+                             if isinstance(item, Mapping)],
                 "changed_categories": review.get("changed_categories") or [],
                 "command_readiness": command_readiness,
                 "changes": review.get("changes"),

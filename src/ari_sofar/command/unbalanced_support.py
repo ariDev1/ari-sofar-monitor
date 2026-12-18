@@ -32,6 +32,9 @@ from typing import Any, Mapping
 import uuid
 
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
+from ari_sofar.control.operating_modes import (
+    APPLICABLE, function_mode_applicability,
+)
 from ari_sofar.control.registers import parse_mask_evidence
 from ari_sofar.ems.models import finite_number, iso_now, parse_timestamp
 from ari_sofar.ems.simulator import (
@@ -1715,9 +1718,17 @@ def evaluate_unbalanced_support_preflight(
               f"Inverter operating state {state_value!r} is not documented on-grid code 2")
     mode = frame.measurements.get("energy_management_mode")
     mode_value = mode.value if mode and mode.usable else None
+    mode_applicability = function_mode_applicability(
+        "unbalanced_support", mode_value)
     if mode_value not in (0, 3):
         block("operating_mode_outside_command_scope",
               f"Energy storage mode {mode_value!r} is outside documented self-use/Passive scope")
+    elif action == "apply" and mode_applicability != APPLICABLE:
+        block("operating_mode_applicability_not_verified",
+              f"Unbalanced Support applicability in verified operating mode "
+              f"{mode_value!r} is not verified; no write permitted without "
+              "mode-specific commissioning evidence.",
+              observed_mode=mode_value, mode_applicability=mode_applicability)
 
     faults = frame.measurements.get("fault_indicators")
     fault_value = (faults.value if faults and
@@ -3280,9 +3291,17 @@ def evaluate_feed_in_limit_preflight(
               f"Inverter operating state {state_value!r} is not documented on-grid code 2")
     mode_measurement = frame.measurements.get("energy_management_mode")
     mode_value = mode_measurement.value if mode_measurement and mode_measurement.usable else None
+    mode_applicability = function_mode_applicability(
+        "feed_in_limit", mode_value)
     if mode_value not in (0, 3):
         block("operating_mode_outside_command_scope",
               f"Energy storage mode {mode_value!r} is outside Self-use/Passive scope")
+    elif action == "apply" and mode_applicability != APPLICABLE:
+        block("operating_mode_applicability_not_verified",
+              f"Feed-in limitation applicability in verified operating mode "
+              f"{mode_value!r} is not verified; no write permitted without "
+              "mode-specific commissioning evidence.",
+              observed_mode=mode_value, mode_applicability=mode_applicability)
     faults = frame.measurements.get("fault_indicators")
     fault_value = (faults.value if faults and
                    faults.quality in ("valid", "derived") else None)
