@@ -7,6 +7,7 @@ async function get(path, signal, headers = undefined) {
 }
 const path = id => `/api/v1/devices/${encodeURIComponent(id)}`;
 export const version = () => get("/api/v1/version");
+export const application = () => get("/api/v1/application");
 export const storageStatus = () => get("/api/v1/storage");
 export const acquisitionState = id => get(`${path(id)}/acquisition`);
 export async function setAcquisition(id, action) {

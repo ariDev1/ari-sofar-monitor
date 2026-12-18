@@ -1,4 +1,4 @@
-import {version, registry, latest, diagnostic, catalogue,
+import {version, application, registry, latest, diagnostic, catalogue,
   acquisitionState, setAcquisition} from "./api.js";
 import {renderMeasurements, setAcBarsPaused, setAcWorkspaceSuppressed} from "./measurements.js";
 import {renderQuadrant, quadrantSummary, setupQuadrantResize} from "./quadrant.js";
@@ -438,6 +438,19 @@ async function init() {
   } catch (error) {
     // Never display a guessed release number; the backend is authoritative.
     text("app-version", "v—");
+    console.error(error);
+  }
+  try {
+    const running = await application();
+    const revision = running.running_revision;
+    const short = revision ? `${revision.slice(0, 12)}${running.running_dirty ? "-dirty" : ""}` : "unmanaged";
+    text("running-revision", short);
+    const node = document.getElementById("running-revision");
+    if (node) node.title = revision
+      ? `Running deployment ${short} (${running.running_branch || "unknown branch"}); manifest ${running.deployment_id || "—"}`
+      : "Running process was not started from a managed deployment snapshot";
+  } catch (error) {
+    text("running-revision", "unavailable");
     console.error(error);
   }
   for (const name of ["pq-location", "show-l1", "show-l2", "show-l3", "show-total", "pq-scale"])

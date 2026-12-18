@@ -20,6 +20,7 @@ application version is in `pyproject.toml`; topic details are indexed in
 | Calculations/evidence | `calculations.py`, `derived.py`, `counters.py`, `capability.py`, `evidence.py`, `evidence_export.py` | Pure formulas/PCC reconstruction, counter interpretation, capability qualification, stored-row views, streaming export |
 | HTTP/UI | `web/application.py`, `routes.py`, `queries.py`, `ownership.py`, `capability.py`, `frontend/` | Single-owner service, query-only API, local ownership, browser cards/history/themes |
 | CLI/CHINT | `cli.py`, `chint/` | Operator commands; independent passive CHINT receive-only evidence path |
+| Lifecycle/deployment | `lifecycle.py`, `revision.py`, root `start/stop/restart/status/update-sofar-monitor.sh` | Single lifecycle manager: systemd-user/standalone detection, graceful ownership-checked shutdown, restoration-safe restart/update, immutable per-revision runtime/frontend snapshots, previous-build recovery, running vs local/upstream revision reporting |
 | External EMS research | `ems_research.py`, `tools/ems_diagnostic.py`, `registers/sofar_hyd_g3_ems_research.toml` | Disabled-by-default read-only external-control catalogue/probe; exclusive ownership; separate evidence DB; no write path |
 | EMS research runtime | `ems/*`, `config.ems.example.toml`, viewer EMS workspace | Transport-free normalized frames/validation/strategies/constraints/simulator/shadow/replay; separate research DB; GET-only API; no physical write path, disabled by default |
 

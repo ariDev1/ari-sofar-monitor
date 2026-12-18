@@ -25,6 +25,8 @@ config.*.private.toml
 config.toml.*.bak
 private/
 .private-evidence/
+control-recovery-snapshots/
+.ari-sofar-runtime/
 *.private.jsonl
 *.private.csv
 *.measurement-export.*

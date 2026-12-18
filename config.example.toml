@@ -16,6 +16,16 @@ retention_hours = 24
 # meter_database = "ari-sofar-meters.sqlite"
 # meter_registry = "meters.toml"
 
+# Workstation lifecycle configuration. Manual viewer startup is the default for
+# new installations; automatic startup is opt-in. Dedicated gateways and
+# required tunnels keep their own independent service configuration.
+[service]
+host = "127.0.0.1"
+port = 8788
+auto_start = false
+# ems_config = "config.ems.toml"
+# branch = "research/external-energy-management"
+
 # Copy to config.toml and fill in site-specific addresses. config.toml is ignored by git.
 # Legacy flat single-transport devices below remain valid unchanged. Flexible
 # multi-interface configuration is also supported using [[devices.interfaces]]

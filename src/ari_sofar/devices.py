@@ -45,10 +45,21 @@ LEGACY_TRANSPORT_FIELDS = frozenset({
 
 
 def resolve_config_path(config_path: str | Path, value: str | Path) -> Path:
-    """Resolve one configuration-owned path against the config file directory."""
+    """Resolve one configuration-owned path against the config file directory.
+
+    When the lifecycle manager starts a versioned deployment snapshot, tracked
+    ``registers/`` assets resolve from that same immutable snapshot so backend
+    code, frontend assets and reviewed catalogues belong to one revision even
+    if the working tree is updated while the service is running.
+    """
     path = Path(value)
     if path.is_absolute():
         return path
+    deployment_root = os.environ.get("ARI_SOFAR_DEPLOYMENT_ROOT")
+    if deployment_root and path.parts and path.parts[0] == "registers":
+        candidate = Path(deployment_root).expanduser().resolve() / path
+        if candidate.exists():
+            return candidate
     return Path(config_path).expanduser().resolve().parent / path
 
 

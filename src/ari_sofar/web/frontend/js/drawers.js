@@ -1,4 +1,4 @@
-import {diagnostic, raw, catalogue, cycle, latest as latestSnapshot, auxiliarySnapshots,
+import {diagnostic, application, raw, catalogue, cycle, latest as latestSnapshot, auxiliarySnapshots,
   auxiliarySnapshot, auxiliaryComparison, auxiliaryCounterIncrements,
   extendedDiagnostics} from "./api.js";
 import {displayUnit, hexWord, onlineGroups, setBitList, packLayoutText} from "./measurements.js";
@@ -1266,7 +1266,10 @@ async function loadDrawer(name, deviceId, cycleId) {
     return;
   }
   if (name === "diagnostics") {
-    const payload = await diagnostic(deviceId);
+    const [payload, appRevision] = await Promise.all([
+      diagnostic(deviceId),
+      application().catch(error => ({error: error?.message || "unavailable"})),
+    ]);
     if (superseded(token, deviceId)) return;
     const parameters = payload.transport_parameters || {};
     const transportFields = {};
@@ -1288,7 +1291,22 @@ async function loadDrawer(name, deviceId, cycleId) {
         transportFields.logger_port = parameters.port;
       }
     }
-    body(name).replaceChildren(card("Current acquisition", {
+    body(name).replaceChildren(card("Application revision", appRevision?.error ? {
+      status: `Unavailable: ${appRevision.error}`,
+    } : {
+      running_revision: appRevision?.running_revision || "unmanaged (no deployment manifest)",
+      running_branch: appRevision?.running_branch,
+      running_dirty: appRevision?.running_dirty,
+      running_version: appRevision?.running_version,
+      deployment_id: appRevision?.deployment_id,
+      revision_source: appRevision?.revision_source,
+      local_repository_revision: appRevision?.local_repository_revision,
+      local_repository_branch: appRevision?.local_repository_branch,
+      upstream_revision: appRevision?.upstream_revision,
+      upstream_ref: appRevision?.upstream_ref,
+      note: appRevision?.note || "Working-tree revision is never reported as the running revision.",
+    }));
+    body(name).append(card("Current acquisition", {
       device_id: deviceId, worker_running: payload.worker_running,
       worker_status: payload.worker_running ? "Local worker running" : "Local worker not running",
       requested_acquisition: payload.acquisition

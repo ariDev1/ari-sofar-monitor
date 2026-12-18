@@ -73,13 +73,33 @@ Set `ARI_SOFAR_CONFIG` or pass `--config PATH` to use another configuration. The
 
 ## Workstation
 
+Use the repository-root lifecycle commands; do not manage the service with
+routine `kill`, `pgrep` or `systemctl` commands. See
+[Application lifecycle management](docs/application-lifecycle.md) for the full
+operational procedure.
+
 ```bash
-./start-sofar-monitor.sh
-# or after installation:
-ari-sofar --config config.toml serve --host 127.0.0.1 --port 8788
+./start-sofar-monitor.sh      # start (or report already-running PID/URL)
+./stop-sofar-monitor.sh       # graceful stop + ownership release check
+./restart-sofar-monitor.sh    # safe stop/start; refuses active sessions/restoration
+./status-sofar-monitor.sh     # application, devices, interfaces, gateway/tunnel, control
+./update-sofar-monitor.sh     # fetch/prepare/validate/activate/verify; preserves previous build
+./update-sofar-monitor.sh --install   # explicit dependency/runtime installation if .venv is missing
 ```
 
-Open `http://127.0.0.1:8788/`. The startup script does not overwrite your configuration or database. It installs the pinned runtime and transport dependencies in `.venv` if necessary (including the optional RTU extra; SOLARMAN-only installations remain usable without pyserial). The dedicated gateway entry point can be installed independently with the `gateway` extra and does not start a viewer or database. Stop with Ctrl+C. **One application service per configured logger per workstation** is enforced locally; do not run the CLI acquisition concurrently with the service. Local locks cannot coordinate another computer accessing the same inverter. Assign one authoritative acquisition workstation at a time.
+Open `http://127.0.0.1:8788/` (configure `[service] host/port/auto_start` in
+private `config.toml`; manual startup is the default for new installations and
+automatic systemd user startup is opt-in). Routine startup never reinstalls
+packages and starting an already-running service only reports its PID and URL.
+The service runs backend and frontend from one immutable snapshot so updating
+the Git working tree cannot mix versions; the actual running revision is shown
+in Technical/Diagnostics and distinguished from local and upstream repository
+revisions. The dedicated gateway entry point can be installed independently
+with the `gateway` extra and does not start a viewer or database.
+**One application service per configured logger per workstation** is enforced
+locally; do not run the CLI acquisition concurrently with the service. Local
+locks cannot coordinate another computer accessing the same inverter. Assign
+one authoritative acquisition workstation at a time.
 
 For private-network access, set `ARI_SOFAR_WEB_TOKEN` to a strong local secret and pass `--host` with a private interface address. HTTP Basic authentication on plain HTTP does **not** encrypt credentials; use a trusted network or a secure tunnel. Never expose the server or logger ports to the public internet. Default loopback binding requires no token. No endpoint performs Modbus writes or scanning.
 

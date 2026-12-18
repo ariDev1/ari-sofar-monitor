@@ -518,6 +518,12 @@ async def version(request):
     return web.json_response({"version": __version__, "api": "v1"})
 
 
+async def application_revision(request):
+    """Running deployment revision, kept distinct from local/upstream Git state."""
+    from ari_sofar.revision import application_info
+    return web.json_response(await asyncio.to_thread(application_info))
+
+
 async def devices(request):
     runtime = _runtime(request)
     devices = [d for d in runtime.settings.devices]
@@ -1281,6 +1287,7 @@ async def storage_retention(request):
 
 def register_routes(app):
     app.router.add_get("/api/v1/version", version)
+    app.router.add_get("/api/v1/application", application_revision)
     app.router.add_get("/api/v1/storage", storage)
     app.router.add_post("/api/v1/storage/retention", storage_retention)
     app.router.add_get("/api/v1/devices", devices)
