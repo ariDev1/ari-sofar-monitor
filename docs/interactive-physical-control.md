@@ -1347,3 +1347,42 @@ is in [control commissioning baseline](control-commissioning-baseline.md).
   was reviewed read-only (three preparation events, zero physical commands or
   physical audit events, no recovery capture) and left untouched to preserve
   audit integrity; it is not an active session or unresolved restoration.
+
+## 28. Gateway timeout distinction and zero-transmission session closure (2026-12-18)
+
+A preparation-only session with zero physical commands failed `Restore &
+finish` when a transient gateway `/v1/status` probe timeout made
+`_physical_authorization_for` report the `remote_on_off` authorization scope
+unavailable. Audit records confirmed zero `physical_commands`, equal original
+and current verified values, and no uncertain writes; no physical transmission
+occurred. The stuck session was safely closed through the existing end path
+with authorization revoked.
+
+* `restore()` now returns `ALREADY_ORIGINAL_NO_WRITE` without authorization
+  revalidation, gateway probing or any physical restoration write only for a
+  session demonstrably safe to close: no tracked differences, no uncertain
+  writes, no recovery reconciliation, zero command count in physical/restoration
+  execution state, no write-usage flags, and no transmitted/uncertain physical
+  audit row. Sessions with any physical command attempt/write or uncertain
+  outcome continue through the full authorization/restoration protections.
+* Authorization validation now distinguishes transient gateway probe failure
+  (`gateway_status_unavailable`, `REFUSED_GATEWAY_UNAVAILABLE`, `retryable`,
+  `transient_gateway_unavailable=true`, no renewal prompt) from genuinely
+  invalid/expired/out-of-scope authorization (`REFUSED_AUTHORIZATION_INVALID`,
+  `physical_authorization_rejected`) and from actual restoration write/readback
+  failure (`restoration_verified=false`). The viewer displays the gateway
+  deferral separately and does not open the restoration-only authorization
+  dialog for it.
+* Investigation of the actual logs found the 4 s monitor network timeouts
+  occurred despite gateway request success logs (exact address/quantity
+  completed in 40–170 ms); the SSH tunnel over Omarchy Wi-Fi showed TCP
+  retransmissions/DSACK/out-of-order packets. A separate serial timeout on the
+  DC-bus register at 18:25:12Z triggered the gateway's conservative recovery
+  window, and late/overlapping reconnects hit the non-blocking serial channel
+  lock (`gateway_busy`). The worker's `transport_lost` classification marks
+  acquisition offline for any such block failure and returns online on the
+  next successful cycle. See
+  [ARI gateway timeouts and zero-transmission session closure](research/ari-gateway-timeouts-zero-write-session-closure.md)
+  for timestamps, log evidence, fix details and recommendations.
+* Remote on/off physical commissioning is **postponed** because local LCD
+  recovery is currently unavailable; no physical write was performed.

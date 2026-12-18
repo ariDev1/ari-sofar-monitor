@@ -6719,6 +6719,265 @@ def test_remote_on_off_viewer_restore_from_operational_stop_non_state2(
     asyncio.run(run())
 
 
+def _gateway_status_timeout_envelope(device=None):
+    return {
+        "probe_status": "unreachable",
+        "observed_at": "2026-12-18T18:35:44+00:00",
+        "error": "gateway_status_probe_failed:TimeoutError",
+        "status": None,
+        "gateway": {
+            "address": getattr(device, "address", None),
+            "port": getattr(device, "port", None),
+            "gateway_channel": getattr(device, "gateway_channel", None) or None,
+            "use_tls": False,
+            "token_file": getattr(device, "token_file", None),
+        },
+    }
+
+
+def test_zero_transmission_preparation_session_closes_during_gateway_probe_timeout(
+        tmp_path):
+    from ari_sofar.control.audit import ControlAuditStore
+
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_on_off(production, home.id, 1)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="zero-write-gateway-timeout",
+        allowed_commands=[{
+            "kind": "remote_on_off", "register_address": 0x1104,
+            "width": 1, "function_code": 16, "allowed_values": [0, 1]}])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 4
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.gateway_command_capability_probe = (
+        lambda device: _gateway_status_rules(
+            device, feed_in=True, remote_on_off=True))
+    manager.physical_authorization_path = auth_path
+    client_creations = []
+    manager.physical_client_factory = lambda auth: client_creations.append(auth)
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "zero-write-timeout"})).json()
+            assert started["request_status"] == "success", started
+            assert started["session"]["original_values"]["remote_on_off"] == 1
+            audit_id = started["session"]["audit_session_id"]
+
+            manager.gateway_command_capability_probe = (
+                lambda device: _gateway_status_timeout_envelope(device))
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            manual = state["manual_research"]
+            assert manual["authorization"]["error_category"] == (
+                "gateway_status_unavailable")
+            assert manual["authorization"]["gateway_unavailable"] is True
+            assert manual["restoration"]["gateway_unavailable"] is True
+            assert manual["restoration"]["required"] is False
+            assert manual["restoration"]["renewal_available"] is False
+
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["status"] == "ALREADY_ORIGINAL_NO_WRITE"
+            assert restored["restoration_verified"] is True
+            assert restored["restoration_write_required"] is False
+            assert restored["restoration_write_attempted"] is False
+            assert restored["zero_physical_transmissions"] is True
+            assert restored["physical_transmission"] is False
+            assert restored["steps"] == []
+            assert client_creations == []
+
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+            assert ended["authorization_revoked"] is True
+            assert not auth_path.exists()
+            assert manager._sessions.get(home.id) is None
+            store = ControlAuditStore(
+                production.parent / "ari-sofar-control-audit.sqlite")
+            try:
+                assert store.session(audit_id)["status"] == "ended_preparation_only"
+                assert store.physical_commands(audit_id) == []
+            finally:
+                store.close()
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_gateway_probe_timeout_does_not_bypass_physical_restoration(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_on_off(production, home.id, 1)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="changed-gateway-timeout",
+        allowed_commands=[{
+            "kind": "remote_on_off", "register_address": 0x1104,
+            "width": 1, "function_code": 16, "allowed_values": [0, 1]}])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 4
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    healthy_probe = lambda device: _gateway_status_rules(
+        device, feed_in=True, remote_on_off=True)
+    manager.gateway_command_capability_probe = healthy_probe
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeRemoteOnOffClient(1)
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "changed-timeout"})).json()
+            assert started["request_status"] == "success", started
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"remote_on_off": 0}})).json()
+            assert proposed["request_status"] == "success", proposed
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert applied["request_status"] == "success", applied
+            assert fake_client.writes == [(0x1104, [0])]
+
+            manager.gateway_command_capability_probe = (
+                lambda device: _gateway_status_timeout_envelope(device))
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert refused["request_status"] == "failure"
+            assert refused["status"] == "REFUSED_GATEWAY_UNAVAILABLE"
+            assert refused["error_category"] == "gateway_status_unavailable"
+            assert refused["transient_gateway_unavailable"] is True
+            assert refused["retryable"] is True
+            assert refused["restoration_verified"] is False
+            assert refused["restoration_required"] is True
+            assert refused["restoration_write_attempted"] is False
+            assert refused["restoration_renewal_available"] is False
+            assert refused["restoration_renewal_reason"] == "gateway_unavailable"
+            assert refused["physical_transmission"] is False
+            assert "gateway_status_temporarily_unavailable" in [
+                item["code"] for item in refused["blockers"]]
+            assert fake_client.writes == [(0x1104, [0])]
+
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            manual = state["manual_research"]
+            assert manual["authorization"]["error_category"] == (
+                "gateway_status_unavailable")
+            assert manual["restoration"]["gateway_unavailable"] is True
+            assert manual["restoration"]["required"] is True
+            assert manual["restoration"]["last_restore_status"] == (
+                "REFUSED_GATEWAY_UNAVAILABLE")
+            assert manual["restoration"]["restoration_verified"] is False
+            end_refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": False})).json()
+            assert end_refused["request_status"] == "failure"
+            assert end_refused["error_category"] == "unrestored_settings"
+
+            # Once gateway status is reachable again, exact restoration remains
+            # required and succeeds with immediate readback.
+            manager.gateway_command_capability_probe = healthy_probe
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert [step["kind"] for step in restored["restoration_steps"]] == [
+                "remote_on_off"]
+            assert fake_client.writes == [(0x1104, [0]), (0x1104, [1])]
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_uncertain_write_is_not_closed_as_zero_transmission(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_on_off(production, home.id, 1)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="uncertain-no-peer-write",
+        allowed_commands=[{
+            "kind": "remote_on_off", "register_address": 0x1104,
+            "width": 1, "function_code": 16, "allowed_values": [0, 1]}])
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.gateway_command_capability_probe = (
+        lambda device: _gateway_status_rules(
+            device, feed_in=True, remote_on_off=True))
+    manager.physical_authorization_path = auth_path
+    manager.physical_client_factory = lambda auth: pytest.fail(
+        "uncertain write must not be closed as zero-transmission")
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "uncertain-timeout"})).json()
+            assert started["request_status"] == "success", started
+            with manager._lock:
+                manager._sessions[home.id]["uncertain_physical_writes"] = [{
+                    "register_address": 0x1104, "register_width": 1,
+                    "action": "apply", "status": "PHYSICAL_WRITE_OUTCOME_UNKNOWN",
+                    "error_category": "network_timeout", "outcome_unknown": True,
+                    "recorded_at": datetime.now(timezone.utc).isoformat()}]
+            manager.gateway_command_capability_probe = (
+                lambda device: _gateway_status_timeout_envelope(device))
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert refused["request_status"] == "failure"
+            assert refused["status"] == "REFUSED_GATEWAY_UNAVAILABLE"
+            assert refused["restoration_required"] is True
+            assert "zero_physical_transmissions" not in refused
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": False})).json()
+            assert ended["request_status"] == "failure"
+            assert ended["error_category"] == "uncertain_physical_write_requires_reconciliation"
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
 def test_remote_on_off_gateway_command_path_simulated_hardware(tmp_path):
     rules = [
         {"register_address": 0x1038, "allowed_values": [0, 1]},

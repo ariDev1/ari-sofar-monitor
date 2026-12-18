@@ -1886,14 +1886,23 @@ function collectAlerts(payload, session) {
   const restore = session?.last_restore || null;
   if (restore && restore.request_status === "failure") {
     const status = String(restore.status || "");
+    const gatewayUnavailable = status === "REFUSED_GATEWAY_UNAVAILABLE" ||
+      restore.error_category === "gateway_status_unavailable";
     const blockers = (restore.blockers || []).map(item => item.code).filter(Boolean);
     critical.push({
-      title: /OUTCOME_UNKNOWN|UNKNOWN/.test(status)
-        ? "Restoration outcome uncertain — verify and restore"
-        : "Restoration failed — exact original not verified",
-      detail: `${restore.message || status || restore.error_category || "Restoration failure"}` +
-        (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "") +
-        ". Verify physical readback and restore the exact original configuration.",
+      title: gatewayUnavailable
+        ? "Restoration deferred — gateway unavailable"
+        : (/OUTCOME_UNKNOWN|UNKNOWN/.test(status)
+          ? "Restoration outcome uncertain — verify and restore"
+          : "Restoration failed — exact original not verified"),
+      detail: gatewayUnavailable
+        ? `${restore.message || status || restore.error_category || "Gateway unavailable"}` +
+          (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "") +
+          ". Authorization was not rejected and no restoration write was transmitted. " +
+          "Retry when the gateway is reachable."
+        : `${restore.message || status || restore.error_category || "Restoration failure"}` +
+          (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "") +
+          ". Verify physical readback and restore the exact original configuration.",
     });
   }
   return {critical, warnings};
@@ -2122,7 +2131,10 @@ function renderStatus(payload, manual, session) {
     restorationText = "Uncertain physical write — Restore & finish reconciles by fresh readback before restoring";
     restorationActionable = true;
   } else if (restoration.required) {
-    if (manual.restoration_renewal_available) {
+    if (restoration.gateway_unavailable) {
+      restorationText = `Original configuration differs (${diffLabels.join(", ")}) — gateway unavailable; authorization not rejected`;
+      restorationActionable = true;
+    } else if (manual.restoration_renewal_available) {
       restorationText = `Original configuration differs (${diffLabels.join(", ")}) — restoration authorization required`;
       restorationActionable = true;
     } else if (session && restoration.restore_available === false) {
@@ -4190,6 +4202,15 @@ async function restoreAndFinish() {
     applyControlResult(restored);
     if (restored.request_status !== "success" ||
         !(restored.restoration_verified === true || restored.status === "ALREADY_ORIGINAL_NO_WRITE")) {
+      if (restored.status === "REFUSED_GATEWAY_UNAVAILABLE" ||
+          restored.error_category === "gateway_status_unavailable") {
+        const blockers = (restored.blockers || []).map(item => item.code).filter(Boolean);
+        state.message = "Restore deferred: gateway status temporarily unavailable — " +
+          "authorization was not rejected and no restoration write was transmitted. " +
+          "Session remains active; retry Restore & finish when the gateway is reachable" +
+          (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "") + ".";
+        return;
+      }
       if (restored.status === "REFUSED_AUTHORIZATION_INVALID" &&
           currentPayload()?.manual_research?.restoration_renewal_available) {
         state.authDialogOpen = true;

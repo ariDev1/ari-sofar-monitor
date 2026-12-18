@@ -336,7 +336,11 @@ def _scenario(tmp_path):
 
             restore = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore", json={})).json()
-            assert restore["status"] == "PREPARED_RESTORATION_NOT_EXECUTED"
+            assert restore["request_status"] == "success"
+            assert restore["status"] == "ALREADY_ORIGINAL_NO_WRITE"
+            assert restore["restoration_verified"] is True
+            assert restore["restoration_write_required"] is False
+            assert restore["zero_physical_transmissions"] is True
             assert restore["executed"] is False
             assert restore["restoration_plan"]["expected_readback"]["energy_storage_mode"] == 0
             assert restore["physical_transmission"] is False

@@ -4,8 +4,10 @@ Status: 2026-12-18, branch `research/external-energy-management`. The reviewed
 read-only interval and exact FC16 write rule for `0x1104/1` are deployed with
 the matching gateway source patch, verified read-only. **No physical Modbus
 write was performed.** The control remains gated behind explicit
-`remote_on_off` authorization and is not yet physically commissioned. Labor
-remains read-only/autonomous and no viewer layout changes were made.
+`remote_on_off` authorization and is not yet physically commissioned.
+**Supervised physical commissioning is postponed because independent local
+LCD recovery is currently unavailable.** Labor remains read-only/autonomous and
+no viewer layout changes were made.
 
 ## 1. Fresh read-only acquisition (`0x1104/1`)
 
@@ -175,6 +177,11 @@ restart:
 
 ## 4. Concise supervised operator commissioning procedure (ARI only)
 
+**Postponed:** do not run the supervised physical sequence until independent
+local LCD recovery is available again. The gateway rule remains deployed but
+uncommissioned; no physical write may be attempted while recovery is
+unavailable.
+
 **Preconditions / NO-GO resolution:** The gateway write rule is deployed and
 verified read-only (`verified_supported`, explicit opt-in available); fresh
 persisted and immediate pre-write `0x1104` readback is `[1]` (power on); ARI
@@ -182,7 +189,8 @@ persisted and immediate pre-write `0x1104` readback is `[1]` (power on); ARI
 Self-use `0x1110=0` and grid-connected state `2`; fresh electrical/fault/BMS/
 mask evidence; `remote1_mask` valid/supporting; **independent electrical
 shutdown/isolation ready** and the on-site operator has confirmed the local
-LCD recovery path. Never treat `0x1104=0` as electrical isolation.
+LCD recovery path is currently available. Never treat `0x1104=0` as electrical
+isolation.
 
 1. **Authorize:** create a short-lived owner-only authorization with explicit
    `remote_on_off` opt-in and exact `0x1104/1 {0,1}` scope, bounded commands
@@ -219,6 +227,9 @@ communication with no safe remote restore; operator stop. No automatic retry.
 Gateway write-rule and read-only acquisition blockers are resolved: six exact
 rules and 35 read intervals are deployed and verified, capability is
 `verified_supported`, and explicit `remote_on_off` opt-in is available.
+Supervised commissioning is currently **postponed**: independent local LCD
+recovery is unavailable, so no physical write may be attempted and the
+commissioning procedure remains on hold.
 
 1. **Fresh physical readback evidence:** current candidate10 acquisition at
    `2026-12-18T18:23:28Z` returned `[1]`. Fresh preflight acquisition and

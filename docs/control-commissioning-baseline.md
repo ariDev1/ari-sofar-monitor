@@ -35,7 +35,7 @@ electrical regulation, priority, settling or energy-transfer outcome.
 | PCC purchase `0x106A/1`, `0x106B/1`; bias `0x1069/1` | Display only | No write rule | Unverified | **No** | Not modified | Mask declares unsupported; `0x1069` strictly read-only calibration. No procedure. |
 | Peak Shaving `0x1110=4`, `0x1130–0x1135` | Display/matrix only | No write rule | Unverified | **No** | Not modified | Parameters unread/conflicting/mask-unsupported; not offered. Needs read-only acquisition and semantics first. |
 | TOU `0x1110=1` / timed `0x1110=2`, `0x1112`, `0x1113–0x112F` | Display/matrix only | No write rule | Unverified | **No** | Not modified | Rule/selector semantics not acquired; not exposed. |
-| Remote on/off `0x1104/1` | **Yes — software implemented, gated, uncommissioned** | **Read-only interval + exact `0x1104/1 {0,1}` write rule deployed and verified** (6 rules, 35 read intervals; capability `verified_supported`, opt-in available) | Self-use applicable; Passive/others fail closed | **No** | **No** (fresh ARI readback `[1]` preserved) | Kept in collapsed Commissioning. Not electrical isolation. Fresh ARI candidate10 readback `[1]` verified `2026-12-18T18:23:28Z`; requires fresh preflight/readback, supervised FC16 acceptance/grouping/recovery verification and exact original `[1]`/`[0]` restoration. |
+| Remote on/off `0x1104/1` | **Yes — software implemented, gated, uncommissioned** | **Read-only interval + exact `0x1104/1 {0,1}` write rule deployed and verified** (6 rules, 35 read intervals; capability `verified_supported`, opt-in available) | Self-use applicable; Passive/others fail closed | **No** | **No** (fresh ARI readback `[1]` preserved) | Kept in collapsed Commissioning. Not electrical isolation. **Supervised commissioning postponed because local LCD recovery is currently unavailable.** Fresh ARI candidate10 readback `[1]` verified `2026-12-18T18:23:28Z`; requires fresh preflight/readback, supervised FC16 acceptance/grouping/recovery verification and exact original `[1]`/`[0]` restoration after local recovery is available. |
 | SVG `0x110C/1`; ramp `0x110A`, response `0x110B` | Display/research only | No write rule | Unverified | **No** | Not modified | `0x110C` mask-unsupported; `0x110A` units/grouping conflict; `0x110B` interaction/fresh readback unresolved. |
 | Per-phase active/reactive setpoints / future mechanisms | None documented | None | None | **No** | Not modified | No validated API found. Requires manufacturer/evidence validation before implementation; Unbalanced Support is not a per-phase power target. |
 
@@ -190,9 +190,10 @@ items are evidenced; electrical regulation remains a separate research record.
       candidate8/read-only with no `0x1104` plan; 2026-12-16 research `[1]` on
       Labor is historical only.
 - [ ] Supervised ARI physical write/readback/observation/restoration — **not
-      physically commissioned**. V1.22 write-address note `0x10A5` is treated
-      as an apparent typo; FC16 acceptance/grouping and power-off recovery
-      remain unverified. Stopped-state `0→1` restore preflight no longer
+      physically commissioned**; **postponed because independent local LCD
+      recovery is currently unavailable**. V1.22 write-address note `0x10A5`
+      is treated as an apparent typo; FC16 acceptance/grouping and power-off
+      recovery remain unverified. Stopped-state `0→1` restore preflight no longer
       requires on-grid state `2` (or unchanged schedule/mode preflights during
       standalone recovery) while all other mandatory evidence and protections
       remain; only documented fault 162 `RemoteShutdown` is excluded during
@@ -411,7 +412,11 @@ bounded schedule rules apply: Passive `3` prerequisite, exact ten-word block
 proposal within explicit scope, immediate readback, measured sign/scope
 verification and exact ten-word original restoration before mode restoration.
 
-### 7.7 Remote on/off `0x1104/1` — gateway rule deployed, pending supervised physical commissioning
+### 7.7 Remote on/off `0x1104/1` — gateway rule deployed, supervised commissioning postponed
+
+**Do not start the physical procedure while independent local LCD recovery is
+unavailable.** The gateway rule remains deployed and uncommissioned; no
+physical write has been performed.
 
 1. The exact read-only `0x1104/1` interval, candidate10 acquisition and exact
    `0x1104/1 {0,1}` FC16 gateway rule/matching source patch are deployed and

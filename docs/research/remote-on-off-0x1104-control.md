@@ -7,7 +7,9 @@ and matching gateway source patch are deployed and verified. **No physical
 Modbus write, authorization-file creation, active session or Labor change is
 present.** The control remains uncommissioned inside the collapsed
 Commissioning section and still requires explicit `remote_on_off` opt-in
-authorization and supervised physical commissioning.
+authorization and supervised physical commissioning. Supervised physical
+commissioning is **postponed because local LCD recovery is currently
+unavailable**.
 
 ## 1. Manufacturer and local evidence
 

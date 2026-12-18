@@ -3656,7 +3656,8 @@ class InteractiveControlManager:
         restrictions = _restriction_entries(readiness)
         limits = _theme_limit_values(getattr(self.runtime, "ems_config", None))
         schedule_bounds = _schedule_bounds(limits)
-        physical_authorization, physical_auth_error = self._physical_authorization_for(device)
+        physical_authorization, physical_auth_error, physical_auth_error_info = \
+            self._physical_authorization_for_detail(device)
         restrictions = _filter_restrictions_for_authorization(
             restrictions, physical_authorization)
         manual_research = None
@@ -3678,6 +3679,7 @@ class InteractiveControlManager:
                 manual_research = self._manual_research_payload(
                     device, session, live, physical_authorization,
                     physical_auth_error,
+                    auth_error_info=physical_auth_error_info,
                     actual_physical_mode=_actual_int(
                         records.get("energy_storage_mode")))
                 proposed_values = dict(session["proposed"])
@@ -3712,6 +3714,7 @@ class InteractiveControlManager:
                 manual_research = self._manual_research_payload(
                     device, None, live, physical_authorization,
                     physical_auth_error,
+                    auth_error_info=physical_auth_error_info,
                     actual_physical_mode=_actual_int(
                         records.get("energy_storage_mode")))
         verified_mode_for_capabilities = _actual_int(
@@ -3993,6 +3996,64 @@ class InteractiveControlManager:
     def _has_uncertain_writes(cls, session: Mapping[str, Any] | None) -> bool:
         return bool(cls._uncertain_writes(session))
 
+    def _session_zero_physical_transmission_closure(
+            self, session: Mapping[str, Any] | None) -> bool:
+        """True only when a session can close safely without any restoration write.
+
+        This is deliberately narrower than "no verified settings difference":
+        any attempted/physical command count, transmission/uncertain audit row,
+        uncertain write, unresolved recovery reconciliation or changed tracked
+        value keeps the normal authorization/restoration protections in force.
+        """
+        if not isinstance(session, Mapping):
+            return False
+        if session.get("recovery_requires_reconciliation"):
+            return False
+        if self._restoration_differences(session):
+            return False
+        if self._uncertain_writes(session):
+            return False
+        for execution_key in ("physical_execution", "restoration_execution"):
+            execution = session.get(execution_key)
+            if execution is None:
+                continue
+            if not isinstance(execution, Mapping):
+                return False
+            count = execution.get("command_count", 0)
+            if isinstance(count, bool) or not isinstance(count, int) or count != 0:
+                return False
+        for flag in ("remote_on_off_used", "feed_in_limit_used",
+                     "extended_schedule_used"):
+            if bool(session.get(flag)):
+                return False
+        audit_session_id = session.get("audit_session_id")
+        if audit_session_id:
+            audit_path = Path(_control_audit_path(self.runtime))
+            if not audit_path.is_file():
+                return False
+            try:
+                store = self._open_audit()
+                try:
+                    if store.session(audit_session_id) is None:
+                        return False
+                    for row in store.physical_commands(audit_session_id):
+                        if row.get("physical_transmission") is True:
+                            return False
+                        transmission = row.get("transmission_result")
+                        if isinstance(transmission, str):
+                            try:
+                                transmission = json.loads(transmission)
+                            except (TypeError, ValueError):
+                                transmission = {}
+                        if isinstance(transmission, Mapping) and \
+                                transmission.get("outcome_unknown") is True:
+                            return False
+                finally:
+                    store.close()
+            except Exception:
+                return False
+        return True
+
     def _register_uncertain_write(
             self, session: dict[str, Any], *, register: int, width: int,
             action: str, status: str, error_category: str | None,
@@ -4083,7 +4144,8 @@ class InteractiveControlManager:
             remaining = (expires - now).total_seconds()
         return remaining > RESTORATION_TIME_RESERVE_S
 
-    def _restoration_renewal_state(self, session, authorization, auth_error):
+    def _restoration_renewal_state(self, session, authorization, auth_error,
+                                   auth_error_info=None):
         if (session is None or not session.get("snapshot_complete") or
                 not session.get("snapshot_integrity_sha256") or
                 (not self._restoration_differences(session) and
@@ -4094,6 +4156,9 @@ class InteractiveControlManager:
                 session, authorization, now):
             return False, None
         if auth_error is not None:
+            if isinstance(auth_error_info, Mapping) and \
+                    auth_error_info.get("category") == "gateway_status_unavailable":
+                return False, "gateway_unavailable"
             return True, "authorization_invalid_or_expired"
         if authorization is None:
             return True, "authorization_missing"
@@ -5017,6 +5082,7 @@ class InteractiveControlManager:
     def _manual_research_payload(self, device, session: Mapping[str, Any] | None,
                                  live: Mapping[str, Any],
                                  authorization, auth_error,
+                                 auth_error_info: Mapping[str, Any] | None = None,
                                  actual_physical_mode: int | None = None
                                  ) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
@@ -5029,9 +5095,17 @@ class InteractiveControlManager:
             expires = parse_timestamp(hold["expires_at"])
             if expires is not None:
                 hold_remaining = max(0.0, round((expires - now).total_seconds(), 3))
+        auth_error_category = (
+            auth_error_info.get("category")
+            if auth_error is not None and isinstance(auth_error_info, Mapping)
+            else None)
+        gateway_status_unavailable = (
+            auth_error_category == "gateway_status_unavailable")
         authorization_payload: dict[str, Any] = {
             "granted": authorization is not None,
             "error": auth_error,
+            "error_category": auth_error_category,
+            "gateway_unavailable": gateway_status_unavailable,
             "authorization_id": (authorization.authorization_id
                                  if authorization is not None else None),
             "purpose": (authorization.purpose if authorization else None),
@@ -5162,12 +5236,15 @@ class InteractiveControlManager:
             last_restore = session.get("last_restore") or {}
             renewal_available, renewal_reason = (
                 self._restoration_renewal_state(
-                    session, authorization, auth_error))
+                    session, authorization, auth_error,
+                    auth_error_info=auth_error_info))
             restoration = {
                 "required": bool(differences or uncertain_writes),
                 "verified_original": not bool(differences or uncertain_writes),
                 "restore_available": self._authorization_can_complete_restoration(
                     session, authorization, now),
+                "authorization_error_category": auth_error_category,
+                "gateway_unavailable": gateway_status_unavailable,
                 "differences": differences,
                 "uncertain_writes": [
                     {key: item.get(key) for key in (
@@ -6837,31 +6914,46 @@ class InteractiveControlManager:
 
     def _physical_authorization_for(self, device):
         """Return (authorization, error_text) bound to this exact device."""
+        authorization, error_text, _error_info = \
+            self._physical_authorization_for_detail(device)
+        return authorization, error_text
+
+    def _physical_authorization_for_detail(self, device):
+        """Return (authorization, error_text, error_info) bound to this device.
+
+        ``error_info["category"]`` distinguishes a transient gateway status
+        probe failure (``gateway_status_unavailable``) from an actually invalid
+        or mismatched authorization (``physical_authorization_rejected``).
+        """
+        def rejected(message, *, category="physical_authorization_rejected",
+                     **extra):
+            return None, message, {"category": category, **extra}
+
         if not bool(getattr(device, "control_enabled", True)):
-            return None, (getattr(device, "control_disabled_reason", "") or
-                          "Physical control is disabled for this inverter")
+            return rejected(getattr(device, "control_disabled_reason", "") or
+                            "Physical control is disabled for this inverter")
         path = authorization_path_for(device.id, self.physical_authorization_path)
         try:
             authorization = load_physical_command_authorization(path)
         except PhysicalCommandError as exc:
-            return None, str(exc)
+            return rejected(str(exc))
         if authorization is None:
-            return None, None
+            return None, None, None
         expected_firmware = _device_firmware(device)
         expected_protocol = _device_protocol_version(device)
         if authorization.device_id != device.id:
-            return None, (
+            return rejected(
                 "Physical authorization is bound to a different inverter "
                 f"({authorization.device_id}), not {device.id}")
         if authorization.firmware != expected_firmware or \
                 authorization.protocol_version != expected_protocol:
-            return None, (
+            return rejected(
                 "Physical authorization identity does not match selected inverter "
                 f"{device.id} {expected_firmware}/{expected_protocol}")
         capabilities = self._capabilities_for(device)
         transport = capabilities.get("transport") or {}
         if not transport.get("available"):
-            return None, (
+            return rejected(
                 f"Physical write transport for {device.name} is unavailable: "
                 f"{transport.get('reason') or 'no verified write path'}. " +
                 ("Requirements: " + "; ".join(
@@ -6897,6 +6989,18 @@ class InteractiveControlManager:
             effective_blocking = set(blocking_reasons)
             if explicit_uncommissioned_allowed:
                 effective_blocking.discard("device_not_physically_commissioned")
+            gateway_status = (command or {}).get("gateway_capability_status")
+            gateway_reason = (command or {}).get("gateway_capability_reason")
+            if not gateway_required_ok and gateway_status == "probe_failed":
+                detail = (
+                    f"Gateway status temporarily unavailable while verifying "
+                    f"physical authorization scope {scope.kind} for {device.name}: "
+                    f"{gateway_reason or 'gateway_status_probe_failed'}")
+                return rejected(
+                    detail, category="gateway_status_unavailable",
+                    status="probe_failed", scope_kind=scope.kind,
+                    gateway_capability_status=gateway_status,
+                    gateway_capability_reason=gateway_reason)
             if (not allowed_explicit_scope or not gateway_required_ok or
                     effective_blocking & {
                     "device_not_physically_commissioned",
@@ -6911,40 +7015,45 @@ class InteractiveControlManager:
                     reason = ("Gateway support unavailable: " + str(
                         (command or {}).get("gateway_capability_reason") or
                         "deployed gateway command rule missing"))
-                return None, (
+                return rejected(
                     f"Physical authorization scope {scope.kind} is not "
-                    f"available/commissioned for {device.name}: {reason}")
+                    f"available/commissioned for {device.name}: {reason}",
+                    scope_kind=scope.kind)
         read_token_file = getattr(device, "token_file", None)
         if read_token_file:
             try:
                 if Path(authorization.command_token_file).resolve() == \
                         Path(read_token_file).resolve():
-                    return None, ("Physical command token file must be separate "
-                                  "from the production read token file")
+                    return rejected(
+                        "Physical command token file must be separate "
+                        "from the production read token file")
             except OSError:
                 pass
         try:
             validate_command_token_file(authorization.command_token_file)
         except PhysicalCommandError as exc:
-            return None, str(exc)
+            return rejected(str(exc))
         configured_address = str(getattr(device, "address", "") or "").strip()
         configured_port = getattr(device, "port", None)
         if configured_address and configured_address != "SET_LOCALLY" and \
                 configured_address != authorization.gateway_address:
-            return None, (f"Physical authorization gateway_address does not "
-                          f"match the configured {device.name} gateway endpoint")
+            return rejected(
+                f"Physical authorization gateway_address does not "
+                f"match the configured {device.name} gateway endpoint")
         if isinstance(configured_port, int) and configured_port != authorization.gateway_port:
-            return None, (f"Physical authorization gateway_port does not match "
-                          f"the configured {device.name} gateway endpoint")
+            return rejected(
+                f"Physical authorization gateway_port does not match "
+                f"the configured {device.name} gateway endpoint")
         configured_channel = str(getattr(device, "gateway_channel", "") or "")
         if configured_channel and configured_channel != authorization.gateway_channel:
-            return None, (f"Physical authorization gateway_channel does not match "
-                          f"the configured {device.name} remote_rtu channel")
+            return rejected(
+                f"Physical authorization gateway_channel does not match "
+                f"the configured {device.name} remote_rtu channel")
         configured_slave = getattr(device, "slave_id", 1)
         if configured_slave != 1:
-            return None, (
+            return rejected(
                 f"Configured {device.name} slave_id must match authorization slave_id")
-        return authorization, None
+        return authorization, None, None
 
     def _fresh_frame_for_physical(self, device):
         config = getattr(self.runtime, "ems_config", None) or default_disabled_config()
@@ -9379,6 +9488,79 @@ class InteractiveControlManager:
             if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
                         "error_message": str(error), "state": self.state(device_id)}
+            recovery_wait_s = DEFAULT_RESTORE_RECOVERY_WAIT_S
+            if isinstance(body, Mapping) and "recovery_wait_s" in body:
+                try:
+                    recovery_wait_s = float(body.get("recovery_wait_s"))
+                except (TypeError, ValueError):
+                    recovery_wait_s = DEFAULT_RESTORE_RECOVERY_WAIT_S
+            recovery_wait_s = max(0.0, min(recovery_wait_s, MAX_RECOVERY_WAIT_S))
+            with self._lock:
+                plan = session.get("restoration_plan")
+                snapshot_error = session.get("snapshot_error")
+                zero_transmission_closure = \
+                    self._session_zero_physical_transmission_closure(session)
+                original_snapshot = dict(session.get("original") or {})
+                current_verified_snapshot = dict(
+                    session.get("current_verified") or original_snapshot)
+            if plan is None:
+                plan = {
+                    "status": "not_prepared",
+                    "reason": snapshot_error or "original snapshot incomplete",
+                    "physical_transmission": False,
+                    "executable": False,
+                    "order_physically_unverified": True,
+                }
+            if zero_transmission_closure:
+                # A session with demonstrably zero physical transmissions and
+                # no uncertain/changed state needs no authorization validation,
+                # gateway probe or physical restoration write to close safely.
+                outcome = {
+                    "request_status": "success",
+                    "error_category": None,
+                    "status": "ALREADY_ORIGINAL_NO_WRITE",
+                    "requested_at": iso_now(),
+                    "executed": False,
+                    "applied": False,
+                    "physical_transmission": False,
+                    "physical_write_authorized": False,
+                    "command_category": "configuration_restoration",
+                    "restoration_plan": plan,
+                    "restoration_verified": True,
+                    "restoration_write_required": False,
+                    "restoration_write_attempted": False,
+                    "zero_physical_transmissions": True,
+                    "result_classification": "already_original_no_write",
+                    "steps": [],
+                    "current_verified_values": current_verified_snapshot,
+                    "original_values": original_snapshot,
+                    "recovery_wait_s": recovery_wait_s,
+                    "uncertain_write_reconciliation": {
+                        "attempted": False, "reconciled": True, "entries": []},
+                    "blockers": [],
+                    "message": (
+                        "No physical command was transmitted in this session and "
+                        "no uncertain or unresolved physical state exists; original "
+                        "configuration is preserved. The session can close without "
+                        "authorization revalidation or a physical restoration write."),
+                    "no_automatic_retry": True,
+                }
+                with self._lock:
+                    session["last_restore"] = outcome
+                self._record_event(session, "interactive_control_restore_requested", {
+                    "status": outcome["status"],
+                    "executed": False,
+                    "physical_transmission": False,
+                    "restoration_write_required": False,
+                    "restoration_write_attempted": False,
+                    "zero_physical_transmissions": True,
+                    "blocker_codes": [],
+                    "summary": ("Restore: preparation-only zero-transmission session; "
+                                "no write required"),
+                    "display_label": "Already original",
+                    "physical_transmission": False,
+                })
+                return {**outcome, "state": self.state(device_id)}
             # Fresh command-specific telemetry is acquired inside each
             # restoration step preflight; no redundant full-plan refresh here.
             _auth_probe, _ = self._physical_authorization_for(device)
@@ -9398,22 +9580,71 @@ class InteractiveControlManager:
             restoration_set = set(restoration_codes)
             restoration_blockers = [item for item in restrictions
                                     if item["code"] in restoration_set]
-            with self._lock:
-                plan = session.get("restoration_plan")
-                snapshot_error = session.get("snapshot_error")
-            if plan is None:
-                plan = {
-                    "status": "not_prepared",
-                    "reason": snapshot_error or "original snapshot incomplete",
-                    "physical_transmission": False,
-                    "executable": False,
-                    "order_physically_unverified": True,
-                }
-            authorization, auth_error = self._physical_authorization_for(device)
+            authorization, auth_error, auth_error_info = \
+                self._physical_authorization_for_detail(device)
             if authorization is not None or auth_error is not None:
                 if authorization is None:
+                    error_info = dict(auth_error_info or {})
+                    if error_info.get("category") == "gateway_status_unavailable":
+                        requires_restoration = bool(
+                            self._restoration_differences(session) or
+                            self._uncertain_writes(session))
+                        blocker_detail = auth_error or (
+                            "Gateway status temporarily unavailable")
+                        outcome = {
+                            "request_status": "failure",
+                            "error_category": "gateway_status_unavailable",
+                            "status": "REFUSED_GATEWAY_UNAVAILABLE",
+                            "requested_at": iso_now(),
+                            "executed": False,
+                            "applied": False,
+                            "physical_transmission": False,
+                            "physical_write_authorized": False,
+                            "command_category": "configuration_restoration",
+                            "restoration_plan": plan,
+                            "restoration_verified": False,
+                            "restoration_required": requires_restoration,
+                            "restoration_write_attempted": False,
+                            "restoration_authorization_required": False,
+                            "restoration_renewal_available": False,
+                            "restoration_renewal_reason": "gateway_unavailable",
+                            "authorization_error_category": error_info.get("category"),
+                            "transient_gateway_unavailable": True,
+                            "retryable": True,
+                            "blockers": [{
+                                "code": "gateway_status_temporarily_unavailable",
+                                "detail": blocker_detail}],
+                            "message": (
+                                "Gateway status is temporarily unavailable; "
+                                "authorization was not rejected and no "
+                                "restoration write was transmitted. " +
+                                ("Original settings remain unrestored; retry "
+                                 "Restore & finish when the gateway is reachable. "
+                                 if requires_restoration else
+                                 "No restoration write was required; retry or finish "
+                                 "the session when the gateway is reachable. ") +
+                                blocker_detail),
+                            "no_automatic_retry": True,
+                        }
+                        self._physical_audit_event(
+                            session, "physical_command_refused", {
+                                "action": "restore", "status": outcome["status"],
+                                "error_category": outcome["error_category"],
+                                "physical_transmission": False,
+                                "retryable": True,
+                                "summary": ("Physical restore blocked: gateway "
+                                            "status temporarily unavailable"),
+                                "display_label": "Physical command deferred",
+                                "execution_classification":
+                                    COMMAND_EXECUTION_CLASSIFICATION,
+                            })
+                        with self._lock:
+                            session["last_restore"] = outcome
+                        return {**outcome, "state": self.state(device_id)}
                     renewal_available, renewal_reason = (
-                        self._restoration_renewal_state(session, None, auth_error))
+                        self._restoration_renewal_state(
+                            session, None, auth_error,
+                            auth_error_info=auth_error_info))
                     outcome = {
                         "request_status": "failure",
                         "error_category": "physical_authorization_rejected",
@@ -9428,6 +9659,10 @@ class InteractiveControlManager:
                         "restoration_authorization_required": renewal_available,
                         "restoration_renewal_available": renewal_available,
                         "restoration_renewal_reason": renewal_reason,
+                        "authorization_error_category": (
+                            error_info.get("category") or
+                            "physical_authorization_rejected"),
+                        "transient_gateway_unavailable": False,
                         "blockers": [{"code": "physical_authorization_invalid",
                                       "detail": auth_error or "authorization invalid"}],
                         "message": (
@@ -9457,13 +9692,6 @@ class InteractiveControlManager:
                     original = dict(session["original"])
                     current_verified = dict(
                         session.get("current_verified") or original)
-                recovery_wait_s = DEFAULT_RESTORE_RECOVERY_WAIT_S
-                if isinstance(body, Mapping) and "recovery_wait_s" in body:
-                    try:
-                        recovery_wait_s = float(body.get("recovery_wait_s"))
-                    except (TypeError, ValueError):
-                        recovery_wait_s = DEFAULT_RESTORE_RECOVERY_WAIT_S
-                recovery_wait_s = max(0.0, min(recovery_wait_s, MAX_RECOVERY_WAIT_S))
 
                 reconciliation = self._reconcile_uncertain_writes(
                     device, session, authorization)
