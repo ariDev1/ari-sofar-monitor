@@ -138,11 +138,14 @@ evidence; missing/incomplete/mismatched persisted remote readback blocks apply
 rather than fabricating values. The mandatory fresh pre-write gateway FC03
 readback revalidates the live five-word block before any write, so stale
 persisted evidence cannot cause an unintended write. Periodic production
-diagnostics do not include `0x1105–0x1109`; after a remote write, a second
-remote Apply in the same session is expected to fail closed on persisted-state
-mismatch unless a separately authorized read-only refresh has been persisted.
-Restore the exact original block first between tests (or run the separately
-authorized read-only regulation probe), never edit the database to bypass it.
+diagnostics do not include `0x1105–0x1109`. The later repeated-Q correction
+(see `docs/interactive-physical-control.md` section 18) persists the immediate
+verified gateway FC03 readback after each apply/restore and treats demonstrably
+older persisted evidence as stale while still requiring fresh gateway FC03
+pre-write readback; genuinely fresh persisted mismatches continue to block.
+Restore the exact original block first between tests or use the separately
+authorized read-only regulation probe; never edit the database to bypass
+consistency checks.
 
 
 ## 3a. Prepared first supervised experiment (not yet authorized)

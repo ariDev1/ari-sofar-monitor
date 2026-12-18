@@ -208,6 +208,7 @@ RESEARCH_GRID_IMPORT_CRITERIA = {
 }
 RESEARCH_ENERGY_SAMPLE_LIMIT = 1200
 RESEARCH_ENERGY_MAX_GAP_S = 15.0
+RESEARCH_SETTLING_WINDOW_S = 10.0
 RETRYABLE_FRESHNESS_BLOCKER_CODES = frozenset({
     "required_measurement_not_control_fresh",
     "passive_schedule_readback_stale",
@@ -1233,14 +1234,22 @@ def _integrate_research_samples(samples: Sequence[Mapping[str, Any]]) -> dict[st
         t2 = parse_timestamp(last_at)
         if t1 is not None and t2 is not None:
             duration = max(0.0, (t2 - t1).total_seconds())
+    energy_wh = {key: round(value / 3600.0, 6)
+                 for key, value in totals_ws.items()}
+    gross_import_wh = energy_wh["grid_import_power_w"]
+    gross_export_wh = energy_wh["grid_export_power_w"]
     return {
         "started_at": first_at,
         "ended_at": last_at,
         "duration_s": round(duration, 3),
         "covered_s": round(covered_s, 3),
         "sample_count": len(samples),
-        "energy_wh": {key: round(value / 3600.0, 6)
-                      for key, value in totals_ws.items()},
+        "energy_wh": energy_wh,
+        "grid_energy": {
+            "gross_import_wh": gross_import_wh,
+            "gross_export_wh": gross_export_wh,
+            "net_wh": round(gross_import_wh - gross_export_wh, 6),
+        },
         "note": ("Trapezoidal integration of stored viewer samples; gaps > "
                  f"{RESEARCH_ENERGY_MAX_GAP_S:g} s are excluded, never fabricated"),
     }
@@ -1356,10 +1365,12 @@ def _research_observation_active(session: Mapping[str, Any]) -> bool:
                for key in RESEARCH_RESTORATION_TRACKED_KEYS)
 
 
-def _evaluate_research_grid_import(session: Mapping[str, Any],
+def _evaluate_research_grid_import(session: dict[str, Any],
                                    live: Mapping[str, Any],
                                    live_values: Mapping[str, Any]) -> dict[str, Any]:
-    envelope = _ensure_research_envelope(dict(session))
+    if not isinstance(session, dict):
+        session = dict(session)
+    envelope = _ensure_research_envelope(session)
     baseline_total = float(envelope.get("baseline_total_import_w") or 0.0)
     baseline_phases = [float(value) for value in
                        (envelope.get("baseline_phase_import_w") or [0.0, 0.0, 0.0])]
@@ -1382,59 +1393,178 @@ def _evaluate_research_grid_import(session: Mapping[str, Any],
     # breach or block the operator; mandatory electrical/BMS/freshness
     # protections remain separate and unchanged.
     observation_active = _research_observation_active(session)
-    breaches = []
-    if observation_active and pcc_total is not None and pcc_total > total_limit:
-        breaches.append({
-            "code": "grid_import_total_threshold",
-            "value_w": round(pcc_total, 3), "limit_w": round(total_limit, 3),
-            "detail": f"PCC total import {pcc_total:.1f} W exceeds {total_limit:.1f} W"})
-    if observation_active:
-        for index, value in enumerate(phases):
-            if value is not None and value > phase_limits[index]:
-                breaches.append({
-                    "code": f"grid_import_phase_l{index + 1}_threshold",
-                    "value_w": round(value, 3),
-                    "limit_w": round(phase_limits[index], 3),
-                    "detail": f"PCC L{index + 1} import {value:.1f} W exceeds "
-                              f"{phase_limits[index]:.1f} W"})
     window_samples = ((session.get("research_window_samples") or [])
                       if observation_active else [])
-    if observation_active and len(window_samples) >= 3:
-        last_three = window_samples[-3:]
-        totals = [_finite_number_or_none((item.get("values") or {}).get("pcc_total_w"))
-                  for item in last_three]
+    last_three = window_samples[-3:] if len(window_samples) >= 3 else []
+    rolling_total_mean = None
+    rolling_phase_means: list[float | None] = [None, None, None]
+    if len(last_three) == 3:
+        totals = [_finite_number_or_none(
+            (item.get("values") or {}).get("pcc_total_w")) for item in last_three]
         if all(value is not None for value in totals):
-            mean = sum(totals) / 3.0
-            if mean > rolling_total_limit:
-                breaches.append({
-                    "code": "grid_import_total_rolling3",
-                    "value_w": round(mean, 3), "limit_w": round(rolling_total_limit, 3),
-                    "detail": f"3-sample mean PCC total import {mean:.1f} W "
-                              f"exceeds {rolling_total_limit:.1f} W"})
-        for index, key in enumerate(("pcc_l1_active_power_w", "pcc_l2_active_power_w",
+            rolling_total_mean = sum(totals) / 3.0
+        for index, key in enumerate(("pcc_l1_active_power_w",
+                                     "pcc_l2_active_power_w",
                                      "pcc_l3_active_power_w")):
-            values3 = [_finite_number_or_none((item.get("values") or {}).get(key))
-                       for item in last_three]
+            values3 = [_finite_number_or_none(
+                (item.get("values") or {}).get(key)) for item in last_three]
             if all(value is not None for value in values3):
-                mean = sum(values3) / 3.0
-                if mean > rolling_phase_limits[index]:
-                    breaches.append({
-                        "code": f"grid_import_phase_l{index + 1}_rolling3",
-                        "value_w": round(mean, 3),
-                        "limit_w": round(rolling_phase_limits[index], 3),
-                        "detail": f"3-sample mean PCC L{index + 1} import "
-                                  f"{mean:.1f} W exceeds {rolling_phase_limits[index]:.1f} W"})
+                rolling_phase_means[index] = sum(values3) / 3.0
     window_energy = _integrate_research_samples(window_samples)
     window_import_wh = window_energy["energy_wh"]["grid_import_power_w"]
+    window_export_wh = window_energy["energy_wh"]["grid_export_power_w"]
+    window_net_wh = window_energy["grid_energy"]["net_wh"]
     baseline_equiv_wh = baseline_total * window_energy["duration_s"] / 3600.0
     energy_limit_wh = round(baseline_equiv_wh + energy_margin_wh, 6)
-    if observation_active and window_energy["covered_s"] > 0.0 and \
-            window_import_wh > energy_limit_wh:
-        breaches.append({
-            "code": "grid_import_energy_threshold",
-            "value_wh": window_import_wh, "limit_wh": energy_limit_wh,
-            "detail": f"Window sample-integrated grid import {window_import_wh:.4f} Wh "
-                      f"exceeds {energy_limit_wh:.4f} Wh"})
+    additional_import_wh = round(window_import_wh - baseline_equiv_wh, 6)
+
+    row_specs = [
+        ("grid_import_total_threshold", "PCC total import", "instantaneous",
+         "PCC total instantaneous import <= baseline total + total margin",
+         "W", pcc_total, total_limit, baseline_total, total_margin,
+         (f"PCC total import {pcc_total:.1f} W exceeds {total_limit:.1f} W"
+          if pcc_total is not None else None)),
+        *[
+            (f"grid_import_phase_l{index + 1}_threshold",
+             f"PCC L{index + 1} import", "instantaneous",
+             f"PCC L{index + 1} instantaneous import <= baseline L{index + 1} + phase margin",
+             "W", phases[index], phase_limits[index], baseline_phases[index],
+             phase_margin,
+             (f"PCC L{index + 1} import {phases[index]:.1f} W exceeds "
+              f"{phase_limits[index]:.1f} W" if phases[index] is not None else None))
+            for index in range(3)
+        ],
+        ("grid_import_total_rolling3", "PCC total 3-sample rolling mean",
+         "3-sample rolling mean",
+         "3-sample mean PCC total import <= baseline total + rolling total margin",
+         "W", rolling_total_mean, rolling_total_limit, baseline_total,
+         rolling_total_margin,
+         (f"3-sample mean PCC total import {rolling_total_mean:.1f} W "
+          f"exceeds {rolling_total_limit:.1f} W"
+          if rolling_total_mean is not None else None)),
+        *[
+            (f"grid_import_phase_l{index + 1}_rolling3",
+             f"PCC L{index + 1} 3-sample rolling mean",
+             "3-sample rolling mean",
+             f"3-sample mean PCC L{index + 1} import <= baseline L{index + 1} + rolling phase margin",
+             "W", rolling_phase_means[index], rolling_phase_limits[index],
+             baseline_phases[index], rolling_phase_margin,
+             (f"3-sample mean PCC L{index + 1} import "
+              f"{rolling_phase_means[index]:.1f} W exceeds "
+              f"{rolling_phase_limits[index]:.1f} W"
+              if rolling_phase_means[index] is not None else None))
+            for index in range(3)
+        ],
+        ("grid_import_energy_threshold", "Window gross grid import energy",
+         "window integrated energy",
+         "Sample-integrated gross grid import <= baseline-equivalent + energy margin",
+         "Wh", window_import_wh, energy_limit_wh, round(baseline_equiv_wh, 6),
+         energy_margin_wh,
+         (f"Window sample-integrated grid import {window_import_wh:.4f} Wh "
+          f"exceeds {energy_limit_wh:.4f} Wh")),
+    ]
+    now_dt = (parse_timestamp(live.get("timestamp"))
+              or parse_timestamp(iso_now()) or datetime.now(timezone.utc))
+    now_iso = now_dt.isoformat()
+    tracking = session.setdefault("research_breach_tracking", {})
+    if not isinstance(tracking, dict):
+        tracking = {}
+        session["research_breach_tracking"] = tracking
+    rows: list[dict[str, Any]] = []
+    breaches: list[dict[str, Any]] = []
+    for (code, label, interval, criterion, unit, actual, threshold, baseline,
+         margin, detail) in row_specs:
+        energy_row = code == "grid_import_energy_threshold"
+        applicable = actual is not None and (
+            not energy_row or window_energy["covered_s"] > 0.0)
+        currently_exceeded = bool(observation_active and applicable and
+                                  actual > threshold)
+        if observation_active and applicable:
+            entry = tracking.get(code) if isinstance(tracking.get(code), dict) else {}
+            entry = dict(entry)
+            if currently_exceeded:
+                entry.setdefault("first_exceeded_at", now_iso)
+                entry["last_exceeded_at"] = now_iso
+                entry["currently_exceeded"] = True
+                tracking[code] = entry
+            elif entry:
+                if entry.get("currently_exceeded"):
+                    entry["cleared_at"] = now_iso
+                entry["currently_exceeded"] = False
+                tracking[code] = entry
+        else:
+            entry = tracking.get(code) if isinstance(tracking.get(code), dict) else {}
+            entry = dict(entry)
+            if entry:
+                entry["currently_exceeded"] = False
+                tracking[code] = entry
+        ever_exceeded = bool(entry.get("first_exceeded_at"))
+        if not observation_active:
+            status = "baseline phase (not evaluated)"
+            violation_state = "not_evaluated"
+        elif not applicable:
+            status = ("awaiting samples" if energy_row or actual is None
+                      else "insufficient data")
+            violation_state = "not_evaluated"
+        elif currently_exceeded:
+            status = "currently exceeded"
+            violation_state = "current"
+        elif ever_exceeded:
+            status = "previously exceeded; now within threshold"
+            violation_state = "historical_only"
+        else:
+            status = "within threshold"
+            violation_state = "none"
+        row = {
+            "code": code, "label": label, "criterion": criterion,
+            "interval": interval, "unit": unit,
+            "actual": (round(actual, 4) if actual is not None else None),
+            "threshold": (round(threshold, 4) if threshold is not None else None),
+            "baseline": (round(baseline, 4) if baseline is not None else None),
+            "margin": margin,
+            "evaluated": bool(observation_active and applicable),
+            "currently_exceeded": currently_exceeded,
+            "current_violation": currently_exceeded,
+            "historical_violation": ever_exceeded,
+            "previously_exceeded": bool(ever_exceeded and not currently_exceeded),
+            "violation_state": violation_state,
+            "status": status,
+            "first_exceeded_at": entry.get("first_exceeded_at"),
+            "last_exceeded_at": entry.get("last_exceeded_at"),
+            "cleared_at": entry.get("cleared_at"),
+        }
+        rows.append(row)
+        if currently_exceeded:
+            breach = {
+                "code": code,
+                "detail": detail,
+                "first_exceeded_at": entry.get("first_exceeded_at"),
+                "interval": interval,
+                "criterion": criterion,
+                "baseline": row["baseline"],
+                "threshold": row["threshold"],
+                "current_violation": True,
+                "historical_violation": ever_exceeded,
+            }
+            if energy_row:
+                breach["value_wh"] = round(actual, 4)
+                breach["limit_wh"] = round(threshold, 4)
+            else:
+                breach["value_w"] = round(actual, 3)
+                breach["limit_w"] = round(threshold, 3)
+            breaches.append(breach)
+
+    baseline_samples = session.get("research_baseline_samples") or []
+    baseline_energy = _integrate_research_samples(baseline_samples)
+    verified_at = parse_timestamp(session.get("current_verified_at"))
+    since_verified = None
+    if verified_at is not None:
+        since_verified = max(0.0, (now_dt - verified_at).total_seconds())
+    settling_active = bool(
+        observation_active and since_verified is not None and
+        since_verified < RESEARCH_SETTLING_WINDOW_S)
+    workflow_phase = ("baseline" if not observation_active else
+                      "settling" if settling_active else "observing")
     return {
         "enabled": True,
         "baseline_total_import_w": round(baseline_total, 3),
@@ -1450,18 +1580,61 @@ def _evaluate_research_grid_import(session: Mapping[str, Any],
         "current": {
             "at": iso_now(), "pcc_total_w": pcc_total,
             "pcc_phase_w": phases,
+            "instantaneous_import_w": (round(max(0.0, pcc_total), 3)
+                                       if pcc_total is not None else None),
+            "instantaneous_export_w": (round(max(0.0, -pcc_total), 3)
+                                       if pcc_total is not None else None),
+            "rolling_total_w": (round(rolling_total_mean, 3)
+                                if rolling_total_mean is not None else None),
+            "rolling_phase_w": [round(v, 3) if v is not None else None
+                                for v in rolling_phase_means],
             "window_grid_import_wh": window_import_wh,
+            "window_gross_import_wh": window_import_wh,
+            "window_gross_export_wh": window_export_wh,
+            "window_net_grid_wh": window_net_wh,
+            "baseline_equivalent_import_wh": round(baseline_equiv_wh, 6),
+            "additional_import_wh": additional_import_wh,
             "window_duration_s": window_energy["duration_s"],
+            "window_covered_s": window_energy["covered_s"],
+            "window_sample_count": window_energy["sample_count"],
+        },
+        "energy": {
+            "window": {
+                "gross_import_wh": window_import_wh,
+                "gross_export_wh": window_export_wh,
+                "net_grid_wh": window_net_wh,
+                "baseline_equivalent_import_wh": round(baseline_equiv_wh, 6),
+                "additional_import_vs_baseline_wh": additional_import_wh,
+                "duration_s": window_energy["duration_s"],
+                "covered_s": window_energy["covered_s"],
+                "sample_count": window_energy["sample_count"],
+            },
         },
         "observation": {
             "active": observation_active,
             "phase": "experimental" if observation_active else "baseline",
-            "baseline_sample_count": len(session.get("research_baseline_samples") or []),
+            "workflow_phase": workflow_phase,
+            "settling_active": settling_active,
+            "settling_window_s": RESEARCH_SETTLING_WINDOW_S,
+            "since_verified_s": (round(since_verified, 3)
+                                 if since_verified is not None else None),
+            "last_verified_at": session.get("current_verified_at"),
+            "baseline_sample_count": len(baseline_samples),
+            "baseline_started_at": baseline_energy["started_at"],
+            "baseline_ended_at": baseline_energy["ended_at"],
+            "baseline_duration_s": baseline_energy["duration_s"],
+            "baseline_covered_s": baseline_energy["covered_s"],
             "observation_sample_count": len(window_samples),
-            "observation_started_at": session.get("research_window_started_at"),
+            "observation_started_at": (
+                session.get("research_window_started_at") or
+                window_energy["started_at"]),
+            "observation_ended_at": window_energy["ended_at"],
+            "observation_duration_s": window_energy["duration_s"],
+            "observation_covered_s": window_energy["covered_s"],
         },
         "breach": bool(breaches),
         "breaches": breaches,
+        "criteria_rows": rows,
         "explanation": (
             "These are experimental abort criteria relative to the captured "
             "baseline, not an inverter protection or inverter fault. If the "
@@ -3861,6 +4034,7 @@ class InteractiveControlManager:
             session["research_energy_samples"] = []
             session["research_window_samples"] = []
             session["research_window_started_at"] = None
+            session["research_breach_tracking"] = {}
             if session["snapshot_complete"] and session["physical_snapshot"]:
                 from ari_sofar.command.recovery import _atomic_new, _digest
                 capture = {
@@ -4920,7 +5094,9 @@ class InteractiveControlManager:
                 firmware=getattr(device, "firmware", "") or "",
                 authorization=authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
-                current_value=current_value, action=action)
+                current_value=current_value,
+                current_verified_at=session.get("current_verified_at"),
+                action=action)
         else:
             preflight = evaluate_unbalanced_support_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
@@ -4983,6 +5159,80 @@ class InteractiveControlManager:
         outcome = dict(outcome)
         outcome["timing"] = timing
         return outcome
+
+    def _persist_verified_remote_power_readback(
+            self, device, readback_words: Sequence[int]) -> dict[str, Any]:
+        """Persist immediate gateway FC03 readback of 0x1105/5 as evidence.
+
+        Raw words are stored before decoded engineering values using the
+        existing additive auxiliary-evidence tables. This keeps subsequent
+        command preflight configuration consistency current without expanding
+        any acquisition allowlist or waiting for a diagnostics refresh.
+        """
+        words = [int(word) for word in readback_words]
+        decoded = decode_remote_power_block(words)
+        observed = datetime.now(timezone.utc)
+        snapshot_id = str(uuid.uuid4())
+        try:
+            from ari_sofar.measurements import BlockResult
+            from ari_sofar.storage import Store
+        except Exception as exc:  # pragma: no cover - import safety
+            return {"persisted": False, "error": f"{type(exc).__name__}: {exc}"}
+        store = Store(self.runtime.queries.path)
+        try:
+            store.begin_auxiliary(
+                snapshot_id, device.id, "physical_command_verified_readback",
+                observed.isoformat(), "sofar_g3_aux_122_research",
+                "physical-command-readback-v1",
+                "ari-sofar-physical-command-readback/1.0.0",
+                compatibility_status="documented_unverified", status="in_progress")
+            for index, field in enumerate(REMOTE_POWER_KEYS):
+                key = REMOTE_POWER_EVIDENCE_KEYS[field]
+                address = REMOTE_POWER_BLOCK_ADDRESS + index
+                word = words[index]
+                unit = REMOTE_POWER_DISPLAY[field]["unit"]
+                scale = REMOTE_POWER_DISPLAY[field]["scale"]
+                value = _remote_power_engineering(field, decoded[field])
+                block = BlockResult(
+                    name=key, address=address, count=1,
+                    request_started_at=observed, response_received_at=observed,
+                    latency_ms=None, raw=(word,), outcome="success")
+                block_id = store.add_auxiliary_block(snapshot_id, key, block)
+                payload = {
+                    "block": key, "device_id": device.id, "address": address,
+                    "count": 1, "function_code": 3, "raw_words": [word],
+                    "fields": {key: {
+                        "parameter_id": key, "address": address, "word_offset": 0,
+                        "word_count": 1, "raw_words": [word],
+                        "decoded_candidate": value, "value": value,
+                        "unit": unit, "scale": scale,
+                        "data_type": ("I16" if field in (
+                            "reactive_power_setpoint_raw",
+                            "power_factor_setpoint_raw") else "U16"),
+                        "access": "R",
+                        "definition_source": ("Immediate gateway FC03 readback after "
+                                              "verified physical command"),
+                        "firmware_applicability": "V120005/01.36",
+                        "semantic_status": "documented_unverified",
+                    }},
+                }
+                store.add_auxiliary_value(
+                    block_id, payload, unit, "physical_command_readback",
+                    "documented_unverified",
+                    "gateway immediate FC03 readback after FC16 verified write",
+                    "ari-sofar-physical-command-readback/1.0.0")
+            store.finish_auxiliary(snapshot_id, observed.isoformat(), status="completed")
+            return {"persisted": True, "snapshot_id": snapshot_id,
+                    "observed_at": observed.isoformat(), "raw_words": words}
+        except Exception as exc:
+            try:
+                store.finish_auxiliary(snapshot_id, iso_now(), status="failed")
+            except Exception:
+                pass
+            return {"persisted": False,
+                    "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            store.close()
 
     def _execute_physical_command_body(
         self, device, session, authorization, *, proposed_value,
@@ -5850,6 +6100,10 @@ class InteractiveControlManager:
             })
             return outcome
 
+        persisted_readback = None
+        if is_remote_power:
+            persisted_readback = self._persist_verified_remote_power_readback(
+                device, readback_words)
         # Update current verified state only after readback matches.
         updated_verified = dict(current_verified)
         if is_block:
@@ -5862,6 +6116,7 @@ class InteractiveControlManager:
             session["current_verified_at"] = iso_now()
             session["research_window_started_at"] = iso_now()
             session["research_window_samples"] = []
+            session["research_breach_tracking"] = {}
         outcome = {
             "request_status": "success",
             "error_category": None,
@@ -5887,6 +6142,7 @@ class InteractiveControlManager:
             "telemetry_refresh": telemetry_refresh,
             "authorization": authorization.to_public_dict(),
             "current_verified_values": dict(updated_verified),
+            "persisted_readback": persisted_readback,
             "message": (f"FC16 write {register_hex} "
                         f"{self._format_value(current_block if is_block else current_scalar)}"
                         f" -> {self._format_value(proposed_value)} "
@@ -6637,6 +6893,7 @@ class InteractiveControlManager:
                             updated[step["parameter"]] = step["proposed_value"]
                         session["current_verified"] = updated
                         session["current_verified_at"] = iso_now()
+                        session["research_breach_tracking"] = {}
                     completed_steps.append({
                         "kind": step["kind"],
                         "register_address": register,
@@ -6785,10 +7042,62 @@ class InteractiveControlManager:
             if recapture:
                 live = _live_payload(self.runtime, device)
                 values = _research_values_from_live(live)
-                total = _finite_number_or_none(values.get("pcc_total_w"))
-                phases = [_finite_number_or_none(values.get(key)) for key in (
-                    "pcc_l1_active_power_w", "pcc_l2_active_power_w",
-                    "pcc_l3_active_power_w")]
+                captured_dt = parse_timestamp(live.get("timestamp")) or \
+                    datetime.now(timezone.utc)
+                captured_at = captured_dt.isoformat()
+                with self._lock:
+                    active_samples = (
+                        session.get("research_window_samples") or []
+                        if _research_observation_active(session) else
+                        session.get("research_baseline_samples") or [])
+                    recent = []
+                    for sample in reversed(active_samples):
+                        sample_ts = parse_timestamp(sample.get("at"))
+                        if sample_ts is None:
+                            continue
+                        if captured_dt.timestamp() - sample_ts.timestamp() > 10.0:
+                            continue
+                        recent.append(sample)
+                    recent.reverse()
+                # Average the recent stored interval when available; a single
+                # fresh live sample is used only when no interval exists yet.
+                totals = []
+                phase_values: list[list[float]] = [[], [], []]
+                for sample in recent:
+                    sample_values = sample.get("values") or {}
+                    sample_total = _finite_number_or_none(
+                        sample_values.get("pcc_total_w"))
+                    sample_phases = [
+                        _finite_number_or_none(sample_values.get(key))
+                        for key in ("pcc_l1_active_power_w",
+                                    "pcc_l2_active_power_w",
+                                    "pcc_l3_active_power_w")]
+                    if sample_total is not None:
+                        totals.append(max(0.0, sample_total))
+                    for index, value in enumerate(sample_phases):
+                        if value is not None:
+                            phase_values[index].append(max(0.0, value))
+                if totals:
+                    total = sum(totals) / len(totals)
+                    phases = [sum(items) / len(items) if items else None
+                              for items in phase_values]
+                    baseline_start = recent[0].get("at")
+                    baseline_end = recent[-1].get("at")
+                    baseline_duration = 0.0
+                    start_ts = parse_timestamp(baseline_start)
+                    end_ts = parse_timestamp(baseline_end)
+                    if start_ts is not None and end_ts is not None:
+                        baseline_duration = max(
+                            0.0, (end_ts - start_ts).total_seconds())
+                    sample_count = len(recent)
+                else:
+                    total = _finite_number_or_none(values.get("pcc_total_w"))
+                    phases = [_finite_number_or_none(values.get(key)) for key in (
+                        "pcc_l1_active_power_w", "pcc_l2_active_power_w",
+                        "pcc_l3_active_power_w")]
+                    baseline_start = baseline_end = captured_at
+                    baseline_duration = 0.0
+                    sample_count = 1
                 if total is None or any(value is None for value in phases):
                     return {"request_status": "failure",
                             "error_category": "baseline_unavailable",
@@ -6797,10 +7106,15 @@ class InteractiveControlManager:
                 updates["baseline_total_import_w"] = round(max(0.0, total), 3)
                 updates["baseline_phase_import_w"] = [
                     round(max(0.0, value), 3) for value in phases]
-                updates["baseline_captured_at"] = iso_now()
+                updates["baseline_captured_at"] = captured_at
+                updates["baseline_window_started_at"] = baseline_start
+                updates["baseline_window_ended_at"] = baseline_end
+                updates["baseline_window_duration_s"] = round(baseline_duration, 3)
+                updates["baseline_sample_count"] = sample_count
             with self._lock:
                 envelope.update(updates)
                 envelope["enabled"] = True
+                session["research_breach_tracking"] = {}
                 after_snapshot = {key: envelope.get(key) for key in envelope}
                 before_snapshot = {key: before.get(key) for key in envelope}
             self._record_event(session, "interactive_control_research_envelope_updated", {

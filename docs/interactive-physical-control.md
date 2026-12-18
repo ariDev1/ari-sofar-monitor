@@ -665,12 +665,14 @@ Self-use/Passive); Passive battery/grid scheduling (Gdes/Blo/Bup with Blo≤Bup,
 shown only when Passive is verified); and AC power regulation. Reactive power
 target is the physically commissioned `0x1105/5` command; Power factor and
 active input/output limits are visibly marked prepared/not commissioned and are
-not executable. Reactive command values (percent/raw) are visually distinct
-from measured inverter Q in var; the 10 kVA approximate conversion is labelled
-assumed/unverified. Self-use hides Passive scheduling unobtrusively without
-warning banners. A compact session toolbar keeps session state, remaining time/
-commands, Restore & finish and a compact authorization dialog; emergency
-breach/restoration warnings remain prominent.
+not executable. Reactive command values (percent/raw), measured inverter Q, baseline Q and Δ
+from baseline are visually distinct; command sign and measured reported sign
+are labelled separately and no power base or %→var conversion is claimed.
+Self-use collapses the entire Passive scheduling group without reserving an
+empty grid column and without warning banners. A compact session toolbar keeps
+session state, remaining time/commands, Restore & finish and a compact
+authorization dialog; neutral experimental states are separated from
+actionable warnings and critical alerts (see section 18).
 
 The existing measurement section includes a timestamped baseline comparison
 (captured from a recent window of persisted snapshots; baseline mean, current,
@@ -683,3 +685,79 @@ gap-aware samples, auto/manual scaling, zero reference, event markers and
 details are rendered only in the existing Diagnostics utility. No gateway
 permission, physical command scope, acquisition owner or backend control contract
 was changed.
+
+
+## 18. Repeated 0x1105/5 reactive-Q corrections, quantitative criteria and workflow states
+
+**Root cause of repeated Q refusals.** Production audit rows showed two
+verified `0x1105/5` FC16 writes and readbacks (`-10 -> 0`, `-23 -> 0` restored)
+while the persisted auxiliary diagnostics for `0x1105-0x1109` still carried
+old `2026-12-14` timestamps with the original block. Subsequent applies
+compared those stale persisted words with the session's verified applied block
+and refused with `persisted_remote_power_mismatch` before reaching the fresh
+gateway FC03 pre-write readback. The correction keeps the mandatory immediate
+gateway pre-write readback, immediate post-write readback match, configuration
+consistency checks, electrical/BMS/freshness protections and exact restoration.
+After a verified `0x1105/5` apply/restore, the immediate gateway FC03 readback
+words are persisted (raw words first, then decoded values) via the existing
+additive auxiliary-evidence tables so the next preflight sees current evidence.
+In addition, a persisted block that is demonstrably older than
+`session.current_verified_at` is treated as stale evidence with an explicit
+warning (`persisted_remote_power_evidence_stale`) rather than blocking an
+apply/restore; fresh gateway FC03 pre-write readback still verifies the live
+device matches the last verified state (or original restoration target).
+Genuinely newer/fresh persisted external configuration differences still block
+(`persisted_remote_power_mismatch` / `unexpected_physical_remote_power_difference`).
+Repeated Q adjustments require no session restart.
+
+**Panel states and alert hierarchy.** Verified differences from the captured
+original are normal neutral session state ("Session experiment active —
+original configuration differs ...; Restore & finish returns exact original"),
+never a permanent yellow/red restoration warning. Yellow actionable warnings
+are reserved for conditions requiring action: grid-import criteria breach,
+authorization/session time or restoration-only authorization needed. Prominent
+critical alerts are shown for confirmed active faults/BMS protection,
+uncertain/readback-mismatched physical writes and failed restoration. The
+mandatory electrical/BMS/freshness readiness summary is shown separately from
+the experimental grid-import criteria.
+
+**Reactive presentation and fine resolution.** The panel shows proposed
+(requested command %) Q target with raw value, verified command target, measured
+inverter Q total (reported register sign), instrument baseline Q and Δ from
+baseline (observation mean). Command sign (`+` inverter-end leading / `−`
+lagging) and measured reported sign are explicitly separate; the power base is
+not claimed and no `% → var` conversion is inferred. Slider and numeric entry
+use authorized bounds with 0.1 % (one raw step) resolution and client/server
+validation; no authorization scope was expanded.
+
+**Baseline/observation workflow.** The integrated panel contains a compact
+five-phase workflow: baseline acquisition → verified application → settling
+(10 s after verified change) → observation → restoration, with baseline/
+observation durations and sample counts and the last verified timestamp.
+Research baseline capture/recapture is available beside the workflow (bounded
+criteria margins remain in the collapsible criteria config), and the existing
+instrument timestamped baseline strip remains available for measurement
+baseline Q/Δ. Experimental criteria rows show criterion, actual, threshold,
+baseline, interval, first-exceeded time and current vs historical-only
+violation status. Evaluation tracks first/last exceeded and cleared timestamps
+per criterion for the current observation window, persists across refreshes,
+and resets when a new verified setting or criteria/baseline recapture starts.
+Instantaneous PCC import/export, 3-sample rolling mean, window gross import/
+export energy, net energy (import − export), baseline-equivalent import and
+additional import relative to baseline are distinguished; session-wide
+integrated energy remains separate from the current-setting window.
+
+**Panel cleanup and verification.** The restored `0x1105` readback response and
+diagnostics stay out of the primary panel as raw JSON; the primary panel shows
+plain-language verified readback summaries while Diagnostics retains exact
+proposed/readback/preflight/persisted evidence. A DOM child-append bug that
+produced `[object HTMLSpanElement]` in the energy row is fixed by appending
+elements (not string-coercing them). Unavailable Passive scheduling is collapsed
+in Self-use so the adaptive grid uses two balanced columns. Existing WebSocket
+stream, single-owner acquisition, themes, short/long history windows and gap
+handling are unchanged; no gateway permission, command scope or new UI framework
+was added. Focused synthetic tests cover repeated Q applies with delayed
+diagnostics, persisted immediate readback evidence, fresh external mismatch
+blocking, quantitative current/historical criterion tracking, workflow phases,
+neutral/actionable/critical alert separation, 0.1 % validation, baseline Q
+presentation and DOM cleanup.

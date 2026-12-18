@@ -11,7 +11,7 @@ import {renderInternal, setupInternal} from "./internal.js";
 import {setupWorkspace, updateSummaries, isPanelContentHidden, isFocusMode,
   onPanelExpanded, onFocusChange} from "./workspace.js";
 import {setupMeasurementPresentation} from "./measurement-presentation.js";
-import {setupBaseline, recordSnapshot} from "./baseline.js";
+import {setupBaseline, recordSnapshot, renderBaseline} from "./baseline.js";
 import {setupInverterControl} from "./inverter-control.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
@@ -224,7 +224,7 @@ async function refresh(id = selected, token = generation, options = {}) {
     if (snapshot?.cycle?.started_at && data.cycle?.started_at &&
         data.cycle.started_at < snapshot.cycle.started_at) return;
     snapshot = data;
-    recordSnapshot(data);
+    recordSnapshot(data, {render: !isFocusMode()});
     // Focus mode hides the measurement workspace; do not redraw hidden tables
     // or animated bars while focused. Leaving focus re-renders this same data.
     if (!isFocusMode()) {
@@ -406,6 +406,7 @@ async function init() {
       if (snapshot) {
         renderMeasurements(snapshot, devices.get(selected), lastStatus);
         renderInternal(snapshot);
+        renderBaseline();
         updateSummaries({snapshot, status: lastStatus,
           quadrant: quadrantSummary(snapshot)});
         if (!acquisitionPending && acquisition) renderAcquisition(acquisition);

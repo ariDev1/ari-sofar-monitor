@@ -68,6 +68,16 @@ const SCHEDULE_FIELDS = [
   {key: "bup_w", short: "bup", title: "Bup",
    semantics: "+ maximum battery charging"},
 ];
+const CRITERIA_SPECS = [
+  ["total_margin_w", "Total margin", "W", "0.1"],
+  ["phase_margin_w", "Phase margin", "W", "0.1"],
+  ["rolling_total_margin_w", "Rolling total margin", "W", "0.1"],
+  ["rolling_phase_margin_w", "Rolling phase margin", "W", "0.1"],
+  ["energy_margin_wh", "Window energy margin", "Wh", "0.01"],
+];
+const CRITICAL_BLOCKER_CODES = new Set([
+  "confirmed_fault_active", "bms_protection_active", "bms_communication_fault",
+]);
 
 const state = {
   host: null,
@@ -176,6 +186,45 @@ function formatNumber(value, unit = "") {
 function formatWh(value) {
   if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
   return `${Number(value).toFixed(4)} Wh`;
+}
+
+function formatSeconds(value) {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
+  return `${Number(value).toFixed(1)} s`;
+}
+
+function formatSigned(value, unit = "") {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
+  const number = Number(value);
+  return `${number > 0 ? "+" : ""}${formatNumber(number, unit)}`;
+}
+
+function describeReadbackValue(value) {
+  if (value === null || value === undefined) return "—";
+  if (typeof value !== "object") return String(value);
+  if (Object.prototype.hasOwnProperty.call(value, "gdes_w")) {
+    return `Gdes ${value.gdes_w} W, Blo ${value.blo_w} W, Bup ${value.bup_w} W`;
+  }
+  if (Object.prototype.hasOwnProperty.call(value, "reactive_power_setpoint_raw")) {
+    const flags = value.power_control_flags;
+    const parts = [`flags ${flags} (0x${(Number(flags) & 0xFFFF).toString(16).toUpperCase().padStart(4, "0")})`];
+    if (Number.isInteger(value.reactive_power_setpoint_raw)) {
+      parts.push(`reactive Q raw ${value.reactive_power_setpoint_raw} ` +
+        `(${Number((value.reactive_power_setpoint_raw * 0.1).toFixed(4))} %)`);
+    }
+    if (Number.isInteger(value.power_factor_setpoint_raw)) {
+      parts.push(`PF raw ${value.power_factor_setpoint_raw} ` +
+        `(${Number((value.power_factor_setpoint_raw * 0.01).toFixed(4))} p.u.)`);
+    }
+    if (Number.isInteger(value.active_export_limit_raw)) {
+      parts.push(`export ${Number((value.active_export_limit_raw * 0.1).toFixed(1))} %`);
+    }
+    if (Number.isInteger(value.active_import_limit_raw)) {
+      parts.push(`import ${Number((value.active_import_limit_raw * 0.1).toFixed(1))} %`);
+    }
+    return parts.join(", ");
+  }
+  return Object.entries(value).map(([key, item]) => `${key} ${item}`).join(", ");
 }
 
 function parameterByKey(payload, key) {
@@ -439,6 +488,10 @@ function mountSkeleton() {
   const authorizationState = el("span", {id: "control-authorization-state"}, "Authorization: none");
   const budgetState = el("span", {id: "control-budget-state"}, "Remaining: —");
   statusHints.append(sessionState, authorizationState, budgetState);
+  const criticalAlerts = el("div", {className: "control-critical-alerts",
+    id: "control-critical-alerts", role: "alert", "aria-live": "assertive"});
+  const warningBanner = el("p", {className: "control-warning-banner",
+    id: "control-warning-banner", role: "status", "aria-live": "polite"}, "");
   const message = el("p", {className: "control-message", id: "control-message",
     role: "status", "aria-live": "polite"}, "");
   const gridBreach = el("p", {className: "control-breach", id: "control-grid-breach"}, "");
@@ -446,8 +499,10 @@ function mountSkeleton() {
     id: "control-restoration-state"}, "Original configuration verified");
   const energySession = el("span", {className: "control-energy-compact", id: "control-energy-session"}, "");
   const energyWindow = el("span", {className: "control-energy-compact", id: "control-energy-window"}, "");
-  statusBand.append(statusLeft, statusHints, message, gridBreach, restorationState,
-    el("div", {className: "control-energy-row"}, energySession, energyWindow));
+  const energyRow = el("div", {className: "control-energy-row"});
+  energyRow.append(energySession, energyWindow);
+  statusBand.append(statusLeft, statusHints, criticalAlerts, warningBanner, message,
+    gridBreach, restorationState, energyRow);
 
   // Session authorization stays a compact dialog opened only when needed.
   const authModal = el("div", {className: "control-auth-modal", id: "control-auth-modal"});
@@ -527,14 +582,17 @@ function mountSkeleton() {
   const modeApply = el("button", {type: "button", className: "control-apply", id: "control-mode-apply"}, "Apply mode");
   const modeVerified = el("span", {className: "control-verified", id: "control-mode-verified"}, "Verified: —");
   modeRow.append(modeSelect, modeApply);
-  settingsCard.append(modeHeading, modeRow, modeVerified,
-    el("p", {className: "control-note control-note-compact"}, "Modes beyond Self-use/Passive remain uncommissioned."));
+  const scheduleHint = el("span", {className: "control-inline-hint",
+    id: "control-schedule-hint"}, "Only in Passive mode");
+  const modeNote = el("p", {className: "control-note control-note-compact"}, "");
+  modeNote.append(scheduleHint,
+    " · Modes beyond Self-use/Passive remain uncommissioned.");
+  settingsCard.append(modeHeading, modeRow, modeVerified, modeNote);
 
   // Battery and grid scheduling (Passive)
   const scheduleBlock = el("section", {className: "control-card control-setting-block", id: "control-schedule-block"});
   const scheduleHeading = el("div", {className: "control-setting-heading"});
-  scheduleHeading.append(el("h4", {}, "Battery & grid scheduling"),
-    el("span", {className: "control-actual-line", id: "control-schedule-hint"}, ""));
+  scheduleHeading.append(el("h4", {}, "Battery & grid scheduling"));
   scheduleBlock.append(scheduleHeading);
   const scheduleBody = el("div", {id: "control-schedule-body"});
   const scheduleRows = {};
@@ -583,6 +641,8 @@ function mountSkeleton() {
     el("span", {className: "control-commission-tag control-commissioned"}, "commissioned 0x1105/5"));
   const remoteVerified = el("span", {className: "control-verified control-verified-command",
     id: "control-remote-verified"}, "Verified command target: —");
+  const remoteProposed = el("span", {className: "control-verified control-verified-proposed",
+    id: "control-remote-proposed"}, "Proposed Q target: —");
   const remoteSlider = el("input", {type: "range", id: "control-reactive-slider",
     step: "0.1", value: "0", "aria-label": "Reactive power target slider percent"});
   const remoteValue = el("input", {type: "number", id: "control-remote-value",
@@ -611,11 +671,58 @@ function mountSkeleton() {
     preparedRows.append(row);
     preparedInputs[id] = value;
   }
-  remoteBlock.append(remoteHeading, reactiveTitle, remoteVerified, reactiveInputRow,
-    remoteActual, remoteNote, preparedRows);
+  remoteBlock.append(remoteHeading, reactiveTitle, remoteVerified, remoteProposed,
+    reactiveInputRow, remoteActual, remoteNote, preparedRows);
+
+  // Experiment baseline / workflow / quantitative grid-import criteria.
+  const experimentCard = el("section", {
+    className: "control-card control-experiment", id: "control-experiment-card"});
+  const experimentHeading = el("div", {className: "control-setting-heading"});
+  experimentHeading.append(el("h4", {}, "Experiment baseline & observation"),
+    el("span", {className: "control-commission-tag"}, "experimental abort criteria · not an electrical protection"));
+  const workflow = el("div", {className: "control-workflow", id: "control-workflow"});
+  const workflowSummary = el("p", {className: "control-note control-note-compact",
+    id: "control-workflow-summary"}, "No active session.");
+  const flowEnergy = el("p", {className: "control-note control-note-compact",
+    id: "control-flow-energy"}, "");
+  const protectionsNote = el("p", {className: "control-note control-note-compact",
+    id: "control-protections-note"}, "");
+  const criteriaHead = el("div", {className: "control-setting-heading"});
+  const criteriaCurrent = el("span", {className: "control-actual-line",
+    id: "control-criteria-current"}, "");
+  criteriaHead.append(el("h4", {}, "Grid-import criteria (relative to captured baseline)"),
+    criteriaCurrent);
+  const criteriaRows = el("div", {className: "control-criteria-rows",
+    id: "control-criteria-rows"});
+  const criteriaConfig = el("details", {className: "control-criteria-config",
+    id: "control-criteria-config"});
+  criteriaConfig.append(el("summary", {}, "Criteria margins & research baseline capture"));
+  const criteriaGrid = el("div", {className: "control-criteria-grid"});
+  const criteriaInputs = {};
+  for (const [key, label, unit, step] of CRITERIA_SPECS) {
+    const input = el("input", {type: "number", id: `control-criteria-${key}`,
+      step, "aria-label": `${label} ${unit}`});
+    const wrap = el("label", {className: "control-field", for: input.id});
+    wrap.append(el("span", {}, `${label} (${unit})`), input);
+    criteriaGrid.append(wrap);
+    criteriaInputs[key] = input;
+  }
+  const criteriaSave = el("button", {type: "button", className: "control-apply",
+    id: "control-criteria-save"}, "Save criteria");
+  const baselineRecapture = el("button", {type: "button", className: "control-apply",
+    id: "control-baseline-recapture"}, "Capture / recapture research baseline");
+  const criteriaActions = el("div", {className: "control-button-row"});
+  criteriaActions.append(criteriaSave);
+  criteriaConfig.append(criteriaGrid, criteriaActions);
+  const experimentActions = el("div", {className: "control-button-row control-experiment-actions"});
+  experimentActions.append(baselineRecapture);
+  const experimentStatus = el("div", {className: "control-experiment-status"});
+  experimentStatus.append(workflowSummary, experimentActions);
+  experimentCard.append(experimentHeading, workflow, experimentStatus,
+    flowEnergy, protectionsNote, criteriaHead, criteriaRows, criteriaConfig);
 
   settingsGrid.append(settingsCard, scheduleBlock, remoteBlock);
-  shell.append(settingsStatus, statusBand, settingsGrid, authModal);
+  shell.append(settingsStatus, statusBand, settingsGrid, experimentCard, authModal);
   host.append(shell);
 
   state.elements = {
@@ -626,11 +733,15 @@ function mountSkeleton() {
     authorizeStart, authorizeRestore, startSession, cancelAuth, authStatusDetail,
     settingsStatus, modeHeading, modeActual: modeHeading.querySelector("#control-mode-actual") || document.getElementById("control-mode-actual"),
     modeSelect, modeApply, modeVerified,
-    scheduleBlock, scheduleBody, scheduleRows,
+    scheduleBlock, scheduleBody, scheduleRows, scheduleHint,
     bupApply, bupModeHint, bupReadback,
     remoteBlock, remoteSlider, remoteValue, remoteUnit, remoteApply, remoteVerified,
-    remoteActual, remoteNote, remoteState: document.getElementById("control-remote-state"),
+    remoteProposed, remoteActual, remoteNote, remoteState: document.getElementById("control-remote-state"),
     preparedInputs,
+    experimentCard, workflow, workflowSummary, flowEnergy, protectionsNote,
+    criteriaCurrent, criteriaRows, criteriaConfig, criteriaInputs,
+    criteriaSave, baselineRecapture,
+    criticalAlerts, warningBanner,
     restorationState, restoreFinish, gridBreach,
     energySession, energyWindow, message,
     sessionState, authorizationState, budgetState,
@@ -662,6 +773,7 @@ function mountSkeleton() {
     if (!Number.isFinite(value)) return;
     state.remoteDraftValue = value;
     remoteValue.value = String(value);
+    queueRender();
   });
   remoteValue.addEventListener("input", () => {
     const value = Number(remoteValue.value);
@@ -669,8 +781,15 @@ function mountSkeleton() {
     state.remoteDraftValue = value;
     remoteSlider.value = String(Math.min(Number(remoteSlider.max),
       Math.max(Number(remoteSlider.min), value)));
+    queueRender();
   });
   remoteApply.addEventListener("click", () => applyRemotePower());
+  criteriaSave.addEventListener("click", () => saveResearchEnvelope(false));
+  baselineRecapture.addEventListener("click", () => saveResearchEnvelope(true));
+  for (const input of Object.values(criteriaInputs)) {
+    input.addEventListener("input", () => { state.criteriaDirty = true; });
+    input.addEventListener("change", () => { state.criteriaDirty = true; });
+  }
   bupApply.addEventListener("click", () => applyBup());
   modeApply.addEventListener("click", () => applyMode());
   authOpen.addEventListener("click", () => {
@@ -840,16 +959,133 @@ function renderAuthorization(payload, manual, session) {
       : "Physical Apply controls remain disabled until authorization and session are active.")));
 }
 
+function criteriaBreachText(evaluation) {
+  const breaches = evaluation?.breaches || [];
+  if (!breaches.length) return "";
+  const rows = evaluation?.criteria_rows || [];
+  const summaries = breaches.slice(0, 2).map(item => {
+    const row = rows.find(entry => entry.code === item.code) || {};
+    const unit = row.unit || (item.value_wh !== undefined ? "Wh" : "W");
+    const actual = item.value_w ?? item.value_wh;
+    const threshold = item.limit_w ?? item.limit_wh;
+    const interval = row.interval || item.interval || "criterion";
+    const first = item.first_exceeded_at
+      ? ` · first exceeded ${formatTimestamp(item.first_exceeded_at)}` : "";
+    return `${row.label || item.code}: actual ${formatNumber(actual, unit)} vs threshold ` +
+      `${formatNumber(threshold, unit)} (baseline ${formatNumber(row.baseline, unit)} + margin ` +
+      `${row.margin ?? "—"} ${unit}; ${interval})${first}`;
+  });
+  const extra = breaches.length > 2 ? ` (+${breaches.length - 2} more criteria)` : "";
+  return `Grid-import criteria exceeded — experimental abort criteria, not an electrical ` +
+    `protection or inverter fault: ${summaries.join("; ")}${extra}. Stop/abort the experiment, ` +
+    "reduce requested grid exchange or restore the exact original configuration.";
+}
+
+function collectAlerts(payload, session) {
+  const critical = [];
+  const warnings = [];
+  const readiness = payload?.readiness || {};
+  for (const blocker of readiness.blockers || []) {
+    if (CRITICAL_BLOCKER_CODES.has(blocker.code)) {
+      critical.push({
+        title: "Fault / BMS protection",
+        detail: `${blocker.detail || blocker.code} (${blocker.code}).`,
+      });
+    }
+  }
+  if (readiness.overall_status === "BLOCKED_BY_FAULT" && !critical.length) {
+    critical.push({
+      title: "Inverter fault",
+      detail: "Control readiness reports BLOCKED_BY_FAULT; verify fault evidence before any further action.",
+    });
+  }
+  const apply = session?.last_apply || null;
+  if (apply) {
+    const status = String(apply.status || "");
+    const uncertain = apply.outcome_unknown === true ||
+      status === "PHYSICAL_WRITE_OUTCOME_UNKNOWN";
+    const mismatch = status === "PHYSICAL_READBACK_MISMATCH";
+    const failedAfterTransmission = apply.request_status === "failure" &&
+      (apply.physical_transmission === true || apply.executed === true);
+    if (uncertain || mismatch || failedAfterTransmission) {
+      critical.push({
+        title: uncertain ? "Uncertain physical write — verify and restore" :
+          mismatch ? "Physical write readback mismatch — verify and restore" :
+          "Physical write failed after transmission — verify and restore",
+        detail: `${apply.message || status || "Write failed"}. No automatic retry was performed.`,
+      });
+    } else if (apply.request_status === "failure") {
+      const blockers = (apply.blockers || []).map(item => item.code).filter(Boolean);
+      warnings.push(`Last command refused before any write (${status || apply.error_category || "refused"}` +
+        `${blockers.length ? `: ${blockers.join(", ")}` : ""}).`);
+    }
+  }
+  const restore = session?.last_restore || null;
+  if (restore && restore.request_status === "failure") {
+    const status = String(restore.status || "");
+    const blockers = (restore.blockers || []).map(item => item.code).filter(Boolean);
+    critical.push({
+      title: /OUTCOME_UNKNOWN|UNKNOWN/.test(status)
+        ? "Restoration outcome uncertain — verify and restore"
+        : "Restoration failed — exact original not verified",
+      detail: `${restore.message || status || restore.error_category || "Restoration failure"}` +
+        (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "") +
+        ". Verify physical readback and restore the exact original configuration.",
+    });
+  }
+  return {critical, warnings};
+}
+
+function energySummaryLine(label, item, evaluation = null, includeAdditional = false) {
+  if (!item) return `${label}: —`;
+  const wh = item.energy_wh || {};
+  const grossImport = wh.grid_import_power_w;
+  const grossExport = wh.grid_export_power_w;
+  const net = item.grid_energy?.net_wh ??
+    (grossImport !== null && grossImport !== undefined &&
+     grossExport !== null && grossExport !== undefined
+      ? Number((Number(grossImport) - Number(grossExport)).toFixed(6)) : null);
+  const parts = [
+    `${formatNumber(item.duration_s ?? 0, "s")} / ${item.sample_count ?? 0} samples`,
+    `gross import ${formatWh(grossImport)}`,
+    `gross export ${formatWh(grossExport)}`,
+    `net (import−export) ${formatWh(net)}`,
+  ];
+  if (includeAdditional) {
+    const additional = evaluation?.current?.additional_import_wh;
+    if (additional !== null && additional !== undefined) {
+      parts.push(`additional import vs baseline ${formatWh(additional)}`);
+    }
+  }
+  parts.push(
+    `battery charge ${formatWh(wh.battery_charge_power_w)}`,
+    `PV ${formatWh(wh.pv_power_w)}`,
+    `inverter ${formatWh(wh.inverter_ac_power_w)}`,
+    `load ${formatWh(wh.load_power_w)}`);
+  return `${label}: ${parts.join(" · ")}`;
+}
+
 function renderStatus(payload, manual, session) {
   const e = state.elements;
   const auth = manual.authorization || {};
   const restoration = manual.restoration || {};
-  const hold = manual.continuous_acquisition || {};
   const allowed = Boolean(payload.control_allowed);
+  const alerts = collectAlerts(payload, session);
+  e.criticalAlerts.replaceChildren();
+  for (const item of alerts.critical) {
+    const node = el("div", {className: "control-critical-alert", role: "alert"});
+    node.append(el("strong", {}, `CRITICAL · ${item.title}`),
+      el("span", {}, item.detail));
+    e.criticalAlerts.append(node);
+  }
+  e.criticalAlerts.hidden = alerts.critical.length === 0;
   let badgeText = "Locked";
   let badgeState = "idle";
   if (!allowed) { badgeText = "Forbidden"; badgeState = "danger"; }
-  else if (session && restoration.required) { badgeText = "Restore required"; badgeState = "warning"; }
+  else if (alerts.critical.length) { badgeText = "Critical alert"; badgeState = "danger"; }
+  else if (session && manual.restoration_renewal_available) {
+    badgeText = "Restore required"; badgeState = "warning";
+  }
   else if (session && auth.granted) { badgeText = "Session active"; badgeState = "good"; }
   else if (auth.granted) { badgeText = "Authorized"; badgeState = "accent"; }
   else if (state.error) { badgeText = "Unavailable"; badgeState = "danger"; }
@@ -880,19 +1116,59 @@ function renderStatus(payload, manual, session) {
       : auth.granted ? "Authorization active — start a session to enable controls." : "")
     : payload.control_forbidden_reason || ""));
   if (state.error) sameText(e.message, `${state.message || ""} Temporary API failure — showing last valid state.`.trim());
-  const breach = manual.grid_import_criteria?.evaluation?.breach;
-  sameText(e.gridBreach, breach
-    ? "Grid-import criteria exceeded — stop/abort, restore original configuration."
-    : "");
+  const warningParts = [];
+  if (session && manual.restoration_renewal_available) {
+    warningParts.push("Restoration authorization required — experimental authorization is " +
+      "expired or unavailable while the original configuration still differs. Use " +
+      "Restore & finish to authorize exact-original restoration; experimental writes remain disabled.");
+  }
+  if (session && auth.granted && auth.remaining_s !== null &&
+      Number(auth.remaining_s) < 120) {
+    warningParts.push(`Authorization expires in ${formatRemaining(auth.remaining_s)} — ` +
+      "reserve time to restore; experimental Apply stops on expiry.");
+  }
+  if (session && sessionSeconds !== null && sessionSeconds < 120 && !manual.restoration_renewal_available) {
+    warningParts.push(`Experimental session time remaining ${formatRemaining(sessionSeconds)} — ` +
+      "reserve time to restore; experimental Apply stops at the limit.");
+  }
+  warningParts.push(...alerts.warnings);
+  const warningText = warningParts.join(" ");
+  sameText(e.warningBanner, warningText);
+  e.warningBanner.hidden = !warningText;
+  const evaluation = manual.grid_import_criteria?.evaluation || {};
+  const breach = Boolean(evaluation.breach);
+  sameText(e.gridBreach, breach ? criteriaBreachText(evaluation) : "");
   e.gridBreach.hidden = !breach;
   const restorationDiff = restoration.differences || {};
-  const restorationText = restoration.required
-    ? `Original configuration differs (${Object.keys(restorationDiff).join(", ")}) — use Restore & finish.`
-    : session?.recovery_requires_reconciliation
-      ? "Original configuration verified — use Restore & finish to reconcile and close the session."
-      : "Original configuration verified";
+  const diffKeys = Object.keys(restorationDiff);
+  let restorationText;
+  let restorationActionable = false;
+  if (restoration.required) {
+    if (manual.restoration_renewal_available) {
+      restorationText = `Original configuration differs (${diffKeys.join(", ")}) — ` +
+        "restoration authorization is required to restore the exact original settings and finish.";
+      restorationActionable = true;
+    } else if (session && restoration.restore_available === false) {
+      restorationText = `Original configuration differs (${diffKeys.join(", ")}) — ` +
+        "restoration is currently unavailable; inspect authorization/session state before further action.";
+      restorationActionable = true;
+    } else {
+      restorationText = `Session experiment active — original configuration differs in ` +
+        `${diffKeys.length} setting${diffKeys.length === 1 ? "" : "s"} ` +
+        `(${diffKeys.join(", ")}) (expected during this session). ` +
+        "Restore & finish returns the exact captured original configuration.";
+    }
+  } else if (session?.recovery_requires_reconciliation) {
+    restorationText = "Original configuration verified — use Restore & finish to reconcile and close the session.";
+    restorationActionable = true;
+  } else if (session) {
+    restorationText = "Original configuration verified — no session setting differs from the captured original.";
+  } else {
+    restorationText = "No active session — original configuration not modified.";
+  }
   sameText(e.restorationState, restorationText);
   e.restorationState.dataset.required = String(Boolean(restoration.required));
+  e.restorationState.dataset.actionable = String(restorationActionable);
   e.restorationState.dataset.renewal = String(Boolean(manual.restoration_renewal_available));
   e.restoreFinish.disabled = Boolean(!allowed || !session || state.busy);
   e.restoreFinish.title = session
@@ -902,17 +1178,11 @@ function renderStatus(payload, manual, session) {
         : "Restore exact original settings, verify readback and close the session")
       : "Verify original configuration, end session and remove authorization")
     : "No active session";
-  // Compact session energy remains visible for the experiment.
+  // Session-wide and current-setting energy remain separate and explicit.
   const energy = manual.integrated_energy || {};
-  const energyText = (label, item) => {
-    if (!item) return `${label}: —`;
-    const wh = item.energy_wh || {};
-    return `${label}: grid import ${formatWh(wh.grid_import_power_w)} · export ${formatWh(wh.grid_export_power_w)} · ` +
-      `battery ${formatWh(wh.battery_charge_power_w)} · PV ${formatWh(wh.pv_power_w)} · ` +
-      `inverter ${formatWh(wh.inverter_ac_power_w)} · load ${formatWh(wh.load_power_w)}`;
-  };
-  sameText(e.energySession, energyText("Session", energy.session));
-  sameText(e.energyWindow, energyText("Since setting", energy.current_setting));
+  sameText(e.energySession, energySummaryLine("Session-wide energy", energy.session));
+  sameText(e.energyWindow, energySummaryLine("Current setting energy",
+    energy.current_setting, evaluation, true));
 }
 
 function renderSettings(payload, manual, session) {
@@ -947,9 +1217,12 @@ function renderSettings(payload, manual, session) {
   sameText(e.modeVerified, `Verified: ${verifiedMode ?? "—"} · ${modeLabel(verifiedMode)}`);
 
   const passiveActive = Number(verifiedActualMode(payload, manual)) === 3;
-  sameText(e.scheduleBlock.querySelector("#control-schedule-hint"),
+  sameText(e.scheduleHint,
     passiveActive ? "Passive mode active" : "Only in Passive mode");
   e.scheduleBlock.dataset.applicable = String(passiveActive);
+  // Collapse the whole unavailable Passive scheduling group in Self-use so
+  // the adaptive grid does not reserve an empty column.
+  e.scheduleBlock.hidden = !passiveActive;
   if (e.scheduleBody) e.scheduleBody.hidden = !passiveActive;
   const displayValues = scheduleControlValues(payload, manual, session, {clamp: true});
   const rawValues = scheduleControlValues(payload, manual, session);
@@ -987,7 +1260,9 @@ function renderSettings(payload, manual, session) {
   if (lastApply.readback) {
     const readbackValue = lastApply.readback.decoded ?? lastApply.readback.value;
     sameText(e.bupReadback,
-      `Last readback: ${typeof readbackValue === "object" ? JSON.stringify(readbackValue) : readbackValue} · match=${lastApply.readback.match}`);
+      `Last verified readback: ${describeReadbackValue(readbackValue)} · ` +
+      `observed ${formatTimestamp(lastApply.readback.observed_at)} · ` +
+      `readback ${lastApply.readback.match === true ? "verified" : "not verified"}`);
   } else {
     sameText(e.bupReadback, "Verified: " + SCHEDULE_FIELDS.map(spec => {
       const rb = parameterByKey(payload, spec.key).latest_verified_readback || {};
@@ -1039,19 +1314,32 @@ function renderSettings(payload, manual, session) {
   sameText(e.remoteState, `Flags ${formatRemoteRaw(flags)} · ` +
     `${(Number(flags) & 2) ? "reactive enabled" : "reactive inactive"}`);
   sameText(e.remoteVerified,
-    `Verified target: Q ${qValue ?? "—"} % (raw ${qRaw ?? "—"}) · PF ${pfValue ?? "—"} p.u. · ` +
-    `export ${exportValue ?? "—"} % · import ${importValue ?? "—"} %`);
+    `Verified Q target (command % sign): Q ${qValue ?? "—"} % (raw ${qRaw ?? "—"}) · ` +
+    `PF ${pfValue ?? "—"} p.u. · export ${exportValue ?? "—"} % · import ${importValue ?? "—"} %`);
+  const proposedRaw = Number.isFinite(Number(qDraft))
+    ? Math.round(Number(qDraft) / 0.1) : null;
+  sameText(e.remoteProposed,
+    proposedRaw !== null
+      ? `Proposed Q target (requested command %): ${Number(qDraft).toFixed(1)} % ` +
+        `(raw ${proposedRaw})${state.remoteDraftValue === null ? " · matches verified" : ""} ` +
+        "· resolution 0.1 % (1 raw = 0.1 %)"
+      : "Proposed Q target: — (enter requested Q %) · resolution 0.1 % (1 raw = 0.1 %)");
   const measuredQ = manual.live?.values?.inverter_reactive_power_total_var;
   const qBaseline = baselineForField("inverter_reactive_power_total");
-  const actualQText = measuredQ === null || measuredQ === undefined
-    ? "Measured inverter Q total: — (direct 0x0486 unavailable)"
-    : `Measured inverter Q total: ${formatNumber(measuredQ, "var")}` +
-      (qBaseline.baseline === null ? "" :
-        ` · baseline ${formatNumber(qBaseline.baseline, "var")} · Δ ${qBaseline.difference === null ? "—" :
-          `${qBaseline.difference > 0 ? "+" : ""}${formatNumber(qBaseline.difference, "var")}`}`) +
-      ` · -1 % assumes ~-100 var at a 10 kVA base (unverified)`;
+  const baselineQText = qBaseline.baseline === null
+    ? "Baseline Q: — (capture an instrument baseline)"
+    : `Baseline Q: ${formatNumber(qBaseline.baseline, "var")} · ` +
+      `Δ from baseline (observation mean): ` +
+      `${qBaseline.difference === null ? "—" : formatSigned(qBaseline.difference, "var")}`;
+  const actualQText = (measuredQ === null || measuredQ === undefined
+    ? "Measured inverter Q total (reported sign): — (0x0486 unavailable)"
+    : `Measured inverter Q total (reported sign): ${formatSigned(measuredQ, "var")}`) +
+    ` · ${baselineQText} · Command % sign (+lead/−lag) is separate from measured ` +
+    "register sign; power base not established (no %→var conversion inferred).";
   sameText(e.remoteActual, actualQText);
-  sameText(e.remoteNote, remoteReason || "One atomic five-word write preserves unrelated fields; exact original restored first.");
+  sameText(e.remoteNote, remoteReason ||
+    `Authorized Q ${qMin}..${qMax} % · 0.1 % steps (1 raw = 0.1 %) · atomic five-word write ` +
+    "preserves unrelated fields; exact original restored first.");
   if (e.preparedInputs) {
     sameText(e.preparedInputs["control-pf"], pfValue === null ? "—" : pfValue.toFixed(2));
     sameText(e.preparedInputs["control-import"], importValue === null ? "—" : String(importValue));
@@ -1423,6 +1711,241 @@ function renderAdvanced(payload, manual, session) {
   }
 }
 
+function renderExperiment(payload, manual, session) {
+  const e = state.elements;
+  const criteria = manual.grid_import_criteria || {};
+  const envelope = criteria.envelope || {};
+  const evaluation = criteria.evaluation || null;
+  const current = evaluation?.current || {};
+  const observation = evaluation?.observation || {};
+  const restoration = manual.restoration || {};
+  const busy = state.busy;
+  const allowed = Boolean(payload.control_allowed);
+  const lastApply = session?.last_apply || null;
+  const lastRestore = session?.last_restore || null;
+  const formatCriterionValue = (value, unit) => {
+    if (value === null || value === undefined) return "—";
+    return unit === "Wh" ? formatWh(value) : formatNumber(value, unit);
+  };
+
+  for (const [key] of CRITERIA_SPECS) {
+    const input = e.criteriaInputs[key];
+    if (!input) continue;
+    const limits = envelope.hard_limits?.[key] || {};
+    if (limits.min !== undefined) input.min = String(limits.min);
+    if (limits.max !== undefined) input.max = String(limits.max);
+    input.title = `Bounded session envelope: ${limits.min ?? "—"}..${limits.max ?? "—"} ${limits.unit || ""}`;
+    if (!state.criteriaDirty && session && envelope[key] !== undefined) {
+      input.value = String(envelope[key]);
+    }
+    input.disabled = Boolean(!session || busy || !allowed);
+  }
+  e.criteriaSave.disabled = Boolean(!session || busy || !allowed);
+  e.baselineRecapture.disabled = Boolean(!session || busy || !allowed);
+
+  const readiness = payload.readiness || {};
+  sameText(e.protectionsNote,
+    "Mandatory electrical/BMS/freshness protections remain separate from experimental criteria " +
+    `(readiness: ${readiness.overall_status || "—"}); writes still require fresh evidence, ` +
+    "authorization and immediate pre-write gateway readback.");
+
+  const flowParts = [];
+  const livePcc = manual.live?.values?.pcc_total_w;
+  if (livePcc !== null && livePcc !== undefined && Number.isFinite(Number(livePcc))) {
+    const value = Number(livePcc);
+    flowParts.push(`PCC instantaneous: signed ${formatNumber(value, "W")} ` +
+      `(${value >= 0 ? "grid import" : "grid export"} ${formatNumber(Math.abs(value), "W")})`);
+  } else {
+    flowParts.push("PCC instantaneous: —");
+  }
+  if (evaluation) {
+    const rollingPhases = Array.isArray(current.rolling_phase_w) ? current.rolling_phase_w : [];
+    flowParts.push(`Rolling 3-sample mean: total ${formatNumber(current.rolling_total_w, "W")} · ` +
+      `phases ${rollingPhases.map((value, index) =>
+        `L${index + 1} ${formatNumber(value, "W")}`).join(" / ")}`);
+    const windowEnergy = evaluation.energy?.window || {};
+    if ((observation.observation_sample_count || 0) > 0) {
+      flowParts.push(`Current setting window (${formatSeconds(windowEnergy.duration_s)}, ` +
+        `${windowEnergy.sample_count ?? 0} samples): gross import ${formatWh(windowEnergy.gross_import_wh)}` +
+        ` · gross export ${formatWh(windowEnergy.gross_export_wh)}` +
+        ` · net (import−export) ${formatWh(windowEnergy.net_grid_wh)}` +
+        ` · baseline-equivalent import ${formatWh(windowEnergy.baseline_equivalent_import_wh)}` +
+        ` · additional import vs baseline ${formatWh(windowEnergy.additional_import_vs_baseline_wh)}`);
+    } else {
+      flowParts.push("Current setting window: no experimental observation samples yet.");
+    }
+  }
+  sameText(e.flowEnergy, flowParts.join(" · "));
+
+  if (!session) {
+    e.workflow.replaceChildren();
+    sameText(e.workflowSummary,
+      "No active session — start an authorized session to capture the baseline and " +
+      "evaluate experimental criteria.");
+    sameText(e.criteriaCurrent, "Experimental criteria inactive (no session)");
+    e.criteriaRows.replaceChildren(el("p",
+      {className: "control-note control-note-compact"},
+      "Grid-import criteria are evaluated only after a verified physical change in an active session."));
+    return;
+  }
+
+  const workflowPhase = observation.workflow_phase ||
+    (observation.active ? "observing" : "baseline");
+  const restoringBusy = busy && /restore/i.test(state.message || "");
+  const applyingBusy = busy && !restoringBusy;
+  const restoreVerified = lastRestore?.restoration_verified === true ||
+    lastRestore?.status === "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED";
+  const phaseItems = [
+    {
+      id: "baseline", label: "1 Baseline acquisition",
+      state: observation.active ? "done" : "active",
+      detail: `${observation.baseline_sample_count ?? 0} samples / ` +
+        `${formatSeconds(observation.baseline_duration_s)}`,
+    },
+    {
+      id: "application", label: "2 Verified application",
+      state: applyingBusy ? "active" : (observation.active ? "done" : "pending"),
+      detail: observation.last_verified_at
+        ? `Verified ${formatTimestamp(observation.last_verified_at)}`
+        : (lastApply?.request_status === "success"
+          ? `Verified ${formatTimestamp(lastApply.requested_at)}` : "No verified write yet"),
+    },
+    {
+      id: "settling", label: "3 Settling",
+      state: observation.settling_active ? "active" :
+        (observation.active ? "done" : "pending"),
+      detail: observation.settling_active
+        ? `${formatSeconds(Math.max(0,
+          Number(observation.settling_window_s ?? 10) -
+          Number(observation.since_verified_s ?? 0)))} remaining ` +
+          `(window ${formatSeconds(observation.settling_window_s ?? 10)})`
+        : (observation.active ? "Complete" : "Starts after verified application"),
+    },
+    {
+      id: "observation", label: "4 Observation",
+      state: workflowPhase === "observing" && !restoringBusy ? "active" :
+        (observation.active && (observation.observation_sample_count || 0) > 0
+          ? "done" : "pending"),
+      detail: `${observation.observation_sample_count ?? 0} samples / ` +
+        `${formatSeconds(observation.observation_duration_s)} ` +
+        `(covered ${formatSeconds(observation.observation_covered_s)})`,
+    },
+    {
+      id: "restoration", label: "5 Restoration",
+      state: restoringBusy ? "active" :
+        (restoreVerified && !restoration.required ? "done" :
+          (restoration.required ? "available" : "pending")),
+      detail: restoringBusy ? "Restoring exact original configuration…" :
+        restoration.required
+          ? `${Object.keys(restoration.differences || {}).length} setting(s) differ — ` +
+            "Restore & finish available"
+          : (restoreVerified ? "Exact original restored and verified" :
+            "Original configuration matches"),
+    },
+  ];
+  e.workflow.replaceChildren();
+  for (const item of phaseItems) {
+    const node = el("div", {
+      className: `control-phase is-${item.state}`,
+      dataset: {phase: item.id, state: item.state},
+      title: item.detail,
+    });
+    node.append(el("span", {className: "control-phase-label"}, item.label),
+      el("span", {className: "control-phase-detail"}, item.detail));
+    e.workflow.append(node);
+  }
+
+  const baselineCaptured = envelope.baseline_captured_at ||
+    session.baseline?.captured_at;
+  const baselineWindowText = envelope.baseline_window_duration_s !== undefined &&
+    envelope.baseline_window_duration_s !== null
+    ? `${formatSeconds(envelope.baseline_window_duration_s)} / ` +
+      `${envelope.baseline_sample_count ?? 0} samples`
+    : `${formatSeconds(observation.baseline_duration_s)} / ` +
+      `${observation.baseline_sample_count ?? 0} samples`;
+  const observationText = observation.active
+    ? `Observation ${observation.observation_sample_count ?? 0} samples / ` +
+      `${formatSeconds(observation.observation_duration_s)} ` +
+      `(covered ${formatSeconds(observation.observation_covered_s)})`
+    : `Baseline acquisition ${observation.baseline_sample_count ?? 0} samples / ` +
+      `${formatSeconds(observation.baseline_duration_s)}`;
+  const verifiedText = observation.last_verified_at
+    ? `Last verified ${formatTimestamp(observation.last_verified_at)}`
+    : "No verified physical application yet";
+  const settleText = observation.settling_active
+    ? ` · Settling ${formatSeconds(Math.max(0,
+      Number(observation.settling_window_s ?? 10) -
+      Number(observation.since_verified_s ?? 0)))} remaining`
+    : "";
+  sameText(e.workflowSummary,
+    `Baseline captured ${formatTimestamp(baselineCaptured)} · baseline window ` +
+    `${baselineWindowText} · ${observationText} · ${verifiedText}${settleText}`);
+
+  const baselineTotal = evaluation?.baseline_total_import_w ??
+    envelope.baseline_total_import_w;
+  const baselinePhases = evaluation?.baseline_phase_import_w ??
+    envelope.baseline_phase_import_w ?? [];
+  sameText(e.criteriaCurrent,
+    `Baseline total ${formatNumber(baselineTotal, "W")} · phases ` +
+    `${baselinePhases.map((value, index) =>
+      `L${index + 1} ${formatNumber(value, "W")}`).join(" / ")} · ` +
+    `phase ${observation.phase || "baseline"} (workflow ${workflowPhase})`);
+
+  if (!evaluation || !Array.isArray(evaluation.criteria_rows) ||
+      !evaluation.criteria_rows.length) {
+    e.criteriaRows.replaceChildren(el("p",
+      {className: "control-note control-note-compact"},
+      criteria.note || "No active criteria evaluation."));
+    return;
+  }
+  const table = el("table", {className: "control-criteria-table"});
+  const headRow = el("tr");
+  for (const heading of ["Criterion", "Actual", "Threshold", "Baseline",
+                         "Interval", "Current / historical violation"]) {
+    headRow.append(el("th", {}, heading));
+  }
+  const thead = el("thead");
+  thead.append(headRow);
+  const tbody = el("tbody");
+  for (const row of evaluation.criteria_rows) {
+    const tr = el("tr", {
+      dataset: {
+        code: row.code,
+        violation: row.violation_state || "none",
+        evaluated: String(Boolean(row.evaluated)),
+      },
+    });
+    const labelCell = el("td", {}, row.label);
+    labelCell.title = row.criterion || row.label;
+    let violation;
+    if (!row.evaluated) {
+      violation = row.status || "not evaluated";
+    } else if (row.current_violation) {
+      violation = "CURRENT violation" +
+        (row.first_exceeded_at ? ` · first ${formatTimestamp(row.first_exceeded_at)}` : "");
+    } else if (row.previously_exceeded) {
+      violation = "Historical only (now within)" +
+        (row.first_exceeded_at ? ` · first ${formatTimestamp(row.first_exceeded_at)}` : "") +
+        (row.cleared_at ? ` · cleared ${formatTimestamp(row.cleared_at)}` : "");
+    } else if (row.historical_violation) {
+      violation = "Historical violation" +
+        (row.first_exceeded_at ? ` · first ${formatTimestamp(row.first_exceeded_at)}` : "");
+    } else {
+      violation = "Within threshold (no violation)";
+    }
+    tr.append(
+      labelCell,
+      el("td", {}, formatCriterionValue(row.actual, row.unit)),
+      el("td", {}, formatCriterionValue(row.threshold, row.unit)),
+      el("td", {}, formatCriterionValue(row.baseline, row.unit)),
+      el("td", {}, row.interval || "—"),
+      el("td", {}, violation));
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  e.criteriaRows.replaceChildren(table);
+}
+
 function render() {
   if (!state.mounted) return;
   renderQueued = false;
@@ -1451,6 +1974,7 @@ function render() {
   renderStatus(payload, manual, session);
   renderAuthorization(payload, manual, session);
   renderSettings(payload, manual, session);
+  renderExperiment(payload, manual, session);
 }
 
 async function refresh() {
@@ -1638,9 +2162,15 @@ async function runPhysicalSequence(values, label) {
     if (applied.request_status === "success" && applied.physical_transmission === true) {
       clearScheduleDrafts();
       state.modeDraft = null;
+      if (values && Object.prototype.hasOwnProperty.call(
+            values, "reactive_power_setpoint_raw")) {
+        state.remoteDraftValue = null;
+      }
       const readback = applied.readback || {};
       const value = readback.decoded !== undefined ? readback.decoded : readback.value;
-      state.message = `${label} applied and verified · readback ${JSON.stringify(value)} · match=${readback.match} · observed ${readback.observed_at || "—"}`;
+      state.message = `${label} applied and verified · verified readback ` +
+        `${describeReadbackValue(value)} · observed ${formatTimestamp(readback.observed_at)} · ` +
+        `readback ${readback.match === true ? "verified" : "not verified"}`;
     } else if (applied.request_status === "success") {
       state.message = `${label} completed without physical transmission (${applied.status || "already original"}).`;
     } else {
@@ -1678,7 +2208,14 @@ async function applyRemotePower() {
   if (!Number.isFinite(engineeringValue) ||
       engineeringValue < Number(e.remoteValue.min) ||
       engineeringValue > Number(e.remoteValue.max)) {
-    state.message = `Remote AC target must be within ${e.remoteValue.min}..${e.remoteValue.max} ${spec.unit}.`;
+    state.message = `Reactive Q target must be within ${e.remoteValue.min}..${e.remoteValue.max} ${spec.unit}.`;
+    render();
+    return;
+  }
+  const rawSteps = engineeringValue / spec.scale;
+  if (Math.abs(rawSteps - Math.round(rawSteps)) > 1e-6) {
+    state.message = `Reactive Q target resolution is 0.1 % (one raw step); ` +
+      `${engineeringValue} % is not a valid 0.1 % target.`;
     render();
     return;
   }
@@ -1810,12 +2347,15 @@ async function saveResearchEnvelope(recaptureBaseline) {
     deviceId => interactiveControlResearchEnvelope(deviceId, payload));
   if (result?.request_status === "success") {
     state.criteriaDirty = false;
+    const envelope = result.envelope || {};
     state.message = recaptureBaseline
-      ? "Baseline recaptured and bounded criteria updated."
-      : "Bounded grid-import criteria updated.";
+      ? `Research baseline recaptured (${formatSeconds(envelope.baseline_window_duration_s)}, ` +
+        `${envelope.baseline_sample_count ?? "—"} samples) and bounded criteria updated.`
+      : "Bounded experimental grid-import criteria updated; breach history reset.";
   } else if (result) {
     state.message = `Criteria update refused: ${result.error_message || result.error_category || "invalid request"}`;
   }
+  if (state.active && state.deviceId) render();
 }
 
 function onMeasurementCycle(event) {
@@ -1835,6 +2375,7 @@ function onMeasurementCycle(event) {
 
 if (typeof window !== "undefined") {
   window.addEventListener("ari:measurement-cycle", onMeasurementCycle);
+  window.addEventListener("ari:baseline-change", () => queueRender());
 }
 
 export async function loadControlWorkspace(deviceId) {
@@ -1940,16 +2481,22 @@ export async function loadControlTechnicalDiagnostics(deviceId, host) {
         lines.push("", `Last apply: ${session.last_apply.status} · executed=${session.last_apply.executed} · physical_transmission=${session.last_apply.physical_transmission}`);
         lines.push(`Message: ${session.last_apply.message || ""}`);
         if (session.last_apply.readback) lines.push(`Readback: ${JSON.stringify(session.last_apply.readback)}`);
+        if (session.last_apply.preflight) lines.push(`Preflight: ${JSON.stringify(session.last_apply.preflight)}`);
+        if (session.last_apply.persisted_readback) lines.push(`Persisted readback: ${JSON.stringify(session.last_apply.persisted_readback)}`);
         if (session.last_apply.timing) lines.push(...formatCommandTiming(session.last_apply.timing));
       }
       if (session.last_restore) {
         lines.push("", `Last restore: ${session.last_restore.status} · executed=${session.last_restore.executed} · physical_transmission=${session.last_restore.physical_transmission}`);
         if (session.last_restore.message) lines.push(`Message: ${session.last_restore.message}`);
         if (session.last_restore.readback) lines.push(`Readback: ${JSON.stringify(session.last_restore.readback)}`);
+        if (session.last_restore.preflight) lines.push(`Preflight: ${JSON.stringify(session.last_restore.preflight)}`);
       }
     } else {
       lines.push("No active session.");
     }
+    lines.push("", `Grid-import criteria envelope: ${JSON.stringify(manual.grid_import_criteria?.envelope || null)}`);
+    lines.push(`Grid-import criteria evaluation: ${JSON.stringify(manual.grid_import_criteria?.evaluation || null)}`);
+    lines.push(`Integrated energy: ${JSON.stringify(manual.integrated_energy || null)}`);
     lines.push("", `Authorization: ${JSON.stringify(manual.authorization || {})}`);
     lines.push(`Continuous acquisition: ${JSON.stringify(manual.continuous_acquisition || {})}`);
     lines.push(`Recent events: ${JSON.stringify(payload.recent_events || [])}`);

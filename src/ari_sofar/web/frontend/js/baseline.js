@@ -111,7 +111,7 @@ function baselineValue(key, comparison) {
   return value === null ? null : Number(value);
 }
 
-export function recordSnapshot(snapshot) {
+export function recordSnapshot(snapshot, {render = true} = {}) {
   if (!snapshot) return;
   const cycle = snapshot.cycle || {};
   const at = cycle.completed_at || cycle.started_at;
@@ -123,6 +123,12 @@ export function recordSnapshot(snapshot) {
   if (state.samples.length > MAX_SAMPLES)
     state.samples.splice(0, state.samples.length - MAX_SAMPLES);
   state.latest = {t, at, values};
+  // Focus mode hides the measurement workspace; keep recording samples for
+  // baseline integrity but do not mutate hidden DOM during focus.
+  if (render) renderComparison();
+}
+
+export function renderBaseline() {
   renderComparison();
 }
 

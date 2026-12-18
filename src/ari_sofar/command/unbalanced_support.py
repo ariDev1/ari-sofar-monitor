@@ -2410,8 +2410,8 @@ def evaluate_remote_power_block_preflight(
     *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
     authorization: PhysicalCommandAuthorization | None,
     original_value: Any, proposed_value: Any, changes: Mapping[str, Any],
-    current_value: Any = None, action: str = "apply",
-    now: datetime | None = None,
+    current_value: Any = None, current_verified_at: str | None = None,
+    action: str = "apply", now: datetime | None = None,
 ) -> dict[str, Any]:
     """Conservative preflight for exact FC16 0x1105/5 remote power block."""
     blockers: list[dict[str, Any]] = []
@@ -2495,24 +2495,66 @@ def evaluate_remote_power_block_preflight(
         block("remote1_mask_missing_or_unsupported",
               "remote1_mask is missing/invalid or does not declare 0x1105-0x1109 supported")
     persisted = remote_power_values_from_config(config)
+    persisted_times = []
+    for evidence_key in REMOTE_POWER_EVIDENCE_KEYS.values():
+        record = config.get(evidence_key)
+        if isinstance(record, Mapping):
+            parsed = parse_timestamp(record.get("observed_at"))
+            if parsed is not None:
+                persisted_times.append(parsed)
+    persisted_observed_at = (max(persisted_times).isoformat()
+                             if persisted_times else None)
     missing_persisted = [field for field, value in persisted.items() if value is None]
     if missing_persisted:
         block("remote_power_readback_missing",
               "Persisted 0x1105/5 readback is incomplete; cannot verify current state",
               missing=missing_persisted)
     else:
+        verified_at = parse_timestamp(current_verified_at)
+        persisted_at = parse_timestamp(persisted_observed_at)
+        stale_persisted = (verified_at is not None and persisted_at is not None
+                           and persisted_at <= verified_at)
         if action == "restore":
             if persisted not in (last_verified, proposed_value):
-                block("unexpected_physical_remote_power_difference",
-                      "Current persisted 0x1105/5 readback differs from last "
-                      "verified applied state and from capture/restoration target",
-                      persisted=persisted, last_verified_applied=last_verified,
-                      restoration_target=proposed_value, snapshot_original=original_value)
+                if stale_persisted:
+                    warn("persisted_remote_power_evidence_stale",
+                         "Persisted 0x1105/5 readback predates the last verified "
+                         "physical command; fresh pre-write gateway readback will "
+                         "verify the live configuration before restoration",
+                         persisted=persisted, last_verified_applied=last_verified,
+                         restoration_target=proposed_value,
+                         persisted_observed_at=persisted_observed_at,
+                         current_verified_at=current_verified_at,
+                         snapshot_original=original_value)
+                else:
+                    block("unexpected_physical_remote_power_difference",
+                          "Current persisted 0x1105/5 readback differs from last "
+                          "verified applied state and from capture/restoration target",
+                          persisted=persisted, last_verified_applied=last_verified,
+                          restoration_target=proposed_value, snapshot_original=original_value,
+                          persisted_observed_at=persisted_observed_at)
         elif persisted != last_verified:
-            block("persisted_remote_power_mismatch",
-                  "Current persisted 0x1105/5 readback does not match last verified state",
-                  persisted=persisted, last_verified_applied=last_verified,
-                  snapshot_original=original_value)
+            # Production diagnostics do not continuously read 0x1105-0x1109.
+            # A persisted readback older than the last verified physical
+            # command is stale evidence, not proof of an external change.
+            # The mandatory fresh gateway FC03 pre-write readback still
+            # verifies the live device against last_verified before any write.
+            if stale_persisted:
+                warn("persisted_remote_power_evidence_stale",
+                     "Persisted 0x1105/5 readback predates the last verified "
+                     "physical command; fresh pre-write gateway readback will "
+                     "verify the live configuration",
+                     persisted=persisted, last_verified_applied=last_verified,
+                     persisted_observed_at=persisted_observed_at,
+                     current_verified_at=current_verified_at,
+                     snapshot_original=original_value)
+            else:
+                block("persisted_remote_power_mismatch",
+                      "Current published 0x1105/5 readback does not match last verified state",
+                      persisted=persisted, last_verified_applied=last_verified,
+                      snapshot_original=original_value,
+                      persisted_observed_at=persisted_observed_at,
+                      current_verified_at=current_verified_at)
 
     if action == "apply" and isinstance(proposed_value, Mapping) and \
             isinstance(last_verified, Mapping):

@@ -114,6 +114,210 @@ def _authorize_ui(page, *, max_commands="8", duration="600", validity="300"):
         timeout=20000)
 
 
+def _refresh_control_evidence_timestamps(production, device_id):
+    now = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(production) as db:
+        db.execute("UPDATE cycles SET started_at=?,completed_at=? WHERE device_id=?",
+                   (now, now, device_id))
+        for table in ("blocks", "measurements"):
+            db.execute(f"UPDATE {table} SET request_started_at=?,response_received_at=? "
+                       "WHERE device_id=?", (now, now, device_id))
+        db.execute("UPDATE auxiliary_blocks SET response_received_at=? "
+                   "WHERE snapshot_id IN (SELECT snapshot_id FROM auxiliary_snapshots "
+                   "WHERE device_id=?)", (now, device_id))
+        db.commit()
+
+
+def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                body_text = page.locator("#control-body").inner_text()
+                assert "[object" not in body_text
+                assert '"' not in page.locator(".control-energy-row").inner_text()
+                # Passive scheduling collapses completely in Self-use instead of
+                # reserving an empty adaptive-grid column.
+                assert page.locator("#control-schedule-block").is_hidden()
+                mode_box = page.locator("#control-settings-card").bounding_box()
+                remote_box = page.locator("#control-remote-block").bounding_box()
+                assert abs(mode_box["y"] - remote_box["y"]) < 2
+                assert mode_box["width"] > 400 and remote_box["width"] > 400
+
+                _authorize_ui(page)
+                page.wait_for_timeout(400)
+                phases = page.locator("#control-workflow .control-phase")
+                assert phases.count() == 5
+                phase_text = page.locator("#control-workflow").inner_text()
+                for expected in ("Baseline acquisition", "Verified application",
+                                 "Settling", "Observation", "Restoration"):
+                    assert expected.lower() in phase_text.lower()
+                summary = page.locator("#control-workflow-summary").inner_text()
+                assert "Baseline captured" in summary and "samples" in summary
+                assert page.locator(".control-criteria-table tbody tr").count() == 9
+                assert "baseline phase" in page.locator(
+                    "#control-criteria-rows").inner_text().lower()
+                # Neutral experimental difference uses no actionable warning
+                # styling; the restoration note keeps explicit difference text.
+                assert "differs" in page.locator("#control-restoration-state").inner_text()
+                assert page.locator("#control-restoration-state").get_attribute(
+                    "data-actionable") == "false"
+                # Research baseline recapture is beside the workflow, not hidden
+                # in a diagnostics/advanced panel.
+                page.locator("#control-baseline-recapture").click()
+                page.wait_for_function("""() => /Research baseline recaptured/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=10000)
+                state_after_capture = page.evaluate("""async () => await (await fetch(
+                    '/api/v1/ems/devices/inverter_home/control')).json()""")
+                envelope = state_after_capture["manual_research"][
+                    "grid_import_criteria"]["envelope"]
+                assert "baseline_window_duration_s" in envelope
+                assert envelope["baseline_sample_count"] >= 1
+                # Instrument baseline is naturally reachable beside controls and
+                # feeds the reactive baseline/Δ presentation without claiming a
+                # power base.
+                page.wait_for_timeout(1100)
+                page.locator("#baseline-capture").click()
+                page.wait_for_function("""() => /Baseline Q:/.test(
+                    document.getElementById('control-remote-actual')?.textContent || '')""",
+                    timeout=5000)
+                actual_q = page.locator("#control-remote-actual").inner_text()
+                assert "Measured inverter Q total" in actual_q
+                assert "Baseline Q:" in actual_q
+                assert "Δ from baseline" in actual_q
+                assert "reported sign" in actual_q and "Command % sign" in actual_q
+                assert "power base not established" in actual_q.lower()
+                assert "10 kVA" not in actual_q and "assumes" not in actual_q
+
+                # Fine 0.1 % resolution validation and proposed/verified target.
+                page.locator("#control-remote-value").fill("0.15")
+                page.locator("#control-remote-value").dispatch_event("input")
+                page.locator("#control-remote-apply").click()
+                page.wait_for_function("""() => /resolution is 0.1 %/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=5000)
+                assert service["fake_client"].writes == []
+                page.locator("#control-remote-value").fill("-2.3")
+                page.locator("#control-remote-value").dispatch_event("input")
+                page.wait_for_function("""() => /Proposed Q target.*-2.3 %.*raw -23/.test(
+                    document.getElementById('control-remote-proposed')?.textContent || '')""",
+                    timeout=5000)
+                _refresh_control_evidence_timestamps(service["production"],
+                                                     service["home"].id)
+                page.locator("#control-remote-apply").click()
+                page.wait_for_function("""() => /Reactive Q -2.3 % applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                message = page.locator("#control-message").inner_text()
+                assert "{" not in message and "match=" not in message
+                assert "Q -2.3 %" in page.locator("#control-remote-verified").inner_text()
+                assert "Last verified" in page.locator("#control-workflow-summary").inner_text()
+                criteria_text = page.locator("#control-criteria-rows").inner_text()
+                assert "baseline phase" not in criteria_text.lower()
+                assert "within threshold" in criteria_text.lower() or \
+                    "awaiting samples" in criteria_text.lower()
+
+                # Quantitative breach, interval, baseline and first-exceeded time.
+                manager = service["manager"]
+                with manager._lock:
+                    session = manager._sessions[service["home"].id]
+                    when = datetime.now(timezone.utc)
+                    session["research_window_samples"] = [{
+                        "at": (when + timedelta(seconds=index)).isoformat(),
+                        "cycle_id": f"breach-{index}",
+                        "values": {"pcc_total_w": 500.0,
+                                   "pcc_l1_active_power_w": 200.0,
+                                   "pcc_l2_active_power_w": 200.0,
+                                   "pcc_l3_active_power_w": 100.0},
+                    } for index in range(3)]
+                page.evaluate("""id => window.dispatchEvent(new CustomEvent(
+                    'ari:measurement-cycle', {detail: {device_id: id}}))""",
+                    service["home"].id)
+                page.wait_for_function("""() => /Grid-import criteria exceeded/.test(
+                    document.getElementById('control-grid-breach')?.textContent || '')""",
+                    timeout=10000)
+                breach_text = page.locator("#control-grid-breach").inner_text()
+                assert "actual" in breach_text and "threshold" in breach_text
+                assert "baseline" in breach_text and "margin" in breach_text
+                assert "first exceeded" in breach_text
+                row = page.locator(
+                    ".control-criteria-table tr[data-code='grid_import_total_rolling3']")
+                assert row.get_attribute("data-violation") == "current"
+                assert "CURRENT violation" in row.inner_text()
+                assert "first" in row.inner_text()
+                assert page.locator("#control-restoration-state").get_attribute(
+                    "data-actionable") == "false"
+                assert page.locator("#control-warning-banner").is_hidden()
+
+                # Historical-only violation after returning within thresholds.
+                with manager._lock:
+                    session = manager._sessions[service["home"].id]
+                    later = datetime.now(timezone.utc) + timedelta(seconds=10)
+                    session["research_window_samples"] = [{
+                        "at": (later + timedelta(seconds=index)).isoformat(),
+                        "cycle_id": f"within-{index}",
+                        "values": {"pcc_total_w": 0.0,
+                                   "pcc_l1_active_power_w": 0.0,
+                                   "pcc_l2_active_power_w": 0.0,
+                                   "pcc_l3_active_power_w": 0.0},
+                    } for index in range(3)]
+                page.evaluate("""id => window.dispatchEvent(new CustomEvent(
+                    'ari:measurement-cycle', {detail: {device_id: id}}))""",
+                    service["home"].id)
+                page.wait_for_function("""() => document.getElementById(
+                    'control-grid-breach').hidden""", timeout=10000)
+                page.wait_for_function("""() => document.querySelector(
+                    ".control-criteria-table tr[data-code='grid_import_total_rolling3']")
+                    ?.dataset.violation === 'historical_only'""", timeout=10000)
+                historical = page.locator(
+                    ".control-criteria-table tr[data-code='grid_import_total_rolling3']")
+                assert "Historical only" in historical.inner_text()
+                assert "first" in historical.inner_text()
+
+                # Uncertain physical writes become prominent critical alerts.
+                with manager._lock:
+                    session = manager._sessions[service["home"].id]
+                    session["last_apply"] = {
+                        "request_status": "failure",
+                        "status": "PHYSICAL_WRITE_OUTCOME_UNKNOWN",
+                        "outcome_unknown": True,
+                        "physical_transmission": True,
+                        "executed": True,
+                        "message": "synthetic uncertain write outcome",
+                    }
+                page.evaluate("""id => window.dispatchEvent(new CustomEvent(
+                    'ari:measurement-cycle', {detail: {device_id: id}}))""",
+                    service["home"].id)
+                page.wait_for_function("""() => /Uncertain physical write/.test(
+                    document.getElementById('control-critical-alerts')?.textContent || '')""",
+                    timeout=10000)
+                assert not page.locator("#control-critical-alerts").is_hidden()
+                assert page.locator("#control-status-badge").text_content().strip() == \
+                    "Critical alert"
+                assert page.locator("#control-status-badge").get_attribute(
+                    "data-state") == "danger"
+                assert "[object" not in page.locator("#control-body").inner_text()
+                assert not errors, errors
+                page.screenshot(path="/tmp/opencode/integrated-instrument-quantitative.png",
+                                full_page=True)
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
 def test_integrated_control_panel_keeps_main_instrument_and_removes_duplicates(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_control_service(tmp_path, with_template=True)

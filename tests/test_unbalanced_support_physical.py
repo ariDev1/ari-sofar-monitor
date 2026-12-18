@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import sqlite3
 import threading
 import time
 import uuid
@@ -2985,6 +2986,115 @@ def test_research_grid_import_criteria_baseline_not_accumulated_as_observation(t
     assert "grid_import_energy_threshold" in codes
 
 
+def test_research_criteria_rows_track_quantitative_current_and_historical_violations():
+    from ari_sofar.control.interactive import (
+        _evaluate_research_grid_import, _research_values_from_live,
+    )
+    t0 = datetime(2026, 12, 17, 10, 0, 0, tzinfo=timezone.utc)
+    def iso(seconds):
+        return (t0 + timedelta(seconds=seconds)).isoformat()
+    baseline_samples = [
+        {"at": iso(0), "cycle_id": "base-0", "values": {
+            "pcc_total_w": 50.0, "pcc_l1_active_power_w": 10.0,
+            "pcc_l2_active_power_w": 20.0, "pcc_l3_active_power_w": 20.0}},
+        {"at": iso(10), "cycle_id": "base-1", "values": {
+            "pcc_total_w": 50.0, "pcc_l1_active_power_w": 10.0,
+            "pcc_l2_active_power_w": 20.0, "pcc_l3_active_power_w": 20.0}},
+    ]
+    window_samples = [
+        {"at": iso(20 + index * 10), "cycle_id": f"exp-{index}", "values": {
+            "pcc_total_w": 120.0, "pcc_l1_active_power_w": 60.0,
+            "pcc_l2_active_power_w": 30.0, "pcc_l3_active_power_w": 30.0}}
+        for index in range(4)
+    ]
+    session = {
+        "original": {"energy_storage_mode": 0, "timeout_s": 0,
+                     "timeout_action": 0, "gdes_w": 0, "blo_w": 0,
+                     "bup_w": 0, "allowed_feed_in_w": 0,
+                     "allowed_grid_import_w": 0, "unbalanced_support": 1,
+                     "feed_in_limitation_mode": 0,
+                     "feed_in_power_limit_w": 0},
+        "current_verified": {"energy_storage_mode": 3, "timeout_s": 0,
+                             "timeout_action": 0, "gdes_w": 0, "blo_w": 0,
+                             "bup_w": 0, "allowed_feed_in_w": 0,
+                             "allowed_grid_import_w": 0, "unbalanced_support": 1,
+                             "feed_in_limitation_mode": 0,
+                             "feed_in_power_limit_w": 0},
+        "current_verified_at": iso(45),
+        "baseline_metrics": {"pcc_total_w": 50.0,
+                             "pcc_l1_active_power_w": 10.0,
+                             "pcc_l2_active_power_w": 20.0,
+                             "pcc_l3_active_power_w": 20.0},
+        "baseline": {"captured_at": iso(0)},
+        "research_baseline_samples": baseline_samples,
+        "research_window_samples": window_samples,
+        "research_energy_samples": [],
+    }
+    live = {"timestamp": iso(50)}
+    values = _research_values_from_live(live)
+    values.update({"pcc_total_w": 120.0, "pcc_l1_active_power_w": 60.0,
+                   "pcc_l2_active_power_w": 30.0, "pcc_l3_active_power_w": 30.0})
+    result = _evaluate_research_grid_import(session, live, values)
+    assert result["breach"] is True
+    assert result["observation"]["workflow_phase"] == "settling"
+    assert result["observation"]["baseline_sample_count"] == 2
+    assert result["observation"]["baseline_duration_s"] == 10.0
+    assert result["observation"]["observation_sample_count"] == 4
+    assert result["observation"]["observation_duration_s"] == 30.0
+    rows = {row["code"]: row for row in result["criteria_rows"]}
+    total = rows["grid_import_total_threshold"]
+    assert total["actual"] == 120.0
+    assert total["threshold"] == 110.0
+    assert total["baseline"] == 50.0
+    assert total["interval"] == "instantaneous"
+    assert total["criterion"]
+    assert total["current_violation"] is True
+    assert total["historical_violation"] is True
+    assert total["violation_state"] == "current"
+    assert total["first_exceeded_at"] == iso(50)
+    rolling = rows["grid_import_total_rolling3"]
+    assert rolling["actual"] == 120.0
+    assert rolling["threshold"] == 80.0
+    assert rolling["current_violation"] is True
+    energy = rows["grid_import_energy_threshold"]
+    assert energy["unit"] == "Wh"
+    assert energy["threshold"] == round(50.0 * 30.0 / 3600.0 + 0.25, 4)
+    assert energy["actual"] > energy["threshold"]
+    assert result["current"]["instantaneous_import_w"] == 120.0
+    assert result["current"]["instantaneous_export_w"] == 0.0
+    assert result["current"]["rolling_total_w"] == 120.0
+    assert result["current"]["window_gross_export_wh"] == 0.0
+    assert result["current"]["window_net_grid_wh"] == result["current"]["window_gross_import_wh"]
+    assert result["current"]["additional_import_wh"] == round(
+        result["current"]["window_gross_import_wh"] -
+        result["current"]["baseline_equivalent_import_wh"], 6)
+    assert result["energy"]["window"]["additional_import_vs_baseline_wh"] == \
+        result["current"]["additional_import_wh"]
+    # Once measurements return within threshold, the same row records a
+    # historical-only violation with the original first-exceeded timestamp.
+    session["current_verified_at"] = iso(10)
+    session["research_window_samples"] = [
+        {"at": iso(60 + index * 10), "cycle_id": f"low-{index}", "values": {
+            "pcc_total_w": 0.0, "pcc_l1_active_power_w": 0.0,
+            "pcc_l2_active_power_w": 0.0, "pcc_l3_active_power_w": 0.0}}
+        for index in range(4)
+    ]
+    live_later = {"timestamp": iso(95)}
+    values_later = _research_values_from_live(live_later)
+    values_later.update({"pcc_total_w": 0.0, "pcc_l1_active_power_w": 0.0,
+                         "pcc_l2_active_power_w": 0.0, "pcc_l3_active_power_w": 0.0})
+    historical = _evaluate_research_grid_import(session, live_later, values_later)
+    assert historical["breach"] is False
+    assert historical["observation"]["workflow_phase"] == "observing"
+    hist_rows = {row["code"]: row for row in historical["criteria_rows"]}
+    assert hist_rows["grid_import_total_threshold"]["current_violation"] is False
+    assert hist_rows["grid_import_total_threshold"]["historical_violation"] is True
+    assert hist_rows["grid_import_total_threshold"]["previously_exceeded"] is True
+    assert hist_rows["grid_import_total_threshold"]["violation_state"] == "historical_only"
+    assert hist_rows["grid_import_total_threshold"]["first_exceeded_at"] == iso(50)
+    assert hist_rows["grid_import_total_threshold"]["cleared_at"] == iso(95)
+
+
 def test_apply_timing_breakdown_records_preflight_waits_review_write_readback_refresh(tmp_path):
     app, home, lab, production = _make_physical_service(tmp_path)
     _seed_zero_schedule(production, home.id)
@@ -3861,6 +3971,194 @@ def test_remote_power_block_apply_q_pf_import_restore_synthetic(tmp_path):
                 f"/api/v1/ems/devices/{home.id}/control/session/end",
                 json={"revoke_authorization": True})).json()
             assert ended["request_status"] == "success", ended
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def _remote_repeat_service(tmp_path):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_power_evidence(production, home.id)
+    # Simulate production diagnostics lag: persisted remote evidence is from
+    # before any physical session command, not continuously refreshed.
+    with sqlite3.connect(production) as db:
+        db.execute("UPDATE auxiliary_blocks SET response_received_at=? "
+                   "WHERE parameter_id IN (?,?,?,?,?) AND snapshot_id IN "
+                   "(SELECT snapshot_id FROM auxiliary_snapshots WHERE device_id=?)",
+                   ("2026-12-14T17:13:02.757331+00:00",
+                    "power_control_flags", "active_export_limit",
+                    "active_import_limit", "reactive_power_setpoint",
+                    "power_factor_setpoint", home.id))
+        db.commit()
+    remote_scope = {
+        "kind": "remote_power_block", "register_address": 0x1105,
+        "width": 5, "function_code": 16,
+        "field_bounds": {
+            "power_control_flags": [0, 7],
+            "active_export_limit_raw": [0, 1000],
+            "active_import_limit_raw": [0, 1000],
+            "reactive_power_setpoint_raw": [-1000, 1000],
+            "power_factor_setpoint_raw": [-100, 100]}}
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="remote-repeat-auth",
+        allowed_commands=[remote_scope])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 8
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeRemotePowerClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+    return app, home, production, manager, fake_client, auth_path
+
+
+def _remote_q_values(raw_q):
+    return {
+        "power_control_flags": 2,
+        "active_export_limit_raw": 1000,
+        "active_import_limit_raw": 1000,
+        "reactive_power_setpoint_raw": raw_q,
+        "power_factor_setpoint_raw": 100,
+    }
+
+
+async def _remote_apply(client, home, raw_q):
+    values = _remote_q_values(raw_q)
+    proposed = await client.post(
+        f"/api/v1/ems/devices/{home.id}/control/propose",
+        json={"values": values})
+    proposed = await proposed.json()
+    assert proposed["request_status"] == "success", proposed
+    reviewed = await (await client.post(
+        f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+    assert reviewed["review"]["executable"] is True, reviewed
+    applied = await (await client.post(
+        f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+    return applied
+
+
+def test_remote_power_repeated_q_adjustments_without_diagnostics_refresh(tmp_path):
+    app, home, production, manager, fake_client, auth_path = \
+        _remote_repeat_service(tmp_path)
+    # Disable the new verified-readback persistence to reproduce the
+    # production condition where persisted diagnostics lag behind commands.
+    manager._persist_verified_remote_power_readback = (
+        lambda device, words: {"persisted": False, "simulated_lag": True})
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "repeat-q"})).json()
+            assert started["request_status"] == "success", started
+            first = await _remote_apply(client, home, -23)
+            assert first["request_status"] == "success", first
+            # Fresh pre-write readback still matched the live device even
+            # though persisted diagnostics remained stale.
+            second = await _remote_apply(client, home, 255)
+            assert second["request_status"] == "success", second
+            codes = [item["code"] for item in
+                     second.get("preflight", {}).get("warnings", [])]
+            assert "persisted_remote_power_evidence_stale" in codes, second
+            # 0.1 % (raw 1) fine resolution also works without ending session.
+            third = await _remote_apply(client, home, -1)
+            assert third["request_status"] == "success", third
+            assert fake_client.writes == [
+                (0x1105, [2, 1000, 1000, -23 & 0xFFFF, 100]),
+                (0x1105, [2, 1000, 1000, 255, 100]),
+                (0x1105, [2, 1000, 1000, -1 & 0xFFFF, 100]),
+            ]
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert fake_client.writes[-1] == (0x1105, [0, 1000, 1000, 0, 100])
+            assert auth_path.exists()
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_remote_power_verified_readback_persists_for_next_preflight(tmp_path):
+    app, home, production, manager, fake_client, auth_path = \
+        _remote_repeat_service(tmp_path)
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "persist-q"})).json()
+            assert started["request_status"] == "success", started
+            first = await _remote_apply(client, home, -23)
+            assert first["request_status"] == "success", first
+            assert first["persisted_readback"]["persisted"] is True
+            assert first["persisted_readback"]["raw_words"] == [
+                2, 1000, 1000, -23 & 0xFFFF, 100]
+            # The persisted evidence now matches the verified physical state,
+            # so the next preflight does not rely on the stale-evidence path.
+            second = await _remote_apply(client, home, 255)
+            assert second["request_status"] == "success", second
+            codes = [item["code"] for item in
+                     second.get("preflight", {}).get("warnings", [])]
+            assert "persisted_remote_power_evidence_stale" not in codes, second
+            from ari_sofar.control.evidence import read_persisted_control_evidence
+            from ari_sofar.command.unbalanced_support import remote_power_values_from_config
+            evidence = read_persisted_control_evidence(production, home.id)
+            assert remote_power_values_from_config(
+                evidence["configuration_readback"])["reactive_power_setpoint_raw"] == 255
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_remote_power_fresh_external_configuration_mismatch_still_blocks(tmp_path):
+    app, home, production, manager, fake_client, auth_path = \
+        _remote_repeat_service(tmp_path)
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "external-drift"})).json()
+            assert started["request_status"] == "success", started
+            first = await _remote_apply(client, home, -23)
+            assert first["request_status"] == "success", first
+            # Fresh persisted evidence shows an external configuration that
+            # differs from the session's last verified applied state.
+            _seed_remote_power_evidence(production, home.id, words={
+                0x1105: [2], 0x1106: [1000], 0x1107: [1000],
+                0x1108: [500], 0x1109: [100]})
+            with sqlite3.connect(production) as db:
+                db.execute("UPDATE auxiliary_blocks SET response_received_at=? "
+                           "WHERE snapshot_id IN (SELECT snapshot_id FROM "
+                           "auxiliary_snapshots WHERE device_id=? AND kind=?)",
+                           ((datetime.now(timezone.utc) +
+                             timedelta(seconds=5)).isoformat(), home.id,
+                            "targeted_regulation_research"))
+                db.commit()
+            writes_before = len(fake_client.writes)
+            blocked = await _remote_apply(client, home, 255)
+            assert blocked["request_status"] == "failure", blocked
+            codes = [item["code"] for item in blocked.get("blockers", [])]
+            assert "persisted_remote_power_mismatch" in codes, blocked
+            assert len(fake_client.writes) == writes_before
         finally:
             await client.close()
     asyncio.run(run())
