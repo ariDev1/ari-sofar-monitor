@@ -13,10 +13,10 @@ from typing import Any, Mapping
 
 from ari_sofar.control.registers import parse_mask_evidence, mask_self_bits_set
 from ari_sofar.control.operating_modes import (
-    COMMAND_MODE_APPLICABILITY, EVIDENCE_NOTES, FUNCTION_MODE_APPLICABILITY,
-    OPERATING_MODES, STATUS_LABELS, command_mode_applicability,
-    function_mode_applicability, mode_label, mode_public_map, normalize_mode,
-    resolve_operating_mode_status,
+    APPLICABLE, COMMAND_MODE_APPLICABILITY, EVIDENCE_NOTES,
+    FUNCTION_MODE_APPLICABILITY, OPERATING_MODES, STATUS_LABELS,
+    command_mode_applicability, function_mode_applicability, mode_label,
+    mode_public_map, normalize_mode, resolve_operating_mode_status,
 )
 
 
@@ -164,9 +164,11 @@ COMMAND_DEFINITIONS = (
         mask_name="config_basic_mask", mask_address=0x1000,
         implemented=True,
         note=("Exact two-word FC16 0x1023/2 block implemented behind explicit "
-              "feed_in_limit authorization; not physically commissioned. "
-              "Non-negative multiples of 100 W within signed-safe raw 0..32767; "
-              "mode 2/3 revision ambiguity preserved.")),
+              "feed_in_limit authorization and verified deployed gateway rule; "
+              "not physically commissioned. Only reviewed modes 0 disabled and "
+              "1 default feed-in/anti-backflow are available; unresolved modes "
+              "2/3 are not offered. Non-negative multiples of 100 W within "
+              "signed-safe raw 0..32767.")),
 )
 
 COMMAND_BY_ID = {item.id: item for item in COMMAND_DEFINITIONS}
@@ -327,9 +329,22 @@ def _function_applicability_map(function_id: str) -> dict[str, str]:
 
 def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = None,
                                  *, extended_available: bool | None = None,
-                                 current_operating_mode: Any = None
+                                 current_operating_mode: Any = None,
+                                 gateway_commands: Mapping[str, Mapping[str, Any]] | None = None,
+                                 active_authorization_kinds: Any = None
                                  ) -> dict[str, Any]:
-    """Return a complete per-device capability matrix (never grants writes)."""
+    """Return a complete per-device capability matrix (never grants writes).
+
+    Capability dimensions are intentionally separate: software implementation,
+    firmware registration, deployed gateway rule availability, operating-mode
+    applicability, physical commissioning and active operator authorization.
+    """
+    authorized_kinds = set()
+    if isinstance(active_authorization_kinds, Mapping):
+        authorized_kinds = {key for key, value in active_authorization_kinds.items()
+                            if value}
+    elif isinstance(active_authorization_kinds, (set, frozenset, list, tuple)):
+        authorized_kinds = set(active_authorization_kinds)
     profile = resolve_firmware_profile(device)
     current_mode = normalize_mode(current_operating_mode)
     transport = _transport_capability(device, profile)
@@ -358,6 +373,27 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             elif extended_available is True and explicit is not None:
                 commissioned = bool(control_enabled and registered and
                                     definition.id in explicit)
+        gateway_info = ((gateway_commands or {}).get(definition.id)
+                        if isinstance(gateway_commands, Mapping) else None)
+        if isinstance(gateway_info, Mapping):
+            raw_gateway_available = gateway_info.get("available")
+            gateway_available: bool | None = (
+                raw_gateway_available
+                if isinstance(raw_gateway_available, bool) else
+                (False if raw_gateway_available is False else None))
+            gateway_status = str(gateway_info.get("status") or (
+                "verified_supported" if gateway_available else "unavailable"))
+            gateway_reason = gateway_info.get("reason")
+            gateway_observed_at = gateway_info.get("observed_at")
+            gateway_rule = gateway_info.get("gateway_rule")
+        else:
+            gateway_available = None
+            gateway_status = "not_verified"
+            gateway_reason = "deployed_gateway_command_rule_not_verified"
+            gateway_observed_at = None
+            gateway_rule = None
+        if definition.id == "feed_in_limit" and gateway_available is not True:
+            gateway_available = False
         reasons: list[str] = []
         if not definition.implemented:
             status = "unsupported"
@@ -378,6 +414,10 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
                 extended_available is False:
             status = "unavailable"
             reasons.append("extended_passive_semantics_or_gateway_rule_unverified")
+        elif gateway_available is False or (
+                definition.id == "feed_in_limit" and gateway_available is not True):
+            status = "unavailable"
+            reasons.append(gateway_reason or "gateway_capability_unavailable")
         elif not commissioned:
             status = "unavailable"
             reasons.append("device_not_physically_commissioned")
@@ -404,12 +444,21 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "function_code": definition.function_code,
             "allowed_values": list(definition.allowed_values),
             "implemented": bool(definition.implemented),
+            "software_implemented": bool(definition.implemented),
             "firmware_registered": bool(registered),
             "firmware_write_verified": bool(profile.firmware_write_verified),
             "firmware_supported": firmware_supported,
             "transport_supported": bool(transport["available"]),
             "capability_mask": mask_status,
+            "gateway_capability_available": gateway_available,
+            "gateway_capability_status": gateway_status,
+            "gateway_capability_reason": gateway_reason,
+            "gateway_capability_observed_at": gateway_observed_at,
+            "gateway_rule": gateway_rule,
             "commissioned": commissioned,
+            "physical_commissioning_completed": bool(commissioned),
+            "physical_commissioning_status": status,
+            "active_authorization_available": bool(definition.id in authorized_kinds),
             "available": status == "physically_commissioned",
             "status": status,
             "reasons": reasons,
@@ -430,6 +479,7 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
         command.update({
             "mode_applicability": applicability_map,
             "current_mode_applicability": current_cell,
+            "operating_mode_applicability_verified": current_cell == APPLICABLE,
             "operating_mode_status": mode_status,
             "operating_mode_status_label": STATUS_LABELS[mode_status],
             "operating_mode_reasons": mode_reasons,
@@ -456,6 +506,15 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
         functions.append({
             **item,
             "implemented": command["implemented"],
+            "software_implemented": command["software_implemented"],
+            "gateway_capability_available": command["gateway_capability_available"],
+            "gateway_capability_status": command["gateway_capability_status"],
+            "gateway_capability_reason": command["gateway_capability_reason"],
+            "gateway_capability_observed_at": command["gateway_capability_observed_at"],
+            "gateway_rule": command["gateway_rule"],
+            "physical_commissioning_completed": bool(function_commissioned),
+            "physical_commissioning_status": function_status,
+            "active_authorization_available": command["active_authorization_available"],
             "commissioned": function_commissioned,
             "available": bool(command["available"] and function_commissioned),
             "status": function_status,
@@ -465,6 +524,7 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "width": command["width"],
             "mode_applicability": _function_applicability_map(item["id"]),
             "current_mode_applicability": mode_cell_value,
+            "operating_mode_applicability_verified": mode_cell_value == APPLICABLE,
             "operating_mode_status": mode_status,
             "operating_mode_status_label": STATUS_LABELS[mode_status],
             "operating_mode_reasons": mode_reasons,
@@ -480,6 +540,15 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "status": item["operating_mode_status"],
             "status_label": item["operating_mode_status_label"],
             "commissioned": item["commissioned"],
+            "software_implemented": item["software_implemented"],
+            "gateway_capability_available": item["gateway_capability_available"],
+            "gateway_capability_status": item["gateway_capability_status"],
+            "gateway_capability_reason": item["gateway_capability_reason"],
+            "operating_mode_applicability_verified":
+                item["operating_mode_applicability_verified"],
+            "physical_commissioning_completed":
+                item["physical_commissioning_completed"],
+            "active_authorization_available": item["active_authorization_available"],
             "reasons": item["operating_mode_reasons"],
         }
         for item in functions
@@ -493,6 +562,15 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "status": item["operating_mode_status"],
             "status_label": item["operating_mode_status_label"],
             "commissioned": item["commissioned"],
+            "software_implemented": item["software_implemented"],
+            "gateway_capability_available": item["gateway_capability_available"],
+            "gateway_capability_status": item["gateway_capability_status"],
+            "gateway_capability_reason": item["gateway_capability_reason"],
+            "operating_mode_applicability_verified":
+                item["operating_mode_applicability_verified"],
+            "physical_commissioning_completed":
+                item["physical_commissioning_completed"],
+            "active_authorization_available": item["active_authorization_available"],
             "reasons": item["operating_mode_reasons"],
         }
         for item in commands

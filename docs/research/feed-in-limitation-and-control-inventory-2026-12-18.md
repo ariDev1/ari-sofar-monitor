@@ -1,11 +1,15 @@
 # Feed-in limitation implementation, manual V13.2 review and control inventory corrections
 
 Status: 2026-12-18, branch `research/external-energy-management`, base commit
-`60c172d`. No physical Modbus write, gateway/config deployment, production
-service restart, authorization-file creation, Labor control or capacitor change
-was performed by this increment. All new execution paths are synthetic/offline
-verified only and remain subject to explicit short-lived owner authorization,
-fresh electrical/fault/BMS preflight, immediate readback and exact restoration.
+`60c172d`; updated 2026-12-18 after the deployed-gateway
+`REFUSED_PREWRITE_READBACK_FAILED` (`register_not_allowed`) investigation. No
+physical Modbus write, gateway/config deployment, Omarchy restart, production
+permission change, authorization-file creation, Labor control or capacitor
+change was performed. All new execution paths are synthetic/offline verified
+only and remain subject to explicit short-lived owner authorization, fresh
+electrical/fault/BMS preflight, immediate readback and exact restoration. The
+reviewed gateway deployment proposal and supervised commissioning plan are in
+[feed-in-limitation-gateway-deployment-and-commissioning-plan](feed-in-limitation-gateway-deployment-and-commissioning-plan.md).
 
 ## 1. Manufacturer/manual evidence added
 
@@ -77,12 +81,17 @@ immediate readback, audit and ordered restoration architecture:
   mode+power; exact V120005/01.36 acceptance remains a supervised commissioning
   question.
 * **Modes:** 0 Disabled and 1 default feed-in/anti-backflow are consistent
-  across 2021/V1.22/V1.41/V1.43. Modes 2/3 remain accepted as raw documented
-  enum values but retain revision conflicts (average vs total-power for 2;
-  phase-power availability/meaning for 3) and emit a preflight warning during
-  supervised review. Manual LCD label mapping still requires confirmation.
+  across 2021/V1.22/V1.41/V1.43 and are the **only** reviewed command modes.
+  Modes 2/3 conflict between revisions (average vs total-power for 2;
+  phase-power availability/meaning for 3) and have no authoritative
+  manual-label mapping; raw readback remains decodable as evidence, but modes
+  2/3 are rejected by validation, gateway, authorization bounds and viewer and
+  are never exposed merely because the register can represent them.
 * **Zero:** mode `0` is documented disabled; power `0` is written/read as raw
-  zero and is not silently reinterpreted. No fallback/activation semantics are
+  zero and is not documented as a disable/unlimited sentinel. In enabled mode
+  1 it is treated as a literal 0 W export ceiling, not as “no limit”; first
+  commissioning uses a non-zero reviewed 100 W step and exact restoration
+  returns the original disabled `[0,0]`. No fallback/activation semantics are
   assumed.
 * **Interactions:** manual requires an external meter/CT; this command does not
   change `0x1060` PCC source, CT calibration, grid-code profile or mandatory
@@ -105,9 +114,23 @@ immediate readback, audit and ordered restoration architecture:
   mask-eligible command; it is not offered on read-only SOLARMAN devices. The
   existing AC Power Regulation section reveals a compact feed-in row only when
   the active authorization includes the scope.
-* **Status:** software implemented, gateway/config rule implemented, focused
-  synthetic endpoint/apply/restore/renewal tests passing; **not physically
-  commissioned** and no electrical behavior verified on hardware.
+* **Status and deployed-gateway finding:** software implemented and tested
+  synthetically, including complete simulated-hardware gateway write/readback/
+  restoration; the reviewed two-word gateway rule code exists but is **not
+  deployed on Omarchy**. The deployed gateway advertises only `0x1038/1`,
+  `0x1105/5`, `0x1110/1` and `0x1187/6`, so the previous Apply attempt's fresh
+  command pre-write `0x1023/2` readback was rejected with `register_not_allowed`
+  before any serial communication (not an inverter refusal). Capability
+  reporting now separates software implementation, deployed gateway rule
+  availability, operating-mode applicability, physical commissioning and
+  active authorization; when gateway support is missing the viewer disables
+  Apply and shows “Gateway support unavailable”. The proposed additive gateway
+  read interval `0x1023/2` and command rule (modes `[0,1]`, power `[0,500]` W,
+  100 W steps) await owner approval and have not been deployed. Fresh read-only
+  original acquisition is blocked until that read interval is approved and
+  deployed; latest persisted physical readback remains ARI/Labor `[0]`/`[0]`
+  (mode disabled, 0 W, observed 2026-12-14). **Not physically commissioned**;
+  no electrical behavior verified on hardware.
 
 ## 4. Priority C — regulation dynamics `0x110A` / `0x110B`
 
@@ -193,21 +216,30 @@ per-function physical commissioning:
 * **Unbalanced Support** is explicitly **not physically commissioned**
   (`0x1038` write rejected exception `0x04`).
 * **Extended Passive `0x1187/10`** remains implemented but gated/not offered;
-  **feed-in limitation `0x1023/2`** is implemented with explicit opt-in but
-  **not physically commissioned**.
+  **feed-in limitation `0x1023/2`** is software implemented behind explicit
+  opt-in and deployed-gateway capability gating, has reviewed modes `{0,1}`
+  only, and is **not physically commissioned**; its gateway rule is prepared
+  but not deployed.
 * Labor (`V112351`/`01.08`, SOLARMAN V5) has zero commissioned physical
   commands and no write transport; it remains read-only.
 
 ## 9. Required acquisitions/commissioning steps
 
-1. Authorized ARI/Labor read-only FC03 of `0x110A`, `0x110B` (and separately
-   allowlisted `0x1130/2`, `0x1132/2`) to populate persisted evidence; no
-   default production allowlist/deployment was changed here.
-2. Manufacturer/V120005 confirmation for `0x1023` mode-to-label map and
-   `1024` signedness/range, `0x118D/0x118F` sign/scope and ten-word FC16
-   grouping, timeout action-1/watchdog behavior, `0x110A` units/grouping,
-   `0x1130–0x1135` semantics, and `0x1038` exception cause.
-3. Separate owner authorization and supervised physical commissioning for any
+1. Owner approval and separate deployment of the reviewed Omarchy gateway
+   change (preserve all existing rules/credentials/serial/channel identity):
+   additive read-only `0x1023/2` interval for fresh acquisition and additive
+   command rule `0x1023/2` FC16 modes `[0,1]`, power `[0,500]` W in 100 W
+   steps. Do not activate expanded permissions without approval.
+2. After deployment, fresh read-only ARI `0x1023/2` acquisition through the
+   existing reviewed mechanism (require exact `[0,0]`), then authorized
+   ARI/Labor read-only FC03 of `0x110A`, `0x110B` (and separately allowlisted
+   `0x1130/2`, `0x1132/2`) as separately approved.
+3. Manufacturer/V120005 confirmation for any remaining mode-to-label map,
+   `0x1024` signedness/range beyond the reviewed non-negative range,
+   `0x118D`/`0x118F` sign/scope and ten-word FC16 grouping, timeout action-1/
+   watchdog behavior, `0x110A` units/grouping, `0x1130–0x1135` semantics, and
+   `0x1038` exception cause.
+4. Separate owner authorization and supervised physical commissioning for any
    new write scope (feed-in `0x1023/2`, PF/active limits, extended Passive).
    Fresh pre-write readback, immediate readback, exact original restoration,
    and independent electrical measurements remain mandatory.
@@ -215,9 +247,15 @@ per-function physical commissioning:
 ## 10. Verification
 
 Focused synthetic tests added in `tests/test_unbalanced_support_physical.py`:
-`feed_in_limit` scope parsing/bounds/rejection, two-word codec, gateway rule
-validation/endpoint acceptance, viewer propose/review/apply/readback/exact
-restore, invalid/different-scope refusal, and authorization opt-in plus
-restore-only renewal preserving the captured feed-in original. Existing
+`feed_in_limit` scope parsing/bounds/rejection, two-word codec with only reviewed
+modes 0/1 accepted as commands (raw mode 2/3 decode retained for evidence),
+gateway rule validation, complete simulated-hardware gateway FC16 write +
+immediate readback + rejection of modes 2/3/non-reviewed values + exact `[0,0]`
+restoration, viewer propose/review/apply/readback/exact restore, missing-gateway
+capability refusal before Apply/authorization, invalid/different-scope refusal,
+and authorization opt-in plus restore-only renewal preserving the captured
+feed-in original. Browser coverage verifies capability dimensions, disabled
+Apply with “Gateway support unavailable”, Diagnostics technical evidence,
+reviewed mode options `[0,1]`, and supported gateway apply/restore. Existing
 unbalanced/schedule/remote-power/mode/authorization/recovery tests are
 preserved.

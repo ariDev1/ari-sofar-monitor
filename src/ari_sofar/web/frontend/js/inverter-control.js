@@ -368,6 +368,16 @@ function compatibilityFunction(payload, functionId) {
   return (compatibility.functions || []).find(item => item.id === functionId) || null;
 }
 
+function capabilityFunction(payload, functionId) {
+  const functions = (payload?.control_capabilities || payload?.capabilities || {}).functions || [];
+  return functions.find(item => item.id === functionId) || compatibilityFunction(payload, functionId);
+}
+
+function gatewaySupportUnavailable(item) {
+  return item && item.software_implemented !== false &&
+    item.gateway_capability_available === false;
+}
+
 function functionOperatingStatus(payload, functionId) {
   const item = compatibilityFunction(payload, functionId);
   if (item?.status) return item.status;
@@ -1144,8 +1154,6 @@ function mountSkeleton() {
   feedInMode.append(
     el("option", {value: "0"}, "0 · Disabled"),
     el("option", {value: "1"}, "1 · Default feed-in / anti-backflow"),
-    el("option", {value: "2"}, "2 · Average / total-power (revision conflict)"),
-    el("option", {value: "3"}, "3 · Phase power (revision conflict)"),
   );
   const feedInPower = el("input", {type: "number", id: "control-feed-in-power",
     step: "100", min: "0", value: "0", "aria-label": "Feed-in power limit watts"});
@@ -2111,11 +2119,18 @@ function renderCommissioning(payload, manual, session) {
       const row = el("div", {className: "control-commissioning-row",
         dataset: {function: item.id, status: item.status || "applicability_not_verified"}});
       const label = el("span", {className: "control-commissioning-label"}, item.label || item.id);
+      const capability = capabilityFunction(payload, item.id) || {};
+      const gatewayMissing = gatewaySupportUnavailable(capability);
+      const rowStatus = gatewayMissing ? "gateway_unavailable" : (item.status || "applicability_not_verified");
+      const rowLabel = gatewayMissing ? "Gateway support unavailable"
+        : (item.status_label || functionOperatingLabel(item.status));
       const status = el("span", {className: "control-commission-status",
-        dataset: {status: item.status || "applicability_not_verified"}},
-        item.status_label || functionOperatingLabel(item.status));
-      if (Array.isArray(item.reasons) && item.reasons.length)
-        row.title = item.reasons.join(", ");
+        dataset: {status: rowStatus}}, rowLabel);
+      const details = [
+        ...(Array.isArray(item.reasons) ? item.reasons : []),
+        ...(capability.gateway_capability_reason ? [capability.gateway_capability_reason] : []),
+      ];
+      if (details.length) row.title = details.join(", ");
       row.append(label, status);
       e.commissioningFunctions.append(row);
     }
@@ -2502,26 +2517,38 @@ function renderSettings(payload, manual, session) {
     sameText(e.preparedInputs["control-import"], importValue === null ? "—" : String(importValue));
     sameText(e.preparedInputs["control-export"], exportValue === null ? "—" : String(exportValue));
   }
-  // Feed-in limitation — explicit commissioning scope; mode applicability is
-  // enforced by the backend capability matrix and never assumed.
+  // Feed-in limitation — software implementation, deployed gateway rule,
+  // operating-mode applicability, physical commissioning and active
+  // authorization are separate capability dimensions.
   const feedIn = payload.feed_in_limit_control || {};
+  const feedInCapability = capabilityFunction(payload, "feed_in_limit") || {};
   const feedScope = (payload.physical_command?.authorization?.allowed_commands || [])
     .some(scope => scope.kind === "feed_in_limit");
   const feedInStatus = functionOperatingStatus(payload, "feed_in_limit");
   const feedInModeBlocked = ["applicability_not_verified", "not_applicable",
     "unsupported"].includes(feedInStatus);
-  const feedInAvailable = Boolean(feedIn.available || feedScope) &&
-    feedInStatus !== "unsupported";
-  if (e.feedInBlock) e.feedInBlock.hidden = !feedInAvailable;
+  const feedInImplemented = feedIn.software_implemented ??
+    feedInCapability.software_implemented ?? true;
+  const feedInGatewayOk = (feedIn.gateway_capability_available ??
+    feedInCapability.gateway_capability_available) === true;
+  const feedInGatewayReason = feedIn.gateway_capability_reason ||
+    feedInCapability.gateway_capability_reason ||
+    feedInCapability.gateway_capability_status || "gateway command rule missing";
+  const feedInAuthorized = Boolean(feedIn.available || feedScope);
+  const feedInSupported = feedInStatus !== "unsupported" &&
+    !["applicability_not_verified", "not_applicable"].includes(feedInStatus);
+  const feedInVisible = Boolean(feedInImplemented && feedInSupported);
+  if (e.feedInBlock) e.feedInBlock.hidden = !feedInVisible;
   if (e.feedInTag) {
-    sameText(e.feedInTag, functionOperatingLabel(feedInStatus));
-    e.feedInTag.dataset.status = feedInStatus;
+    sameText(e.feedInTag, feedInGatewayOk
+      ? functionOperatingLabel(feedInStatus)
+      : "Gateway support unavailable");
+    e.feedInTag.dataset.status = feedInGatewayOk
+      ? feedInStatus : "gateway_unavailable";
   }
-  if (feedInAvailable) {
+  if (feedInVisible) {
     const feedCurrent = session?.current_verified_values ||
       feedIn.current_verified || feedIn.actual || {};
-    const modeBounds = feedIn.authorized_bounds?.feed_in_limitation_mode ||
-      feedIn.bounds?.feed_in_limitation_mode || [0, 3];
     const powerBounds = feedIn.authorized_bounds?.feed_in_power_limit_w ||
       feedIn.bounds?.feed_in_power_limit_w || [0, 3276700];
     const modeValue = state.feedInDraftMode !== null
@@ -2531,7 +2558,7 @@ function renderSettings(payload, manual, session) {
       ? state.feedInDraftPower
       : Number(feedCurrent.feed_in_power_limit_w ?? 0);
     if (document.activeElement !== e.feedInMode) {
-      e.feedInMode.value = String([0, 1, 2, 3].includes(Number(modeValue)) ? Number(modeValue) : 0);
+      e.feedInMode.value = String([0, 1].includes(Number(modeValue)) ? Number(modeValue) : 0);
     }
     if (document.activeElement !== e.feedInPower && state.feedInDraftPower === null) {
       e.feedInPower.value = String(Number.isFinite(powerValue) ? powerValue : 0);
@@ -2539,20 +2566,25 @@ function renderSettings(payload, manual, session) {
     e.feedInPower.min = String(Number(powerBounds[0]));
     e.feedInPower.max = String(Number(powerBounds[1]));
     e.feedInPower.step = "100";
-    const feedDisabled = Boolean(!canControl || !session || !feedInAvailable ||
-      feedInModeBlocked);
+    const feedDisabled = Boolean(!canControl || !session || !feedInAuthorized ||
+      !feedInGatewayOk || feedInModeBlocked);
     e.feedInMode.disabled = feedDisabled;
     e.feedInPower.disabled = feedDisabled;
     e.feedInApply.disabled = feedDisabled;
-    const reason = feedInStatus === "applicability_not_verified"
-      ? `Not verified in ${modeLabel(verifiedMode)} mode.`
-      : feedInStatus === "not_applicable"
-        ? `Not applicable in ${modeLabel(verifiedMode)} mode.`
-        : feedInStatus === "unsupported"
-          ? "Unsupported by this device or firmware."
-          : !session ? "Session required"
-            : !canControl ? "Authorization required"
-              : "";
+    const reason = !feedInImplemented
+      ? "Not implemented."
+      : !feedInGatewayOk
+        ? `Gateway support unavailable (${String(feedInGatewayReason).replaceAll("_", " ")}).`
+        : feedInStatus === "applicability_not_verified"
+          ? `Not verified in ${modeLabel(verifiedMode)} mode.`
+          : feedInStatus === "not_applicable"
+            ? `Not applicable in ${modeLabel(verifiedMode)} mode.`
+            : feedInStatus === "unsupported"
+              ? "Unsupported by this device or firmware."
+              : !feedInAuthorized ? "Authorization required"
+                : !session ? "Session required"
+                  : !canControl ? "Authorization required"
+                    : "";
     sameText(e.feedInNote, reason);
     e.feedInNote.hidden = !reason;
     e.feedInApply.title = reason;
@@ -3776,12 +3808,25 @@ async function applyFeedInLimit() {
     return;
   }
   const feedIn = payload.feed_in_limit_control || {};
+  const feedInCapability = capabilityFunction(payload, "feed_in_limit") || {};
+  const gatewayAvailable = (feedIn.gateway_capability_available ??
+    feedInCapability.gateway_capability_available) === true;
+  if (!gatewayAvailable) {
+    state.message = "Feed-in limit not applied — Gateway support unavailable. No write sent.";
+    render();
+    return;
+  }
+  if (!feedIn.available) {
+    state.message = "Feed-in limit not applied — Authorization required. No write sent.";
+    render();
+    return;
+  }
   const bounds = feedIn.authorized_bounds || feedIn.bounds || {};
   const powerBounds = bounds.feed_in_power_limit_w || [0, 3276700];
   const mode = Number(e.feedInMode.value);
   const power = Number(e.feedInPower.value);
-  if (![0, 1, 2, 3].includes(mode)) {
-    state.message = "Feed-in limitation mode must be 0..3.";
+  if (![0, 1].includes(mode)) {
+    state.message = "Feed-in limitation mode must be 0 (disabled) or 1 (default feed-in/anti-backflow).";
     render();
     return;
   }
@@ -4083,6 +4128,7 @@ export async function loadControlTechnicalDiagnostics(deviceId, host) {
   try {
     const payload = await interactiveControlState(deviceId);
     const manual = payload.manual_research || {};
+    const setup = manual.authorization_setup || {};
     const session = payload.session;
     const lines = [];
     lines.push(`Device: ${payload.device_id} · ${payload.device_name} · firmware ${payload.firmware || "—"} · protocol ${payload.protocol_version || "—"}`);
@@ -4092,6 +4138,9 @@ export async function loadControlTechnicalDiagnostics(deviceId, host) {
     lines.push(`Readiness blockers: ${JSON.stringify(payload.readiness?.blockers || [])}`);
     lines.push(`Command readiness: ${JSON.stringify(payload.command_readiness || [])}`);
     lines.push(`Remote power control: ${JSON.stringify(payload.remote_power_control || {})}`);
+    lines.push(`Feed-in limitation capability: ${JSON.stringify(setup.feed_in_limit || {})}`);
+    lines.push(`Feed-in limitation control: ${JSON.stringify(payload.feed_in_limit_control || {})}`);
+    lines.push(`Gateway capability probe: ${JSON.stringify((payload.control_capabilities || payload.capabilities || {}).gateway_capability_probe || {})}`);
     lines.push(`Restrictions: ${(payload.restrictions || []).map(item => item.code).join(", ") || "(none)"}`);
     if (session) {
       lines.push(`Session: ${session.session_id} · audit ${session.audit_session_id || "—"} · ${session.status}`);

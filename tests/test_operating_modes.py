@@ -11,8 +11,8 @@ from ari_sofar.web.keys import RUNTIME
 from test_multidevice_control import _device
 from test_unbalanced_support_physical import (
     DummyOwnership, FakeFeedInLimitClient, RecordingAcquisitionControl,
-    _make_physical_service, _seed_energy_storage_mode, _seed_zero_schedule,
-    _write_authorization,
+    _gateway_status_rules, _make_physical_service,
+    _seed_energy_storage_mode, _seed_zero_schedule, _write_authorization,
 )
 
 
@@ -73,6 +73,11 @@ def test_operating_mode_matrix_distinguishes_all_required_statuses():
         "applicable", "not_applicable", "applicability_not_verified",
         "awaiting_physical_commissioning", "unsupported"}
     assert matrix["functions"] and matrix["commands"]
+    assert self_use["feed_in_limit"]["software_implemented"] is True
+    assert self_use["feed_in_limit"]["gateway_capability_available"] is False
+    assert self_use["feed_in_limit"]["operating_mode_applicability_verified"] is True
+    assert self_use["feed_in_limit"]["physical_commissioning_completed"] is False
+    assert self_use["feed_in_limit"]["active_authorization_available"] is False
 
 
 def test_operating_mode_matrix_reports_unsupported_device_or_firmware():
@@ -110,10 +115,11 @@ def test_feed_in_limit_apply_is_refused_in_unverified_passive_mode(tmp_path):
             "kind": "feed_in_limit", "register_address": 0x1023,
             "width": 2, "function_code": 16,
             "field_bounds": {
-                "feed_in_limitation_mode": [0, 3],
+                "feed_in_limitation_mode": [0, 1],
                 "feed_in_power_limit_w": [0, 500]}}])
     runtime = app[RUNTIME]
     manager = runtime.interactive_control
+    manager.gateway_command_capability_probe = _gateway_status_rules
     manager.physical_authorization_path = auth_path
     fake_client = FakeFeedInLimitClient([0, 0])
     manager.physical_client_factory = lambda auth: fake_client

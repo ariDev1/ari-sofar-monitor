@@ -516,10 +516,17 @@ def test_ac_power_regulation_readbacks_and_command_specific_readiness(tmp_path):
                 "ac_power_regulation_restoration"]["original_values"][
                 "unbalanced_support"] == 1
 
+            ambiguous_mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"feed_in_limitation_mode": 2,
+                                 "feed_in_power_limit_w": 200}})).json()
+            assert ambiguous_mode["request_status"] == "failure"
+            assert "unresolved" in ambiguous_mode["error_message"] or \
+                "bounds" in ambiguous_mode["error_message"]
             proposed = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
                 json={"values": {"energy_storage_mode": 4,
-                                 "feed_in_limitation_mode": 2,
+                                 "feed_in_limitation_mode": 1,
                                  "feed_in_power_limit_w": 200,
                                  "unbalanced_support": 0}})).json()
             assert proposed["request_status"] == "success"
@@ -549,7 +556,7 @@ def test_ac_power_regulation_readbacks_and_command_specific_readiness(tmp_path):
             by_type = {item["command_type"]: item for item in payload["commands"]}
             assert by_type["prepare_ac_feed_in_limit_block"]["register_address"] == 0x1023
             assert by_type["prepare_ac_feed_in_limit_block"]["register_width"] == 2
-            assert by_type["prepare_ac_feed_in_limit_block"]["raw_encoded_words"] == [2, 2]
+            assert by_type["prepare_ac_feed_in_limit_block"]["raw_encoded_words"] == [1, 2]
             assert by_type["prepare_unbalanced_support_mode"]["register_address"] == 0x1038
             assert by_type["prepare_unbalanced_support_mode"]["raw_encoded_words"] == [0]
             assert by_type["prepare_operating_mode_transition"]["raw_encoded_words"] == [4]

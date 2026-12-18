@@ -47,6 +47,7 @@ from ari_sofar.command.unbalanced_support import (
     REMOTE_POWER_MAX_BOUNDS, SUPPORTED_COMMAND_POLICIES,
     FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH, FEED_IN_LIMIT_FIELDS,
     FEED_IN_LIMIT_MAX_BOUNDS, FEED_IN_LIMIT_MAX_POWER_RAW,
+    FEED_IN_LIMIT_REVIEWED_MODES,
     PhysicalCommandClient, PhysicalCommandError,
     PhysicalCommandTransportError, authorization_path, authorization_path_for,
     build_physical_command_plan, build_remote_power_block_plan,
@@ -69,7 +70,10 @@ from ari_sofar.command.authorization_template import (
 )
 from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.control.capabilities import (
-    capability_for_scope, resolve_control_capabilities, resolve_firmware_profile)
+    COMMAND_DEFINITIONS, capability_for_scope, resolve_control_capabilities,
+    resolve_firmware_profile)
+from ari_sofar.control.gateway_capability import (
+    gateway_status_command_capability, unwrap_gateway_probe_result)
 from ari_sofar.control.commands import prepare_command_plan
 from ari_sofar.control.evidence import read_persisted_control_evidence
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
@@ -245,6 +249,7 @@ def gateway_status_supports_extended_schedule(
         status: Any, *, device=None) -> bool:
     """Return True only when a gateway status payload advertises the exact
     reviewed ten-word 0x1187/10 extended command rule for this device."""
+    status, _metadata = unwrap_gateway_probe_result(status)
     if not isinstance(status, Mapping):
         return False
     command = status.get("command")
@@ -604,13 +609,14 @@ AC_REGULATION_SETTINGS = (
         "choices": [
             {"value": 0, "label": "0 · Disabled (all revisions)"},
             {"value": 1, "label": "1 · Default feed-in / anti-backflow (all revisions)"},
-            {"value": 2, "label": "2 · Average (2021/V1.22) or Total-power (V1.41/V1.43)"},
-            {"value": 3, "label": "3 · Phase power mode (V1.22/V1.41/V1.43; absent in 2021)"},
         ],
         "restriction": (
-            "Restricted preparation only: enum mode-to-manual-label mapping and "
-            "V120005/01.36 applicability are unverified; 0x1023 is grouped with "
-            "0x1024; no physical command is executable."),
+            "Restricted preparation only: only modes 0 (disabled) and 1 "
+            "(default feed-in/anti-backflow) are common across revisions; modes "
+            "2/3 conflict between documents and are not offered. Manual-label "
+            "mapping and V120005/01.36 write applicability remain unverified; "
+            "0x1023 is grouped with 0x1024; no physical command is executable "
+            "outside explicit gateway-verified authorization."),
     },
     {
         "key": "feed_in_power_limit_w",
@@ -2070,8 +2076,9 @@ def _ac_proposal_bounds(spec: Mapping[str, Any], limits: Mapping[str, int]
                         ) -> dict[str, Any]:
     key = spec["key"]
     if key == "feed_in_limitation_mode":
-        return {"min": 0, "max": 3, "step": 1,
-                "note": "revision-dependent enum; proposal preparation only"}
+        return {"min": 0, "max": 1, "step": 1,
+                "note": ("only reviewed modes 0 disabled and 1 default feed-in; "
+                         "unresolved modes 2/3 are not offered")}
     if key == "feed_in_power_limit_w":
         max_grid = max(int(limits.get("max_grid_import_w", 0)),
                        int(limits.get("max_grid_export_w", 0)))
@@ -2546,7 +2553,8 @@ def _feed_in_limit_scope_bounds(authorization) -> tuple[dict[str, list[int]], st
 
 def _public_feed_in_limit_control(
         evidence: Mapping[str, Any], session: Mapping[str, Any] | None,
-        authorization, proposed_values: Mapping[str, Any] | None = None
+        authorization, proposed_values: Mapping[str, Any] | None = None,
+        capabilities: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
     actual = feed_in_limit_values_from_config(
         evidence.get("configuration_readback") or {})
@@ -2561,6 +2569,33 @@ def _public_feed_in_limit_control(
     available = bool(scope is not None and scope.kind == "feed_in_limit")
     complete = all(isinstance(actual.get(field), int)
                    for field in FEED_IN_LIMIT_KEYS)
+    capability_command = next(
+        (item for item in (capabilities or {}).get("commands") or ()
+         if item.get("id") == "feed_in_limit"), None) or {}
+    capability_function = next(
+        (item for item in (capabilities or {}).get("functions") or ()
+         if item.get("id") == "feed_in_limit"), None) or {}
+    feed_in_capability_dimensions = {
+        "software_implemented": bool(capability_command.get(
+            "software_implemented", capability_command.get("implemented", False))),
+        "gateway_capability_available": capability_command.get(
+            "gateway_capability_available"),
+        "gateway_capability_status": capability_command.get(
+            "gateway_capability_status"),
+        "gateway_capability_reason": capability_command.get(
+            "gateway_capability_reason"),
+        "gateway_capability_observed_at": capability_command.get(
+            "gateway_capability_observed_at"),
+        "operating_mode_applicability_verified": bool(
+            capability_function.get("operating_mode_applicability_verified")),
+        "operating_mode_applicability": capability_function.get(
+            "current_mode_applicability"),
+        "physical_commissioning_completed": bool(capability_command.get(
+            "physical_commissioning_completed")),
+        "physical_commissioning_status": capability_command.get(
+            "physical_commissioning_status"),
+        "active_authorization_available": available,
+    }
     return {
         "register_address": FEED_IN_LIMIT_ADDRESS,
         "register_hex": "0x1023",
@@ -2582,23 +2617,26 @@ def _public_feed_in_limit_control(
         "mode_choices": [
             {"value": 0, "label": "0 · Disabled (all revisions)"},
             {"value": 1, "label": "1 · Default feed-in / anti-backflow (all revisions)"},
-            {"value": 2, "label": "2 · Average (2021/V1.22) / total-power (V1.41+)"},
-            {"value": 3, "label": "3 · Phase power mode (revision-dependent)"},
         ],
         "power_scale_w": 100,
         "power_step_w": 100,
+        **feed_in_capability_dimensions,
         "status": ("implemented_ready_for_supervised_commissioning"
                    if available else
-                   "unavailable_without_explicit_feed_in_limit_scope"),
+                   ("gateway_support_unavailable"
+                    if feed_in_capability_dimensions[
+                        "gateway_capability_available"] is False else
+                    "unavailable_without_explicit_feed_in_limit_scope")),
         "semantics_note": (
-            "0x1023/2 atomic block. Power restricted to non-negative multiples "
+            "0x1023/2 atomic block. Only reviewed modes 0 (disabled) and 1 "
+            "(default feed-in/anti-backflow) are available; unresolved modes "
+            "2/3 are not exposed. Power restricted to non-negative multiples "
             "of 100 W with raw 0..32767 so U16 x100 W and I16 x0.1 kW are "
-            "identical. Modes 2/3 retain revision semantic conflicts and "
-            "require supervised measurement. Grid-code profile/protections "
-            "are never modified."),
+            "identical. Grid-code profile/protections are never modified."),
         "physical_executable": False,
-        "note": ("Not physically commissioned. Requires explicit feed_in_limit "
-                 "authorization scope and exact original two-word restoration."),
+        "note": ("Not physically commissioned. Requires deployed gateway "
+                 "support, explicit feed_in_limit authorization scope, verified "
+                 "Self-use operating mode and exact original two-word restoration."),
     }
 
 
@@ -2958,7 +2996,14 @@ def _scope_capability_available(capabilities: Mapping[str, Any],
         return False
     if command.get("available"):
         return True
+    if command.get("gateway_capability_available") is False:
+        return False
+    if kind == "passive_schedule_extended":
+        extended = capabilities.get("extended_passive_schedule") or {}
+        return bool(extended.get("available"))
     if kind == "feed_in_limit":
+        if command.get("gateway_capability_available") is not True:
+            return False
         profile = capabilities.get("firmware_profile") or {}
         return bool(
             command.get("implemented") and
@@ -3103,14 +3148,103 @@ class InteractiveControlManager:
             }
         return None
 
+    def _probe_gateway_capability_result(self, device):
+        probe = getattr(self, "gateway_command_capability_probe", None)
+        if probe is None:
+            return None
+        try:
+            return probe(device)
+        except Exception as exc:
+            return {
+                "probe_status": "probe_failed",
+                "observed_at": iso_now(),
+                "error": f"gateway_capability_probe_failed:{type(exc).__name__}",
+                "status": None,
+            }
+
+    def _gateway_command_capabilities(self, device, probe_result=None):
+        if probe_result is None:
+            return None
+        return {
+            definition.id: gateway_status_command_capability(
+                probe_result, definition.id, device=device)
+            for definition in COMMAND_DEFINITIONS
+        }
+
+    @staticmethod
+    def _gateway_probe_public(probe_result):
+        if probe_result is None:
+            return {
+                "probe_status": "not_verified",
+                "observed_at": None,
+                "error": "deployed_gateway_command_capability_probe_not_configured",
+            }
+        _status, metadata = unwrap_gateway_probe_result(probe_result)
+        return {
+            "probe_status": metadata.get("probe_status") or "unknown",
+            "observed_at": metadata.get("observed_at"),
+            "error": metadata.get("error"),
+        }
+
+    def _gateway_capability_for_command(self, device, command_id: str):
+        probe_result = self._probe_gateway_capability_result(device)
+        if probe_result is None:
+            if command_id == "feed_in_limit":
+                return {
+                    "available": False,
+                    "status": "not_verified",
+                    "reason": "deployed_gateway_command_rule_not_verified",
+                    "probe_status": "not_verified",
+                    "observed_at": None,
+                    "gateway_rule": None,
+                }
+            return {
+                "available": None,
+                "status": "not_verified",
+                "reason": "deployed_gateway_command_rule_not_verified",
+                "probe_status": "not_verified",
+                "observed_at": None,
+                "gateway_rule": None,
+            }
+        return gateway_status_command_capability(
+            probe_result, command_id, device=device)
+
+    @staticmethod
+    def _authorization_kinds(authorization):
+        if authorization is None:
+            return set()
+        return {scope.kind for scope in authorization.command_scopes}
+
     def _capabilities_for(self, device, evidence=None, *,
-                          current_operating_mode=None):
-        extended = self._extended_schedule_authorization_capability(device)
+                          current_operating_mode=None, authorization=None,
+                          _probe_result=None):
+        probe_result = (_probe_result if _probe_result is not None
+                        else self._probe_gateway_capability_result(device))
+        gateway_commands = self._gateway_command_capabilities(
+            device, probe_result)
+        extended = self._extended_schedule_authorization_capability(
+            device, _probe_result=probe_result)
         capabilities = resolve_control_capabilities(
             device, evidence,
             extended_available=bool(extended.get("available")),
-            current_operating_mode=current_operating_mode)
+            current_operating_mode=current_operating_mode,
+            gateway_commands=gateway_commands,
+            active_authorization_kinds=self._authorization_kinds(authorization))
         capabilities["extended_passive_schedule"] = extended
+        capabilities["gateway_capability_probe"] = {
+            **self._gateway_probe_public(probe_result),
+            "commands": {
+                command_id: {
+                    key: info.get(key) for key in
+                    ("available", "status", "reason", "observed_at")
+                }
+                for command_id, info in (gateway_commands or {}).items()
+            },
+        }
+        capabilities["feed_in_limit"] = (
+            self._feed_in_limit_authorization_capability(
+                device, capabilities=capabilities,
+                authorization=authorization))
         return capabilities
 
     def _open_audit(self) -> ControlAuditStore:
@@ -3243,7 +3377,8 @@ class InteractiveControlManager:
             if isinstance(session_mode, int) and not isinstance(session_mode, bool):
                 verified_mode_for_capabilities = session_mode
         capabilities = self._capabilities_for(
-            device, evidence, current_operating_mode=verified_mode_for_capabilities)
+            device, evidence, current_operating_mode=verified_mode_for_capabilities,
+            authorization=physical_authorization)
         parameters = [
             _public_parameter(self.runtime, spec, records.get(spec["key"]),
                               proposed_values.get(spec["key"]),
@@ -3406,7 +3541,8 @@ class InteractiveControlManager:
             "remote_power_control": _public_remote_power_control(
                 evidence, session, physical_authorization, proposed_values),
             "feed_in_limit_control": _public_feed_in_limit_control(
-                evidence, session, physical_authorization, proposed_values),
+                evidence, session, physical_authorization, proposed_values,
+                capabilities),
             "ac_power_regulation_note": (
                 "AC Power Regulation settings from manual V13.2 and protocol "
                 "revisions. ARI and Labor actual readbacks are shown separately. "
@@ -3657,32 +3793,28 @@ class InteractiveControlManager:
         return dict(loaded[0][1])
 
     def _extended_schedule_authorization_capability(
-            self, device=None) -> dict[str, Any]:
+            self, device=None, *, _probe_result=None) -> dict[str, Any]:
         semantics_resolved = bool(getattr(
             self, "extended_schedule_semantics_resolved",
             EXTENDED_PASSIVE_SEMANTICS_RESOLVED))
-        probe = getattr(self, "gateway_command_capability_probe", None)
+        probe_result = (_probe_result if _probe_result is not None
+                        else self._probe_gateway_capability_result(device))
         gateway_verified = False
         gateway_status = "not_verified"
         gateway_reason = "deployed_gateway_extended_command_rule_not_verified"
-        if probe is not None and device is not None:
-            try:
-                result = probe(device)
-            except Exception as exc:
-                gateway_status = "probe_failed"
-                gateway_reason = (
-                    f"gateway_capability_probe_failed:{type(exc).__name__}")
-            else:
-                if isinstance(result, bool):
-                    gateway_verified = result
-                else:
-                    gateway_verified = (
-                        gateway_status_supports_extended_schedule(
-                            result, device=device))
+        if probe_result is not None and device is not None:
+            if isinstance(probe_result, bool):
+                gateway_verified = probe_result
                 gateway_status = ("verified_supported" if gateway_verified
                                   else "verified_unsupported")
+            else:
+                capability = gateway_status_command_capability(
+                    probe_result, "passive_schedule_extended", device=device)
+                gateway_verified = bool(capability.get("available"))
+                gateway_status = capability.get("status") or "not_verified"
                 if not gateway_verified:
                     gateway_reason = (
+                        capability.get("reason") or
                         "deployed_gateway_does_not_advertise_ten_word_extended_command_rule")
         reasons = []
         if not semantics_resolved:
@@ -3704,21 +3836,30 @@ class InteractiveControlManager:
         }
 
     def _feed_in_limit_authorization_capability(
-            self, device=None) -> dict[str, Any]:
+            self, device=None, *, capabilities=None, authorization=None
+            ) -> dict[str, Any]:
         available = False
         reasons: list[str] = []
-        capabilities = (self._capabilities_for(device) if device is not None
-                        else {})
+        capabilities = (capabilities if isinstance(capabilities, Mapping)
+                        else (self._capabilities_for(
+                            device, authorization=authorization)
+                              if device is not None else {}))
         command = next((item for item in capabilities.get("commands") or ()
-                        if item.get("id") == "feed_in_limit"), None)
+                        if item.get("id") == "feed_in_limit"), None) or {}
+        function = next((item for item in capabilities.get("functions") or ()
+                         if item.get("id") == "feed_in_limit"), None) or {}
         profile = capabilities.get("firmware_profile") or {}
+        gateway_available = command.get("gateway_capability_available")
+        gateway_status = command.get("gateway_capability_status")
+        gateway_reason = command.get("gateway_capability_reason")
+        gateway_observed_at = command.get("gateway_capability_observed_at")
         if device is None:
             reasons.append("device_required")
         elif not bool(getattr(device, "control_enabled", True)):
             reasons.append("control_disabled_for_device")
         elif not profile.get("firmware_write_verified"):
             reasons.append("firmware_write_compatibility_unverified")
-        elif command is None or not command.get("implemented"):
+        elif not command.get("implemented"):
             reasons.append("command_not_implemented")
         elif not command.get("firmware_registered"):
             reasons.append("firmware_profile_does_not_define_command")
@@ -3726,24 +3867,43 @@ class InteractiveControlManager:
             reasons.append("physical_write_transport_unavailable")
         elif command.get("capability_mask") == "declared_unsupported":
             reasons.append("capability_mask_declares_register_unsupported")
+        elif gateway_available is not True:
+            reasons.append("Gateway support unavailable: " + str(
+                gateway_reason or gateway_status or "deployed_gateway_command_rule_not_verified"))
         else:
             available = True
         return {
             "field_supported": True,
             "explicit_opt_in": True,
             "default_enabled": False,
+            "software_implemented": bool(command.get("software_implemented")),
+            "gateway_capability_available": bool(gateway_available),
+            "gateway_capability_status": gateway_status,
+            "gateway_capability_reason": gateway_reason,
+            "gateway_capability_observed_at": gateway_observed_at,
+            "gateway_rule_verified": gateway_available is True,
+            "operating_mode_applicability_verified": bool(
+                function.get("operating_mode_applicability_verified")),
+            "physical_commissioning_completed": bool(
+                command.get("physical_commissioning_completed")),
+            "active_authorization_available": bool(
+                command.get("active_authorization_available")),
             "available": available,
             "offered": available,
             "status": "available" if available else "unavailable",
+            "gateway_message": ("Gateway support available" if available
+                                else "Gateway support unavailable"),
             "reason": "; ".join(reasons) if reasons else None,
             "physical_commissioning_status": "not_physically_commissioned",
             "semantics_note": (
                 "Exact atomic 0x1023/2 block; power restricted to non-negative "
-                "multiples of 100 W with raw 0..32767. Modes 0/1 are common "
-                "across revisions; modes 2/3 retain revision conflicts."),
+                "multiples of 100 W with raw 0..32767. Only reviewed modes 0 "
+                "disabled and 1 default feed-in/anti-backflow are available; "
+                "unresolved modes 2/3 are not offered."),
         }
 
-    def _authorization_setup_status(self, device=None) -> dict[str, Any]:
+    def _authorization_setup_status(self, device=None, *,
+                                    authorization=None) -> dict[str, Any]:
         limits = {
             "max_commands": MAX_SESSION_COMMANDS,
             "max_session_duration_s": MAX_SESSION_DURATION_S,
@@ -3787,7 +3947,8 @@ class InteractiveControlManager:
         except PhysicalCommandError as exc:
             configured = False
             error = str(exc)
-        capabilities = self._capabilities_for(device)
+        capabilities = self._capabilities_for(
+            device, authorization=authorization)
         scopes = [
             scope for scope in scopes
             if _scope_capability_available(capabilities, scope)
@@ -3820,8 +3981,9 @@ class InteractiveControlManager:
             "request_fields": list(AUTHORIZATION_REQUEST_FIELDS),
             "extended_passive_schedule": (
                 self._extended_schedule_authorization_capability(device)),
-            "feed_in_limit": (
-                self._feed_in_limit_authorization_capability(device)),
+            "feed_in_limit": capabilities.get("feed_in_limit") or (
+                self._feed_in_limit_authorization_capability(
+                    device, capabilities=capabilities)),
             "default_experimental_policy": DEFAULT_EXPERIMENTAL_POLICY,
             "experimental_policies": _public_experimental_policies(),
             "restoration_allowance_s": RESTORATION_VALIDITY_ALLOWANCE_S,
@@ -4104,7 +4266,7 @@ class InteractiveControlManager:
                     "width": FEED_IN_LIMIT_WIDTH,
                     "function_code": COMMAND_FUNCTION_CODE,
                     "field_bounds": {
-                        "feed_in_limitation_mode": [0, 3],
+                        "feed_in_limitation_mode": [0, 1],
                         "feed_in_power_limit_w": [0, max_feed_w],
                     },
                 })
@@ -4494,8 +4656,10 @@ class InteractiveControlManager:
             "authorization": authorization_payload,
             "restoration_renewal_available": renewal_available,
             "restoration_renewal_reason": renewal_reason,
-            "authorization_setup": self._authorization_setup_status(device),
-            "control_capabilities": self._capabilities_for(device),
+            "authorization_setup": self._authorization_setup_status(
+                device, authorization=authorization),
+            "control_capabilities": self._capabilities_for(
+                device, authorization=authorization),
             "continuous_acquisition": {
                 "available": control is not None,
                 "active": bool(hold and hold.get("active")),
@@ -5644,8 +5808,15 @@ class InteractiveControlManager:
         if feed_in_scope is not None and feed_in_scope.kind == "feed_in_limit":
             feed_in_bounds_ok, feed_in_bounds_reason = \
                 feed_in_scope.validate_feed_in_limit_values(proposed_feed_in)
+        feed_in_gateway_capability = (
+            self._gateway_capability_for_command(device, "feed_in_limit")
+            if only_feed_in_limit else None)
+        feed_in_gateway_available = bool(
+            feed_in_gateway_capability is not None and
+            feed_in_gateway_capability.get("available") is True)
         exact_feed_in_limit = bool(
             physical_authorization is not None and only_feed_in_limit and
+            feed_in_gateway_available and
             feed_in_scope is not None and feed_in_scope.kind == "feed_in_limit" and
             feed_in_bounds_ok and len(feed_in_commands) == 1 and
             feed_in_commands[0].get("function_code") == COMMAND_FUNCTION_CODE)
@@ -5672,7 +5843,13 @@ class InteractiveControlManager:
                     non_executable_reasons.append(
                         "Remote power block command is not in the exact reviewed scope.")
             elif only_feed_in_limit:
-                if feed_in_scope is None or feed_in_scope.kind != "feed_in_limit":
+                if not feed_in_gateway_available:
+                    non_executable_reasons.append(
+                        "Gateway support unavailable: " + str(
+                            (feed_in_gateway_capability or {}).get("reason") or
+                            "deployed gateway does not advertise the exact "
+                            "0x1023/2 feed-in limitation command rule."))
+                elif feed_in_scope is None or feed_in_scope.kind != "feed_in_limit":
                     non_executable_reasons.append(
                         "Active authorization lacks the exact 0x1023/2 feed-in "
                         "limitation block scope.")
@@ -5853,6 +6030,7 @@ class InteractiveControlManager:
             "review_id": str(uuid.uuid4()),
             "reviewed_at": iso_now(),
             "status": status,
+            "feed_in_limit_gateway_capability": feed_in_gateway_capability,
             "changes": changes,
             "changed_categories": active_categories,
             "commands": commands,
@@ -5981,6 +6159,11 @@ class InteractiveControlManager:
                 not command.get("commissioned") if command else False)
             firmware_verified = bool(
                 capabilities["firmware_profile"].get("firmware_write_verified"))
+            gateway_required_ok = bool(
+                command is not None and
+                command.get("gateway_capability_available") is not False and
+                (scope.kind != "feed_in_limit" or
+                 command.get("gateway_capability_available") is True))
             explicit_uncommissioned_allowed = bool(
                 scope.kind in ("passive_schedule_extended", "feed_in_limit",
                                "unbalanced_support") and
@@ -5988,11 +6171,13 @@ class InteractiveControlManager:
                 command.get("implemented") and
                 command.get("firmware_registered") and
                 command.get("transport_supported") and
-                command.get("capability_mask") != "declared_unsupported")
+                command.get("capability_mask") != "declared_unsupported" and
+                gateway_required_ok)
             effective_blocking = set(blocking_reasons)
             if explicit_uncommissioned_allowed:
                 effective_blocking.discard("device_not_physically_commissioned")
-            if (not allowed_explicit_scope or effective_blocking & {
+            if (not allowed_explicit_scope or not gateway_required_ok or
+                    effective_blocking & {
                     "device_not_physically_commissioned",
                     "firmware_profile_does_not_define_command",
                     "command_not_implemented_for_physical_execution",
@@ -6001,6 +6186,10 @@ class InteractiveControlManager:
                     (extended_unverified_other_device and not firmware_verified)):
                 reason = "; ".join((command or {}).get("reasons") or []) or \
                     "command_not_commissioned_for_device"
+                if not gateway_required_ok:
+                    reason = ("Gateway support unavailable: " + str(
+                        (command or {}).get("gateway_capability_reason") or
+                        "deployed gateway command rule missing"))
                 return None, (
                     f"Physical authorization scope {scope.kind} is not "
                     f"available/commissioned for {device.name}: {reason}")
@@ -6852,6 +7041,32 @@ class InteractiveControlManager:
                 f"Active authorization scope does not match command {register_hex}/{width}",
                 blockers=[{"code": "physical_authorization_scope_mismatch",
                            "detail": "Authorization register/value scope mismatch"}])
+        gateway_command_id = (
+            "passive_schedule_extended"
+            if is_schedule and extended_schedule else
+            "passive_schedule" if is_schedule else
+            "feed_in_limit" if is_feed_in_limit else
+            "remote_power_block" if is_remote_power else
+            {OPERATING_MODE_REGISTER_ADDRESS: "operating_mode",
+             COMMAND_REGISTER_ADDRESS: "unbalanced_support"}.get(register))
+        if gateway_command_id is not None:
+            gateway_capability = self._gateway_capability_for_command(
+                device, gateway_command_id)
+            gateway_unavailable = bool(
+                gateway_capability.get("available") is False or
+                (gateway_command_id == "feed_in_limit" and
+                 gateway_capability.get("available") is not True))
+            if gateway_unavailable:
+                detail = ("Gateway support unavailable: " + str(
+                    gateway_capability.get("reason") or
+                    "deployed gateway command rule missing"))
+                return refused(
+                    "REFUSED_GATEWAY_CAPABILITY_UNAVAILABLE",
+                    "gateway_capability_unavailable",
+                    "Gateway support unavailable; no write was transmitted.",
+                    blockers=[{"code": "gateway_capability_unavailable",
+                               "detail": detail}],
+                    extra={"gateway_capability": gateway_capability})
 
         with self._lock:
             execution_key = ("restoration_execution"

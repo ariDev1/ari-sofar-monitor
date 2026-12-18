@@ -1615,6 +1615,7 @@ class FakeSchedulePhysicalClient:
                  remote_words=None):
         self.registers = {
             0x1110: [mode_value],
+            0x1023: [0, 0],
             0x1187: list(schedule_words or [0] * 6),
             0x1105: list(remote_words or [0, 1000, 1000, 0, 100]),
         }
@@ -5373,7 +5374,17 @@ def test_authorization_contract_capabilities_legacy_false_true_and_restoration_o
             manager.gateway_command_capability_probe = lambda device: {
                 "command": {"configured": True, "rules": [{
                     "register_address": 0x1187, "width": 10,
-                    "function_code": 16, "kind": "passive_schedule_extended"}]}}
+                    "function_code": 16, "kind": "passive_schedule_extended"}, {
+                    "register_address": 0x1187, "width": 6,
+                    "function_code": 16, "kind": "passive_schedule"},
+                    {"register_address": 0x1038, "width": 1,
+                     "function_code": 16, "kind": "single_u16",
+                     "allowed_values": [0, 1]},
+                    {"register_address": 0x1105, "width": 5,
+                     "function_code": 16, "kind": "remote_power_block"},
+                    {"register_address": 0x1110, "width": 1,
+                     "function_code": 16, "kind": "single_u16",
+                     "allowed_values": [0, 3]}]}}
             state_available = await (await client.get(
                 f"/api/v1/ems/devices/{home.id}/control")).json()
             cap_available = state_available["manual_research"][
@@ -5460,15 +5471,17 @@ def test_feed_in_limit_scope_codec_and_gateway_validation(tmp_path):
         "kind": "feed_in_limit", "register_address": 0x1023,
         "width": 2, "function_code": 16,
         "field_bounds": {
-            "feed_in_limitation_mode": [0, 3],
+            "feed_in_limitation_mode": [0, 1],
             "feed_in_power_limit_w": [0, 500]}}
     scope = parse_physical_command_scope(scope_raw)
     assert scope.kind == "feed_in_limit"
     assert scope.range_key == (0x1023, 2)
-    assert scope.validate_words([2, 2]) is True
+    assert scope.validate_words([1, 2]) is True
     assert scope.validate_words([0, 0]) is True
-    assert scope.validate_words([2, 6]) is False
-    assert scope.validate_words([2, 0x8000]) is False
+    assert scope.validate_words([2, 2]) is False
+    assert scope.validate_words([3, 2]) is False
+    assert scope.validate_words([1, 6]) is False
+    assert scope.validate_words([1, 0x8000]) is False
     assert scope.validate_words([4, 0]) is False
     assert scope.to_public_dict()["field_bounds"] == scope_raw["field_bounds"]
     for bad in (
@@ -5476,22 +5489,38 @@ def test_feed_in_limit_scope_codec_and_gateway_validation(tmp_path):
             {**scope_raw, "width": 1},
             {**scope_raw, "register_address": 0x1024},
             {**scope_raw, "field_bounds": {
-                "feed_in_limitation_mode": [0, 3]}},
+                "feed_in_limitation_mode": [0, 1]}},
+            {**scope_raw, "field_bounds": {
+                "feed_in_limitation_mode": [0, 3],
+                "feed_in_power_limit_w": [0, 500]}},
             {**scope_raw, "field_bounds": {
                 "feed_in_limitation_mode": [0, 4],
                 "feed_in_power_limit_w": [0, 500]}},
             {**scope_raw, "field_bounds": {
-                "feed_in_limitation_mode": [0, 3],
+                "feed_in_limitation_mode": [0, 1],
                 "feed_in_power_limit_w": [0, 550]}},
             {**scope_raw, "field_bounds": {
                 "feed_in_limitation_mode": [2, 1],
                 "feed_in_power_limit_w": [0, 500]}}):
         with pytest.raises(PhysicalCommandError):
             parse_physical_command_scope(bad)
-    values = {"feed_in_limitation_mode": 2,
+    values = {"feed_in_limitation_mode": 1,
               "feed_in_power_limit_w": 200}
-    assert encode_feed_in_limit_block(values) == [2, 2]
-    assert decode_feed_in_limit_block([2, 2]) == values
+    assert encode_feed_in_limit_block(values) == [1, 2]
+    assert decode_feed_in_limit_block([1, 2]) == values
+    # Raw ambiguous modes remain decodable for evidence/readback, but are
+    # rejected as commands and never encoded.
+    assert decode_feed_in_limit_block([2, 2]) == {
+        "feed_in_limitation_mode": 2, "feed_in_power_limit_w": 200}
+    for ambiguous in (2, 3):
+        assert validate_feed_in_limit_values(
+            {"feed_in_limitation_mode": ambiguous,
+             "feed_in_power_limit_w": 200}) == (
+            False, "feed_in_limitation_mode_unresolved_unavailable")
+        with pytest.raises(PhysicalCommandError):
+            encode_feed_in_limit_block(
+                {"feed_in_limitation_mode": ambiguous,
+                 "feed_in_power_limit_w": 200})
     assert validate_feed_in_limit_values(
         {"feed_in_limitation_mode": 1,
          "feed_in_power_limit_w": 150}) == (
@@ -5506,27 +5535,32 @@ def test_feed_in_limit_scope_codec_and_gateway_validation(tmp_path):
     rule = {
         "register_address": 0x1023, "width": 2, "function_code": 16,
         "field_bounds": {
-            "feed_in_limitation_mode": [0, 3],
+            "feed_in_limitation_mode": [0, 1],
             "feed_in_power_limit_w": [0, 500]}}
     config_path, _, _, _ = _gateway_config_files(tmp_path, rules=[rule])
     config = load_gateway_config(config_path)
     gateway_rule = config.command.rule_for(0x1023, 2)
     assert gateway_rule is not None and gateway_rule.kind == "feed_in_limit"
-    assert gateway_rule.validate_words([2, 2]) is True
+    assert gateway_rule.validate_words([1, 2]) is True
     assert gateway_rule.validate_words([0, 0]) is True
-    assert gateway_rule.validate_words([2, 6]) is False
-    assert gateway_rule.validate_words([2, 0x8000]) is False
+    assert gateway_rule.validate_words([2, 2]) is False
+    assert gateway_rule.validate_words([3, 2]) is False
+    assert gateway_rule.validate_words([1, 6]) is False
+    assert gateway_rule.validate_words([1, 0x8000]) is False
     assert gateway_rule.validate_words([4, 0]) is False
     assert gateway_rule.to_public_dict()["field_bounds"] == rule["field_bounds"]
     for bad_rule in (
             {**rule, "width": 1},
             {**rule, "field_bounds": {
-                "feed_in_limitation_mode": [0, 3]}},
+                "feed_in_limitation_mode": [0, 3],
+                "feed_in_power_limit_w": [0, 500]}},
+            {**rule, "field_bounds": {
+                "feed_in_limitation_mode": [0, 1]}},
             {**rule, "field_bounds": {
                 "feed_in_limitation_mode": [0, 4],
                 "feed_in_power_limit_w": [0, 500]}},
             {**rule, "field_bounds": {
-                "feed_in_limitation_mode": [0, 3],
+                "feed_in_limitation_mode": [0, 1],
                 "feed_in_power_limit_w": [0, 550]}},
             {**rule, "allowed_values": [0, 1]}):
         bad_dir = tmp_path / uuid.uuid4().hex
@@ -5534,6 +5568,232 @@ def test_feed_in_limit_scope_codec_and_gateway_validation(tmp_path):
         bad, _, _, _ = _gateway_config_files(bad_dir, rules=[bad_rule])
         with pytest.raises(GatewayConfigurationError):
             load_gateway_config(bad)
+
+
+def _gateway_status_rules(device=None, *, feed_in=True,
+                          mode_bounds=(0, 1), power_bounds=(0, 500)):
+    rules = [
+        {"register_address": 0x1038, "width": 1, "function_code": 16,
+         "kind": "single_u16", "allowed_values": [0, 1]},
+        {"register_address": 0x1105, "width": 5, "function_code": 16,
+         "kind": "remote_power_block", "allowed_values": [],
+         "field_bounds": {
+             "power_control_flags": [0, 7],
+             "active_export_limit_raw": [0, 1000],
+             "active_import_limit_raw": [0, 1000],
+             "reactive_power_setpoint_raw": [-1000, 1000],
+             "power_factor_setpoint_raw": [-100, 100]}},
+        {"register_address": 0x1110, "width": 1, "function_code": 16,
+         "kind": "single_u16", "allowed_values": [0, 3]},
+        {"register_address": 0x1187, "width": 6, "function_code": 16,
+         "kind": "passive_schedule", "allowed_values": [],
+         "gdes_min_w": -200, "gdes_max_w": 400,
+         "blo_min_w": -200, "blo_max_w": 400,
+         "bup_min_w": 0, "bup_max_w": 400},
+    ]
+    if feed_in:
+        rules.append({
+            "register_address": 0x1023, "width": 2, "function_code": 16,
+            "kind": "feed_in_limit", "allowed_values": [],
+            "block_width": 2,
+            "field_bounds": {
+                "feed_in_limitation_mode": list(mode_bounds),
+                "feed_in_power_limit_w": list(power_bounds)}})
+    return {
+        "probe_status": "ok", "observed_at": "2026-12-18T00:00:00+00:00",
+        "error": None,
+        "status": {"request_status": "success", "command": {
+            "configured": True,
+            "device_id": getattr(device, "id", None),
+            "firmware": getattr(device, "firmware", None),
+            "channel": getattr(device, "gateway_channel", None),
+            "rules": rules}},
+    }
+
+
+def test_feed_in_limit_complete_gateway_command_path_simulated_hardware(tmp_path):
+    """Exact 0x1023/2 FC16 write + immediate FC03 readback/restoration path."""
+    import threading
+    import time
+    existing_rules = [
+        {"register_address": 0x1038, "allowed_values": [0, 1]},
+        {"register_address": 0x1110, "allowed_values": [0, 3]},
+        {"register_address": 0x1187, "width": 6, "gdes_min_w": -200,
+         "gdes_max_w": 400, "blo_min_w": -200, "blo_max_w": 400,
+         "bup_min_w": 0, "bup_max_w": 400, "require_blo_le_bup": True},
+        {"register_address": 0x1105, "width": 5, "field_bounds": {
+            "power_control_flags": [0, 7],
+            "active_export_limit_raw": [0, 1000],
+            "active_import_limit_raw": [0, 1000],
+            "reactive_power_setpoint_raw": [-1000, 1000],
+            "power_factor_setpoint_raw": [-100, 100]}},
+        {"register_address": 0x1023, "width": 2, "field_bounds": {
+            "feed_in_limitation_mode": [0, 1],
+            "feed_in_power_limit_w": [0, 500]}},
+    ]
+    config_path, _, _, _ = _gateway_config_files(tmp_path, rules=existing_rules)
+    config = load_gateway_config(config_path)
+    assert config.command is not None
+    assert [rule.register_address for rule in config.command.rules] == [
+        0x1023, 0x1038, 0x1105, 0x1110, 0x1187]
+    fake_serial = CommandSerial()
+    fake_serial.registers[0x1023] = 0
+    fake_serial.registers[0x1024] = 0
+    app = create_gateway_app(
+        config, token="read-token", command_token="write-token",
+        serial_factories={"inverter_1": CommandSerialFactory(fake_serial)})
+    loop = asyncio.new_event_loop()
+    ready = {}
+
+    def run():
+        asyncio.set_event_loop(loop)
+
+        async def start():
+            runner = TestServer(app)
+            await runner.start_server()
+            ready["port"] = runner.port
+            ready["runner"] = runner
+
+        loop.run_until_complete(start())
+        loop.run_forever()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if "port" in ready:
+            break
+        time.sleep(0.02)
+    port = ready["port"]
+    base = {
+        "protocol": PROTOCOL_VERSION, "device_id": "inverter_home",
+        "firmware": "V120005", "protocol_version": "01.36",
+        "channel": "inverter_1", "slave_id": 1,
+        "register_address": 0x1023, "quantity": 2,
+    }
+    try:
+        # Fresh pre-write readback through command endpoint.
+        status, envelope = _http(port, "POST", READBACK_ENDPOINT,
+                                 token="write-token",
+                                 body={**base, "request_id": "feed-rb-1"})
+        assert status == 200 and envelope["raw_words"] == [0, 0]
+        assert fake_serial.writes and fake_serial.writes[-1][1] == 0x03
+        # Reviewed command mode 1 / 100 W -> raw [1, 1].
+        status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                 token="write-token",
+                                 body={**base, "request_id": "feed-w-1",
+                                       "nonce": "feed-n-1", "function_code": 16,
+                                       "words": [1, 1]})
+        assert status == 200 and envelope["request_status"] == "success"
+        assert envelope["write_acknowledged"] is True
+        assert envelope["readback_raw_words"] == [1, 1]
+        assert envelope["readback_match"] is True
+        assert envelope["raw_request_hex"].startswith("01 10 10 23 00 02 04 00 01 00 01")
+        assert fake_serial.registers[0x1023] == 1
+        assert fake_serial.registers[0x1024] == 1
+        # Ambiguous modes 2/3 and non-reviewed values rejected before serial.
+        writes_before = len(fake_serial.requests)
+        for index, (words, expected) in enumerate((
+                ([2, 2], "value_not_allowed"),
+                ([3, 2], "value_not_allowed"),
+                ([1, 6], "value_not_allowed"),
+                ([0, 0x8000], "value_not_allowed"))):
+            status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                     token="write-token",
+                                     body={**base,
+                                           "request_id": f"feed-bad-{index}",
+                                           "nonce": f"feed-bad-n-{index}",
+                                           "function_code": 16, "words": words})
+            assert envelope["request_status"] == "failure"
+            assert envelope["error_category"] == expected
+        assert len(fake_serial.requests) == writes_before
+        # Exact captured original restoration mode 0 / 0 W -> raw [0, 0].
+        status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                 token="write-token",
+                                 body={**base, "request_id": "feed-restore-1",
+                                       "nonce": "feed-restore-n-1",
+                                       "function_code": 16, "words": [0, 0]})
+        assert status == 200 and envelope["readback_match"] is True
+        assert envelope["readback_raw_words"] == [0, 0]
+        assert fake_serial.registers[0x1023] == 0
+        assert fake_serial.registers[0x1024] == 0
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.run_until_complete(ready["runner"].close())
+        loop.close()
+
+
+def test_feed_in_limit_gateway_missing_is_unavailable_before_apply(tmp_path):
+    from ari_sofar.control.gateway_capability import (
+        gateway_status_command_capability, unwrap_gateway_probe_result,
+    )
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.gateway_command_capability_probe = (
+        lambda device: _gateway_status_rules(device, feed_in=False))
+    template_path = tmp_path / "physical-authorization-template.json"
+    template_path.write_text(json.dumps({
+        "gateway_channel": "inverter_1",
+        "gateway_address": "127.0.0.1",
+        "gateway_port": 18080,
+        "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+        "command_token_file": str(tmp_path / "command.token"),
+    }))
+    template_path.chmod(0o600)
+    manager.physical_authorization_template_path = template_path
+    manager.physical_authorization_path = (
+        tmp_path / "physical-command-authorization.json")
+    fake_client = FakeFeedInLimitClient([0, 0])
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    status = _gateway_status_rules(home, feed_in=False)
+    capability = gateway_status_command_capability(status, "feed_in_limit",
+                                                    device=home)
+    assert capability["available"] is False
+    assert capability["reason"] == "deployed_gateway_command_rule_missing"
+    assert unwrap_gateway_probe_result(status)[0]["command"]["configured"] is True
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            feed = state["feed_in_limit_control"]
+            assert feed["software_implemented"] is True
+            assert feed["gateway_capability_available"] is False
+            assert feed["gateway_capability_status"] == "rule_missing"
+            assert "gateway" in feed["gateway_capability_reason"]
+            assert feed["operating_mode_applicability_verified"] is True
+            assert feed["physical_commissioning_completed"] is False
+            assert feed["active_authorization_available"] is False
+            api_cap = state["manual_research"]["authorization_setup"][
+                "feed_in_limit"]
+            assert api_cap["available"] is False
+            assert api_cap["gateway_capability_available"] is False
+            assert "Gateway support unavailable" in api_cap["gateway_message"]
+            created = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={"operator": "owner-on-site",
+                      "experiment_id": "missing-gateway",
+                      "max_commands": 6, "max_session_duration_s": 300,
+                      "validity_s": 1200, "feed_in_limit": True,
+                      "operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert created["request_status"] == "failure"
+            assert created["error_category"] == "feed_in_limit_unavailable"
+            assert "Gateway support unavailable" in created["error_message"]
+            assert not manager.physical_authorization_path.exists()
+            assert fake_client.writes == []
+        finally:
+            await client.close()
+    asyncio.run(run())
 
 
 class FakeFeedInLimitClient:
@@ -5584,10 +5844,11 @@ def test_feed_in_limit_apply_and_exact_restore_synthetic(tmp_path):
             "kind": "feed_in_limit", "register_address": 0x1023,
             "width": 2, "function_code": 16,
             "field_bounds": {
-                "feed_in_limitation_mode": [0, 3],
+                "feed_in_limitation_mode": [0, 1],
                 "feed_in_power_limit_w": [0, 500]}}])
     runtime = app[RUNTIME]
     manager = runtime.interactive_control
+    manager.gateway_command_capability_probe = _gateway_status_rules
     manager.physical_authorization_path = auth_path
     fake_client = FakeFeedInLimitClient([0, 0])
     manager.physical_client_factory = lambda auth: fake_client
@@ -5604,15 +5865,20 @@ def test_feed_in_limit_apply_and_exact_restore_synthetic(tmp_path):
             feed = state["feed_in_limit_control"]
             assert feed["available"] is True
             assert feed["authorized_bounds"] == {
-                "feed_in_limitation_mode": [0, 3],
+                "feed_in_limitation_mode": [0, 1],
                 "feed_in_power_limit_w": [0, 500]}
+            assert feed["software_implemented"] is True
+            assert feed["gateway_capability_available"] is True
+            assert feed["operating_mode_applicability_verified"] is True
+            assert feed["physical_commissioning_completed"] is False
+            assert feed["active_authorization_available"] is True
             session = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/session",
                 json={"operator": "test-op", "experiment_id": "feed-in"})).json()
             assert session["request_status"] == "success", session
             proposed = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
-                json={"values": {"feed_in_limitation_mode": 2,
+                json={"values": {"feed_in_limitation_mode": 1,
                                  "feed_in_power_limit_w": 200}})).json()
             assert proposed["request_status"] == "success", proposed
             reviewed = await (await client.post(
@@ -5622,19 +5888,19 @@ def test_feed_in_limit_apply_and_exact_restore_synthetic(tmp_path):
             assert command["command_type"] == "prepare_ac_feed_in_limit_block"
             assert command["register_address"] == 0x1023
             assert command["register_width"] == 2
-            assert command["raw_encoded_words"] == [2, 2]
+            assert command["raw_encoded_words"] == [1, 2]
             applied = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
             assert applied["request_status"] == "success", applied
             assert applied["readback"]["match"] is True
             assert applied["readback"]["decoded"] == {
-                "feed_in_limitation_mode": 2,
+                "feed_in_limitation_mode": 1,
                 "feed_in_power_limit_w": 200}
             assert applied["current_verified_values"][
-                "feed_in_limitation_mode"] == 2
+                "feed_in_limitation_mode"] == 1
             assert applied["current_verified_values"][
                 "feed_in_power_limit_w"] == 200
-            assert fake_client.writes == [(0x1023, [2, 2])]
+            assert fake_client.writes == [(0x1023, [1, 2])]
             restored = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore",
                 json={"recovery_wait_s": 0})).json()
@@ -5664,8 +5930,9 @@ def test_feed_in_limit_rejects_non_feed_changes_and_bad_power(tmp_path):
             "width": 2, "function_code": 16,
             "field_bounds": {
                 "feed_in_limitation_mode": [0, 1],
-                "feed_in_power_limit_w": [0, 500]}}])
+                "feed_in_power_limit_w": [0, 100]}}])
     manager = app[RUNTIME].interactive_control
+    manager.gateway_command_capability_probe = _gateway_status_rules
     manager.physical_authorization_path = auth_path
     fake_client = FakeFeedInLimitClient([0, 0])
     manager.physical_client_factory = lambda auth: fake_client
@@ -5686,9 +5953,18 @@ def test_feed_in_limit_rejects_non_feed_changes_and_bad_power(tmp_path):
                 json={"values": {"feed_in_power_limit_w": 150}})).json()
             assert bad["request_status"] == "failure"
             assert "multiple of 100 W" in bad["error_message"]
+            for ambiguous_mode in (2, 3):
+                ambiguous = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/propose",
+                    json={"values": {
+                        "feed_in_limitation_mode": ambiguous_mode,
+                        "feed_in_power_limit_w": 200}})).json()
+                assert ambiguous["request_status"] == "failure"
+                assert "unresolved" in ambiguous["error_message"] or \
+                    "outside" in ambiguous["error_message"]
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
-                json={"values": {"feed_in_limitation_mode": 3,
+                json={"values": {"feed_in_limitation_mode": 1,
                                  "feed_in_power_limit_w": 200}})
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
@@ -5721,6 +5997,7 @@ def test_feed_in_limit_authorization_opt_in_and_restore_only_renewal(tmp_path):
         "command_token_file": str(tmp_path / "command.token"),
     }))
     template_path.chmod(0o600)
+    manager.gateway_command_capability_probe = _gateway_status_rules
     manager.physical_authorization_path = auth_path
     manager.physical_authorization_template_path = template_path
     manager.physical_post_write_wait_s = 0.0
@@ -5747,7 +6024,7 @@ def test_feed_in_limit_authorization_opt_in_and_restore_only_renewal(tmp_path):
                       created["authorization"]["allowed_commands"]}
             assert "feed_in_limit" in scopes
             assert scopes["feed_in_limit"]["field_bounds"] == {
-                "feed_in_limitation_mode": [0, 3],
+                "feed_in_limitation_mode": [0, 1],
                 "feed_in_power_limit_w": [0, 500]}
             started = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/session",

@@ -135,10 +135,16 @@ FEED_IN_LIMIT_FIELDS = (
 # 0x1024 is documented as U16 x100 W (2021/V1.22) and I16 x0.1 kW
 # (V1.41/V1.43). Restricting reviewed values to non-negative multiples of
 # 100 W with raw 0..32767 makes both encodings numerically identical and
-# avoids the signed-range ambiguity; modes 2/3 retain a revision warning.
+# avoids the signed-range ambiguity. Modes 0 (disabled) and 1 (default
+# feed-in / anti-backflow) are consistent across the 2021/V1.22/V1.41/V1.43
+# documents. Modes 2/3 conflict between revisions (average/total/phase power)
+# and lack an authoritative manual-label mapping, so they remain representable
+# readback values but are not exposed or authorized as commands.
 FEED_IN_LIMIT_MAX_POWER_RAW = 0x7FFF
+FEED_IN_LIMIT_REVIEWED_MODES = (0, 1)
+FEED_IN_LIMIT_UNRESOLVED_MODES = (2, 3)
 FEED_IN_LIMIT_MAX_BOUNDS = {
-    "feed_in_limitation_mode": (0, 3),
+    "feed_in_limitation_mode": (0, 1),
     "feed_in_power_limit_w": (0, FEED_IN_LIMIT_MAX_POWER_RAW * 100),
 }
 SUPPORTED_COMMAND_POLICIES = {
@@ -341,11 +347,16 @@ def validate_feed_in_limit_values(
         value = values.get(field)
         if isinstance(value, bool) or not isinstance(value, int):
             return False, f"{field}_must_be_integer"
+    mode = values["feed_in_limitation_mode"]
+    if mode in FEED_IN_LIMIT_UNRESOLVED_MODES:
+        return False, "feed_in_limitation_mode_unresolved_unavailable"
+    if mode not in FEED_IN_LIMIT_REVIEWED_MODES:
+        return False, "feed_in_limitation_mode_not_documented_enum"
+    for field in FEED_IN_LIMIT_FIELDS:
+        value = values.get(field)
         low, high = active_bounds[field]
         if not low <= value <= high:
             return False, f"{field}_outside_authorized_bounds"
-    if values["feed_in_limitation_mode"] not in (0, 1, 2, 3):
-        return False, "feed_in_limitation_mode_not_documented_enum"
     if values["feed_in_power_limit_w"] < 0 or \
             values["feed_in_power_limit_w"] % 100 != 0:
         return False, "feed_in_power_limit_must_be_nonnegative_multiple_of_100_w"
@@ -774,9 +785,11 @@ def parse_physical_command_scope(raw: Any) -> PhysicalCommandScope:
                 raise PhysicalCommandError(
                     f"Physical feed_in_limit {field} bounds must stay within "
                     f"{max_low}..{max_high}")
-            if field == "feed_in_limitation_mode" and (low < 0 or high > 3):
+            if field == "feed_in_limitation_mode" and (
+                    low < 0 or high > 1):
                 raise PhysicalCommandError(
-                    "Physical feed_in_limit mode bounds must stay within 0..3")
+                    "Physical feed_in_limit mode bounds must stay within 0..1 "
+                    "(reviewed modes 0 disabled and 1 default feed-in)")
             if field == "feed_in_power_limit_w" and (low < 0 or low % 100 != 0 or
                                                      high % 100 != 0):
                 raise PhysicalCommandError(
@@ -3239,11 +3252,11 @@ def evaluate_feed_in_limit_preflight(
 
     if action == "apply" and isinstance(proposed_value, Mapping):
         mode = proposed_value.get("feed_in_limitation_mode")
-        if mode in (2, 3):
-            warn("feed_in_mode_2_3_revision_semantics_conflict",
-                 "Mode 2/3 meanings differ between 2021/V1.22 (average/phase) "
-                 "and V1.41/V1.43 (total-power/phase-power); raw enum value is "
-                 "preserved and requires supervised electrical verification.")
+        if mode in FEED_IN_LIMIT_UNRESOLVED_MODES:
+            block("feed_in_limitation_mode_unresolved_unavailable",
+                  "Mode 2/3 meanings conflict between revisions (average/total/"
+                  "phase power) and are not available as commands",
+                  mode=mode)
     warn("feed_in_limit_grouping_and_type_notes",
          "0x1023/2 is written atomically. Power is restricted to non-negative "
          "multiples of 100 W with raw 0..32767 so U16 x100 W and I16 x0.1 kW "
@@ -3364,8 +3377,11 @@ def evaluate_feed_in_limit_preflight(
             "action": action,
         },
         "note": ("Command-specific preflight for exact two-word FC16 0x1023/2 "
-                 "feed-in limitation mode/power block. Mode/power are atomic; "
-                 "power is non-negative multiple of 100 W within signed-safe raw "
+                 "feed-in limitation mode/power block. Only documented reviewed "
+                 "modes 0 (disabled) and 1 (default feed-in/anti-backflow) are "
+                 "available; modes 2/3 remain unavailable because their revision "
+                 "semantics conflict. Mode/power are atomic; power is "
+                 "non-negative multiple of 100 W within signed-safe raw "
                  "0..32767. Grid-code profile and mandatory protections are not "
                  "modified."),
     }
@@ -4018,7 +4034,8 @@ __all__ = [
     "REMOTE_POWER_BLOCK_WIDTH", "REMOTE_POWER_FIELDS",
     "REMOTE_POWER_MAX_BOUNDS", "FEED_IN_LIMIT_ADDRESS",
     "FEED_IN_LIMIT_WIDTH", "FEED_IN_LIMIT_FIELDS",
-    "FEED_IN_LIMIT_MAX_BOUNDS", "SUPPORTED_COMMAND_POLICIES",
+    "FEED_IN_LIMIT_MAX_BOUNDS", "FEED_IN_LIMIT_REVIEWED_MODES",
+    "FEED_IN_LIMIT_UNRESOLVED_MODES", "SUPPORTED_COMMAND_POLICIES",
     "MAX_AUTHORIZATION_VALIDITY_S", "MAX_SESSION_COMMANDS",
     "MAX_SESSION_DURATION_S", "DEFAULT_SESSION_COMMANDS",
     "DEFAULT_SESSION_DURATION_S", "DEFAULT_AUTHORIZATION_VALIDITY_S",

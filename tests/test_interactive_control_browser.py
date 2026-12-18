@@ -15,7 +15,8 @@ from ari_sofar.ems.simulator import encode_passive_setpoints
 from ari_sofar.web.keys import RUNTIME
 from test_unbalanced_support_physical import (
     DummyOwnership, FakeSchedulePhysicalClient, RecordingAcquisitionControl,
-    _make_physical_service, _seed_remote_power_evidence, _seed_zero_schedule,
+    _gateway_status_rules, _make_physical_service,
+    _seed_remote_power_evidence, _seed_zero_schedule,
 )
 
 
@@ -39,6 +40,8 @@ def _start_control_service(tmp_path, *, with_template=True):
     manager.physical_authorization_path = auth_path
     manager.physical_authorization_template_path = template_path
     manager.physical_post_write_wait_s = 0.0
+    manager.gateway_command_capability_probe = (
+        lambda device: _gateway_status_rules(device, feed_in=False))
     fake_client = FakeSchedulePhysicalClient()
     manager.physical_client_factory = lambda auth: fake_client
     runtime.ownership = DummyOwnership()
@@ -1247,13 +1250,13 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
     service["fake_client"].registers[0x1187] = [0] * 10
     manager = service["manager"]
     manager.extended_schedule_semantics_resolved = True
-    manager.gateway_command_capability_probe = lambda device: {
-        "command": {
-            "configured": True, "register_address": 0x1187, "width": 10,
-            "function_code": 16, "kind": "passive_schedule_extended",
-            "rules": [{
-                "register_address": 0x1187, "width": 10,
-                "function_code": 16, "kind": "passive_schedule_extended"}]}}
+    def _extended_probe(device):
+        status = _gateway_status_rules(device, feed_in=False)
+        status["status"]["command"]["rules"].append({
+            "register_address": 0x1187, "width": 10,
+            "function_code": 16, "kind": "passive_schedule_extended"})
+        return status
+    manager.gateway_command_capability_probe = _extended_probe
     try:
         with playwright.sync_playwright() as tool:
             browser = tool.chromium.launch()
@@ -1565,20 +1568,6 @@ def test_refusal_feedback_is_concise_and_diagnostics_keep_technical_evidence(tmp
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_control_service(tmp_path, with_template=True)
     fake_client = service["fake_client"]
-    original_readback = fake_client.readback
-
-    def missing_feed_in_gateway_rule(*args, **kwargs):
-        if kwargs.get("register_address") == 0x1023:
-            from ari_sofar.command.unbalanced_support import (
-                PhysicalCommandTransportError,
-            )
-            raise PhysicalCommandTransportError(
-                "Command register/width is outside the exact allowlist",
-                category="register_not_allowed",
-                physical_transmission=False, outcome_unknown=False)
-        return original_readback(*args, **kwargs)
-
-    fake_client.readback = missing_feed_in_gateway_rule
     try:
         with playwright.sync_playwright() as tool:
             browser = tool.chromium.launch()
@@ -1591,10 +1580,18 @@ def test_refusal_feedback_is_concise_and_diagnostics_keep_technical_evidence(tmp
             try:
                 _open_control_workspace(page, service)
                 page.locator("#control-commissioning > summary").click()
+                # Deployed gateway currently advertises existing command rules
+                # only; the viewer must not offer a predictable feed-in Apply.
+                row = page.locator(
+                    "#control-commissioning-functions "
+                    ".control-commissioning-row[data-function='feed_in_limit']")
+                row.wait_for(state="visible", timeout=5000)
+                assert "Gateway support unavailable" in row.inner_text()
+                assert row.locator(".control-commission-status").get_attribute(
+                    "data-status") == "gateway_unavailable"
                 page.locator("#control-authorize-open").click()
                 page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
-                if page.locator("#control-auth-feed-in").is_visible():
-                    page.locator("#control-auth-feed-in").select_option("true")
+                assert page.locator("#control-auth-feed-in").is_hidden()
                 page.locator("#control-authorize-ack").check()
                 page.locator("#control-authorize-start").click()
                 page.wait_for_function("""() => document.getElementById(
@@ -1602,32 +1599,27 @@ def test_refusal_feedback_is_concise_and_diagnostics_keep_technical_evidence(tmp
                     timeout=20000)
                 page.locator("#control-feed-in-block").wait_for(
                     state="visible", timeout=5000)
-                page.locator("#control-feed-in-mode").select_option("1")
-                page.locator("#control-feed-in-power").fill("0")
-                page.locator("#control-feed-in-apply").click()
-                page.wait_for_function("""() => (
-                    document.getElementById('control-message')?.textContent || ''
-                    ).includes('Feed-in limit not applied — current setting could not be verified. No write sent.')""",
-                    timeout=15000)
-                message = page.locator("#control-message").inner_text()
-                assert "REFUSED_" not in message and "{" not in message
+                assert [item.get_attribute("value") for item in
+                        page.locator("#control-feed-in-mode option").all()] == ["0", "1"]
+                assert page.locator("#control-feed-in-apply").is_disabled()
+                note = page.locator("#control-feed-in-note").inner_text()
+                assert "Gateway support unavailable" in note
+                assert "REFUSED_" not in note
                 assert fake_client.writes == []
-                warning = page.locator("#control-warning-banner").inner_text()
-                assert "REFUSED_" not in warning and "register_not_allowed" not in warning
                 page.locator('button[data-open="diagnostics"]').click()
                 page.locator('[data-drawer="diagnostics"]').wait_for(
                     state="visible", timeout=10000)
                 page.locator("#control-technical-diagnostics summary").wait_for(
                     state="visible", timeout=10000)
                 page.locator("#control-technical-diagnostics summary").click()
-                page.wait_for_function("""() => /REFUSED_PREWRITE_READBACK_FAILED/.test(
+                page.wait_for_function("""() => /Feed-in limitation capability/.test(
                     document.querySelector('#control-technical-diagnostics pre')?.textContent || '')""",
                     timeout=10000)
                 diagnostic_text = page.locator(
                     "#control-technical-diagnostics pre").inner_text()
-                assert "REFUSED_PREWRITE_READBACK_FAILED" in diagnostic_text
-                assert "Readback error category: register_not_allowed" in diagnostic_text
-                assert "prewrite_readback_failed" in diagnostic_text
+                assert '"gateway_capability_available":false' in diagnostic_text
+                assert "deployed_gateway_command_rule_missing" in diagnostic_text
+                assert "Gateway capability probe" in diagnostic_text
                 assert not errors, errors
             finally:
                 page.close()
@@ -1636,6 +1628,71 @@ def test_refusal_feedback_is_concise_and_diagnostics_keep_technical_evidence(tmp
     finally:
         service["stop"]()
 
+
+def test_feed_in_limit_gateway_supported_apply_and_restore_browser(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    manager = service["manager"]
+    manager.gateway_command_capability_probe = (
+        lambda device: _gateway_status_rules(device, feed_in=True))
+    fake_client = service["fake_client"]
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                page.locator("#control-auth-feed-in").select_option("true")
+                page.locator("#control-authorize-ack").check()
+                page.locator("#control-authorize-start").click()
+                page.wait_for_function("""() => document.getElementById(
+                    'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                    timeout=20000)
+                page.locator("#control-commissioning > summary").click()
+                page.locator("#control-feed-in-block").wait_for(
+                    state="visible", timeout=5000)
+                assert [item.get_attribute("value") for item in
+                        page.locator("#control-feed-in-mode option").all()] == ["0", "1"]
+                assert page.locator("#control-feed-in-apply").is_enabled()
+                page.locator("#control-feed-in-mode").select_option("1")
+                page.locator("#control-feed-in-power").fill("100")
+                page.locator("#control-feed-in-power").dispatch_event("input")
+                page.locator("#control-feed-in-apply").click()
+                page.wait_for_function("""() => /Feed-in limit mode 1 · 100 W applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert fake_client.writes == [(0x1023, [1, 1])]
+                state = page.evaluate("""async () => await (await fetch(
+                    '/api/v1/ems/devices/inverter_home/control')).json()""")
+                control = state["feed_in_limit_control"]
+                assert control["software_implemented"] is True
+                assert control["gateway_capability_available"] is True
+                assert control["operating_mode_applicability_verified"] is True
+                assert control["physical_commissioning_completed"] is False
+                assert control["active_authorization_available"] is True
+                _refresh_control_evidence_timestamps(service["production"],
+                                                     service["home"].id)
+                page.locator("#control-restore-finish").click()
+                page.wait_for_function("""() => /restored and verified/.test(
+                    document.getElementById('control-message')?.textContent || '') &&
+                    /session finished/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert fake_client.writes[-1] == (0x1023, [0, 0])
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
 
 def test_operating_mode_controls_have_no_overlap_at_1024_and_1920(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")

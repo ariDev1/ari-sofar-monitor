@@ -274,7 +274,11 @@ def resolve_operating_mode_status(
                 "device_not_physically_commissioned",
                 "firmware_write_compatibility_unverified",
                 "extended_passive_semantics_or_gateway_rule_unverified",
-                "function_not_physically_commissioned")):
+                "function_not_physically_commissioned")) or \
+                any(isinstance(reason, str) and (
+                    reason.startswith("gateway_") or
+                    reason.startswith("deployed_gateway_"))
+                    for reason in reasons):
             return AWAITING_PHYSICAL_COMMISSIONING, list(dict.fromkeys(reasons))
         if command.get("status") in ("unsupported", "unavailable"):
             return UNSUPPORTED, list(dict.fromkeys(reasons))

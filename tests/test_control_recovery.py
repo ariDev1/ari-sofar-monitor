@@ -544,7 +544,7 @@ def test_standalone_feed_in_limit_restoration_recovery(tmp_path, monkeypatch):
     from ari_sofar.ems.simulator import encode_passive_setpoints
     original_feed = {"feed_in_limitation_mode": 0,
                      "feed_in_power_limit_w": 0}
-    changed_feed = {"feed_in_limitation_mode": 2,
+    changed_feed = {"feed_in_limitation_mode": 1,
                     "feed_in_power_limit_w": 200}
     original = {"energy_storage_mode": 0, "gdes_w": 0, "blo_w": 0,
                 "bup_w": 0, **original_feed}

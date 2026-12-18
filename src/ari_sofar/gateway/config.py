@@ -211,7 +211,7 @@ class GatewayCommandRule:
             if values is None:
                 return False
             mode = values["feed_in_limitation_mode"]
-            if mode not in (0, 1, 2, 3):
+            if mode not in (0, 1):
                 return False
             for field, (low, high) in self.feed_in_bounds_dict.items():
                 if field not in values or not low <= values[field] <= high:
@@ -486,7 +486,7 @@ FEED_IN_LIMIT_KEY = (0x1023, 2, 16)
 FEED_IN_LIMIT_FIELDS = (
     "feed_in_limitation_mode", "feed_in_power_limit_w")
 FEED_IN_LIMIT_MAX_BOUNDS = {
-    "feed_in_limitation_mode": (0, 3),
+    "feed_in_limitation_mode": (0, 1),
     "feed_in_power_limit_w": (0, 0x7FFF * 100),
 }
 
@@ -604,9 +604,10 @@ def _validate_command_rule(raw_rule, *, prefix: str) -> GatewayCommandRule:
             if low < max_low or high > max_high:
                 raise GatewayConfigurationError(
                     f"{prefix}.{field} bounds must stay within {max_low}..{max_high}")
-            if field == "feed_in_limitation_mode" and (low < 0 or high > 3):
+            if field == "feed_in_limitation_mode" and (low < 0 or high > 1):
                 raise GatewayConfigurationError(
-                    f"{prefix}.feed_in_limitation_mode bounds must stay within 0..3")
+                    f"{prefix}.feed_in_limitation_mode bounds must stay within "
+                    "0..1 (reviewed modes 0 disabled and 1 default feed-in)")
             if field == "feed_in_power_limit_w" and (
                     low < 0 or low % 100 != 0 or high % 100 != 0):
                 raise GatewayConfigurationError(

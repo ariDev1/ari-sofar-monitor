@@ -323,6 +323,11 @@ def create_app(settings, catalogues, database, *, start_workers=True,
                               meter_queries=meter_queries, config_path=config_path,
                               start_retention=start_workers and config_path is not None,
                               ems_config=ems_config)
+    if start_workers:
+        from ari_sofar.gateway.status_probe import (
+            default_gateway_command_capability_probe)
+        runtime.interactive_control.gateway_command_capability_probe = (
+            default_gateway_command_capability_probe)
     app = web.Application(middlewares=[local_security], client_max_size=16_384)
     app[RUNTIME] = runtime
     app[ACCESS_TOKEN] = access_token

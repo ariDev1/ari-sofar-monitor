@@ -1062,10 +1062,13 @@ Authorization remains default-off (`feed_in_limit: false`) and legacy payloads
 keep the unchanged scopes `{operating_mode, passive_schedule,
 remote_power_block}`.
 
-The scope is exact atomic two-word FC16 `0x1023/2`: mode `0..3` and power limit
-in non-negative multiples of 100 W within signed-safe raw `0..32767` (identical
-under U16 ×100 W and I16 ×0.1 kW). Gateway preflight rejects other widths,
-modes, non-100 W steps, out-of-bounds values or extra fields. Apply uses the
+The scope is exact atomic two-word FC16 `0x1023/2`: reviewed modes `0`
+(disabled) and `1` (default feed-in/anti-backflow) only, and power limit in
+non-negative multiples of 100 W within signed-safe raw `0..32767` (identical
+under U16 ×100 W and I16 ×0.1 kW). Ambiguous revision-conflicting modes 2/3
+remain readback evidence only and are not offered, authorized or encoded.
+Gateway preflight rejects other widths, modes, non-100 W steps, out-of-bounds
+values or extra fields. Apply uses the
 existing propose → review → fresh electrical/fault/BMS/mask/pre-write readback
 → single FC16 write + immediate FC03 readback → audit flow; restore writes the
 exact captured original two-word block, and restoration-only renewal preserves
@@ -1139,3 +1142,33 @@ distinguishes `applicable`, `not_applicable`, `applicability_not_verified`,
   matrix keeps feed-in limitation uncommissioned (and Passive applicability
   unverified) until supervised gateway/readback commissioning is explicitly
   completed.
+
+
+## 24. Capability-dimension split and missing deployed gateway rule (2026-12-18)
+
+Following the observed `REFUSED_PREWRITE_READBACK_FAILED` with
+`readback_error_category=register_not_allowed`, the capability interface now
+explicitly separates five dimensions per command/function:
+
+* `software_implemented` — implementation exists;
+* `gateway_capability_available` / status / reason / observed time — the
+  deployed gateway status advertises the exact reviewed rule (read-only bounded
+  `GET /v1/status` probe using the existing read credential);
+* `operating_mode_applicability_verified` — current verified mode is one where
+  the function's applicability is established (feed-in only Self-use);
+* `physical_commissioning_completed` — separate from software/gateway;
+* `active_authorization_available` — whether the current short-lived
+  authorization contains the exact scope.
+
+The viewer’s Commissioning row shows **Gateway support unavailable** when the
+deployed gateway status lacks the required rule (or the exact feed-in rule
+bounds are not `[0,1]` mode / non-negative 100 W power). In that state the
+feed-in controls remain visible as disabled with a short explanation, the
+authorization opt-in is hidden/disabled, and backend authorization creation,
+review/apply preflight and execution refuse before any pre-write readback or
+serial transmission. Detailed probe status, per-command gateway capability,
+control/family capability JSON and command preflight remain in Diagnostics.
+Feed-in mode selectors expose only `0` Disabled and `1` Default feed-in /
+anti-backflow. The prepared gateway rule is **not deployed** and no Omarchy
+permission or restart was performed; see
+[feed-in-limitation-gateway-deployment-and-commissioning-plan](research/feed-in-limitation-gateway-deployment-and-commissioning-plan.md).
