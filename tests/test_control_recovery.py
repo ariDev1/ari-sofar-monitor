@@ -398,3 +398,140 @@ def test_standalone_remote_power_block_restored_first_from_audit_derivation(
     assert registers[0x1187] == [0] * 6
     assert registers[0x1110] == [0]
     assert not auth_path.exists()
+
+
+def test_standalone_extended_ten_word_schedule_recovery(tmp_path, monkeypatch):
+    from ari_sofar.ems.simulator import (
+        encode_passive_scheduling, encode_passive_setpoints,
+    )
+    original = {
+        "energy_storage_mode": 0, "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+        "allowed_feed_in_w": 0, "allowed_grid_import_w": 0,
+    }
+    changed = {
+        "gdes_w": 0, "blo_w": 100, "bup_w": 100,
+        "allowed_feed_in_w": -100, "allowed_grid_import_w": 200,
+    }
+    payload = {
+        "contract": "ari_restoration_recovery_snapshot_v1",
+        "session_id": "session-ext-1", "audit_session_id": "audit-ext-1",
+        "device_id": "inverter_home", "snapshot_integrity_sha256": "a" * 64,
+        "extended_schedule_used": True,
+        "original_values": dict(original),
+        "original_raw_words": {}, "original_observed_at": {},
+        "current_verified_values": dict(original),
+    }
+    snapshot = build_physical_snapshot_from_readback({
+        "energy_storage_mode": 0, "timeout_s": 0, "timeout_action": 0,
+        "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+        "raw_words": {0x1110: [0], 0x1184: [0, 0],
+                      0x1187: [0] * 6}})
+    payload["physical_snapshot"] = snapshot
+    payload["snapshot_integrity_sha256"] = snapshot["integrity_sha256"]
+    payload["capture_sha256"] = recovery._digest(payload)
+    capture_path = tmp_path / "captured-ext.json"
+    recovery._atomic_new(capture_path, payload)
+    capture = recovery.load_capture(capture_path)
+
+    token = tmp_path / "token"
+    token.write_text("synthetic-token\n")
+    token.chmod(0o600)
+    template = tmp_path / "template.json"
+    recovery._atomic_new(template, {
+        "gateway_address": "127.0.0.1", "gateway_port": 18080,
+        "gateway_channel": "inverter_1",
+        "expected_serial_path": "/dev/serial/by-id/usb-SYNTHETIC",
+        "command_token_file": str(token)})
+    auth_path = tmp_path / "restoration-authorization.json"
+    auth = recovery.prepare_authorization(
+        capture, template_path=template, authorization_path=auth_path,
+        operator="owner", operator_on_site=True,
+        independent_shutdown_ready=True, explicit_write_authorization=True)
+    assert auth.max_commands == 2
+    assert auth.recovery_original == original
+    assert {scope.kind for scope in auth.command_scopes} == {
+        "operating_mode", "passive_schedule_extended"}
+    assert auth.scope_for(0x1187, 10) is not None
+
+    audit = tmp_path / "control-audit.sqlite"
+    store = ControlAuditStore(audit)
+    sid = store.begin_session(device_id="inverter_home", firmware="V120005",
+                              operator="owner",
+                              started_at=datetime.now(timezone.utc).isoformat())
+    store.db.execute("UPDATE control_sessions SET session_id=? WHERE session_id=?",
+                     (capture["audit_session_id"], sid))
+    store.db.commit()
+    store.record_physical_command(
+        capture["audit_session_id"],
+        command={"command_id": "ext-cmd", "command_type":
+                 "prepare_extended_passive_scheduling_block",
+                 "device_id": "inverter_home", "firmware": "V120005"},
+        readback={"register_address": 0x1187, "register_width": 10,
+                  "decoded": changed, "match": True,
+                  "raw_words": encode_passive_scheduling(
+                      changed["gdes_w"], changed["blo_w"], changed["bup_w"],
+                      changed["allowed_feed_in_w"],
+                      changed["allowed_grid_import_w"])},
+        physical_transmission=True)
+    store.record_physical_command(
+        capture["audit_session_id"],
+        command={"command_id": "mode-cmd", "command_type":
+                 "prepare_operating_mode_transition",
+                 "device_id": "inverter_home", "firmware": "V120005"},
+        readback={"register_address": 0x1110, "value": 3, "match": True},
+        physical_transmission=True)
+    derived = recovery.derive_verified_from_audit(capture, store)
+    assert {field: derived[field] for field in changed} == changed
+    assert derived["extended_schedule_used"] is True
+    store.close()
+
+    registers = {
+        0x1187: encode_passive_scheduling(
+            changed["gdes_w"], changed["blo_w"], changed["bup_w"],
+            changed["allowed_feed_in_w"], changed["allowed_grid_import_w"]),
+        0x1110: [3],
+    }
+    actions = []
+    acquisition = {"requested": True, "actual": "online"}
+
+    def api(_base, method, path, body=None):
+        if path.endswith("/control"):
+            return {"session": {
+                "session_id": capture["session_id"],
+                "audit_session_id": capture["audit_session_id"],
+                "snapshot_integrity_sha256": capture["snapshot_integrity_sha256"],
+                "original_values": capture["original_values"]},
+                "physical_write_authorized": False}
+        if method == "PUT":
+            acquisition.update(requested=body["action"] == "resume",
+                               actual="online" if body["action"] == "resume"
+                               else "paused")
+            actions.append(body["action"])
+        return {**acquisition, "in_flight": 0}
+
+    class ExtendedClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def readback(self, *, register_address, register_width):
+            assert len(registers[register_address]) == register_width
+            return {"raw_words": registers[register_address][:]}
+
+        def write_words(self, words, *, register_address, register_width):
+            assert actions[-1] == "pause"
+            registers[register_address] = list(words)
+            return {"readback_raw_words": list(words), "readback_match": True,
+                    "request_id": "synthetic-request"}
+
+    monkeypatch.setattr(recovery, "_api", api)
+    monkeypatch.setattr(recovery, "PhysicalCommandClient",
+                        lambda **_kw: ExtendedClient())
+    checked = []
+    assert recovery.recover(
+        capture, base="http://127.0.0.1:8788", authorization_path=auth_path,
+        audit_path=audit, journal_path=tmp_path / "attempt-ext.json",
+        preflight_check=lambda address, *_: checked.append(address))
+    assert checked == [0x1187, 0x1110]
+    assert registers[0x1187] == [0] * 10
+    assert registers[0x1110] == [0]
+    assert not auth_path.exists()

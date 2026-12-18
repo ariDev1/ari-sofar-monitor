@@ -5001,3 +5001,237 @@ def test_simplified_authorization_long_session_derived_validity_and_expiry_bound
         finally:
             await client.close()
     asyncio.run(run())
+
+
+def test_extended_ten_word_passive_schedule_apply_restore_synthetic(tmp_path):
+    from ari_sofar.ems.simulator import encode_passive_scheduling
+
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_power_evidence(production, home.id)
+    extended_scope = {
+        "kind": "passive_schedule_extended", "register_address": 0x1187,
+        "width": 10, "function_code": 16,
+        "gdes_min_w": -200, "gdes_max_w": 400,
+        "blo_min_w": -200, "blo_max_w": 400,
+        "bup_min_w": 0, "bup_max_w": 400,
+        "allowed_feed_in_min_w": -500, "allowed_feed_in_max_w": 500,
+        "allowed_grid_import_min_w": -500, "allowed_grid_import_max_w": 500,
+        "require_blo_le_bup": True,
+    }
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="extended-schedule-auth",
+        allowed_commands=[
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+            extended_scope,
+        ])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 8
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    template_path = tmp_path / "physical-authorization-template.json"
+    template_path.write_text(json.dumps({
+        "gateway_channel": "inverter_1",
+        "gateway_address": "127.0.0.1",
+        "gateway_port": 18080,
+        "expected_serial_path": "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+        "command_token_file": str(tmp_path / "command.token")}))
+    template_path.chmod(0o600)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = auth_path
+    manager.physical_authorization_template_path = template_path
+    fake_client = FakeSchedulePhysicalClient(schedule_words=[0] * 10)
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["manual_research"]["extended_schedule_control"][
+                "available"] is True
+            assert state["manual_research"]["extended_schedule_control"][
+                "status"] == "implemented_ready_for_supervised_commissioning"
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "extended-schedule"})).json()
+            assert started["request_status"] == "success", started
+            # Passive mode first
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})
+            review_mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert review_mode["review"]["executable"] is True, review_mode
+            applied_mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert applied_mode["request_status"] == "success", applied_mode
+            values = {
+                "gdes_w": 0, "blo_w": 100, "bup_w": 100,
+                "allowed_feed_in_w": -100, "allowed_grid_import_w": 200,
+            }
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": values})).json()
+            assert proposed["request_status"] == "success", proposed
+            review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert review["review"]["executable"] is True, review
+            command = review["review"]["commands"][0]
+            assert command["command_type"] == "prepare_extended_passive_scheduling_block"
+            assert command["register_width"] == 10
+            assert command["raw_encoded_words"] == encode_passive_scheduling(
+                0, 100, 100, -100, 200)
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert applied["request_status"] == "success", applied
+            assert applied["readback"]["register_width"] == 10
+            assert applied["readback"]["decoded"] == values
+            assert [item for item in fake_client.writes
+                    if item[0] == 0x1187] == [
+                (0x1187, encode_passive_scheduling(0, 100, 100, -100, 200))]
+            # Restore-only renewal after expiry must include the extended
+            # original fields and exact ten-word scope.
+            expired = json.loads(auth_path.read_text())
+            expired["issued_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+            expired["expires_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+            auth_path.write_text(json.dumps(expired))
+            auth_path.chmod(0o600)
+            state_expired = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state_expired["manual_research"][
+                "restoration_renewal_available"] is True
+            renewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/restore",
+                json={"operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert renewed["request_status"] == "success", renewed
+            raw_renewed = json.loads(auth_path.read_text())
+            assert raw_renewed["recovery_original"]["allowed_feed_in_w"] == 0
+            assert raw_renewed["recovery_original"][
+                "allowed_grid_import_w"] == 0
+            ext_restore_scope = next(
+                scope for scope in raw_renewed["allowed_commands"]
+                if scope["kind"] == "passive_schedule_extended")
+            assert ext_restore_scope["width"] == 10
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert [step["kind"] for step in restored["restoration_steps"]] == [
+                "passive_schedule", "operating_mode"]
+            assert [item for item in fake_client.writes
+                    if item[0] == 0x1187][-1] == (0x1187, [0] * 10)
+            assert fake_client.writes[-1] == (0x1110, [0])
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_gateway_command_config_and_endpoint_exact_extended_ten_word_schedule(tmp_path):
+    extended_rule = {
+        "register_address": 0x1187, "width": 10, "function_code": 16,
+        "gdes_min_w": -200, "gdes_max_w": 400,
+        "blo_min_w": -200, "blo_max_w": 400,
+        "bup_min_w": 0, "bup_max_w": 400,
+        "allowed_feed_in_min_w": -500, "allowed_feed_in_max_w": 500,
+        "allowed_grid_import_min_w": -500, "allowed_grid_import_max_w": 500,
+        "require_blo_le_bup": True,
+    }
+    config_path, _, _, _ = _gateway_config_files(
+        tmp_path, rules=[extended_rule])
+    config = load_gateway_config(config_path)
+    rule = config.command.rule_for(0x1187, 10)
+    assert rule is not None and rule.kind == "passive_schedule_extended"
+    assert rule.width == 10
+    assert rule.validate_words([0, 0, 0, 100, 0, 100, 0xFFFF, 0xFF9C, 0, 200]) is True
+    assert rule.validate_words([0, 0, 0, 100, 0, 100, 0, 501, 0, 200]) is False
+    assert rule.validate_words([0, 0, 0, 200, 0, 100, 0, 100, 0, 200]) is False
+    assert rule.validate_words([0] * 6) is False
+    for bad in (
+            {**extended_rule, "width": 6},
+            {k: v for k, v in extended_rule.items()
+             if k != "allowed_feed_in_min_w"},
+            {**extended_rule, "allowed_feed_in_max_w": 501},
+            {**extended_rule, "allowed_grid_import_min_w": 10,
+             "allowed_grid_import_max_w": 0},
+            {**extended_rule, "require_blo_le_bup": False}):
+        bad_dir = tmp_path / uuid.uuid4().hex
+        bad_dir.mkdir()
+        bad_config, _, _, _ = _gateway_config_files(
+            bad_dir, rules=[bad])
+        with pytest.raises(GatewayConfigurationError):
+            load_gateway_config(bad_config)
+
+    # Endpoint accepts exact ten-word words and rejects out-of-bounds values.
+    fake_serial = CommandSerial(schedule_words=[0] * 10)
+    factory = CommandSerialFactory(fake_serial)
+    app = create_gateway_app(
+        config, token="read-token", command_token="write-token",
+        serial_factories={"inverter_1": factory})
+    loop = asyncio.new_event_loop()
+    ready = {}
+    import threading
+    import time
+
+    def run():
+        asyncio.set_event_loop(loop)
+
+        async def start():
+            runner = TestServer(app)
+            await runner.start_server()
+            ready["port"] = runner.port
+            ready["runner"] = runner
+        loop.run_until_complete(start())
+        loop.run_forever()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if "port" in ready:
+            break
+        time.sleep(0.02)
+    port = ready["port"]
+    base = {
+        "protocol": PROTOCOL_VERSION, "device_id": "inverter_home",
+        "firmware": "V120005", "protocol_version": "01.36",
+        "channel": "inverter_1", "slave_id": 1,
+        "register_address": 0x1187, "quantity": 10,
+    }
+    try:
+        words = [0, 0, 0, 100, 0, 100, 0xFFFF, 0xFF9C, 0, 200]
+        status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                 token="write-token",
+                                 body={**base, "request_id": "ext-w-1",
+                                       "nonce": "ext-n-1", "function_code": 16,
+                                       "words": words})
+        assert status == 200 and envelope["request_status"] == "success"
+        assert envelope["quantity"] == 10
+        assert envelope["readback_raw_words"] == words
+        assert envelope["readback_match"] is True
+        assert envelope["raw_request_hex"].startswith("01 10 11 87 00 0A 14")
+        bad_words = [0, 0, 0, 101, 0, 100, 0, 0, 0, 0]
+        status, envelope = _http(port, "POST", WRITE_ENDPOINT,
+                                 token="write-token",
+                                 body={**base, "request_id": "ext-w-2",
+                                       "nonce": "ext-n-2", "function_code": 16,
+                                       "words": bad_words})
+        assert envelope["request_status"] == "failure"
+        assert envelope["error_category"] == "value_not_allowed"
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.run_until_complete(ready["runner"].close())
+        loop.close()

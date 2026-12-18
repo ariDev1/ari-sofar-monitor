@@ -290,3 +290,12 @@ raw `0x0000` words, signed I32 `0 W` (block/field timestamps 07:08:26–28Z,
 snapshot `53f09f0a-0c38-4a8a-9c83-07a6516a40f5`). This replaces capability-mask
 inference with actual physical values; see
 [phase7-extended-acquisition-and-sofar-modbus-review](phase7-extended-acquisition-and-sofar-modbus-review.md).
+
+## Explicit extended ten-word control path (2026-12-18)
+
+A separate opt-in `passive_schedule_extended` physical command scope now
+implements exact ten-word `0x1187/10` FC16 writes/readbacks and restoration
+alongside the unchanged default six-word `0x1187/6` path; the 0x118D/0x118F
+sign/scope conflict remains explicitly unresolved and warned. See
+[ac-regulation-ui-and-extended-passive-controls](ac-regulation-ui-and-extended-passive-controls.md).
+No physical write was performed by that implementation.

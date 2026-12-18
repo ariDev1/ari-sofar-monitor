@@ -38,6 +38,9 @@ from ari_sofar.command.unbalanced_support import (
     OPERATING_MODE_ALLOWED_VALUES, OPERATING_MODE_REGISTER_ADDRESS,
     OPERATING_MODE_REGISTER_WIDTH, PASSIVE_SCHEDULE_FIELDS,
     PASSIVE_SCHEDULE_REGISTER_ADDRESS, PASSIVE_SCHEDULE_REGISTER_WIDTH,
+    PASSIVE_EXTENDED_FIELDS, PASSIVE_EXTENDED_POLICY,
+    PASSIVE_EXTENDED_REGISTER_ADDRESS, PASSIVE_EXTENDED_REGISTER_WIDTH,
+    PASSIVE_EXTENDED_MAX_ABS_W,
     PHYSICAL_CHANNEL, PHYSICAL_DEVICE_ID, PHYSICAL_FIRMWARE,
     PHYSICAL_PROTOCOL_VERSION, PHYSICAL_SLAVE_ID,
     REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH, REMOTE_POWER_FIELDS,
@@ -66,12 +69,13 @@ from ari_sofar.ems.config import default_disabled_config
 from ari_sofar.ems.models import iso_now, parse_timestamp
 from ari_sofar.ems.reporting import frame_metrics
 from ari_sofar.ems.simulator import (
-    decode_passive_setpoints, encode_passive_scheduling,
-    encode_passive_setpoints,
+    decode_passive_scheduling, decode_passive_setpoints,
+    encode_passive_scheduling, encode_passive_setpoints,
 )
 
 INTERACTIVE_CONTRACT = "interactive_physical_control_v1"
 REMOTE_POWER_KEYS = tuple(REMOTE_POWER_FIELDS)
+EXTENDED_SCHEDULE_KEYS = ("allowed_feed_in_w", "allowed_grid_import_w")
 LABOR_DEVICE_ID = "inverter_lab"
 CONTROL_FORBIDDEN_REASON = (
     "Labor is the autonomous reference installation; physical control of "
@@ -174,6 +178,16 @@ REVIEWED_SCHEDULE_BOUNDS = {
     "blo_w": (-200, 400),
     "bup_w": (0, REVIEWED_BUP_MAX_CHARGE_W),
 }
+
+
+def _extended_schedule_bounds(limits: Mapping[str, int]) -> dict[str, tuple[int, int]]:
+    bounds = _schedule_bounds(limits)
+    max_abs = min(PASSIVE_EXTENDED_MAX_ABS_W,
+                  max(int(limits.get("max_grid_import_w", 0)),
+                      int(limits.get("max_grid_export_w", 0))))
+    for field in EXTENDED_SCHEDULE_KEYS:
+        bounds[field] = (-max_abs, max_abs)
+    return bounds
 
 
 def _schedule_bounds(limits: Mapping[str, int]) -> dict[str, tuple[int, int]]:
@@ -2374,12 +2388,23 @@ def _session_original_remote_power(
     return values if ok else None
 
 
+def _session_uses_extended_schedule(session: Mapping[str, Any]) -> bool:
+    if session.get("extended_schedule_used"):
+        return True
+    original = session.get("original") or {}
+    current = session.get("current_verified") or original
+    return any(original.get(field) != current.get(field)
+               for field in EXTENDED_SCHEDULE_KEYS)
+
+
 def _session_restoration_exact(session: Mapping[str, Any]) -> dict[str, int]:
     """Exact original restoration binding; remote block only if captured."""
     original = session.get("original") or {}
+    fields = (PASSIVE_EXTENDED_FIELDS if _session_uses_extended_schedule(session)
+              else PASSIVE_SCHEDULE_FIELDS)
     exact = {
         key: original.get(key)
-        for key in ("energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS)}
+        for key in ("energy_storage_mode", *fields)}
     remote = _session_original_remote_power(session)
     if remote is not None:
         exact.update(remote)
@@ -2531,6 +2556,8 @@ def _proposal_bounds(spec: Mapping[str, Any], limits: Mapping[str, int]) -> tupl
         return 0, 1
     if key in REVIEWED_SCHEDULE_BOUNDS:
         return _schedule_bounds(limits)[key]
+    if key in EXTENDED_SCHEDULE_KEYS:
+        return _extended_schedule_bounds(limits)[key]
     return spec["documented_range"]["min"], spec["documented_range"]["max"]
 
 
@@ -3208,7 +3235,7 @@ class InteractiveControlManager:
         current = session.get("current_verified") or original
         steps = 0
         if any(original.get(field) != current.get(field)
-               for field in PASSIVE_SCHEDULE_FIELDS):
+               for field in PASSIVE_EXTENDED_FIELDS):
             steps += 1
         if original.get("energy_storage_mode") != current.get(
                 "energy_storage_mode"):
@@ -3412,7 +3439,7 @@ class InteractiveControlManager:
         body = dict(body or {})
         allowed = {"operator", "experiment_id", "max_commands",
                    "max_session_duration_s", "validity_s",
-                   "experimental_policy",
+                   "experimental_policy", "extended_passive_schedule",
                    "operator_on_site", "independent_shutdown_ready",
                    "explicit_write_authorization"}
         unknown = sorted(set(body) - allowed)
@@ -3428,6 +3455,11 @@ class InteractiveControlManager:
                         "state": self.state(device_id)}
         operator = body.get("operator") or "owner-on-site"
         experiment_id = body.get("experiment_id") or "manual-research-control"
+        include_extended_schedule = body.get("extended_passive_schedule", False)
+        if not isinstance(include_extended_schedule, bool):
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error_message": "extended_passive_schedule must be boolean",
+                    "state": self.state(device_id)}
         try:
             experimental_policy = normalize_experimental_policy(
                 body.get("experimental_policy"),
@@ -3485,9 +3517,13 @@ class InteractiveControlManager:
                     return {"request_status": "failure", "error_category": "recovery_not_required",
                             "error_message": "Restoration-only renewal requires an unresolved physical session",
                             "state": self.state(device_id)}
+                restore_schedule_fields = (
+                    PASSIVE_EXTENDED_FIELDS
+                    if _session_uses_extended_schedule(session)
+                    else PASSIVE_SCHEDULE_FIELDS)
                 original_restore = {
                     key: session["original"].get(key)
-                    for key in ("energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS)}
+                    for key in ("energy_storage_mode", *restore_schedule_fields)}
                 captured_remote = _session_original_remote_power(session)
                 if captured_remote is not None:
                     original_restore.update(captured_remote)
@@ -3529,8 +3565,46 @@ class InteractiveControlManager:
             now = datetime.now(timezone.utc)
             issued_at = now.isoformat()
             expires_at = (now + timedelta(seconds=validity_s)).isoformat()
-            schedule_bounds = _schedule_bounds(_theme_limit_values(
-                getattr(self.runtime, "ems_config", None)))
+            limits_for_auth = _theme_limit_values(
+                getattr(self.runtime, "ems_config", None))
+            schedule_bounds = _schedule_bounds(limits_for_auth)
+            extended_bounds = _extended_schedule_bounds(limits_for_auth)
+            experiment_allowed_commands = [
+                {"kind": "operating_mode",
+                 "register_address": OPERATING_MODE_REGISTER_ADDRESS,
+                 "width": OPERATING_MODE_REGISTER_WIDTH,
+                 "function_code": COMMAND_FUNCTION_CODE,
+                 "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES)},
+                {"kind": "passive_schedule",
+                 "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                 "width": PASSIVE_SCHEDULE_REGISTER_WIDTH,
+                 "function_code": COMMAND_FUNCTION_CODE,
+                 "gdes_min_w": schedule_bounds["gdes_w"][0],
+                 "gdes_max_w": schedule_bounds["gdes_w"][1],
+                 "blo_min_w": schedule_bounds["blo_w"][0],
+                 "blo_max_w": schedule_bounds["blo_w"][1],
+                 "bup_min_w": schedule_bounds["bup_w"][0],
+                 "bup_max_w": schedule_bounds["bup_w"][1],
+                 "require_blo_le_bup": True},
+                {"kind": "remote_power_block",
+                 "register_address": REMOTE_POWER_BLOCK_ADDRESS,
+                 "width": REMOTE_POWER_BLOCK_WIDTH,
+                 "function_code": COMMAND_FUNCTION_CODE,
+                 "field_bounds": {
+                     field: list(REMOTE_POWER_MAX_BOUNDS[field])
+                     for field in REMOTE_POWER_KEYS}},
+            ]
+            if include_extended_schedule and not restore_only:
+                experiment_allowed_commands.append({
+                    "kind": "passive_schedule_extended",
+                    "register_address": PASSIVE_EXTENDED_REGISTER_ADDRESS,
+                    "width": PASSIVE_EXTENDED_REGISTER_WIDTH,
+                    "function_code": COMMAND_FUNCTION_CODE,
+                    **{f"{field[:-2]}_{side}_w": extended_bounds[field][0 if side == "min" else 1]
+                       for field in PASSIVE_EXTENDED_FIELDS
+                       for side in ("min", "max")},
+                    "require_blo_le_bup": True,
+                })
             authorization = {
                 "authorization_id": f"manual-control-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}",
                 "operator": operator.strip(),
@@ -3552,44 +3626,26 @@ class InteractiveControlManager:
                 "independent_shutdown_ready": True,
                 "explicit_write_authorization": True,
                 "function_code": COMMAND_FUNCTION_CODE,
-                "allowed_commands": [
-                    {"kind": "operating_mode",
-                     "register_address": OPERATING_MODE_REGISTER_ADDRESS,
-                     "width": OPERATING_MODE_REGISTER_WIDTH,
-                     "function_code": COMMAND_FUNCTION_CODE,
-                     "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES)},
-                    {"kind": "passive_schedule",
-                     "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
-                     "width": PASSIVE_SCHEDULE_REGISTER_WIDTH,
-                     "function_code": COMMAND_FUNCTION_CODE,
-                     "gdes_min_w": schedule_bounds["gdes_w"][0],
-                     "gdes_max_w": schedule_bounds["gdes_w"][1],
-                     "blo_min_w": schedule_bounds["blo_w"][0],
-                     "blo_max_w": schedule_bounds["blo_w"][1],
-                     "bup_min_w": schedule_bounds["bup_w"][0],
-                     "bup_max_w": schedule_bounds["bup_w"][1],
-                     "require_blo_le_bup": True},
-                    {"kind": "remote_power_block",
-                     "register_address": REMOTE_POWER_BLOCK_ADDRESS,
-                     "width": REMOTE_POWER_BLOCK_WIDTH,
-                     "function_code": COMMAND_FUNCTION_CODE,
-                     "field_bounds": {
-                         field: list(REMOTE_POWER_MAX_BOUNDS[field])
-                         for field in REMOTE_POWER_KEYS}},
-                ],
+                "allowed_commands": experiment_allowed_commands,
             }
             if restore_only:
+                restore_extended = _session_uses_extended_schedule(session)
+                restore_fields = (PASSIVE_EXTENDED_FIELDS
+                                  if restore_extended else PASSIVE_SCHEDULE_FIELDS)
                 restore_scopes = [
                     {"kind": "operating_mode",
                      "register_address": OPERATING_MODE_REGISTER_ADDRESS,
                      "width": 1, "function_code": COMMAND_FUNCTION_CODE,
                      "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES)},
-                    {"kind": "passive_schedule",
+                    {"kind": ("passive_schedule_extended" if restore_extended
+                              else "passive_schedule"),
                      "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
-                     "width": PASSIVE_SCHEDULE_REGISTER_WIDTH,
+                     "width": (PASSIVE_EXTENDED_REGISTER_WIDTH
+                               if restore_extended else
+                               PASSIVE_SCHEDULE_REGISTER_WIDTH),
                      "function_code": COMMAND_FUNCTION_CODE,
                      **{f"{field[:-2]}_{side}_w": original_restore[field]
-                        for field in PASSIVE_SCHEDULE_FIELDS
+                        for field in restore_fields
                         for side in ("min", "max")},
                      "require_blo_le_bup": True},
                 ]
@@ -3823,6 +3879,19 @@ class InteractiveControlManager:
              for field in PASSIVE_SCHEDULE_FIELDS}
             if active_schedule_scope is not None and
             active_schedule_scope.kind == "passive_schedule" else None)
+        active_extended_schedule_scope = (
+            authorization.scope_for(PASSIVE_EXTENDED_REGISTER_ADDRESS,
+                                    PASSIVE_EXTENDED_REGISTER_WIDTH)
+            if authorization is not None else None)
+        if active_extended_schedule_scope is not None and \
+                active_extended_schedule_scope.kind != "passive_schedule_extended":
+            active_extended_schedule_scope = None
+        authorized_extended_schedule_bounds = (
+            {field: list(active_extended_schedule_scope.bounds_dict[field])
+             for field in PASSIVE_EXTENDED_FIELDS}
+            if active_extended_schedule_scope is not None else None)
+        extended_schedule_bounds = _extended_schedule_bounds(
+            _theme_limit_values(getattr(self.runtime, "ems_config", None)))
         envelope = None
         evaluation = None
         session_energy = None
@@ -3924,6 +3993,28 @@ class InteractiveControlManager:
                     "bup_w": "positive = maximum battery charging (0..400 W reviewed)",
                     "ordering": "Blo <= Bup enforced; exact six-word FC16 0x1187/6 only",
                 },
+            },
+            "extended_schedule_control": {
+                "available": active_extended_schedule_scope is not None,
+                "fields": list(PASSIVE_EXTENDED_FIELDS),
+                "bounds": {field: list(extended_schedule_bounds[field])
+                           for field in PASSIVE_EXTENDED_FIELDS},
+                "authorized_bounds": authorized_extended_schedule_bounds,
+                "current_verified": {
+                    field: (((session or {}).get("current_verified") or {})
+                            .get(field) if session else None)
+                    for field in PASSIVE_EXTENDED_FIELDS},
+                "block_width": PASSIVE_EXTENDED_REGISTER_WIDTH,
+                "register_hex": "0x1187",
+                "sign_semantics_conflict": (
+                    "V1.41/V1.43 label allowed feed-in (0x118D) and allowed grid "
+                    "import (0x118F) as signed I32 W (+ import / - export); "
+                    "2021/community upper/lower-bound usage conflicts. Written "
+                    "values are preserved exactly; commissioning requires measured "
+                    "sign/scope verification."),
+                "status": ("implemented_ready_for_supervised_commissioning"
+                           if active_extended_schedule_scope is not None
+                           else "unavailable_without_explicit_extended_scope"),
             },
             "mode_control": {
                 "options": [{"value": 0, "label": "Self-use"},
@@ -4390,6 +4481,7 @@ class InteractiveControlManager:
                     "audit_session_id": session["audit_session_id"],
                     "device_id": device.id, "started_at": started_at,
                     "experimental_policy": experimental_policy,
+                    "extended_schedule_used": False,
                     "original_values": dict(original),
                     "original_raw_words": dict(original_raw),
                     "original_observed_at": dict(original_observed),
@@ -4448,6 +4540,15 @@ class InteractiveControlManager:
                         "error_message": "values mapping is required",
                         "state": self.state(device_id)}
             limits = _theme_limit_values(getattr(self.runtime, "ems_config", None))
+            active_authorization, _ = self._physical_authorization_for(device)
+            extended_scope = (
+                active_authorization.scope_for(
+                    PASSIVE_EXTENDED_REGISTER_ADDRESS,
+                    PASSIVE_EXTENDED_REGISTER_WIDTH)
+                if active_authorization is not None else None)
+            if extended_scope is not None and \
+                    extended_scope.kind != "passive_schedule_extended":
+                extended_scope = None
             with self._lock:
                 proposed = dict(session["proposed"])
                 original_snapshot = dict(session["original"])
@@ -4468,6 +4569,20 @@ class InteractiveControlManager:
                         errors.append(
                             f"{key} has no verified original remote-power readback; "
                             "cannot prepare a proposal or restoration value")
+                        continue
+                    proposed[key] = raw_value
+                    continue
+                if key in EXTENDED_SCHEDULE_KEYS and extended_scope is not None:
+                    if original_snapshot.get(key) is None:
+                        errors.append(
+                            f"{key} has no verified original extended schedule "
+                            "readback; cannot prepare a proposal")
+                        continue
+                    bounds = extended_scope.bounds_dict.get(key)
+                    if bounds is None or not bounds[0] <= raw_value <= bounds[1]:
+                        errors.append(
+                            f"{key}={raw_value} outside active extended schedule "
+                            f"authorization bounds {bounds}")
                         continue
                     proposed[key] = raw_value
                     continue
@@ -4610,71 +4725,120 @@ class InteractiveControlManager:
                 timeout_action=proposed["timeout_action"])
             add_plan(plan.to_dict(), width_candidate="two_word_timeout_group_fc16",
                      command_category="passive_scheduling")
+        extended_scope_review = (
+            physical_authorization.scope_for(
+                PASSIVE_EXTENDED_REGISTER_ADDRESS,
+                PASSIVE_EXTENDED_REGISTER_WIDTH)
+            if physical_authorization is not None else None)
+        six_scope_review = (
+            physical_authorization.scope_for(
+                PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                PASSIVE_SCHEDULE_REGISTER_WIDTH)
+            if physical_authorization is not None else None)
+        use_extended_scope = bool(
+            extended_scope_review is not None and
+            extended_scope_review.kind == "passive_schedule_extended" and
+            (six_scope_review is None or any(
+                proposed.get(field) != current_verified.get(field)
+                for field in EXTENDED_SCHEDULE_KEYS)))
         setpoint_changed = any(
             proposed.get(key) != current_verified.get(key)
-            for key in ("gdes_w", "blo_w", "bup_w"))
+            for key in PASSIVE_EXTENDED_FIELDS)
         if setpoint_changed:
-            gdes = proposed["gdes_w"]
-            blo = proposed["blo_w"]
-            bup = proposed["bup_w"]
-            six = prepare_command_plan(
-                CommandType.PREPARE_COMBINED_PASSIVE_TARGET,
-                device_id=device.id, firmware=firmware, transport="remote_rtu",
-                gdes_w=gdes, blo_w=blo, bup_w=bup)
-            add_plan(six.to_dict(),
-                     width_candidate="six_word_v122_community",
-                     command_category="passive_scheduling")
-            feed = original.get("allowed_feed_in_w")
-            imp = original.get("allowed_grid_import_w")
-            if isinstance(feed, int) and isinstance(imp, int):
-                words = encode_passive_scheduling(gdes, blo, bup, feed, imp)
-                ten = {
-                    "command_id": str(uuid.uuid4()),
-                    "command_type": "prepare_extended_passive_scheduling_block",
-                    "device_id": device.id,
-                    "firmware": firmware,
-                    "protocol_version": ARI_PROTOCOL_VERSION,
-                    "transport": "remote_rtu",
-                    "function_code": 16,
-                    "register_address": 0x1187,
-                    "register_width": 10,
-                    "register_hex": "0x1187",
-                    "proposed_value": {
-                        "gdes_w": gdes, "blo_w": blo, "bup_w": bup,
-                        "allowed_feed_in_w": feed,
-                        "allowed_grid_import_w": imp,
-                    },
-                    "raw_encoded_words": words,
-                    "encoding": "five high-word-first signed I32 fields: Gdes, Blo, Bup, Allowed feed-in, Allowed grid import",
-                    "unit": "W",
-                    "expected_readback": {
-                        "raw_words": list(words),
-                        "decoded": {
+            if use_extended_scope:
+                extended_proposed = {field: proposed.get(field)
+                                     for field in PASSIVE_EXTENDED_FIELDS}
+                extended_current = {field: current_verified.get(field)
+                                    for field in PASSIVE_EXTENDED_FIELDS}
+                try:
+                    plan = build_physical_command_plan(
+                        device.id, firmware, value=extended_proposed,
+                        original_value=extended_current,
+                        register_address=PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                        register_width=PASSIVE_EXTENDED_REGISTER_WIDTH)
+                except PhysicalCommandError as exc:
+                    commands.append({
+                        "command_id": str(uuid.uuid4()),
+                        "command_type": "prepare_extended_passive_scheduling_block",
+                        "command_category": "passive_scheduling",
+                        "category": "passive_scheduling",
+                        "device_id": device.id, "firmware": firmware,
+                        "register_address": 0x1187, "register_width": 10,
+                        "prepared_only": True, "physical_transmission": False,
+                        "executable": False,
+                        "firmware_write_applicability": "unverified for V120005/01.36",
+                        "width_candidate": "ten_word_v141_v143",
+                        "status": "invalid_extended_passive_schedule",
+                        "restrictions": [str(exc)],
+                    })
+                else:
+                    add_plan(plan, width_candidate="ten_word_v141_v143",
+                             command_category="passive_scheduling",
+                             extra_restrictions=[
+                                 "exact_ten_word_extended_passive_scope",
+                                 "extended_fields_sign_semantics_conflict"])
+            else:
+                gdes = proposed["gdes_w"]
+                blo = proposed["blo_w"]
+                bup = proposed["bup_w"]
+                six = prepare_command_plan(
+                    CommandType.PREPARE_COMBINED_PASSIVE_TARGET,
+                    device_id=device.id, firmware=firmware, transport="remote_rtu",
+                    gdes_w=gdes, blo_w=blo, bup_w=bup)
+                add_plan(six.to_dict(),
+                         width_candidate="six_word_v122_community",
+                         command_category="passive_scheduling")
+                feed = original.get("allowed_feed_in_w")
+                imp = original.get("allowed_grid_import_w")
+                if isinstance(feed, int) and isinstance(imp, int):
+                    words = encode_passive_scheduling(gdes, blo, bup, feed, imp)
+                    ten = {
+                        "command_id": str(uuid.uuid4()),
+                        "command_type": "prepare_extended_passive_scheduling_block",
+                        "device_id": device.id,
+                        "firmware": firmware,
+                        "protocol_version": ARI_PROTOCOL_VERSION,
+                        "transport": "remote_rtu",
+                        "function_code": 16,
+                        "register_address": 0x1187,
+                        "register_width": 10,
+                        "register_hex": "0x1187",
+                        "proposed_value": {
                             "gdes_w": gdes, "blo_w": blo, "bup_w": bup,
                             "allowed_feed_in_w": feed,
                             "allowed_grid_import_w": imp,
                         },
-                    },
-                    "documented_source": "SOFAR V1.41/V1.43 section 5.12; actual physical read 0x1187/10 acquired",
-                }
-                add_plan(ten, width_candidate="ten_word_v141_v143",
-                         command_category="passive_scheduling")
-            else:
-                commands.append({
-                    "command_id": str(uuid.uuid4()),
-                    "command_type": "prepare_extended_passive_scheduling_block",
-                    "command_category": "passive_scheduling",
-                    "category": "passive_scheduling",
-                    "device_id": device.id, "firmware": firmware,
-                    "register_address": 0x1187, "register_width": 10,
-                    "prepared_only": True, "physical_transmission": False,
-                    "executable": False,
-                    "firmware_write_applicability": "unverified for V120005/01.36",
-                    "width_candidate": "ten_word_v141_v143",
-                    "status": "unavailable_missing_original_extended_values",
-                    "restrictions": ["missing_original_extended_values",
-                                     "firmware_write_width_unverified"],
-                })
+                        "raw_encoded_words": words,
+                        "encoding": "five high-word-first signed I32 fields: Gdes, Blo, Bup, Allowed feed-in, Allowed grid import",
+                        "unit": "W",
+                        "expected_readback": {
+                            "raw_words": list(words),
+                            "decoded": {
+                                "gdes_w": gdes, "blo_w": blo, "bup_w": bup,
+                                "allowed_feed_in_w": feed,
+                                "allowed_grid_import_w": imp,
+                            },
+                        },
+                        "documented_source": "SOFAR V1.41/V1.43 section 5.12; actual physical read 0x1187/10 acquired",
+                    }
+                    add_plan(ten, width_candidate="ten_word_v141_v143",
+                             command_category="passive_scheduling")
+                else:
+                    commands.append({
+                        "command_id": str(uuid.uuid4()),
+                        "command_type": "prepare_extended_passive_scheduling_block",
+                        "command_category": "passive_scheduling",
+                        "category": "passive_scheduling",
+                        "device_id": device.id, "firmware": firmware,
+                        "register_address": 0x1187, "register_width": 10,
+                        "prepared_only": True, "physical_transmission": False,
+                        "executable": False,
+                        "firmware_write_applicability": "unverified for V120005/01.36",
+                        "width_candidate": "ten_word_v141_v143",
+                        "status": "unavailable_missing_original_extended_values",
+                        "restrictions": ["missing_original_extended_values",
+                                         "firmware_write_width_unverified"],
+                    })
         feed_mode_changed = (
             proposed.get("feed_in_limitation_mode") !=
             current_verified.get("feed_in_limitation_mode"))
@@ -4815,7 +4979,7 @@ class InteractiveControlManager:
         only_unbalanced = set(changes) == {"unbalanced_support"}
         only_mode = set(changes) == {"energy_storage_mode"}
         only_schedule = (bool(changes) and
-                         set(changes).issubset(set(PASSIVE_SCHEDULE_FIELDS)))
+                         set(changes).issubset(set(PASSIVE_EXTENDED_FIELDS)))
         only_remote_power = bool(changes) and set(changes).issubset(
             set(REMOTE_POWER_KEYS))
         exact_unbalanced = bool(
@@ -4840,16 +5004,41 @@ class InteractiveControlManager:
             commands[0].get("register_address") == OPERATING_MODE_REGISTER_ADDRESS and
             commands[0].get("register_width") == OPERATING_MODE_REGISTER_WIDTH and
             commands[0].get("raw_encoded_words") in ([0], [3]))
-        schedule_scope = (physical_authorization.scope_for(
-            PASSIVE_SCHEDULE_REGISTER_ADDRESS, PASSIVE_SCHEDULE_REGISTER_WIDTH)
+        extended_schedule_scope = (
+            physical_authorization.scope_for(
+                PASSIVE_EXTENDED_REGISTER_ADDRESS,
+                PASSIVE_EXTENDED_REGISTER_WIDTH)
             if physical_authorization is not None else None)
+        six_schedule_scope = (
+            physical_authorization.scope_for(
+                PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                PASSIVE_SCHEDULE_REGISTER_WIDTH)
+            if physical_authorization is not None else None)
+        use_extended_schedule = bool(
+            extended_schedule_scope is not None and
+            extended_schedule_scope.kind == "passive_schedule_extended" and
+            (six_schedule_scope is None or any(
+                proposed.get(field) != current_verified.get(field)
+                for field in EXTENDED_SCHEDULE_KEYS)))
+        schedule_scope = (extended_schedule_scope if use_extended_schedule
+                          else six_schedule_scope)
+        schedule_fields = (PASSIVE_EXTENDED_FIELDS if use_extended_schedule
+                           else PASSIVE_SCHEDULE_FIELDS)
+        schedule_width = (PASSIVE_EXTENDED_REGISTER_WIDTH
+                          if use_extended_schedule else
+                          PASSIVE_SCHEDULE_REGISTER_WIDTH)
+        schedule_kind = ("passive_schedule_extended" if use_extended_schedule
+                         else "passive_schedule")
+        schedule_command_types = {
+            "prepare_combined_passive_target",
+            "prepare_extended_passive_scheduling_block"}
         schedule_commands = [
             item for item in commands
-            if item.get("command_type") == "prepare_combined_passive_target"
+            if item.get("command_type") in schedule_command_types
             and item.get("register_address") == PASSIVE_SCHEDULE_REGISTER_ADDRESS
-            and item.get("register_width") == PASSIVE_SCHEDULE_REGISTER_WIDTH]
+            and item.get("register_width") == schedule_width]
         proposed_schedule = {field: proposed.get(field)
-                             for field in PASSIVE_SCHEDULE_FIELDS}
+                             for field in schedule_fields}
         schedule_bounds_ok = False
         schedule_bounds_reason = None
         if schedule_scope is not None:
@@ -4857,7 +5046,7 @@ class InteractiveControlManager:
                 schedule_scope.validate_schedule_values(proposed_schedule)
         exact_schedule = bool(
             physical_authorization is not None and only_schedule and
-            schedule_scope is not None and schedule_scope.kind == "passive_schedule" and
+            schedule_scope is not None and schedule_scope.kind == schedule_kind and
             schedule_bounds_ok and len(schedule_commands) == 1 and
             schedule_commands[0].get("function_code") == COMMAND_FUNCTION_CODE)
         remote_scope = (physical_authorization.scope_for(
@@ -4903,16 +5092,17 @@ class InteractiveControlManager:
                     non_executable_reasons.append(
                         "Remote power block command is not in the exact reviewed scope.")
             elif only_schedule:
-                if schedule_scope is None or schedule_scope.kind != "passive_schedule":
+                scope_label = (f"0x1187/{schedule_width}")
+                if schedule_scope is None or schedule_scope.kind != schedule_kind:
                     non_executable_reasons.append(
-                        "Active authorization lacks the exact 0x1187/6 passive schedule scope.")
+                        f"Active authorization lacks the exact {scope_label} passive schedule scope.")
                 elif not schedule_bounds_ok:
                     non_executable_reasons.append(
-                        "Proposed Gdes/Blo/Bup values are outside the active authorization "
+                        "Proposed passive schedule values are outside the active authorization "
                         f"bounds ({schedule_bounds_reason}).")
                 elif len(schedule_commands) != 1:
                     non_executable_reasons.append(
-                        "Proposal did not resolve to one exact six-word 0x1187/6 command.")
+                        f"Proposal did not resolve to one exact {scope_label} command.")
                 else:
                     non_executable_reasons.append(
                         "Passive schedule command is not in the exact reviewed executable scope.")
@@ -4980,6 +5170,24 @@ class InteractiveControlManager:
                     "preflight, fresh 0x1105/5 readback and immediate readback "
                     "verification required; 0x110A/0x110B excluded; restore exact "
                     "original five-word block first.")
+            elif target_command.get("register_width") == PASSIVE_EXTENDED_REGISTER_WIDTH:
+                target_command["firmware_write_applicability"] = (
+                    "reviewed ten-word 0x1187/10 extended block selected by explicit "
+                    "authorization for supervised V120005/01.36 commissioning; exact "
+                    "10-word acceptance and 0x118D/0x118F sign/scope require measured "
+                    "confirmation")
+                target_command["write_width_verified"] = False
+                target_command["restrictions"] = [
+                    code for code in target_command.get("restrictions", [])
+                    if code not in ("watchdog_not_verified",)
+                ]
+                target_command["command_specific_note"] = (
+                    "Exact authorized physical command candidate: FC16 0x1187/10 "
+                    "ten-word Gdes/Blo/Bup/allowed feed-in/allowed grid import block "
+                    "within authorized bounds; 0x118D/0x118F sign/scope conflict "
+                    "remains unresolved; Passive watchdog remains stored 0/0 "
+                    "disabled/inert and no automatic fallback is assumed; Gdes=0 "
+                    "target does not guarantee zero actual grid import.")
             else:
                 target_command["firmware_write_applicability"] = (
                     "reviewed six-word 0x1187/6 selected for V120005/01.36")
@@ -5040,10 +5248,11 @@ class InteractiveControlManager:
             "note": ("Review only. There is no unrestricted write interface and no "
                      "physical command is transmitted by review. Only the exact "
                      "authorized 0x1038/1 FC16 {0,1}, 0x1110/1 FC16 {0,3}, "
-                     "six-word 0x1187/6 FC16 Gdes/Blo/Bup block or contiguous "
+                     "six-word 0x1187/6 FC16 Gdes/Blo/Bup block, explicitly "
+                     "authorized ten-word 0x1187/10 extended block or contiguous "
                      "five-word 0x1105/5 remote-power block can be executable; "
-                     "the ten-word 0x1187/10 extension, 0x110A/0x110B and other "
-                     "AC-regulation writes remain prepared-only/refused. Apply one "
+                     "0x110A/0x110B and other AC-regulation writes remain "
+                     "prepared-only/refused. Apply one "
                      "reviewed command at a time; restoration preserves captured "
                      "original words and ordering."),
         }
@@ -5183,6 +5392,33 @@ class InteractiveControlManager:
             ca_file=getattr(device, "ca_file", None),
             network_timeout_s=max(4.0, float(getattr(device, "network_timeout_s", 4.0))),
         )
+
+    def _mark_recovery_capture_extended(self, session: Mapping[str, Any]) -> None:
+        """Record that the captured session uses the ten-word schedule path."""
+        capture_path = (Path(self.runtime.queries.path).parent /
+                        "control-recovery-snapshots" /
+                        (str(session.get("session_id")) + ".json"))
+        if not capture_path.is_file():
+            return
+        try:
+            data = json.loads(capture_path.read_text(encoding="utf-8"))
+            digest = data.pop("capture_sha256", None)
+            if not isinstance(data, dict) or digest is None:
+                return
+            data["extended_schedule_used"] = True
+            data["capture_sha256"] = hashlib.sha256(
+                json.dumps(data, sort_keys=True, separators=(",", ":"))
+                .encode("utf-8")).hexdigest()
+            temp = capture_path.with_name(
+                capture_path.name + f".tmp-{uuid.uuid4().hex}")
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, sort_keys=True, indent=2)
+                handle.write("\n")
+            os.replace(temp, capture_path)
+            os.chmod(capture_path, 0o600)
+        except (OSError, ValueError):
+            return
 
     def _physical_audit_event(self, session, event_type: str,
                               payload: Mapping[str, Any]) -> None:
@@ -5427,6 +5663,9 @@ class InteractiveControlManager:
                 proposed_value=proposed_value, changes=changes,
                 current_value=current_value, action=action)
         elif register == PASSIVE_SCHEDULE_REGISTER_ADDRESS:
+            extended = bool(
+                isinstance(proposed_value, Mapping) and
+                any(field in proposed_value for field in EXTENDED_SCHEDULE_KEYS))
             preflight = evaluate_passive_schedule_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
                 firmware=getattr(device, "firmware", "") or "",
@@ -5434,7 +5673,8 @@ class InteractiveControlManager:
                 current_value=(current_value if current_value is not None
                                else original_value),
                 proposed_value=proposed_value, changes=changes, action=action,
-                current_mode=current_mode, original_value=original_value)
+                current_mode=current_mode, original_value=original_value,
+                extended=extended)
         elif register == REMOTE_POWER_BLOCK_ADDRESS:
             preflight = evaluate_remote_power_block_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
@@ -5466,9 +5706,12 @@ class InteractiveControlManager:
     @staticmethod
     def _format_value(value):
         if isinstance(value, Mapping):
-            fields = (PASSIVE_SCHEDULE_FIELDS
-                      if any(key in value for key in PASSIVE_SCHEDULE_FIELDS)
-                      else REMOTE_POWER_KEYS)
+            if any(key in value for key in EXTENDED_SCHEDULE_KEYS):
+                fields = PASSIVE_EXTENDED_FIELDS
+            elif any(key in value for key in PASSIVE_SCHEDULE_FIELDS):
+                fields = PASSIVE_SCHEDULE_FIELDS
+            else:
+                fields = REMOTE_POWER_KEYS
             return ",".join(f"{key}={value.get(key)}"
                             for key in fields if key in value)
         return str(value)
@@ -5477,6 +5720,7 @@ class InteractiveControlManager:
         self, device, session, authorization, *, proposed_value,
         action: str, changes: Mapping[str, Any], review=None,
         register_address: int | None = None,
+        register_width: int | None = None,
         recovery_wait_s: float = 0.0,
         review_timing_s: float | None = None,
         request_preparation_s: float = 0.0,
@@ -5500,7 +5744,7 @@ class InteractiveControlManager:
         outcome = self._execute_physical_command_body(
             device, session, authorization, proposed_value=proposed_value,
             action=action, changes=changes, review=review,
-            register_address=register_address,
+            register_address=register_address, register_width=register_width,
             recovery_wait_s=recovery_wait_s, timing=timing)
         timing["total_s"] = round(time.perf_counter() - started, 3)
         outcome = dict(outcome)
@@ -5585,6 +5829,7 @@ class InteractiveControlManager:
         self, device, session, authorization, *, proposed_value,
         action: str, changes: Mapping[str, Any], review=None,
         register_address: int | None = None,
+        register_width: int | None = None,
         recovery_wait_s: float = 0.0,
         timing: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -5595,18 +5840,45 @@ class InteractiveControlManager:
             register = authorization.command_scopes[0].register_address
         else:
             register = COMMAND_REGISTER_ADDRESS
-        policy = SUPPORTED_COMMAND_POLICIES[register]
+        is_schedule = register == PASSIVE_SCHEDULE_REGISTER_ADDRESS
+        is_remote_power = register == REMOTE_POWER_BLOCK_ADDRESS
+        if is_schedule and register_width is None and authorization is not None:
+            schedule_scope_for_width = authorization.scope_for(
+                register, PASSIVE_EXTENDED_REGISTER_WIDTH)
+            if schedule_scope_for_width is not None and \
+                    schedule_scope_for_width.kind == "passive_schedule_extended" and \
+                    authorization.scope_for(register, PASSIVE_SCHEDULE_REGISTER_WIDTH) is None:
+                register_width = PASSIVE_EXTENDED_REGISTER_WIDTH
+        if is_schedule and register_width == PASSIVE_EXTENDED_REGISTER_WIDTH:
+            policy = PASSIVE_EXTENDED_POLICY
+            extended_schedule = True
+            schedule_fields = PASSIVE_EXTENDED_FIELDS
+        elif is_schedule and register_width is None:
+            policy = SUPPORTED_COMMAND_POLICIES[register]
+            extended_schedule = False
+            schedule_fields = PASSIVE_SCHEDULE_FIELDS
+        else:
+            policy = (PASSIVE_EXTENDED_POLICY if is_schedule else
+                      SUPPORTED_COMMAND_POLICIES[register])
+            extended_schedule = False
+            schedule_fields = PASSIVE_SCHEDULE_FIELDS
         parameter = policy["parameter"]
         allowed_values = policy.get("allowed_values") or ()
         register_hex = policy["hex"]
-        width = policy["width"]
-        is_schedule = register == PASSIVE_SCHEDULE_REGISTER_ADDRESS
-        is_remote_power = register == REMOTE_POWER_BLOCK_ADDRESS
+        width = (register_width if register_width is not None
+                 else policy["width"])
+        if is_schedule and width == PASSIVE_EXTENDED_REGISTER_WIDTH:
+            extended_schedule = True
+            schedule_fields = PASSIVE_EXTENDED_FIELDS
+            policy = PASSIVE_EXTENDED_POLICY
+            parameter = policy["parameter"]
         is_block = is_schedule or is_remote_power
         command_type = {
             COMMAND_REGISTER_ADDRESS: "prepare_unbalanced_support_mode",
             OPERATING_MODE_REGISTER_ADDRESS: "prepare_operating_mode_transition",
-            PASSIVE_SCHEDULE_REGISTER_ADDRESS: "prepare_combined_passive_target",
+            PASSIVE_SCHEDULE_REGISTER_ADDRESS: (
+                "prepare_extended_passive_scheduling_block"
+                if extended_schedule else "prepare_combined_passive_target"),
             REMOTE_POWER_BLOCK_ADDRESS: REMOTE_POWER_BLOCK_COMMAND_TYPE,
         }[register]
         apply_category = {
@@ -5627,7 +5899,7 @@ class InteractiveControlManager:
             current_verified = dict(
                 session.get("current_verified") or session["original"])
             original_snapshot = dict(session["original"])
-        block_fields = (PASSIVE_SCHEDULE_FIELDS if is_schedule else
+        block_fields = (schedule_fields if is_schedule else
                         REMOTE_POWER_KEYS if is_remote_power else ())
         if is_block:
             current_value = {field: current_verified.get(field)
@@ -5645,15 +5917,23 @@ class InteractiveControlManager:
                 device.id, getattr(device, "firmware", ""),
                 value=proposed_value, original_value=(
                     current_value if is_block else original_value),
-                register_address=register)
+                register_address=register, register_width=width)
         except PhysicalCommandError as exc:
             fallback_words = []
             if is_schedule and isinstance(proposed_value, Mapping):
                 try:
-                    fallback_words = encode_passive_setpoints(
-                        proposed_value.get("gdes_w"),
-                        proposed_value.get("blo_w"),
-                        proposed_value.get("bup_w"))
+                    if extended_schedule:
+                        fallback_words = encode_passive_scheduling(
+                            proposed_value.get("gdes_w"),
+                            proposed_value.get("blo_w"),
+                            proposed_value.get("bup_w"),
+                            proposed_value.get("allowed_feed_in_w"),
+                            proposed_value.get("allowed_grid_import_w"))
+                    else:
+                        fallback_words = encode_passive_setpoints(
+                            proposed_value.get("gdes_w"),
+                            proposed_value.get("blo_w"),
+                            proposed_value.get("bup_w"))
                 except Exception:
                     fallback_words = []
             elif is_remote_power and isinstance(proposed_value, Mapping):
@@ -5791,7 +6071,7 @@ class InteractiveControlManager:
                     for field in REMOTE_POWER_KEYS}
             else:
                 expected = {field: authorization.recovery_original[field]
-                            for field in PASSIVE_SCHEDULE_FIELDS}
+                            for field in block_fields}
             if proposed_value != expected:
                 return refused(
                     "REFUSED_AUTHORIZATION_INVALID", "physical_authorization_rejected",
@@ -5801,7 +6081,9 @@ class InteractiveControlManager:
         scope = (authorization.scope_for(register, width)
                  if is_block else None)
         if is_schedule:
-            scope_ok = bool(scope is not None and scope.kind == "passive_schedule")
+            expected_kind = ("passive_schedule_extended" if extended_schedule
+                             else "passive_schedule")
+            scope_ok = bool(scope is not None and scope.kind == expected_kind)
         elif is_remote_power:
             scope_ok = bool(
                 scope is not None and scope.kind == "remote_power_block" and
@@ -5849,7 +6131,7 @@ class InteractiveControlManager:
                 projected["energy_storage_mode"] = proposed_value
             original_snapshot = session["original"]
             reserve = int(any(projected.get(field) != original_snapshot.get(field)
-                              for field in PASSIVE_SCHEDULE_FIELDS))
+                              for field in PASSIVE_EXTENDED_FIELDS))
             reserve += int(projected.get("energy_storage_mode") !=
                            original_snapshot.get("energy_storage_mode"))
             reserve += int(projected.get("unbalanced_support") !=
@@ -5920,6 +6202,9 @@ class InteractiveControlManager:
                 if name not in ("battery_limits", "battery_configured_limits"))
         if is_remote_power:
             preflight_plans = tuple(preflight_plans)
+        if is_schedule and extended_schedule:
+            preflight_plans = tuple(dict.fromkeys(
+                (*preflight_plans, "passive_scheduling")))
         preflight_blocks = dict(preflight_spec.get("diagnostic_blocks") or {})
         initial_evidence_source = None
         while True:
@@ -6108,7 +6393,9 @@ class InteractiveControlManager:
         current_block = None
         if valid_words and is_schedule:
             try:
-                current_block = decode_passive_setpoints(current_words)
+                current_block = (decode_passive_scheduling(current_words)
+                                 if extended_schedule else
+                                 decode_passive_setpoints(current_words))
             except ValueError:
                 valid_words = False
         elif valid_words and is_remote_power:
@@ -6237,6 +6524,12 @@ class InteractiveControlManager:
                                "recovery_wait": recovery_wait_info})
 
         desired_words = (
+            encode_passive_scheduling(
+                proposed_value["gdes_w"], proposed_value["blo_w"],
+                proposed_value["bup_w"],
+                proposed_value["allowed_feed_in_w"],
+                proposed_value["allowed_grid_import_w"])
+            if is_schedule and extended_schedule else
             encode_passive_setpoints(
                 proposed_value["gdes_w"], proposed_value["blo_w"],
                 proposed_value["bup_w"])
@@ -6375,8 +6668,11 @@ class InteractiveControlManager:
                               0 <= w <= 0xFFFF for w in readback_words))
         if is_schedule:
             try:
-                readback_decoded = (decode_passive_setpoints(readback_words)
-                                    if readback_valid else None)
+                readback_decoded = (
+                    decode_passive_scheduling(readback_words)
+                    if readback_valid and extended_schedule else
+                    decode_passive_setpoints(readback_words)
+                    if readback_valid else None)
             except ValueError:
                 readback_decoded = None
             readback_match = bool(envelope.get("readback_match")) and \
@@ -6485,6 +6781,9 @@ class InteractiveControlManager:
                 else "configuration restoration")
             session["current_verified"] = updated_verified
             session["current_verified_at"] = iso_now()
+            if is_schedule and extended_schedule:
+                session["extended_schedule_used"] = True
+                self._mark_recovery_capture_extended(session)
             session["research_window_started_at"] = iso_now()
             session["research_window_samples"] = []
             session["research_breach_tracking"] = {}
@@ -6524,11 +6823,13 @@ class InteractiveControlManager:
             parameter_changes = {
                 field: {"from": (current_block or {}).get(field),
                         "to": proposed_value[field]}
-                for field in PASSIVE_SCHEDULE_FIELDS
+                for field in block_fields
                 if (current_block or {}).get(field) != proposed_value[field]}
             label_parts = []
             for field, title in (("gdes_w", "Gdes"), ("blo_w", "Blo"),
-                                 ("bup_w", "Bup")):
+                                 ("bup_w", "Bup"),
+                                 ("allowed_feed_in_w", "Allowed feed-in"),
+                                 ("allowed_grid_import_w", "Allowed grid import")):
                 if field in parameter_changes:
                     label_parts.append(
                         f"{title} {parameter_changes[field]['from']} → "
@@ -6718,13 +7019,21 @@ class InteractiveControlManager:
                                            if item.get("executable") is True]
                     changed_keys = set(changes)
                     schedule_changed = bool(
-                        changed_keys & set(PASSIVE_SCHEDULE_FIELDS))
+                        changed_keys & set(PASSIVE_EXTENDED_FIELDS))
+                    register_width = None
                     if len(executable_commands) == 1:
                         register = executable_commands[0].get("register_address")
+                        register_width = executable_commands[0].get("register_width")
+                    elif authorization.has_scope(
+                            PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                            PASSIVE_EXTENDED_REGISTER_WIDTH) and schedule_changed:
+                        register = PASSIVE_SCHEDULE_REGISTER_ADDRESS
+                        register_width = PASSIVE_EXTENDED_REGISTER_WIDTH
                     elif authorization.has_scope(
                             PASSIVE_SCHEDULE_REGISTER_ADDRESS,
                             PASSIVE_SCHEDULE_REGISTER_WIDTH) and schedule_changed:
                         register = PASSIVE_SCHEDULE_REGISTER_ADDRESS
+                        register_width = PASSIVE_SCHEDULE_REGISTER_WIDTH
                     elif authorization.has_scope(
                             OPERATING_MODE_REGISTER_ADDRESS,
                             OPERATING_MODE_REGISTER_WIDTH,
@@ -6743,12 +7052,24 @@ class InteractiveControlManager:
                         register = REMOTE_POWER_BLOCK_ADDRESS
                     elif len(authorization.command_scopes) == 1:
                         register = authorization.command_scopes[0].register_address
+                        register_width = authorization.command_scopes[0].register_width
                     else:
                         register = PASSIVE_SCHEDULE_REGISTER_ADDRESS
                     if register == PASSIVE_SCHEDULE_REGISTER_ADDRESS:
+                        schedule_fields_for_apply = (
+                            PASSIVE_EXTENDED_FIELDS
+                            if register_width == PASSIVE_EXTENDED_REGISTER_WIDTH or
+                            (register_width is None and
+                             bool(changed_keys & set(EXTENDED_SCHEDULE_KEYS)))
+                            else PASSIVE_SCHEDULE_FIELDS)
+                        if register_width is None:
+                            register_width = (
+                                PASSIVE_EXTENDED_REGISTER_WIDTH
+                                if schedule_fields_for_apply == PASSIVE_EXTENDED_FIELDS
+                                else PASSIVE_SCHEDULE_REGISTER_WIDTH)
                         proposed_payload = {
                             field: proposed_snapshot.get(field)
-                            for field in PASSIVE_SCHEDULE_FIELDS}
+                            for field in schedule_fields_for_apply}
                     elif register == REMOTE_POWER_BLOCK_ADDRESS:
                         proposed_payload = {
                             field: proposed_snapshot.get(field)
@@ -6773,6 +7094,7 @@ class InteractiveControlManager:
                         proposed_value=proposed_payload,
                         action="apply", changes=changes, review=review,
                         register_address=register,
+                        register_width=register_width,
                         recovery_wait_s=recovery_wait,
                         review_timing_s=review_timing_s,
                         request_preparation_s=(
@@ -6995,15 +7317,39 @@ class InteractiveControlManager:
                 invalid_original = []
                 schedule_changed = any(
                     current_verified.get(field) != original.get(field)
-                    for field in PASSIVE_SCHEDULE_FIELDS)
+                    for field in PASSIVE_EXTENDED_FIELDS)
                 if schedule_changed:
-                    scope = authorization.scope_for(
+                    extended_scope = authorization.scope_for(
+                        PASSIVE_EXTENDED_REGISTER_ADDRESS,
+                        PASSIVE_EXTENDED_REGISTER_WIDTH)
+                    six_scope = authorization.scope_for(
                         PASSIVE_SCHEDULE_REGISTER_ADDRESS,
                         PASSIVE_SCHEDULE_REGISTER_WIDTH)
+                    extended_changed = any(
+                        current_verified.get(field) != original.get(field)
+                        for field in EXTENDED_SCHEDULE_KEYS)
+                    use_extended_restore = bool(
+                        extended_changed or
+                        (extended_scope is not None and
+                         extended_scope.kind == "passive_schedule_extended" and
+                         _session_uses_extended_schedule(session) and
+                         six_scope is None))
+                    if use_extended_restore:
+                        scope = extended_scope
+                        restore_fields = PASSIVE_EXTENDED_FIELDS
+                        restore_width = PASSIVE_EXTENDED_REGISTER_WIDTH
+                        restore_kind = "passive_schedule_extended"
+                        restore_label = "0x1187/10 extended schedule scope"
+                    else:
+                        scope = six_scope
+                        restore_fields = PASSIVE_SCHEDULE_FIELDS
+                        restore_width = PASSIVE_SCHEDULE_REGISTER_WIDTH
+                        restore_kind = "passive_schedule"
+                        restore_label = "0x1187/6 schedule scope"
                     original_block = {field: original.get(field)
-                                      for field in PASSIVE_SCHEDULE_FIELDS}
-                    if scope is None or scope.kind != "passive_schedule":
-                        missing_scopes.append("0x1187/6 schedule scope")
+                                      for field in restore_fields}
+                    if scope is None or scope.kind != restore_kind:
+                        missing_scopes.append(restore_label)
                     else:
                         ok, reason = scope.validate_schedule_values(original_block)
                         if not ok:
@@ -7012,11 +7358,13 @@ class InteractiveControlManager:
                     steps_plan.append({
                         "kind": "passive_schedule",
                         "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
-                        "register_width": PASSIVE_SCHEDULE_REGISTER_WIDTH,
-                        "parameter": "passive_schedule",
+                        "register_width": restore_width,
+                        "parameter": ("passive_schedule_extended"
+                                      if use_extended_restore else
+                                      "passive_schedule"),
                         "proposed_value": original_block,
                         "current_value": {field: current_verified.get(field)
-                                          for field in PASSIVE_SCHEDULE_FIELDS},
+                                          for field in restore_fields},
                     })
                 if current_verified.get("energy_storage_mode") != \
                         original.get("energy_storage_mode"):
@@ -7164,9 +7512,12 @@ class InteractiveControlManager:
                     if step["kind"] == "passive_schedule":
                         proposed_value = dict(step["proposed_value"])
                         current_value = dict(step["current_value"])
+                        step_fields = (PASSIVE_EXTENDED_FIELDS
+                                       if width == PASSIVE_EXTENDED_REGISTER_WIDTH
+                                       else PASSIVE_SCHEDULE_FIELDS)
                         changes = {field: {"original": current_value.get(field),
                                            "proposed": proposed_value.get(field)}
-                                   for field in PASSIVE_SCHEDULE_FIELDS
+                                   for field in step_fields
                                    if current_value.get(field) != proposed_value.get(field)}
                     elif step["kind"] == "remote_power_block":
                         proposed_value = dict(step["proposed_value"])
@@ -7188,6 +7539,7 @@ class InteractiveControlManager:
                         proposed_value=proposed_value,
                         action="restore", changes=changes, review=None,
                         register_address=register,
+                        register_width=width,
                         recovery_wait_s=recovery_wait_s,
                         review_timing_s=None,
                         request_preparation_s=(
@@ -7257,7 +7609,11 @@ class InteractiveControlManager:
                     with self._lock:
                         updated = dict(session.get("current_verified") or original)
                         if step["kind"] == "passive_schedule":
-                            for field in PASSIVE_SCHEDULE_FIELDS:
+                            step_fields = (
+                                PASSIVE_EXTENDED_FIELDS
+                                if width == PASSIVE_EXTENDED_REGISTER_WIDTH
+                                else PASSIVE_SCHEDULE_FIELDS)
+                            for field in step_fields:
                                 updated[field] = step["proposed_value"][field]
                         elif step["kind"] == "remote_power_block":
                             for field in REMOTE_POWER_KEYS:

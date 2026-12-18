@@ -25,8 +25,10 @@ shows **Interactive physical control · ARI only · restricted**:
   feed-in power limit (`0x1024`), Unbalanced Support (`0x1038`), PCC Purchase
   Control (`0x106A/0x106B`), PCC Power Bias (`0x1069`, strictly read-only),
   Peak Shaving mode/parameters (`0x1110=4`, `0x1130–0x1135`) and the documented
-  self-use ΔP < 100 W deadband (no register). The mode selector exposes 0
-  Self-use, 3 Passive and 4 Peak Shaving.
+  self-use ΔP < 100 W deadband (no register). The mode selector enables 0
+  Self-use and 3 Passive; Peak Shaving 4, TOU 1 and timed 2 are shown disabled
+  as unavailable because their parameter blocks/firmware applicability are not
+  established.
 * **Command-specific physical readiness matrix** separates unresolved
   prerequisites for operating-mode selection, Passive scheduling/watchdog, AC
   power regulation and configuration restoration instead of applying one
@@ -65,8 +67,8 @@ A proposal is rejected for unknown fields, non-integers, out-of-range values,
 | Desired grid power — Gdes | `0x1187/2` | I32 W, high-word-first, + import / − export | Editable proposal within configured EMS research envelope | 0 W raw `[0,0]` |
 | Lower battery power bound — Blo | `0x1189/2` | I32 W, + charging / − discharging; 2021 row conflict preserved | Editable proposal; `Blo <= Bup` | 0 W raw `[0,0]` |
 | Upper battery power bound — Bup | `0x118B/2` | I32 W, + charging / − discharging | Editable proposal | 0 W raw `[0,0]` |
-| Allowed feed-in power | `0x118D/2` | I32 W; V1.41/V1.43 labels/sign conflict with 2021/community | **Read-only** (semantics conflict) | 0 W raw `[0,0]` |
-| Allowed grid import power | `0x118F/2` | I32 W; V1.41/V1.43 labels/sign conflict with 2021/community | **Read-only** (semantics conflict) | 0 W raw `[0,0]` |
+| Allowed feed-in power | `0x118D/2` | I32 W; V1.41/V1.43 labels/sign conflict with 2021/community | **Explicit ten-word extended scope only**; default read-only; not physically commissioned | 0 W raw `[0,0]` |
+| Allowed grid import power | `0x118F/2` | I32 W; V1.41/V1.43 labels/sign conflict with 2021/community | **Explicit ten-word extended scope only**; default read-only; not physically commissioned | 0 W raw `[0,0]` |
 
 Each row displays the actual physical register value/raw hex/timestamp, proposed
 operator value, unit/sign convention, documented range and evidence source,
@@ -289,9 +291,13 @@ for exact deployment and operator authorization prerequisites.
 The same physical command path now supports exact six-word FC16 `0x1187/6`
 Gdes/Blo/Bup scheduling within explicit per-field authorization bounds
 (`Blo <= Bup`) **only after Passive Mode `0x1110=3` is activated and verified**;
-Self-use scheduling attempts are refused before transmission. Ten-word `0x1187/10` / `0x118D–0x1190` remains read-only
-preserved and is not written. Watchdog `0x1184/0x1185` remains stored `0/0`
-disabled/inert; no automatic fallback is assumed. The viewer uses existing
+Self-use scheduling attempts are refused before transmission. The ten-word
+`0x1187/10` / `0x118D–0x1190` path is implemented as a separate explicit
+`passive_schedule_extended` scope (default six-word behavior unchanged),
+including exact ten-word restoration and recovery; its unresolved 0x118D/0x118F
+sign/scope conflict is preserved as a warning and it is not physically
+commissioned. Watchdog `0x1184/0x1185` remains stored `0/0` disabled/inert; no
+automatic fallback is assumed. The viewer uses existing
 Gdes/Blo/Bup inputs to review/apply the six-word block and mode as separate
 commands, preserves the immutable captured original snapshot, tracks
 `current_verified` after each readback-verified write, and restores original
@@ -647,11 +653,14 @@ Inactive-field changes, mixed non-remote proposals, mode outside verified
 Self-use `0` for apply, missing remote readback/mask, authorization mismatch
 and all existing electrical/fault/BMS protections block before transmission.
 
-The existing Inverter Control workspace Advanced section gains compact
-Reactive Q / Power factor / Active input limit controls using the existing
-propose → review → apply → readback → restore path; one Apply derives the
-selected target flags and preserves verified unchanged setpoints in one
-atomic five-word block. Each session captures immutable original remote
+The existing Inverter Control workspace exposes one compact AC regulation
+function selector with Reactive Q / Power factor / Active output limit /
+Active input limit controls using the existing propose → review → apply →
+readback → restore path; one Apply derives the selected target flags while
+preserving unrelated enable bits and verified unchanged setpoints in one
+atomic five-word block (Q is physically commissioned; PF/output/input are
+implemented and ready for supervised commissioning, not physically
+commissioned). Each session captures immutable original remote
 values/raw words and a separate remote snapshot SHA-256, tracks
 `current_verified`, and restores the exact original five-word block first
 (disabling remote control before any schedule/mode restoration). Gateway
@@ -678,8 +687,11 @@ Controls are grouped by electrical function: operating mode (commissioned
 Self-use/Passive); Passive battery/grid scheduling (Gdes/Blo/Bup with Blo≤Bup,
 shown only when Passive is verified); and AC power regulation. Reactive power
 target is the physically commissioned `0x1105/5` command; Power factor and
-active input/output limits are visibly marked prepared/not commissioned and are
-not executable. Reactive command values (percent/raw), measured inverter Q, baseline Q and Δ
+active input/output limits are implemented through the same authorized
+`0x1105/5` command and marked ready for supervised commissioning / not
+physically commissioned. The panel exposes only functions authorized by the
+current scope; inactive/unavailable functions remain clearly identified.
+Reactive command values (percent/raw), measured inverter Q, baseline Q and Δ
 from baseline are visually distinct; command sign and measured reported sign
 are labelled separately and no power base or %→var conversion is claimed.
 Self-use collapses the entire Passive scheduling group without reserving an

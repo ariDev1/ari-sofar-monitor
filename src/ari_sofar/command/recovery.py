@@ -22,6 +22,7 @@ from ari_sofar.command.unbalanced_support import (
     evaluate_passive_schedule_preflight,
     REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH,
     REMOTE_POWER_FIELDS, RESTORATION_MAX_COMMANDS,
+    PASSIVE_EXTENDED_FIELDS, PASSIVE_EXTENDED_REGISTER_WIDTH,
     decode_remote_power_block, encode_remote_power_block,
     evaluate_remote_power_block_preflight, validate_remote_power_values,
 )
@@ -33,7 +34,9 @@ from ari_sofar.devices import get_device, load_settings
 from ari_sofar.ems.adapter import ProductionMeasurementAdapter
 from ari_sofar.ems.config import load_ems_config
 from ari_sofar.ems.models import iso_now
-from ari_sofar.ems.simulator import encode_passive_setpoints
+from ari_sofar.ems.simulator import (
+    encode_passive_scheduling, encode_passive_setpoints,
+)
 from ari_sofar.web.queries import EvidenceQueries
 
 
@@ -95,10 +98,20 @@ def _captured_remote_original(capture) -> dict[str, int] | None:
     return remote
 
 
+def _capture_schedule_fields(capture) -> tuple[str, ...]:
+    return (PASSIVE_EXTENDED_FIELDS if capture.get("extended_schedule_used")
+            else ("gdes_w", "blo_w", "bup_w"))
+
+
 def _capture_exact_original(capture) -> dict[str, int]:
     original = capture["original_values"]
-    exact = {key: original[key]
-             for key in ("energy_storage_mode", "gdes_w", "blo_w", "bup_w")}
+    fields = _capture_schedule_fields(capture)
+    exact = {"energy_storage_mode": original["energy_storage_mode"]}
+    for key in fields:
+        if key not in original or original.get(key) is None:
+            raise RecoveryRefused(
+                f"Captured original extended schedule field {key} is missing")
+        exact[key] = original[key]
     remote = _captured_remote_original(capture)
     if remote is not None:
         exact.update(remote)
@@ -126,6 +139,13 @@ def load_capture(path):
                     ("energy_storage_mode", "gdes_w", "blo_w", "bup_w"))):
             raise RecoveryRefused("Captured identity/original incomplete")
         _captured_remote_original(capture)
+        if capture.get("extended_schedule_used"):
+            original = capture.get("original_values") or {}
+            for field in PASSIVE_EXTENDED_FIELDS:
+                if isinstance(original.get(field), bool) or \
+                        not isinstance(original.get(field), int):
+                    raise RecoveryRefused(
+                        f"Captured extended schedule original {field} is invalid")
         return capture
     finally:
         capture["capture_sha256"] = digest
@@ -162,9 +182,12 @@ def derive_verified_from_audit(capture, store):
         if register == 0x1187:
             decoded = readback.get("decoded") or readback.get("value")
             if isinstance(decoded, Mapping):
-                for field in ("gdes_w", "blo_w", "bup_w"):
+                for field in PASSIVE_EXTENDED_FIELDS:
                     if field in decoded:
                         verified[field] = decoded[field]
+                if "allowed_feed_in_w" in decoded or \
+                        "allowed_grid_import_w" in decoded:
+                    verified["extended_schedule_used"] = True
         elif register == REMOTE_POWER_BLOCK_ADDRESS:
             decoded = readback.get("decoded") or readback.get("value")
             if not isinstance(decoded, Mapping):
@@ -202,7 +225,8 @@ def prepare_authorization(capture, *, template_path, authorization_path,
         raise RecoveryRefused("Unexpected gateway template fields")
     validate_command_token_file(template["command_token_file"])
     original = capture["original_values"]
-    keys = ("energy_storage_mode", "gdes_w", "blo_w", "bup_w")
+    schedule_fields = _capture_schedule_fields(capture)
+    keys = ("energy_storage_mode", *schedule_fields)
     exact = {key: original[key] for key in keys}
     remote = _captured_remote_original(capture)
     if remote is not None:
@@ -211,13 +235,17 @@ def prepare_authorization(capture, *, template_path, authorization_path,
             isinstance(value, bool) or not isinstance(value, int)
             for value in exact.values()):
         raise RecoveryRefused("Original has invalid mode or schedule words")
+    extended = bool(capture.get("extended_schedule_used"))
     allowed_commands = [
         {"kind": "operating_mode", "register_address": 0x1110,
          "width": 1, "function_code": 16, "allowed_values": [0, 3]},
-        {"kind": "passive_schedule", "register_address": 0x1187,
-         "width": 6, "function_code": 16,
-         **{f"{name}_{side}_w": exact[f"{name}_w"]
-            for name in ("gdes", "blo", "bup") for side in ("min", "max")},
+        {"kind": ("passive_schedule_extended" if extended
+                  else "passive_schedule"),
+         "register_address": 0x1187,
+         "width": (PASSIVE_EXTENDED_REGISTER_WIDTH if extended else 6),
+         "function_code": 16,
+         **{f"{name[:-2]}_{side}_w": exact[name]
+            for name in schedule_fields for side in ("min", "max")},
          "require_blo_le_bup": True},
     ]
     if remote is not None:
@@ -319,7 +347,13 @@ def production_preflight(base, *, config_path, ems_config_path):
                          if remote_current[field] != remote_original[field]},
                 action="restore")
         elif address == 0x1187:
-            current = {key: verified[key] for key in ("gdes_w", "blo_w", "bup_w")}
+            ext_scope = auth.scope_for(0x1187, PASSIVE_EXTENDED_REGISTER_WIDTH)
+            extended = bool(capture.get("extended_schedule_used") or
+                            (ext_scope is not None and
+                             ext_scope.kind == "passive_schedule_extended"))
+            fields = (PASSIVE_EXTENDED_FIELDS if extended
+                      else ("gdes_w", "blo_w", "bup_w"))
+            current = {key: verified[key] for key in fields}
             target = {key: original[key] for key in current}
             result = evaluate_passive_schedule_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
@@ -328,7 +362,7 @@ def production_preflight(base, *, config_path, ems_config_path):
                 original_value=target, current_mode=3,
                 changes={key: {"original": current[key], "proposed": target[key]}
                          for key in current if current[key] != target[key]},
-                action="restore")
+                action="restore", extended=extended)
         else:
             result = evaluate_operating_mode_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
@@ -383,8 +417,16 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
         protocol_version=auth.protocol_version,
         token_file=auth.command_token_file,
         command_scopes=auth.command_scopes)
-    expected_schedule = encode_passive_setpoints(
-        exact["gdes_w"], exact["blo_w"], exact["bup_w"])
+    extended = bool(capture.get("extended_schedule_used"))
+    if extended:
+        expected_schedule = encode_passive_scheduling(
+            exact["gdes_w"], exact["blo_w"], exact["bup_w"],
+            exact["allowed_feed_in_w"], exact["allowed_grid_import_w"])
+        schedule_width = PASSIVE_EXTENDED_REGISTER_WIDTH
+    else:
+        expected_schedule = encode_passive_setpoints(
+            exact["gdes_w"], exact["blo_w"], exact["bup_w"])
+        schedule_width = 6
     verified = capture["current_verified_values"]
     steps = []
     remote = _captured_remote_original(capture)
@@ -404,10 +446,16 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
                     f"Remote power block cannot be encoded for restoration: {exc}") from exc
             steps.append((REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH,
                           expected_before_remote, target_remote))
+    if extended:
+        verified_schedule = encode_passive_scheduling(
+            verified["gdes_w"], verified["blo_w"], verified["bup_w"],
+            verified.get("allowed_feed_in_w", exact["allowed_feed_in_w"]),
+            verified.get("allowed_grid_import_w", exact["allowed_grid_import_w"]))
+    else:
+        verified_schedule = encode_passive_setpoints(
+            verified["gdes_w"], verified["blo_w"], verified["bup_w"])
     steps.extend([
-        (0x1187, 6, encode_passive_setpoints(
-            verified["gdes_w"], verified["blo_w"], verified["bup_w"]),
-         expected_schedule),
+        (0x1187, schedule_width, verified_schedule, expected_schedule),
         (0x1110, 1, [verified["energy_storage_mode"]],
          [exact["energy_storage_mode"]]),
     ])
@@ -554,7 +602,8 @@ def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
                 raise RecoveryRefused(f"0x{address:04X} final readback differs")
             if address == 0x1110:
                 schedule_after_mode = client.readback(
-                    register_address=0x1187, register_width=6)
+                    register_address=0x1187,
+                    register_width=len(expected_schedule))
                 if schedule_after_mode["raw_words"] != expected_schedule:
                     raise RecoveryRefused("Schedule changed after Self-use transition")
             _journal(journal_events, {"event": "step_readback_verified",

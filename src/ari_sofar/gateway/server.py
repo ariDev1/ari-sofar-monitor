@@ -607,7 +607,13 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                 "FC16 six-word passive schedule is outside the exact authorized "
                 f"bounds/order for 0x{rule.register_address:04X}"
                 if rule.kind == "passive_schedule" else
-                (f"FC16 value is outside the exact "
+                ("FC16 ten-word extended passive schedule is outside the exact "
+                 f"authorized bounds/order for 0x{rule.register_address:04X}"
+                 if rule.kind == "passive_schedule_extended" else
+                 "FC16 five-word remote power block is outside the exact "
+                 f"authorized flags/field bounds for 0x{rule.register_address:04X}"
+                 if rule.kind == "remote_power_block" else
+                 f"FC16 value is outside the exact "
                  f"{set(rule.allowed_values)} allowlist for "
                  f"0x{rule.register_address:04X}"))
             return failure_response(

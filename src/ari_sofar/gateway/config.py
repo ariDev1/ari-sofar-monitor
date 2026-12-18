@@ -124,6 +124,8 @@ class GatewayCommandRule:
     def kind(self) -> str:
         if self.register_address == 0x1187 and self.width == 6:
             return "passive_schedule"
+        if self.register_address == 0x1187 and self.width == 10:
+            return "passive_schedule_extended"
         if self.register_address == 0x1105 and self.width == 5:
             return "remote_power_block"
         return "single_u16"
@@ -159,11 +161,13 @@ class GatewayCommandRule:
         if any(isinstance(word, bool) or not isinstance(word, int) or
                not 0 <= word <= 0xFFFF for word in words):
             return False
-        if self.kind == "passive_schedule":
-            values = words_as_signed_i32_fields(words)
+        if self.kind in ("passive_schedule", "passive_schedule_extended"):
+            values = (words_as_signed_i32_extended_fields(words)
+                      if self.kind == "passive_schedule_extended"
+                      else words_as_signed_i32_fields(words))
             bounds = self.schedule_bounds_dict
             try:
-                for field in ("gdes_w", "blo_w", "bup_w"):
+                for field in values:
                     low, high = bounds[field]
                     if not low <= values[field] <= high:
                         return False
@@ -191,12 +195,13 @@ class GatewayCommandRule:
             "allowed_values": list(self.allowed_values),
             "kind": self.kind,
         }
-        if self.kind == "passive_schedule":
+        if self.kind in ("passive_schedule", "passive_schedule_extended"):
             for field, (low, high) in self.schedule_bounds_dict.items():
                 base = field[:-2] if field.endswith("_w") else field
                 data[f"{base}_min_w"] = low
                 data[f"{base}_max_w"] = high
             data["require_blo_le_bup"] = True
+            data["block_width"] = self.width
         elif self.kind == "remote_power_block":
             data["field_bounds"] = {
                 field: list(bounds) for field, bounds in self.remote_bounds_dict.items()}
@@ -215,6 +220,19 @@ def words_as_signed_i32_fields(words) -> dict[str, int]:
         "gdes_w": _signed_i32(words[0], words[1]),
         "blo_w": _signed_i32(words[2], words[3]),
         "bup_w": _signed_i32(words[4], words[5]),
+    }
+
+
+def words_as_signed_i32_extended_fields(words) -> dict[str, int]:
+    if len(words) != 10:
+        raise GatewayConfigurationError(
+            "ten-word extended schedule requires ten registers")
+    return {
+        "gdes_w": _signed_i32(words[0], words[1]),
+        "blo_w": _signed_i32(words[2], words[3]),
+        "bup_w": _signed_i32(words[4], words[5]),
+        "allowed_feed_in_w": _signed_i32(words[6], words[7]),
+        "allowed_grid_import_w": _signed_i32(words[8], words[9]),
     }
 
 
@@ -404,10 +422,15 @@ REVIEWED_COMMAND_RULES = {
     (0x1110, 1, 16): (0, 3),
 }
 PASSIVE_SCHEDULE_KEY = (0x1187, 6, 16)
+PASSIVE_SCHEDULE_EXTENDED_KEY = (0x1187, 10, 16)
 MAX_PASSIVE_SCHEDULE_ABS_W = 500
 SCHEDULE_BOUND_FIELDS = (
     "gdes_min_w", "gdes_max_w", "blo_min_w", "blo_max_w",
     "bup_min_w", "bup_max_w")
+EXTENDED_SCHEDULE_BOUND_FIELDS = (
+    *SCHEDULE_BOUND_FIELDS,
+    "allowed_feed_in_min_w", "allowed_feed_in_max_w",
+    "allowed_grid_import_min_w", "allowed_grid_import_max_w")
 REMOTE_POWER_BLOCK_KEY = (0x1105, 5, 16)
 REMOTE_POWER_FIELDS = (
     "power_control_flags",
@@ -437,9 +460,12 @@ def _validate_command_rule(raw_rule, *, prefix: str) -> GatewayCommandRule:
     if isinstance(function_code, bool) or function_code != 16:
         raise GatewayConfigurationError(f"{prefix}.function_code is restricted to FC16 only")
     key = (address, width, function_code)
-    if key == PASSIVE_SCHEDULE_KEY:
+    if key in (PASSIVE_SCHEDULE_KEY, PASSIVE_SCHEDULE_EXTENDED_KEY):
+        extended_rule = key == PASSIVE_SCHEDULE_EXTENDED_KEY
         allowed = {"register_address", "width", "function_code",
-                   "require_blo_le_bup", *SCHEDULE_BOUND_FIELDS}
+                   "require_blo_le_bup",
+                   *(EXTENDED_SCHEDULE_BOUND_FIELDS if extended_rule
+                     else SCHEDULE_BOUND_FIELDS)}
         unknown = sorted(set(raw_rule) - allowed)
         if unknown:
             raise GatewayConfigurationError(
@@ -447,8 +473,10 @@ def _validate_command_rule(raw_rule, *, prefix: str) -> GatewayCommandRule:
         if raw_rule.get("require_blo_le_bup", True) is not True:
             raise GatewayConfigurationError(
                 f"{prefix}.require_blo_le_bup must be true")
+        fields = (("gdes", "blo", "bup", "allowed_feed_in", "allowed_grid_import")
+                  if extended_rule else ("gdes", "blo", "bup"))
         bounds = []
-        for field in ("gdes", "blo", "bup"):
+        for field in fields:
             low = raw_rule.get(f"{field}_min_w")
             high = raw_rule.get(f"{field}_max_w")
             if (isinstance(low, bool) or not isinstance(low, int) or
@@ -575,9 +603,10 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
         rules = tuple(
             _validate_command_rule(item, prefix=f"command.rules[{index}]")
             for index, item in enumerate(rules_raw))
-        addresses = [rule.register_address for rule in rules]
+        addresses = [rule.range_key for rule in rules]
         if len(set(addresses)) != len(addresses):
-            raise GatewayConfigurationError("command.rules contains duplicate register_address")
+            raise GatewayConfigurationError(
+                "command.rules contains duplicate register_address/width")
     else:
         if not all(field in raw for field in legacy_fields):
             raise GatewayConfigurationError(

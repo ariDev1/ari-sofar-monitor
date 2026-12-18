@@ -1197,3 +1197,111 @@ def test_simplified_authorization_minute_session_expiry_warning_and_no_write_bef
                 browser.close()
     finally:
         service["stop"]()
+
+
+def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    service["fake_client"].registers[0x1187] = [0] * 10
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.locator("#control-authorize-open").click()
+                page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+                page.locator("#control-auth-extended").select_option("true")
+                page.locator("#control-authorize-ack").check()
+                page.locator("#control-authorize-start").click()
+                page.wait_for_function("""() => document.getElementById(
+                    'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                    timeout=20000)
+                # Power factor mode selected explicitly and applied.
+                page.locator("#control-remote-mode").select_option("power_factor")
+                page.wait_for_function("""() => /Verified PF target/.test(
+                    document.getElementById('control-remote-verified')?.textContent || '')""",
+                    timeout=5000)
+                page.locator("#control-remote-value").fill("0.95")
+                page.locator("#control-remote-value").dispatch_event("input")
+                page.locator("#control-remote-apply").click()
+                page.wait_for_function("""() => /Power factor 0.95 p.u. applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                assert service["fake_client"].writes[-1] == (
+                    0x1105, [6, 1000, 1000, 0, 95])
+                assert "PF 0.95 p.u." in page.locator(
+                    "#control-remote-verified").inner_text()
+
+                # Active output limit preserves reactive/PF mode flags.
+                _refresh_control_evidence_timestamps(service["production"],
+                                                     service["home"].id)
+                page.locator("#control-remote-mode").select_option("export_limit")
+                page.locator("#control-remote-value").fill("50")
+                page.locator("#control-remote-value").dispatch_event("input")
+                page.locator("#control-remote-apply").click()
+                page.wait_for_function("""() => /Active output limit 50 % applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                assert service["fake_client"].writes[-1] == (
+                    0x1105, [7, 500, 1000, 0, 95])
+
+                # Active input limit.
+                _refresh_control_evidence_timestamps(service["production"],
+                                                     service["home"].id)
+                page.locator("#control-remote-mode").select_option("import_limit")
+                page.locator("#control-remote-value").fill("75")
+                page.locator("#control-remote-value").dispatch_event("input")
+                page.locator("#control-remote-apply").click()
+                page.wait_for_function("""() => /Active import limit 75 % applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                assert service["fake_client"].writes[-1] == (
+                    0x1105, [7, 500, 750, 0, 95])
+
+                # Switch to Passive and use the separately authorized ten-word block.
+                _refresh_control_evidence_timestamps(service["production"],
+                                                     service["home"].id)
+                page.locator("#control-mode-select").select_option("3")
+                page.locator("#control-mode-apply").click()
+                page.wait_for_function("""() => /Mode 3 .*applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                page.locator("#control-extended-schedule").wait_for(
+                    state="visible", timeout=5000)
+                assert "not physically commissioned" in page.locator(
+                    "#control-extended-schedule-note").inner_text().lower()
+                page.locator("#control-gdes-number").fill("0")
+                page.locator("#control-blo-number").fill("100")
+                page.locator("#control-bup-number").fill("100")
+                page.locator("#control-allowed-feed-in-number").fill("-100")
+                page.locator("#control-allowed-grid-import-number").fill("200")
+                page.locator("#control-extended-apply").click()
+                page.wait_for_function("""() => /Extended schedule .*applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert service["fake_client"].writes[-1] == (
+                    0x1187,
+                    [0, 0, 0, 100, 0, 100, 0xFFFF, 0xFF9C, 0, 200])
+                assert "latest 10-word readback" in page.locator(
+                    "#control-extended-readback").inner_text().lower()
+
+                page.locator("#control-restore-finish").click()
+                page.wait_for_function("""() => /restored and verified/.test(
+                    document.getElementById('control-message')?.textContent || '') &&
+                    /session finished/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert service["fake_client"].writes[-1] == (0x1110, [0])
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()

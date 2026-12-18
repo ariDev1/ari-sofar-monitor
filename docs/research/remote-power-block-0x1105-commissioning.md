@@ -100,14 +100,18 @@ forbids control.
 ## 3. Implemented viewer and gateway surfaces
 
 * The existing dedicated **Inverter Control** workspace (no new workspace or
-  command framework) exposes compact controls in its existing Advanced section
-  for Reactive Q target, Power factor target and Active input limit. One
-  **Apply AC regulation** derives the flags for that target (2 / 6 / 1), reads
-  the verified current five-word block from session state, preserves the other
-  setpoints and submits one reviewed five-word proposal. It uses the existing
-  propose → review → apply → readback → restore flow and the existing
-  authorization dialog; AC Power Regulation evidence remains read-only for
-  `0x110A/0x110B` and other registers.
+  command framework) exposes one compact regulation-function selector with
+  Reactive Q target, Power factor target, Active output limit and Active input
+  limit controls. One **Apply AC regulation** derives the target enable flags
+  (Q bit1; PF bit1+bit2; active limits bit0) while preserving unrelated
+  enable bits, reads the verified current five-word block from session state,
+  preserves the other setpoints and submits one reviewed five-word proposal.
+  It uses the existing propose → review → apply → readback → restore flow and
+  the existing authorization dialog; AC Power Regulation evidence remains
+  read-only for `0x110A/0x110B` and other registers. PF/output/input are
+  implemented and ready for supervised commissioning, not physically
+  commissioned; see
+  [ac-regulation-ui-and-extended-passive-controls](ac-regulation-ui-and-extended-passive-controls.md).
 * Gateway command configuration accepts an exact reviewed
   `remote_power_block` rule (`register_address = 0x1105`, `width = 5`,
   `function_code = 16`, `field_bounds` for all five exact fields, bounds inside

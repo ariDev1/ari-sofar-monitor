@@ -30,10 +30,12 @@ I32 fields in W). Reasons:
   order or acceptance is confirmed. Writing four extra ambiguous registers is
   unnecessary for the Gdes/Blo/Bup objective.
 * Existing physical FC03 acquisition already reads the complete `0x1187/10`
-  block; those extended values remain captured and preserved read-only and are
-  never written by this command. Gateway/viewer review accepts only the exact
-  six-word FC16 rule; the ten-word candidate remains a non-executable review
-  reference.
+  block; this six-word command preserves them unchanged. A separate explicit
+  `passive_schedule_extended` scope now implements the ten-word `0x1187/10`
+  path without changing this default six-word command; its 0x118D/0x118F
+  sign/scope conflict remains unresolved and it is not physically commissioned.
+  See
+  [ac-regulation-ui-and-extended-passive-controls](ac-regulation-ui-and-extended-passive-controls.md).
 
 ### Watchdog / fallback semantics
 

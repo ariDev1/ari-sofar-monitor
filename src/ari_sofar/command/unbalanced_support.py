@@ -32,7 +32,10 @@ import uuid
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
 from ari_sofar.control.registers import parse_mask_evidence
 from ari_sofar.ems.models import finite_number, iso_now, parse_timestamp
-from ari_sofar.ems.simulator import decode_passive_setpoints, encode_passive_setpoints
+from ari_sofar.ems.simulator import (
+    decode_passive_scheduling, decode_passive_setpoints,
+    encode_passive_scheduling, encode_passive_setpoints,
+)
 from ari_sofar.gateway.protocol import (
     PROTOCOL_VERSION, READBACK_ENDPOINT, WRITE_ENDPOINT,
 )
@@ -97,6 +100,11 @@ PASSIVE_SCHEDULE_REGISTER_ADDRESS = 0x1187
 PASSIVE_SCHEDULE_REGISTER_WIDTH = 6
 PASSIVE_SCHEDULE_FIELDS = ("gdes_w", "blo_w", "bup_w")
 PASSIVE_SCHEDULE_MAX_ABS_W = 500
+PASSIVE_EXTENDED_REGISTER_ADDRESS = 0x1187
+PASSIVE_EXTENDED_REGISTER_WIDTH = 10
+PASSIVE_EXTENDED_FIELDS = (
+    "gdes_w", "blo_w", "bup_w", "allowed_feed_in_w", "allowed_grid_import_w")
+PASSIVE_EXTENDED_MAX_ABS_W = 500
 REMOTE_POWER_BLOCK_ADDRESS = 0x1105
 REMOTE_POWER_BLOCK_WIDTH = 5
 REMOTE_POWER_FIELDS = (
@@ -147,6 +155,14 @@ SUPPORTED_COMMAND_POLICIES = {
         "hex": "0x1105",
     },
 }
+PASSIVE_EXTENDED_POLICY = {
+    "kind": "passive_schedule_extended",
+    "parameter": "passive_schedule_extended",
+    "width": PASSIVE_EXTENDED_REGISTER_WIDTH,
+    "allowed_values": None,
+    "fields": PASSIVE_EXTENDED_FIELDS,
+    "hex": "0x1187",
+}
 COMMAND_EXECUTION_CLASSIFICATION = "physical_inverter_commissioning"
 # Bounded restoration allowance added to the selected experimental session
 # duration when deriving authorization validity.  The restoration-only grant
@@ -187,12 +203,18 @@ class PhysicalCommandTransportError(RuntimeError):
         self.write_acknowledged = write_acknowledged
 
 
-def command_policy_for(register_address: int, allowed_values=None):
+def command_policy_for(register_address: int, allowed_values=None,
+                       register_width: int | None = None):
     """Return the exact reviewed command policy or raise PhysicalCommandError."""
-    policy = SUPPORTED_COMMAND_POLICIES.get(register_address)
+    if register_address == PASSIVE_EXTENDED_REGISTER_ADDRESS and \
+            register_width == PASSIVE_EXTENDED_REGISTER_WIDTH:
+        policy = PASSIVE_EXTENDED_POLICY
+    else:
+        policy = SUPPORTED_COMMAND_POLICIES.get(register_address)
     if policy is None:
         raise PhysicalCommandError(
-            "Physical command register must be exact 0x1038, 0x1110, 0x1187 or 0x1105")
+            "Physical command register must be exact 0x1038, 0x1110, 0x1187 "
+            "(6 or 10 words) or 0x1105")
     expected = policy.get("allowed_values")
     if expected is not None:
         if allowed_values is None or tuple(sorted(allowed_values)) != tuple(sorted(expected)):
@@ -290,7 +312,17 @@ class PhysicalCommandScope:
     remote_allowed_blocks: tuple[tuple[tuple[str, int], ...], ...] = ()
 
     @property
+    def schedule_fields(self) -> tuple[str, ...]:
+        if self.kind == "passive_schedule_extended":
+            return PASSIVE_EXTENDED_FIELDS
+        if self.kind == "passive_schedule":
+            return PASSIVE_SCHEDULE_FIELDS
+        return ()
+
+    @property
     def parameter(self) -> str:
+        if self.kind == "passive_schedule_extended":
+            return PASSIVE_EXTENDED_POLICY["parameter"]
         return SUPPORTED_COMMAND_POLICIES[self.register_address]["parameter"]
 
     @property
@@ -309,13 +341,18 @@ class PhysicalCommandScope:
             "function_code": self.function_code,
             "allowed_values": list(self.allowed_values),
         }
-        if self.kind == "passive_schedule":
+        if self.kind in ("passive_schedule", "passive_schedule_extended"):
             for field, (low, high) in self.bounds_dict.items():
                 base = field[:-2] if field.endswith("_w") else field
                 data[f"{base}_min_w"] = low
                 data[f"{base}_max_w"] = high
             data["require_blo_le_bup"] = True
-            data["block_width"] = 6
+            data["block_width"] = self.register_width
+            if self.kind == "passive_schedule_extended":
+                data["fields"] = list(PASSIVE_EXTENDED_FIELDS)
+                data["extended_sign_semantics"] = (
+                    "V1.41/V1.43 labels (+ import / - export) conflict with "
+                    "2021/community upper/lower-bound usage; raw values preserved")
         elif self.kind == "remote_power_block":
             data["fields"] = list(REMOTE_POWER_FIELDS)
             data["field_bounds"] = {
@@ -328,11 +365,11 @@ class PhysicalCommandScope:
         return data
 
     def validate_schedule_values(self, values: Mapping[str, Any]):
-        if self.kind != "passive_schedule":
+        if self.kind not in ("passive_schedule", "passive_schedule_extended"):
             return False, "not_a_passive_schedule_scope"
         if not isinstance(values, Mapping):
             return False, "schedule_values_must_be_mapping"
-        for field in PASSIVE_SCHEDULE_FIELDS:
+        for field in self.schedule_fields:
             value = values.get(field)
             if isinstance(value, bool) or not isinstance(value, int):
                 return False, f"{field}_must_be_integer"
@@ -351,6 +388,13 @@ class PhysicalCommandScope:
         if self.kind == "passive_schedule":
             try:
                 decoded = decode_passive_setpoints(list(words))
+            except ValueError:
+                return False
+            ok, _reason = self.validate_schedule_values(decoded)
+            return ok
+        if self.kind == "passive_schedule_extended":
+            try:
+                decoded = decode_passive_scheduling(list(words))
             except ValueError:
                 return False
             ok, _reason = self.validate_schedule_values(decoded)
@@ -466,6 +510,52 @@ def parse_physical_command_scope(raw: Any) -> PhysicalCommandScope:
             kind="passive_schedule",
             register_address=PASSIVE_SCHEDULE_REGISTER_ADDRESS,
             register_width=PASSIVE_SCHEDULE_REGISTER_WIDTH,
+            function_code=COMMAND_FUNCTION_CODE,
+            schedule_bounds=tuple(bounds))
+    if kind == "passive_schedule_extended":
+        bound_fields = tuple(
+            f"{field[:-2]}_{side}_w"
+            for field in PASSIVE_EXTENDED_FIELDS
+            for side in ("min", "max"))
+        allowed = {"kind", "register_address", "width", "function_code",
+                   "require_blo_le_bup", *bound_fields}
+        unknown = sorted(set(raw) - allowed)
+        if unknown:
+            raise PhysicalCommandError(
+                "Physical passive_schedule_extended scope has unsupported field(s): "
+                + ", ".join(unknown))
+        if register_address != PASSIVE_EXTENDED_REGISTER_ADDRESS or \
+                isinstance(register_address, bool):
+            raise PhysicalCommandError(
+                "Physical passive_schedule_extended scope requires register 0x1187")
+        if isinstance(width, bool) or width != PASSIVE_EXTENDED_REGISTER_WIDTH:
+            raise PhysicalCommandError(
+                "Physical passive_schedule_extended scope requires exact ten-word width 10")
+        if raw.get("require_blo_le_bup", True) is not True:
+            raise PhysicalCommandError(
+                "Physical passive_schedule_extended scope requires require_blo_le_bup=true")
+        bounds = []
+        for field in PASSIVE_EXTENDED_FIELDS:
+            base = field[:-2] if field.endswith("_w") else field
+            low = raw.get(f"{base}_min_w")
+            high = raw.get(f"{base}_max_w")
+            if (isinstance(low, bool) or not isinstance(low, int) or
+                    isinstance(high, bool) or not isinstance(high, int)):
+                raise PhysicalCommandError(
+                    f"Physical passive_schedule_extended scope requires integer {base} bounds")
+            if low > high:
+                raise PhysicalCommandError(
+                    f"Physical passive_schedule_extended scope has {base}_min_w > max_w")
+            if abs(low) > PASSIVE_EXTENDED_MAX_ABS_W or \
+                    abs(high) > PASSIVE_EXTENDED_MAX_ABS_W:
+                raise PhysicalCommandError(
+                    f"Physical passive_schedule_extended {base} bounds must stay within "
+                    f"±{PASSIVE_EXTENDED_MAX_ABS_W} W")
+            bounds.append((field, (low, high)))
+        return PhysicalCommandScope(
+            kind="passive_schedule_extended",
+            register_address=PASSIVE_EXTENDED_REGISTER_ADDRESS,
+            register_width=PASSIVE_EXTENDED_REGISTER_WIDTH,
             function_code=COMMAND_FUNCTION_CODE,
             schedule_bounds=tuple(bounds))
     if kind == "remote_power_block":
@@ -611,7 +701,9 @@ class PhysicalCommandAuthorization:
     def to_public_dict(self) -> dict[str, Any]:
         scopes = self.command_scopes
         primary = scopes[0]
-        policy = SUPPORTED_COMMAND_POLICIES[primary.register_address]
+        policy = (PASSIVE_EXTENDED_POLICY
+                  if primary.kind == "passive_schedule_extended"
+                  else SUPPORTED_COMMAND_POLICIES[primary.register_address])
         return {
             "authorization_id": self.authorization_id,
             "operator": self.operator,
@@ -775,15 +867,26 @@ def load_physical_command_authorization(
     if purpose == "restore_only":
         original = data.get("recovery_original")
         base_original_keys = {"energy_storage_mode", *PASSIVE_SCHEDULE_FIELDS}
+        extended_original_keys = {"energy_storage_mode", *PASSIVE_EXTENDED_FIELDS}
         remote_original_keys = set(REMOTE_POWER_FIELDS)
+        allowed_original_key_sets = (
+            base_original_keys,
+            base_original_keys | remote_original_keys,
+            extended_original_keys,
+            extended_original_keys | remote_original_keys,
+        )
         if not isinstance(original, Mapping) or \
-                set(original) not in (base_original_keys,
-                                      base_original_keys | remote_original_keys) or \
+                set(original) not in allowed_original_key_sets or \
                 any(isinstance(v, bool) or not isinstance(v, int)
                     for v in original.values()) or \
                 original["energy_storage_mode"] not in OPERATING_MODE_ALLOWED_VALUES:
             raise PhysicalCommandError("Restoration authorization requires exact original mode and schedule")
-        has_remote_original = set(original) == base_original_keys | remote_original_keys
+        has_remote_original = set(original) in (
+            base_original_keys | remote_original_keys,
+            extended_original_keys | remote_original_keys)
+        has_extended_original = set(original) in (
+            extended_original_keys,
+            extended_original_keys | remote_original_keys)
         if has_remote_original:
             remote_original = {field: original[field]
                                for field in REMOTE_POWER_FIELDS}
@@ -791,6 +894,9 @@ def load_physical_command_authorization(
             if not ok:
                 raise PhysicalCommandError(
                     "Restoration authorization remote original is invalid: " + str(reason))
+        if has_extended_original and original["blo_w"] > original["bup_w"]:
+            raise PhysicalCommandError(
+                "Restoration authorization original Blo must be <= Bup")
         session_id = data.get("recovery_session_id")
         digest = data.get("recovery_snapshot_sha256")
         if (not isinstance(session_id, str) or not session_id or
@@ -807,8 +913,20 @@ def load_physical_command_authorization(
                 + (" plus exact remote power block" if has_remote_original else ""))
         schedule_scope = next(scope for scope in scopes
                               if scope.register_address == PASSIVE_SCHEDULE_REGISTER_ADDRESS)
+        if has_extended_original:
+            if schedule_scope.kind != "passive_schedule_extended" or \
+                    schedule_scope.register_width != PASSIVE_EXTENDED_REGISTER_WIDTH:
+                raise PhysicalCommandError(
+                    "Restoration extended schedule scope must be exact ten-word 0x1187/10")
+            schedule_fields = PASSIVE_EXTENDED_FIELDS
+        else:
+            if schedule_scope.kind != "passive_schedule" or \
+                    schedule_scope.register_width != PASSIVE_SCHEDULE_REGISTER_WIDTH:
+                raise PhysicalCommandError(
+                    "Restoration schedule scope must be exact six-word 0x1187/6")
+            schedule_fields = PASSIVE_SCHEDULE_FIELDS
         if any(schedule_scope.bounds_dict[field] != (original[field], original[field])
-               for field in PASSIVE_SCHEDULE_FIELDS):
+               for field in schedule_fields):
             raise PhysicalCommandError("Restoration schedule scope must match exact captured original")
         mode_scope = next(scope for scope in scopes
                           if scope.register_address == OPERATING_MODE_REGISTER_ADDRESS)
@@ -833,7 +951,7 @@ def load_physical_command_authorization(
         raise PhysicalCommandError("Experiment authorization must not carry restoration binding")
     register_address = scopes[0].register_address
     expected_values = list(scopes[0].allowed_values)
-    if scopes[0].kind == "passive_schedule":
+    if scopes[0].kind in ("passive_schedule", "passive_schedule_extended"):
         expected_values = []
     for key in ("operator_on_site", "independent_shutdown_ready",
                 "explicit_write_authorization"):
@@ -917,9 +1035,14 @@ class PhysicalCommandClient:
             if schedule_bounds is None:
                 raise PhysicalCommandError(
                     "Physical passive schedule client requires explicit schedule_bounds")
-            raw = {"kind": "passive_schedule", "register_address": register_address,
+            extended = register_width == PASSIVE_EXTENDED_REGISTER_WIDTH
+            fields = (PASSIVE_EXTENDED_FIELDS if extended
+                      else PASSIVE_SCHEDULE_FIELDS)
+            raw = {"kind": ("passive_schedule_extended" if extended
+                            else "passive_schedule"),
+                   "register_address": register_address,
                    "width": register_width, "function_code": COMMAND_FUNCTION_CODE}
-            for field in PASSIVE_SCHEDULE_FIELDS:
+            for field in fields:
                 low, high = schedule_bounds[field]
                 base = field[:-2] if field.endswith("_w") else field
                 raw[f"{base}_min_w"] = low
@@ -927,7 +1050,8 @@ class PhysicalCommandClient:
             scope = parse_physical_command_scope(raw)
             scopes = (scope,)
         else:
-            policy = command_policy_for(register_address, allowed_values)
+            policy = command_policy_for(register_address, allowed_values,
+                                        register_width)
             if register_width != policy["width"]:
                 raise PhysicalCommandError(
                     f"Physical command width for 0x{register_address:04X} must be exact "
@@ -1058,7 +1182,8 @@ class PhysicalCommandClient:
                           if scope.register_width == register_width]
         if scalar_only:
             candidates = [scope for scope in candidates
-                          if scope.kind != "passive_schedule"]
+                          if scope.kind not in ("passive_schedule",
+                                                "passive_schedule_extended")]
         if len(candidates) != 1:
             raise PhysicalCommandError(
                 "Physical command client scope is missing or ambiguous")
@@ -1812,11 +1937,13 @@ def evaluate_operating_mode_preflight(
     }
 
 
-def _schedule_values_from_block(block: Mapping[str, Any]) -> dict[str, int]:
+def _schedule_values_from_block(
+        block: Mapping[str, Any],
+        fields: tuple[str, ...] = PASSIVE_SCHEDULE_FIELDS) -> dict[str, int]:
     if not isinstance(block, Mapping):
         raise PhysicalCommandError("Passive schedule block values must be a mapping")
     values = {}
-    for field in PASSIVE_SCHEDULE_FIELDS:
+    for field in fields:
         value = block.get(field)
         if isinstance(value, bool) or not isinstance(value, int):
             raise PhysicalCommandError(f"Passive schedule {field} must be an integer")
@@ -1889,6 +2016,7 @@ def evaluate_passive_schedule_preflight(
     current_mode: int | None = None,
     original_value: Mapping[str, Any] | None = None,
     now: datetime | None = None,
+    extended: bool = False,
 ) -> dict[str, Any]:
     """Command-specific preflight for exact six-word FC16 0x1187/6 Gdes/Blo/Bup.
 
@@ -1902,6 +2030,16 @@ def evaluate_passive_schedule_preflight(
     """
     blockers: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+    schedule_fields = PASSIVE_EXTENDED_FIELDS if extended else PASSIVE_SCHEDULE_FIELDS
+    schedule_width = (PASSIVE_EXTENDED_REGISTER_WIDTH if extended
+                      else PASSIVE_SCHEDULE_REGISTER_WIDTH)
+    schedule_kind = ("passive_schedule_extended" if extended
+                     else "passive_schedule")
+    scope_label = f"0x1187/{schedule_width}"
+    decode_block = (decode_passive_scheduling if extended
+                    else decode_passive_setpoints)
+    encode_block = (encode_passive_scheduling if extended
+                    else encode_passive_setpoints)
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
@@ -1913,17 +2051,17 @@ def evaluate_passive_schedule_preflight(
         warnings.append({"code": code, "detail": detail, **extra})
 
     try:
-        current_schedule = _schedule_values_from_block(current_value)
+        current_schedule = _schedule_values_from_block(current_value, schedule_fields)
     except PhysicalCommandError as exc:
         current_schedule = None
         block("passive_schedule_current_unavailable", str(exc))
     try:
-        proposed_schedule = _schedule_values_from_block(proposed_value)
+        proposed_schedule = _schedule_values_from_block(proposed_value, schedule_fields)
     except PhysicalCommandError as exc:
         proposed_schedule = None
         block("passive_schedule_proposed_invalid", str(exc))
     try:
-        original_schedule = (_schedule_values_from_block(original_value)
+        original_schedule = (_schedule_values_from_block(original_value, schedule_fields)
                              if original_value is not None else None)
     except PhysicalCommandError as exc:
         original_schedule = None
@@ -1940,13 +2078,14 @@ def evaluate_passive_schedule_preflight(
             block("physical_authorization_identity_mismatch",
                   "Physical authorization identity does not match exact ARI")
         scope = authorization.scope_for(PASSIVE_SCHEDULE_REGISTER_ADDRESS,
-                                        PASSIVE_SCHEDULE_REGISTER_WIDTH)
+                                        schedule_width)
         if authorization.gateway_channel != PHYSICAL_CHANNEL or \
                 authorization.function_code != COMMAND_FUNCTION_CODE or \
-                scope is None or scope.kind != "passive_schedule":
+                scope is None or scope.kind != schedule_kind:
             block("physical_authorization_scope_mismatch",
-                  "Physical authorization does not include exact 0x1187/6 FC16 "
-                  "six-word passive schedule scope")
+                  f"Physical authorization does not include exact {scope_label} FC16 "
+                  f"{('ten-word extended' if extended else 'six-word')} "
+                  "passive schedule scope")
             scope = None
         if proposed_schedule is not None and scope is not None:
             ok, reason = scope.validate_schedule_values(proposed_schedule)
@@ -1979,7 +2118,7 @@ def evaluate_passive_schedule_preflight(
         block("physical_target_identity_mismatch",
               "Physical command is restricted to inverter_home / V120005 / 01.36")
 
-    allowed_changes = set(PASSIVE_SCHEDULE_FIELDS)
+    allowed_changes = set(schedule_fields)
     unexpected = sorted(key for key in changes if key not in allowed_changes)
     if unexpected:
         block("only_passive_schedule_change_permitted",
@@ -1987,7 +2126,7 @@ def evaluate_passive_schedule_preflight(
               ", ".join(unexpected), changed_parameters=unexpected)
     if not any(key in changes for key in allowed_changes):
         block("no_passive_schedule_change",
-              "No proposed Gdes/Blo/Bup change is present")
+              "No proposed passive scheduling field change is present")
     if current_schedule is not None and proposed_schedule is not None and \
             current_schedule == proposed_schedule:
         block("passive_schedule_no_transition",
@@ -1995,19 +2134,25 @@ def evaluate_passive_schedule_preflight(
 
     capability = evidence.get("capability_evidence") or {}
     remote3 = parse_mask_evidence(capability.get("remote3_mask"))
-    if not _mask_supports_address(remote3, 0x1180, 0x1187, 6):
+    if not _mask_supports_address(remote3, 0x1180, 0x1187, schedule_width):
         block("remote3_mask_missing_or_unsupported",
-              "remote3_mask is missing/invalid or does not declare 0x1187/6 supported")
-    if not _mask_supports_address(remote3, 0x1180, 0x118D, 4):
+              f"remote3_mask is missing/invalid or does not declare {scope_label} supported")
+    if not extended and not _mask_supports_address(remote3, 0x1180, 0x118D, 4):
         block("remote3_extended_mask_missing_or_unsupported",
               "remote3_mask does not declare read-only preserved 0x118D/4 supported")
 
     config = evidence.get("configuration_readback") or {}
     persisted = {}
     persisted_observed = {}
-    for field, key in (("gdes_w", "passive_manual_gdes"),
-                       ("blo_w", "passive_battery_min"),
-                       ("bup_w", "passive_battery_max")):
+    persisted_keys = {
+        "gdes_w": "passive_manual_gdes",
+        "blo_w": "passive_battery_min",
+        "bup_w": "passive_battery_max",
+        "allowed_feed_in_w": "passive_allowed_feed_in",
+        "allowed_grid_import_w": "passive_allowed_grid_import",
+    }
+    for field in schedule_fields:
+        key = persisted_keys[field]
         record = config.get(key)
         value = _record_int(record)
         observed_at = record.get("observed_at") if isinstance(record, Mapping) else None
@@ -2027,7 +2172,7 @@ def evaluate_passive_schedule_preflight(
                   f"Persisted {key} readback is not fresh for control",
                   parameter=key, observed_at=observed_at, age_s=age)
     if current_schedule is not None and all(
-            persisted.get(field) is not None for field in PASSIVE_SCHEDULE_FIELDS):
+            persisted.get(field) is not None for field in schedule_fields):
         if persisted != current_schedule:
             if action == "restore" and proposed_schedule is not None and \
                     persisted == proposed_schedule:
@@ -2080,15 +2225,26 @@ def evaluate_passive_schedule_preflight(
          "restoration to Self-use and independent electrical shutdown remain required.",
          timeout_s=timeout_s, timeout_action=timeout_action)
 
-    # Record read-only extended words for preservation evidence (never written).
-    extended = {
+    # Record extended grid-exchange values (written only for the explicit
+    # ten-word extended scope; always preserved read-only for six-word).
+    extended_readback = {
         "allowed_feed_in_w": _record_int(config.get("passive_allowed_feed_in")),
         "allowed_grid_import_w": _record_int(config.get("passive_allowed_grid_import")),
     }
-    warn("ten_word_extension_preserved_read_only",
-         "Reviewed write is six-word 0x1187/6 only (Gdes/Blo/Bup). The ten-word "
-         "V1.41/V1.43 extension 0x118D-0x1190 is not written and remains read-only "
-         "preserved evidence.", extended_original=extended)
+    if extended:
+        warn("extended_fields_sign_semantics_conflict",
+             "V1.41/V1.43 label 0x118D allowed feed-in power and 0x118F allowed "
+             "grid import power as signed I32 W (+ import / - export), while 2021 "
+             "Gdzup/Gdzlo and community usage conflict on direction/upper-lower "
+             "bound roles. Values are written and read back exactly as entered; "
+             "field meanings remain unresolved and require supervised measurement.",
+             extended_values={field: (proposed_schedule or {}).get(field)
+                              for field in PASSIVE_EXTENDED_FIELDS[3:]})
+    else:
+        warn("ten_word_extension_preserved_read_only",
+             "Reviewed write is six-word 0x1187/6 only (Gdes/Blo/Bup). The ten-word "
+             "V1.41/V1.43 extension 0x118D-0x1190 is not written and remains read-only "
+             "preserved evidence.", extended_original=extended_readback)
     warn("grid_target_not_guaranteed_zero_import",
          "Gdes is a desired grid power target, not a guarantee of zero actual grid "
          "import. Monitor measured PCC phases/total and abort/restore on unintended "
@@ -2222,13 +2378,29 @@ def evaluate_passive_schedule_preflight(
         "status": "READY_FOR_EXPLICIT_PHYSICAL_COMMAND" if not blockers else "BLOCKED",
         "ready": not blockers,
         "physical_execution_available": not blockers,
-        "command_scope": "0x1187/6 FC16 Gdes/Blo/Bup six-word passive schedule",
+        "command_scope": (f"{scope_label} FC16 " +
+                          ("Gdes/Blo/Bup/allowed feed-in/allowed grid import "
+                           "ten-word extended passive schedule" if extended else
+                           "Gdes/Blo/Bup six-word passive schedule")),
         "numerical_battery_limits": numerical_limits,
         "block_width_resolution": {
-            "selected_width": 6,
-            "selected_registers": "0x1187-0x118C (Gdes, Blo, Bup high-word-first I32 W)",
-            "ten_word_extension": "0x118D-0x1190 read-only preserved; not written",
+            "selected_width": schedule_width,
+            "selected_registers": (
+                "0x1187-0x1190 (Gdes, Blo, Bup, allowed feed-in, allowed grid "
+                "import high-word-first I32 W)"
+                if extended else
+                "0x1187-0x118C (Gdes, Blo, Bup high-word-first I32 W)"),
+            "ten_word_extension": (
+                "written atomically as part of explicitly authorized ten-word scope"
+                if extended else
+                "0x118D-0x1190 read-only preserved; not written"),
             "basis": (
+                "V1.41/V1.43 section 5.12 documents the ten-word 0x1187/10 block "
+                "and physical FC03 readback of all five fields exists; FC16 "
+                "ten-word write grouping/order and 0x118D/0x118F sign/scope "
+                "remain unverified for V120005/01.36 and require supervised "
+                "commissioning."
+                if extended else
                 "V1.22/2021 manufacturer register definitions and multiple community "
                 "implementations document the six-word 0x1187/6 block; V1.41/V1.43 "
                 "ten-word extension adds ambiguous 0x118D/0x118F sign/scope and "
@@ -2261,12 +2433,21 @@ def evaluate_passive_schedule_preflight(
             "observations": watchdog_observations,
             "supervised_recovery_required": True,
         },
-        "extended_preserved_readback": extended,
-        "note": ("Command-specific preflight for exact six-word FC16 0x1187/6 "
-                 "Gdes/Blo/Bup. Six-word width is selected; ten-word extension "
-                 "0x118D-0x1190 is never written. Watchdog timeout/action must "
-                 "remain stored 0/0; no automatic fallback is assumed. Target "
-                 "Gdes=0 does not guarantee zero actual grid import."),
+        "extended_preserved_readback": extended_readback,
+        "extended_fields_written": bool(extended),
+        "note": (
+            ("Command-specific preflight for exact ten-word FC16 0x1187/10 "
+             "Gdes/Blo/Bup/allowed feed-in/allowed grid import. Ten-word width is "
+             "selected only by an explicit extended scope; 0x118D/0x118F sign/scope "
+             "conflict remains unresolved and is preserved as warning. Watchdog "
+             "timeout/action must remain stored 0/0; no automatic fallback is assumed. "
+             "Target Gdes=0 does not guarantee zero actual grid import."
+             if extended else
+             "Command-specific preflight for exact six-word FC16 0x1187/6 "
+             "Gdes/Blo/Bup. Six-word width is selected; ten-word extension "
+             "0x118D-0x1190 is never written. Watchdog timeout/action must "
+             "remain stored 0/0; no automatic fallback is assumed. Target "
+             "Gdes=0 does not guarantee zero actual grid import.")),
     }
 
 
@@ -2343,6 +2524,109 @@ def build_passive_schedule_plan(device_id: str, firmware: str, *,
             "restore_value": dict(current),
             "expected_readback": {"raw_words": encode_passive_setpoints(
                 current["gdes_w"], current["blo_w"], current["bup_w"]),
+                "decoded": dict(current)},
+            "watchdog_written_by_this_command": False,
+            "software_rollback_not_electrical_shutdown": True,
+            "supervised_recovery_required": True,
+        },
+        "prepared_only": True,
+        "executable": False,
+        "physical_transmission": False,
+        "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+    }
+
+
+def build_passive_schedule_extended_plan(
+        device_id: str, firmware: str, *,
+        proposed_schedule: Mapping[str, Any],
+        current_schedule: Mapping[str, Any]) -> dict[str, Any]:
+    if device_id != PHYSICAL_DEVICE_ID or firmware != PHYSICAL_FIRMWARE:
+        raise PhysicalCommandError("Plan identity is not exact ARI V120005")
+    proposed = _schedule_values_from_block(
+        proposed_schedule, PASSIVE_EXTENDED_FIELDS)
+    current = _schedule_values_from_block(
+        current_schedule, PASSIVE_EXTENDED_FIELDS)
+    words = encode_passive_scheduling(
+        proposed["gdes_w"], proposed["blo_w"], proposed["bup_w"],
+        proposed["allowed_feed_in_w"], proposed["allowed_grid_import_w"])
+    decoded = decode_passive_scheduling(words)
+    if decoded != proposed:
+        raise PhysicalCommandError("Extended passive schedule encoding round-trip failed")
+    return {
+        "command_id": str(uuid.uuid4()),
+        "command_type": "prepare_extended_passive_scheduling_block",
+        "device_id": device_id,
+        "firmware": firmware,
+        "protocol_version": PHYSICAL_PROTOCOL_VERSION,
+        "transport": "remote_rtu",
+        "gateway_channel": PHYSICAL_CHANNEL,
+        "slave_id": PHYSICAL_SLAVE_ID,
+        "function_code": COMMAND_FUNCTION_CODE,
+        "register_address": PASSIVE_EXTENDED_REGISTER_ADDRESS,
+        "register_width": PASSIVE_EXTENDED_REGISTER_WIDTH,
+        "register_hex": "0x1187",
+        "proposed_value": dict(proposed),
+        "raw_encoded_words": words,
+        "encoding": (
+            "five high-word-first signed I32 fields: Gdes (+import/-export), "
+            "Blo (+charge/-discharge), Bup (+charge/-discharge), Allowed "
+            "feed-in power, Allowed grid import power"),
+        "unit": "W",
+        "original_value": dict(current),
+        "expected_readback": {"raw_words": list(words), "decoded": dict(proposed)},
+        "block_width_resolution": {
+            "selected_width": 10,
+            "selected_registers": "0x1187-0x1190",
+            "ten_word_extension": "written atomically under explicit ten-word scope",
+            "basis": (
+                "V1.41/V1.43 section 5.12 ten-word block and physical FC03 "
+                "readback of all five fields; exact V120005/01.36 ten-word FC16 "
+                "acceptance/grouping and 0x118D/0x118F sign/scope require "
+                "supervised commissioning."),
+        },
+        "extended_field_conflict": (
+            "V1.41/V1.43 label 0x118D allowed feed-in power and 0x118F allowed "
+            "grid import power as signed I32 W (+ import / - export); 2021 "
+            "Gdzup/Gdzlo and community upper/lower-bound usage conflict. "
+            "Raw signed values are preserved and written exactly as reviewed."),
+        "expected_electrical_response": (
+            "Passive scheduling target is applied only while Passive Mode is active. "
+            "Gdes targets grid exchange; Blo/Bup bound battery power; 0x118D/0x118F "
+            "are unresolved grid-exchange bounds under supervised measurement. "
+            "Measure PCC phases/total, inverter AC, battery/PV/DC bus and LOAD "
+            "before/after."),
+        "required_authorization": {
+            "scope": "single_experiment_physical_write",
+            "explicit_owner_write_authorization_required": True,
+            "short_lived_owner_only_file": True,
+            "gateway_command_token_separate_from_read_token": True,
+            "operator_on_site": True,
+            "independent_electrical_shutdown_ready": True,
+        },
+        "abort_conditions": [
+            "owner authorization missing/invalid/expired or operator/shutdown confirmations false",
+            "authorization scope does not include exact 0x1187/10 FC16 schedule bounds containing proposed/current values",
+            "pre-write fresh 0x1187/10 readback does not match current verified schedule",
+            "proposed values outside authorized bounds or Blo > Bup",
+            "stored Passive timeout/action not exact 0/0 or schedule readbacks missing/stale",
+            "any other proposed parameter change (apply scheduling and mode as separate reviewed commands)",
+            "active/unmapped fault bit or BMS protection bit or stale required measurement or state != 2",
+            "gateway busy/unavailable/timeout or any write outcome uncertain",
+            "post-write readback mismatch",
+        ],
+        "timeout_policy": {
+            "no_automatic_retry": True,
+            "outcome_unknown_on_timeout": True,
+            "on_timeout": "stop_and_require_explicit_operator_reconciliation",
+        },
+        "restoration_action": {
+            "action": "write_captured_original_extended_schedule_0x1187_10",
+            "restore_value": dict(current),
+            "expected_readback": {
+                "raw_words": encode_passive_scheduling(
+                    current["gdes_w"], current["blo_w"], current["bup_w"],
+                    current["allowed_feed_in_w"],
+                    current["allowed_grid_import_w"]),
                 "decoded": dict(current)},
             "watchdog_written_by_this_command": False,
             "software_rollback_not_electrical_shutdown": True,
@@ -2874,13 +3158,22 @@ def build_remote_power_block_plan(device_id: str, firmware: str, *,
 
 def build_physical_command_plan(device_id: str, firmware: str, *, value: int,
                                 original_value: int,
-                                register_address: int = COMMAND_REGISTER_ADDRESS
+                                register_address: int = COMMAND_REGISTER_ADDRESS,
+                                register_width: int | None = None
                                 ) -> dict[str, Any]:
     """Return the exact reviewed plan for a supported physical command."""
     if register_address == OPERATING_MODE_REGISTER_ADDRESS:
         return build_physical_operating_mode_plan(
             device_id, firmware, value=value, original_value=original_value)
     if register_address == PASSIVE_SCHEDULE_REGISTER_ADDRESS:
+        extended = (
+            register_width == PASSIVE_EXTENDED_REGISTER_WIDTH or
+            (register_width is None and isinstance(value, Mapping) and
+             any(field in value for field in PASSIVE_EXTENDED_FIELDS[3:])))
+        if extended:
+            return build_passive_schedule_extended_plan(
+                device_id, firmware, proposed_schedule=value,
+                current_schedule=original_value)
         return build_passive_schedule_plan(
             device_id, firmware, proposed_schedule=value,
             current_schedule=original_value)
@@ -2962,7 +3255,10 @@ __all__ = [
     "OPERATING_MODE_REGISTER_ADDRESS", "OPERATING_MODE_REGISTER_WIDTH",
     "OPERATING_MODE_ALLOWED_VALUES", "PASSIVE_SCHEDULE_REGISTER_ADDRESS",
     "PASSIVE_SCHEDULE_REGISTER_WIDTH", "PASSIVE_SCHEDULE_FIELDS",
-    "PASSIVE_SCHEDULE_MAX_ABS_W", "REMOTE_POWER_BLOCK_ADDRESS",
+    "PASSIVE_SCHEDULE_MAX_ABS_W", "PASSIVE_EXTENDED_REGISTER_ADDRESS",
+    "PASSIVE_EXTENDED_REGISTER_WIDTH", "PASSIVE_EXTENDED_FIELDS",
+    "PASSIVE_EXTENDED_MAX_ABS_W", "PASSIVE_EXTENDED_POLICY",
+    "REMOTE_POWER_BLOCK_ADDRESS",
     "REMOTE_POWER_BLOCK_WIDTH", "REMOTE_POWER_FIELDS",
     "REMOTE_POWER_MAX_BOUNDS", "SUPPORTED_COMMAND_POLICIES",
     "MAX_AUTHORIZATION_VALIDITY_S", "MAX_SESSION_COMMANDS",
@@ -2985,5 +3281,6 @@ __all__ = [
     "validate_remote_power_values", "encode_remote_power_block",
     "decode_remote_power_block", "remote_power_values_from_config",
     "build_physical_operating_mode_plan", "build_passive_schedule_plan",
+    "build_passive_schedule_extended_plan",
     "build_remote_power_block_plan", "build_physical_command_plan",
 ]
