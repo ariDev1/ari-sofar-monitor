@@ -49,6 +49,11 @@ and cleanup history remain available from Git tags/history (e.g. `v0.9.2`,
 ## Test entry points
 
 ```bash
+scripts/test.sh fast                                  # fast control/config smoke subset (~6 s)
+scripts/test.sh control                               # control/auth/physical synthetic suite (~1 min)
+scripts/test.sh targeted tests/test_interactive_control.py
+scripts/test.sh unit                                  # non-browser regression
+scripts/test.sh full                                  # full regression + browser (xdist when installed)
 .venv/bin/python -m pytest -q                         # full regression + browser tests
 .venv/bin/python -m pytest -q tests/test_ems_research.py tests/test_regulation_probe.py
 .venv/bin/python -m pytest -q tests/test_ems_core.py tests/test_ems_runtime.py tests/test_ems_browser.py

@@ -108,6 +108,19 @@ slave_id = 1
 poll_interval = 1.0
 enabled = false
 catalogue = "sofar_hyd_g3"
+# Device-independent control configuration. Control is disabled only when
+# control_enabled=false (or, for writes, when no verified transport/commissioned
+# command exists). protocol_version disambiguates firmware-dependent command
+# profiles; commissioned_commands is an explicit per-device list and does not
+# inherit another installation's commissioning status. An explicit empty list
+# disables all physical command commissioning for this device.
+# firmware = "V120005"
+# protocol_version = "01.36"
+# control_enabled = true
+# control_commissioned_commands = [
+#   "operating_mode", "passive_schedule", "unbalanced_support",
+#   "remote_power_block",
+# ]
 # Enable only after reviewing applicability on this specific device.
 # metadata_catalogue = "registers/sofar_g3_aux_122_candidate4.toml"
 # metadata_interval_s = 3600
@@ -145,3 +158,10 @@ slave_id = 1
 poll_interval = 1.0
 enabled = true
 catalogue = "sofar_hyd_g3"
+# Labor is independently configurable; its default SOLARMAN V5 transport is
+# read-only for physical control. Physical writes require an explicitly
+# configured, verified remote_rtu gateway channel and per-device commissioning.
+# firmware = "V112351"
+# protocol_version = "01.08"
+# control_enabled = true
+# control_commissioned_commands = []  # do not inherit ARI commissioning

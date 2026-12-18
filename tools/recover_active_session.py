@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicit two-step recovery of an unresolved ARI session; no default writes.
+"""Explicit two-step recovery of an unresolved inverter session; no default writes.
 
 Run only under direct on-site operator authorization. Never run this concurrently
 with another control process. All actions require the immutable captured
@@ -59,7 +59,8 @@ def main():
         audit_path=audit,
         journal_path=journal,
         preflight_check=production_preflight(
-            args.base, config_path=args.config, ems_config_path=args.ems_config),
+            args.base, config_path=args.config, ems_config_path=args.ems_config,
+            device_id=capture["device_id"]),
     ):
         print("Physical original verified; preserve audit and reconcile/end session.")
 

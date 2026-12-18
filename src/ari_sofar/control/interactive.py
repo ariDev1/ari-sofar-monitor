@@ -46,7 +46,7 @@ from ari_sofar.command.unbalanced_support import (
     REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH, REMOTE_POWER_FIELDS,
     REMOTE_POWER_MAX_BOUNDS, SUPPORTED_COMMAND_POLICIES,
     PhysicalCommandClient, PhysicalCommandError,
-    PhysicalCommandTransportError, authorization_path,
+    PhysicalCommandTransportError, authorization_path, authorization_path_for,
     build_physical_command_plan, build_remote_power_block_plan,
     decode_remote_power_block,
     encode_remote_power_block, evaluate_operating_mode_preflight,
@@ -57,6 +57,8 @@ from ari_sofar.command.unbalanced_support import (
     validate_command_token_file, validate_remote_power_values,
 )
 from ari_sofar.control.audit import ControlAuditStore
+from ari_sofar.control.capabilities import (
+    capability_for_scope, resolve_control_capabilities, resolve_firmware_profile)
 from ari_sofar.control.commands import prepare_command_plan
 from ari_sofar.control.evidence import read_persisted_control_evidence
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
@@ -89,9 +91,29 @@ EXTENDED_PASSIVE_SEMANTICS_RESOLVED = False
 REMOTE_POWER_KEYS = tuple(REMOTE_POWER_FIELDS)
 EXTENDED_SCHEDULE_KEYS = ("allowed_feed_in_w", "allowed_grid_import_w")
 LABOR_DEVICE_ID = "inverter_lab"
-CONTROL_FORBIDDEN_REASON = (
-    "Labor is the autonomous reference installation; physical control of "
-    "Labor is forbidden")
+
+
+def _device_protocol_version(device) -> str:
+    explicit = str(getattr(device, "protocol_version", "") or "").strip()
+    if explicit:
+        return explicit
+    return resolve_firmware_profile(device).protocol_version or ""
+
+
+def _device_firmware(device) -> str:
+    configured = str(getattr(device, "firmware", "") or "").strip()
+    if configured:
+        return configured
+    return resolve_firmware_profile(device).firmware or ""
+
+
+def _firmware_write_label(device, *, verified: bool | None = None) -> str:
+    profile = resolve_firmware_profile(device)
+    version = f"{_device_firmware(device) or 'unknown'}/{_device_protocol_version(device) or 'unknown'}"
+    if verified is None:
+        verified = bool(profile.firmware_write_verified)
+    return (f"reviewed for {version}" if verified
+            else f"unverified for {version}")
 EXECUTION_CLASSIFICATION = "physical_inverter_preparation"
 PHYSICAL_COMMAND_POLICIES = (
     {
@@ -2192,7 +2214,7 @@ def _restriction_entries(readiness: Mapping[str, Any]) -> list[dict[str, Any]]:
         {
             "code": "operator_authorization_not_granted",
             "category": "missing_operator_authorization",
-            "detail": ("No short-lived ARI-only operator authorization, grant, "
+            "detail": ("No short-lived device-specific operator authorization, grant, "
                        "bounded power envelope or independent electrical shutdown "
                        "confirmation is present. A viewer session is not physical authorization."),
         },
@@ -2666,7 +2688,7 @@ def _command_readiness(restrictions: list[dict[str, Any]],
             "missing_evidence": [
                 "manufacturer confirmation of FC06/FC16 support, activation precedence and reset semantics for 0x1110 on V120005/01.36",
                 "physical verification that Passive/Peak Shaving transitions and restoration behave as expected with the delta capacitor installation",
-                "write-capable gateway/credential + single-owner handover, short-lived ARI-only operator authorization and electrical safety prerequisites",
+                "write-capable gateway/credential + single-owner handover, short-lived device-specific operator authorization and electrical safety prerequisites",
             ],
             "notes": ("This category is genuinely narrower than Passive scheduling: "
                       "the six/ten-word Passive block and timeout-action conflict are "
@@ -2806,6 +2828,13 @@ def _command_readiness(restrictions: list[dict[str, Any]],
     return result
 
 
+def _scope_capability_available(capabilities: Mapping[str, Any],
+                                scope: Mapping[str, Any]) -> bool:
+    kind = scope.get("kind")
+    command = capability_for_scope(capabilities, str(kind))
+    return bool(command and command.get("available"))
+
+
 class InteractiveControlManager:
     """Thread-safe in-memory session manager with separate audit persistence."""
 
@@ -2874,6 +2903,8 @@ class InteractiveControlManager:
                     "session_id": capture["session_id"],
                     "audit_session_id": capture["audit_session_id"],
                     "device_id": capture["device_id"],
+                    "firmware": capture.get("firmware"),
+                    "protocol_version": capture.get("protocol_version"),
                     "operator": audit.get("operator") or "owner-on-site",
                     "experiment_id": "restoration-reconciliation",
                     "note": "Recovered immutable session; physical state requires fresh reconciliation",
@@ -2925,12 +2956,23 @@ class InteractiveControlManager:
             raise ValueError("Unknown device") from exc
 
     def _forbidden(self, device) -> dict[str, Any] | None:
-        if device.id == LABOR_DEVICE_ID:
-            return {"control_allowed": False, "reason": CONTROL_FORBIDDEN_REASON}
-        if device.id != ARI_DEVICE_ID:
-            return {"control_allowed": False,
-                    "reason": "Interactive physical control is restricted to ARI inverter_home only"}
+        if not bool(getattr(device, "control_enabled", True)):
+            reason = str(getattr(device, "control_disabled_reason", "") or "").strip()
+            return {
+                "control_allowed": False,
+                "reason": reason or (
+                    f"Physical control is disabled for {getattr(device, 'name', device.id)} "
+                    "in device configuration"),
+            }
         return None
+
+    def _capabilities_for(self, device, evidence=None):
+        extended = self._extended_schedule_authorization_capability(device)
+        capabilities = resolve_control_capabilities(
+            device, evidence,
+            extended_available=bool(extended.get("available")))
+        capabilities["extended_passive_schedule"] = extended
+        return capabilities
 
     def _open_audit(self) -> ControlAuditStore:
         return ControlAuditStore(_control_audit_path(self.runtime))
@@ -2981,6 +3023,9 @@ class InteractiveControlManager:
         device = self._device(device_id)
         forbidden = self._forbidden(device)
         evidence, ari_evidence, labor_evidence = self._evidence_pair(device)
+        capabilities = self._capabilities_for(device, evidence)
+        device_protocol = _device_protocol_version(device)
+        device_firmware = _device_firmware(device)
         records = _actual_records(evidence)
         ac_records = _ac_records(evidence)
         ari_ac_records = _ac_records(ari_evidence)
@@ -3095,17 +3140,22 @@ class InteractiveControlManager:
             }[active_address]
             active_width = active_scope.register_width
             active_scope_public = active_scope.to_public_dict()
+            device_channel = str(getattr(device, "gateway_channel", "") or "")
+            device_slave = getattr(device, "slave_id", PHYSICAL_SLAVE_ID)
             authorized_commands = [
                 {**scope.to_public_dict(),
-                 "device_id": PHYSICAL_DEVICE_ID,
-                 "firmware": PHYSICAL_FIRMWARE,
-                 "protocol_version": PHYSICAL_PROTOCOL_VERSION,
-                 "gateway_channel": PHYSICAL_CHANNEL,
-                 "slave_id": PHYSICAL_SLAVE_ID,
+                 "device_id": device.id,
+                 "firmware": device_firmware,
+                 "protocol_version": device_protocol,
+                 "gateway_channel": device_channel,
+                 "slave_id": device_slave,
                  "command_type": {
                      COMMAND_REGISTER_ADDRESS: "prepare_unbalanced_support_mode",
                      OPERATING_MODE_REGISTER_ADDRESS: "prepare_operating_mode_transition",
-                     PASSIVE_SCHEDULE_REGISTER_ADDRESS: "prepare_combined_passive_target",
+                     PASSIVE_SCHEDULE_REGISTER_ADDRESS: (
+                         "prepare_extended_passive_scheduling_block"
+                         if scope.kind == "passive_schedule_extended"
+                         else "prepare_combined_passive_target"),
                      REMOTE_POWER_BLOCK_ADDRESS: REMOTE_POWER_BLOCK_COMMAND_TYPE,
                  }[scope.register_address],
                  "command_category": {
@@ -3122,13 +3172,22 @@ class InteractiveControlManager:
             active_category = "ac_power_regulation"
             active_width = 1
             active_scope_public = None
+            device_channel = str(getattr(device, "gateway_channel", "") or "")
+            device_slave = getattr(device, "slave_id", PHYSICAL_SLAVE_ID)
             authorized_commands = [
                 {**policy,
-                 "device_id": PHYSICAL_DEVICE_ID,
-                 "firmware": PHYSICAL_FIRMWARE,
-                 "protocol_version": PHYSICAL_PROTOCOL_VERSION,
-                 "gateway_channel": PHYSICAL_CHANNEL,
-                 "slave_id": PHYSICAL_SLAVE_ID}
+                 "device_id": device.id,
+                 "firmware": device_firmware,
+                 "protocol_version": device_protocol,
+                 "gateway_channel": device_channel,
+                 "slave_id": device_slave,
+                 "available": bool(next((item for item in capabilities["commands"]
+                                         if item["id"] == {
+                                             COMMAND_REGISTER_ADDRESS: "unbalanced_support",
+                                             OPERATING_MODE_REGISTER_ADDRESS: "operating_mode",
+                                             PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_schedule",
+                                             REMOTE_POWER_BLOCK_ADDRESS: "remote_power_block",
+                                         }.get(policy["register_address"])), {}).get("available", False))}
                 for policy in PHYSICAL_COMMAND_POLICIES]
         return {
             "contract": INTERACTIVE_CONTRACT,
@@ -3162,11 +3221,11 @@ class InteractiveControlManager:
                 "authorization": (physical_authorization.to_public_dict()
                                   if physical_authorization is not None else None),
                 "allowed_command": {
-                    "device_id": PHYSICAL_DEVICE_ID,
-                    "firmware": PHYSICAL_FIRMWARE,
-                    "protocol_version": PHYSICAL_PROTOCOL_VERSION,
-                    "gateway_channel": PHYSICAL_CHANNEL,
-                    "slave_id": PHYSICAL_SLAVE_ID,
+                    "device_id": device.id,
+                    "firmware": device_firmware,
+                    "protocol_version": device_protocol,
+                    "gateway_channel": str(getattr(device, "gateway_channel", "") or ""),
+                    "slave_id": getattr(device, "slave_id", PHYSICAL_SLAVE_ID),
                     "register_address": active_address,
                     "register_hex": f"0x{active_address:04X}",
                     "parameter": active_parameter,
@@ -3184,11 +3243,13 @@ class InteractiveControlManager:
             "device_id": device.id,
             "device_name": device.name,
             "model": getattr(device, "model", None),
-            "firmware": getattr(device, "firmware", None),
-            "protocol_version": (ARI_PROTOCOL_VERSION
-                                 if device.id == ARI_DEVICE_ID else None),
+            "firmware": device_firmware,
+            "protocol_version": device_protocol or None,
             "control_allowed": forbidden is None,
             "control_forbidden_reason": forbidden["reason"] if forbidden else None,
+            "control_enabled": bool(getattr(device, "control_enabled", True)),
+            "control_capabilities": capabilities,
+            "capabilities": capabilities,
             "parameters": parameters,
             "ac_power_regulation": ac_power_regulation,
             "remote_power_control": _public_remote_power_control(
@@ -3375,14 +3436,21 @@ class InteractiveControlManager:
             return True, "command_budget_exhausted"
         return True, "session_time_or_authorization_expired"
 
-    def _authorization_template_file(self) -> Path:
+    def _authorization_template_file(self, device=None) -> Path:
         if self.physical_authorization_template_path is not None:
             return Path(self.physical_authorization_template_path).expanduser()
-        auth_path = authorization_path(self.physical_authorization_path)
-        return auth_path.with_name("physical-authorization-template.json")
+        device_id = getattr(device, "id", None)
+        if device is None or device_id == ARI_DEVICE_ID:
+            auth_path = authorization_path(self.physical_authorization_path)
+            return auth_path.with_name("physical-authorization-template.json")
+        safe = "".join(ch if ch.isalnum() or ch in "._-" else "_"
+                       for ch in str(device_id)) or "device"
+        auth_path = authorization_path_for(device_id,
+                                           self.physical_authorization_path)
+        return auth_path.with_name(f"physical-authorization-template-{safe}.json")
 
-    def _load_authorization_template(self) -> dict[str, Any]:
-        path = self._authorization_template_file()
+    def _load_authorization_template(self, device=None) -> dict[str, Any]:
+        path = self._authorization_template_file(device)
         if not path.is_file():
             raise PhysicalCommandError(
                 "Physical authorization template is not configured on this workstation")
@@ -3401,12 +3469,32 @@ class InteractiveControlManager:
             raise PhysicalCommandError(
                 "Physical authorization template must be a JSON object")
         allowed = {"gateway_channel", "gateway_address", "gateway_port",
-                   "expected_serial_path", "command_token_file"}
+                   "expected_serial_path", "command_token_file",
+                   "device_id", "firmware", "protocol_version"}
         unknown = sorted(set(data) - allowed)
         if unknown:
             raise PhysicalCommandError(
                 "Physical authorization template has unsupported field(s): " +
                 ", ".join(unknown))
+        if device is not None:
+            expectations = {
+                "device_id": getattr(device, "id", None),
+                "firmware": _device_firmware(device),
+                "protocol_version": _device_protocol_version(device),
+            }
+            for key, expected in expectations.items():
+                observed = data.get(key)
+                if observed is not None and expected and observed != expected:
+                    raise PhysicalCommandError(
+                        f"Physical authorization template {key} does not match "
+                        "the selected inverter")
+            configured_channel = str(getattr(device, "gateway_channel", "") or "")
+            template_channel = data.get("gateway_channel")
+            if configured_channel and template_channel is not None and \
+                    template_channel != configured_channel:
+                raise PhysicalCommandError(
+                    "Physical authorization template gateway_channel does not "
+                    "match the configured inverter channel")
         serial = data.get("expected_serial_path")
         token = data.get("command_token_file")
         if not isinstance(serial, str) or not serial.startswith("/dev/serial/by-id/"):
@@ -3497,18 +3585,29 @@ class InteractiveControlManager:
                               for field in REMOTE_POWER_KEYS}},
         ]
         try:
-            self._load_authorization_template()
+            self._load_authorization_template(device)
             configured = True
             error = None
         except PhysicalCommandError as exc:
             configured = False
             error = str(exc)
+        capabilities = self._capabilities_for(device)
+        scopes = [
+            scope for scope in scopes
+            if _scope_capability_available(capabilities, scope)
+        ]
         return {
             "configured": configured,
             "error": error,
             "limits": limits,
             "defaults": defaults,
             "scopes": scopes,
+            "control_capabilities": capabilities,
+            "transport_write_available": bool(
+                capabilities["transport"]["available"]),
+            "transport_reason": capabilities["transport"].get("reason"),
+            "transport_requirements": list(
+                capabilities["transport"].get("requirements") or []),
             "authorization_contract": AUTHORIZATION_REQUEST_CONTRACT,
             "request_fields": list(AUTHORIZATION_REQUEST_FIELDS),
             "extended_passive_schedule": (
@@ -3537,6 +3636,27 @@ class InteractiveControlManager:
         if forbidden:
             return {"request_status": "failure", "error_category": "control_forbidden",
                     "error_message": forbidden["reason"], "state": self.state(device_id)}
+        capabilities = self._capabilities_for(device)
+        if not capabilities["transport"]["available"] or \
+                not capabilities["available_commands"]:
+            transport = capabilities["transport"]
+            if not transport["available"]:
+                message = (
+                    f"Physical writes are unavailable on {device.name}: "
+                    f"{transport.get('reason') or 'no verified write transport'}. "
+                    + ("Requirements: " + "; ".join(
+                        transport.get("requirements") or [])
+                       if transport.get("requirements") else ""))
+            else:
+                message = (
+                    f"No control command is physically commissioned for {device.name} "
+                    f"(firmware {_device_firmware(device)} / protocol "
+                    f"{_device_protocol_version(device)}).")
+            return {"request_status": "failure",
+                    "error_category": "control_unavailable",
+                    "error_message": message,
+                    "control_capabilities": capabilities,
+                    "state": self.state(device_id)}
         body = dict(body or {})
         allowed = {"operator", "experiment_id", "max_commands",
                    "max_session_duration_s", "validity_s",
@@ -3676,13 +3796,14 @@ class InteractiveControlManager:
                                 f"(at least {minimum_validity_s:g} seconds)"),
                             "state": self.state(device_id)}
             try:
-                template = self._load_authorization_template()
+                template = self._load_authorization_template(device)
                 validate_command_token_file(template["command_token_file"])
             except PhysicalCommandError as exc:
                 return {"request_status": "failure",
                         "error_category": "authorization_template_unavailable",
                         "error_message": str(exc), "state": self.state(device_id)}
-            path = authorization_path(self.physical_authorization_path)
+            path = authorization_path_for(device.id,
+                                          self.physical_authorization_path)
             path.parent.mkdir(parents=True, exist_ok=True)
             now = datetime.now(timezone.utc)
             issued_at = now.isoformat()
@@ -3729,16 +3850,32 @@ class InteractiveControlManager:
                        for side in ("min", "max")},
                     "require_blo_le_bup": True,
                 })
+            experiment_allowed_commands = [
+                scope for scope in experiment_allowed_commands
+                if _scope_capability_available(capabilities, scope)
+            ]
+            if not restore_only and not experiment_allowed_commands:
+                return {"request_status": "failure",
+                        "error_category": "control_unavailable",
+                        "error_message": (
+                            f"No authorized control scope is available and "
+                            f"commissioned for {device.name}."),
+                        "control_capabilities": capabilities,
+                        "state": self.state(device_id)}
+            device_channel = (template.get("gateway_channel") or
+                              getattr(device, "gateway_channel", "") or "")
             authorization = {
                 "authorization_id": f"manual-control-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}",
                 "operator": operator.strip(),
                 "experiment_id": experiment_id.strip(),
-                "device_id": PHYSICAL_DEVICE_ID,
-                "firmware": PHYSICAL_FIRMWARE,
-                "protocol_version": PHYSICAL_PROTOCOL_VERSION,
-                "gateway_channel": template.get("gateway_channel", PHYSICAL_CHANNEL),
-                "gateway_address": template.get("gateway_address", "127.0.0.1"),
-                "gateway_port": template.get("gateway_port", 18080),
+                "device_id": device.id,
+                "firmware": _device_firmware(device),
+                "protocol_version": _device_protocol_version(device),
+                "gateway_channel": device_channel,
+                "gateway_address": template.get("gateway_address",
+                                                getattr(device, "address", "127.0.0.1")),
+                "gateway_port": template.get("gateway_port",
+                                             getattr(device, "port", 18080)),
                 "expected_serial_path": template["expected_serial_path"],
                 "command_token_file": str(Path(template["command_token_file"]).expanduser()),
                 "issued_at": issued_at,
@@ -3798,7 +3935,13 @@ class InteractiveControlManager:
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     json.dump(authorization, handle, indent=2)
                     handle.write("\n")
-                validated = load_physical_command_authorization(temp_path, now=now)
+                validated = load_physical_command_authorization(
+                    temp_path, now=now,
+                    expected_device_id=device.id,
+                    expected_firmware=_device_firmware(device),
+                    expected_protocol_version=_device_protocol_version(device),
+                    expected_gateway_channel=device_channel or None,
+                    expected_slave_id=getattr(device, "slave_id", 1))
                 if validated is None:
                     raise PhysicalCommandError("Authorization validation failed")
                 os.replace(temp_path, path)
@@ -3850,7 +3993,8 @@ class InteractiveControlManager:
                 return {"request_status": "failure", "error_category": "session_active",
                         "error_message": "Use Restore and finish to end the active session",
                         "state": self.state(device_id)}
-            path = authorization_path(self.physical_authorization_path)
+            path = authorization_path_for(device.id,
+                                          self.physical_authorization_path)
             removed = False
             try:
                 if path.exists():
@@ -4083,6 +4227,7 @@ class InteractiveControlManager:
             "restoration_renewal_available": renewal_available,
             "restoration_renewal_reason": renewal_reason,
             "authorization_setup": self._authorization_setup_status(device),
+            "control_capabilities": self._capabilities_for(device),
             "continuous_acquisition": {
                 "available": control is not None,
                 "active": bool(hold and hold.get("active")),
@@ -4201,6 +4346,8 @@ class InteractiveControlManager:
             "session_id": session["session_id"],
             "audit_session_id": session.get("audit_session_id"),
             "device_id": session["device_id"],
+            "firmware": session.get("firmware"),
+            "protocol_version": session.get("protocol_version"),
             "operator": session["operator"],
             "experiment_id": session["experiment_id"],
             "experimental_policy": _session_experimental_policy(session),
@@ -4250,6 +4397,8 @@ class InteractiveControlManager:
 
     def request_session(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         device = self._device(device_id)
+        device_firmware = _device_firmware(device)
+        protocol = _device_protocol_version(device)
         forbidden = self._forbidden(device)
         if forbidden:
             return {"request_status": "failure", "error_category": "control_forbidden",
@@ -4391,9 +4540,9 @@ class InteractiveControlManager:
                             "blo_w": original["blo_w"], "bup_w": original["bup_w"],
                             "raw_words": raw_words,
                         },
-                        device_id=ARI_DEVICE_ID,
-                        firmware=getattr(device, "firmware", None) or ARI_FIRMWARE,
-                        protocol_version=ARI_PROTOCOL_VERSION,
+                        device_id=device.id,
+                        firmware=device_firmware,
+                        protocol_version=protocol,
                         captured_at=iso_now(),
                         provenance={
                             "source": "interactive_persisted_fc03_readback",
@@ -4411,7 +4560,7 @@ class InteractiveControlManager:
                                 original["bup_w"],
                                 extended_original["allowed_feed_in_w"],
                                 extended_original["allowed_grid_import_w"]),
-                            "firmware_write_applicability": "unverified for V120005/01.36",
+                            "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
                             "note": "10-word alternative candidate; do not assume six-word or ten-word write width",
                         }
                     ac_restore = {
@@ -4436,7 +4585,7 @@ class InteractiveControlManager:
                             "raw_encoded_words": [original["unbalanced_support"]],
                             "expected_readback": {
                                 "unbalanced_support": original["unbalanced_support"]},
-                            "firmware_write_applicability": "unverified for V120005/01.36",
+                            "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
                             "executable": False, "physical_transmission": False,
                             "order_physically_unverified": True,
                         })
@@ -4459,7 +4608,7 @@ class InteractiveControlManager:
                                 "feed_in_limitation_mode": original["feed_in_limitation_mode"],
                                 "feed_in_power_limit_w": original["feed_in_power_limit_w"],
                             },
-                            "firmware_write_applicability": "unverified for V120005/01.36",
+                            "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
                             "executable": False, "physical_transmission": False,
                             "order_physically_unverified": True,
                         })
@@ -4500,7 +4649,7 @@ class InteractiveControlManager:
                 try:
                     audit_session_id = store.begin_session(
                         device_id=device.id,
-                        firmware=getattr(device, "firmware", None),
+                        firmware=device_firmware,
                         operator=operator,
                         authorization={
                             "authorization_id": "interactive-preparation-session",
@@ -4513,8 +4662,8 @@ class InteractiveControlManager:
                         execution_classification=EXECUTION_CLASSIFICATION)
                     store.record_event(audit_session_id, "interactive_control_session_requested", {
                         "device_id": device.id,
-                        "firmware": getattr(device, "firmware", None),
-                        "protocol_version": ARI_PROTOCOL_VERSION,
+                        "firmware": device_firmware,
+                        "protocol_version": protocol,
                         "operator": operator,
                         "experiment_id": experiment_id,
                         "note": note,
@@ -4542,6 +4691,8 @@ class InteractiveControlManager:
                 "session_id": str(uuid.uuid4()),
                 "audit_session_id": audit_session_id,
                 "device_id": device.id,
+                "firmware": device_firmware,
+                "protocol_version": protocol,
                 "operator": operator,
                 "experiment_id": experiment_id,
                 "note": note,
@@ -4603,7 +4754,10 @@ class InteractiveControlManager:
                     "captured_at": started_at,
                     "session_id": session["session_id"],
                     "audit_session_id": session["audit_session_id"],
-                    "device_id": device.id, "started_at": started_at,
+                    "device_id": device.id,
+                    "firmware": device_firmware,
+                    "protocol_version": protocol,
+                    "started_at": started_at,
                     "experimental_policy": experimental_policy,
                     "extended_schedule_used": False,
                     "original_values": dict(original),
@@ -4790,7 +4944,13 @@ class InteractiveControlManager:
         current_verified = session.get("current_verified") or dict(original)
         proposed = session["proposed"]
         commands = []
-        firmware = getattr(device, "firmware", None) or ARI_FIRMWARE
+        firmware = _device_firmware(device)
+        protocol = _device_protocol_version(device)
+        identity_kwargs = {
+            "protocol_version": protocol or None,
+            "gateway_channel": str(getattr(device, "gateway_channel", "") or "") or None,
+            "slave_id": getattr(device, "slave_id", None),
+        }
         editable_keys = (tuple(PARAMETER_BY_KEY) + tuple(AC_PROPOSAL_KEYS)
                          + tuple(REMOTE_POWER_KEYS))
         changes = {key: {"original": current_verified.get(key),
@@ -4816,7 +4976,7 @@ class InteractiveControlManager:
                 "prepared_only": True,
                 "command_category": command_category,
                 "category": command_category,
-                "firmware_write_applicability": "unverified for V120005/01.36",
+                "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
                 "write_width_verified": False,
                 "width_candidate": width_candidate,
                 "restrictions": list(
@@ -4879,7 +5039,8 @@ class InteractiveControlManager:
                         device.id, firmware, value=extended_proposed,
                         original_value=extended_current,
                         register_address=PASSIVE_SCHEDULE_REGISTER_ADDRESS,
-                        register_width=PASSIVE_EXTENDED_REGISTER_WIDTH)
+                        register_width=PASSIVE_EXTENDED_REGISTER_WIDTH,
+                        **identity_kwargs)
                 except PhysicalCommandError as exc:
                     commands.append({
                         "command_id": str(uuid.uuid4()),
@@ -4890,7 +5051,7 @@ class InteractiveControlManager:
                         "register_address": 0x1187, "register_width": 10,
                         "prepared_only": True, "physical_transmission": False,
                         "executable": False,
-                        "firmware_write_applicability": "unverified for V120005/01.36",
+                        "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
                         "width_candidate": "ten_word_v141_v143",
                         "status": "invalid_extended_passive_schedule",
                         "restrictions": [str(exc)],
@@ -4921,7 +5082,7 @@ class InteractiveControlManager:
                         "command_type": "prepare_extended_passive_scheduling_block",
                         "device_id": device.id,
                         "firmware": firmware,
-                        "protocol_version": ARI_PROTOCOL_VERSION,
+                        "protocol_version": _device_protocol_version(device),
                         "transport": "remote_rtu",
                         "function_code": 16,
                         "register_address": 0x1187,
@@ -4957,7 +5118,7 @@ class InteractiveControlManager:
                         "register_address": 0x1187, "register_width": 10,
                         "prepared_only": True, "physical_transmission": False,
                         "executable": False,
-                        "firmware_write_applicability": "unverified for V120005/01.36",
+                        "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
                         "width_candidate": "ten_word_v141_v143",
                         "status": "unavailable_missing_original_extended_values",
                         "restrictions": ["missing_original_extended_values",
@@ -4982,7 +5143,7 @@ class InteractiveControlManager:
                     "register_address": 0x1023, "register_width": 2,
                     "prepared_only": True, "physical_transmission": False,
                     "executable": False,
-                    "firmware_write_applicability": "unverified for V120005/01.36",
+                    "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
                     "width_candidate": "two_word_feed_in_limit_block_fc16",
                     "status": "unavailable_missing_original_feed_in_values",
                     "restrictions": ["missing_original_feed_in_values"],
@@ -4997,7 +5158,7 @@ class InteractiveControlManager:
                     "register_address": 0x1023, "register_width": 2,
                     "prepared_only": True, "physical_transmission": False,
                     "executable": False,
-                    "firmware_write_applicability": "unverified for V120005/01.36",
+                    "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
                     "width_candidate": "two_word_feed_in_limit_block_fc16",
                     "status": "invalid_power_not_multiple_of_100_w",
                     "restrictions": ["feed_in_power_limit_type_range_conflict"],
@@ -5008,7 +5169,7 @@ class InteractiveControlManager:
                     "command_id": str(uuid.uuid4()),
                     "command_type": "prepare_ac_feed_in_limit_block",
                     "device_id": device.id, "firmware": firmware,
-                    "protocol_version": ARI_PROTOCOL_VERSION,
+                    "protocol_version": _device_protocol_version(device),
                     "transport": "remote_rtu",
                     "function_code": 16,
                     "register_address": 0x1023, "register_width": 2,
@@ -5046,7 +5207,7 @@ class InteractiveControlManager:
                 "command_id": str(uuid.uuid4()),
                 "command_type": "prepare_unbalanced_support_mode",
                 "device_id": device.id, "firmware": firmware,
-                "protocol_version": ARI_PROTOCOL_VERSION,
+                "protocol_version": _device_protocol_version(device),
                 "transport": "remote_rtu",
                 "function_code": 16,
                 "register_address": 0x1038, "register_width": 1,
@@ -5077,7 +5238,7 @@ class InteractiveControlManager:
                 words = encode_remote_power_block(remote_proposed)
                 plan = build_remote_power_block_plan(
                     device.id, firmware, proposed=remote_proposed,
-                    current=remote_current)
+                    current=remote_current, **identity_kwargs)
             except PhysicalCommandError as exc:
                 commands.append({
                     "command_id": str(uuid.uuid4()),
@@ -5089,7 +5250,7 @@ class InteractiveControlManager:
                     "register_width": REMOTE_POWER_BLOCK_WIDTH,
                     "prepared_only": True, "physical_transmission": False,
                     "executable": False,
-                    "firmware_write_applicability": "unverified for V120005/01.36",
+                    "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
                     "width_candidate": "five_word_remote_power_block_fc16",
                     "status": "invalid_remote_power_block",
                     "restrictions": [str(exc)],
@@ -5273,7 +5434,8 @@ class InteractiveControlManager:
             elif exact_remote_power:
                 target_command["firmware_write_applicability"] = (
                     "reviewed contiguous five-word 0x1105/5 block selected for "
-                    "supervised V120005/01.36 commissioning; exact 5-word acceptance "
+                    f"supervised {_device_firmware(device)}/{_device_protocol_version(device)} "
+                    "commissioning; exact 5-word acceptance "
                     "is confirmed only by the supervised command/readback")
                 target_command["write_width_verified"] = False
                 target_command["restrictions"] = [
@@ -5297,7 +5459,8 @@ class InteractiveControlManager:
             elif target_command.get("register_width") == PASSIVE_EXTENDED_REGISTER_WIDTH:
                 target_command["firmware_write_applicability"] = (
                     "reviewed ten-word 0x1187/10 extended block selected by explicit "
-                    "authorization for supervised V120005/01.36 commissioning; exact "
+                    f"authorization for supervised {_device_firmware(device)}/{_device_protocol_version(device)} "
+                    "commissioning; exact "
                     "10-word acceptance and 0x118D/0x118F sign/scope require measured "
                     "confirmation")
                 target_command["write_width_verified"] = False
@@ -5314,7 +5477,8 @@ class InteractiveControlManager:
                     "target does not guarantee zero actual grid import.")
             else:
                 target_command["firmware_write_applicability"] = (
-                    "reviewed six-word 0x1187/6 selected for V120005/01.36")
+                    f"reviewed six-word 0x1187/6 selected for "
+                    f"{_device_firmware(device)}/{_device_protocol_version(device)}")
                 target_command["write_width_verified"] = True
                 target_command["restrictions"] = [
                     code for code in target_command.get("restrictions", [])
@@ -5435,20 +5599,62 @@ class InteractiveControlManager:
                 "state": self.state(device_id)}
 
     def _physical_authorization_for(self, device):
-        """Return (authorization, error_text). Missing file -> (None, None)."""
-        if device.id != ARI_DEVICE_ID:
-            return None, "Physical command execution is restricted to ARI inverter_home"
-        path = authorization_path(self.physical_authorization_path)
+        """Return (authorization, error_text) bound to this exact device."""
+        if not bool(getattr(device, "control_enabled", True)):
+            return None, (getattr(device, "control_disabled_reason", "") or
+                          "Physical control is disabled for this inverter")
+        path = authorization_path_for(device.id, self.physical_authorization_path)
         try:
             authorization = load_physical_command_authorization(path)
         except PhysicalCommandError as exc:
             return None, str(exc)
         if authorization is None:
             return None, None
-        if authorization.device_id != PHYSICAL_DEVICE_ID or \
-                authorization.firmware != PHYSICAL_FIRMWARE or \
-                authorization.protocol_version != PHYSICAL_PROTOCOL_VERSION:
-            return None, "Physical authorization identity does not match exact ARI V120005/01.36"
+        expected_firmware = _device_firmware(device)
+        expected_protocol = _device_protocol_version(device)
+        if authorization.device_id != device.id:
+            return None, (
+                "Physical authorization is bound to a different inverter "
+                f"({authorization.device_id}), not {device.id}")
+        if authorization.firmware != expected_firmware or \
+                authorization.protocol_version != expected_protocol:
+            return None, (
+                "Physical authorization identity does not match selected inverter "
+                f"{device.id} {expected_firmware}/{expected_protocol}")
+        capabilities = self._capabilities_for(device)
+        transport = capabilities.get("transport") or {}
+        if not transport.get("available"):
+            return None, (
+                f"Physical write transport for {device.name} is unavailable: "
+                f"{transport.get('reason') or 'no verified write path'}. " +
+                ("Requirements: " + "; ".join(
+                    transport.get("requirements") or [])
+                 if transport.get("requirements") else ""))
+        for scope in authorization.command_scopes:
+            command = capability_for_scope(capabilities, scope.kind)
+            blocking_reasons = set((command or {}).get("reasons") or [])
+            allowed_explicit_scope = bool(
+                command is not None and command.get("implemented") and
+                command.get("firmware_registered") and
+                command.get("transport_supported") and
+                command.get("capability_mask") != "declared_unsupported")
+            extended_unverified_other_device = bool(
+                scope.kind == "passive_schedule_extended" and
+                not command.get("commissioned") if command else False)
+            if (not allowed_explicit_scope or blocking_reasons & {
+                    "device_not_physically_commissioned",
+                    "firmware_profile_does_not_define_command",
+                    "command_not_implemented_for_physical_execution",
+                    "capability_mask_declares_register_unsupported",
+                    "control_disabled_for_device"} or
+                    (extended_unverified_other_device and
+                     not capabilities["firmware_profile"].get(
+                         "firmware_write_verified"))):
+                reason = "; ".join((command or {}).get("reasons") or []) or \
+                    "command_not_commissioned_for_device"
+                return None, (
+                    f"Physical authorization scope {scope.kind} is not "
+                    f"available/commissioned for {device.name}: {reason}")
         read_token_file = getattr(device, "token_file", None)
         if read_token_file:
             try:
@@ -5464,17 +5670,21 @@ class InteractiveControlManager:
             return None, str(exc)
         configured_address = str(getattr(device, "address", "") or "").strip()
         configured_port = getattr(device, "port", None)
-        if configured_address and configured_address != authorization.gateway_address:
-            return None, ("Physical authorization gateway_address does not match "
-                          "the configured ARI remote_rtu endpoint")
+        if configured_address and configured_address != "SET_LOCALLY" and \
+                configured_address != authorization.gateway_address:
+            return None, (f"Physical authorization gateway_address does not "
+                          f"match the configured {device.name} gateway endpoint")
         if isinstance(configured_port, int) and configured_port != authorization.gateway_port:
-            return None, ("Physical authorization gateway_port does not match "
-                          "the configured ARI remote_rtu endpoint")
-        if getattr(device, "gateway_channel", "") != authorization.gateway_channel:
-            return None, ("Physical authorization gateway_channel does not match "
-                          "the configured ARI remote_rtu channel")
-        if getattr(device, "slave_id", PHYSICAL_SLAVE_ID) != PHYSICAL_SLAVE_ID:
-            return None, "Configured ARI slave_id must be exact slave 1"
+            return None, (f"Physical authorization gateway_port does not match "
+                          f"the configured {device.name} gateway endpoint")
+        configured_channel = str(getattr(device, "gateway_channel", "") or "")
+        if configured_channel and configured_channel != authorization.gateway_channel:
+            return None, (f"Physical authorization gateway_channel does not match "
+                          f"the configured {device.name} remote_rtu channel")
+        configured_slave = getattr(device, "slave_id", 1)
+        if configured_slave != 1:
+            return None, (
+                f"Configured {device.name} slave_id must match authorization slave_id")
         return authorization, None
 
     def _fresh_frame_for_physical(self, device):
@@ -5490,13 +5700,21 @@ class InteractiveControlManager:
             return self.physical_client_factory(authorization)
         configured_address = str(getattr(device, "address", "") or "").strip()
         configured_port = getattr(device, "port", None)
-        if configured_address != authorization.gateway_address or \
-                configured_port != authorization.gateway_port:
+        if configured_address and configured_address != "SET_LOCALLY" and \
+                configured_address != authorization.gateway_address:
             raise PhysicalCommandError(
-                "Configured ARI remote_rtu endpoint does not match the physical authorization")
-        if getattr(device, "gateway_channel", "") != authorization.gateway_channel:
+                f"Configured {device.name} gateway endpoint does not match the "
+                "physical authorization")
+        if isinstance(configured_port, int) and configured_port != authorization.gateway_port:
             raise PhysicalCommandError(
-                "Configured ARI gateway channel does not match the physical authorization")
+                f"Configured {device.name} gateway port does not match the "
+                "physical authorization")
+        configured_channel = str(getattr(device, "gateway_channel", "") or "")
+        if configured_channel and \
+                configured_channel != authorization.gateway_channel:
+            raise PhysicalCommandError(
+                f"Configured {device.name} gateway channel does not match the "
+                "physical authorization")
         read_token_file = getattr(device, "token_file", None)
         if read_token_file and Path(read_token_file).resolve() == \
                 Path(authorization.command_token_file).resolve():
@@ -5506,10 +5724,10 @@ class InteractiveControlManager:
             address=authorization.gateway_address,
             port=authorization.gateway_port,
             gateway_channel=authorization.gateway_channel,
-            slave_id=PHYSICAL_SLAVE_ID,
-            device_id=PHYSICAL_DEVICE_ID,
-            firmware=PHYSICAL_FIRMWARE,
-            protocol_version=PHYSICAL_PROTOCOL_VERSION,
+            slave_id=getattr(device, "slave_id", PHYSICAL_SLAVE_ID),
+            device_id=device.id,
+            firmware=_device_firmware(device),
+            protocol_version=_device_protocol_version(device),
             token_file=authorization.command_token_file,
             command_scopes=authorization.command_scopes,
             use_tls=bool(getattr(device, "use_tls", False)),
@@ -5782,7 +6000,9 @@ class InteractiveControlManager:
         if register == OPERATING_MODE_REGISTER_ADDRESS:
             preflight = evaluate_operating_mode_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
-                firmware=getattr(device, "firmware", "") or "",
+                firmware=_device_firmware(device),
+                protocol_version=_device_protocol_version(device) or None,
+                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
                 authorization=authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
                 current_value=current_value, action=action)
@@ -5792,7 +6012,9 @@ class InteractiveControlManager:
                 any(field in proposed_value for field in EXTENDED_SCHEDULE_KEYS))
             preflight = evaluate_passive_schedule_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
-                firmware=getattr(device, "firmware", "") or "",
+                firmware=_device_firmware(device),
+                protocol_version=_device_protocol_version(device) or None,
+                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
                 authorization=authorization,
                 current_value=(current_value if current_value is not None
                                else original_value),
@@ -5802,7 +6024,9 @@ class InteractiveControlManager:
         elif register == REMOTE_POWER_BLOCK_ADDRESS:
             preflight = evaluate_remote_power_block_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
-                firmware=getattr(device, "firmware", "") or "",
+                firmware=_device_firmware(device),
+                protocol_version=_device_protocol_version(device) or None,
+                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
                 authorization=authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
                 current_value=current_value,
@@ -5811,7 +6035,9 @@ class InteractiveControlManager:
         else:
             preflight = evaluate_unbalanced_support_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
-                firmware=getattr(device, "firmware", "") or "",
+                firmware=_device_firmware(device),
+                protocol_version=_device_protocol_version(device) or None,
+                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
                 authorization=authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
                 current_value=current_value, action=action)
@@ -5927,7 +6153,9 @@ class InteractiveControlManager:
                         "access": "R",
                         "definition_source": ("Immediate gateway FC03 readback after "
                                               "verified physical command"),
-                        "firmware_applicability": "V120005/01.36",
+                        "firmware_applicability": (
+                            f"{_device_firmware(device)}/"
+                            f"{_device_protocol_version(device)}"),
                         "semantic_status": "documented_unverified",
                     }},
                 }
@@ -6038,10 +6266,13 @@ class InteractiveControlManager:
             current_value = current_verified.get(parameter)
         try:
             plan = build_physical_command_plan(
-                device.id, getattr(device, "firmware", ""),
+                device.id, _device_firmware(device),
                 value=proposed_value, original_value=(
                     current_value if is_block else original_value),
-                register_address=register, register_width=width)
+                register_address=register, register_width=width,
+                protocol_version=_device_protocol_version(device) or None,
+                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
+                slave_id=getattr(device, "slave_id", None))
         except PhysicalCommandError as exc:
             fallback_words = []
             if is_schedule and isinstance(proposed_value, Mapping):
@@ -6145,7 +6376,13 @@ class InteractiveControlManager:
         # Reload immediately so an expired/replaced/revoked file fails closed.
         try:
             reloaded = load_physical_command_authorization(
-                authorization_path(self.physical_authorization_path))
+                authorization_path_for(device.id,
+                                       self.physical_authorization_path),
+                expected_device_id=device.id,
+                expected_firmware=_device_firmware(device),
+                expected_protocol_version=_device_protocol_version(device),
+                expected_gateway_channel=(
+                    str(getattr(device, "gateway_channel", "") or "") or None))
         except PhysicalCommandError as exc:
             return refused(
                 "REFUSED_AUTHORIZATION_INVALID",
@@ -7321,7 +7558,7 @@ class InteractiveControlManager:
                                 "executed": False,
                                 "blocker_codes": applicable_codes,
                                 "command_readiness": command_readiness,
-                                "firmware_write_applicability": "unverified for V120005/01.36",
+                                "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
                             },
                             simulated_transmission_result={
                                 "status": "not_transmitted",
@@ -8398,7 +8635,8 @@ class InteractiveControlManager:
                           "session": self._session_public(session),
                           "physical_transmission": False}
             if isinstance(body, Mapping) and body.get("revoke_authorization") is True:
-                path = authorization_path(self.physical_authorization_path)
+                path = authorization_path_for(device.id,
+                                              self.physical_authorization_path)
                 try:
                     removed = path.exists()
                     if removed:

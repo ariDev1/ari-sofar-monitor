@@ -577,14 +577,15 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
     channel = channels[channel_id]
     slave_id = _positive_int(raw.get("slave_id"), "command.slave_id",
                              minimum=1, maximum=247)
-    if slave_id != 1 or channel.slave_ids != (1,):
-        raise GatewayConfigurationError("command.slave_id must be the exact authorized slave 1")
-    if raw.get("device_id") != "inverter_home":
-        raise GatewayConfigurationError("command.device_id must be 'inverter_home'")
-    if raw.get("firmware") != "V120005":
-        raise GatewayConfigurationError("command.firmware must be 'V120005'")
-    if raw.get("protocol_version") != "01.36":
-        raise GatewayConfigurationError("command.protocol_version must be '01.36'")
+    if channel.slave_ids != (slave_id,):
+        raise GatewayConfigurationError(
+            "command.slave_id must equal the exact authorized channel slave")
+    for key, limit in (("device_id", 128), ("firmware", 128),
+                       ("protocol_version", 64)):
+        value = raw.get(key)
+        if not isinstance(value, str) or not value.strip() or len(value) > limit:
+            raise GatewayConfigurationError(
+                f"command.{key} must be bounded non-empty text")
     expected_serial_path = raw.get("expected_serial_path")
     if not isinstance(expected_serial_path, str) or             expected_serial_path != channel.serial_path:
         raise GatewayConfigurationError(
@@ -617,8 +618,10 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
             prefix="command"),)
     return GatewayCommandConfig(
         token_file=token_file, channel=channel_id, slave_id=slave_id,
-        device_id="inverter_home", firmware="V120005",
-        protocol_version="01.36", expected_serial_path=expected_serial_path,
+        device_id=raw["device_id"].strip(),
+        firmware=raw["firmware"].strip(),
+        protocol_version=raw["protocol_version"].strip(),
+        expected_serial_path=expected_serial_path,
         rules=tuple(sorted(rules, key=lambda rule: rule.register_address)))
 
 

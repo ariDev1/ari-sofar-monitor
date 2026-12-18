@@ -1,11 +1,11 @@
-"""Phase 6 physical ARI commissioning preparation policy (execution disabled).
+"""Phase 6 per-device physical commissioning preparation policy (execution disabled).
 
-This module prepares the exact ARI identity, firmware/protocol applicability,
-serial-device binding, operator authorization, command allowlist, snapshot
-integrity and restoration plan for a future explicitly authorized physical
-experiment.  It never opens a serial port or transmits a command.  Physical
-execution remains unavailable in Phase 6 unless a later phase explicitly
-changes the reviewed deployment gate.
+This module prepares the configured inverter identity, firmware/protocol
+applicability, serial-device binding, operator authorization, command
+allowlist, snapshot integrity and restoration plan for a future explicitly
+authorized physical experiment.  It never opens a serial port or transmits a
+command.  Physical execution remains unavailable in Phase 6 unless a later
+phase explicitly changes the reviewed deployment gate.
 """
 from __future__ import annotations
 
@@ -72,21 +72,19 @@ class PhysicalCommandPolicy:
     allowed_groups: tuple[str, ...] = tuple(REVIEWED_BENCH_GROUPS)
     allow_fc06: bool = False
     environment: str = PHYSICAL_ENVIRONMENT
+    model: str = ARI_MODEL
 
     def __post_init__(self):
-        if self.device_id != ARI_DEVICE_ID:
+        for field, limit in (("device_id", 128), ("firmware", 128),
+                             ("protocol_version", 64), ("model", 128)):
+            value = getattr(self, field)
+            if not isinstance(value, str) or not value.strip() or len(value) > limit:
+                raise PhysicalCommissioningError(
+                    f"Physical commissioning policy requires bounded non-empty {field}")
+        if isinstance(self.slave_id, bool) or not isinstance(self.slave_id, int) or \
+                not 1 <= self.slave_id <= 247:
             raise PhysicalCommissioningError(
-                "Phase 6 physical commissioning target is exclusively "
-                f"{ARI_DEVICE_ID!r}; {self.device_id!r} (including inverter_lab) is forbidden")
-        if self.firmware != ARI_FIRMWARE:
-            raise PhysicalCommissioningError(
-                f"Physical commissioning policy requires firmware {ARI_FIRMWARE!r}")
-        if self.protocol_version != ARI_PROTOCOL_VERSION:
-            raise PhysicalCommissioningError(
-                f"Physical commissioning policy requires protocol {ARI_PROTOCOL_VERSION!r}")
-        if self.slave_id != ARI_SLAVE_ID or isinstance(self.slave_id, bool):
-            raise PhysicalCommissioningError(
-                f"Physical commissioning policy requires slave_id={ARI_SLAVE_ID}")
+                "Physical commissioning policy requires slave_id 1..247")
         if not isinstance(self.gateway_channel, str) or \
                 not self.gateway_channel.strip() or len(self.gateway_channel) > 128:
             raise PhysicalCommissioningError(
@@ -185,7 +183,7 @@ class PhysicalCommandPolicy:
         if data.get("device_id") != self.device_id or \
                 data.get("firmware") != self.firmware:
             raise PhysicalCommissioningError(
-                "Command plan identity does not match exact ARI commissioning target")
+                "Command plan identity does not match configured commissioning target")
         if data.get("register_address") != group.address or \
                 data.get("register_width") != group.width:
             raise PhysicalCommissioningError(
@@ -200,7 +198,7 @@ class PhysicalCommandPolicy:
             raise PhysicalCommissioningError(str(exc)) from exc
         if data.get("transport") not in (None, "remote_rtu", PHYSICAL_ENVIRONMENT):
             raise PhysicalCommissioningError(
-                "Physical command plan transport must be the ARI remote_rtu gateway path")
+                "Physical command plan transport must be the configured remote_rtu gateway path")
         return group
 
     def validate_readback(self, address: Any, width: Any) -> None:
@@ -213,7 +211,7 @@ class PhysicalCommandPolicy:
         return {
             "environment": self.environment,
             "device_id": self.device_id,
-            "model": ARI_MODEL,
+            "model": self.model,
             "firmware": self.firmware,
             "protocol_version": self.protocol_version,
             "slave_id": self.slave_id,
@@ -380,7 +378,7 @@ def validate_physical_grant(grant: WriteAuthorizationGrant | Mapping[str, Any],
     ranges = tuple(tuple(item) for item in data.get("register_ranges") or ())
     if not ranges or any(item not in policy.allowed_ranges for item in ranges):
         raise PhysicalCommissioningError(
-            "Physical grant register range outside exact ARI allowlist")
+            "Physical grant register range outside reviewed policy allowlist")
     required_ranges = set(policy.allowed_ranges)
     if not required_ranges.issubset(set(ranges)):
         raise PhysicalCommissioningError(
@@ -472,10 +470,11 @@ def build_physical_snapshot_from_readback(
     captured_at: str | None = None,
     provenance: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if device_id != ARI_DEVICE_ID or firmware != ARI_FIRMWARE or \
-            protocol_version != ARI_PROTOCOL_VERSION:
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip() or \
+            not isinstance(protocol_version, str) or not protocol_version.strip():
         raise PhysicalCommissioningError(
-            "Snapshot identity is not the exact ARI V120005/01.36 target")
+            "Snapshot requires configured device_id, firmware and protocol_version")
     required = ("energy_storage_mode", "timeout_s", "timeout_action",
                 "gdes_w", "blo_w", "bup_w", "raw_words")
     missing = [key for key in required if key not in readback]
@@ -637,9 +636,9 @@ def capture_persisted_physical_snapshot(
     captured_at: str | None = None,
 ) -> dict[str, Any]:
     """Read the latest raw control registers from persisted SQLite, read-only."""
-    if device_id != ARI_DEVICE_ID:
+    if not isinstance(device_id, str) or not device_id.strip():
         raise PhysicalCommissioningError(
-            "Persisted physical snapshot is restricted to inverter_home")
+            "Persisted physical snapshot requires an explicit device_id")
     path = Path(database)
     if not path.is_file():
         raise PhysicalCommissioningError("Production database is unavailable")
@@ -741,7 +740,7 @@ def evaluate_physical_commissioning_preflight(
         block("physical_grant_invalid", str(exc))
     if snapshot is None:
         block("configuration_snapshot_missing",
-              "A verified original ARI control configuration snapshot is required")
+              "A verified original control configuration snapshot is required")
         checks["snapshot"] = None
     else:
         try:

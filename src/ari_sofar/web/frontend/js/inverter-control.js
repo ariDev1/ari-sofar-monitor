@@ -494,9 +494,77 @@ function scheduleControlValues(payload, manual, session, {clamp = false} = {}) {
   return values;
 }
 
+function selectedDeviceDisplayName(deviceId) {
+  if (!deviceId) return "Selected inverter";
+  const select = document.getElementById("device-select");
+  const option = select ? [...select.options].find(item => item.value === deviceId) : null;
+  return option ? option.textContent.split(" · ")[0] : deviceId;
+}
+
+function controlCapabilityNote(payload) {
+  if (!payload) return "";
+  if (!payload.control_allowed) {
+    return payload.control_forbidden_reason || "Control is disabled for this inverter.";
+  }
+  const capabilities = payload.control_capabilities || payload.capabilities || {};
+  const writePath = capabilities.write_path || capabilities.transport || {};
+  if (!writePath.available) {
+    const reason = String(writePath.reason || "");
+    if (reason.includes("solarman_v5")) {
+      return "Physical writes unavailable: SOLARMAN V5 is read-only for control; " +
+        "a dedicated RS485 gateway is required.";
+    }
+    return `Physical writes unavailable: ${reason.replaceAll("_", " ") || "no verified write transport"}.`;
+  }
+  if (!(capabilities.available_commands || []).length) {
+    const profile = capabilities.firmware_profile || {};
+    return `Physical writes unavailable: no command is commissioned for ` +
+      `${capabilities.firmware || "unknown firmware"}/${capabilities.protocol_version || "unknown protocol"}` +
+      (profile.firmware_write_verified === false ? " (write compatibility unverified)." : ".");
+  }
+  return "";
+}
+
+function controlUnavailableReason(payload, fallback = "Control unavailable for this device.") {
+  if (!payload) return fallback;
+  if (!payload.control_allowed) return payload.control_forbidden_reason || fallback;
+  const note = controlCapabilityNote(payload);
+  return note || fallback;
+}
+
+function updateControlDeviceLabels(deviceId, payload = null) {
+  const name = payload?.device_name || selectedDeviceDisplayName(deviceId);
+  const summary = document.getElementById("control-summary");
+  const subtitle = document.getElementById("control-panel-subtitle");
+  const capabilities = payload?.control_capabilities || payload?.capabilities || {};
+  if (summary) {
+    if (!payload) {
+      summary.textContent = `${name} · manual`;
+    } else if (!payload.control_allowed) {
+      summary.textContent = `${name} · locked`;
+    } else if (!(capabilities.write_path || capabilities.transport || {}).available) {
+      summary.textContent = `${name} · unavailable`;
+    } else {
+      summary.textContent = `${name} · manual`;
+    }
+  }
+  if (subtitle) {
+    if (payload) {
+      const firmware = payload.firmware || "firmware —";
+      const protocol = payload.protocol_version || "protocol —";
+      subtitle.textContent = `${name} · ${firmware}/${protocol} · integrated operator panel`;
+    } else {
+      subtitle.textContent = `${name} · integrated operator panel`;
+    }
+  }
+}
+
 function scheduleApplyReason(payload, manual, session, values) {
   if (!payload?.control_allowed) {
     return payload?.control_forbidden_reason || "Control forbidden for this device.";
+  }
+  if (payload && !(payload.control_capabilities?.write_path?.available ?? true)) {
+    return controlCapabilityNote(payload) || "Physical writes unavailable for this device.";
   }
   if (!session) return "No active session — start an authorized session to enable Apply controls.";
   const auth = manual?.authorization || {};
@@ -1287,8 +1355,13 @@ function updateAuthorizationButtons() {
   const setup = manual.authorization_setup || {};
   const compatibility = authorizationCompatibility(payload);
   const allowed = Boolean(payload?.control_allowed);
+  const writeAvailable = Boolean(
+    (setup.transport_write_available ?? payload?.control_capabilities?.write_path?.available ?? true) &&
+    (setup.scopes === undefined || setup.scopes.length > 0) &&
+    (payload?.control_capabilities?.available_commands === undefined ||
+     payload.control_capabilities.available_commands.length > 0));
   const confirmed = Boolean(e.authorizeAck?.checked);
-  e.authorizeStart.disabled = Boolean(!allowed || state.busy || session || auth.granted ||
+  e.authorizeStart.disabled = Boolean(!allowed || !writeAvailable || state.busy || session || auth.granted ||
     !setup.configured || !confirmed || compatibility.incompatible);
   e.authorizeRestore.disabled = Boolean(!allowed || state.busy ||
     !manual.restoration_renewal_available || !confirmed || !setup.configured ||
@@ -1346,17 +1419,18 @@ function renderAuthorization(payload, manual, session) {
     e.authCompatibilityNote.dataset.tone = compatibility.extendedAvailable
       ? "good" : (compatibility.incompatible ? "danger" : "warning");
   }
+  const capabilityNote = controlCapabilityNote(payload);
   sameText(e.authSetupNote, manual.restoration_renewal_available
     ? "Restoration only: restore the exact captured original operating mode, Passive schedule " +
       "and AC regulation block. No experimental adjustments are permitted."
-    : setup.configured
+    : !capabilityNote && setup.configured
       ? `Authorized scope: operating mode 0/3, Passive schedule (${scheduleBoundsText(setupBounds)}` +
         (compatibility.extendedAvailable && e.extendedScopeInput?.value === "true"
           ? "; optional ten-word 0x1187/10 extended scope included" : "") +
         `), and AC regulation 0x1105/5 (Q commissioned; PF/output/input ready for supervised commissioning). Bounded session up to ` +
         `${formatRemaining(limits.max_session_duration_s ?? 7200)} and ` +
         `${limits.max_commands ?? 30} commands including reserved restoration.`
-      : `Authorization setup unavailable: ${setup.error || "server template not configured"}`);
+      : (capabilityNote || `Authorization setup unavailable: ${setup.error || "server template not configured"}`));
   sameText(e.authorizeAckText,
     manual.restoration_renewal_available
       ? "I am on site, an independent electrical shutdown is ready, and I authorize restoration " +
@@ -1646,8 +1720,10 @@ function renderStatus(payload, manual, session) {
   else if (state.error) { badgeText = "Unavailable"; badgeState = "danger"; }
   sameText(e.statusBadge, badgeText);
   e.statusBadge.dataset.state = badgeState;
+  const capabilityNote = controlCapabilityNote(payload);
   sameText(e.statusText, payload.control_allowed
-    ? `${payload.device_name || payload.device_id} · ${modeLabel(payload.manual_research?.mode_control?.actual_physical_mode ?? payload.manual_research?.live?.values?.energy_management_mode)}`
+    ? `${payload.device_name || payload.device_id} · ${modeLabel(payload.manual_research?.mode_control?.actual_physical_mode ?? payload.manual_research?.live?.values?.energy_management_mode)}` +
+      (capabilityNote ? ` · ${capabilityNote}` : "")
     : (payload.control_forbidden_reason || "Physical control unavailable"));
   const sessionActive = Boolean(session);
   const sessionSeconds = auth.session_remaining_s === null || auth.session_remaining_s === undefined
@@ -1774,8 +1850,11 @@ function renderSettings(payload, manual, session) {
     auth.granted && payload.physical_write_authorized &&
     auth.session_authorization_bound !== false);
   const canControl = Boolean(allowed && session && authorized && !busy);
+  const settingsCapabilityNote = controlCapabilityNote(payload);
   sameText(e.settingsStatus, !allowed
     ? (payload.control_forbidden_reason || "Control restricted for this device.")
+    : settingsCapabilityNote && !session
+      ? `${settingsCapabilityNote} Actual verified settings remain visible; controls are locked.`
     : !session
       ? "Controls locked — start an authorized session to enable settings."
       : !authorized
@@ -1968,6 +2047,8 @@ function renderSettings(payload, manual, session) {
     e.remoteSlider.value = String(Math.min(fineMax, Math.max(fineMin, Number(qDraft))));
   }
   const remoteReason = !allowed ? (payload.control_forbidden_reason || "Control forbidden")
+    : !(payload.control_capabilities?.write_path?.available ?? true)
+      ? controlCapabilityNote(payload)
     : !session ? "Start a session to apply"
     : !remoteAuthReady ? "No remote-power authorization"
     : !remoteComplete ? "Verified readback incomplete"
@@ -2203,6 +2284,7 @@ function renderAdvanced(payload, manual, session) {
   const lines = [];
   lines.push(`Device: ${payload.device_id} · ${payload.device_name} · firmware ${payload.firmware || "—"} · protocol ${payload.protocol_version || "—"}`);
   lines.push(`Control allowed: ${payload.control_allowed}${payload.control_forbidden_reason ? " · " + payload.control_forbidden_reason : ""}`);
+  lines.push(`Control capabilities: ${JSON.stringify(payload.control_capabilities || payload.capabilities || {})}`);
   if (session) {
     lines.push(`Session: ${session.session_id} · audit ${session.audit_session_id || "—"} · ${session.status}`);
     lines.push(`Operator: ${session.operator} · experiment: ${session.experiment_id}`);
@@ -2888,6 +2970,7 @@ function render() {
   }
   const manual = payload.manual_research || {};
   const session = payload.session;
+  updateControlDeviceLabels(payload.device_id, payload);
   renderStatus(payload, manual, session);
   renderAuthorization(payload, manual, session);
   renderSettings(payload, manual, session);
@@ -3465,11 +3548,15 @@ export function setupInverterControl() {
     const deviceId = event?.detail?.deviceId || null;
     if (!deviceId) return;
     state.selectedDevice = deviceId;
+    updateControlDeviceLabels(deviceId);
     if (!panel.hidden) loadControlWorkspace(deviceId).catch(console.error);
   });
   // Initialize device from the current selector if already populated.
   const select = document.getElementById("device-select");
-  if (select?.value) state.selectedDevice = select.value;
+  if (select?.value) {
+    state.selectedDevice = select.value;
+    updateControlDeviceLabels(select.value);
+  }
 }
 
 export async function loadControlTechnicalDiagnostics(deviceId, host) {
@@ -3490,6 +3577,7 @@ export async function loadControlTechnicalDiagnostics(deviceId, host) {
     const lines = [];
     lines.push(`Device: ${payload.device_id} · ${payload.device_name} · firmware ${payload.firmware || "—"} · protocol ${payload.protocol_version || "—"}`);
     lines.push(`Control allowed: ${payload.control_allowed}${payload.control_forbidden_reason ? " · " + payload.control_forbidden_reason : ""}`);
+    lines.push(`Control capabilities: ${JSON.stringify(payload.control_capabilities || payload.capabilities || {})}`);
     lines.push(`Readiness: ${payload.readiness?.overall_status || "—"} · write authorized: ${payload.readiness?.physical_write_authorized}`);
     lines.push(`Readiness blockers: ${JSON.stringify(payload.readiness?.blockers || [])}`);
     lines.push(`Command readiness: ${JSON.stringify(payload.command_readiness || [])}`);

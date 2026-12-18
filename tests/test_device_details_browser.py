@@ -231,6 +231,9 @@ def test_browser_device_details_every_tab_renders_stored_evidence(operational_se
         page.goto(operational_service["url"])
         page.locator("#footer-cycle").get_by_text(
             operational_service["device"].name, exact=False).wait_for(timeout=15000)
+        page.wait_for_function(
+            "() => Number.parseInt(document.getElementById('history-count')?.textContent || '0', 10) >= 4",
+            timeout=15000)
         assert int(page.locator("#history-count").inner_text()) >= 4
         _open_device_drawer(page)
         tabs = page.locator("[data-device-tab]").evaluate_all(
@@ -281,6 +284,9 @@ def test_browser_device_details_background_cycles_never_abandon_a_render(operati
         page.goto(operational_service["url"])
         page.locator("#footer-cycle").get_by_text(
             operational_service["device"].name, exact=False).wait_for(timeout=15000)
+        page.wait_for_function(
+            "() => Number.parseInt(document.getElementById('history-count')?.textContent || '0', 10) >= 4",
+            timeout=15000)
         assert int(page.locator("#history-count").inner_text()) >= 4
         ticker = page.evaluate("""async () => {
           const listing = await (await fetch('/api/v1/devices')).json();
@@ -320,6 +326,9 @@ def test_browser_device_details_unavailable_diagnostics_stay_explicit(operationa
         page.goto(operational_service["url"])
         page.locator("#footer-cycle").get_by_text(
             operational_service["device"].name, exact=False).wait_for(timeout=15000)
+        page.wait_for_function(
+            "() => Number.parseInt(document.getElementById('history-count')?.textContent || '0', 10) >= 4",
+            timeout=15000)
         assert int(page.locator("#history-count").inner_text()) >= 4
         page.route("**/extended-diagnostics",
                    lambda route: route.fulfill(status=500, body="synthetic failure"))

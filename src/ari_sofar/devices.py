@@ -160,6 +160,10 @@ class Device:
     identity_policy: str = "provisional"
     model: str = ""
     firmware: str = ""
+    protocol_version: str = ""
+    control_enabled: bool = True
+    control_commissioned_commands: tuple[str, ...] | None = None
+    control_disabled_reason: str = ""
     inverter_serial: str = ""
     logger_firmware: str = ""
     experimental_configuration: str = ""
@@ -266,10 +270,20 @@ def _validate_device(device: Device) -> None:
         raise ValueError("poll_interval must be greater than zero")
     _boolean(device.enabled, "enabled")
     _nonempty_string(device.catalogue, "catalogue")
-    for field in ("model", "firmware", "inverter_serial", "logger_firmware",
-                  "experimental_configuration", "installation_description"):
+    for field in ("model", "firmware", "protocol_version", "inverter_serial",
+                  "logger_firmware", "experimental_configuration",
+                  "installation_description", "control_disabled_reason"):
         if not isinstance(getattr(device, field), str):
             raise ValueError(f"{field} must be a string")
+    _boolean(device.control_enabled, "control_enabled")
+    commissioned = device.control_commissioned_commands
+    if commissioned is not None:
+        if not isinstance(commissioned, tuple) or any(
+                not isinstance(item, str) or not item.strip() or len(item) > 80
+                for item in commissioned):
+            raise ValueError("control_commissioned_commands must be a tuple of bounded non-empty strings")
+        if len(set(commissioned)) != len(commissioned):
+            raise ValueError("control_commissioned_commands must not contain duplicates")
     if device.identity_policy not in ("provisional", "strict"):
         raise ValueError("identity_policy must be provisional or strict")
     if device.battery_capacity_kwh is not None:
@@ -571,6 +585,32 @@ def load_settings(path: str | Path) -> Settings:
                 raise TypeError("device entry must be a table")
             raw = dict(row)
             raw_interfaces = raw.pop("interfaces", None)
+            raw_control = raw.pop("control", None)
+            if raw_control is not None:
+                if not isinstance(raw_control, dict):
+                    raise ValueError("control must be a table")
+                unknown_control = sorted(set(raw_control) - {
+                    "enabled", "commissioned_commands",
+                    "disabled_reason"})
+                if unknown_control:
+                    raise ValueError(
+                        "Unsupported control field(s): " +
+                        ", ".join(unknown_control))
+                for key in ("enabled", "commissioned_commands",
+                            "disabled_reason"):
+                    if key in raw_control:
+                        flat = "control_" + key
+                        if flat in raw:
+                            raise ValueError(
+                                f"control.{key} and {flat} cannot both be set")
+                        raw[flat] = raw_control[key]
+            if "control_commissioned_commands" in raw:
+                value = raw["control_commissioned_commands"]
+                if not isinstance(value, list) or any(
+                        not isinstance(item, str) for item in value):
+                    raise ValueError(
+                        "control_commissioned_commands must be an array of strings")
+                raw["control_commissioned_commands"] = tuple(value)
             if raw_interfaces is not None:
                 if not isinstance(raw_interfaces, list) or not raw_interfaces:
                     raise ValueError("interfaces must be a non-empty array of tables")

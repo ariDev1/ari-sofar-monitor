@@ -131,7 +131,9 @@ def load_capture(path):
             raise RecoveryRefused("Unknown captured session contract")
         original = capture["original_values"]
         snapshot = verify_physical_snapshot(capture["physical_snapshot"])
-        if (capture["device_id"] != "inverter_home" or
+        device_id = capture.get("device_id")
+        if (not isinstance(device_id, str) or not device_id.strip() or
+                snapshot.get("device_id") not in (None, device_id) or
                 snapshot["integrity_sha256"] != capture["snapshot_integrity_sha256"] or
                 any(snapshot.get(key) != original.get(key) for key in
                     ("energy_storage_mode", "gdes_w", "blo_w", "bup_w")) or
@@ -152,7 +154,9 @@ def load_capture(path):
 
 
 def _live_session(base, capture):
-    state = _api(base, "GET", "/api/v1/ems/devices/inverter_home/control")
+    device_id = capture["device_id"]
+    state = _api(base, "GET",
+                 f"/api/v1/ems/devices/{device_id}/control")
     session = state.get("session") or {}
     if (session.get("session_id") != capture["session_id"] or
             session.get("audit_session_id") != capture["audit_session_id"] or
@@ -220,8 +224,11 @@ def prepare_authorization(capture, *, template_path, authorization_path,
     if template_path.stat().st_mode & 0o077:
         raise RecoveryRefused("Template must be owner-only")
     template = json.loads(template_path.read_text())
-    if set(template) != {"gateway_address", "gateway_port", "gateway_channel",
-                         "expected_serial_path", "command_token_file"}:
+    required_template = {"gateway_address", "gateway_port", "gateway_channel",
+                         "expected_serial_path", "command_token_file"}
+    optional_template = {"device_id", "firmware", "protocol_version"}
+    if not required_template.issubset(template) or \
+            set(template) - required_template - optional_template:
         raise RecoveryRefused("Unexpected gateway template fields")
     validate_command_token_file(template["command_token_file"])
     original = capture["original_values"]
@@ -256,12 +263,29 @@ def prepare_authorization(capture, *, template_path, authorization_path,
             "field_bounds": {
                 field: [remote[field], remote[field]]
                 for field in REMOTE_POWER_FIELDS}})
+    device_id = capture.get("device_id")
+    firmware = capture.get("firmware")
+    protocol_version = capture.get("protocol_version")
+    if not firmware or not protocol_version:
+        if device_id == "inverter_home":
+            firmware = firmware or "V120005"
+            protocol_version = protocol_version or "01.36"
+        else:
+            raise RecoveryRefused(
+                "Capture lacks device firmware/protocol identity for authorization")
+    for key, expected in (("device_id", device_id), ("firmware", firmware),
+                          ("protocol_version", protocol_version)):
+        if template.get(key) is not None and template[key] != expected:
+            raise RecoveryRefused(
+                f"Gateway template {key} does not match captured device")
+    template = {key: value for key, value in template.items()
+                if key not in ("device_id", "firmware", "protocol_version")}
     now = datetime.now(timezone.utc)
     auth = {
         **template, "authorization_id": "restoration-" + uuid.uuid4().hex,
         "operator": operator, "experiment_id": "recovery-" + capture["session_id"],
-        "device_id": "inverter_home", "firmware": "V120005",
-        "protocol_version": "01.36", "purpose": "restore_only",
+        "device_id": device_id, "firmware": firmware,
+        "protocol_version": protocol_version, "purpose": "restore_only",
         "recovery_session_id": capture["session_id"],
         "recovery_snapshot_sha256": capture["snapshot_integrity_sha256"],
         "recovery_original": exact,
@@ -279,8 +303,8 @@ def prepare_authorization(capture, *, template_path, authorization_path,
     return validated
 
 
-def _gate(base, *, pause):
-    path = "/api/v1/devices/inverter_home/acquisition"
+def _gate(base, device_id: str, *, pause):
+    path = f"/api/v1/devices/{device_id}/acquisition"
     if pause:
         before = _api(base, "GET", path)
         if before.get("requested") is not True:
@@ -300,24 +324,33 @@ def _gate(base, *, pause):
         _api(base, "PUT", path, {"action": "resume"})
 
 
-def production_preflight(base, *, config_path, ems_config_path):
+def production_preflight(base, *, config_path, ems_config_path,
+                         device_id: str = "inverter_home"):
     """Re-use the command's exact safety evaluation with worker-refresh evidence."""
     settings = load_settings(config_path)
     ems = load_ems_config(ems_config_path)
-    device = get_device(settings, "inverter_home")
-    if device.firmware != "V120005" or device.gateway_channel != "inverter_1":
-        raise RecoveryRefused("Configured physical target identity differs from captured ARI")
+    device = get_device(settings, device_id)
     queries = EvidenceQueries(settings.database)
 
     def check(address, capture, auth):
-        if (str(device.address).strip() != auth.gateway_address or
+        if capture.get("device_id") != device.id or \
+                auth.device_id != device.id or \
+                (auth.firmware != (getattr(device, "firmware", "") or "") or
+                 (getattr(device, "protocol_version", "") and
+                  auth.protocol_version != device.protocol_version) or
+                 (device.gateway_channel and
+                  auth.gateway_channel != device.gateway_channel)):
+            raise RecoveryRefused(
+                "Configured physical target identity differs from captured device")
+        if ((str(device.address).strip() not in ("", "SET_LOCALLY") and
+             str(device.address).strip() != auth.gateway_address) or
                 device.port != auth.gateway_port or
                 (device.token_file and
                  Path(device.token_file).resolve() ==
                  Path(auth.command_token_file).resolve())):
             raise RecoveryRefused("Gateway endpoint or credential separation differs from active device")
         response = _api(base, "POST",
-                        "/api/v1/ems/devices/inverter_home/control/preflight-verification",
+                        f"/api/v1/ems/devices/{device.id}/control/preflight-verification",
                         {"iterations": 1, "restoration_iterations": 0,
                          "refresh_wait_s": 15})
         if (response.get("request_status") != "success" or
@@ -337,7 +370,10 @@ def production_preflight(base, *, config_path, ems_config_path):
                               for field in REMOTE_POWER_FIELDS}
             result = evaluate_remote_power_block_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
-                firmware=device.firmware, authorization=auth,
+                firmware=getattr(device, "firmware", "") or "",
+                protocol_version=getattr(device, "protocol_version", "") or None,
+                gateway_channel=getattr(device, "gateway_channel", "") or None,
+                authorization=auth,
                 original_value=remote_original,
                 proposed_value=remote_original,
                 current_value=remote_current,
@@ -357,7 +393,10 @@ def production_preflight(base, *, config_path, ems_config_path):
             target = {key: original[key] for key in current}
             result = evaluate_passive_schedule_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
-                firmware=device.firmware, authorization=auth,
+                firmware=getattr(device, "firmware", "") or "",
+                protocol_version=getattr(device, "protocol_version", "") or None,
+                gateway_channel=getattr(device, "gateway_channel", "") or None,
+                authorization=auth,
                 current_value=current, proposed_value=target,
                 original_value=target, current_mode=3,
                 changes={key: {"original": current[key], "proposed": target[key]}
@@ -366,7 +405,10 @@ def production_preflight(base, *, config_path, ems_config_path):
         else:
             result = evaluate_operating_mode_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
-                firmware=device.firmware, authorization=auth,
+                firmware=getattr(device, "firmware", "") or "",
+                protocol_version=getattr(device, "protocol_version", "") or None,
+                gateway_channel=getattr(device, "gateway_channel", "") or None,
+                authorization=auth,
                 original_value=original["energy_storage_mode"],
                 proposed_value=original["energy_storage_mode"],
                 current_value=verified["energy_storage_mode"], action="restore",
@@ -462,6 +504,7 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
     _atomic_new(journal_path, {
         "contract": "ari_restoration_recovery_attempt_v1",
         "session_id": capture["session_id"],
+        "device_id": capture["device_id"],
         "capture_sha256": capture["capture_sha256"],
         "authorization_id": auth.authorization_id,
         "status": "started", "physical_transmission": False})
@@ -507,7 +550,7 @@ def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
         preflight_check(address, capture, auth)
         paused = False
         try:
-            _gate(base, pause=True)
+            _gate(base, capture["device_id"], pause=True)
             paused = True
             before = client.readback(register_address=address, register_width=width)
             raw = before["raw_words"]
@@ -611,4 +654,4 @@ def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
                                       "at": datetime.now(timezone.utc).isoformat()})
         finally:
             if paused:
-                _gate(base, pause=False)
+                _gate(base, capture["device_id"], pause=False)

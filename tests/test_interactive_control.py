@@ -171,7 +171,9 @@ def _seed_control_evidence(database, device, at):
 
 def _service(tmp_path):
     home = synthetic_device("inverter_home", "ARI synthetic")
-    lab = synthetic_device("inverter_lab", "Labor synthetic")
+    lab = replace(synthetic_device("inverter_lab", "Labor synthetic"),
+                  firmware="V112351", protocol_version="01.08",
+                  control_commissioned_commands=())
     production = tmp_path / "production.sqlite"
     now = datetime.now(timezone.utc) - timedelta(seconds=2)
     build_production_db(production, [home, lab], offsets=(0, 1),
@@ -235,15 +237,25 @@ def _scenario(tmp_path):
             assert "unconditional charging prohibition" in alarm_detail
             assert "delta" in json.dumps(state["confirmations"]).lower()
 
-            # Labor remains forbidden.
+            # Labor is independently selectable but has no inherited ARI
+            # commissioning or verified physical write transport.
             lab_state = await (await client.get(
                 f"/api/v1/ems/devices/{lab.id}/control")).json()
-            assert lab_state["control_allowed"] is False
-            assert "Labor" in lab_state["control_forbidden_reason"]
+            assert lab_state["control_allowed"] is True
+            assert lab_state["control_forbidden_reason"] is None
+            assert lab_state["physical_write_authorized"] is False
+            assert lab_state["control_capabilities"]["device_id"] == lab.id
+            assert lab_state["control_capabilities"]["transport"]["available"] is False
+            assert "solarman_v5" in lab_state["control_capabilities"]["transport"]["reason"]
+            assert lab_state["control_capabilities"]["available_commands"] == []
             lab_session = await (await client.post(
                 f"/api/v1/ems/devices/{lab.id}/control/session", json={})).json()
-            assert lab_session["request_status"] == "failure"
-            assert lab_session["error_category"] == "control_forbidden"
+            assert lab_session["request_status"] == "success"
+            assert lab_session["session"]["device_id"] == lab.id
+            assert lab_session["session"]["firmware"] == "V112351"
+            assert lab_session["session"]["protocol_version"] == "01.08"
+            await client.post(f"/api/v1/ems/devices/{lab.id}/control/session/end",
+                              json={})
 
             # No session: propose/review/end fail gracefully.
             no_session = await (await client.post(

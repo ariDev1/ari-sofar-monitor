@@ -871,11 +871,13 @@ def test_viewer_apply_and_restore_execute_only_exact_authorized_0x1038(tmp_path)
             assert state["physical_command"]["allowed_command"][
                 "register_address"] == 0x1038
 
-            # Other target remains forbidden.
+            # Other target cannot reuse ARI authorization or transport.
             lab_state = await (await client.get(
                 f"/api/v1/ems/devices/{lab.id}/control")).json()
-            assert lab_state["control_allowed"] is False
+            assert lab_state["control_allowed"] is True
             assert lab_state["physical_write_authorized"] is False
+            assert lab_state["control_capabilities"]["transport"]["available"] is False
+            assert lab_state["control_capabilities"]["available_commands"] == []
 
             session = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/session",
@@ -2810,14 +2812,16 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
             assert "independent_shutdown_ready" in refused["error_message"]
             assert not auth_path.exists()
 
-            # Labor can never be authorized.
+            # Labor cannot inherit ARI authorization; its read-only SOLARMAN
+            # transport has no verified physical write path.
             lab_refused = await (await client.post(
                 f"/api/v1/ems/devices/{lab.id}/control/authorization",
                 json={"operator_on_site": True,
                       "independent_shutdown_ready": True,
                       "explicit_write_authorization": True})).json()
             assert lab_refused["request_status"] == "failure"
-            assert lab_refused["error_category"] == "control_forbidden"
+            assert lab_refused["error_category"] == "control_unavailable"
+            assert "solarman" in lab_refused["error_message"].lower()
 
             created = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/authorization",

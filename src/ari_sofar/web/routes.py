@@ -478,6 +478,11 @@ def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None
                                             worker_running=worker_running)
     payload = {"id": device.id, "name": device.name, "model": device.model,
             "firmware": device.firmware,
+            "protocol_version": device.protocol_version or None,
+            "control_enabled": bool(getattr(device, "control_enabled", True)),
+            "control_commissioned_commands": (
+                None if getattr(device, "control_commissioned_commands", None) is None
+                else list(device.control_commissioned_commands)),
             "transport": active.transport if active is not None else None,
             "address": active.address if active is not None else None,
             "port": (None if active is None or active.transport == "modbus_rtu"

@@ -1,9 +1,9 @@
-"""Static preparation configuration for the isolated ARI physical command path.
+"""Static preparation configuration for an isolated per-device physical path.
 
 This loader never opens a serial port, never binds a socket and never enables
 writes.  In Phase 6 it requires ``preparation_only = true`` and
 ``execution_enabled = false`` and binds the policy to an existing configured
-ARI gateway channel and exact persistent serial path.
+gateway channel and exact persistent serial path.
 """
 from __future__ import annotations
 
@@ -14,8 +14,7 @@ from ari_sofar.gateway.config import GatewayConfig
 from ari_sofar.gateway.security import TokenFileError, load_owner_only_token
 
 from .physical import (
-    ARI_DEVICE_ID, ARI_FIRMWARE, ARI_PROTOCOL_VERSION, ARI_SERIAL_PATH_PREFIX,
-    ARI_SLAVE_ID, PHYSICAL_ENVIRONMENT, PHYSICAL_READBACK_REGISTERS,
+    ARI_SERIAL_PATH_PREFIX, PHYSICAL_ENVIRONMENT, PHYSICAL_READBACK_REGISTERS,
     PHASE6_PHYSICAL_EXECUTION_AVAILABLE, PhysicalCommandPolicy,
     PhysicalCommissioningError, PhysicalExecutionDisabledError,
 )
@@ -62,7 +61,7 @@ def load_physical_commissioning_config(
         "environment", "preparation_only", "execution_enabled", "device_id",
         "firmware", "protocol_version", "slave_id", "gateway_channel",
         "expected_serial_path", "allowed_groups", "allow_fc06",
-        "command_token_file",
+        "command_token_file", "model",
     }
     unknown = sorted(set(raw) - allowed)
     if unknown:
@@ -83,15 +82,16 @@ def load_physical_commissioning_config(
     device_id = raw.get("device_id")
     firmware = raw.get("firmware")
     protocol_version = raw.get("protocol_version")
-    slave_id = raw.get("slave_id", ARI_SLAVE_ID)
-    if device_id != ARI_DEVICE_ID:
-        raise PhysicalCommissioningError(
-            "Physical commissioning target is exclusively inverter_home")
-    if firmware != ARI_FIRMWARE or protocol_version != ARI_PROTOCOL_VERSION:
-        raise PhysicalCommissioningError(
-            "Physical commissioning applicability requires V120005 / 01.36")
-    if isinstance(slave_id, bool) or slave_id != ARI_SLAVE_ID:
-        raise PhysicalCommissioningError("Physical commissioning requires slave_id=1")
+    slave_id = raw.get("slave_id", 1)
+    for key, value, limit in (
+            ("device_id", device_id, 128), ("firmware", firmware, 128),
+            ("protocol_version", protocol_version, 64)):
+        if not isinstance(value, str) or not value.strip() or len(value) > limit:
+            raise PhysicalCommissioningError(
+                f"physical.{key} must be bounded non-empty text")
+    if isinstance(slave_id, bool) or not isinstance(slave_id, int) or \
+            not 1 <= slave_id <= 247:
+        raise PhysicalCommissioningError("Physical commissioning requires slave_id 1..247")
     channel_id = raw.get("gateway_channel")
     expected_serial_path = raw.get("expected_serial_path")
     if not isinstance(channel_id, str) or not channel_id.strip():
@@ -106,9 +106,9 @@ def load_physical_commissioning_config(
         raise PhysicalCommissioningError(
             "Physical gateway_channel does not exist in the existing read-only "
             "gateway configuration")
-    if channel.slave_ids != (ARI_SLAVE_ID,):
+    if channel.slave_ids != (slave_id,):
         raise PhysicalCommissioningError(
-            "Existing gateway channel must authorize exactly slave_id=1")
+            "Existing gateway channel must authorize exactly the configured slave_id")
     try:
         policy = PhysicalCommandPolicy(
             device_id=device_id, firmware=firmware,
@@ -118,7 +118,8 @@ def load_physical_commissioning_config(
             allowed_groups=tuple(raw.get(
                 "allowed_groups", tuple(REVIEWED_BENCH_GROUPS))),
             allow_fc06=raw.get("allow_fc06", False),
-            environment=raw.get("environment"))
+            environment=raw.get("environment"),
+            model=raw.get("model", "HYD 10KTL-3PH"))
     except PhysicalCommissioningError:
         raise
     # Exact channel + persistent serial-device binding; no alias/fallback.
@@ -126,7 +127,7 @@ def load_physical_commissioning_config(
         actual_serial_path=channel.serial_path,
         actual_channel=channel.id)
     for address, width in PHYSICAL_READBACK_REGISTERS:
-        if not channel.allows_register_read(ARI_SLAVE_ID, address, width):
+        if not channel.allows_register_read(slave_id, address, width):
             raise PhysicalCommissioningError(
                 f"Existing gateway read allowlist does not authorize required "
                 f"physical readback 0x{address:04X}/{width}")

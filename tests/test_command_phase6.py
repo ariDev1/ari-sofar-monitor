@@ -203,20 +203,21 @@ def test_phase6_physical_policy_exact_ari_identity_and_groups():
     with pytest.raises(PhysicalCommissioningError):
         policy.validate_readback(0x1187, 2)
 
-    # Labor and any other target are rejected.
+    # Another configured identity is accepted by its own policy but a plan
+    # for a different device/firmware is refused by the selected policy.
     labor_plan = make_plan(device_id="inverter_lab", firmware="V112351")
     with pytest.raises(PhysicalCommissioningError):
         policy.validate_plan(labor_plan)
     with pytest.raises(PhysicalCommissioningError):
         policy.validate_plan(make_plan(firmware="V112351"))
-    with pytest.raises(PhysicalCommissioningError):
-        PhysicalCommandPolicy(gateway_channel="inverter_1",
-                              expected_serial_path=TEST_SERIAL,
-                              device_id="inverter_lab")
-    with pytest.raises(PhysicalCommissioningError):
-        PhysicalCommandPolicy(gateway_channel="inverter_1",
-                              expected_serial_path=TEST_SERIAL,
-                              slave_id=2)
+    labor_policy = PhysicalCommandPolicy(
+        gateway_channel="inverter_1", expected_serial_path=TEST_SERIAL,
+        device_id="inverter_lab", firmware="V112351",
+        protocol_version="01.08")
+    assert labor_policy.validate_plan(labor_plan).name == "combined_passive_target"
+    assert PhysicalCommandPolicy(
+        gateway_channel="inverter_1", expected_serial_path=TEST_SERIAL,
+        slave_id=2).slave_id == 2
     with pytest.raises(PhysicalCommissioningError):
         PhysicalCommandPolicy(gateway_channel="inverter_1",
                               expected_serial_path="/dev/ttyUSB0")
@@ -354,13 +355,21 @@ def test_phase6_snapshot_integrity_and_restoration_plan():
         make_snapshot(blo_w=200, bup_w=100,
                       raw_words={0x1110: [0], 0x1184: [0, 0],
                                  0x1187: [0, 0, 0, 200, 0, 100]})
+    lab_snapshot = build_physical_snapshot_from_readback(
+        {"energy_storage_mode": 0, "timeout_s": 0, "timeout_action": 0,
+         "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+         "raw_words": {0x1110: [0], 0x1184: [0, 0], 0x1187: [0] * 6}},
+        device_id="inverter_lab", firmware="V112351",
+        protocol_version="01.08")
+    assert lab_snapshot["device_id"] == "inverter_lab"
+    assert lab_snapshot["firmware"] == "V112351"
+    assert lab_snapshot["protocol_version"] == "01.08"
     with pytest.raises(PhysicalCommissioningError):
         build_physical_snapshot_from_readback(
             {"energy_storage_mode": 0, "timeout_s": 0, "timeout_action": 0,
              "gdes_w": 0, "blo_w": 0, "bup_w": 0,
-             "raw_words": {0x1110: [0], 0x1184: [0, 0],
-                           0x1187: [0] * 6}},
-            device_id="inverter_lab")
+             "raw_words": {0x1110: [0], 0x1184: [0, 0], 0x1187: [0] * 6}},
+            device_id="", firmware="V120005", protocol_version="01.36")
 
 
 def test_phase6_persisted_snapshot_extractor_is_read_only_and_raw_preserving(tmp_path):
@@ -740,11 +749,19 @@ def test_phase6_physical_config_loader_requires_disabled_bounded_ari_binding(tmp
         tmp_path, gateway_config, preparation_only="false")
     with pytest.raises(PhysicalExecutionDisabledError):
         load_physical_commissioning_config(bad, gateway_config=gateway_config)
-    # Exact ARI identity / firmware / protocol / serial path and read allowlist.
+    # Configured per-device identity/firmware/protocol are accepted.
+    for overrides, expected in (
+            ({"device_id": '"inverter_lab"'}, ("inverter_lab", "V120005", "01.36")),
+            ({"firmware": '"V112351"'}, ("inverter_home", "V112351", "01.36")),
+            ({"protocol_version": '"01.08"'}, ("inverter_home", "V120005", "01.08"))):
+        custom, _ = _write_physical_config(tmp_path, gateway_config, **overrides)
+        loaded_custom = load_physical_commissioning_config(
+            custom, gateway_config=gateway_config)
+        assert (loaded_custom.policy.device_id,
+                loaded_custom.policy.firmware,
+                loaded_custom.policy.protocol_version) == expected
+    # Serial path, channel/slave binding, environment and token separation.
     for overrides in (
-            {"device_id": '"inverter_lab"'},
-            {"firmware": '"V112351"'},
-            {"protocol_version": '"01.08"'},
             {"slave_id": "2"},
             {"expected_serial_path": '"/dev/ttyUSB0"'},
             {"gateway_channel": '"missing_channel"'},

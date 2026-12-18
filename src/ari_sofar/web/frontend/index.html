@@ -35,7 +35,7 @@
       </details>
     </div>
     <nav class="utility-controls" aria-label="Evidence utilities">
-      <button type="button" class="utility-button control-open-button" id="control-open" aria-expanded="false" aria-controls="inverter-control-panel" title="Toggle integrated inverter control panel"><small>Inverter Control</small><strong id="control-summary">ARI · manual</strong></button>
+      <button type="button" class="utility-button control-open-button" id="control-open" aria-expanded="false" aria-controls="inverter-control-panel" title="Toggle integrated inverter control panel"><small>Inverter Control</small><strong id="control-summary">Selected inverter</strong></button>
       <button type="button" class="utility-button" data-open="diagnostics" title="Communication and acquisition diagnostics"><small>Diagnostics</small><strong id="diag-summary">No data</strong></button>
       <button type="button" class="utility-button" data-open="raw" title="Original stored register words"><small>Raw registers</small><strong id="raw-summary">No block</strong></button>
       <button type="button" class="utility-button" data-open="export" title="Export stored raw, decoded or calculated measurements"><small>Data export</small><strong>CSV / JSONL</strong></button>
@@ -60,7 +60,7 @@
   </section>
   <section class="inverter-control-panel" id="inverter-control-panel" hidden aria-label="Integrated inverter control panel">
     <div class="control-panel-head">
-      <div><strong>Inverter Control</strong><span id="control-panel-subtitle" class="control-panel-subtitle">ARI · integrated operator panel</span></div>
+      <div><strong>Inverter Control</strong><span id="control-panel-subtitle" class="control-panel-subtitle">Selected inverter · integrated operator panel</span></div>
       <button type="button" id="control-close" class="control-close" aria-label="Close inverter control panel">Close</button>
     </div>
     <div id="control-body" class="control-workspace" aria-live="polite"></div>

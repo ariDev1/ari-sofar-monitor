@@ -938,6 +938,8 @@ def test_browser_disconnect_and_expired_grant_restore_finish_workflow(tmp_path):
                 assert page.locator("#control-status-badge").get_attribute(
                     "data-state") == "warning"
                 assert page.locator("#control-restore-finish").is_visible()
+                _refresh_control_evidence_timestamps(
+                    service["production"], service["home"].id)
                 page.locator("#control-restore-finish").click()
                 page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
                 modal_text = page.locator("#control-authorization-card").inner_text().lower()

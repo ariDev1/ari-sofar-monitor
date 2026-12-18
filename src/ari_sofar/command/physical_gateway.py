@@ -1,6 +1,6 @@
 """Phase 6 physical command gateway preparation runtime (disabled by design).
 
-Extends the Phase 5 authorization/policy/audit concepts to the exact ARI
+Extends the Phase 5 authorization/policy/audit concepts to the configured
 physical commissioning target while keeping execution unavailable.  No method
 opens a serial port, invokes a write transport, acquires physical ownership or
 issues a production write credential.  A valid request can be validated into a
@@ -19,7 +19,6 @@ from ari_sofar.control.gateway_auth import WriteAuthorizationGrant
 from ari_sofar.control.rate_limit import WriteRateLimiter, WriteRatePolicy
 
 from .physical import (
-    ARI_DEVICE_ID, ARI_FIRMWARE, ARI_PROTOCOL_VERSION,
     PHASE6_PHYSICAL_EXECUTION_AVAILABLE, PHYSICAL_PREPARATION_CLASSIFICATION,
     PhysicalCommandPolicy, PhysicalCommissioningError,
     PhysicalExecutionDisabledError, PhysicalOperatorAuthorization,
@@ -127,22 +126,23 @@ class PhysicalCommandGatewayRuntime:
             auth_public = dict(authorization)
             auth_public.pop("expected_serial_path", None)
             self.audit_session_id = self.audit_store.begin_session(
-                device_id=ARI_DEVICE_ID, firmware=ARI_FIRMWARE,
+                device_id=self.policy.device_id, firmware=self.policy.firmware,
                 operator=authorization.get("operator"),
                 authorization={
                     "authorization_id": authorization.get("authorization_id"),
                     "experiment_id": authorization.get("experiment_id"),
-                    "device_id": ARI_DEVICE_ID,
-                    "firmware": ARI_FIRMWARE,
-                    "protocol_version": ARI_PROTOCOL_VERSION,
+                    "device_id": self.policy.device_id,
+                    "firmware": self.policy.firmware,
+                    "protocol_version": self.policy.protocol_version,
                     "execution_classification": PHYSICAL_PREPARATION_CLASSIFICATION,
                     "physical_transmission": False,
                 },
                 execution_classification=PHYSICAL_PREPARATION_CLASSIFICATION)
             self._audit("physical_commissioning_preparation_session", {
                 "authorization_id": authorization.get("authorization_id"),
-                "device_id": ARI_DEVICE_ID, "firmware": ARI_FIRMWARE,
-                "protocol_version": ARI_PROTOCOL_VERSION,
+                "device_id": self.policy.device_id,
+                "firmware": self.policy.firmware,
+                "protocol_version": self.policy.protocol_version,
                 "physical_execution_available": False,
                 "note": ("Preparation session only; no physical ownership handover "
                          "and no physical transmission"),
@@ -296,8 +296,8 @@ class PhysicalCommandGatewayRuntime:
                 session_id=str(authorization["authorization_id"]),
                 record=True)
         intent = {
-            "device_id": ARI_DEVICE_ID, "firmware": ARI_FIRMWARE,
-            "protocol_version": ARI_PROTOCOL_VERSION,
+            "device_id": self.policy.device_id, "firmware": self.policy.firmware,
+            "protocol_version": self.policy.protocol_version,
             "gateway_channel": self.policy.gateway_channel,
             "serial_binding_exact": True,
             "command_type": plan_data["command_type"],

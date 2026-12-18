@@ -1,0 +1,479 @@
+"""Device-independent control capability resolution.
+
+Control availability is resolved per configured inverter from its explicit
+control enablement, firmware/protocol profile, register definitions, transport,
+persisted capability masks and per-device commissioning.  Nothing in this
+module grants physical write authority; it only describes what is implemented,
+supported, commissioned and currently reachable for a selected device.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+from ari_sofar.control.registers import parse_mask_evidence, mask_self_bits_set
+
+
+@dataclass(frozen=True)
+class CommandDefinition:
+    id: str
+    label: str
+    kind: str
+    register_address: int
+    width: int
+    function_code: int = 16
+    allowed_values: tuple[int, ...] = ()
+    category: str = "ac_power_regulation"
+    mask_name: str | None = None
+    mask_address: int | None = None
+    implemented: bool = True
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class FirmwareProfile:
+    id: str
+    firmware: str
+    protocol_version: str
+    implemented_commands: tuple[str, ...]
+    default_commissioned_commands: tuple[str, ...]
+    firmware_write_verified: bool
+    passive_schedule_width: int = 6
+    extended_passive_width: int = 10
+    note: str = ""
+
+
+# ARI's existing reviewed physical profile.  This remains firmware/protocol
+# specific rather than a fallback for every device with the same model.
+ARI_FIRMWARE_PROFILE = FirmwareProfile(
+    id="hyd_g3_v120005_0136",
+    firmware="V120005",
+    protocol_version="01.36",
+    implemented_commands=(
+        "operating_mode", "passive_schedule", "unbalanced_support",
+        "remote_power_block", "passive_schedule_extended",
+    ),
+    default_commissioned_commands=(
+        "operating_mode", "passive_schedule", "unbalanced_support",
+        "remote_power_block",
+    ),
+    firmware_write_verified=True,
+    passive_schedule_width=6,
+    extended_passive_width=10,
+    note=("Existing reviewed ARI remote-RTU commissioning profile; firmware and "
+          "protocol matched explicitly, not inherited by other installations."),
+)
+
+# Labor's read-verified firmware/protocol.  Readbacks and masks establish
+# register readability, not write compatibility or commissioning.
+LABOR_FIRMWARE_PROFILE = FirmwareProfile(
+    id="hyd_g3_v112351_0108",
+    firmware="V112351",
+    protocol_version="01.08",
+    implemented_commands=(
+        "operating_mode", "passive_schedule", "unbalanced_support",
+        "remote_power_block", "passive_schedule_extended",
+    ),
+    default_commissioned_commands=(),
+    firmware_write_verified=False,
+    passive_schedule_width=6,
+    extended_passive_width=10,
+    note=("Read-verified V112351/01.08 control registers; write compatibility "
+          "is not inherited from V120005/01.36 and requires explicit per-device "
+          "commissioning plus a verified write transport."),
+)
+
+GENERIC_FIRMWARE_PROFILE = FirmwareProfile(
+    id="unverified",
+    firmware="",
+    protocol_version="",
+    implemented_commands=(
+        "operating_mode", "passive_schedule", "unbalanced_support",
+        "remote_power_block",
+    ),
+    default_commissioned_commands=(),
+    firmware_write_verified=False,
+    note=("No firmware/protocol-specific write profile is verified for this "
+          "configured firmware/protocol."),
+)
+
+FIRMWARE_PROFILES = {
+    (ARI_FIRMWARE_PROFILE.firmware, ARI_FIRMWARE_PROFILE.protocol_version):
+        ARI_FIRMWARE_PROFILE,
+    (LABOR_FIRMWARE_PROFILE.firmware, LABOR_FIRMWARE_PROFILE.protocol_version):
+        LABOR_FIRMWARE_PROFILE,
+}
+
+
+COMMAND_DEFINITIONS = (
+    CommandDefinition(
+        id="operating_mode",
+        label="Self-use / Passive operating mode",
+        kind="operating_mode",
+        register_address=0x1110, width=1, allowed_values=(0, 3),
+        category="operating_mode_selection",
+        mask_name="remote1_mask", mask_address=0x1100,
+        note="Single-word FC16 mode selection; Self-use 0 and Passive 3."),
+    CommandDefinition(
+        id="passive_schedule",
+        label="Gdes / Blo / Bup Passive scheduling",
+        kind="passive_schedule",
+        register_address=0x1187, width=6,
+        category="passive_scheduling",
+        mask_name="remote3_mask", mask_address=0x1180,
+        note="Six-word FC16 Gdes/Blo/Bup block."),
+    CommandDefinition(
+        id="unbalanced_support",
+        label="Unbalanced Support",
+        kind="unbalanced_support",
+        register_address=0x1038, width=1, allowed_values=(0, 1),
+        category="ac_power_regulation",
+        mask_name="config_basic_mask", mask_address=0x1000,
+        note="Single-word FC16 per-phase support toggle."),
+    CommandDefinition(
+        id="remote_power_block",
+        label=("Reactive power target / power factor target / "
+               "active output limit / active input limit"),
+        kind="remote_power_block",
+        register_address=0x1105, width=5,
+        category="ac_power_regulation",
+        mask_name="remote1_mask", mask_address=0x1100,
+        note=("Contiguous five-word FC16 0x1105/5 block covering flags, "
+              "active export/import limits, reactive-Q and PF targets.")),
+    CommandDefinition(
+        id="passive_schedule_extended",
+        label="Extended Passive scheduling (0x1187/10)",
+        kind="passive_schedule_extended",
+        register_address=0x1187, width=10,
+        category="passive_scheduling",
+        mask_name="remote3_mask", mask_address=0x1180,
+        implemented=True,
+        note=("Ten-word 0x118D/0x118F extension remains gated by unresolved "
+              "sign/scope semantics and explicit gateway rule verification.")),
+    CommandDefinition(
+        id="feed_in_limit",
+        label="Feed-in limitation mode / power limit (0x1023/2)",
+        kind="feed_in_limit",
+        register_address=0x1023, width=2,
+        category="ac_power_regulation",
+        mask_name="config_basic_mask", mask_address=0x1000,
+        implemented=False,
+        note="Preparation/review candidate only; not implemented for physical execution."),
+)
+
+COMMAND_BY_ID = {item.id: item for item in COMMAND_DEFINITIONS}
+
+FUNCTION_COMMANDS = (
+    {"id": "self_use_mode", "label": "Self-use operating mode", "command_id": "operating_mode"},
+    {"id": "passive_mode", "label": "Passive operating mode", "command_id": "operating_mode"},
+    {"id": "gdes", "label": "Gdes Passive target", "command_id": "passive_schedule"},
+    {"id": "blo", "label": "Blo Passive lower battery bound", "command_id": "passive_schedule"},
+    {"id": "bup", "label": "Bup Passive upper battery bound", "command_id": "passive_schedule"},
+    {"id": "reactive_power_target", "label": "Reactive power target", "command_id": "remote_power_block"},
+    {"id": "power_factor_target", "label": "Power factor target", "command_id": "remote_power_block"},
+    {"id": "active_output_limit", "label": "Active output limit", "command_id": "remote_power_block"},
+    {"id": "active_input_limit", "label": "Active input limit", "command_id": "remote_power_block"},
+    {"id": "extended_passive_schedule", "label": "Extended Passive scheduling", "command_id": "passive_schedule_extended"},
+    {"id": "unbalanced_support", "label": "Unbalanced Support", "command_id": "unbalanced_support"},
+)
+
+
+def resolve_firmware_profile(device) -> FirmwareProfile:
+    firmware = str(getattr(device, "firmware", "") or "").strip()
+    protocol = str(getattr(device, "protocol_version", "") or "").strip()
+    if not protocol and firmware == "V120005":
+        protocol = "01.36"
+    profile = FIRMWARE_PROFILES.get((firmware, protocol))
+    if profile is not None:
+        return profile
+    # A firmware string alone can identify a profile only when configured
+    # protocol matches; otherwise fail closed to the generic unverified profile.
+    if firmware:
+        matches = [item for item in FIRMWARE_PROFILES.values()
+                   if item.firmware == firmware]
+        if len(matches) == 1 and not protocol:
+            return matches[0]
+    return FirmwareProfile(
+        id=GENERIC_FIRMWARE_PROFILE.id,
+        firmware=firmware,
+        protocol_version=protocol,
+        implemented_commands=GENERIC_FIRMWARE_PROFILE.implemented_commands,
+        default_commissioned_commands=(),
+        firmware_write_verified=False,
+        note=GENERIC_FIRMWARE_PROFILE.note,
+    )
+
+
+def _mask_support(evidence: Mapping[str, Any] | None, definition: CommandDefinition):
+    if not isinstance(evidence, Mapping) or definition.mask_name is None:
+        return None
+    caps = evidence.get("capability_evidence") or {}
+    record = caps.get(definition.mask_name)
+    if record is None:
+        config = evidence.get("configuration_readback") or {}
+        record = config.get(definition.mask_name)
+    if record is None:
+        return None
+    raw = record.get("words") if isinstance(record, Mapping) and "words" in record else record
+    words = parse_mask_evidence(raw)
+    if not isinstance(words, (list, tuple)) or len(words) != 4:
+        return None
+    if not mask_self_bits_set(words):
+        return False
+    if definition.mask_address is None:
+        return None
+    value = sum(int(word) << (16 * (3 - index))
+                for index, word in enumerate(words))
+    offset = definition.register_address - definition.mask_address
+    if offset < 0 or offset + definition.width > 64:
+        return False
+    bits = (value >> offset) & ((1 << definition.width) - 1)
+    return bits == ((1 << definition.width) - 1)
+
+
+def _transport_capability(device, profile: FirmwareProfile | None = None) -> dict[str, Any]:
+    transport = str(getattr(device, "transport", "") or "")
+    gateway_channel = str(getattr(device, "gateway_channel", "") or "")
+    # Preserve the existing commissioned ARI remote-RS485 gateway path even
+    # when the active read-only acquisition transport is SOLARMAN V5.  This is
+    # tied to the explicitly matched firmware/protocol commissioning profile,
+    # never inherited by another installation with a different firmware.
+    if (transport == "solarman_v5" and profile is not None and
+            profile.firmware_write_verified and
+            profile.default_commissioned_commands):
+        return {
+            "available": True,
+            "transport": "remote_rtu_gateway_via_authorization_template",
+            "read_transport": transport,
+            "gateway_channel": gateway_channel or None,
+            "status": "verified_separate_remote_rtu_control_path",
+            "reason": None,
+            "requirements": [],
+            "note": ("Existing separate remote RS485 command gateway path is "
+                     "preserved for this matched firmware profile; read-only "
+                     "SOLARMAN transport itself is not treated as write-capable."),
+        }
+    if transport == "remote_rtu":
+        if not gateway_channel:
+            return {
+                "available": False,
+                "transport": transport,
+                "status": "unavailable",
+                "reason": "remote_rtu_gateway_channel_missing",
+                "requirements": [
+                    "active remote_rtu interface with an explicit gateway_channel",
+                    "existing gateway read channel on the exact serial path",
+                    "separate owner-only gateway command token and command rules",
+                ],
+            }
+        return {
+            "available": True,
+            "transport": transport,
+            "gateway_channel": gateway_channel,
+            "status": "verified_transport_path",
+            "reason": None,
+            "requirements": [],
+        }
+    if transport == "solarman_v5":
+        return {
+            "available": False,
+            "transport": transport,
+            "status": "unavailable",
+            "reason": "solarman_v5_read_only_no_verified_physical_write_path",
+            "requirements": [
+                "dedicated RS485 connection to the inverter (or parallel bus tap with reviewed isolation)",
+                "RS485-to-USB adapter on a gateway host with exact /dev/serial/by-id path",
+                "authenticated gateway channel for this inverter with reviewed read/command rules",
+                "separate owner-only command token and per-device authorization template",
+                "fresh firmware/protocol write verification and explicit per-device commissioning",
+            ],
+        }
+    if transport == "modbus_rtu":
+        return {
+            "available": False,
+            "transport": transport,
+            "status": "unavailable",
+            "reason": "local_modbus_rtu_physical_command_gateway_not_implemented",
+            "requirements": [
+                "use the single-owner authenticated remote_rtu gateway path",
+                "or explicitly commission a local single-owner control path before enabling",
+            ],
+        }
+    return {
+        "available": False,
+        "transport": transport or "none",
+        "status": "unavailable",
+        "reason": "no_active_control_transport",
+        "requirements": ["configure an active verified remote_rtu control transport"],
+    }
+
+
+def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = None,
+                                 *, extended_available: bool | None = None
+                                 ) -> dict[str, Any]:
+    """Return a complete per-device capability matrix (never grants writes)."""
+    profile = resolve_firmware_profile(device)
+    transport = _transport_capability(device, profile)
+    control_enabled = bool(getattr(device, "control_enabled", True))
+    raw_explicit = getattr(device, "control_commissioned_commands", None)
+    explicit = None if raw_explicit is None else tuple(raw_explicit)
+    commissioned_ids = (profile.default_commissioned_commands
+                        if explicit is None else explicit)
+    disabled_reason = str(getattr(device, "control_disabled_reason", "") or "").strip()
+
+    commands = []
+    for definition in COMMAND_DEFINITIONS:
+        registered = definition.id in profile.implemented_commands
+        mask = _mask_support(evidence, definition)
+        firmware_supported = bool(registered and (
+            profile.firmware_write_verified or (
+                explicit is not None and definition.id in explicit)))
+        commissioned = bool(control_enabled and registered and
+                            definition.id in commissioned_ids)
+        if definition.id == "passive_schedule_extended":
+            if extended_available is False:
+                commissioned = False
+            elif extended_available is True and profile.firmware_write_verified and \
+                    explicit is None:
+                commissioned = bool(control_enabled and registered)
+            elif extended_available is True and explicit is not None:
+                commissioned = bool(control_enabled and registered and
+                                    definition.id in explicit)
+        reasons: list[str] = []
+        if not definition.implemented:
+            status = "unsupported"
+            reasons.append("command_not_implemented_for_physical_execution")
+        elif not registered:
+            status = "unsupported"
+            reasons.append("firmware_profile_does_not_define_command")
+        elif not control_enabled:
+            status = "unavailable"
+            reasons.append(disabled_reason or "control_disabled_for_device")
+        elif not transport["available"]:
+            status = "unavailable"
+            reasons.append(transport["reason"])
+        elif mask is False:
+            status = "unsupported"
+            reasons.append("capability_mask_declares_register_unsupported")
+        elif definition.id == "passive_schedule_extended" and \
+                extended_available is False:
+            status = "unavailable"
+            reasons.append("extended_passive_semantics_or_gateway_rule_unverified")
+        elif not commissioned:
+            status = "unavailable"
+            reasons.append("device_not_physically_commissioned")
+            if not profile.firmware_write_verified:
+                reasons.append("firmware_write_compatibility_unverified")
+        else:
+            status = "physically_commissioned"
+        if mask is None:
+            mask_status = "unknown"
+        elif mask:
+            mask_status = "declared_supported"
+        else:
+            mask_status = "declared_unsupported"
+        commands.append({
+            "id": definition.id,
+            "label": definition.label,
+            "kind": definition.kind,
+            "category": definition.category,
+            "register_address": definition.register_address,
+            "register_hex": f"0x{definition.register_address:04X}",
+            "width": definition.width,
+            "function_code": definition.function_code,
+            "allowed_values": list(definition.allowed_values),
+            "implemented": bool(definition.implemented),
+            "firmware_registered": bool(registered),
+            "firmware_write_verified": bool(profile.firmware_write_verified),
+            "firmware_supported": firmware_supported,
+            "transport_supported": bool(transport["available"]),
+            "capability_mask": mask_status,
+            "commissioned": commissioned,
+            "available": status == "physically_commissioned",
+            "status": status,
+            "reasons": reasons,
+            "note": definition.note,
+        })
+
+    by_command = {item["id"]: item for item in commands}
+    functions = []
+    for item in FUNCTION_COMMANDS:
+        command = by_command[item["command_id"]]
+        functions.append({
+            **item,
+            "implemented": command["implemented"],
+            "commissioned": command["commissioned"],
+            "available": command["available"],
+            "status": command["status"],
+            "reasons": list(command["reasons"]),
+            "register_address": command["register_address"],
+            "register_hex": command["register_hex"],
+            "width": command["width"],
+        })
+    return {
+        "device_id": getattr(device, "id", None),
+        "device_name": getattr(device, "name", None),
+        "model": getattr(device, "model", None),
+        "firmware": getattr(device, "firmware", None),
+        "protocol_version": (getattr(device, "protocol_version", "") or
+                             profile.protocol_version or None),
+        "control_enabled": control_enabled,
+        "control_allowed": control_enabled,
+        "control_disabled_reason": (
+            disabled_reason or
+            ("Control is disabled for this inverter in configuration"
+             if not control_enabled else None)),
+        "firmware_profile": {
+            "id": profile.id,
+            "firmware": profile.firmware,
+            "protocol_version": profile.protocol_version,
+            "firmware_write_verified": profile.firmware_write_verified,
+            "implemented_commands": list(profile.implemented_commands),
+            "default_commissioned_commands": list(
+                profile.default_commissioned_commands),
+            "effective_commissioned_commands": list(commissioned_ids),
+            "explicit_commissioned_commands": (None if explicit is None
+                                               else list(explicit)),
+            "passive_schedule_width": profile.passive_schedule_width,
+            "extended_passive_width": profile.extended_passive_width,
+            "note": profile.note,
+        },
+        "transport": transport,
+        "write_path": {
+            **transport,
+            "control_enabled": control_enabled,
+            "available": bool(control_enabled and transport["available"] and
+                              any(item["available"] for item in commands)),
+        },
+        "commands": commands,
+        "functions": functions,
+        "supported_commands": [item["id"] for item in commands
+                               if item["status"] != "unsupported"],
+        "commissioned_commands": [item["id"] for item in commands
+                                  if item["commissioned"]],
+        "available_commands": [item["id"] for item in commands
+                               if item["available"]],
+    }
+
+
+def capability_for_scope(capabilities: Mapping[str, Any], kind: str) -> dict[str, Any] | None:
+    command_id = {
+        "operating_mode": "operating_mode",
+        "passive_schedule": "passive_schedule",
+        "passive_schedule_extended": "passive_schedule_extended",
+        "unbalanced_support": "unbalanced_support",
+        "remote_power_block": "remote_power_block",
+        "single_u16": "unbalanced_support",
+    }.get(kind, kind)
+    for item in capabilities.get("commands") or ():
+        if item.get("id") == command_id or item.get("kind") == kind:
+            return item
+    return None
+
+
+__all__ = [
+    "COMMAND_DEFINITIONS", "COMMAND_BY_ID", "FIRMWARE_PROFILES",
+    "ARI_FIRMWARE_PROFILE", "LABOR_FIRMWARE_PROFILE",
+    "GENERIC_FIRMWARE_PROFILE", "resolve_firmware_profile",
+    "resolve_control_capabilities", "capability_for_scope",
+]

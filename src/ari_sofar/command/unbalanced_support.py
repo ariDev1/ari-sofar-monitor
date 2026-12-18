@@ -1,9 +1,10 @@
-"""Exact ARI-only FC16 Unbalanced Support physical command contract.
+"""Device-independent reviewed FC16 physical command contract.
 
-This module is deliberately narrower than the Phase 5 bench command gateway:
-the only writable physical command is single-word FC16 on ``0x1038`` with
-values ``{0, 1}`` for the exact ARI identity (``inverter_home``,
-``V120005`` / protocol ``01.36``, gateway channel ``inverter_1``, slave 1).
+This module implements the reviewed physical command scopes (0x1038, 0x1110,
+six/ten-word 0x1187 and 0x1105/5) with exact per-device identity, firmware,
+protocol, gateway channel, slave, short-lived owner authorization, write token
+and immediate readback verification. The legacy ARI constants remain defaults
+for backward compatibility; callers bind each command to the selected device.
 A separate owner-only write token authorizes the gateway command endpoints;
 the read token can never authorize a write.  A short-lived owner-only local
 authorization file is required before the viewer apply/restore path may call
@@ -22,6 +23,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import socket
 import ssl
 import threading
@@ -754,8 +756,22 @@ def authorization_path(explicit_path=None) -> Path:
     return Path(env if env else DEFAULT_AUTHORIZATION_FILE).expanduser()
 
 
+def authorization_path_for(device_id: str, explicit_path=None) -> Path:
+    """Return a device-specific authorization path preserving ARI legacy path."""
+    base = authorization_path(explicit_path)
+    if device_id == PHYSICAL_DEVICE_ID:
+        return base
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(device_id or "device")).strip("._") or "device"
+    return base.with_name(f"{base.stem}-{safe}{base.suffix}")
+
+
 def load_physical_command_authorization(
     path: str | Path | None, *, now: datetime | None = None,
+    expected_device_id: str | None = None,
+    expected_firmware: str | None = None,
+    expected_protocol_version: str | None = None,
+    expected_gateway_channel: str | None = None,
+    expected_slave_id: int | None = None,
 ) -> PhysicalCommandAuthorization | None:
     """Load and validate the short-lived owner-only authorization file.
 
@@ -809,14 +825,29 @@ def load_physical_command_authorization(
                 "expected_serial_path", "command_token_file"):
         if not isinstance(data[key], str) or not data[key].strip() or len(data[key]) > 512:
             raise PhysicalCommandError(f"Physical authorization {key} must be bounded text")
-    if data["device_id"] != PHYSICAL_DEVICE_ID:
-        raise PhysicalCommandError("Physical authorization target must be inverter_home")
-    if data["firmware"] != PHYSICAL_FIRMWARE or \
-            data["protocol_version"] != PHYSICAL_PROTOCOL_VERSION:
+    for key, limit in (("device_id", 128), ("firmware", 128),
+                       ("protocol_version", 64), ("gateway_channel", 128)):
+        value = data[key]
+        if not isinstance(value, str) or not value.strip() or len(value) > limit:
+            raise PhysicalCommandError(
+                f"Physical authorization {key} must be bounded non-empty text")
+    if expected_device_id is not None and data["device_id"] != expected_device_id:
         raise PhysicalCommandError(
-            "Physical authorization requires exact V120005 / protocol 01.36")
-    if data["gateway_channel"] != PHYSICAL_CHANNEL:
-        raise PhysicalCommandError("Physical authorization gateway_channel must be inverter_1")
+            "Physical authorization device does not match selected inverter")
+    if expected_firmware is not None and data["firmware"] != expected_firmware:
+        raise PhysicalCommandError(
+            "Physical authorization firmware does not match selected inverter")
+    if expected_protocol_version is not None and \
+            data["protocol_version"] != expected_protocol_version:
+        raise PhysicalCommandError(
+            "Physical authorization protocol does not match selected inverter")
+    if expected_gateway_channel is not None and \
+            data["gateway_channel"] != expected_gateway_channel:
+        raise PhysicalCommandError(
+            "Physical authorization gateway_channel does not match selected inverter")
+    if expected_slave_id is not None and expected_slave_id != 1:
+        raise PhysicalCommandError(
+            "Physical authorization selected slave_id must be exact 1")
     if not isinstance(data["expected_serial_path"], str) or not data[
             "expected_serial_path"].startswith("/dev/serial/by-id/"):
         raise PhysicalCommandError(
@@ -1288,6 +1319,34 @@ class PhysicalCommandClient:
                                 nonce=nonce, request_id=request_id)
 
 
+def _identity_blockers(block, authorization, *, device_id: str, firmware: str,
+                       protocol_version: str | None = None,
+                       gateway_channel: str | None = None,
+                       expected_channel: str | None = None) -> None:
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
+        block("physical_target_identity_mismatch",
+              "Physical command target device_id and firmware must be configured")
+        return
+    if authorization is None:
+        return
+    if authorization.device_id != device_id or \
+            authorization.firmware != firmware or (
+                protocol_version is not None and
+                authorization.protocol_version != protocol_version):
+        block("physical_authorization_identity_mismatch",
+              "Physical authorization identity does not match selected inverter")
+    expected = expected_channel if expected_channel is not None else gateway_channel
+    if expected is not None:
+        if authorization.gateway_channel != expected:
+            block("physical_authorization_scope_mismatch",
+                  "Physical authorization gateway channel does not match selected inverter")
+    elif not isinstance(authorization.gateway_channel, str) or \
+            not authorization.gateway_channel.strip():
+        block("physical_authorization_scope_mismatch",
+              "Physical authorization lacks a gateway channel")
+
+
 def exact_changes_summary(original: Mapping[str, Any],
                           proposed: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     keys = set(original) | set(proposed)
@@ -1298,6 +1357,8 @@ def exact_changes_summary(original: Mapping[str, Any],
 def evaluate_unbalanced_support_preflight(
     *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
     authorization: PhysicalCommandAuthorization | None,
+    protocol_version: str | None = None,
+    gateway_channel: str | None = None,
     original_value: Any, proposed_value: Any, changes: Mapping[str, Any],
     current_value: Any = None, action: str = "apply",
     now: datetime | None = None,
@@ -1325,13 +1386,11 @@ def evaluate_unbalanced_support_preflight(
         block("physical_authorization_missing",
               "No short-lived owner-only physical write authorization file exists")
     else:
-        if authorization.device_id != PHYSICAL_DEVICE_ID or \
-                authorization.firmware != PHYSICAL_FIRMWARE or \
-                authorization.protocol_version != PHYSICAL_PROTOCOL_VERSION:
-            block("physical_authorization_identity_mismatch",
-                  "Physical authorization identity does not match exact ARI")
-        if authorization.gateway_channel != PHYSICAL_CHANNEL or \
-                authorization.function_code != COMMAND_FUNCTION_CODE or \
+        _identity_blockers(
+            block, authorization, device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version,
+            gateway_channel=gateway_channel)
+        if authorization.function_code != COMMAND_FUNCTION_CODE or \
                 not authorization.has_scope(COMMAND_REGISTER_ADDRESS,
                                             COMMAND_REGISTER_WIDTH,
                                             COMMAND_ALLOWED_VALUES):
@@ -1349,9 +1408,14 @@ def evaluate_unbalanced_support_preflight(
             block("physical_authorization_not_current",
                   "Physical authorization is expired or not yet valid")
 
-    if device_id != PHYSICAL_DEVICE_ID or firmware != PHYSICAL_FIRMWARE:
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
         block("physical_target_identity_mismatch",
-              "Physical command is restricted to inverter_home / V120005 / 01.36")
+              "Physical command target device_id and firmware must be configured")
+    elif authorization is None and (
+            not isinstance(device_id, str) or not device_id.strip()):
+        block("physical_target_identity_mismatch",
+              "Physical command target identity is invalid")
 
     unexpected_changes = sorted(key for key in changes if key != "unbalanced_support")
     if unexpected_changes:
@@ -1563,6 +1627,8 @@ def _record_int(record):
 def evaluate_operating_mode_preflight(
     *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
     authorization: PhysicalCommandAuthorization | None,
+    protocol_version: str | None = None,
+    gateway_channel: str | None = None,
     original_value: Any, proposed_value: Any, changes: Mapping[str, Any],
     current_value: Any = None,
     action: str = "apply", now: datetime | None = None,
@@ -1593,13 +1659,11 @@ def evaluate_operating_mode_preflight(
         block("physical_authorization_missing",
               "No short-lived owner-only physical write authorization file exists")
     else:
-        if authorization.device_id != PHYSICAL_DEVICE_ID or \
-                authorization.firmware != PHYSICAL_FIRMWARE or \
-                authorization.protocol_version != PHYSICAL_PROTOCOL_VERSION:
-            block("physical_authorization_identity_mismatch",
-                  "Physical authorization identity does not match exact ARI")
-        if authorization.gateway_channel != PHYSICAL_CHANNEL or \
-                authorization.function_code != COMMAND_FUNCTION_CODE or \
+        _identity_blockers(
+            block, authorization, device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version,
+            gateway_channel=gateway_channel)
+        if authorization.function_code != COMMAND_FUNCTION_CODE or \
                 not authorization.has_scope(OPERATING_MODE_REGISTER_ADDRESS,
                                             OPERATING_MODE_REGISTER_WIDTH,
                                             OPERATING_MODE_ALLOWED_VALUES):
@@ -1617,9 +1681,14 @@ def evaluate_operating_mode_preflight(
             block("physical_authorization_not_current",
                   "Physical authorization is expired or not yet valid")
 
-    if device_id != PHYSICAL_DEVICE_ID or firmware != PHYSICAL_FIRMWARE:
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
         block("physical_target_identity_mismatch",
-              "Physical command is restricted to inverter_home / V120005 / 01.36")
+              "Physical command target device_id and firmware must be configured")
+    elif authorization is None and (
+            not isinstance(device_id, str) or not device_id.strip()):
+        block("physical_target_identity_mismatch",
+              "Physical command target identity is invalid")
 
     unexpected_changes = sorted(key for key in changes if key != "energy_storage_mode")
     if unexpected_changes:
@@ -2011,6 +2080,8 @@ def _check_passive_battery_currents(frame, freshness, schedule, block):
 def evaluate_passive_schedule_preflight(
     *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
     authorization: PhysicalCommandAuthorization | None,
+    protocol_version: str | None = None,
+    gateway_channel: str | None = None,
     current_value: Mapping[str, Any], proposed_value: Mapping[str, Any],
     changes: Mapping[str, Any], action: str = "apply",
     current_mode: int | None = None,
@@ -2072,15 +2143,13 @@ def evaluate_passive_schedule_preflight(
         block("physical_authorization_missing",
               "No short-lived owner-only physical write authorization file exists")
     else:
-        if authorization.device_id != PHYSICAL_DEVICE_ID or \
-                authorization.firmware != PHYSICAL_FIRMWARE or \
-                authorization.protocol_version != PHYSICAL_PROTOCOL_VERSION:
-            block("physical_authorization_identity_mismatch",
-                  "Physical authorization identity does not match exact ARI")
+        _identity_blockers(
+            block, authorization, device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version,
+            gateway_channel=gateway_channel)
         scope = authorization.scope_for(PASSIVE_SCHEDULE_REGISTER_ADDRESS,
                                         schedule_width)
-        if authorization.gateway_channel != PHYSICAL_CHANNEL or \
-                authorization.function_code != COMMAND_FUNCTION_CODE or \
+        if authorization.function_code != COMMAND_FUNCTION_CODE or \
                 scope is None or scope.kind != schedule_kind:
             block("physical_authorization_scope_mismatch",
                   f"Physical authorization does not include exact {scope_label} FC16 "
@@ -2114,9 +2183,14 @@ def evaluate_passive_schedule_preflight(
             block("physical_authorization_not_current",
                   "Physical authorization is expired or not yet valid")
 
-    if device_id != PHYSICAL_DEVICE_ID or firmware != PHYSICAL_FIRMWARE:
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
         block("physical_target_identity_mismatch",
-              "Physical command is restricted to inverter_home / V120005 / 01.36")
+              "Physical command target device_id and firmware must be configured")
+    elif authorization is None and (
+            not isinstance(device_id, str) or not device_id.strip()):
+        block("physical_target_identity_mismatch",
+              "Physical command target identity is invalid")
 
     allowed_changes = set(schedule_fields)
     unexpected = sorted(key for key in changes if key not in allowed_changes)
@@ -2453,10 +2527,17 @@ def evaluate_passive_schedule_preflight(
 
 def build_passive_schedule_plan(device_id: str, firmware: str, *,
                                 proposed_schedule: Mapping[str, Any],
-                                current_schedule: Mapping[str, Any]
+                                current_schedule: Mapping[str, Any],
+                                protocol_version: str | None = None,
+                                gateway_channel: str | None = None,
+                                slave_id: int | None = None,
                                 ) -> dict[str, Any]:
-    if device_id != PHYSICAL_DEVICE_ID or firmware != PHYSICAL_FIRMWARE:
-        raise PhysicalCommandError("Plan identity is not exact ARI V120005")
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
+        raise PhysicalCommandError("Plan identity requires configured device_id and firmware")
+    protocol_version = protocol_version or PHYSICAL_PROTOCOL_VERSION
+    gateway_channel = gateway_channel or PHYSICAL_CHANNEL
+    slave_id = slave_id if slave_id is not None else PHYSICAL_SLAVE_ID
     proposed = _schedule_values_from_block(proposed_schedule)
     current = _schedule_values_from_block(current_schedule)
     words = encode_passive_setpoints(proposed["gdes_w"], proposed["blo_w"],
@@ -2469,10 +2550,10 @@ def build_passive_schedule_plan(device_id: str, firmware: str, *,
         "command_type": "prepare_combined_passive_target",
         "device_id": device_id,
         "firmware": firmware,
-        "protocol_version": PHYSICAL_PROTOCOL_VERSION,
+        "protocol_version": protocol_version,
         "transport": "remote_rtu",
-        "gateway_channel": PHYSICAL_CHANNEL,
-        "slave_id": PHYSICAL_SLAVE_ID,
+        "gateway_channel": gateway_channel,
+        "slave_id": slave_id,
         "function_code": COMMAND_FUNCTION_CODE,
         "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
         "register_width": PASSIVE_SCHEDULE_REGISTER_WIDTH,
@@ -2539,9 +2620,16 @@ def build_passive_schedule_plan(device_id: str, firmware: str, *,
 def build_passive_schedule_extended_plan(
         device_id: str, firmware: str, *,
         proposed_schedule: Mapping[str, Any],
-        current_schedule: Mapping[str, Any]) -> dict[str, Any]:
-    if device_id != PHYSICAL_DEVICE_ID or firmware != PHYSICAL_FIRMWARE:
-        raise PhysicalCommandError("Plan identity is not exact ARI V120005")
+        current_schedule: Mapping[str, Any],
+        protocol_version: str | None = None,
+        gateway_channel: str | None = None,
+        slave_id: int | None = None) -> dict[str, Any]:
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
+        raise PhysicalCommandError("Plan identity requires configured device_id and firmware")
+    protocol_version = protocol_version or PHYSICAL_PROTOCOL_VERSION
+    gateway_channel = gateway_channel or PHYSICAL_CHANNEL
+    slave_id = slave_id if slave_id is not None else PHYSICAL_SLAVE_ID
     proposed = _schedule_values_from_block(
         proposed_schedule, PASSIVE_EXTENDED_FIELDS)
     current = _schedule_values_from_block(
@@ -2557,10 +2645,10 @@ def build_passive_schedule_extended_plan(
         "command_type": "prepare_extended_passive_scheduling_block",
         "device_id": device_id,
         "firmware": firmware,
-        "protocol_version": PHYSICAL_PROTOCOL_VERSION,
+        "protocol_version": protocol_version,
         "transport": "remote_rtu",
-        "gateway_channel": PHYSICAL_CHANNEL,
-        "slave_id": PHYSICAL_SLAVE_ID,
+        "gateway_channel": gateway_channel,
+        "slave_id": slave_id,
         "function_code": COMMAND_FUNCTION_CODE,
         "register_address": PASSIVE_EXTENDED_REGISTER_ADDRESS,
         "register_width": PASSIVE_EXTENDED_REGISTER_WIDTH,
@@ -2640,7 +2728,10 @@ def build_passive_schedule_extended_plan(
 
 
 def build_physical_operating_mode_plan(device_id: str, firmware: str, *,
-                                       value: int, original_value: int
+                                       value: int, original_value: int,
+                                       protocol_version: str | None = None,
+                                       gateway_channel: str | None = None,
+                                       slave_id: int | None = None
                                        ) -> dict[str, Any]:
     """Return the exact reviewed plan for single-register FC16 0x1110 {0,3}."""
     if isinstance(value, bool) or value not in OPERATING_MODE_ALLOWED_VALUES:
@@ -2648,17 +2739,21 @@ def build_physical_operating_mode_plan(device_id: str, firmware: str, *,
     if isinstance(original_value, bool) or \
             original_value not in OPERATING_MODE_ALLOWED_VALUES:
         raise PhysicalCommandError("Captured original operating mode must be 0 or 3")
-    if device_id != PHYSICAL_DEVICE_ID or firmware != PHYSICAL_FIRMWARE:
-        raise PhysicalCommandError("Plan identity is not exact ARI V120005")
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
+        raise PhysicalCommandError("Plan identity requires configured device_id and firmware")
+    protocol_version = protocol_version or PHYSICAL_PROTOCOL_VERSION
+    gateway_channel = gateway_channel or PHYSICAL_CHANNEL
+    slave_id = slave_id if slave_id is not None else PHYSICAL_SLAVE_ID
     return {
         "command_id": str(uuid.uuid4()),
         "command_type": "prepare_operating_mode_transition",
         "device_id": device_id,
         "firmware": firmware,
-        "protocol_version": PHYSICAL_PROTOCOL_VERSION,
+        "protocol_version": protocol_version,
         "transport": "remote_rtu",
-        "gateway_channel": PHYSICAL_CHANNEL,
-        "slave_id": PHYSICAL_SLAVE_ID,
+        "gateway_channel": gateway_channel,
+        "slave_id": slave_id,
         "function_code": COMMAND_FUNCTION_CODE,
         "register_address": OPERATING_MODE_REGISTER_ADDRESS,
         "register_width": OPERATING_MODE_REGISTER_WIDTH,
@@ -2753,6 +2848,8 @@ def remote_power_values_from_config(config: Mapping[str, Any] | None
 def evaluate_remote_power_block_preflight(
     *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
     authorization: PhysicalCommandAuthorization | None,
+    protocol_version: str | None = None,
+    gateway_channel: str | None = None,
     original_value: Any, proposed_value: Any, changes: Mapping[str, Any],
     current_value: Any = None, current_verified_at: str | None = None,
     action: str = "apply", now: datetime | None = None,
@@ -2774,15 +2871,13 @@ def evaluate_remote_power_block_preflight(
         block("physical_authorization_missing",
               "No short-lived owner-only physical write authorization file exists")
     else:
-        if authorization.device_id != PHYSICAL_DEVICE_ID or \
-                authorization.firmware != PHYSICAL_FIRMWARE or \
-                authorization.protocol_version != PHYSICAL_PROTOCOL_VERSION:
-            block("physical_authorization_identity_mismatch",
-                  "Physical authorization identity does not match exact ARI")
+        _identity_blockers(
+            block, authorization, device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version,
+            gateway_channel=gateway_channel)
         scope = authorization.scope_for(
             REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH)
-        if authorization.gateway_channel != PHYSICAL_CHANNEL or \
-                authorization.function_code != COMMAND_FUNCTION_CODE or \
+        if authorization.function_code != COMMAND_FUNCTION_CODE or \
                 scope is None or scope.kind != "remote_power_block":
             block("physical_authorization_scope_mismatch",
                   "Physical authorization does not include exact 0x1105/5 remote "
@@ -2799,9 +2894,14 @@ def evaluate_remote_power_block_preflight(
             block("physical_authorization_not_current",
                   "Physical authorization is expired or not yet valid")
 
-    if device_id != PHYSICAL_DEVICE_ID or firmware != PHYSICAL_FIRMWARE:
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
         block("physical_target_identity_mismatch",
-              "Physical command is restricted to inverter_home / V120005 / 01.36")
+              "Physical command target device_id and firmware must be configured")
+    elif authorization is None and (
+            not isinstance(device_id, str) or not device_id.strip()):
+        block("physical_target_identity_mismatch",
+              "Physical command target identity is invalid")
 
     unexpected = sorted(set(changes) - set(REMOTE_POWER_FIELDS))
     if unexpected:
@@ -3059,9 +3159,16 @@ def evaluate_remote_power_block_preflight(
 
 def build_remote_power_block_plan(device_id: str, firmware: str, *,
                                   proposed: Mapping[str, Any],
-                                  current: Mapping[str, Any]) -> dict[str, Any]:
-    if device_id != PHYSICAL_DEVICE_ID or firmware != PHYSICAL_FIRMWARE:
-        raise PhysicalCommandError("Plan identity is not exact ARI V120005")
+                                  current: Mapping[str, Any],
+                                  protocol_version: str | None = None,
+                                  gateway_channel: str | None = None,
+                                  slave_id: int | None = None) -> dict[str, Any]:
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
+        raise PhysicalCommandError("Plan identity requires configured device_id and firmware")
+    protocol_version = protocol_version or PHYSICAL_PROTOCOL_VERSION
+    gateway_channel = gateway_channel or PHYSICAL_CHANNEL
+    slave_id = slave_id if slave_id is not None else PHYSICAL_SLAVE_ID
     ok, reason = validate_remote_power_values(proposed)
     if not ok:
         raise PhysicalCommandError(f"Proposed 0x1105/5 block invalid: {reason}")
@@ -3074,10 +3181,10 @@ def build_remote_power_block_plan(device_id: str, firmware: str, *,
         "command_type": "prepare_remote_power_block",
         "device_id": device_id,
         "firmware": firmware,
-        "protocol_version": PHYSICAL_PROTOCOL_VERSION,
+        "protocol_version": protocol_version,
         "transport": "remote_rtu",
-        "gateway_channel": PHYSICAL_CHANNEL,
-        "slave_id": PHYSICAL_SLAVE_ID,
+        "gateway_channel": gateway_channel,
+        "slave_id": slave_id,
         "function_code": COMMAND_FUNCTION_CODE,
         "register_address": REMOTE_POWER_BLOCK_ADDRESS,
         "register_width": REMOTE_POWER_BLOCK_WIDTH,
@@ -3159,12 +3266,21 @@ def build_remote_power_block_plan(device_id: str, firmware: str, *,
 def build_physical_command_plan(device_id: str, firmware: str, *, value: int,
                                 original_value: int,
                                 register_address: int = COMMAND_REGISTER_ADDRESS,
-                                register_width: int | None = None
+                                register_width: int | None = None,
+                                protocol_version: str | None = None,
+                                gateway_channel: str | None = None,
+                                slave_id: int | None = None
                                 ) -> dict[str, Any]:
     """Return the exact reviewed plan for a supported physical command."""
+    identity = {
+        "protocol_version": protocol_version,
+        "gateway_channel": gateway_channel,
+        "slave_id": slave_id,
+    }
     if register_address == OPERATING_MODE_REGISTER_ADDRESS:
         return build_physical_operating_mode_plan(
-            device_id, firmware, value=value, original_value=original_value)
+            device_id, firmware, value=value, original_value=original_value,
+            **identity)
     if register_address == PASSIVE_SCHEDULE_REGISTER_ADDRESS:
         extended = (
             register_width == PASSIVE_EXTENDED_REGISTER_WIDTH or
@@ -3173,29 +3289,34 @@ def build_physical_command_plan(device_id: str, firmware: str, *, value: int,
         if extended:
             return build_passive_schedule_extended_plan(
                 device_id, firmware, proposed_schedule=value,
-                current_schedule=original_value)
+                current_schedule=original_value, **identity)
         return build_passive_schedule_plan(
             device_id, firmware, proposed_schedule=value,
-            current_schedule=original_value)
+            current_schedule=original_value, **identity)
     if register_address == REMOTE_POWER_BLOCK_ADDRESS:
         return build_remote_power_block_plan(
-            device_id, firmware, proposed=value, current=original_value)
+            device_id, firmware, proposed=value, current=original_value,
+            **identity)
     if register_address != COMMAND_REGISTER_ADDRESS:
         raise PhysicalCommandError(
             "Physical command register must be exact 0x1038, 0x1110, 0x1187 or 0x1105")
     if isinstance(value, bool) or value not in COMMAND_ALLOWED_VALUES:
         raise PhysicalCommandError("Unbalanced Support value must be 0 or 1")
-    if device_id != PHYSICAL_DEVICE_ID or firmware != PHYSICAL_FIRMWARE:
-        raise PhysicalCommandError("Plan identity is not exact ARI V120005")
+    if not isinstance(device_id, str) or not device_id.strip() or \
+            not isinstance(firmware, str) or not firmware.strip():
+        raise PhysicalCommandError("Plan identity requires configured device_id and firmware")
+    protocol_version = protocol_version or PHYSICAL_PROTOCOL_VERSION
+    gateway_channel = gateway_channel or PHYSICAL_CHANNEL
+    slave_id = slave_id if slave_id is not None else PHYSICAL_SLAVE_ID
     return {
         "command_id": str(uuid.uuid4()),
         "command_type": "prepare_unbalanced_support_mode",
         "device_id": device_id,
         "firmware": firmware,
-        "protocol_version": PHYSICAL_PROTOCOL_VERSION,
+        "protocol_version": protocol_version,
         "transport": "remote_rtu",
-        "gateway_channel": PHYSICAL_CHANNEL,
-        "slave_id": PHYSICAL_SLAVE_ID,
+        "gateway_channel": gateway_channel,
+        "slave_id": slave_id,
         "function_code": COMMAND_FUNCTION_CODE,
         "register_address": COMMAND_REGISTER_ADDRESS,
         "register_width": COMMAND_REGISTER_WIDTH,

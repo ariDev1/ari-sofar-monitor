@@ -998,3 +998,41 @@ performed.
   never automatically renewed. Command budgets, register bounds, gateway
   validation, protections, freshness requirements, readback verification and
   restoration ordering are unchanged.
+
+
+## 10. Device-independent multi-inverter control (2026-12-18)
+
+The permanent Labor-forbidden restriction is removed. Control availability is
+now resolved per configured inverter from explicit device configuration,
+firmware/protocol profile, register definitions, persisted capability masks,
+active communication transport and per-device commissioning:
+
+* Device TOML fields: `protocol_version`, `control_enabled`,
+  `control_commissioned_commands` and optional `control_disabled_reason` (flat
+  keys or `[devices.control]` with `enabled`, `commissioned_commands`,
+  `disabled_reason`). An explicit empty `commissioned_commands` list disables
+  inherited commissioning even for ARI firmware.
+* `control_capabilities` / `capabilities` in `/control` state and
+  `manual_research.authorization_setup` reports each command and function as
+  implemented, firmware-registered, transport-supported, commissioned,
+  available, unavailable or unsupported, with reasons. ARI's reviewed
+  V120005/01.36 profile keeps its existing remote-RTU gateway path;
+  V112351/01.08 has read-verified registers but no inherited commissioning.
+* Labor's current SOLARMAN V5 transport is read-only for control. Physical
+  writes require dedicated RS485 hardware (inverter RS485 or isolated bus tap),
+  a persistent `/dev/serial/by-id/...` adapter on a gateway host, an
+  authenticated `remote_rtu` channel, a separate owner-only command token,
+  per-device authorization template, firmware write verification and explicit
+  commissioning. No write is attempted over SOLARMAN V5.
+* Authorizations use per-device paths (`...-<device_id>.json`; ARI keeps the
+  legacy default path), and templates may pin `device_id`/`firmware`/
+  `protocol_version`. Sessions, snapshots, recovery captures, audit sessions,
+  command plans, preflight checks and restoration all bind the selected
+  inverter/identity/channel. Cross-device authorization reuse is refused.
+* The gateway `[command]` identity fields are configurable instead of fixed to
+  ARI, while retaining exact FC16 allowlists, channel/serial binding and
+  separate read/write tokens.
+* The UI navigation label and control-panel subtitle show the selected
+  inverter; unavailable physical controls display a concise reason (for
+  example SOLARMAN V5 read-only / dedicated RS485 required) while actual
+  verified readbacks remain visible and technical details stay in Diagnostics.
