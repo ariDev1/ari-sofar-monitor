@@ -1,14 +1,16 @@
 # Inverter control software commissioning baseline
 
-Status: 2026-12-18, branch `research/external-energy-management`, revised
-after Rene's supervised ARI physical commissioning and the remote on/off
-read-only/write-rule deployment increment. This is the authoritative
-software/physical-commissioning baseline for systematic electrical research at
-ARI and Labor. It is **not** a write allowlist. All five existing gateway
-command rules were preserved; the reviewed `0x1104/1` read interval and exact
-`0x1104/1 {0,1}` FC16 rule plus matching source patch were added and verified
-read-only. No physical write was performed and the control remains
-uncommissioned.
+Status: 2026-12-19, branch `research/external-energy-management`, revised
+after ARI supervised Remote on/off `0x1104/1` physical commissioning. This is
+the authoritative software/physical-commissioning baseline for systematic
+electrical research at ARI and Labor. It is **not** a write allowlist. All
+five existing gateway command rules were preserved; the reviewed `0x1104/1`
+read interval and exact `0x1104/1 {0,1}` FC16 rule plus matching source patch
+were deployed earlier and remain unchanged. On 2026-12-19 the supervised ARI
+Self-use Remote on/off sequence `1→0→1` completed with exact immediate
+readbacks and restoration; Remote on/off is now physically commissioned for
+ARI `inverter_home` `V120005`/`01.36` Self-use only, remains explicit-opt-in,
+and is never electrical isolation.
 
 Evidence dimensions are deliberately separate and never interchangeable:
 **documented** → **readable/FC03 verified** → **software implemented** →
@@ -35,7 +37,7 @@ electrical regulation, priority, settling or energy-transfer outcome.
 | PCC purchase `0x106A/1`, `0x106B/1`; bias `0x1069/1` | Display only | No write rule | Unverified | **No** | Not modified | Mask declares unsupported; `0x1069` strictly read-only calibration. No procedure. |
 | Peak Shaving `0x1110=4`, `0x1130–0x1135` | Display/matrix only | No write rule | Unverified | **No** | Not modified | Parameters unread/conflicting/mask-unsupported; not offered. Needs read-only acquisition and semantics first. |
 | TOU `0x1110=1` / timed `0x1110=2`, `0x1112`, `0x1113–0x112F` | Display/matrix only | No write rule | Unverified | **No** | Not modified | Rule/selector semantics not acquired; not exposed. |
-| Remote on/off `0x1104/1` | **Yes — software implemented, gated, uncommissioned** | **Read-only interval + exact `0x1104/1 {0,1}` write rule deployed and verified** (6 rules, 35 read intervals; capability `verified_supported`, opt-in available) | Self-use applicable; Passive/others fail closed | **No** | **No** (fresh ARI readback `[1]` preserved) | Kept in collapsed Commissioning. Not electrical isolation. **Supervised commissioning postponed because local LCD recovery is currently unavailable.** Fresh ARI candidate10 readback `[1]` verified `2026-12-18T18:23:28Z`; requires fresh preflight/readback, supervised FC16 acceptance/grouping/recovery verification and exact original `[1]`/`[0]` restoration after local recovery is available. |
+| Remote on/off `0x1104/1` | **Yes — software implemented and physically commissioned (ARI Self-use 2026-12-19)** | **Read-only interval + exact `0x1104/1 {0,1}` write rule deployed and verified** (6 rules, 35 read intervals; capability `verified_supported`) | Self-use `0` commissioned; Passive/others fail closed | **Yes** (ARI `[1]→[0]`, session `90fd69d8`) | **Yes** (`[0]→[1]`) | Physically commissioned for ARI `inverter_home` `V120005`/`01.36` Self-use only and exposed with normal Inverter AC controls; explicit `remote_on_off` opt-in remains mandatory. FC16 write ACK + immediate FC03 readbacks verified; RS485 remained available while stopped; expected fault 162 `RemoteShutdown` appeared only while stopped and cleared after restore; state returned to grid-connected `2`; exact original restored and session ended with no unresolved restoration. Operational stop/start only, **not electrical isolation**; any other/unmapped fault still blocks. |
 | SVG `0x110C/1`; ramp `0x110A`, response `0x110B` | Display/research only | No write rule | Unverified | **No** | Not modified | `0x110C` mask-unsupported; `0x110A` units/grouping conflict; `0x110B` interaction/fresh readback unresolved. |
 | Per-phase active/reactive setpoints / future mechanisms | None documented | None | None | **No** | Not modified | No validated API found. Requires manufacturer/evidence validation before implementation; Unbalanced Support is not a per-phase power target. |
 
@@ -189,15 +191,28 @@ items are evidenced; electrical regulation remains a separate research record.
       `/control` actual `1`, `physical_readback_complete=true`). Labor remains
       candidate8/read-only with no `0x1104` plan; 2026-12-16 research `[1]` on
       Labor is historical only.
-- [ ] Supervised ARI physical write/readback/observation/restoration — **not
-      physically commissioned**; **postponed because independent local LCD
-      recovery is currently unavailable**. V1.22 write-address note `0x10A5`
-      is treated as an apparent typo; FC16 acceptance/grouping and power-off
-      recovery remain unverified. Stopped-state `0→1` restore preflight no longer
-      requires on-grid state `2` (or unchanged schedule/mode preflights during
-      standalone recovery) while all other mandatory evidence and protections
-      remain; only documented fault 162 `RemoteShutdown` is excluded during
-      that specific restore. See
+- [x] Supervised ARI physical write/readback/observation/restoration —
+      **physically commissioned 2026-12-19** in verified Self-use
+      (`inverter_home`, `V120005`/`01.36`, session
+      `90fd69d8-8db6-4225-b5bb-5f31e8318bfa`): `0x1104` `1→0` FC16 request
+      acknowledged with immediate FC03 readback `[0]` at
+      `08:25:56.074456Z`, then exact restoration `0→1` acknowledged with
+      immediate FC03 readback `[1]` at `08:26:43.058543Z`. Operating state
+      moved from grid-connected `2` to `0`, expected fault 162
+      `RemoteShutdown` (word 11 address `0x040F` bit 1) was active only while
+      stopped and cleared by `08:26:44.837Z`, RS485/FC03 acquisition stayed
+      healthy throughout (including 44 persisted signed AC LOAD samples per
+      channel: total `160–170 W`, L1 `60–80 W`, L2 `0 W`, L3 `90–110 W`),
+      and operating state returned to grid-connected `2` at
+      `08:26:53.195Z`. Session ended
+      `ended_after_physical_restoration`; original and final verified values
+      matched across all 17 captured fields, restoration verified, no uncertain
+      write and no unresolved restoration. Device-bound evidence is recorded in
+      `CONTROL_COMMISSIONING_EVIDENCE`; V1.22 `0x10A5` remains an apparent
+      typo, other modes/devices remain uncommissioned/fail-closed, all
+      protections remain in force, and any active/unmapped fault other than
+      the narrowly excluded fault 162 during stopped-state restore still
+      blocks. See
       [commissioning readiness and gateway deployment plan](research/remote-on-off-0x1104-commissioning-plan.md).
 
 **Unbalanced Support (`0x1038/1`)**
@@ -412,53 +427,40 @@ bounded schedule rules apply: Passive `3` prerequisite, exact ten-word block
 proposal within explicit scope, immediate readback, measured sign/scope
 verification and exact ten-word original restoration before mode restoration.
 
-### 7.7 Remote on/off `0x1104/1` — gateway rule deployed, supervised commissioning postponed
+### 7.7 Remote on/off `0x1104/1` — physically commissioned (ARI Self-use, 2026-12-19)
 
-**Do not start the physical procedure while independent local LCD recovery is
-unavailable.** The gateway rule remains deployed and uncommissioned; no
-physical write has been performed.
+Supervised ARI physical commissioning completed on 2026-12-19 without retry or
+additional writes beyond the single intended `1→0→1` sequence:
 
-1. The exact read-only `0x1104/1` interval, candidate10 acquisition and exact
-   `0x1104/1 {0,1}` FC16 gateway rule/matching source patch are deployed and
-   verified read-only (`2026-12-18T18:22:24Z`; exactly 6 command rules, 35
-   read intervals; capability `verified_supported`; opt-in available/offered).
-   Backups, diffs, checksums, staged validation and `rollback.sh` are retained
-   in the owner-only `remote-on-off-write-deploy-20261218T182224Z` directory on
-   Omarchy; read-only deployment evidence is in
-   `remote-on-off-read-20261218T180640Z`. Do not add a generic write route or
-   broaden any other rule.
-2. Preconditions for supervised physical commissioning: ARI selected
-   (`inverter_home`, `V120005`/`01.36`, channel `inverter_1`, slave 1);
-   verified Self-use mode `0x1110=0`, on-grid state `2` for apply; fresh
-   electrical/fault/BMS/remote1-mask and fresh `0x1104` readback `[1]` (latest
-   verified `2026-12-18T18:23:28Z`); explicit `remote_on_off` opt-in
-   authorization with exact `{0,1}` scope. Confirm `independent_shutdown_ready`
-   and keep independent electrical shutdown ready — `0x1104=0` is an
-   operational stop, **not electrical isolation**. Manufacturer documentation
-   does not establish RS485 connectivity or remote restart while stopped; the
-   local LCD `Advanced Settings - Switch On/Off - Switch On` path must be
-   available.
-3. First bounded command: target `0` (power off) from `[1]`; verify gateway
-   ACK, immediate FC03 readback `[0]`, classification `verified_readback`;
-   observe inverter operating state, PCC L1/L2/L3/total, inverter AC, battery,
-   PV, DC bus, faults/BMS and communication continuity over a bounded window.
-   Power-off may stop conversion/export and protocol/communication behaviour is
-   not guaranteed.
-4. Restore exact captured original `[1]` (power on); verify readback,
-   classification and recovery/start behavior; then finish session and confirm
-   no active authorization remains. No automatic retries. Restoring `0→1` from
-   verified operational stop does not require on-grid state `2`; it still
-   requires authorization/identity/original binding, mask, mode readback,
-   freshness, fault/BMS protections, fresh pre-write and immediate post-write
-   `0x1104` readback. Only documented `RemoteShutdown` fault 162 is excluded
-   during that stopped-state restore; any other/unknown active fault or missing
-   required evidence still blocks (use local LCD recovery instead).
-5. Abort on preflight failure, readback mismatch, exception, unexpected
-   fault/BMS/state change, loss of control communication, or operator stop. If
-   readback/communication fails after transmission, treat as uncertain write
-   and use explicit reconciliation/restoration; never retry blindly. Full
-   concise operator procedure:
-   [commissioning readiness and gateway deployment plan](research/remote-on-off-0x1104-commissioning-plan.md).
+- Session `90fd69d8-8db6-4225-b5bb-5f31e8318bfa` started `08:24:46.545870Z`
+  and finished `08:26:43.298267Z` with status
+  `ended_after_physical_restoration`; audit hash chains for both the control
+  and physical event streams are intact.
+- Stop apply (`1→0`): FC16 request `01 10 11 04 00 01 02 00 00 A6 D5`,
+  acknowledged response `01 10 11 04 00 01 45 34`, immediate FC03 readback
+  `[0]` match at `08:25:56.074456Z`.
+- Exact restore (`0→1`): FC16 request `01 10 11 04 00 01 02 00 01 67 15`,
+  acknowledged response `01 10 11 04 00 01 45 34`, immediate FC03 readback
+  `[1]` match at `08:26:43.058543Z`.
+- While stopped, persisted cycles continued with `communication_outcome=success`
+  and fresh fault/BMS/mode auxiliary reads; RS485/FC03 remained available over
+  the bounded stop interval. Operating state changed `2→0` and returned
+  `0→1→2`, reaching grid-connected `2` at `08:26:53.195Z` with conversion
+  recovery observed afterward.
+- Fault word 11 (`0x040F`, bit 1) decoded as fault 162 `RemoteShutdown` was
+  the only active fault bit while stopped; it cleared after restore
+  (`08:26:44.837Z` reads all zero). Fault 162 remains narrowly excluded only
+  for restoration from verified operational stop; any other or unmapped active
+  fault still blocks, and apply still requires fault-free evidence.
+- Original and final verified values matched across all 17 captured fields;
+  restoration verified, uncertain-write reconciliation null, no active
+  authorization or unresolved restoration remains.
+
+The control is now exposed with normal **Inverter AC** controls for ARI
+Self-use as an explicit-opt-in commissioned control; uncommissioned/mode-limited
+or unavailable gateway states remain in Commissioning. `0x1104=0` remains an
+operational stop, **never electrical isolation**, and Labor/Passive/other modes
+remain fail-closed. Gateway rules were not modified.
 
 ### 7.8 Future validated mechanisms
 
@@ -531,12 +533,16 @@ preserved), 35 read intervals, unchanged serial/auth/ownership, no quarantine.
 Production capability reports `gateway_capability_available=true`,
 `gateway_capability_status=verified_supported`, and explicit
 `remote_on_off` opt-in `available=true`/`offered=true`; fresh post-deployment
-ARI readback `18:23:28Z` is `[1]`. **No physical Modbus write,
-authorization-file creation or active session occurred/remains.** The control
-stays in collapsed Commissioning as explicitly opted-in but uncommissioned.
-Backups, diffs, checksums, staged validation and `rollback.sh` are in the
-owner-only `remote-on-off-write-deploy-20261218T182224Z` directory. See
+ARI readback `18:23:28Z` is `[1]`. That 2026-12-18 increment performed no
+physical write. On 2026-12-19 the separately authorized ARI Self-use
+commissioning session `90fd69d8-8db6-4225-b5bb-5f31e8318bfa` completed the
+single `1→0→1` sequence with exact readbacks, expected fault 162 only while
+stopped, fault clearance after restore, return to grid-connected state 2, and
+a completed session with no unresolved restoration; the control is now
+explicit-opt-in commissioned for ARI and exposed with normal Inverter AC
+controls. Backups, diffs, checksums, staged validation and `rollback.sh` remain
+in the owner-only `remote-on-off-write-deploy-20261218T182224Z` directory. See
 [remote on/off 0x1104 control](research/remote-on-off-0x1104-control.md),
 [commissioning readiness and deployment plan](research/remote-on-off-0x1104-commissioning-plan.md)
-and `docs/research/control-coverage-and-latency.md` for remaining blockers and
-the next separately authorized supervised commissioning steps.
+and `docs/research/control-coverage-and-latency.md` for full evidence and
+remaining other-mode/device restrictions.

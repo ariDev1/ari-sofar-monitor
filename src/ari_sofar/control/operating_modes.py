@@ -246,12 +246,15 @@ EVIDENCE_NOTES = (
     "ARI V120005/01.36 commissioning evidence: Self-use<->Passive transitions, "
     "reactive Q in Self-use/on-grid and six-word Passive Gdes/Blo/Bup writes "
     "readback-verified.",
+    "ARI Self-use remote on/off 0x1104/1 was physically commissioned on "
+    "2026-12-19 (1→0→1 readback-verified; expected fault 162 RemoteShutdown "
+    "while stopped, cleared after restore, grid-connected state 2 restored).",
     "No commissioning evidence establishes AC regulation, feed-in limitation, "
     "remote on/off or Unbalanced Support behavior in Passive or other operating "
     "modes; those cells remain applicability_not_verified and fail closed.",
     "PF/active limits, Unbalanced Support (once rejected 0x04), extended Passive "
-    "scheduling, feed-in limitation and remote on/off remain awaiting physical "
-    "commissioning where applicable.",
+    "scheduling and feed-in limitation remain awaiting physical commissioning "
+    "where applicable; remote on/off remains explicit-authorization opt-in.",
 )
 
 

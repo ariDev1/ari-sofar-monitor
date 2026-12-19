@@ -6262,9 +6262,11 @@ def test_remote_on_off_apply_exact_restore_and_audit_synthetic(tmp_path):
             assert control["software_implemented"] is True
             assert control["gateway_capability_available"] is True
             assert control["operating_mode_applicability_verified"] is True
-            assert control["physical_commissioning_completed"] is False
+            assert control["physical_commissioning_completed"] is True
+            assert control["status"] == "physically_commissioned"
             assert control["active_authorization_available"] is True
             assert "not electrical isolation" in control["semantics_note"].lower()
+            assert "fault 162 remoteshutdown" in control["semantics_note"].lower()
             setup = state["manual_research"]["authorization_setup"]
             assert setup["remote_on_off"]["available"] is True
             assert "remote_on_off" in setup["request_fields"]

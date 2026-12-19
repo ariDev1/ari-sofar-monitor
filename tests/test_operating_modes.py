@@ -49,13 +49,20 @@ def test_operating_mode_matrix_distinguishes_all_required_statuses():
         "feed_in_limit": {"available": True, "status": "verified_supported",
                           "reason": None, "observed_at": None,
                           "gateway_rule": {"register_address": 0x1023,
-                                           "width": 2, "function_code": 16}}}
+                                           "width": 2, "function_code": 16}},
+        "remote_on_off": {"available": True, "status": "verified_supported",
+                          "reason": None, "observed_at": None,
+                          "gateway_rule": {"register_address": 0x1104,
+                                           "width": 1, "function_code": 16}}}
     caps_self_use_gateway = resolve_control_capabilities(
         device, gateway_commands=gateway_commands, current_operating_mode=0)
     gateway_functions = _functions(caps_self_use_gateway)
     assert gateway_functions["feed_in_limit"]["operating_mode_status"] == "applicable"
     assert gateway_functions["feed_in_limit"]["physical_command_verified"] is True
     assert gateway_functions["feed_in_limit"]["restoration_verified"] is True
+    assert gateway_functions["remote_on_off"]["operating_mode_status"] == "applicable"
+    assert gateway_functions["remote_on_off"]["physical_command_verified"] is True
+    assert gateway_functions["remote_on_off"]["restoration_verified"] is True
 
     # Passive: Gdes/Blo/Bup applicable; AC regulation and feed-in limitation
     # applicability are not assumed and remain unverified.
@@ -64,7 +71,7 @@ def test_operating_mode_matrix_distinguishes_all_required_statuses():
         assert passive[key]["operating_mode_status"] == "applicable"
     for key in ("reactive_power_target", "power_factor_target",
                 "active_output_limit", "active_input_limit",
-                "unbalanced_support", "feed_in_limit"):
+                "unbalanced_support", "feed_in_limit", "remote_on_off"):
         assert passive[key]["operating_mode_status"] == (
             "applicability_not_verified"), key
     assert passive["extended_passive_schedule"]["operating_mode_status"] == (
@@ -73,7 +80,7 @@ def test_operating_mode_matrix_distinguishes_all_required_statuses():
     # Unverified/other mode fails closed for everything except mode selection.
     for key in ("gdes", "reactive_power_target", "power_factor_target",
                 "active_output_limit", "active_input_limit",
-                "unbalanced_support", "feed_in_limit"):
+                "unbalanced_support", "feed_in_limit", "remote_on_off"):
         assert unknown[key]["operating_mode_status"] == (
             "applicability_not_verified"), key
 

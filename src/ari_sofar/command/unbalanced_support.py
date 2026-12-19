@@ -3736,17 +3736,20 @@ def evaluate_remote_on_off_preflight(
              "Manufacturer documentation documents the 0x1104 power on/off "
              "control and the local LCD Advanced Settings - Switch On/Off - "
              "Switch On recovery path (manual V13.2 sections 7.4.3 item 10 and "
-             "8.1.1), but does not explicitly establish continued RS485 "
+             "8.1.1), but does not explicitly guarantee continued RS485 "
              "communication or remote restart availability while the inverter "
-             "is operationally stopped. Local LCD recovery and independent "
-             "electrical shutdown must be available.")
+             "is operationally stopped. ARI commissioning on 2026-12-19 "
+             "observed RS485 and remote power-on restore working while stopped; "
+             "keep local LCD recovery and independent electrical shutdown "
+             "available as safeguards for other devices/modes/faults.")
     if action == "apply" and proposed_value == 0:
         warn("remote_on_off_power_off_rs485_continuity_unverified",
              "Power off is an operational stop, not electrical isolation. "
-             "Manufacturer documentation does not establish that RS485 "
-             "communication or remote restart remains available while stopped; "
-             "prepare the independent local LCD Switch On/Off recovery path and "
-             "independent electrical shutdown before applying.")
+             "ARI commissioning on 2026-12-19 observed continued RS485/FC03 "
+             "communication while stopped, but other devices/modes are not "
+             "assumed to share this behavior; prepare the independent local LCD "
+             "Switch On/Off recovery path and independent electrical shutdown "
+             "before applying.")
     if not blockers:
         if not scope.validate_words([proposed_value]):
             block("remote_on_off_proposed_outside_authorized_bounds",
@@ -3813,7 +3816,9 @@ def evaluate_remote_on_off_preflight(
          "0x1104 is documented as single-word U16 {0 power off, 1 power on} in "
          "2021/V1.22/V1.41/V1.43 and physically reads [1] on ARI/Labor. The "
          "V1.22 write note prints 0x10A5 (apparent documentation typo vs readable "
-         "0x1104); V120005/01.36 FC16 acceptance/grouping remains unverified.")
+         "0x1104). ARI V120005/01.36 Self-use FC16 0x1104/1 acceptance, "
+         "immediate FC03 readback and exact restoration were verified on "
+         "2026-12-19; other firmware/modes remain unverified.")
     warn("remote_on_off_not_electrical_isolation",
          "0x1104 is a remote operational power on/off control, not electrical "
          "isolation or a protection setting. It must never be presented as "
@@ -3821,8 +3826,8 @@ def evaluate_remote_on_off_preflight(
          "protections are not modified.")
     warn("remote_on_off_interactions_unverified",
          "Interaction/priority with Passive scheduling, feed-in limitation, "
-         "real-time 0x1105/5 regulation, battery BMS limits and recovery after "
-         "power-off is not documented locally and requires supervised measurement.")
+         "real-time 0x1105/5 regulation and battery BMS limits remains "
+         "unverified outside the commissioned ARI Self-use stop/restore path.")
 
     validation = getattr(frame, "validation", None)
     if validation is None or not validation.identity_valid or validation.errors:
@@ -3909,9 +3914,10 @@ def evaluate_remote_on_off_preflight(
                      "V1.22 fault map fault 162 RemoteShutdown is active while "
                      "restoring captured original power on 0x1104=1 from "
                      "verified operational stop; this documented remote-shutdown "
-                     "indication is expected and excluded from the restore "
-                     "blocker only for this stopped-state restore. Any other "
-                     "active/unmapped fault bit still aborts.",
+                     "indication is expected for the intentional stop (observed "
+                     "on ARI 2026-12-19 and cleared after restore) and excluded "
+                     "from the restore blocker only for this stopped-state "
+                     "restore. Any other active/unmapped fault bit still aborts.",
                      expected_faults=expected_remote_shutdown)
         if active or unknown_active:
             block("confirmed_or_unknown_fault_active",
@@ -3976,9 +3982,12 @@ def evaluate_remote_on_off_preflight(
                  "verified operational stop 0x1104=0 does not require on-grid "
                  "state 2 because that is an apply-time precondition; all other "
                  "authorization, readback, freshness and fault/BMS protections "
-                 "remain in force. V120005/01.36 write acceptance, grouping, "
-                 "power-off recovery and interactions remain unverified and "
-                 "require supervised commissioning."),
+                 "remain in force. ARI V120005/01.36 Self-use FC16 0x1104/1 "
+                 "acceptance, immediate readback and exact restoration were "
+                 "physically verified on 2026-12-19; expected fault 162 "
+                 "RemoteShutdown appeared only while intentionally stopped and "
+                 "cleared after restore, while any other active/unmapped fault "
+                 "still blocks. Other firmware/modes remain unverified."),
     }
 
 
@@ -4019,11 +4028,13 @@ def build_remote_on_off_plan(device_id: str, firmware: str, *,
             "raw_words": [proposed],
             "decoded": {REMOTE_ON_OFF_FIELD: proposed}},
         "expected_electrical_response": (
-            "Remote power off may stop inverter power conversion/export and power "
-            "on may resume autonomous conversion. This is an operational control, "
-            "not electrical isolation; actual battery/PV/grid behavior, timing "
-            "and recovery are not guaranteed by documentation and must be measured "
-            "under supervision."),
+            "Remote power off stops inverter power conversion/export as an "
+            "operational stop and power on resumes autonomous conversion. ARI "
+            "commissioning on 2026-12-19 observed fault 162 RemoteShutdown only "
+            "while intentionally stopped and cleared after exact 0→1 restore; "
+            "any other or unmapped fault remains unexpected and blocking. This "
+            "is not electrical isolation; actual timing/recovery remains "
+            "supervised."),
         "documented_sources": [
             "SOFAR 2021-10-14 PDF Remote Control 0x1104",
             "SOFAR G3 V1.22 sheet 3 row 610 Remote_On_Off_Control",

@@ -258,13 +258,18 @@ restore returned `ALREADY_ORIGINAL_NO_WRITE` without transmitting, the session
 ended, and the temporary authorization was removed. No retry or additional
 register write occurred.
 
-## 10. Remote on/off 0x1104/1 — implemented, gated and uncommissioned
+## 10. Remote on/off 0x1104/1 — implemented, gated and commissioned (ARI Self-use 2026-12-19)
 
-Status 2026-12-18: the exact single-word FC16 `0x1104/1` `{0 power off, 1 power
+Status 2026-12-19: the exact single-word FC16 `0x1104/1` `{0 power off, 1 power
 on}` control is software-implemented behind an explicit `remote_on_off`
-authorization opt-in and exact deployed gateway rule verification. It is kept
-inside the collapsed **Commissioning** section (not the normal AC regulation
-block) and is never presented as electrical isolation or independent shutdown.
+authorization opt-in and exact deployed gateway rule verification. It was
+physically commissioned for ARI `inverter_home` `V120005`/`01.36` Self-use on
+2026-12-19 and is exposed with normal **Inverter AC** controls in that mode;
+uncommissioned, mode-limited or gateway-unavailable states remain in the
+Commissioning section. It is never presented as electrical isolation or
+independent shutdown. See section 31 for the persisted commissioning evidence.
+
+The original 2026-12-18 implementation baseline is retained below:
 
 * Scope kind `remote_on_off`, register `0x1104`, width `1`, allowed values
   `{0, 1}`; explicit opt-in field `remote_on_off` adds only this scope.
@@ -1452,3 +1457,58 @@ monitoring-only scope, Commissioning description/restriction, DC input label,
 and that Passive Gdes/Blo/Bup still produce exactly one six-word schedule write.
 No physical Modbus write or configuration/gateway permission change is part of
 this interface change.
+
+## 31. Remote on/off `0x1104/1` physical commissioning evidence (2026-12-19)
+
+Read-only review of the persisted audit and acquisition evidence confirmed a
+successful supervised ARI (`inverter_home`, `V120005`/`01.36`) Self-use Remote
+on/off commissioning session:
+
+* **Session:** `90fd69d8-8db6-4225-b5bb-5f31e8318bfa`, started
+  `2026-12-19T08:24:46.545870+00:00`, finished
+  `2026-12-19T08:26:43.298267+00:00`, status
+  `ended_after_physical_restoration`; control and physical audit hash chains
+  both verified; recovery snapshot session
+  `3e0c7dc4-dac4-4771-8a97-f9acde072326` records `remote_on_off_used=true`;
+  original and final verified values match across all 17 captured fields and
+  no unresolved restoration/active authorization remains.
+* **Stop (`1→0`):** FC16 `0x1104` request
+  `01 10 11 04 00 01 02 00 00 A6 D5`, acknowledged response
+  `01 10 11 04 00 01 45 34`, write ACK, immediate gateway FC03 readback
+  `[0]` matching expected `0` at `08:25:56.074456Z` (classified
+  `verified_readback`).
+* **Restore (`0→1`):** FC16 `0x1104` request
+  `01 10 11 04 00 01 02 00 01 67 15`, acknowledged response
+  `01 10 11 04 00 01 45 34`, immediate FC03 readback `[1]` matching captured
+  original at `08:26:43.058543Z`; restoration sequence completed with
+  `restoration_verified=true` and `uncertain_write_reconciliation=null`.
+* **RS485 availability during shutdown:** persisted acquisition cycles
+  continued with `communication_outcome=success` through the stopped interval
+  (`08:25:56`–`08:26:43`), and fresh fault/BMS/mode auxiliary blocks were
+  acquired successfully. Remote restart via the same channel succeeded.
+* **Expected RemoteShutdown fault:** fault word 11 (`0x040F`, bit 1) decoded
+  as fault 162 `RemoteShutdown` was the only active fault bit while stopped
+  (first read `08:25:57.965Z`, present through `08:26:34.834Z`; no
+  `unknown_active`). After restoration, fault words read all zero at
+  `08:26:44.837Z`. Any other or unmapped active fault remains unexpected and
+  blocking; existing apply/restore protections were not weakened.
+* **Grid-connected recovery:** inverter operating state was `2` before the
+  stop, became `0` while stopped, transitioned `1` after restore and returned
+  to grid-connected `2` at `08:26:53.195Z`, with inverter/PV conversion
+  resuming and remaining healthy afterward.
+* **Signed AC LOAD during shutdown:** 44 persisted samples per channel during
+  the stopped interval showed signed AC LOAD remained available and positive:
+  total `160–170 W` (raw `[16]`–`[17]`), L1 `60–80 W`, L2 `0 W`, L3
+  `90–110 W`; no negative/feedback samples occurred in this window. The load
+  stayed energized while inverter AC conversion was `0 W`, consistent with an
+  externally/grid-fed AC LOAD/EPS circuit; reported signs/raw words were
+  preserved without adjustment.
+
+Device-specific evidence `ari-remote-on-off-0x1104_1-2026-12-19` is now added
+to `CONTROL_COMMISSIONING_EVIDENCE` and `remote_on_off` is commissioned for the
+ARI `V120005`/`01.36` Self-use profile only. The UI exposes the commissioned
+control with normal Inverter AC controls, shows the expected RemoteShutdown
+distinction and not-electrical-isolation limitation, and retains explicit
+`remote_on_off` opt-in authorization. Passive/other modes and all other
+devices remain fail-closed; gateway permissions and configuration were not
+changed and no additional physical write was performed during this review.

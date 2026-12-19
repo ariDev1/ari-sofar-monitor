@@ -2939,6 +2939,8 @@ def _public_remote_on_off_control(
     capability_function = next(
         (item for item in (capabilities or {}).get("functions") or ()
          if item.get("id") == "remote_on_off"), None) or {}
+    commissioned = bool(capability_command.get(
+        "physical_commissioning_completed"))
     return {
         "register_address": REMOTE_ON_OFF_ADDRESS,
         "register_hex": "0x1104",
@@ -2978,12 +2980,13 @@ def _public_remote_on_off_control(
             capability_function.get("operating_mode_applicability_verified")),
         "operating_mode_applicability": capability_function.get(
             "current_mode_applicability"),
-        "physical_commissioning_completed": bool(capability_command.get(
-            "physical_commissioning_completed")),
+        "physical_commissioning_completed": commissioned,
         "physical_commissioning_status": capability_command.get(
             "physical_commissioning_status"),
         "active_authorization_available": available,
-        "status": ("implemented_ready_for_supervised_commissioning"
+        "status": ("physically_commissioned"
+                   if available and commissioned else
+                   "implemented_ready_for_supervised_commissioning"
                    if available else
                    ("gateway_support_unavailable"
                     if capability_command.get("gateway_capability_available")
@@ -2993,10 +2996,22 @@ def _public_remote_on_off_control(
             "Single-word U16 0x1104: 0 power off, 1 power on. V1.22 prints "
             "write address 0x10A5 (apparent typo vs readable 0x1104). This is "
             "an operational stop/start control, not electrical isolation or a "
-            "protection setting. V120005/01.36 FC16 acceptance, grouping and "
-            "recovery behavior remain unverified."),
+            "protection setting. On ARI V120005/01.36 Self-use, FC16 "
+            "acceptance, immediate FC03 readback and exact restoration are "
+            "verified; expected fault 162 RemoteShutdown appears only during "
+            "the intentional stopped interval and clears after restore. Other "
+            "active/unmapped faults continue to block, and Passive/other modes "
+            "remain unverified."),
         "physical_executable": False,
-        "note": ("Not physically commissioned; kept in the collapsed "
+        "note": ("Physically commissioned on ARI V120005/01.36 in Self-use "
+                 "(session 90fd69d8-8db6-4225-b5bb-5f31e8318bfa); expected "
+                 "fault 162 RemoteShutdown cleared after exact 0→1 restore. "
+                 "Still requires exact deployed gateway rule, explicit "
+                 "remote_on_off opt-in scope, verified Self-use mode, full "
+                 "protections and exact original value restoration; never "
+                 "electrical isolation."
+                 if commissioned else
+                 "Not physically commissioned; kept in the collapsed "
                  "Commissioning section. Requires exact deployed gateway rule, "
                  "explicit remote_on_off opt-in scope, verified Self-use mode "
                  "and exact original value restoration."),
@@ -4422,6 +4437,7 @@ class InteractiveControlManager:
                 "deployed_gateway_command_rule_not_verified"))
         else:
             available = True
+        commissioned = bool(command.get("physical_commissioning_completed"))
         return {
             "field_supported": True,
             "explicit_opt_in": True,
@@ -4434,8 +4450,7 @@ class InteractiveControlManager:
             "gateway_rule_verified": gateway_available is True,
             "operating_mode_applicability_verified": bool(
                 function.get("operating_mode_applicability_verified")),
-            "physical_commissioning_completed": bool(
-                command.get("physical_commissioning_completed")),
+            "physical_commissioning_completed": commissioned,
             "active_authorization_available": bool(
                 command.get("active_authorization_available")),
             "available": available,
@@ -4444,12 +4459,17 @@ class InteractiveControlManager:
             "gateway_message": ("Gateway support available" if available
                                 else "Gateway support unavailable"),
             "reason": "; ".join(reasons) if reasons else None,
-            "physical_commissioning_status": "not_physically_commissioned",
+            "physical_commissioning_status": (
+                "physically_commissioned" if commissioned
+                else "not_physically_commissioned"),
             "semantics_note": (
                 "Single-word U16 0x1104 {0 power off, 1 power on}. V1.22 "
-                "write note address 0x10A5 is an apparent typo; FC16 acceptance, "
-                "grouping and power-off recovery are unverified. Operational "
-                "power control only, never electrical isolation."),
+                "write note address 0x10A5 is an apparent typo. ARI "
+                "V120005/01.36 Self-use FC16 acceptance, immediate readback, "
+                "exact restoration and expected fault 162 RemoteShutdown "
+                "clearance are physically verified; other faults still block "
+                "and other modes/devices remain unverified. Operational power "
+                "control only, never electrical isolation."),
         }
 
     def _authorization_setup_status(self, device=None, *,
@@ -6383,7 +6403,7 @@ class InteractiveControlManager:
                     extra_restrictions=[
                         "exact_remote_on_off_scope",
                         "remote_on_off_not_electrical_isolation",
-                        "remote_on_off_semantics_and_grouping_unverified"])
+                        "remote_on_off_expected_fault_162_only_while_stopped"])
         if proposed.get("unbalanced_support") != current_verified.get("unbalanced_support"):
             value = proposed.get("unbalanced_support")
             command = {
@@ -6771,12 +6791,21 @@ class InteractiveControlManager:
                     "profile and mandatory protections unchanged; restore exact "
                     "original two-word block.")
             elif exact_remote_on_off:
+                ari_remote_verified = bool(
+                    str(getattr(device, "id", "") or "") == ARI_DEVICE_ID and
+                    _device_firmware(device) == ARI_FIRMWARE and
+                    _device_protocol_version(device) == ARI_PROTOCOL_VERSION)
                 target_command["firmware_write_applicability"] = (
-                    "reviewed single-word 0x1104/1 remote on/off control selected "
-                    f"for supervised {_device_firmware(device)}/{_device_protocol_version(device)} "
-                    "commissioning; FC16 acceptance and grouping are confirmed "
-                    "only by the supervised command/readback")
-                target_command["write_width_verified"] = False
+                    ("reviewed single-word 0x1104/1 remote on/off control; FC16 "
+                     "single-word acceptance, immediate readback and exact "
+                     "restoration verified on ARI V120005/01.36 Self-use "
+                     "2026-12-19")
+                    if ari_remote_verified else
+                    ("reviewed single-word 0x1104/1 remote on/off control selected "
+                     f"for supervised {_device_firmware(device)}/{_device_protocol_version(device)} "
+                     "commissioning; FC16 acceptance and grouping are confirmed "
+                     "only by the supervised command/readback"))
+                target_command["write_width_verified"] = ari_remote_verified
                 target_command["restrictions"] = [
                     code for code in target_command.get("restrictions", [])
                     if code not in (
@@ -6794,8 +6823,11 @@ class InteractiveControlManager:
                     "power off (0) / power on (1). Operational stop/start control "
                     "only, not electrical isolation; require fresh 0x1104 "
                     "readback, immediate readback verification, protected on-grid "
-                    "state and exact original value restoration. V1.22 0x10A5 "
-                    "write note is treated as an apparent typo.")
+                    "state and exact original value restoration. Expected "
+                    "RemoteShutdown fault 162 may appear only while intentionally "
+                    "stopped and must clear after restore; any other fault "
+                    "remains unexpected. V1.22 0x10A5 write note is treated as "
+                    "an apparent typo.")
             elif target_command.get("register_width") == PASSIVE_EXTENDED_REGISTER_WIDTH:
                 target_command["firmware_write_applicability"] = (
                     "reviewed ten-word 0x1187/10 extended block selected by explicit "

@@ -400,8 +400,8 @@ const FUNCTION_DESCRIPTIONS = {
     title: "Unbalanced Support · register 0x1038/1 · commissioning restrictions remain",
   },
   remote_on_off: {
-    text: "Operational start/stop only; not electrical isolation.",
-    title: "Remote on/off · register 0x1104/1 · not physically commissioned",
+    text: "Operational start/stop at the inverter AC output; not electrical isolation.",
+    title: "Remote on/off · register 0x1104/1 · expected RemoteShutdown fault 162 only while intentionally stopped",
   },
   extended_passive_schedule: {
     text: "Extended Grid (PCC) feed-in/import limits; sign/scope unresolved.",
@@ -1296,6 +1296,8 @@ function mountSkeleton() {
     id: "control-feed-in-note"}, "");
   feedInBlock.append(feedInHeading, feedInDescription, feedInRow, feedInNote);
   gridBlock.append(feedInBlock);
+  const remoteOnOffNormalSlot = el("div", {className: "control-remote-on-off-slot",
+    id: "control-remote-on-off-normal-slot", hidden: true});
   const remoteTechnicalDetails = el("details", {className: "control-technical-details",
     id: "control-remote-technical"});
   remoteTechnicalDetails.append(el("summary", {}, "Technical target & raw readback details"));
@@ -1303,7 +1305,8 @@ function mountSkeleton() {
     id: "control-remote-technical-body"}, "—");
   remoteTechnicalDetails.append(remoteTechnicalBody);
   remoteBlock.append(remoteHeading, remoteDescription, remoteModeRow, remoteKpis,
-    reactiveInputRow, fineRow, remoteNote, preparedRows, remoteTechnicalDetails);
+    reactiveInputRow, fineRow, remoteNote, preparedRows, remoteOnOffNormalSlot,
+    remoteTechnicalDetails);
 
   // Explicit commissioning section: uncommissioned/mode-limited functions stay
   // accessible here instead of being mixed with normally available controls.
@@ -1343,9 +1346,15 @@ function mountSkeleton() {
   const remoteOnOffBlock = el("div", {className: "control-remote-on-off-block",
     id: "control-remote-on-off-block", hidden: true});
   const remoteOnOffHeading = el("div", {className: "control-setting-heading"});
+  const remoteOnOffTag = el("span", {className: "control-commission-tag",
+    id: "control-remote-on-off-tag"}, "Awaiting commissioning");
   remoteOnOffHeading.append(el("strong", {}, "Remote on/off (0x1104/1)"),
-    el("span", {className: "control-commission-tag",
-      id: "control-remote-on-off-tag"}, "Awaiting commissioning"));
+    remoteOnOffTag);
+  const remoteOnOffDescription = el("p", {className: "control-target-desc",
+    id: "control-remote-on-off-description"},
+    "Operational start/stop at the inverter AC output; not electrical isolation. " +
+    "Expected RemoteShutdown fault 162 may appear only while intentionally " +
+    "stopped and must clear after restore; other faults remain unexpected.");
   const remoteOnOffRow = el("div", {className: "control-setting-row control-remote-on-off-row"});
   const remoteOnOffSelect = el("select", {id: "control-remote-on-off-value",
     "aria-label": "Remote on/off control value"});
@@ -1360,10 +1369,12 @@ function mountSkeleton() {
     id: "control-remote-on-off-readback"}, "Verified: —");
   const remoteOnOffNote = el("p", {className: "control-note control-note-compact",
     id: "control-remote-on-off-note"}, "");
-  remoteOnOffBlock.append(remoteOnOffHeading, remoteOnOffRow,
-    remoteOnOffReadback, remoteOnOffNote);
+  remoteOnOffBlock.append(remoteOnOffHeading, remoteOnOffDescription,
+    remoteOnOffRow, remoteOnOffReadback, remoteOnOffNote);
+  const remoteOnOffCommissioningSlot = el("div", {className: "control-remote-on-off-slot",
+    id: "control-remote-on-off-commissioning-slot", hidden: true});
   commissioningBody.append(commissioningFunctions, commissioningRemote,
-    remoteOnOffBlock, extendedScheduleBlock);
+    remoteOnOffCommissioningSlot, extendedScheduleBlock);
   commissioning.append(commissioningSummary, commissioningBody);
 
   // Experiment observation summary + expandable full criteria table.
@@ -1490,8 +1501,9 @@ function mountSkeleton() {
     feedInTag: document.getElementById("control-feed-in-tag"),
     remoteOnOffScopeInput, remoteOnOffScopeWrap,
     remoteOnOffBlock, remoteOnOffSelect, remoteOnOffApply,
-    remoteOnOffNote, remoteOnOffReadback,
-    remoteOnOffTag: document.getElementById("control-remote-on-off-tag"),
+    remoteOnOffNote, remoteOnOffReadback, remoteOnOffDescription,
+    remoteOnOffNormalSlot, remoteOnOffCommissioningSlot,
+    remoteOnOffTag,
     bupApply, bupModeHint, bupReadback,
     remoteBlock, remoteSlider, remoteValue, remoteUnit, remoteApply, remoteVerified,
     remoteModeSelect, remoteDescription,
@@ -1793,6 +1805,9 @@ function renderAuthorization(payload, manual, session) {
   const feedInSelected = Boolean(feedInOffered &&
     e.feedInScopeInput?.checked === true);
   const remoteOnOffCap = setup.remote_on_off || {};
+  const remoteOnOffCommissioned = Boolean(
+    capabilityFunction(payload, "remote_on_off")?.physical_commissioning_completed ??
+    payload?.remote_on_off_control?.physical_commissioning_completed);
   const remoteOnOffAvailable = Boolean(
     remoteOnOffCap.available === true && !compatibility.incompatible);
   const remoteOnOffOffered = Boolean(remoteOnOffAvailable && !restoreOnly);
@@ -1857,10 +1872,10 @@ function renderAuthorization(payload, manual, session) {
              : "Grid (PCC) · requires explicit 0x1023/2 opt-in below · Self-use"],
           ["Remote on/off",
            remoteOnOffSelected
-             ? "Combined AC · Scope 0x1104/1 included by opt-in · Self-use · not commissioned"
+             ? `Inverter AC · Scope 0x1104/1 included by opt-in · Self-use${remoteOnOffCommissioned ? " · commissioned" : " · not commissioned"}`
              : remoteOnOffAvailable
-               ? "Combined AC · optional 0x1104/1 opt-in below · Self-use · not commissioned"
-               : "Combined AC · requires deployed 0x1104/1 gateway rule and explicit opt-in · not commissioned"],
+               ? `Inverter AC · optional 0x1104/1 opt-in below · Self-use${remoteOnOffCommissioned ? " · commissioned" : " · not commissioned"}`
+               : "Inverter AC · requires deployed 0x1104/1 gateway rule and explicit opt-in"],
         ];
     for (const [label, detail] of rows) {
       const row = el("div", {className: "control-auth-scope-row"});
@@ -1898,8 +1913,8 @@ function renderAuthorization(payload, manual, session) {
           : " no feed-in scope available.") +
         (remoteOnOffAvailable
           ? (remoteOnOffSelected
-            ? " Remote on/off 0x1104/1 explicit opt-in included (not commissioned)."
-            : " Remote on/off 0x1104/1 available by opt-in (not commissioned).")
+            ? ` Remote on/off 0x1104/1 explicit opt-in included (${remoteOnOffCommissioned ? "commissioned Self-use; not electrical isolation" : "not commissioned"}).`
+            : ` Remote on/off 0x1104/1 available by opt-in (${remoteOnOffCommissioned ? "commissioned Self-use; not electrical isolation" : "not commissioned"}).`)
           : " Remote on/off 0x1104/1 unavailable without deployed gateway rule.") +
         ` Bounded session up to ` +
         `${formatRemaining(limits.max_session_duration_s ?? 7200)} and ` +
@@ -2508,7 +2523,9 @@ function renderCommissioning(payload, manual, session) {
     e.commissioningRemoteApply.textContent = spec.applyLabel;
   }
 
-  // Remote on/off 0x1104/1: explicitly uncommissioned and kept collapsible.
+  // Remote on/off 0x1104/1: once physically commissioned and applicable in
+  // the verified mode it is exposed with normal Inverter AC controls; otherwise
+  // unresolved/mode-limited/other-device status remains in Commissioning.
   const remoteOnOff = payload.remote_on_off_control || {};
   const remoteOnOffCapability = capabilityFunction(payload, "remote_on_off") || {};
   const remoteOnOffScope = (payload.physical_command?.authorization?.allowed_commands || [])
@@ -2526,9 +2543,22 @@ function renderCommissioning(payload, manual, session) {
   const remoteOnOffAuthorized = Boolean(remoteOnOff.available || remoteOnOffScope);
   const remoteOnOffVisible = Boolean(remoteOnOffImplemented &&
     remoteOnOffStatus !== "unsupported");
+  const remoteOnOffNormal = Boolean(remoteOnOffVisible &&
+    remoteOnOffStatus === "applicable");
+  if (e.remoteOnOffBlock && e.remoteOnOffNormalSlot &&
+      e.remoteOnOffCommissioningSlot) {
+    const targetSlot = remoteOnOffNormal
+      ? e.remoteOnOffNormalSlot : e.remoteOnOffCommissioningSlot;
+    if (e.remoteOnOffBlock.parentElement !== targetSlot) {
+      targetSlot.append(e.remoteOnOffBlock);
+    }
+    e.remoteOnOffNormalSlot.hidden = !remoteOnOffNormal;
+    e.remoteOnOffCommissioningSlot.hidden = remoteOnOffNormal || !remoteOnOffVisible;
+  }
   if (e.remoteOnOffBlock) e.remoteOnOffBlock.hidden = !remoteOnOffVisible;
   if (e.remoteOnOffTag) {
     const tagText = !remoteOnOffGatewayOk ? "Gateway support unavailable"
+      : remoteOnOffStatus === "applicable" ? "Commissioned · Self-use"
       : functionOperatingLabel(remoteOnOffStatus);
     sameText(e.remoteOnOffTag, tagText);
     e.remoteOnOffTag.dataset.status = remoteOnOffGatewayOk

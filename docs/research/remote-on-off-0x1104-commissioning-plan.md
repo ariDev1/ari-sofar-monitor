@@ -1,13 +1,18 @@
 # Remote on/off `0x1104/1` — commissioning readiness, restoration review and gateway deployment
 
-Status: 2026-12-18, branch `research/external-energy-management`. The reviewed
+Status: 2026-12-19, branch `research/external-energy-management`. The reviewed
 read-only interval and exact FC16 write rule for `0x1104/1` are deployed with
-the matching gateway source patch, verified read-only. **No physical Modbus
-write was performed.** The control remains gated behind explicit
-`remote_on_off` authorization and is not yet physically commissioned.
-**Supervised physical commissioning is postponed because independent local
-LCD recovery is currently unavailable.** Labor remains read-only/autonomous and
-no viewer layout changes were made.
+the matching gateway source patch. On 2026-12-19 the supervised ARI Self-use
+commissioning session `90fd69d8-8db6-4225-b5bb-5f31e8318bfa` completed the
+single `1→0→1` sequence with acknowledged FC16 writes and immediate FC03
+readbacks, exact original restoration, expected fault 162 `RemoteShutdown`
+only while stopped and cleared after restore, RS485 availability during
+shutdown, return to grid-connected state `2`, and no unresolved restoration.
+Remote on/off is now device-bound commissioned for ARI `V120005`/`01.36`
+Self-use and exposed with normal Inverter AC controls; explicit
+`remote_on_off` authorization remains required, and other modes/devices remain
+fail-closed. The earlier readiness analysis below is retained as historical
+evidence; no additional physical writes were performed during this review.
 
 ## 1. Fresh read-only acquisition (`0x1104/1`)
 
@@ -246,3 +251,50 @@ commissioning procedure remains on hold.
    `physical_readback_complete=true` but `physical_commissioning_completed=false`;
    explicit short-lived owner authorization with `remote_on_off` opt-in is
    still required for every session.
+
+## 6. Completed ARI commissioning evidence (2026-12-19, read-only audit review)
+
+* Session `90fd69d8-8db6-4225-b5bb-5f31e8318bfa`:
+  `2026-12-19T08:24:46.545870Z` → `08:26:43.298267Z`, status
+  `ended_after_physical_restoration`; original/final verified values match
+  across all 17 fields; recovery snapshot `3e0c7dc4-dac4-4771-8a97-f9acde072326`
+  records `remote_on_off_used=true`; no active authorization or unresolved
+  restoration.
+* `0x1104` stop `1→0`, `08:25:56.074456Z`: request
+  `01 10 11 04 00 01 02 00 00 A6 D5`, ACK response
+  `01 10 11 04 00 01 45 34`, immediate FC03 readback `[0]`, match `true`.
+* `0x1104` restore `0→1`, `08:26:43.058543Z`: request
+  `01 10 11 04 00 01 02 00 01 67 15`, ACK response
+  `01 10 11 04 00 01 45 34`, immediate FC03 readback `[1]`, match `true`;
+  restoration verified, no uncertain write.
+* During the stopped interval persisted cycles remained `success` and fresh
+  fault/BMS/mode auxiliary reads succeeded, confirming RS485 availability.
+* Fault 162 `RemoteShutdown` (word 11, `0x040F` bit 1) was active only while
+  stopped (`08:25:57.965Z`–`08:26:34.834Z`) and fault words read zero after
+  restore (`08:26:44.837Z`); no unknown active faults appeared.
+* Operating state `2 → 0` while stopped, then `1` after restore and back to
+  grid-connected `2` at `08:26:53.195Z`; conversion resumed afterward.
+* **Signed AC LOAD/EPS persistence during shutdown:** persisted production
+  measurements contain 44 samples of each signed LOAD channel during the
+  `0x1104=0` interval (`08:25:56.074Z`–`08:26:43.058Z`). Values remained
+  positive and available without interruption while the inverter was
+  operationally stopped:
+  - **Total (`0x0504`):** 44 samples, **160–170 W** (raw words `[16]`–`[17]`,
+    e.g. `170 W / [17]` at `08:25:56.961Z` and `160 W / [16]` at
+    `08:26:38.907Z`).
+  - **L1 (`0x050C`):** 44 samples, **60–80 W** (raw `[6]`–`[8]`, first
+    `60 W` at `08:25:57.023Z`, peak `80 W` at `08:26:09.856Z`).
+  - **L2 (`0x0514`):** 44 samples, **0 W** throughout (raw `[0]`).
+  - **L3 (`0x051C`):** 44 samples, **90–110 W** (raw `[9]`–`[11]`, first
+    `110 W` at `08:25:57.149Z`, low `90–100 W` while stopped).
+  All observed signed LOAD values were non-negative during this shutdown
+  window (no negative/feedback samples); the measured total stayed around
+  `160–170 W` while inverter AC conversion dropped to `0 W`, consistent with
+  an externally/grid-fed AC LOAD/EPS circuit rather than an inverter-backed
+  output. The local sign convention remains preserved as reported and not
+  independently validated; LOAD raw values were not altered or fabricated.
+* Device-specific evidence entry
+  `ari-remote-on-off-0x1104_1-2026-12-19` is now in
+  `CONTROL_COMMISSIONING_EVIDENCE`; Remote on/off is exposed as a commissioned
+  ARI Self-use control while retaining explicit opt-in authorization,
+  not-electrical-isolation labeling and all existing fault/BMS protections.

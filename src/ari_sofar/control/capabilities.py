@@ -113,7 +113,7 @@ ARI_FIRMWARE_PROFILE = FirmwareProfile(
     ),
     default_commissioned_commands=(
         "operating_mode", "passive_schedule", "remote_power_block",
-        "feed_in_limit",
+        "feed_in_limit", "remote_on_off",
     ),
     firmware_write_verified=True,
     passive_schedule_width=6,
@@ -123,8 +123,9 @@ ARI_FIRMWARE_PROFILE = FirmwareProfile(
           "protocol matched explicitly, not inherited by other installations. "
           "Per-device physical verification/restoration evidence is recorded in "
           "CONTROL_COMMISSIONING_EVIDENCE separately from configuration; "
-          "feed-in limitation is commissioned but remains explicit-authorization "
-          "opt-in. Extended Passive and Unbalanced Support remain uncommissioned."),
+          "feed-in limitation and Self-use remote on/off are commissioned but "
+          "remain explicit-authorization opt-ins. Extended Passive and Unbalanced "
+          "Support remain uncommissioned."),
 )
 
 # Labor's read-verified firmware/protocol.  Readbacks and masks establish
@@ -251,6 +252,25 @@ CONTROL_COMMISSIONING_EVIDENCE = (
         session_ids=("54678d5a-5fa8-49af-a23b-371e6b45b0d2",),
         note="Supervised ARI Self-use feed-in mode 1 / 100 W apply + exact restore.",
     ),
+    PhysicalCommissioningEvidence(
+        id="ari-remote-on-off-0x1104_1-2026-12-19",
+        device_id="inverter_home", firmware="V120005", protocol_version="01.36",
+        operating_modes=(0,), command_id="remote_on_off",
+        function_ids=("remote_on_off",),
+        mechanism="fc16_0x1104_1_remote_on_off",
+        verified_at="2026-12-19T08:25:56.074456+00:00",
+        restored_at="2026-12-19T08:26:43.058543+00:00",
+        verified_words=(0,),
+        restored_words=(1,),
+        session_ids=("90fd69d8-8db6-4225-b5bb-5f31e8318bfa",),
+        note=("Supervised ARI Self-use 0x1104/1 FC16 1→0→1 apply and exact "
+              "restore with acknowledged writes and immediate FC03 readbacks "
+              "[0] then [1]; RS485 remained available during the stopped "
+              "interval, fault 162 RemoteShutdown appeared only while stopped "
+              "and cleared after restore, and operating state returned to "
+              "grid-connected code 2. Operational stop/start only, not "
+              "electrical isolation; other modes remain fail-closed."),
+    ),
 )
 
 
@@ -322,11 +342,14 @@ COMMAND_DEFINITIONS = (
         mask_name="remote1_mask", mask_address=0x1100,
         implemented=True,
         note=("Single-word FC16 0x1104 {0 power off, 1 power on} implemented "
-              "behind explicit remote_on_off opt-in and exact gateway rule; "
-              "not physically commissioned and kept in Commissioning. V1.22 "
-              "write note address 0x10A5 is an apparent typo. This is an "
-              "operational stop/start control, never electrical isolation; "
-              "grouping, firmware write acceptance and recovery are unverified.")),
+              "behind explicit remote_on_off opt-in and exact gateway rule. "
+              "Physically commissioned on ARI V120005/01.36 in Self-use on "
+              "2026-12-19 (1→0→1 with acknowledged writes, immediate readbacks, "
+              "expected fault 162 RemoteShutdown while stopped, clear after "
+              "restore and return to grid-connected state 2); other modes and "
+              "devices remain fail-closed. V1.22 write note address 0x10A5 is "
+              "an apparent typo. This is an operational stop/start control, "
+              "never electrical isolation.")),
 )
 
 COMMAND_BY_ID = {item.id: item for item in COMMAND_DEFINITIONS}

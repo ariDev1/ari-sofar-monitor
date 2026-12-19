@@ -480,11 +480,16 @@
   margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--row-divider);
 }
 .control-feed-in-block { margin-top: 3px; }
+.control-remote-on-off-slot { min-width: 0; }
+.control-remote-on-off-slot[hidden] { display: none; }
 .control-remote-on-off-block {
   display: grid; gap: 2px; margin-top: 3px; padding-top: 3px;
   border-top: 1px solid var(--row-divider); min-width: 0;
 }
 .control-remote-on-off-block[hidden] { display: none; }
+.control-remote-on-off-block .control-setting-heading strong {
+  color: var(--text); font: 700 0.58rem var(--mono); letter-spacing: .02em;
+}
 .control-remote-on-off-row { gap: 3px; flex-wrap: wrap; }
 .control-remote-on-off-row select {
   flex: 1 1 150px; min-height: 23px; padding: 1px 4px;

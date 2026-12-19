@@ -137,7 +137,7 @@ def test_capabilities_expose_physical_command_and_restoration_dimensions():
     for function_id in (
             "self_use_mode", "passive_mode", "reactive_power_target",
             "power_factor_target", "active_output_limit",
-            "active_input_limit", "feed_in_limit"):
+            "active_input_limit", "feed_in_limit", "remote_on_off"):
         assert functions[function_id]["physical_command_verified"] is True
         assert functions[function_id]["restoration_verified"] is True
         assert functions[function_id]["restoration_verification_status"] == (
@@ -147,7 +147,8 @@ def test_capabilities_expose_physical_command_and_restoration_dimensions():
             "extended_passive_schedule"):
         assert functions[function_id]["physical_command_verified"] is False
         assert functions[function_id]["restoration_verified"] is False
-    for command_id in ("operating_mode", "remote_power_block", "feed_in_limit"):
+    for command_id in ("operating_mode", "remote_power_block", "feed_in_limit",
+                       "remote_on_off"):
         assert commands[command_id]["physical_command_verified"] is True
         assert commands[command_id]["restoration_verified"] is True
     for command_id in ("unbalanced_support", "passive_schedule_extended"):
@@ -172,6 +173,16 @@ def test_capabilities_expose_physical_command_and_restoration_dimensions():
         item["mechanism"] == "fc16_0x1023_2_feed_in_limit" and
         item["operating_modes"] == [0] and item["verified_words"] == [1, 1]
         for item in caps["commissioning_evidence"])
+    remote_evidence = next(
+        item for item in caps["commissioning_evidence"]
+        if item["mechanism"] == "fc16_0x1104_1_remote_on_off")
+    assert remote_evidence["operating_modes"] == [0]
+    assert remote_evidence["session_ids"] == [
+        "90fd69d8-8db6-4225-b5bb-5f31e8318bfa"]
+    assert remote_evidence["verified_words"] == [0]
+    assert remote_evidence["restored_words"] == [1]
+    assert "RemoteShutdown" in remote_evidence["note"]
+    assert "not electrical isolation" in remote_evidence["note"]
 
     # Different inverter identity with matching firmware never inherits evidence.
     other = _device(None, device_id="inverter_other", name="Other")
@@ -182,6 +193,9 @@ def test_capabilities_expose_physical_command_and_restoration_dimensions():
                for item in other_caps["functions"])
     assert other_caps["available_commands"] == []
     assert other_caps["firmware_profile"]["physically_verified_functions"] == []
+    other_commands = {item["id"]: item for item in other_caps["commands"]}
+    assert other_commands["remote_on_off"]["commissioned"] is False
+    assert other_commands["remote_on_off"]["physical_command_verified"] is False
 
     # Explicit per-device commissioning alone never invents restoration evidence.
     lab = _device(

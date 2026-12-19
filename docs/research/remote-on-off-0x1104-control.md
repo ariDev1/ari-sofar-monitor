@@ -1,15 +1,19 @@
 # Remote on/off control `0x1104/1` — software implementation, evidence and blockers
 
-Status: 2026-12-18, branch `research/external-energy-management`. The reviewed
+Status: 2026-12-19, branch `research/external-energy-management`. The reviewed
 single-word remote on/off control path is implemented, and the reviewed
 read-only acquisition interval plus exact FC16 `0x1104/1 {0,1}` gateway rule
-and matching gateway source patch are deployed and verified. **No physical
-Modbus write, authorization-file creation, active session or Labor change is
-present.** The control remains uncommissioned inside the collapsed
-Commissioning section and still requires explicit `remote_on_off` opt-in
-authorization and supervised physical commissioning. Supervised physical
-commissioning is **postponed because local LCD recovery is currently
-unavailable**.
+and matching gateway source patch are deployed. On 2026-12-19 the supervised
+ARI Self-use commissioning session `90fd69d8-8db6-4225-b5bb-5f31e8318bfa`
+verified `1→0→1` with acknowledged FC16 writes, immediate FC03 readbacks,
+RS485 availability during shutdown, expected fault 162 `RemoteShutdown` only
+while stopped and cleared after restore, return to grid-connected state `2`,
+and exact restoration with no unresolved restoration. The control is now
+device-bound physically commissioned for ARI `inverter_home` `V120005`/`01.36`
+Self-use and exposed with normal Inverter AC controls; explicit
+`remote_on_off` opt-in authorization remains required, and Labor/other
+modes/devices remain fail-closed. It is never electrical isolation. See
+[commissioning plan section 6](remote-on-off-0x1104-commissioning-plan.md#6-completed-ari-commissioning-evidence-2026-12-19-read-only-audit-review).
 
 ## 1. Manufacturer and local evidence
 
@@ -149,7 +153,7 @@ concise supervised operator procedure.
 
 | Mechanism | Current evidence / software state | Remaining blocker |
 |---|---|---|
-| Remote on/off `0x1104/1` | **Implemented/gated, uncommissioned**; read-only gateway interval, candidate10 acquisition and exact `0x1104/1 {0,1}` gateway write rule/patch deployed and verified (fresh ARI `[1]`, capability `verified_supported`, opt-in available) | Fresh pre-write readback, supervised write acceptance/recovery and physical commissioning |
+| Remote on/off `0x1104/1` | **Implemented/gated and physically commissioned (ARI Self-use 2026-12-19)**; read-only gateway interval, candidate10 acquisition and exact `0x1104/1 {0,1}` gateway write rule/patch deployed; `1→0→1` FC16 ACK + immediate FC03 readbacks verified, expected fault 162 only while stopped and cleared after restore, RS485 available during shutdown, state returned to grid-connected `2`, session ended with no unresolved restoration | Explicit `remote_on_off` opt-in remains mandatory; Operational stop/start only, not electrical isolation; Passive/other modes and other devices remain fail-closed, other faults still block |
 | Extended Passive `0x1187/10` (`0x118D`/`0x118F`) | Implemented behind explicit scope/recovery; withheld | `0x118D`/`0x118F` sign/scope conflict and ten-word FC16 grouping/order unverified; gateway rule not deployed |
 | Unbalanced Support `0x1038/1` | Legacy explicit scope retained; not commissioned | Single ARI FC16 write rejected exception `0x04`; cause unresolved; no retry without new evidence |
 | Regulation dynamics `0x110A`/`0x110B` | Read-only research/display | `0x110A` units/range conflict (`%` vs Pn/min), missing current persisted rows, grouping/interaction and protection-vs-transition effects unresolved |

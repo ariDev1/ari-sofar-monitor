@@ -1913,12 +1913,23 @@ def test_remote_on_off_gateway_supported_commissioning_apply_and_restore_browser
                     if message.type == "error" else None)
             try:
                 _open_control_workspace(page, service)
-                page.locator("#control-commissioning > summary").click()
-                page.locator("#control-remote-on-off-block").wait_for(
+                # Commissioned Self-use remote on/off is exposed with normal
+                # Inverter AC controls, not hidden inside Commissioning.
+                page.locator("#control-remote-block #control-remote-on-off-block").wait_for(
                     state="visible", timeout=5000)
-                assert "Awaiting physical commissioning" in page.locator(
-                    "#control-remote-on-off-tag").inner_text()
+                assert page.locator(
+                    "#control-commissioning #control-remote-on-off-block").count() == 0
+                assert page.locator("#control-remote-on-off-tag").inner_text().strip() == (
+                    "Commissioned · Self-use")
+                assert "not electrical isolation" in page.locator(
+                    "#control-remote-on-off-description").inner_text().lower()
+                assert "fault 162" in page.locator(
+                    "#control-remote-on-off-description").inner_text().lower()
                 assert page.locator("#control-remote-on-off-apply").is_disabled()
+                assert page.locator(
+                    "#control-commissioning-functions "
+                    ".control-commissioning-row[data-function='remote_on_off']"
+                ).count() == 0
                 page.locator("#control-authorize-open").click()
                 page.locator("#control-auth-modal").wait_for(
                     state="visible", timeout=5000)
@@ -1926,6 +1937,10 @@ def test_remote_on_off_gateway_supported_commissioning_apply_and_restore_browser
                 assert remote_toggle.is_visible() and not remote_toggle.is_checked()
                 assert "Remote start/stop" in page.locator(
                     "#control-auth-remote-on-off-wrap").inner_text()
+                page.locator("#control-auth-technical > summary").click()
+                scope_summary = page.locator("#control-auth-scope-summary").inner_text()
+                assert "Remote on/off" in scope_summary
+                assert "Self-use · commissioned" in scope_summary
                 remote_toggle.check()
                 page.locator("#control-authorize-ack").check()
                 page.locator("#control-authorize-start").click()
@@ -1944,7 +1959,7 @@ def test_remote_on_off_gateway_supported_commissioning_apply_and_restore_browser
                 control = state["remote_on_off_control"]
                 assert control["gateway_capability_available"] is True
                 assert control["operating_mode_applicability_verified"] is True
-                assert control["physical_commissioning_completed"] is False
+                assert control["physical_commissioning_completed"] is True
                 assert control["active_authorization_available"] is True
                 assert state["session"]["current_verified_values"]["remote_on_off"] == 0
                 _refresh_control_evidence_timestamps(service["production"],
