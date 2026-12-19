@@ -406,7 +406,9 @@ Sections show:
   attributes are updated in place. When a series is dense, rendering uses a
   labelled display-only per-bucket min/max envelope that preserves global/
   bucket extrema and gap breaks; stored points and API data are never altered
-  or averaged;
+  or averaged. The `strategy` API selector is validated against known and
+  per-device configured strategies; unknown/unconfigured values return 400 and
+  responses report `selected_strategy` plus `available_strategies`;
 * ARI versus Labor descriptive comparison table with overlap/limitations,
   readable statuses and consistent normalized signs/units.
 

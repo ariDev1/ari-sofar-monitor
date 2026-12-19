@@ -145,6 +145,59 @@ def test_cached_history_metrics_are_scoped_per_database_and_exact(tmp_path):
         store_b.close()
 
 
+def test_ems_strategy_selector_validates_filters_and_reports_selection(tmp_path):
+    home, _lab, _config, app, start, end = _replay_service(tmp_path)
+
+    import asyncio
+
+    async def scenario():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            full = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/history",
+                params={"start": start, "end": end, "limit": 100,
+                        "strategy": "zero_pcc"})).json()
+            assert full["selected_strategy"] == "zero_pcc"
+            assert "zero_pcc" in full["available_strategies"]
+            assert full["point_count"] == 4
+            assert all(
+                decision["strategy_id"] == "zero_pcc"
+                for point in full["points"] for decision in point["decisions"])
+            assert all(point["decisions"] for point in full["points"])
+
+            compact = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/history",
+                params={"start": start, "end": end, "limit": 100,
+                        "compact": 1, "strategy": "phase_aware_research"})).json()
+            assert compact["selected_strategy"] == "phase_aware_research"
+            assert all(
+                decision["strategy_id"] == "phase_aware_research"
+                for point in compact["points"] for decision in point["decisions"])
+
+            latest = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/latest",
+                params={"strategy": "zero_pcc"})).json()
+            assert latest["selected_strategy"] == "zero_pcc"
+            assert latest["active_strategies"] == ["zero_pcc"]
+            assert {item["strategy_id"] for item in latest["decisions"]} == {
+                "zero_pcc"}
+
+            unknown_history = await client.get(
+                f"/api/v1/ems/devices/{home.id}/history",
+                params={"start": start, "end": end, "strategy": "does_not_exist"})
+            assert unknown_history.status == 400
+            assert "Unknown EMS strategy" in await unknown_history.text()
+            unknown_latest = await client.get(
+                f"/api/v1/ems/devices/{home.id}/latest",
+                params={"strategy": "does_not_exist"})
+            assert unknown_latest.status == 400
+        finally:
+            await client.close()
+
+    asyncio.run(scenario())
+
+
 def test_compact_history_queries_use_research_indexes(tmp_path):
     home, _lab, config, _app, _start, _end = _replay_service(tmp_path)
     store = EmsResearchStore(config.database, readonly=True)

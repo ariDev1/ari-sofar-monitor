@@ -8,6 +8,7 @@ from pathlib import Path
 from aiohttp import web
 
 from ..web.keys import RUNTIME
+from .config import EMS_STRATEGY_IDS
 from .models import parse_timestamp
 from .reporting import (analyze_event_window, compact_history_points,
                         comparison_report, frame_metrics, history_points)
@@ -131,9 +132,36 @@ def _compact_latest_decision(decision: dict) -> dict:
     return item
 
 
-def _latest_payload(runtime, device, config, *, compact: bool = False) -> dict:
+def _available_strategies(config, device_id: str) -> list[str]:
+    if config is not None and device_id in config.devices:
+        configured = list(config.devices[device_id].strategies)
+        if configured:
+            return configured
+    return sorted(EMS_STRATEGY_IDS)
+
+
+def _strategy_selection(config, device_id: str, strategy_id: str | None
+                        ) -> tuple[str | None, list[str]]:
+    """Validate the optional EMS strategy selector for one device."""
+    available = _available_strategies(config, device_id)
+    if strategy_id is None or strategy_id == "":
+        return None, available
+    if strategy_id not in EMS_STRATEGY_IDS:
+        raise ValueError(f"Unknown EMS strategy {strategy_id!r}")
+    if config is not None and device_id in config.devices and \
+            strategy_id not in config.devices[device_id].strategies:
+        raise ValueError(
+            f"EMS strategy {strategy_id!r} is not configured for device {device_id!r}")
+    return strategy_id, available
+
+
+def _latest_payload(runtime, device, config, *, compact: bool = False,
+                    strategy_id: str | None = None) -> dict:
     device_id = device.id
-    strategy_ids = (list(config.devices[device_id].strategies)
+    selected_strategy, available_strategies = _strategy_selection(
+        config, device_id, strategy_id)
+    strategy_ids = ([selected_strategy] if selected_strategy is not None else
+                    list(config.devices[device_id].strategies)
                     if config and device_id in config.devices else [])
     noise_threshold = 10.0
     if config and strategy_ids:
@@ -177,6 +205,8 @@ def _latest_payload(runtime, device, config, *, compact: bool = False) -> dict:
         "device_id": device_id, "device_name": device.name,
         "decision_interval_s": config.decision_interval_s if config else None,
         "active_strategies": strategy_ids,
+        "available_strategies": available_strategies,
+        "selected_strategy": selected_strategy,
         "database_available": _store_available(runtime) is not None,
         **data,
         "note": ("Actual normalized measurements and hypothetical shadow "
@@ -192,8 +222,10 @@ def _history_payload(runtime, device, config, start, end, limit, strategy_id,
         phase_cfg = config.strategy_config("phase_aware_research")
         if "noise_threshold_w" in phase_cfg:
             noise_threshold = float(phase_cfg["noise_threshold_w"])
-    if strategy_id:
-        strategy_ids = [strategy_id]
+    selected_strategy, available_strategies = _strategy_selection(
+        config, device.id, strategy_id)
+    if selected_strategy is not None:
+        strategy_ids = [selected_strategy]
     elif config and device.id in config.devices:
         strategy_ids = list(config.devices[device.id].strategies)
     else:
@@ -224,6 +256,8 @@ def _history_payload(runtime, device, config, start, end, limit, strategy_id,
         "physical_control": False,
         "enabled": bool(config and config.enabled),
         "mode": config.effective_mode if config else "disabled",
+        "available_strategies": available_strategies,
+        "selected_strategy": selected_strategy,
         **data,
     }
 
@@ -262,8 +296,14 @@ async def ems_latest(request):
     device = _device(request)
     config = getattr(runtime, "ems_config", None)
     compact = request.query.get("compact", "").lower() in ("1", "true", "yes")
+    strategy_id = request.query.get("strategy")
+    try:
+        _strategy_selection(config, device.id, strategy_id)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
     return web.json_response(await asyncio.to_thread(
-        _latest_payload, runtime, device, config, compact=compact))
+        _latest_payload, runtime, device, config, compact=compact,
+        strategy_id=strategy_id))
 
 
 async def ems_history(request):
@@ -276,6 +316,10 @@ async def ems_history(request):
     except (TypeError, ValueError) as exc:
         raise web.HTTPBadRequest(text="Invalid limit") from exc
     strategy_id = request.query.get("strategy")
+    try:
+        _strategy_selection(config, device.id, strategy_id)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
     detail = request.query.get("detail", "").lower()
     compact = request.query.get("compact")
     if compact is not None:
