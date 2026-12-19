@@ -732,9 +732,9 @@ def test_browser_ac_matrices_and_responsive_rows(browser_service):
         page = browser.new_page(viewport={"width": 1920, "height": 1080})
         page.goto(browser_service)
         page.locator("td[data-channel=inverter_calculated_pf_l3]").wait_for()
-        assert page.locator(".ac-matrix").count() == 2
+        assert page.locator(".ac-matrix").count() == 3
         assert page.locator(".ac-matrix h2").all_inner_texts() == [
-            "Inverter AC", "Grid (PCC)"]
+            "Inverter AC", "Grid (PCC)", "AC LOAD / EPS"]
         assert page.locator(
             ".ac-matrix[data-location=inverter] tbody tr th").all_inner_texts() == [
                 "Voltage", "Current", "Active power", "Reactive power",
@@ -745,6 +745,9 @@ def test_browser_ac_matrices_and_responsive_rows(browser_service):
                 "Voltage (est.)", "Current", "Active power", "Reactive power",
                 "Estimated |Q|", "Power factor", "Calculated PF", "Reported S",
                 "Apparent S (est.)", "Nonactive N (est.)"]
+        assert page.locator(
+            ".ac-matrix[data-location=load] tbody tr th").all_inner_texts() == [
+                "Active power"]
         assert page.locator(".ac-matrix[data-location=inverter] tr.calc").count() == 4
         for channel in ("inverter_active_power_l1", "pcc_active_power_total",
                         "inverter_apparent_power_total_reported",
@@ -764,6 +767,8 @@ def test_browser_ac_matrices_and_responsive_rows(browser_service):
                       "voltage_estimated", "estimated_reactive_power",
                       "calculated_pf", "apparent_power", "non_active_power")
                      for phase in ("l1", "l2", "l3")}
+        expected |= {f"load_active_power_{phase}"
+                     for phase in ("l1", "l2", "l3", "total")}
         expected |= {"inverter_active_power_total", "inverter_reactive_power_total",
                      "inverter_apparent_power_total_reported",
                      "pcc_active_power_total", "pcc_reactive_power_total",
@@ -890,7 +895,9 @@ def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
             f"pcc_{kind}_{phase}" for kind in
             ("voltage_estimated", "estimated_reactive_power", "calculated_pf",
              "apparent_power", "non_active_power")
-            for phase in ("l1", "l2", "l3")}
+            for phase in ("l1", "l2", "l3")} | {
+            f"load_active_power_{phase}"
+            for phase in ("l1", "l2", "l3", "total")}
         for phase in ("l1", "l2", "l3"):
             ids = page.locator(
                 f".ac-table td[data-phase={phase}][data-channel]").evaluate_all(

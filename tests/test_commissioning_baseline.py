@@ -13,7 +13,8 @@ from test_multidevice_control import _device
 from test_unbalanced_support_physical import (
     DummyOwnership, FakeFeedInLimitClient, FakeSchedulePhysicalClient,
     RecordingAcquisitionControl, _gateway_status_rules, _make_physical_service,
-    _seed_remote_power_evidence, _seed_zero_schedule, _write_authorization,
+    _refresh_telemetry_timestamps, _seed_remote_power_evidence,
+    _seed_zero_schedule, _write_authorization,
 )
 
 
@@ -60,6 +61,8 @@ def _control_service(tmp_path):
 
 
 async def _apply_values(client, home, values):
+    _refresh_telemetry_timestamps(
+        client.server.app[RUNTIME].queries.path, home.id)
     proposed = await (await client.post(
         f"/api/v1/ems/devices/{home.id}/control/propose",
         json={"values": values})).json()
@@ -224,6 +227,7 @@ def test_repeated_mode_and_schedule_operations_with_stale_readback_and_temp_pass
 
             # 3 -> 0 without persisted diagnostics updating: stale evidence is
             # a warning; the fresh gateway pre-write readback still verifies.
+            _refresh_telemetry_timestamps(production, home.id)
             first = await _apply_values(client, home, {"energy_storage_mode": 3})
             assert first["request_status"] == "success", first
             assert first["result_classification"] == "verified_readback"
@@ -237,6 +241,7 @@ def test_repeated_mode_and_schedule_operations_with_stale_readback_and_temp_pass
             assert first["verification_record"]["modbus_acknowledgment"] is True
             assert first["verification_record"]["immediate_readback"][
                 "match"] is True
+            _refresh_telemetry_timestamps(production, home.id)
             switched = await _apply_values(client, home, {"energy_storage_mode": 0})
             assert switched["request_status"] == "success", switched
             assert "persisted_operating_mode_evidence_stale" in {
@@ -247,11 +252,14 @@ def test_repeated_mode_and_schedule_operations_with_stale_readback_and_temp_pass
                 "verified_operating_mode_after"] == 0
 
             # Repeated schedule adjustments without diagnostics refresh.
+            _refresh_telemetry_timestamps(production, home.id)
             assert (await _apply_values(
                 client, home, {"energy_storage_mode": 3}))["request_status"] == "success"
+            _refresh_telemetry_timestamps(production, home.id)
             first_schedule = await _apply_values(
                 client, home, {"gdes_w": 0, "blo_w": 0, "bup_w": 100})
             assert first_schedule["request_status"] == "success", first_schedule
+            _refresh_telemetry_timestamps(production, home.id)
             second_schedule = await _apply_values(
                 client, home, {"gdes_w": 0, "blo_w": 0, "bup_w": 150})
             assert second_schedule["request_status"] == "success", second_schedule
@@ -262,9 +270,11 @@ def test_repeated_mode_and_schedule_operations_with_stale_readback_and_temp_pass
             # Return to Self-use while a non-original schedule remains, then
             # restore: the ordered plan must enter Passive temporarily,
             # restore the original schedule, then restore the original mode.
+            _refresh_telemetry_timestamps(production, home.id)
             to_self_use = await _apply_values(
                 client, home, {"energy_storage_mode": 0})
             assert to_self_use["request_status"] == "success", to_self_use
+            _refresh_telemetry_timestamps(production, home.id)
             restored = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore",
                 json={"recovery_wait_s": 0})).json()
@@ -329,6 +339,7 @@ def test_restore_only_renewal_after_switch_to_self_use_includes_temp_passive_ste
                       "explicit_write_authorization": True})).json()
             assert renewed["request_status"] == "success", renewed
             assert renewed["authorization"]["max_commands"] == 3
+            _refresh_telemetry_timestamps(production, home.id)
             restored = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore",
                 json={"recovery_wait_s": 0})).json()

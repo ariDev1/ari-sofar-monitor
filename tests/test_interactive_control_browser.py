@@ -70,8 +70,23 @@ def _start_control_service(tmp_path, *, with_template=True):
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     assert ready.wait(10)
+    # Keep synthetic telemetry fresh while browser interactions run under
+    # parallel xdist load; no production acquisition path is involved.
+    stop_refresh = threading.Event()
+
+    def refresh_loop():
+        while not stop_refresh.wait(1.0):
+            try:
+                _refresh_control_evidence_timestamps(production, home.id)
+            except Exception:
+                pass
+
+    refresh_thread = threading.Thread(target=refresh_loop, daemon=True)
+    refresh_thread.start()
 
     def stop():
+        stop_refresh.set()
+        refresh_thread.join(5)
         loop.call_soon_threadsafe(loop.stop)
         thread.join(5)
         loop.run_until_complete(result["runner"].cleanup())

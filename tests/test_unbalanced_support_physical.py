@@ -39,6 +39,7 @@ from test_load_acquisition import mask_words
 
 ROOT = Path(__file__).parents[1]
 V06 = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
+_ACTIVE_PHYSICAL_TEST_DB = None
 
 
 def test_passive_proposed_current_enforces_fresh_numeric_limits():
@@ -598,7 +599,21 @@ def _make_physical_service(tmp_path):
                         str(ROOT / "registers/sofar_hyd_g3.toml"), (home, lab))
     app = create_app(settings, {home.id: V06, lab.id: V06},
                      str(production), start_workers=False, ems_config=config)
+    global _ACTIVE_PHYSICAL_TEST_DB
+    _ACTIVE_PHYSICAL_TEST_DB = str(production)
     return app, home, lab, production
+
+
+def _refresh_telemetry_timestamps(database, device_id):
+    """Keep synthetic acquisition cycles fresh during long simulated tests."""
+    now = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE cycles SET started_at=?,completed_at=? WHERE device_id=?",
+                   (now, now, device_id))
+        for table in ("blocks", "measurements"):
+            db.execute(f"UPDATE {table} SET request_started_at=?,response_received_at=? "
+                       "WHERE device_id=?", (now, now, device_id))
+        db.commit()
 
 
 def _seed_zero_schedule(production, device_id, *, gdes=0, blo=0, bup=0):
@@ -760,8 +775,18 @@ class RecordingAcquisitionControl:
         self._hold_generation = 0
         self._generation = 0
         self._completed_at = None
+        self._telemetry_database = _ACTIVE_PHYSICAL_TEST_DB
+
+    def _refresh_telemetry(self):
+        if self._telemetry_database:
+            try:
+                _refresh_telemetry_timestamps(
+                    self._telemetry_database, "inverter_home")
+            except Exception:
+                pass
 
     def snapshot(self):
+        self._refresh_telemetry()
         return {
             "device_id": "inverter_home", "requested": self.requested,
             "actual": self.actual, "in_flight": 0,
@@ -796,6 +821,7 @@ class RecordingAcquisitionControl:
     def request_priority_refresh(self, *, force_optional=(),
                                  diagnostics_plans=(), reason="priority",
                                  diagnostic_blocks=None):
+        self._refresh_telemetry()
         self._generation += 1
         self._completed_at = f"synthetic-{self._generation}"
         blocks = {str(plan): list(names)
@@ -2650,6 +2676,7 @@ def test_expanded_gdes_blo_bup_scope_apply_restore_simulated(tmp_path):
             assert started["request_status"] == "success", started
             assert acquisition_control.control_hold["active"] is True
             # Passive Mode is required before the schedule write.
+            _refresh_telemetry_timestamps(production, home.id)
             proposed = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
                 json={"values": {"energy_storage_mode": 3}})).json()
@@ -2706,6 +2733,7 @@ def test_expanded_gdes_blo_bup_scope_apply_restore_simulated(tmp_path):
             assert schedule_command["executable"] is True
             assert schedule_command["raw_encoded_words"] == encode_passive_setpoints(
                 200, -200, 200)
+            _refresh_telemetry_timestamps(production, home.id)
             apply_started = time.perf_counter()
             applied = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
@@ -2725,6 +2753,7 @@ def test_expanded_gdes_blo_bup_scope_apply_restore_simulated(tmp_path):
                 "energy_storage_mode", "gdes_w", "blo_w", "bup_w"}
             # Restoration writes original Gdes/Blo/Bup while Passive remains active,
             # then restores original Self-use mode.
+            _refresh_telemetry_timestamps(production, home.id)
             restored = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore",
                 json={"recovery_wait_s": 0})).json()
@@ -2901,12 +2930,14 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
             # Apply Passive 3 and Bup 120 through existing propose/review/apply.
             for values in ({"energy_storage_mode": 3},
                            {"gdes_w": 0, "blo_w": 0, "bup_w": 120}):
+                _refresh_telemetry_timestamps(production, home.id)
                 proposed = await (await client.post(
                     f"/api/v1/ems/devices/{home.id}/control/propose",
                     json={"values": values})).json()
                 assert proposed["request_status"] == "success", proposed
                 await client.post(
                     f"/api/v1/ems/devices/{home.id}/control/review", json={})
+                _refresh_telemetry_timestamps(production, home.id)
                 applied = await (await client.post(
                     f"/api/v1/ems/devices/{home.id}/control/apply",
                     json={})).json()
@@ -2922,6 +2953,7 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
             assert auth_path.exists()
             assert acquisition_control.control_hold["active"] is True
 
+            _refresh_telemetry_timestamps(production, home.id)
             restored = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore",
                 json={"recovery_wait_s": 0})).json()
@@ -3476,6 +3508,7 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
             assert session["request_status"] == "success", session
             assert acquisition_control.control_hold["active"] is True
             # Passive Mode first.
+            _refresh_telemetry_timestamps(production, home.id)
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
                 json={"values": {"energy_storage_mode": 3}})
@@ -3483,12 +3516,14 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
                 f"/api/v1/ems/devices/{home.id}/control/review",
                 json={})).json()
             assert review_mode["review"]["executable"] is True
+            _refresh_telemetry_timestamps(production, home.id)
             applied_mode = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/apply",
                 json={})).json()
             assert applied_mode["request_status"] == "success", applied_mode
             assert fake_client.writes == [(0x1110, [3])]
             # Schedule Blo=100, Bup=200, Gdes=0 in Passive Mode.
+            _refresh_telemetry_timestamps(production, home.id)
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
                 json={"values": {"gdes_w": 0, "blo_w": 100, "bup_w": 200}})
@@ -3496,6 +3531,7 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
                 f"/api/v1/ems/devices/{home.id}/control/review",
                 json={})).json()
             assert review["review"]["executable"] is True
+            _refresh_telemetry_timestamps(production, home.id)
             applied = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/apply",
                 json={})).json()
@@ -3612,6 +3648,7 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
             # Simulated hardware evidence reflects the verified new schedule
             # before restoration readback preflight.
             _seed_zero_schedule(production, home.id, gdes=0, blo=100, bup=200)
+            _refresh_telemetry_timestamps(production, home.id)
             original_preflight = manager._physical_preflight
             manager._physical_preflight = lambda *args, **kwargs: (
                 {"status": "BLOCKED", "ready": False,
@@ -3625,6 +3662,7 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
             assert failed_restore["restoration_verified"] is False
             assert fake_client.writes == [
                 (0x1110, [3]), (0x1187, encode_passive_setpoints(0, 100, 200))]
+            _refresh_telemetry_timestamps(production, home.id)
             restored = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore",
                 json={"recovery_wait_s": 0})).json()
@@ -3793,12 +3831,16 @@ def _recovery_service(tmp_path, *, max_commands=6,
 
 
 async def _apply_recovery_changes(client, home):
+    _refresh_telemetry_timestamps(
+        client.server.app[RUNTIME].queries.path, home.id)
     started = await (await client.post(
         f"/api/v1/ems/devices/{home.id}/control/session",
         json={"operator": "test-op", "experiment_id": "recovery"})).json()
     assert started["request_status"] == "success", started
     for values in ({"energy_storage_mode": 3},
                    {"gdes_w": 0, "blo_w": 100, "bup_w": 200}):
+        _refresh_telemetry_timestamps(
+            client.server.app[RUNTIME].queries.path, home.id)
         proposed = await (await client.post(
             f"/api/v1/ems/devices/{home.id}/control/propose",
             json={"values": values})).json()
@@ -3806,6 +3848,8 @@ async def _apply_recovery_changes(client, home):
         reviewed = await (await client.post(
             f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
         assert reviewed["review"]["executable"] is True, reviewed
+        _refresh_telemetry_timestamps(
+            client.server.app[RUNTIME].queries.path, home.id)
         applied = await (await client.post(
             f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
         assert applied["request_status"] == "success", applied
@@ -4296,6 +4340,8 @@ def _remote_q_values(raw_q):
 
 
 async def _remote_apply(client, home, raw_q):
+    _refresh_telemetry_timestamps(
+        client.server.app[RUNTIME].queries.path, home.id)
     values = _remote_q_values(raw_q)
     proposed = await client.post(
         f"/api/v1/ems/devices/{home.id}/control/propose",

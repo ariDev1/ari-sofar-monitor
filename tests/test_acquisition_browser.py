@@ -1,5 +1,6 @@
 """Browser acceptance for independent per-device pause/resume."""
 import asyncio
+import os
 import shutil
 import threading
 import time
@@ -36,8 +37,13 @@ def acquisition_service(tmp_path):
     # build_two_devices returns both devices and the shared catalogue.
     from test_workspace_browser import build_two_devices
     first, second, catalogue = build_two_devices(database)
-    first = replace(first, address="192.0.2.101", port=8901)
-    second = replace(second, address="192.0.2.102", port=8902)
+    # Unique synthetic channel identities keep xdist workers from contending
+    # on the same host service-ownership lock while using fake transports.
+    worker = os.getpid() % 200
+    first = replace(first, address=f"192.0.2.{50 + worker}",
+                    port=10000 + worker)
+    second = replace(second, address=f"192.0.2.{50 + worker}",
+                     port=11000 + worker)
     config = tmp_path / "config.toml"
     shutil.copy(ROOT / "config.example.toml", config)
     settings = Settings(str(database), str(ROOT / "registers/sofar_hyd_g3.toml"),

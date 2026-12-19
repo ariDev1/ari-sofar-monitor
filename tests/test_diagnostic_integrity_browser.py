@@ -244,6 +244,7 @@ def test_browser_unresolved_capacity_and_overdue_bms(integrity_service):
         page = browser.new_page(viewport={"width": 1366, "height": 900})
         open_drawer(page, integrity_service)
         battery = select_tab(page, "battery")
+        battery.get_by_text("raw 910", exact=False).first.wait_for(timeout=10000)
         text = battery.inner_text()
         assert "raw 910" in text
         assert "Unit unresolved" in text

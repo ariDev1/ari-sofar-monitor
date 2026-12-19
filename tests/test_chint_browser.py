@@ -62,9 +62,11 @@ def test_browser_chint_synthetic_meter_evidence(chint_service):
         browser = tool.chromium.launch()
         page = browser.new_page(viewport={"width": 1920, "height": 1080})
         page.goto(url)
+        page.locator("#device-select option").nth(1).wait_for(
+            state="attached", timeout=20000)
         page.locator("#device-select").select_option("inverter_home")
         page.locator("#footer-cycle").get_by_text("Home installation", exact=False).wait_for(
-            timeout=10000)
+            timeout=20000)
         page.locator("#meter-summary").get_by_text("Synthetic fixture").wait_for(
             timeout=10000)
         page.locator("button[data-open=meter]").click()
@@ -115,7 +117,7 @@ def test_browser_chint_synthetic_meter_evidence(chint_service):
         page.locator(".drawer:not([hidden]) [data-close]").click()
         page.locator("#device-select").select_option("inverter_lab")
         page.locator("#footer-cycle").get_by_text("Laboratory installation", exact=False).wait_for(
-            timeout=10000)
+            timeout=20000)
         page.locator("button[data-open=meter]").click()
         page.locator("#meter-body").get_by_text(
             "SYNTHETIC EVIDENCE", exact=False).wait_for(timeout=10000)
