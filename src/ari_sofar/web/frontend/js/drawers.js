@@ -1581,7 +1581,17 @@ function close() {
   }
   for (const drawer of document.querySelectorAll(".drawer")) drawer.hidden = true;
   for (const button of document.querySelectorAll("[data-open]")) button.setAttribute("aria-expanded", "false");
-  if (wasOpen && returnFocus?.isConnected) returnFocus.focus();
+  if (wasOpen && returnFocus?.isConnected) {
+    const box = returnFocus.getBoundingClientRect();
+    if (box.width > 0 && box.height > 0) returnFocus.focus();
+    else {
+      const menu = returnFocus.closest(".console-options");
+      const trigger = menu
+        ? document.querySelector(`[popovertarget="${menu.id}"]`) : null;
+      if (trigger?.isConnected) trigger.focus();
+      else returnFocus.focus();
+    }
+  }
 }
 export function closeDrawers() {
   close();

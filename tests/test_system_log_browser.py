@@ -530,3 +530,41 @@ def test_system_log_themes_keyboard_responsive_and_large_volume(tmp_path):
                 browser.close()
     finally:
         service["stop"]()
+
+
+def test_compact_log_preserves_controls_and_classic_layout(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_system_log_service(tmp_path, bulk_events=20)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            errors = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            _open_log(page, service)
+            page.evaluate("window.originalActivity = document.querySelector('#activity-open')")
+            for width in (1440, 420):
+                page.set_viewport_size({"width": width, "height": 900})
+                page.locator("#compact-console").click()
+                for name in ("monitoring", "tools", "filters", "more", "export"):
+                    page.locator(f'[popovertarget="console-{name}"]').click()
+                    menu = page.locator(f"#console-{name}")
+                    menu.wait_for(state="visible")
+                    page.keyboard.press("Escape")
+                    menu.wait_for(state="hidden")
+                page.locator("#system-log-collapse").click()
+                assert not page.locator("#system-log-expand").is_visible()
+                page.locator("#system-log-collapse").click()
+                page.locator("#system-log-expand").click()
+                page.locator("#activity-open").click()
+                drawer = page.locator('[data-drawer="activity"]')
+                drawer.wait_for(state="visible")
+                drawer.locator("[data-close]").click()
+                page.locator("#compact-console").click()
+                assert page.evaluate("originalActivity === document.querySelector('nav #activity-open')")
+                assert page.locator(".console-options").count() == 0
+                assert page.locator("#system-log-export-csv").is_visible()
+            assert not errors
+            browser.close()
+    finally:
+        service["stop"]()

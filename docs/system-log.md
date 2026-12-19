@@ -292,3 +292,22 @@ pause/resume, scrolling/pending indicator, follow, clear, load older,
 resize/collapse/full/restore, all three themes, keyboard navigation, responsive
 layout, large event volume, and preservation of measurement/Activity Log
 functionality.
+
+### Optional compact console
+
+Select **Compact** in the header to group Diagnostics, Energy counters and CHINT
+meter under Monitoring, and Raw registers and Data export under Tools. Open
+**Log** for the live console and select **Activity Log** there for the original
+audit drawer. Source and time filters are under Filters. More contains copy,
+clear, reload and older history. Export lists the three existing formats.
+Select Compact again to return to the original layout. The preference is local
+to this browser and defaults off. Browsers without native popovers retain the
+original layout. Compact navigation controls share consistent height, padding,
+border, typography and content-appropriate widths while preserving secondary
+status information. Compact System Log rows use readable desktop event
+typography and conservative human-readable labels for known technical codes
+and command/restoration phrases while preserving proposed/requested/
+transmitted/acknowledged/verified/observed/refused/failed/uncertain/restored
+distinctions and physical-transmission qualifiers. Shortened rows keep the
+complete original message in title/details, retain original severity levels,
+and searches, exports, copy and audit evidence use the original records.
