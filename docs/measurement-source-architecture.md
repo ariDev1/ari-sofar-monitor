@@ -96,6 +96,8 @@ ownership and operator authorization; no second active master is added. See
   inverter is configured with mode 0, although the CHINT meter is physically
   installed. Labor's PCC registers are therefore **not established** as
   meter-derived measurements; their provenance is unresolved, not "no meter".
+  See the [PCC sample-mode, native CHINT and synchronized comparison plan](research/pcc-sample-mode-chint-synchronized-comparison-plan.md)
+  for the 2026-12-19 correlation review, register mapping and capture design.
 * The documented grid/CT voltage and CT-current words are zero on both devices.
   No measured PCC phase voltage source is established. PCC phase S/N/PF are
   not treated as measured; experimental `U_PCC_est ≈ U_INV` and

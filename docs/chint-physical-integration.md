@@ -174,3 +174,8 @@ Physical capture is accepted only when all of the following hold:
 
 Until these are resolved, all shipped CHINT observations are
 `synthetic_fixture` evidence and must be labelled as such.
+
+For the synchronized ARI/Labor capture profile, clock/offset recording,
+concurrent inverter-export pairing, native CHINT-versus-SOFAR PCC comparison
+and current read-only blockers, see
+[PCC sample mode, native CHINT evidence and synchronized ARI/Labor measurement plan](research/pcc-sample-mode-chint-synchronized-comparison-plan.md).

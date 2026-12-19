@@ -81,3 +81,14 @@ fields are independent firmware identities of the corresponding processors.
 No cross-revision semantic comparison is claimed. Equal addresses on 1.08 and
 1.36 are documented with equal meaning, but only the local words and mask are
 evidence.
+
+For the 2026-12-19 complete read-only firmware/identity inventory, downloaded
+official V112351/V120005 package inspection and preliminary migration assessment,
+see [ARI/Labor firmware inventory and V112351 migration assessment](research/ari-firmware-inventory-and-v112351-migration-assessment.md).
+That assessment records a NO-GO for the actual downgrade pending manufacturer
+confirmation of exact ARI hardware/Austria safety package, battery/BMS/PCU/BDU
+compatibility, downgrade/rollback procedure and 01.08 logger/meter support.
+For the independent read-only review of `0x1060`, stale `0x1029`, BMS firmware
+and protocol/safety-profile semantics using historical LCD/app photographs,
+older archives and retained measurements, see [ARI/Labor firmware semantics
+independent review](research/ari-labor-firmware-semantics-independent-review.md).
