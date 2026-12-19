@@ -14,6 +14,7 @@ let comparisonMode = false, comparisonData = null, lastSettings = null;
 let deviceNames = new Map();
 let lastDrawerContextAt = 0, lastDrawerContextCycle = null;
 let returnFocus = null;
+let exportRollingTimer = null;
 function superseded(token, deviceId) {
   return token !== drawerRender || currentDevice?.id !== deviceId;
 }
@@ -1568,6 +1569,10 @@ function showError(error) {
 function close() {
   const open = document.querySelector(".drawer:not([hidden])");
   const wasOpen = Boolean(open);
+  if (exportRollingTimer !== null) {
+    clearInterval(exportRollingTimer);
+    exportRollingTimer = null;
+  }
   for (const drawer of document.querySelectorAll(".drawer")) drawer.hidden = true;
   for (const button of document.querySelectorAll("[data-open]")) button.setAttribute("aria-expanded", "false");
   if (wasOpen && returnFocus?.isConnected) returnFocus.focus();
@@ -1644,10 +1649,53 @@ export function setupDrawers() {
   const exportForm = document.getElementById("export-form");
   const exportStatus = document.getElementById("export-status");
   const exportSubmit = exportForm.querySelector('button[type=submit]');
+  const startInput = exportForm.elements.start;
+  const endInput = exportForm.elements.end;
   const setExportStatus = (message, tone = "") => {
     if (!exportStatus) return;
     exportStatus.textContent = message || "";
     exportStatus.dataset.tone = tone;
+  };
+  const localTimeZone = () =>
+    Intl.DateTimeFormat().resolvedOptions().timeZone || "local timezone";
+  const pad2 = value => String(value).padStart(2, "0");
+  const localInputValue = date =>
+    `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}` +
+    `T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  const parseLocalInput = value => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(String(value || ""));
+    if (!match) return new Date(NaN);
+    const [, year, month, day, hour, minute, second = "0"] = match;
+    const date = new Date(Number(year), Number(month) - 1, Number(day),
+      Number(hour), Number(minute), Number(second), 0);
+    if (date.getFullYear() !== Number(year) ||
+        date.getMonth() !== Number(month) - 1 ||
+        date.getDate() !== Number(day) ||
+        date.getHours() !== Number(hour) ||
+        date.getMinutes() !== Number(minute) ||
+        date.getSeconds() !== Number(second)) return new Date(NaN);
+    return date;
+  };
+  let rollingStart = "", rollingEnd = "";
+  const refreshRollingExportRange = () => {
+    // Round the inclusive upper bound up to the next minute so records in the
+    // current minute are included; both fields remain local wall time for the
+    // browser's datetime-local input and are converted to UTC only on request.
+    const now = new Date();
+    const end = new Date(Math.ceil(now.getTime() / 60000) * 60000);
+    const start = new Date(end.getTime() - 600000);
+    rollingStart = startInput.value = localInputValue(start);
+    rollingEnd = endInput.value = localInputValue(end);
+  };
+  const exportRangeUnmodified = () =>
+    startInput.value === rollingStart && endInput.value === rollingEnd;
+  const ensureRollingExportTimer = () => {
+    if (exportRollingTimer !== null) clearInterval(exportRollingTimer);
+    exportRollingTimer = setInterval(() => {
+      const drawer = document.querySelector('[data-drawer="export"]');
+      if (!drawer || drawer.hidden) return;
+      if (exportRangeUnmodified()) refreshRollingExportRange();
+    }, 15000);
   };
   const syncExportFormat = () => {
     const layer = exportForm.elements.layer.value;
@@ -1669,12 +1717,25 @@ export function setupDrawers() {
   });
   exportForm.elements.format.addEventListener("change", () => setExportStatus(""));
   syncExportFormat();
+  refreshRollingExportRange();
+  document.querySelector('[data-open="export"]').addEventListener("click", () => {
+    const drawer = document.querySelector('[data-drawer="export"]');
+    if (!drawer || drawer.hidden) return;
+    refreshRollingExportRange();
+    setExportStatus(
+      `Rolling local window (${localTimeZone()}): last 10 minutes, converted to UTC for the request.`,
+      "info");
+    ensureRollingExportTimer();
+  });
   exportForm.addEventListener("submit", async event => {
     event.preventDefault();
     if (!currentDevice) {
       setExportStatus("No device selected for export.", "error");
       return;
     }
+    // If the rolling defaults were untouched, roll them forward at submit time
+    // so a long-lived Viewer never exports a stale/empty historical interval.
+    if (exportRangeUnmodified()) refreshRollingExportRange();
     const fields = new FormData(exportForm);
     const layer = fields.get("layer"), format = fields.get("format");
     if (!["decoded", "raw", "calculated"].includes(layer)) {
@@ -1692,16 +1753,18 @@ export function setupDrawers() {
     const startValue = fields.get("start");
     const endValue = fields.get("end");
     if (!startValue || !endValue) {
-      setExportStatus("Enter both a From and To UTC timestamp.", "error");
+      setExportStatus("Enter both a From and To local timestamp.", "error");
       return;
     }
-    const start = new Date(`${startValue}Z`), end = new Date(`${endValue}Z`);
+    const start = parseLocalInput(startValue), end = parseLocalInput(endValue);
     if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) {
-      setExportStatus("Invalid UTC date/time. Use valid From and To values in UTC.", "error");
+      setExportStatus(
+        `Invalid local date/time. Use valid From and To values in ${localTimeZone()}.`,
+        "error");
       return;
     }
     if (end <= start) {
-      setExportStatus("Invalid UTC range: To must be later than From.", "error");
+      setExportStatus("Invalid range: To must be later than From.", "error");
       return;
     }
     const maxMilliseconds = 24 * 60 * 60 * 1000;
@@ -1725,25 +1788,51 @@ export function setupDrawers() {
       if (!response.ok) {
         const detail = (await response.text().catch(() => "")).trim();
         const reason = detail || (response.status === 400
-          ? "request rejected; check UTC range, layer/format combination and the 24-hour HTTP limit"
+          ? "request rejected; check the local time range, layer/format combination and the 24-hour HTTP limit"
           : `HTTP ${response.status}`);
         throw new Error(reason);
       }
+      let dataResponse;
+      try {
+        dataResponse = await fetch(`/api/v1/export?${query}`, {
+          credentials: "same-origin", cache: "no-store",
+        });
+      } catch (error) {
+        throw new Error(`Local service unreachable (${error?.message || "network error"})`);
+      }
+      if (!dataResponse.ok) {
+        const detail = (await dataResponse.text().catch(() => "")).trim();
+        throw new Error(detail || `HTTP ${dataResponse.status}`);
+      }
+      const text = await dataResponse.text();
+      const trimmed = text.replace(/\r?\n$/, "");
+      const recordCount = format === "csv"
+        ? Math.max(0, trimmed ? trimmed.split(/\r?\n/).length - 1 : 0)
+        : (trimmed ? trimmed.split(/\r?\n/).filter(line => line.trim()).length : 0);
+      if (recordCount === 0) {
+        throw new Error(
+          `No measurement records match ${startValue} → ${endValue} (${localTimeZone()}); no header-only file was downloaded.`);
+      }
+      const filename = `ari-sofar-${currentDevice.id}-${layer}.${format}`;
+      const blob = new Blob([text], {
+        type: format === "jsonl"
+          ? "application/x-ndjson; charset=utf-8" : "text/csv; charset=utf-8",
+      });
+      const downloadUrl = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
-      anchor.href = `/api/v1/export?${query}`;
-      anchor.download = `ari-sofar-${currentDevice.id}-${layer}.${format}`;
+      anchor.href = downloadUrl;
+      anchor.download = filename;
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
-      setExportStatus(`Download started · ari-sofar-${currentDevice.id}-${layer}.${format} (≤24 h HTTP export)`, "ok");
+      setTimeout(() => URL.revokeObjectURL(downloadUrl), 10000);
+      setExportStatus(
+        `Download started · ${filename} · ${recordCount.toLocaleString()} record row(s) · ` +
+        `${localTimeZone()} → UTC`, "ok");
     } catch (error) {
       setExportStatus(`Export failed: ${error?.message || "unknown error"}`, "error");
     } finally {
       if (exportSubmit) exportSubmit.disabled = false;
     }
   });
-  const now = new Date();
-  const localUtc = date => date.toISOString().slice(0, 16);
-  document.querySelector("[name=end]").value = localUtc(now);
-  document.querySelector("[name=start]").value = localUtc(new Date(now.getTime() - 600000));
 }

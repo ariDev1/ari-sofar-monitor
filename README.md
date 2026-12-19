@@ -255,7 +255,7 @@ ari-sofar export --device inverter_lab --raw --format jsonl
 ari-sofar export --device inverter_lab --calculated --format jsonl
 ```
 
-HTTP export is bounded to **24 hours per request**, admits at most **4 concurrent exports per service process** (excess requests return HTTP 429), and runs in a producer thread with a bounded queue so it does not block the local HTTP/WebSocket event loop; the browser form validates layer/format/range and shows server/network errors inline. Use the CLI `ari-sofar export` commands above for longer research intervals; CLI export retains the shared byte-identical serializer and is not subject to the HTTP window limit.
+HTTP export is bounded to **24 hours per request**, admits at most **4 concurrent exports per service process** (excess requests return HTTP 429), and runs in a producer thread with a bounded queue so it does not block the local HTTP/WebSocket event loop; the browser form defaults to a rolling local-time 10-minute window, converts Europe/Vienna or any browser-local wall time to UTC for the request, validates layer/format/range, verifies the response contains at least one record row before downloading, and shows server/network errors inline. Use the CLI `ari-sofar export` commands above for longer research intervals; CLI export retains the shared byte-identical serializer and is not subject to the HTTP window limit.
 
 Database operational commands (all require an explicit isolated/test or operator-authorized path; they never overwrite an existing destination and never migrate production automatically):
 

@@ -312,6 +312,65 @@ def test_export_inline_validation_format_combo_and_network_error(workspace_servi
         browser.close()
 
 
+def test_export_vienna_local_download_contains_records_and_rejects_empty(
+        workspace_service, tmp_path):
+    from zoneinfo import ZoneInfo
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        context = browser.new_context(
+            viewport={"width": 1366, "height": 768},
+            timezone_id="Europe/Vienna", accept_downloads=True)
+        page = context.new_page()
+        errors = _collect_errors(page)
+        downloads = []
+        page.on("download", lambda download: downloads.append(download))
+        open_viewer(page, workspace_service)
+        page.locator("[data-open=export]").click()
+        form = page.locator("#export-form")
+        form.wait_for()
+        start_value = form.locator("input[name=start]").input_value()
+        end_value = form.locator("input[name=end]").input_value()
+        vienna = ZoneInfo("Europe/Vienna")
+        start_local = datetime.strptime(
+            start_value, "%Y-%m-%dT%H:%M").replace(tzinfo=vienna)
+        end_local = datetime.strptime(
+            end_value, "%Y-%m-%dT%H:%M").replace(tzinfo=vienna)
+        now = datetime.now(timezone.utc)
+        assert abs((end_local - now).total_seconds()) <= 120
+        assert (end_local - start_local).total_seconds() == 600
+        assert end_value != now.strftime("%Y-%m-%dT%H:%M")
+        with page.expect_download(timeout=30000) as download_info:
+            form.locator("button[type=submit]").click()
+        destination = tmp_path / "vienna-export.csv"
+        download_info.value.save_as(destination)
+        lines = destination.read_text(encoding="utf-8").splitlines()
+        assert len(lines) > 1
+        assert lines[0].startswith(
+            "device_id,cycle_id,block_id,measurement_id,name,")
+        assert any(line.startswith(f"{workspace_service['first'].id},")
+                   for line in lines[1:])
+        status = page.locator("#export-status")
+        status.get_by_text("record row", exact=False).wait_for(timeout=10000)
+        assert "Europe/Vienna" in status.inner_text()
+        assert len(downloads) == 1
+
+        # A valid local interval with no stored records must not download a
+        # header-only CSV.
+        form.locator("input[name=start]").fill("2020-01-01T00:00")
+        form.locator("input[name=end]").fill("2020-01-01T00:10")
+        form.locator("button[type=submit]").click()
+        status.get_by_text("No measurement records", exact=False).wait_for(
+            timeout=10000)
+        page.wait_for_timeout(300)
+        assert len(downloads) == 1
+        assert not errors, errors
+        page.close()
+        context.close()
+        browser.close()
+
+
 def test_meter_note_mapping_preserves_source_distinction(chint_service):
     url, _demo = chint_service
     playwright = pytest.importorskip("playwright.sync_api")
