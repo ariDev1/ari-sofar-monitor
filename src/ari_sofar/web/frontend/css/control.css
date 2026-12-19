@@ -789,3 +789,278 @@
   .control-auth-dialog { padding: 8px; }
   .baseline-toolbar button { font-size: .54rem; }
 }
+
+/* Activity Log · read-only audit/physical/observed history drawer */
+.drawer.activity-drawer {
+  width: min(980px, calc(100vw - 16px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.drawer.activity-drawer[hidden] { display: none; }
+.drawer.activity-drawer > header { flex: 0 0 auto; }
+.activity-toolbar {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px 8px;
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  font: .55rem/1.3 var(--mono);
+}
+.activity-toolbar label {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  color: var(--muted);
+  letter-spacing: .04em;
+  text-transform: uppercase;
+}
+.activity-toolbar select,
+.activity-toolbar input[type="datetime-local"] {
+  width: 100%;
+  min-width: 0;
+  min-height: 25px;
+  padding: 2px 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--input);
+  color: var(--text);
+  font: .57rem var(--mono);
+}
+.activity-toolbar-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.activity-toolbar-actions button,
+.activity-pagination button,
+.activity-history-link {
+  padding: 3px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  color: var(--text);
+  font: .56rem var(--mono);
+  cursor: pointer;
+}
+.activity-toolbar-actions button:hover,
+.activity-pagination button:hover:not(:disabled),
+.activity-history-link:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.activity-toolbar-actions button:focus-visible,
+.activity-pagination button:focus-visible,
+.activity-history-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.activity-toolbar .activity-auto {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  color: var(--muted);
+  white-space: nowrap;
+  text-transform: none;
+}
+.activity-toolbar .activity-auto input { width: auto; min-height: 0; }
+.activity-status {
+  grid-column: 1 / -1;
+  margin: 0;
+  min-height: 14px;
+  color: var(--muted);
+  font: .55rem/1.35 var(--mono);
+  overflow-wrap: anywhere;
+}
+.activity-status[data-tone="ok"] { color: var(--good); }
+.activity-status[data-tone="error"] { color: var(--danger); }
+.activity-pagination {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font: .56rem var(--mono);
+}
+.activity-pagination button:disabled,
+.activity-history-link:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+.activity-body {
+  flex: 1 1 auto;
+  overflow: auto;
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  padding: 7px 9px 12px;
+}
+.activity-readonly-note {
+  margin: 0;
+  padding: 5px 7px;
+  border: 1px solid var(--border);
+  background: var(--inset);
+  color: var(--muted);
+  font: .54rem/1.45 var(--mono);
+}
+.activity-session-summary {
+  display: grid;
+  gap: 2px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: .56rem/1.45 var(--mono);
+}
+.activity-session-summary strong { color: var(--text); font-size: .62rem; }
+.activity-session-summary[data-session-status="ended_after_physical_restoration"] {
+  border-color: var(--good);
+}
+.activity-list { display: grid; gap: 6px; }
+.activity-event {
+  display: grid;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border-strong);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  min-width: 0;
+}
+.activity-event[data-event-class="physical_command"] { border-left-color: var(--warning); }
+.activity-event[data-event-class="physical_event"] { border-left-color: var(--warning); }
+.activity-event[data-event-class="software_event"] { border-left-color: var(--accent); }
+.activity-event[data-event-class="observed_state"] { border-left-color: var(--good); }
+.activity-event-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 5px;
+  font: .53rem var(--mono);
+}
+.activity-event-time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.activity-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  color: var(--muted);
+  font: 700 .49rem/1.25 var(--mono);
+  letter-spacing: .02em;
+  white-space: nowrap;
+}
+.activity-kind-physical_command { border-color: var(--warning); color: var(--warning); }
+.activity-kind-physical_event { border-color: var(--warning); color: var(--warning); }
+.activity-kind-software_event { border-color: var(--accent); color: var(--accent); }
+.activity-kind-observed_state { border-color: var(--good); color: var(--good); }
+.activity-result-verified { border-color: var(--good); color: var(--good); }
+.activity-result-failed { border-color: var(--danger); color: var(--danger); }
+.activity-result-rejected { border-color: var(--danger); color: var(--danger); }
+.activity-result-unverified { border-color: var(--warning); color: var(--warning); }
+.activity-result-warning { border-color: var(--warning); color: var(--warning); }
+.activity-transmission-badge { border-color: var(--warning); color: var(--warning); }
+.activity-event-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 8px;
+  min-width: 0;
+}
+.activity-event-title strong {
+  color: var(--text);
+  font: 700 .62rem/1.3 var(--mono);
+  overflow-wrap: anywhere;
+}
+.activity-event-device { color: var(--muted); font: .52rem var(--mono); white-space: nowrap; }
+.activity-event-summary {
+  margin: 0;
+  color: var(--text);
+  font: .56rem/1.4 var(--mono);
+  overflow-wrap: anywhere;
+}
+.activity-event-facts {
+  color: var(--muted);
+  font: .53rem/1.35 var(--mono);
+  overflow-wrap: anywhere;
+}
+.activity-event-details,
+.activity-nested-details,
+.activity-related-event {
+  border: 1px solid var(--border);
+  background: var(--inset);
+}
+.activity-event-details > summary,
+.activity-nested-details > summary,
+.activity-related-event > summary {
+  cursor: pointer;
+  padding: 3px 5px;
+  color: var(--accent);
+  font: .54rem/1.3 var(--mono);
+}
+.activity-event-details > summary:focus-visible,
+.activity-nested-details > summary:focus-visible,
+.activity-related-event > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.activity-details-content {
+  display: grid;
+  gap: 5px;
+  padding: 5px;
+  border-top: 1px solid var(--border);
+}
+.activity-detail-list {
+  display: grid;
+  grid-template-columns: minmax(120px, .7fr) minmax(0, 1.3fr);
+  gap: 2px 8px;
+  margin: 0;
+  color: var(--muted);
+  font: .52rem/1.4 var(--mono);
+}
+.activity-detail-list dt { color: var(--muted); overflow-wrap: anywhere; }
+.activity-detail-list dd { margin: 0; color: var(--text); overflow-wrap: anywhere; white-space: pre-wrap; }
+.activity-pre {
+  margin: 0;
+  padding: 5px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: .49rem/1.4 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.activity-related-list { display: grid; gap: 4px; }
+.activity-related-event { min-width: 0; }
+.activity-related-event > *:not(summary) { margin: 5px; }
+.activity-event-actions { display: flex; justify-content: flex-end; }
+.activity-empty {
+  margin: 0;
+  padding: 10px;
+  border: 1px dashed var(--border);
+  color: var(--muted);
+  font: .58rem/1.5 var(--mono);
+  text-align: center;
+}
+@media (max-width: 760px) {
+  .activity-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 480px) {
+  .activity-toolbar { grid-template-columns: minmax(0, 1fr); }
+  .activity-detail-list { grid-template-columns: minmax(0, 1fr); }
+  .activity-detail-list dt { margin-top: 3px; }
+}

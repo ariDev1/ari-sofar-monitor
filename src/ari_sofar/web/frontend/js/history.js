@@ -221,6 +221,56 @@ export function showInternalHistory(field = "BUS") {
   });
 }
 
+export async function focusHistoryAt(timestampValue, windowSeconds = 300) {
+  if (!state.deviceId) return false;
+  const target = Date.parse(timestampValue);
+  if (!Number.isFinite(target)) return false;
+  const windowNode = element("history-window");
+  const options = [...(windowNode?.options || [])]
+    .map(option => Number(option.value))
+    .filter(value => Number.isFinite(value) && value > 0)
+    .sort((a, b) => a - b);
+  const requested = Number(windowSeconds) > 0 ? Number(windowSeconds) : 300;
+  const chosen = options.find(value => value >= requested) ||
+    options.at(-1) || requested;
+  if (windowNode) windowNode.value = String(chosen);
+  invalidate();
+  // Historical inspection: stop live following without changing acquisition.
+  state.paused = false;
+  state.follow = false;
+  state.pinned = false;
+  state.selectionGeneration++;
+  state.selected = null;
+  state.selectedEvidence = null;
+  state.end = new Date(target + (chosen * 1000) / 2).toISOString();
+  state.pages = new Map();
+  state.energyAt = 0;
+  state.diagnosticError = null;
+  clearCopyFeedback();
+  await refreshHistory(true);
+  const candidates = state.samples.filter(item =>
+    state.visible.has(item.phase) || isDiagnosticGroup(state.group) ||
+    isCounterGroup(state.group));
+  let nearest = null;
+  let nearestDistance = Number.POSITIVE_INFINITY;
+  for (const item of candidates) {
+    const at = Date.parse(timestamp(item));
+    if (!Number.isFinite(at)) continue;
+    const distance = Math.abs(at - target);
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      nearest = item;
+    }
+  }
+  if (nearest) {
+    try { await select(nearest, true); }
+    catch (error) { console.error("history focus selection", error); }
+  }
+  mode();
+  renderPlot();
+  return true;
+}
+
 export function resetHistory(deviceId, definitions = [], loadAvailability = true) {
   invalidate();
   if (state.availabilityController) {

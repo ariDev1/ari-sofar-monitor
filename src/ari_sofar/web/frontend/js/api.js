@@ -109,3 +109,15 @@ export const controlEvents = (id, start, end, signal) => get(
   `/api/v1/devices/${encodeURIComponent(id)}/control-events?${new URLSearchParams({
     ...(start ? {start} : {}), ...(end ? {end} : {}), limit: 500,
   })}`, signal);
+export const activityLog = (params, signal) => get(
+  `/api/v1/activity?${new URLSearchParams(params)}`, signal);
+export async function activityExport(params) {
+  const response = await fetch(`/api/v1/activity?${new URLSearchParams(params)}`, {
+    credentials: "same-origin"});
+  if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
+  const disposition = response.headers.get("Content-Disposition") || "";
+  const match = /filename="([^"]+)"/.exec(disposition);
+  const blob = await response.blob();
+  return {blob, filename: match ? match[1] :
+    `ari-sofar-activity.${params.format || "csv"}`};
+}

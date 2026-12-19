@@ -2,14 +2,14 @@ import {version, application, registry, latest, diagnostic, catalogue,
   acquisitionState, setAcquisition} from "./api.js";
 import {renderMeasurements, setAcBarsPaused, setAcWorkspaceSuppressed} from "./measurements.js";
 import {renderQuadrant, quadrantSummary, setupQuadrantResize} from "./quadrant.js";
-import {renderPlot, refreshHistory, resetHistory, setupHistory, state as historyState} from "./history.js";
+import {renderPlot, refreshHistory, resetHistory, setupHistory, focusHistoryAt, state as historyState} from "./history.js";
 import {initializeThemeToggle, onThemeChange} from "./theme.js";
 import {setupDrawers, updateContext, setDeviceNames} from "./drawers.js";
 import {setupStorage} from "./storage.js";
 import {refreshMeterSummary} from "./meter.js";
 import {renderInternal, setupInternal} from "./internal.js";
 import {setupWorkspace, updateSummaries, isPanelContentHidden, isFocusMode,
-  onPanelExpanded, onFocusChange} from "./workspace.js";
+  onPanelExpanded, onFocusChange, revealPanel} from "./workspace.js";
 import {setupMeasurementPresentation} from "./measurement-presentation.js";
 import {setupBaseline, recordSnapshot, renderBaseline} from "./baseline.js";
 import {setupInverterControl} from "./inverter-control.js";
@@ -384,6 +384,25 @@ async function init() {
   setupHistory();
   setupInternal();
   setupQuadrantResize();
+  window.addEventListener("ari:open-history", event => {
+    (async () => {
+      const detail = event.detail || {};
+      const {deviceId, timestamp, windowSeconds} = detail;
+      if (!timestamp) return;
+      try {
+        if (deviceId && devices.has(deviceId) && selected !== deviceId)
+          await select(deviceId);
+        revealPanel("history");
+        const focused = await focusHistoryAt(timestamp, windowSeconds);
+        if (focused) {
+          document.querySelector('[data-workspace-panel="history"]')?.scrollIntoView({
+            behavior: "smooth", block: "start"});
+        }
+      } catch (error) {
+        showError(error);
+      }
+    })();
+  });
   // SVG presentation attributes are resolved from the theme tokens at draw
   // time, so redraw charts immediately on a theme change without any fetch.
   onThemeChange(() => {

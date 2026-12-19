@@ -19,6 +19,7 @@ from ari_sofar.control.evidence import read_persisted_control_evidence
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
 from ari_sofar.control.readiness import evaluate_control_readiness
 from ari_sofar.control.interactive import control_events as _control_events
+from ari_sofar.control.interactive import activity_log as _activity_log
 
 
 def _runtime(request):
@@ -215,9 +216,109 @@ def _events_payload(runtime, device_id, *, start, end, limit):
                            limit=limit)
 
 
+def _activity_arguments(request, *, fixed_device_id: str | None = None,
+                        device_ids: list[str] | None = None) -> dict:
+    start = request.query.get("start")
+    end = request.query.get("end")
+    parsed_start = parsed_end = None
+    for value, label in ((start, "start"), (end, "end")):
+        if value is not None:
+            parsed = parse_timestamp(value)
+            if parsed is None:
+                raise web.HTTPBadRequest(
+                    text=f"{label} requires timezone-qualified ISO-8601")
+            if label == "start":
+                parsed_start = parsed
+            else:
+                parsed_end = parsed
+    if parsed_start and parsed_end and parsed_start > parsed_end:
+        raise web.HTTPBadRequest(text="start must not exceed end")
+    try:
+        page = max(1, int(request.query.get("page", 1)))
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="Invalid page") from exc
+    try:
+        page_size = int(request.query.get("page_size", 25))
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="Invalid page_size") from exc
+    page_size = max(1, min(page_size, 200))
+    order = (request.query.get("order") or "desc").lower()
+    if order not in ("asc", "desc"):
+        raise web.HTTPBadRequest(text="order must be asc or desc")
+    format_name = (request.query.get("format") or "").lower() or None
+    if format_name not in (None, "csv", "jsonl"):
+        raise web.HTTPBadRequest(text="format must be csv or jsonl")
+    category_values = request.query.getall("category", [])
+    categories = request.query.getall("categories", [])
+    category = ",".join([*category_values, *categories]) or None
+    result = ",".join(request.query.getall("result", [])) or None
+    event_class = ",".join([
+        *request.query.getall("event_class", []),
+        *request.query.getall("kind", []),
+    ]) or None
+    session_id = (request.query.get("session_id") or
+                  request.query.get("session") or None)
+    device_values = []
+    for key in ("device", "device_id"):
+        for value in request.query.getall(key, []):
+            device_values.extend(part.strip() for part in value.split(",")
+                                 if part.strip())
+    if fixed_device_id is not None:
+        selected = [fixed_device_id]
+    elif device_ids is not None:
+        selected = list(device_ids)
+    elif device_values and not any(
+            value.lower() in ("all", "*") for value in device_values):
+        selected = device_values
+    else:
+        selected = None
+    return {
+        "device_ids": selected,
+        "start": parsed_start.isoformat() if parsed_start else None,
+        "end": parsed_end.isoformat() if parsed_end else None,
+        "session_id": session_id,
+        "category": category,
+        "result": result,
+        "event_class": event_class,
+        "search": request.query.get("search"),
+        "page": page,
+        "page_size": page_size,
+        "order": order,
+        "format": format_name,
+        "format_device_hint": fixed_device_id or (
+            selected[0] if selected and len(selected) == 1 else "all"),
+    }
+
+
+def _response_for_activity(result):
+    if isinstance(result, tuple):
+        body, content_type, extension = result
+        stamp = iso_now().replace(":", "").replace("-", "")[:15]
+        filename = f"ari-sofar-activity-{stamp}.{extension}"
+        return web.Response(
+            text=body,
+            headers={"Content-Type": content_type,
+                     "Content-Disposition": f'attachment; filename="{filename}"'})
+    return web.json_response(result)
+
+
 async def device_control_events(request):
     runtime = _runtime(request)
     device = _device(request)
+    view = (request.query.get("view") or "").lower()
+    if view not in ("", "activity"):
+        raise web.HTTPBadRequest(text="Unknown view")
+    if view == "activity":
+        args = _activity_arguments(request, fixed_device_id=device.id)
+        result = await asyncio.to_thread(
+            _activity_log, runtime, args["device_ids"],
+            start=args["start"], end=args["end"],
+            session_id=args["session_id"], category=args["category"],
+            result=args["result"], event_class=args["event_class"],
+            search=args["search"], page=args["page"],
+            page_size=args["page_size"], order=args["order"],
+            format=args["format"])
+        return _response_for_activity(result)
     start = request.query.get("start")
     end = request.query.get("end")
     for value, label in ((start, "start"), (end, "end")):
@@ -232,6 +333,41 @@ async def device_control_events(request):
         raise web.HTTPBadRequest(text="Invalid limit") from exc
     return web.json_response(await asyncio.to_thread(
         _events_payload, runtime, device.id, start=start, end=end, limit=limit))
+
+
+async def activity(request):
+    runtime = _runtime(request)
+    args = _activity_arguments(request)
+    device_ids = args["device_ids"]
+    if device_ids:
+        known = {item.id for item in runtime.settings.devices}
+        missing = [item for item in device_ids if item not in known]
+        if missing:
+            raise web.HTTPNotFound(text="Unknown device")
+    result = await asyncio.to_thread(
+        _activity_log, runtime, device_ids,
+        start=args["start"], end=args["end"],
+        session_id=args["session_id"], category=args["category"],
+        result=args["result"], event_class=args["event_class"],
+        search=args["search"], page=args["page"],
+        page_size=args["page_size"], order=args["order"],
+        format=args["format"])
+    return _response_for_activity(result)
+
+
+async def device_activity(request):
+    device = _device(request)
+    runtime = _runtime(request)
+    args = _activity_arguments(request, fixed_device_id=device.id)
+    result = await asyncio.to_thread(
+        _activity_log, runtime, args["device_ids"],
+        start=args["start"], end=args["end"],
+        session_id=args["session_id"], category=args["category"],
+        result=args["result"], event_class=args["event_class"],
+        search=args["search"], page=args["page"],
+        page_size=args["page_size"], order=args["order"],
+        format=args["format"])
+    return _response_for_activity(result)
 
 
 def register_control_routes(app):
@@ -275,3 +411,5 @@ def register_control_routes(app):
         control_research_envelope)
     app.router.add_get("/api/v1/devices/{device_id}/control-events",
                        device_control_events)
+    app.router.add_get("/api/v1/activity", activity)
+    app.router.add_get("/api/v1/devices/{device_id}/activity", device_activity)

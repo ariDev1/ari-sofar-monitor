@@ -184,7 +184,13 @@ effect and exact original-word restoration.
   with structured refusal/audit.
 * `POST /api/v1/ems/devices/{device_id}/control/session/end` — end session.
 * `GET /api/v1/devices/{device_id}/control-events` — bounded command/session
-  event markers for measurement history.
+  event markers for measurement history (`view=activity` returns the read-only
+  canonical Activity Log for the device).
+* `GET /api/v1/activity` and `GET /api/v1/devices/{device_id}/activity` —
+  read-only canonical Activity Log over completed sessions, preserved
+  control/physical audit chains, physical commands and independently observed
+  state/fault evidence, with filters, pagination, facts/facets, measurement
+  history links and CSV/JSONL export. See [activity-log](activity-log.md).
 * Existing readiness routes remain GET-only; no generic raw-register or `/write`
   endpoint exists.
 

@@ -38,6 +38,7 @@
     <nav class="utility-controls" aria-label="Evidence utilities">
       <button type="button" class="utility-button control-open-button" id="control-open" aria-expanded="false" aria-controls="inverter-control-panel" title="Toggle integrated inverter control panel"><small>Inverter Control</small><strong id="control-summary">Selected inverter</strong></button>
       <button type="button" class="utility-button" data-open="diagnostics" title="Communication and acquisition diagnostics"><small>Diagnostics</small><strong id="diag-summary">No data</strong></button>
+      <button type="button" class="utility-button" data-open="activity" id="activity-open" title="Read-only ARI/Labor audit, physical command and observed-state history; opening or exporting performs no device write"><small>Activity Log</small><strong id="activity-summary">Sessions &amp; commands</strong></button>
       <button type="button" class="utility-button" data-open="raw" title="Original stored register words"><small>Raw registers</small><strong id="raw-summary">No block</strong></button>
       <button type="button" class="utility-button" data-open="export" title="Export stored raw, decoded or calculated measurements"><small>Data export</small><strong>CSV / JSONL</strong></button>
       <button type="button" class="utility-button" data-open="settings" title="Measurement storage and stored settings snapshots; opening this view does not read the device"><small>Settings</small><strong id="settings-summary">Storage &amp; snapshots</strong></button>
@@ -201,6 +202,31 @@
   <footer class="footer"><strong>ARI SOFAR Monitor</strong><span id="footer-cycle">No acquisition history</span><button type="button" id="calculated-help" class="context-help" aria-label="About measurement origin and qualification indicators" aria-describedby="calculated-help-text" title="Measurement indicators: * calculated by ARI SOFAR Monitor; † diagnostic or unvalidated source; ≈ estimated from an explicit assumption; — unavailable.">ⓘ</button>
 <span id="calculated-help-text" class="sr-only">Measurement indicators: * calculated by ARI SOFAR Monitor; † diagnostic or unvalidated measurement source; ≈ estimated quantity relying on an explicit assumption; — unavailable measurement. Reported measurements remain independent; missing values are never shown as zero.</span><span class="workspace-controls" role="group" aria-label="Workspace panels"><button type="button" id="workspace-expand" title="Expand every workspace panel">Expand all</button><button type="button" id="workspace-collapse" title="Collapse every workspace panel">Collapse all</button><button type="button" id="workspace-reset" title="Restore the default expanded workspace">Reset layout</button></span><span title="Modbus function code 03; no configuration or control requests">Read-only</span><button type="button" data-open="catalogue">Register catalogue</button><button type="button" data-open="device">Device details</button></footer>
 </main>
+<aside class="drawer activity-drawer" data-drawer="activity" hidden aria-label="Activity Log">
+  <header><span>Activity Log · read-only ARI / Labor history</span><button data-close type="button">Close</button></header>
+  <div class="activity-toolbar" role="search" aria-label="Activity Log filters">
+    <label>Device<select id="activity-device" aria-label="Activity Log device filter"><option value="all">All devices (combined)</option></select></label>
+    <label>Category<select id="activity-category" aria-label="Activity Log event category filter"><option value="">All categories</option></select></label>
+    <label>Session<select id="activity-session" aria-label="Activity Log session filter"><option value="">All sessions</option></select></label>
+    <label>Result<select id="activity-result" aria-label="Activity Log result filter"><option value="">All results</option></select></label>
+    <label>From (local time)<input id="activity-start" type="datetime-local" step="1" aria-label="Activity Log start local time"></label>
+    <label>To (local time)<input id="activity-end" type="datetime-local" step="1" aria-label="Activity Log end local time"></label>
+    <div class="activity-toolbar-actions">
+      <button type="button" id="activity-refresh" title="Reload persisted activity; no device request">Refresh</button>
+      <button type="button" id="activity-clear" title="Clear all Activity Log filters">Clear filters</button>
+      <button type="button" id="activity-export-csv" title="Export filtered activity as CSV from stored records; no device request">Export CSV</button>
+      <button type="button" id="activity-export-jsonl" title="Export filtered activity as JSONL from stored records; no device request">Export JSONL</button>
+      <label class="activity-auto"><input id="activity-auto-refresh" type="checkbox" checked> Auto-refresh</label>
+    </div>
+    <p class="activity-status" id="activity-status" role="status" aria-live="polite">Read-only history · no device writes</p>
+  </div>
+  <div class="activity-pagination" aria-label="Activity Log pagination">
+    <button type="button" id="activity-prev" disabled title="Previous page">Previous</button>
+    <span id="activity-page-info">No activity loaded</span>
+    <button type="button" id="activity-next" disabled title="Next page">Next</button>
+  </div>
+  <div id="activity-body" class="drawer-body activity-body" aria-live="polite"></div>
+</aside>
 <aside class="drawer" data-drawer="diagnostics" hidden aria-label="Communication diagnostics"><header><span>Diagnostics</span><button data-close type="button">Close</button></header><div id="diagnostics-body" class="drawer-body"></div></aside>
 <aside class="drawer" data-drawer="raw" hidden aria-label="Raw registers"><header><span>Raw registers</span><button data-close type="button">Close</button></header><div class="drawer-controls"><label for="raw-block">Register block</label><select id="raw-block"><option value="all">All</option><option value="ac">AC</option><option value="pv">DC input</option><option value="battery">Battery</option><option value="internal">Internal</option></select><button id="copy-raw" type="button" disabled title="Load stored raw evidence to enable copying">Copy</button><span id="copy-raw-feedback" class="action-feedback" role="status" aria-live="polite"></span></div><div id="raw-body" class="drawer-body"></div></aside>
 <aside class="drawer" data-drawer="catalogue" hidden aria-label="Register catalogue"><header><span>Register catalogue</span><button data-close type="button">Close</button></header><div id="catalogue-body" class="drawer-body"></div></aside>

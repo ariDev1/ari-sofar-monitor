@@ -11020,6 +11020,61 @@ def control_events(runtime, device_id: str, *, start: str | None = None,
     }
 
 
+def activity_log(runtime, device_ids: list[str] | tuple[str, ...] | None = None,
+                 *, start: str | None = None, end: str | None = None,
+                 session_id: str | None = None,
+                 category: str | None = None, result: str | None = None,
+                 event_class: str | None = None, search: str | None = None,
+                 page: int = 1, page_size: int = 25, order: str = "desc",
+                 format: str | None = None) -> dict[str, Any] | tuple[str, str, str]:
+    """Read-only Activity Log over persisted control/physical/measurement evidence."""
+    from ari_sofar.control import activity as activity_module
+
+    configured = list(getattr(runtime.settings, "devices", ()) or ())
+    requested = [str(item) for item in (device_ids or []) if item]
+    if requested:
+        known = {device.id for device in configured}
+        missing = [item for item in requested if item not in known]
+        if missing:
+            raise KeyError(f"Unknown device: {missing[0]}")
+        selected = [device for device in configured if device.id in set(requested)]
+    else:
+        selected = configured
+    devices = [{"id": device.id, "name": getattr(device, "name", device.id)}
+               for device in selected]
+    device_map = {item["id"]: item for item in devices}
+    path = _control_audit_path(runtime)
+    snapshot: dict[str, Any] = {
+        "sessions": [], "control_events": [], "physical_events": [],
+        "physical_commands": [],
+    }
+    if path.is_file():
+        store = ControlAuditStore(path, read_only=True)
+        try:
+            snapshot = store.activity_snapshot(
+                [item["id"] for item in devices], start_at=start, end_at=end)
+        finally:
+            store.close()
+    events = activity_module.build_audit_events(snapshot, device_map)
+    events.extend(activity_module.build_observed_events(
+        getattr(getattr(runtime, "queries", None), "path", None),
+        devices, start, end))
+    activity_module.annotate_measurement_history(
+        events, getattr(getattr(runtime, "queries", None), "path", None))
+    if format in ("csv", "jsonl"):
+        filtered = activity_module.filter_activity_events(
+            events, session_id=session_id, category=category, result=result,
+            event_class=event_class, search=search, order=order)
+        return activity_module.export_events(filtered, format)
+    selected_device = devices[0]["id"] if len(devices) == 1 else "all"
+    return activity_module.activity_payload(
+        events, snapshot.get("sessions") or [], devices,
+        start=start, end=end, session_id=session_id, category=category,
+        result=result, event_class=event_class, search=search,
+        page=page, page_size=page_size, order=order,
+        selected_device=selected_device)
+
+
 __all__ = [
     "INTERACTIVE_CONTRACT", "PARAMETERS", "AC_REGULATION_SETTINGS",
     "InteractiveControlManager", "control_events",

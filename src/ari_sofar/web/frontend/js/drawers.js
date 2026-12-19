@@ -4,6 +4,7 @@ import {diagnostic, application, raw, catalogue, cycle, latest as latestSnapshot
 import {displayUnit, hexWord, onlineGroups, setBitList, packLayoutText} from "./measurements.js";
 import {loadMeterDrawer} from "./meter.js";
 import {loadControlTechnicalDiagnostics} from "./inverter-control.js";
+import {loadActivityDrawer} from "./activity.js";
 let currentDevice = null, currentCycle = null, lastRaw = null;
 // A drawer render is superseded only by another drawer render or by a device
 // change. Background measurement refreshes advance their own context counter
@@ -1030,6 +1031,10 @@ async function loadDrawer(name, deviceId, cycleId) {
     await loadMeterDrawer(deviceId);
     return;
   }
+  if (name === "activity") {
+    await loadActivityDrawer(deviceId);
+    return;
+  }
   if (name === "device") {
     const host = body(name);
     host.replaceChildren();
@@ -1554,7 +1559,8 @@ export function updateContext(device, cycleId) {
       }),
       communicationCard(device?.communication, device));
   const open = document.querySelector(".drawer:not([hidden])");
-  if (!open || !currentDevice || open.dataset.drawer === "export") return;
+  if (!open || !currentDevice || open.dataset.drawer === "export" ||
+      open.dataset.drawer === "activity") return;
   const refreshable = !["settings", "energy-counters", "device"].includes(open.dataset.drawer);
   const due = cycleId !== lastDrawerContextCycle &&
     Date.now() - lastDrawerContextAt >= 10000;
