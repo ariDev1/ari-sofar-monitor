@@ -21,13 +21,50 @@ Local-first read-only SOFAR HYD monitor: Python 3.12/aiohttp, SQLite schema v9, 
 
 ```bash
 .venv/bin/python -m pip install -e '.[test,solarman,rtu]'
-.venv/bin/python -m pytest -q                         # full suite
+.venv/bin/python -m pytest -q                         # full suite; only for triggers below
 .venv/bin/python -m pytest -q tests/test_modbus_rtu.py tests/test_remote_rtu.py
 .venv/bin/python -m compileall -q src tests tools scripts && git diff --check
 ```
 
 Use isolated temp databases and fake serial/loopback gateway fixtures. Never touch production config/databases/services, real serial ports, inverters/loggers or Omarchy; never restart production services.
 
+## Risk-based testing policy
+
+The full regression suite is not the default for every development task, commit,
+push or research deployment. Avoid repeatedly executing the entire suite after
+small changes.
+
+Default development workflow:
+
+1. Identify changed files and affected functionality.
+2. Select relevant unit, integration and browser tests by subsystem.
+3. Include directly affected dependencies and contracts.
+4. Run `compileall` where Python/package files are applicable.
+5. Run `git diff --check`.
+6. Report the selected tests, rationale and results in the final response.
+
+Run the complete regression suite only for:
+
+- Official releases.
+- Integration into `main`.
+- Major architectural changes.
+- Broad cross-cutting changes with uncertain impact.
+- Explicit operator requests.
+
+In addition:
+
+- Physical control changes must always receive appropriate safety,
+  authorization, transport, restoration and failure-handling regression
+  coverage (targeted plus full suite only when the changes are broad/cross-cutting
+  or otherwise fall under the triggers above).
+- Documentation-only changes do not require Python regression; still check
+  `git diff --check` and documentation links where applicable.
+- Do not repeat successful tests when neither the relevant source code nor its
+  dependencies have changed.
+- Do not weaken existing tests, remove coverage, suppress failures or modify
+  acceptance criteria to reduce runtime.
+- Preserve all existing safety invariants and acceptance criteria.
+
 ## Workflow and publication
 
-Inspect `git status`; edit the smallest authoritative module(s); update focused tests and one authoritative doc when a contract changes; run targeted tests then full regression when practical; preserve compatibility wrappers/legacy config. Local commits only when requested; no merge/push/tag/re-tag/deployment without owner authorization; never rewrite history/published tags. Historical release reports stay in Git history/tags, not the active tree.
+Inspect `git status`; edit the smallest authoritative module(s); update focused tests and one authoritative doc when a contract changes; apply the risk-based testing policy above and report the selected tests; preserve compatibility wrappers/legacy config. Local commits only when requested; no merge/push/tag/re-tag/deployment without owner authorization; never rewrite history/published tags. Historical release reports stay in Git history/tags, not the active tree.
