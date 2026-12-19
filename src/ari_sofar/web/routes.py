@@ -1233,8 +1233,28 @@ async def export(request):
     thread = threading.Thread(target=produce, name="sofar-export", daemon=True)
     runtime.active_exports += 1
     try:
-        await response.prepare(request)
         thread.start()
+        # Wait for the first chunk/done signal before committing response
+        # headers so an immediate serialization/query failure is returned as
+        # a clean HTTP error instead of a 200 partial CSV body.
+        first = None
+        while True:
+            while out_queue.empty():
+                wake.clear()
+                if not out_queue.empty():
+                    continue
+                await wake.wait()
+            item = out_queue.get_nowait()
+            if item is _EXPORT_DONE:
+                if errors:
+                    raise web.HTTPInternalServerError(
+                        text="Export failed before data was sent.")
+                break
+            first = item
+            break
+        await response.prepare(request)
+        if first is not None:
+            await response.write(first)
         while True:
             while out_queue.empty():
                 wake.clear()

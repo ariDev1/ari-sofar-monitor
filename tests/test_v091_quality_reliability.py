@@ -418,6 +418,50 @@ def test_export_policy_preflight_and_event_loop_nonblocking(tmp_path, monkeypatc
     asyncio.run(check())
 
 
+def test_export_early_producer_failure_returns_clean_http_error(tmp_path, monkeypatch):
+    settings, database, device, _cycles, catalogue = _cross_endpoint_fixture(tmp_path)
+    entered, exited = threading.Event(), threading.Event()
+    original_connect = EvidenceQueries.connect
+
+    @contextmanager
+    def tracking_connect(self):
+        entered.set()
+        try:
+            with original_connect(self) as db:
+                yield db
+        finally:
+            exited.set()
+
+    def failing_export_lines(db, device_id, layer, format_, start, end):
+        yield ""  # make it a generator without emitting data
+        raise RuntimeError("synthetic early export failure")
+
+    monkeypatch.setattr(EvidenceQueries, "connect", tracking_connect)
+    monkeypatch.setattr("ari_sofar.evidence_export.export_lines",
+                        failing_export_lines)
+    now = datetime.now(timezone.utc)
+    params = {"device": device.id,
+              "start": (now - timedelta(minutes=1)).isoformat(),
+              "end": (now + timedelta(minutes=1)).isoformat(),
+              "layer": "decoded", "format": "csv"}
+
+    async def check():
+        app = create_app(settings, {device.id: catalogue}, database,
+                         start_workers=False)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/api/v1/export", params=params)
+            assert response.status == 500
+            assert "Export failed before data was sent" in await response.text()
+            assert entered.is_set()
+            for _ in range(100):
+                if exited.is_set():
+                    break
+                await asyncio.sleep(0.02)
+            assert exited.is_set()
+            assert app[RUNTIME].active_exports == 0
+    asyncio.run(check())
+
+
 def test_export_disconnect_cancels_producer_and_closes_connection(tmp_path, monkeypatch):
     settings, database, device, _cycles, catalogue = _cross_endpoint_fixture(tmp_path)
     original_connect = EvidenceQueries.connect

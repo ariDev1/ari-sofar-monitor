@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 import threading
 
 from . import __version__
@@ -500,27 +501,50 @@ def main(argv=None):
                 print("No acquisition cycles stored.")
             return 0
         if args.command == "export":
-            output = open(args.output, "w", newline="", encoding="utf-8") if args.output else sys.stdout
-            try:
-                if args.raw and args.calculated:
-                    raise ValueError("Choose --raw or --calculated, not both")
+            if args.raw and args.calculated:
+                raise ValueError("Choose --raw or --calculated, not both")
+            if args.format not in ("csv", "jsonl"):
+                raise ValueError("Unsupported export format")
+            if not args.raw and not args.calculated and args.format != "csv":
+                raise ValueError("Decoded measurement export currently supports CSV only")
+
+            def write_export(destination):
                 if args.raw:
                     if args.format == "jsonl":
-                        store.export_raw_jsonl(args.device, output)
+                        store.export_raw_jsonl(args.device, destination)
                     else:
-                        store.export_raw_csv(args.device, output)
+                        store.export_raw_csv(args.device, destination)
                 elif args.calculated:
                     if args.format == "jsonl":
-                        store.export_calculated_jsonl(args.device, output)
+                        store.export_calculated_jsonl(args.device, destination)
                     else:
-                        store.export_calculated_csv(args.device, output)
+                        store.export_calculated_csv(args.device, destination)
                 else:
-                    if args.format != "csv":
-                        raise ValueError("Decoded measurement export currently supports CSV only")
-                    store.export_csv(args.device, output)
-            finally:
-                if args.output:
-                    output.close()
+                    store.export_csv(args.device, destination)
+
+            if not args.output:
+                write_export(sys.stdout)
+                return 0
+            target = Path(args.output)
+            parent = target.parent if str(target.parent) else Path(".")
+            # Validate and serialize to a same-directory temporary file so a
+            # failed/invalid export never truncates or leaves partial evidence
+            # at the requested destination; replace atomically on success.
+            fd, temporary = tempfile.mkstemp(
+                prefix=f".{target.name}.", suffix=".tmp", dir=str(parent))
+            os.close(fd)
+            try:
+                with open(temporary, "w", newline="", encoding="utf-8") as output:
+                    write_export(output)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temporary, target)
+            except BaseException:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+                raise
             return 0
         if args.command == "acquire":
             if args.cycles is not None and args.cycles <= 0:

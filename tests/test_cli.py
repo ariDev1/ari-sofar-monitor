@@ -64,6 +64,51 @@ def test_cli_acquisition_respects_local_service_owner(tmp_path, capsys, monkeypa
     assert "already owns" in capsys.readouterr().err
 
 
+def test_cli_export_is_atomic_and_preserves_existing_file_on_failure(
+        tmp_path, capsys, monkeypatch):
+    import sys
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_history_layers_browser import build_history_database
+    from ari_sofar.storage import Store
+
+    database = tmp_path / "export.sqlite"
+    build_history_database(database)
+    config = (ROOT / "config.example.toml").read_text().replace(
+        'database = "ari-sofar.sqlite"', f'database = "{database}"')
+    path = tmp_path / "config.toml"
+    path.write_text(config)
+    target = tmp_path / "evidence.csv"
+    original = "existing-evidence-must-survive\n"
+    target.write_text(original)
+
+    # Invalid option combinations are rejected before output is opened.
+    assert main(["--config", str(path), "export", "--device",
+                 "inverter_history", "--output", str(target),
+                 "--raw", "--calculated"]) == 2
+    assert target.read_text() == original
+    assert "not both" in capsys.readouterr().err
+
+    # A mid-write failure never truncates the destination or leaves a temp file.
+    def failing_export(self, device_id, destination):
+        destination.write("partial,row\n")
+        raise RuntimeError("synthetic export failure")
+
+    monkeypatch.setattr(Store, "export_csv", failing_export)
+    assert main(["--config", str(path), "export", "--device",
+                 "inverter_history", "--output", str(target)]) == 2
+    assert target.read_text() == original
+    assert not list(tmp_path.glob(f".{target.name}.*.tmp"))
+    assert "synthetic export failure" in capsys.readouterr().err
+
+    # Successful output is still written atomically with complete CSV content.
+    monkeypatch.undo()
+    assert main(["--config", str(path), "export", "--device",
+                 "inverter_history", "--output", str(target)]) == 0
+    content = target.read_text()
+    assert content.startswith("device_id,cycle_id,block_id,measurement_id,name,")
+    assert not list(tmp_path.glob(f".{target.name}.*.tmp"))
+
+
 def test_retention_plan_is_read_only_and_run_requires_confirmation(tmp_path, capsys):
     import hashlib
     import json
