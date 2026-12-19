@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/static/css/science.css">
   <link rel="stylesheet" href="/static/css/control.css">
   <link rel="stylesheet" href="/static/css/system-log.css">
+  <link rel="stylesheet" href="/static/css/research-recording.css">
   <script type="module" src="/static/js/app.js"></script>
 </head>
 <body>
@@ -38,6 +39,7 @@
     </div>
     <nav class="utility-controls" aria-label="Evidence utilities">
       <button type="button" class="utility-button control-open-button" id="control-open" aria-expanded="false" aria-controls="inverter-control-panel" title="Toggle integrated inverter control panel"><small>Inverter Control</small><strong id="control-summary">Selected inverter</strong></button>
+      <button type="button" class="utility-button research-recording-button" data-open="research-recording" id="research-recording-open" aria-controls="research-recording-panel" title="Operator-controlled EMS research recording; software-only, no physical inverter control and no acquisition change"><small>Research</small><strong id="research-recording-summary">Inactive</strong></button>
       <button type="button" class="utility-button" data-open="diagnostics" title="Communication and acquisition diagnostics"><small>Diagnostics</small><strong id="diag-summary">No data</strong></button>
       <button type="button" class="utility-button" data-open="activity" id="activity-open" title="Read-only ARI/Labor audit, physical command and observed-state history; opening or exporting performs no device write"><small>Activity Log</small><strong id="activity-summary">Sessions &amp; commands</strong></button>
       <button type="button" class="utility-button" id="system-log-open" aria-controls="system-log-panel" aria-expanded="false" title="Persistent real-time System Log console; read-only and no device requests"><small>System Log</small><strong id="system-log-summary">Live console</strong></button>
@@ -46,6 +48,7 @@
       <button type="button" class="utility-button" data-open="settings" title="Measurement storage and stored settings snapshots; opening this view does not read the device"><small>Settings</small><strong id="settings-summary">Storage &amp; snapshots</strong></button>
       <button type="button" class="utility-button" data-open="energy-counters" title="Stored counter readings, not power integration"><small>Energy counters</small><strong>Stored readings</strong></button>
       <button type="button" class="utility-button" data-open="meter" title="Independent CHINT DTSU666 passive observations; no meter interface is opened by the browser or service"><small>CHINT meter</small><strong id="meter-summary">Checking…</strong></button>
+      <button type="button" id="research-recording-indicator" class="rec-indicator" data-open="research-recording" aria-controls="research-recording-panel" aria-expanded="false" aria-label="Research recording active" title="Research recording active" hidden><span class="rec-dot" aria-hidden="true"></span><span class="rec-label">REC</span><span id="research-recording-elapsed" class="rec-time">00:00:00</span></button>
       <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Theme: DARK. Switch to LIGHT" title="Theme: DARK · Next: LIGHT">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" aria-hidden="true" focusable="false">
           <circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.7"/>
@@ -290,6 +293,91 @@
     <button type="button" id="activity-next" disabled title="Next page">Next</button>
   </div>
   <div id="activity-body" class="drawer-body activity-body" aria-live="polite"></div>
+</aside>
+<aside class="drawer research-recording-drawer" id="research-recording-panel" data-drawer="research-recording" hidden aria-label="Research recording">
+  <header><span>Research recording · software-only research</span><button data-close type="button">Close</button></header>
+  <div id="research-recording-body" class="drawer-body research-recording-body">
+    <section class="rr-card rr-state-card" aria-label="Recording state">
+      <div class="rr-row rr-state-row">
+        <span class="rr-label">Recording state</span>
+        <strong id="rr-state" class="rr-state-badge" data-state="inactive">Inactive</strong>
+      </div>
+      <p id="rr-message" class="rr-message" role="status" aria-live="polite">Loading recording status…</p>
+      <p class="rr-scope-note">Software-only research recording: no physical inverter commands and no interruption to normal measurement acquisition.</p>
+    </section>
+    <section class="rr-card rr-config-card" aria-labelledby="rr-config-title">
+      <div class="rr-card-head"><h3 id="rr-config-title">Recording configuration</h3><span id="rr-config-hint" class="rr-hint">Loading…</span></div>
+      <fieldset class="rr-fieldset" id="rr-devices-fieldset">
+        <legend>Devices <span class="rr-legend-note">configured and eligible research devices</span></legend>
+        <div id="rr-devices" class="rr-options" aria-live="polite"></div>
+      </fieldset>
+      <fieldset class="rr-fieldset" id="rr-strategies-fieldset">
+        <legend>Strategies <span class="rr-legend-note">hypothetical calculations only</span></legend>
+        <div id="rr-strategies" class="rr-strategy-list"></div>
+        <details class="rr-help" id="rr-strategy-help">
+          <summary>Strategy explanations</summary>
+          <dl id="rr-strategy-help-list" class="rr-help-list"></dl>
+          <p class="rr-note">Strategies are hypothetical research calculations evaluated through configured research limits. Simulated command outcomes are model checks, not physical inverter behaviour; no strategy or simulation transmits a command.</p>
+        </details>
+      </fieldset>
+      <div class="rr-duration-row">
+        <label for="rr-duration">Duration</label>
+        <select id="rr-duration" aria-label="Research recording duration" title="Bounded automatic stop; maximum 24 hours. Default 60 minutes.">
+          <option value="300">5 minutes</option>
+          <option value="900">15 minutes</option>
+          <option value="1800">30 minutes</option>
+          <option value="3600" selected>60 minutes</option>
+          <option value="7200">2 hours</option>
+          <option value="21600">6 hours</option>
+          <option value="custom">Custom…</option>
+        </select>
+        <span id="rr-custom-wrap" class="rr-custom" hidden>
+          <label for="rr-custom-minutes">Custom duration (minutes)</label>
+          <input id="rr-custom-minutes" type="number" min="0.01" max="1440" step="any" value="60" inputmode="decimal" aria-describedby="rr-custom-help">
+          <span id="rr-custom-help" class="rr-note">1–1440 minutes (up to 24 hours)</span>
+        </span>
+      </div>
+    </section>
+    <section class="rr-card rr-actions-panel" aria-label="Recording controls">
+      <div class="rr-actions">
+        <button type="button" id="rr-start" class="rr-primary">Start recording</button>
+        <button type="button" id="rr-stop" disabled>Stop recording</button>
+        <button type="button" id="rr-refresh">Refresh status</button>
+      </div>
+      <p id="rr-action-status" class="rr-action-status" role="status" aria-live="polite"></p>
+    </section>
+    <section class="rr-card rr-live-card" aria-labelledby="rr-live-title">
+      <div class="rr-card-head">
+        <h3 id="rr-live-title">Live recording statistics</h3>
+        <span id="rr-live-caption" class="rr-hint">No recording session yet</span>
+      </div>
+      <div class="rr-session-line"><span class="rr-label">Session</span><code id="rr-session-id">No active or recent session</code></div>
+      <div id="rr-session-meta" class="rr-note">No session data</div>
+      <dl class="rr-stats">
+        <dt>Start timestamp</dt><dd><time id="rr-start-time">—</time></dd>
+        <dt>End timestamp</dt><dd><time id="rr-end-time">—</time></dd>
+        <dt>Elapsed time</dt><dd id="rr-elapsed">—</dd>
+        <dt>Remaining time</dt><dd id="rr-remaining">—</dd>
+      </dl>
+      <div class="rr-subheading">Logical recording data generated</div>
+      <dl class="rr-stats" aria-label="Logical recording data generated counts">
+        <dt>Recorded frames</dt><dd id="rr-frames" title="Logical research frames generated by this recording session">0</dd>
+        <dt>Strategy decisions</dt><dd id="rr-decisions" title="Logical strategy decisions generated by this recording session">0</dd>
+        <dt>Simulations</dt><dd id="rr-simulations" title="Logical command-simulation results generated by this recording session">0</dd>
+      </dl>
+      <div class="rr-subheading">EMS database storage</div>
+      <dl class="rr-stats" aria-label="EMS database filesystem accounting">
+        <dt>Total database footprint <span class="rr-dt-note">main + WAL + SHM</span></dt><dd id="rr-footprint">—</dd>
+        <dt>Database footprint change <span class="rr-dt-note" title="Change from recording-start baseline; includes SQLite WAL, checkpoint and page-reuse effects, not exact session payload size">from recording start</span></dt><dd id="rr-delta">—</dd>
+        <dt>Available filesystem capacity</dt><dd id="rr-filesystem">—</dd>
+      </dl>
+      <p id="rr-storage-note" class="rr-note rr-storage-note">Total footprint includes SQLite main + WAL + SHM. Footprint change includes WAL/checkpoint/page reuse and is not exact session payload size; logical payload bytes are not scanned, so counts above show generated logical records only.</p>
+    </section>
+    <details class="rr-history" id="rr-history">
+      <summary>Previous recording sessions <span id="rr-history-summary" class="rr-hint">collapsed</span></summary>
+      <div id="rr-history-body" class="rr-history-body" aria-live="polite"></div>
+    </details>
+  </div>
 </aside>
 <aside class="drawer" data-drawer="diagnostics" hidden aria-label="Communication diagnostics"><header><span>Diagnostics</span><button data-close type="button">Close</button></header><div id="diagnostics-body" class="drawer-body"></div></aside>
 <aside class="drawer" data-drawer="raw" hidden aria-label="Raw registers"><header><span>Raw registers</span><button data-close type="button">Close</button></header><div class="drawer-controls"><label for="raw-block">Register block</label><select id="raw-block"><option value="all">All</option><option value="ac">AC</option><option value="pv">DC input</option><option value="battery">Battery</option><option value="internal">Internal</option></select><button id="copy-raw" type="button" disabled title="Load stored raw evidence to enable copying">Copy</button><span id="copy-raw-feedback" class="action-feedback" role="status" aria-live="polite"></span></div><div id="raw-body" class="drawer-body"></div></aside>

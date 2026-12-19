@@ -5,6 +5,7 @@ import {displayUnit, hexWord, onlineGroups, setBitList, packLayoutText} from "./
 import {loadMeterDrawer} from "./meter.js";
 import {loadControlTechnicalDiagnostics} from "./inverter-control.js";
 import {loadActivityDrawer} from "./activity.js";
+import {loadResearchRecordingDrawer} from "./research-recording.js";
 let currentDevice = null, currentCycle = null, lastRaw = null;
 // A drawer render is superseded only by another drawer render or by a device
 // change. Background measurement refreshes advance their own context counter
@@ -1035,6 +1036,10 @@ async function loadDrawer(name, deviceId, cycleId) {
     await loadActivityDrawer(deviceId);
     return;
   }
+  if (name === "research-recording") {
+    await loadResearchRecordingDrawer();
+    return;
+  }
   if (name === "device") {
     const host = body(name);
     host.replaceChildren();
@@ -1560,7 +1565,8 @@ export function updateContext(device, cycleId) {
       communicationCard(device?.communication, device));
   const open = document.querySelector(".drawer:not([hidden])");
   if (!open || !currentDevice || open.dataset.drawer === "export" ||
-      open.dataset.drawer === "activity") return;
+      open.dataset.drawer === "activity" ||
+      open.dataset.drawer === "research-recording") return;
   const refreshable = !["settings", "energy-counters", "device"].includes(open.dataset.drawer);
   const due = cycleId !== lastDrawerContextCycle &&
     Date.now() - lastDrawerContextAt >= 10000;
@@ -1611,8 +1617,9 @@ export function setupDrawers() {
       drawer.hidden = false;
       button.setAttribute("aria-expanded", "true");
       drawer.querySelector("header button").focus();
-      if (currentDevice && name !== "export")
-        loadDrawer(name, currentDevice.id, currentCycle).catch(showError);
+      if (name === "research-recording" ||
+          (currentDevice && name !== "export"))
+        loadDrawer(name, currentDevice?.id, currentCycle).catch(showError);
     });
   }
   for (const button of document.querySelectorAll("[data-close]")) button.addEventListener("click", close);

@@ -81,6 +81,31 @@ async function postJson(path, body = undefined) {
   if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
   return response.json();
 }
+async function recordingPost(path, body = {}) {
+  const response = await fetch(path, {
+    method: "POST", credentials: "same-origin",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body),
+  });
+  let payload = null;
+  try { payload = await response.json(); } catch {}
+  if (!response.ok) {
+    const error = new Error(payload?.error_message ||
+      `${response.status} ${response.statusText || "request failed"}`);
+    error.category = payload?.error_category || "request_failed";
+    error.status = response.status;
+    throw error;
+  }
+  return payload;
+}
+export const emsStatus = signal => get("/api/v1/ems/status", signal);
+export const emsRecordingStatus = signal => get("/api/v1/ems/recording", signal);
+export const emsRecordingSessions = (limit = 25, signal) => get(
+  `/api/v1/ems/recording/sessions?limit=${encodeURIComponent(limit)}`, signal);
+export const emsRecordingStart = body => recordingPost(
+  "/api/v1/ems/recording/start", body);
+export const emsRecordingStop = () => recordingPost(
+  "/api/v1/ems/recording/stop", {});
 const controlPath = id => `/api/v1/ems/devices/${encodeURIComponent(id)}/control`;
 export const interactiveControlState = (id, signal) => get(controlPath(id), signal);
 export const interactiveControlSession = (id, body = {}) =>

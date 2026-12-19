@@ -1510,8 +1510,8 @@ function setupConsoleLayout() {
       logButtonLabel.textContent = enabled ? "Log" : "System Log";
     if (enabled) {
       const action = key => nav.querySelector('[data-open="' + key + '"]');
-      group("Monitoring", ["diagnostics", "energy-counters", "meter"].map(action),
-        {nav: true, secondary: "Diagnostics · Energy · Meter"});
+      group("Monitoring", ["research-recording", "diagnostics", "energy-counters", "meter"].map(action),
+        {nav: true, secondary: "Recording · Diagnostics · Energy · Meter"});
       group("Tools", ["raw", "export"].map(action),
         {nav: true, secondary: "Raw · Export"});
       const activity = el("activity-open");

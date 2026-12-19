@@ -14,6 +14,7 @@ import {setupMeasurementPresentation} from "./measurement-presentation.js";
 import {setupBaseline, recordSnapshot, renderBaseline} from "./baseline.js";
 import {setupInverterControl} from "./inverter-control.js";
 import {setupSystemLog} from "./system-log.js";
+import {setupResearchRecording} from "./research-recording.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
 let selected = null, generation = 0, socket = null, snapshot = null;
@@ -382,6 +383,7 @@ async function init() {
   setupWorkspace();
   setupSystemLog();
   setupDrawers();
+  setupResearchRecording();
   setupStorage();
   setupHistory();
   setupInternal();
