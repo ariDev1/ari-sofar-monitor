@@ -13,6 +13,7 @@ import {setupWorkspace, updateSummaries, isPanelContentHidden, isFocusMode,
 import {setupMeasurementPresentation} from "./measurement-presentation.js";
 import {setupBaseline, recordSnapshot, renderBaseline} from "./baseline.js";
 import {setupInverterControl} from "./inverter-control.js";
+import {setupSystemLog} from "./system-log.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
 let selected = null, generation = 0, socket = null, snapshot = null;
@@ -379,6 +380,7 @@ async function init() {
   setupBaseline();
   setupInverterControl();
   setupWorkspace();
+  setupSystemLog();
   setupDrawers();
   setupStorage();
   setupHistory();

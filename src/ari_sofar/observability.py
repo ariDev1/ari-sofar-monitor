@@ -33,7 +33,7 @@ class _SafeStreamHandler(logging.StreamHandler):
             pass
 _SENSITIVE_KEY = re.compile(
     r"(?i)(password|passwd|token|secret|serial|credential|authorization|raw_words)")
-_BEARER = re.compile(r"(?i)(authorization\s*[:=]\s*)(\S+|\S+.*)")
+_BEARER = re.compile(r"(?i)(authorization\s*[:=]\s*)([^\r\n]+)")
 _BASIC = re.compile(r"(?i)(basic\s+)[A-Za-z0-9+/=]+")
 _SERIAL = re.compile(r"(?i)(logger[_ ]?serial|inverter[_ ]?serial)(\s*[:=]\s*)(\S+)")
 _DEFAULT_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"

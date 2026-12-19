@@ -32,6 +32,31 @@ Invalid values are rejected. Changing a shorter period (or activating the first
 finite period) requires explicit confirmation because older measurements are
 permanently removed. A longer period applies without deleting anything.
 
+## Separate System Log retention and operational storage budget
+
+The persistent System Log uses bounded operational storage in the dedicated
+`ari-sofar-system-log.sqlite` store:
+
+- Temporal retention **inherits `retention_hours`** (for example six hours on
+  experimental systems) so no duplicate retention key is required. There is no
+  separate default 30-day System Log retention.
+- Optional top-level `system_log_max_size_mb = 50` bounds the combined SQLite
+  main, WAL and SHM files; the oldest operational events are pruned first when
+  either the time window or the size budget is reached.
+- Retention/time checks run every 15 minutes and on startup; additional
+  lightweight combined-size checks run during high event volume.
+- Freed pages are reused via SQLite's freelist and incremental auto-vacuum;
+  automatic full `VACUUM` is avoided.
+- Measurement retention (`retention_hours`) does not delete System Log events,
+  and System Log pruning never deletes or shortens measurement evidence or
+  immutable control/physical audit chains. No archives, backups or measurement
+  exports are created automatically.
+- Read-only storage accounting is available at `GET /api/v1/storage/overview`
+  (alias `/api/v1/system-log/storage`) and in the System Log **Storage
+  overview** panel: measurement DB, System Log DB, control audit DB, WAL/SHM,
+  filesystem capacity, estimated growth/hour, estimated steady-state storage
+  and configured retention periods. See [system-log](system-log.md).
+
 ## Rolling semantics
 
 The cleanup cutoff is a moving UTC timestamp:

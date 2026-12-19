@@ -191,6 +191,11 @@ effect and exact original-word restoration.
   control/physical audit chains, physical commands and independently observed
   state/fault evidence, with filters, pagination, facts/facets, measurement
   history links and CSV/JSONL export. See [activity-log](activity-log.md).
+* `GET /api/v1/system-log` and `WS /ws/v1/system-log` — persistent real-time
+  System Log consolidating audit/control, communication, inverter, BMS, meter,
+  fault/protection, acquisition, gateway/transport and storage events, with
+  filters, historical pagination, safe exports and read-only live streaming.
+  See [system-log](system-log.md).
 * Existing readiness routes remain GET-only; no generic raw-register or `/write`
   endpoint exists.
 

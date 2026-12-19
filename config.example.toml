@@ -11,6 +11,12 @@ catalogue = "registers/sofar_hyd_g3.toml"
 # until the operator explicitly activates a finite policy in Settings.
 # Supported: 6, 12, 24, 48, 168 (7 days) or "unlimited".
 retention_hours = 24
+# Operational System Log storage budget. System Log temporal retention inherits
+# `retention_hours` above (for example 6 hours when configured) so no duplicate
+# retention key is required; the oldest operational events are also pruned when
+# this total SQLite+WAL+SHM budget is reached. Authoritative audit and
+# measurement evidence is never shortened by System Log retention.
+system_log_max_size_mb = 50
 # Optional local private CHINT passive evidence files. Leave absent to disable
 # the meter path; the web service never opens a meter interface itself.
 # meter_database = "ari-sofar-meters.sqlite"

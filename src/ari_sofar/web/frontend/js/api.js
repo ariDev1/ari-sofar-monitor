@@ -111,6 +111,20 @@ export const controlEvents = (id, start, end, signal) => get(
   })}`, signal);
 export const activityLog = (params, signal) => get(
   `/api/v1/activity?${new URLSearchParams(params)}`, signal);
+export const systemLog = (params, signal) => get(
+  `/api/v1/system-log?${new URLSearchParams(params)}`, signal);
+export const systemLogHealth = (signal) => get("/api/v1/system-log/health", signal);
+export const storageOverview = (signal) => get("/api/v1/storage/overview", signal);
+export async function systemLogExport(params) {
+  const response = await fetch(`/api/v1/system-log?${new URLSearchParams(params)}`, {
+    credentials: "same-origin"});
+  if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
+  const disposition = response.headers.get("Content-Disposition") || "";
+  const match = /filename="([^"]+)"/.exec(disposition);
+  const blob = await response.blob();
+  return {blob, filename: match ? match[1] :
+    `ari-sofar-system-log.${params.format || "txt"}`};
+}
 export async function activityExport(params) {
   const response = await fetch(`/api/v1/activity?${new URLSearchParams(params)}`, {
     credentials: "same-origin"});

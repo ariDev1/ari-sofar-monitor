@@ -96,6 +96,12 @@ application version is in `pyproject.toml`; topic details are indexed in
   expired cycles/auxiliary snapshots in bounded batches while preserving
   latest device knowledge. See [database-migration.md](database-migration.md),
   [backup-recovery.md](backup-recovery.md), [retention.md](retention.md).
+  The persistent System Log reads existing audit/measurement evidence and
+  writes only new operational events to the separate
+  `ari-sofar-system-log.sqlite` store; its temporal retention inherits
+  `retention_hours` and an optional `system_log_max_size_mb` (default 50 MB)
+  bounds SQLite+WAL+SHM storage without pruning immutable audit or measurement
+  evidence; see [system-log.md](system-log.md).
 - `web/application.py` starts one worker per configured/valid device and
   local `ServiceOwnership`. `routes.py` exposes query-only `/api/v1` endpoints
   (`web-api.md`); `queries.py` opens read-only SQLite connections for bounded

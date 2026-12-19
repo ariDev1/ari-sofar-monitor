@@ -2,8 +2,10 @@
 import asyncio
 import base64
 import binascii
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import hmac
+import logging
 import os
 from pathlib import Path
 import sys
@@ -19,7 +21,7 @@ from ari_sofar.chint.read import MeterReadQueries
 from ari_sofar.chint.registry import load_meter_registry
 from ari_sofar.devices import (device_has_active_interface, load_settings,
                                 resolve_config_path)
-from ari_sofar.observability import configure_logging, get_logger
+from ari_sofar.observability import configure_logging, get_logger, redact_text
 from ari_sofar.runtime import (load_device_catalogue,
                                transport_for_device)
 from ari_sofar.auxiliary import load_auxiliary
@@ -29,7 +31,7 @@ from ari_sofar.acquisition_control import (AcquisitionControl,
                                            AcquisitionControlError,
                                            AcquisitionStateStore, GatedTransport)
 from ari_sofar.retention import RetentionManager
-from ari_sofar.storage import Store
+from ari_sofar.storage import Store, SCHEMA_VERSION
 from ari_sofar.ems.config import (default_disabled_config,
                                   validate_ems_database_separation,
                                   validate_ems_devices)
@@ -37,6 +39,8 @@ from ari_sofar.ems.shadow import ShadowRunner
 from ari_sofar.ems.adapter import ProductionMeasurementAdapter
 from ari_sofar.ems.api import register_ems_routes
 from ari_sofar.control.api import register_control_routes
+from ari_sofar.control.system_log import (SystemLogHandler, SystemLogService,
+                                           make_event)
 from .ownership import ServiceOwnership, ServiceOwnershipError
 from .keys import RUNTIME, ACCESS_TOKEN, BIND_HOST
 from .queries import EvidenceQueries
@@ -101,6 +105,24 @@ class MonitorRuntime:
         self.last_errors = {}
         self.ownership = None
         self.subscribers = set()
+        self.system_log_subscribers = set()
+        self.system_log_stream_dropped = 0
+        self._system_log_pending_messages = deque(maxlen=512)
+        self._system_log_state_lock = threading.RLock()
+        self._system_log_comm_state = {}
+        self._system_log_stale_reported = {}
+        self._system_log_handler = None
+        self._system_log_monitor_task = None
+        self._system_log_runtime_started = False
+        self._system_log_app_started = False
+        self.device_names = {d.id: d.name for d in settings.devices}
+        self.system_log_path = Path(self.queries.path).with_name(
+            "ari-sofar-system-log.sqlite")
+        self.system_log = SystemLogService(
+            self.system_log_path,
+            retention_hours=getattr(settings, "retention_hours", None),
+            max_size_mb=getattr(settings, "system_log_max_size_mb", 50),
+            on_message=self._system_log_message)
         self.loop = None
         self.executor = ThreadPoolExecutor(max_workers=max(2, len(catalogues) + 1),
                                            thread_name_prefix="sofar-worker")
@@ -130,6 +152,353 @@ class MonitorRuntime:
         }
         from ari_sofar.control.interactive import InteractiveControlManager
         self.interactive_control = InteractiveControlManager(self)
+
+    def _system_log_message(self, message):
+        """Thread-safe bridge from recorder/pollers/logging to event-loop clients."""
+        try:
+            loop = self.loop
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(self._broadcast_system_log_message,
+                                          dict(message))
+            else:
+                self._system_log_pending_messages.append(dict(message))
+        except Exception:
+            pass
+
+    def _broadcast_system_log_message(self, message):
+        for queue in tuple(self.system_log_subscribers):
+            try:
+                if queue.full():
+                    try:
+                        queue.get_nowait()
+                    except Exception:
+                        pass
+                    self.system_log_stream_dropped += 1
+                    queue.put_nowait({
+                        "type": "overflow",
+                        "dropped": 1,
+                        "message": ("System Log live stream backlog overflow; "
+                                    "refresh/catch-up may be required"),
+                    })
+                    continue
+                queue.put_nowait(message)
+            except Exception:
+                pass
+
+    def record_system_event(self, *, event_type, message, category,
+                            severity="INFO", source="Application",
+                            provenance="application", **kwargs):
+        if kwargs.get("device_id") and not kwargs.get("device_name"):
+            kwargs["device_name"] = self.device_names.get(kwargs["device_id"])
+        try:
+            return self.system_log.record(
+                event_type=event_type, message=message, category=category,
+                severity=severity, source=source, provenance=provenance, **kwargs)
+        except Exception:
+            return None
+
+    def _ensure_system_log_runtime(self):
+        if self._system_log_runtime_started:
+            return
+        self._system_log_runtime_started = True
+        try:
+            self.system_log.start()
+        except Exception:
+            pass
+        if self._system_log_handler is None:
+            try:
+                handler = SystemLogHandler(self.system_log, self.device_names)
+                logging.getLogger("ari_sofar").addHandler(handler)
+                self._system_log_handler = handler
+            except Exception:
+                self._system_log_handler = None
+        while self._system_log_pending_messages:
+            try:
+                self._broadcast_system_log_message(
+                    self._system_log_pending_messages.popleft())
+            except Exception:
+                break
+        if self.loop is not None:
+            try:
+                self._system_log_monitor_task = self.loop.create_task(
+                    self._system_log_monitor_loop())
+            except Exception:
+                self._system_log_monitor_task = None
+
+    async def _system_log_monitor_loop(self):
+        while not self.stop.is_set():
+            try:
+                if getattr(self, "executor", None) is None:
+                    break
+                await asyncio.to_thread(self.system_log.tick, self)
+                await asyncio.to_thread(self._check_system_log_stale)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            try:
+                await asyncio.sleep(1.0)
+            except asyncio.CancelledError:
+                return
+
+    def _check_system_log_stale(self):
+        now = time.monotonic()
+        with self._system_log_state_lock:
+            for device in self.settings.devices:
+                state = self._system_log_comm_state.get(device.id) or {}
+                last_success = state.get("last_success_monotonic")
+                control = self.controls.get(device.id)
+                active = (control is None or control.requested)
+                if not active or last_success is None:
+                    continue
+                if now - last_success >= 10.0:
+                    if not self._system_log_stale_reported.get(device.id):
+                        self._system_log_stale_reported[device.id] = True
+                        source = self._transport_source(device)
+                        self.record_system_event(
+                            event_type="communication_stale_telemetry",
+                            message=(f"Stale telemetry for {device.name}: "
+                                     "no successful cycle within 10 s"),
+                            category="communication", severity="WARNING",
+                            source=source, provenance="application",
+                            device_id=device.id, verification_status="observed_stale",
+                            aggregation_key=f"stale:{device.id}",
+                            metadata={"transport": getattr(device, "transport", None),
+                                      "freshness_threshold_s": 10.0})
+
+    @staticmethod
+    def _transport_source(device):
+        transport = getattr(device, "transport", "") or ""
+        if transport == "solarman_v5":
+            return "Solarman"
+        if transport == "remote_rtu":
+            return "Gateway"
+        if transport == "modbus_rtu":
+            return "RS485"
+        return "Communication"
+
+    def _record_cycle_system_events(self, device, cycle, blocks, overrun, errors):
+        if cycle is None:
+            self._record_report_errors(device, errors)
+            return
+        block_list = list(blocks or ())
+        success_blocks = [b for b in block_list if getattr(b, "outcome", None) == "success"]
+        failure_blocks = [b for b in block_list
+                          if getattr(b, "outcome", None) != "success"]
+        now = time.monotonic()
+        source = self._transport_source(device)
+        transport = getattr(device, "transport", None)
+        with self._system_log_state_lock:
+            state = dict(self._system_log_comm_state.get(device.id) or {
+                "status": "unknown", "failure_count": 0,
+                "last_error": None, "last_success_monotonic": None})
+        if failure_blocks:
+            block = failure_blocks[0]
+            category_name = str(getattr(block, "error_category", None) or "")
+            error_text = redact_text(str(getattr(block, "error", None) or ""))
+            error_lower = error_text.lower()
+            if category_name in ("gateway_unavailable", "gateway_timeout",
+                                 "gateway_busy", "authentication_error",
+                                 "tls_error", "network_timeout"):
+                event_category = "gateway_transport"
+                event_source = "Gateway"
+                event_type = {
+                    "gateway_unavailable": "gateway_unavailable",
+                    "gateway_timeout": "gateway_timeout",
+                    "gateway_busy": "gateway_busy",
+                    "authentication_error": "gateway_authentication_failure",
+                    "tls_error": "gateway_tls_failure",
+                    "network_timeout": "gateway_network_timeout",
+                }.get(category_name, "gateway_transport_failure")
+                severity = "ERROR"
+                title = event_type.replace("_", " ")
+            else:
+                event_category = "communication"
+                event_source = source
+                if category_name == "modbus_exception":
+                    event_type = "communication_modbus_exception"
+                    title = "Modbus exception"
+                    severity = "ERROR"
+                elif category_name in ("timeout", "serial_timeout") or \
+                        "timeout" in error_lower:
+                    event_type = "communication_timeout"
+                    title = "Response timeout"
+                    severity = "WARNING"
+                elif category_name in ("invalid_response", "malformed_response") or \
+                        "invalid response" in error_lower or "malformed" in error_lower:
+                    event_type = "communication_invalid_response"
+                    title = "Invalid response"
+                    severity = "WARNING"
+                elif "quarantin" in error_lower:
+                    event_type = "transport_quarantined"
+                    title = "Transport quarantined"
+                    severity = "WARNING"
+                elif category_name == "protocol_error" or "crc" in error_lower or \
+                        "protocol" in error_lower:
+                    event_type = "communication_crc_failure"
+                    title = "CRC/protocol failure"
+                    severity = "WARNING"
+                elif category_name in ("connection_lost", "connection_error",
+                                       "device_unavailable"):
+                    event_type = "communication_interrupted"
+                    title = "Connection interrupted"
+                    severity = "ERROR"
+                else:
+                    event_type = "communication_failure"
+                    title = "Communication failure"
+                    severity = "WARNING"
+            address = getattr(block, "address", None)
+            address_hex = (f"0x{address:04X}" if isinstance(address, int) else None)
+            message = f"{event_source} {title}"
+            if block_list and address_hex:
+                message += f" at {address_hex}"
+            if error_text:
+                message += f": {error_text}"
+            status = ("degraded" if success_blocks else "offline")
+            with self._system_log_state_lock:
+                failure_count = int(state.get("failure_count", 0)) + 1
+                self._system_log_comm_state[device.id] = {
+                    "status": status,
+                    "failure_count": failure_count,
+                    "last_error": error_text or title,
+                    "last_success_monotonic": state.get("last_success_monotonic"),
+                    "last_failure_monotonic": now,
+                }
+            self.record_system_event(
+                event_type=event_type, message=message,
+                category=event_category, severity=severity,
+                source=event_source, provenance="transport",
+                device_id=device.id,
+                observation_timestamp=getattr(block, "request_started_at", None),
+                register_address=address,
+                verification_status="observed_failed_request",
+                evidence_reference=f"cycle:{cycle} block:{getattr(block, 'name', None)}",
+                aggregation_key=f"{event_category}:{device.id}:{event_type}:{address}",
+                metadata={
+                    "transport": transport,
+                    "block_name": getattr(block, "name", None),
+                    "error_category": category_name,
+                    "error": error_text,
+                    "cycle_id": cycle,
+                    "failure_count": failure_count,
+                    "overrun": bool(overrun),
+                })
+            if failure_count == 5:
+                self.record_system_event(
+                    event_type="acquisition_degraded",
+                    message=(f"Persistent acquisition degradation for {device.name}: "
+                             f"{failure_count} consecutive failed cycles"),
+                    category="acquisition", severity="WARNING",
+                    source="Acquisition", provenance="application",
+                    device_id=device.id, verification_status="observed_degraded",
+                    aggregation_key=f"degraded:{device.id}",
+                    metadata={"failure_count": failure_count,
+                              "error_category": category_name})
+            self._record_report_errors(device, errors)
+            return
+        if success_blocks:
+            was_status = state.get("status", "unknown")
+            stale = bool(self._system_log_stale_reported.get(device.id))
+            with self._system_log_state_lock:
+                self._system_log_comm_state[device.id] = {
+                    "status": "online", "failure_count": 0,
+                    "last_error": None, "last_success_monotonic": now}
+                self._system_log_stale_reported[device.id] = False
+            if was_status == "unknown":
+                self.record_system_event(
+                    event_type="communication_connected",
+                    message=f"{source} communication established",
+                    category="communication", severity="SUCCESS",
+                    source=source, provenance="transport",
+                    device_id=device.id,
+                    verification_status="connected",
+                    evidence_reference=f"cycle:{cycle}",
+                    metadata={"transport": transport,
+                              "cycle_id": cycle})
+            elif was_status in ("offline", "degraded"):
+                self.record_system_event(
+                    event_type="communication_restored",
+                    message=(f"{source} communication restored after "
+                             f"{state.get('failure_count', 0)} failed cycle(s)"),
+                    category="communication", severity="SUCCESS",
+                    source=source, provenance="transport",
+                    device_id=device.id,
+                    verification_status="recovered",
+                    evidence_reference=f"cycle:{cycle}",
+                    metadata={"transport": transport,
+                              "cycle_id": cycle,
+                              "previous_error": state.get("last_error")})
+            if stale:
+                self.record_system_event(
+                    event_type="communication_stale_recovered",
+                    message=f"{source} fresh telemetry restored for {device.name}",
+                    category="communication", severity="SUCCESS",
+                    source=source, provenance="transport",
+                    device_id=device.id, verification_status="fresh",
+                    metadata={"transport": transport, "cycle_id": cycle})
+            self._record_report_errors(device, errors)
+
+    def _record_report_errors(self, device, errors):
+        if not errors:
+            return
+        if errors.get("storage_error"):
+            error = redact_text(str(errors["storage_error"]))
+            self.record_system_event(
+                event_type="storage_write_failure",
+                message=f"Acquisition storage write failure: {error}",
+                category="storage", severity="ERROR",
+                source="Storage", provenance="application",
+                device_id=device.id, verification_status="observed_failure",
+                aggregation_key=f"storage:{device.id}:write",
+                metadata={"error": error})
+        for key, severity, event_type, source in (
+                ("identity_mismatch", "ERROR", "identity_mismatch", "Identity"),
+                ("identity_unverified", "WARNING", "identity_unverified", "Identity"),
+                ("identity_verification_blocked", "ERROR",
+                 "identity_verification_blocked", "Identity")):
+            if errors.get(key):
+                message = redact_text(str(errors[key]))
+                self.record_system_event(
+                    event_type=event_type,
+                    message=f"{event_type.replace('_', ' ').capitalize()}: {message}",
+                    category="communication", severity=severity,
+                    source=source, provenance="transport",
+                    device_id=device.id, verification_status="observed_failure",
+                    aggregation_key=f"identity:{device.id}:{event_type}",
+                    metadata={"error": message})
+        # Startup/connection keys reported by run_worker without block results.
+        if errors.get("coordination_error"):
+            message = redact_text(str(errors["coordination_error"]))
+            self.record_system_event(
+                event_type="channel_ownership_problem",
+                message=f"Communication channel ownership problem: {message}",
+                category="gateway_transport", severity="ERROR",
+                source="Transport", provenance="transport",
+                device_id=device.id, verification_status="observed_failure",
+                aggregation_key=f"channel:{device.id}",
+                metadata={"error": message})
+        connection_keys = [key for key in errors
+                           if key in ("connection_error", "device_unavailable",
+                                      "connection_lost", "inverter_timeout",
+                                      "configuration_error")]
+        if connection_keys:
+            key = connection_keys[0]
+            message = redact_text(str(errors[key]))
+            source = self._transport_source(device)
+            category = ("gateway_transport" if getattr(device, "transport", "") == "remote_rtu"
+                        else "communication")
+            event_type = ("communication_interrupted" if key == "connection_lost"
+                          else "communication_failure")
+            self.record_system_event(
+                event_type=event_type,
+                message=f"{source} transport failure ({key}): {message}",
+                category=category, severity="ERROR",
+                source="Gateway" if category == "gateway_transport" else source,
+                provenance="transport", device_id=device.id,
+                verification_status="observed_failure",
+                aggregation_key=f"{category}:{device.id}:{key}",
+                metadata={"error_key": key, "error": message,
+                          "transport": getattr(device, "transport", None)})
 
     def publish(self, device_id, cycle_id, **errors):
         if errors:
@@ -169,7 +538,18 @@ class MonitorRuntime:
     def _run(self, device):
         store = Store(self.queries.path)
         control = self.controls[device.id]
+        self.record_system_event(
+            event_type="worker_started", message=f"Acquisition worker started for {device.name}",
+            category="acquisition", severity="INFO", source="Acquisition",
+            provenance="application", device_id=device.id,
+            verification_status="started",
+            metadata={"transport": getattr(device, "transport", None),
+                      "remaining_cycles": self.cycles})
         def report(cycle, blocks, overrun, **errors):
+            try:
+                self._record_cycle_system_events(device, cycle, blocks, overrun, errors)
+            except Exception:
+                pass
             self.loop.call_soon_threadsafe(self.publish, device.id, cycle, **errors)
         def gated_factory(target):
             return GatedTransport(control, self.transport_factory(target))
@@ -191,11 +571,27 @@ class MonitorRuntime:
                            interval_scale=device.diagnostics_interval_scale)
                        if device.id in self.diagnostics_catalogues else None)
         except Exception as exc:
+            self.record_system_event(
+                event_type="worker_failure",
+                message=(f"Acquisition worker stopped unexpectedly for {device.name}: "
+                         f"{type(exc).__name__}: {redact_text(str(exc))}"),
+                category="acquisition", severity="CRITICAL", source="Application",
+                provenance="application", device_id=device.id,
+                verification_status="failed",
+                metadata={"error_class": type(exc).__name__,
+                          "transport": getattr(device, "transport", None)})
             _LOGGER.error("event=worker_failure device=%s error_class=%s",
                           device.id, type(exc).__name__)
             raise
         finally:
             store.close()
+            self.record_system_event(
+                event_type="worker_stopped",
+                message=f"Acquisition worker stopped for {device.name}",
+                category="acquisition", severity="INFO", source="Acquisition",
+                provenance="application", device_id=device.id,
+                verification_status="stopped",
+                metadata={"transport": getattr(device, "transport", None)})
 
     def storage_status(self, *, force=False):
         return self.retention.stats(force=force,
@@ -223,12 +619,31 @@ class MonitorRuntime:
         self.acquisition_store.set_requested(device_id, requested)
         if requested:
             control.request_resume()
+            self.record_system_event(
+                event_type="acquisition_resume_requested",
+                message=f"Acquisition resume requested for {device_id}",
+                category="acquisition", severity="SUCCESS",
+                source="Operator", provenance="operator_action",
+                device_id=device_id, verification_status="requested",
+                metadata={"action": "resume"})
         else:
             control.request_pause()
+            self.record_system_event(
+                event_type="acquisition_pause_requested",
+                message=f"Acquisition pause requested for {device_id}",
+                category="acquisition", severity="INFO",
+                source="Operator", provenance="operator_action",
+                device_id=device_id, verification_status="requested",
+                metadata={"action": "pause"})
         return control.snapshot()
 
     def set_retention(self, hours, *, confirm=False):
         policy = self.retention.apply_policy(hours, confirm=confirm)
+        service = getattr(self, "system_log", None)
+        if service is not None:
+            service.set_retention_hours(self.retention.hours)
+            if getattr(service, "_started", False):
+                service.prune_now()
         return policy, self.storage_status(force=True)
 
     async def start(self):
@@ -237,6 +652,30 @@ class MonitorRuntime:
             self.retention.start()
         devices = [d for d in self.settings.devices if d.id in self.catalogues]
         self.ownership = ServiceOwnership(devices)
+        self._ensure_system_log_runtime()
+        self._system_log_app_started = True
+        self.record_system_event(
+            event_type="application_started", message="Monitoring service started",
+            category="system", severity="INFO", source="Application",
+            provenance="application", verification_status="started",
+            metadata={"version": __version__, "device_count": len(devices),
+                      "devices": [d.id for d in devices]})
+        self.record_system_event(
+            event_type="configuration_loaded", message="Configuration loaded",
+            category="system", severity="INFO", source="Application",
+            provenance="application", verification_status="loaded",
+            metadata={"device_count": len(devices),
+                      "retention_enabled": bool(self.start_retention),
+                      "ems_enabled": bool(self.ems_config.enabled)})
+        self.record_system_event(
+            event_type="storage_ready", message="Measurement storage ready for runtime",
+            category="storage", severity="INFO", source="Storage",
+            provenance="application", verification_status="ready",
+            metadata={"schema_version": SCHEMA_VERSION,
+                      "system_log_retention_hours": getattr(
+                          self.settings, "retention_hours", None),
+                      "system_log_max_size_mb": getattr(
+                          self.settings, "system_log_max_size_mb", 50)})
         try:
             if (self.ems_config.enabled and
                     self.ems_config.effective_mode == "shadow"):
@@ -286,6 +725,11 @@ class MonitorRuntime:
 
     async def close(self):
         self.stop.set()
+        if self._system_log_monitor_task is not None:
+            self._system_log_monitor_task.cancel()
+            await asyncio.gather(self._system_log_monitor_task,
+                                 return_exceptions=True)
+            self._system_log_monitor_task = None
         self.retention.close()
         if self.workers:
             await asyncio.gather(*self.workers.values(), return_exceptions=True)
@@ -307,6 +751,22 @@ class MonitorRuntime:
         if self.ownership:
             self.ownership.close()
             self.ownership = None
+        if self._system_log_app_started:
+            self.record_system_event(
+                event_type="application_stopped", message="Monitoring service stopped",
+                category="system", severity="INFO", source="Application",
+                provenance="application", verification_status="stopped")
+            self._system_log_app_started = False
+        if self._system_log_handler is not None:
+            try:
+                logging.getLogger("ari_sofar").removeHandler(self._system_log_handler)
+            except Exception:
+                pass
+            self._system_log_handler = None
+        try:
+            self.system_log.close()
+        except Exception:
+            pass
         _LOGGER.info("event=service_stop")
 
 
@@ -369,14 +829,52 @@ def create_app(settings, catalogues, database, *, start_workers=True,
             await asyncio.gather(sender, return_exceptions=True)
         return ws
 
+    async def system_log_websocket(request):
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16_384)
+        await ws.prepare(request)
+        runtime = request.app[RUNTIME]
+        if runtime.loop is None:
+            runtime.loop = asyncio.get_running_loop()
+            runtime._ensure_system_log_runtime()
+        queue = asyncio.Queue(maxsize=256)
+        runtime.system_log_subscribers.add(queue)
+        async def send():
+            try:
+                await ws.send_json({
+                    "type": "status",
+                    "contract": "system_log_stream_v1",
+                    "read_only": True,
+                    "health": runtime.system_log.health(),
+                })
+                while not ws.closed:
+                    message = await queue.get()
+                    await ws.send_json(message)
+            except (ConnectionError, RuntimeError, asyncio.CancelledError):
+                pass
+            except Exception:
+                pass
+        sender = asyncio.create_task(send())
+        try:
+            async for message in ws:
+                if message.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
+                    break
+                # Read-only: clients cannot submit commands or logging records.
+        finally:
+            runtime.system_log_subscribers.discard(queue)
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+        return ws
+
     app.router.add_get("/", index)
     app.router.add_get("/static/{category}/{filename}", static)
     app.router.add_get("/ws/v1/measurements", websocket)
+    app.router.add_get("/ws/v1/system-log", system_log_websocket)
     register_routes(app)
     register_ems_routes(app)
     register_control_routes(app)
     if start_workers:
         async def context(app):
+            runtime.loop = asyncio.get_running_loop()
             await runtime.start()
             try:
                 yield
@@ -385,6 +883,8 @@ def create_app(settings, catalogues, database, *, start_workers=True,
         app.cleanup_ctx.append(context)
     else:
         async def context_without_workers(app):
+            runtime.loop = asyncio.get_running_loop()
+            runtime._ensure_system_log_runtime()
             try:
                 yield
             finally:

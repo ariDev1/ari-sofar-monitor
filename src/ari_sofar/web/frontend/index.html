@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/static/css/measurements.css">
   <link rel="stylesheet" href="/static/css/science.css">
   <link rel="stylesheet" href="/static/css/control.css">
+  <link rel="stylesheet" href="/static/css/system-log.css">
   <script type="module" src="/static/js/app.js"></script>
 </head>
 <body>
@@ -39,6 +40,7 @@
       <button type="button" class="utility-button control-open-button" id="control-open" aria-expanded="false" aria-controls="inverter-control-panel" title="Toggle integrated inverter control panel"><small>Inverter Control</small><strong id="control-summary">Selected inverter</strong></button>
       <button type="button" class="utility-button" data-open="diagnostics" title="Communication and acquisition diagnostics"><small>Diagnostics</small><strong id="diag-summary">No data</strong></button>
       <button type="button" class="utility-button" data-open="activity" id="activity-open" title="Read-only ARI/Labor audit, physical command and observed-state history; opening or exporting performs no device write"><small>Activity Log</small><strong id="activity-summary">Sessions &amp; commands</strong></button>
+      <button type="button" class="utility-button" id="system-log-open" aria-controls="system-log-panel" aria-expanded="false" title="Persistent real-time System Log console; read-only and no device requests"><small>System Log</small><strong id="system-log-summary">Live console</strong></button>
       <button type="button" class="utility-button" data-open="raw" title="Original stored register words"><small>Raw registers</small><strong id="raw-summary">No block</strong></button>
       <button type="button" class="utility-button" data-open="export" title="Export stored raw, decoded or calculated measurements"><small>Data export</small><strong>CSV / JSONL</strong></button>
       <button type="button" class="utility-button" data-open="settings" title="Measurement storage and stored settings snapshots; opening this view does not read the device"><small>Settings</small><strong id="settings-summary">Storage &amp; snapshots</strong></button>
@@ -198,6 +200,68 @@
         </section>
       </div>
     </article>
+  </section>
+  <section class="system-log-panel" id="system-log-panel" hidden aria-label="System Log" data-collapsed="false" data-full="false">
+    <div class="syslog-resize" id="system-log-resize" role="separator" aria-orientation="horizontal" tabindex="0" aria-label="Resize System Log height" title="Drag to resize System Log; Up/Down arrows adjust height"></div>
+    <header class="syslog-head">
+      <div class="syslog-title"><strong>System Log</strong><span id="system-log-status" role="status" aria-live="polite">Initializing…</span></div>
+      <div class="syslog-head-actions">
+        <span id="system-log-pending" class="syslog-pending" role="status" aria-live="polite" hidden></span>
+        <button type="button" id="system-log-collapse" aria-expanded="true" title="Collapse the System Log while keeping live event reception active">Collapse</button>
+        <button type="button" id="system-log-expand" aria-pressed="false" title="Expand the System Log to the full workspace; press again or Escape to restore">Expand</button>
+        <button type="button" id="system-log-close" title="Hide the System Log panel; event recording continues">Close</button>
+      </div>
+    </header>
+    <div class="syslog-toolbar" role="search" aria-label="System Log filters and actions">
+      <label class="syslog-control"><span>Device</span><select id="system-log-device" aria-label="System Log device filter"><option value="all">All devices</option><option value="system">System-wide events</option></select></label>
+      <details class="syslog-dropdown" id="system-log-severity-filter">
+        <summary id="system-log-severity-summary" title="Severity filter; DEBUG is disabled by default">Levels: INFO+</summary>
+        <div class="syslog-dropdown-menu" id="system-log-severities" role="group" aria-label="Severity filter">
+          <label><input type="checkbox" data-severity="DEBUG"> DEBUG</label>
+          <label><input type="checkbox" data-severity="INFO" checked> INFO</label>
+          <label><input type="checkbox" data-severity="SUCCESS" checked> SUCCESS</label>
+          <label><input type="checkbox" data-severity="WARNING" checked> WARNING</label>
+          <label><input type="checkbox" data-severity="ERROR" checked> ERROR</label>
+          <label><input type="checkbox" data-severity="CRITICAL" checked> CRITICAL</label>
+        </div>
+      </details>
+      <label class="syslog-control"><span>Category</span><select id="system-log-category" aria-label="System Log category filter"><option value="">All categories</option></select></label>
+      <label class="syslog-control"><span>Source</span><select id="system-log-source" aria-label="System Log source filter"><option value="">All sources</option></select></label>
+      <label class="syslog-control syslog-search"><span>Search</span><input id="system-log-search" type="search" placeholder="Message, event, register…" aria-label="Search System Log"></label>
+      <label class="syslog-control"><span>From (local)</span><input id="system-log-start" type="datetime-local" step="0.001" aria-label="System Log start local time"></label>
+      <label class="syslog-control"><span>To (local)</span><input id="system-log-end" type="datetime-local" step="0.001" aria-label="System Log end local time"></label>
+      <div class="syslog-toolbar-actions">
+        <button type="button" id="system-log-follow" aria-pressed="true" title="Live follow: automatically show newest events when at the bottom">Live Follow</button>
+        <button type="button" id="system-log-pause" title="Pause only the browser display; backend event recording stays active">Pause display</button>
+        <button type="button" id="system-log-resume" disabled title="Resume browser display and reveal buffered events">Resume display</button>
+        <button type="button" id="system-log-latest" title="Scroll to the newest event and clear pending indicator">Jump to latest</button>
+        <button type="button" id="system-log-clear" title="Clear only visible rows in this browser; stored events and audit evidence are untouched">Clear visible log</button>
+        <button type="button" id="system-log-refresh" title="Reload filtered history from the local service; no device request">Reload</button>
+        <button type="button" id="system-log-load-older" title="Load older historical events using the current filters">Load older</button>
+        <button type="button" id="system-log-copy-event" disabled title="Copy the selected structured event as JSON">Copy selected event</button>
+        <button type="button" id="system-log-copy-entries" disabled title="Copy selected/checked entries as JSON">Copy selected entries</button>
+        <button type="button" id="system-log-export-txt" title="Export currently filtered history as plain text">Export TXT</button>
+        <button type="button" id="system-log-export-csv" title="Export currently filtered history as CSV">Export CSV</button>
+        <button type="button" id="system-log-export-jsonl" title="Export currently filtered history as JSONL">Export JSONL</button>
+      </div>
+      <details class="syslog-storage" id="system-log-storage">
+        <summary id="system-log-storage-summary" title="Read-only storage overview: database, WAL/SHM, filesystem, retention and estimates">Storage overview</summary>
+        <div class="syslog-storage-menu" id="system-log-storage-body">Not loaded</div>
+      </details>
+    </div>
+    <div class="syslog-body-wrap">
+      <div class="syslog-table-scroll" id="system-log-scroll" tabindex="0" role="region" aria-label="System Log event table">
+        <table class="syslog-table" aria-label="System Log events">
+          <thead><tr><th class="syslog-col-time">TIME</th><th class="syslog-col-level">LEVEL</th><th class="syslog-col-device">DEVICE</th><th class="syslog-col-source">SOURCE</th><th>MESSAGE</th></tr></thead>
+          <tbody id="system-log-rows"></tbody>
+        </table>
+        <p id="system-log-empty" class="syslog-empty">No events match the current filter.</p>
+      </div>
+      <aside class="syslog-details" id="system-log-details" aria-label="Selected event details" hidden>
+        <div class="syslog-details-head"><strong>Event details</strong><button type="button" id="system-log-details-close" title="Close event details">Close</button></div>
+        <div id="system-log-details-body" class="syslog-details-body"></div>
+      </aside>
+    </div>
   </section>
   <footer class="footer"><strong>ARI SOFAR Monitor</strong><span id="footer-cycle">No acquisition history</span><button type="button" id="calculated-help" class="context-help" aria-label="About measurement origin and qualification indicators" aria-describedby="calculated-help-text" title="Measurement indicators: * calculated by ARI SOFAR Monitor; † diagnostic or unvalidated source; ≈ estimated from an explicit assumption; — unavailable.">ⓘ</button>
 <span id="calculated-help-text" class="sr-only">Measurement indicators: * calculated by ARI SOFAR Monitor; † diagnostic or unvalidated measurement source; ≈ estimated quantity relying on an explicit assumption; — unavailable measurement. Reported measurements remain independent; missing values are never shown as zero.</span><span class="workspace-controls" role="group" aria-label="Workspace panels"><button type="button" id="workspace-expand" title="Expand every workspace panel">Expand all</button><button type="button" id="workspace-collapse" title="Collapse every workspace panel">Collapse all</button><button type="button" id="workspace-reset" title="Restore the default expanded workspace">Reset layout</button></span><span title="Modbus function code 03; no configuration or control requests">Read-only</span><button type="button" data-open="catalogue">Register catalogue</button><button type="button" data-open="device">Device details</button></footer>

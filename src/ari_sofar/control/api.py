@@ -8,6 +8,7 @@ while the execution prerequisites remain unresolved.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 
 from aiohttp import web
 
@@ -20,6 +21,7 @@ from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
 from ari_sofar.control.readiness import evaluate_control_readiness
 from ari_sofar.control.interactive import control_events as _control_events
 from ari_sofar.control.interactive import activity_log as _activity_log
+from ari_sofar.control import system_log as _system_log
 
 
 def _runtime(request):
@@ -94,6 +96,51 @@ def _readiness_payload(runtime, device) -> dict:
     return payload
 
 
+def _notify_system_log_audit(runtime, device_id):
+    try:
+        system_log_service = getattr(runtime, "system_log", None)
+        if system_log_service is not None:
+            system_log_service.publish_audit_changes(runtime, [device_id])
+    except Exception:
+        pass
+
+
+def _record_authorization_outcome(runtime, device, result, *, kind):
+    try:
+        success = isinstance(result, Mapping) and \
+            result.get("request_status") == "success"
+        categories = {
+            "grant": ("authorization_granted", "authorization_refused"),
+            "restoration_grant": ("restoration_authorization_granted",
+                                  "restoration_authorization_refused"),
+            "revoke": ("authorization_revoked", "authorization_revoke_failed"),
+        }[kind]
+        event_type = categories[0] if success else categories[1]
+        message = (f"Control {kind.replace('_', ' ')} "
+                   f"{'granted' if success else 'refused'}")
+        if not success and isinstance(result, Mapping):
+            detail = result.get("error_message") or result.get("error_category")
+            if detail:
+                message += f": {detail}"
+        runtime.record_system_event(
+            event_type=event_type, message=message,
+            category="control",
+            severity="SUCCESS" if success and kind != "revoke" else (
+                "INFO" if success else "WARNING"),
+            source="Control", provenance="operator_action",
+            device_id=device.id,
+            verification_status="granted" if success else "refused",
+            metadata={
+                "authorization_kind": kind,
+                "request_status": (result.get("request_status")
+                                   if isinstance(result, Mapping) else None),
+                "error_category": (result.get("error_category")
+                                   if isinstance(result, Mapping) else None),
+            })
+    except Exception:
+        pass
+
+
 async def control_readiness(request):
     return web.json_response(await asyncio.to_thread(
         _readiness_payload, _runtime(request), _device(request)))
@@ -107,80 +154,103 @@ async def control_state(request):
 
 async def control_session_start(request):
     device = _device(request)
+    runtime = _runtime(request)
     body = await _json_object(request)
     result = await asyncio.to_thread(
         _manager(request).request_session, device.id, body)
+    _notify_system_log_audit(runtime, device.id)
     return web.json_response(result)
 
 
 async def control_propose(request):
     device = _device(request)
+    runtime = _runtime(request)
     body = await _json_object(request)
     result = await asyncio.to_thread(
         _manager(request).propose, device.id, body)
+    _notify_system_log_audit(runtime, device.id)
     return web.json_response(result)
 
 
 async def control_review(request):
     device = _device(request)
+    runtime = _runtime(request)
     body = await _json_object(request)
     result = await asyncio.to_thread(
         _manager(request).review, device.id, body)
+    _notify_system_log_audit(runtime, device.id)
     return web.json_response(result)
 
 
 async def control_apply(request):
     device = _device(request)
+    runtime = _runtime(request)
     body = await _json_object(request)
     result = await asyncio.to_thread(
         _manager(request).apply, device.id, body)
+    _notify_system_log_audit(runtime, device.id)
     return web.json_response(result)
 
 
 async def control_restore(request):
     device = _device(request)
+    runtime = _runtime(request)
     body = await _json_object(request)
     result = await asyncio.to_thread(
         _manager(request).restore, device.id, body)
+    _notify_system_log_audit(runtime, device.id)
     return web.json_response(result)
 
 
 async def control_session_end(request):
     device = _device(request)
+    runtime = _runtime(request)
     body = await _json_object(request)
     result = await asyncio.to_thread(
         _manager(request).end_session, device.id, body)
+    _notify_system_log_audit(runtime, device.id)
     return web.json_response(result)
 
 
 async def control_authorization_create(request):
     device = _device(request)
+    runtime = _runtime(request)
     body = await _json_object(request)
     result = await asyncio.to_thread(
         _manager(request).create_physical_authorization, device.id, body)
+    _record_authorization_outcome(runtime, device, result, kind="grant")
+    _notify_system_log_audit(runtime, device.id)
     return web.json_response(result)
 
 
 async def control_authorization_revoke(request):
     device = _device(request)
+    runtime = _runtime(request)
     result = await asyncio.to_thread(
         _manager(request).revoke_physical_authorization, device.id)
+    _record_authorization_outcome(runtime, device, result, kind="revoke")
+    _notify_system_log_audit(runtime, device.id)
     return web.json_response(result)
 
 
 async def control_restoration_authorization(request):
     """Explicit on-site renewal bound to the active immutable restoration snapshot."""
     device = _device(request)
+    runtime = _runtime(request)
     body = await _json_object(request)
     result = await asyncio.to_thread(
         _manager(request).create_restoration_authorization, device.id, body)
+    _record_authorization_outcome(runtime, device, result, kind="restoration_grant")
+    _notify_system_log_audit(runtime, device.id)
     return web.json_response(result)
 
 
 async def control_reconcile_restoration(request):
     device = _device(request)
+    runtime = _runtime(request)
     result = await asyncio.to_thread(
         _manager(request).reconcile_restored_session, device.id)
+    _notify_system_log_audit(runtime, device.id)
     return web.json_response(result)
 
 
@@ -196,18 +266,22 @@ async def control_preflight_verification(request):
 async def control_observation_acquisition(request):
     """Read-only: start/stop bounded sustained control acquisition, never write."""
     device = _device(request)
+    runtime = _runtime(request)
     body = await _json_object(request)
     result = await asyncio.to_thread(
         _manager(request).observation_acquisition, device.id, body)
+    _notify_system_log_audit(runtime, device.id)
     return web.json_response(result)
 
 
 async def control_research_envelope(request):
     """Update bounded experimental grid-import criteria inside an active session."""
     device = _device(request)
+    runtime = _runtime(request)
     body = await _json_object(request)
     result = await asyncio.to_thread(
         _manager(request).update_research_envelope, device.id, body)
+    _notify_system_log_audit(runtime, device.id)
     return web.json_response(result)
 
 
@@ -300,6 +374,146 @@ def _response_for_activity(result):
             headers={"Content-Type": content_type,
                      "Content-Disposition": f'attachment; filename="{filename}"'})
     return web.json_response(result)
+
+
+def _system_log_arguments(request) -> dict:
+    def timestamp(name):
+        value = request.query.get(name)
+        if value in (None, ""):
+            return None
+        parsed = parse_timestamp(value)
+        if parsed is None:
+            raise web.HTTPBadRequest(
+                text=f"{name} requires timezone-qualified ISO-8601")
+        return parsed.isoformat()
+
+    start = timestamp("start")
+    end = timestamp("end")
+    if start and end and parse_timestamp(start) > parse_timestamp(end):
+        raise web.HTTPBadRequest(text="start must not exceed end")
+    before = timestamp("before")
+    after = timestamp("after")
+    try:
+        page = max(1, int(request.query.get("page", 1)))
+        page_size = int(request.query.get("page_size", 200))
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="Invalid page or page_size") from exc
+    page_size = max(1, min(page_size, _system_log.MAX_PAGE_SIZE))
+    order = (request.query.get("order") or "desc").lower()
+    if order not in ("asc", "desc"):
+        raise web.HTTPBadRequest(text="order must be asc or desc")
+    format_name = (request.query.get("format") or "").lower() or None
+    if format_name not in (None, "txt", "csv", "jsonl"):
+        raise web.HTTPBadRequest(text="format must be txt, csv or jsonl")
+    device_values = []
+    for key in ("device", "device_id"):
+        for value in request.query.getall(key, []):
+            device_values.extend(part.strip() for part in value.split(",")
+                                 if part.strip())
+    return {
+        "device_ids": device_values or None,
+        "start": start,
+        "end": end,
+        "severity": ",".join(request.query.getall("severity", [])) or None,
+        "min_severity": request.query.get("min_severity") or None,
+        "category": ",".join([*request.query.getall("category", []),
+                              *request.query.getall("categories", [])]) or None,
+        "source": ",".join(request.query.getall("source", [])) or None,
+        "search": request.query.get("search"),
+        "session_id": request.query.get("session_id") or None,
+        "before": before,
+        "before_event_id": request.query.get("before_event_id") or None,
+        "after": after,
+        "after_event_id": request.query.get("after_event_id") or None,
+        "order": order,
+        "page": page,
+        "page_size": page_size,
+        "format": format_name,
+    }
+
+
+def _system_log_payload(runtime, args: dict, *, allowed_devices=None):
+    device_ids = None if allowed_devices is not None else args["device_ids"]
+    format_name = args["format"]
+    payload = _system_log.collect_events(
+        runtime, device_ids=device_ids,
+        start=args["start"], end=args["end"],
+        severity=args["severity"], min_severity=args["min_severity"],
+        category=args["category"], source=args["source"],
+        search=args["search"], session_id=args["session_id"],
+        before=args["before"], before_event_id=args["before_event_id"],
+        after=args["after"], after_event_id=args["after_event_id"],
+        order=args["order"], page=args["page"],
+        page_size=args["page_size"], allowed_devices=allowed_devices,
+        export_all=format_name is not None)
+    if format_name:
+        return _system_log.export_events(payload["events"], format_name)
+    return payload
+
+
+async def system_log(request):
+    runtime = _runtime(request)
+    args = _system_log_arguments(request)
+    if args["device_ids"]:
+        try:
+            _system_log._normalize_device_filter(runtime, args["device_ids"])
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+    try:
+        result = await asyncio.to_thread(_system_log_payload, runtime, args)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    if isinstance(result, tuple):
+        body, content_type, extension = result
+        stamp = iso_now().replace(":", "").replace("-", "")[:15]
+        filename = f"ari-sofar-system-log-{stamp}.{extension}"
+        return web.Response(
+            text=body,
+            headers={"Content-Type": content_type,
+                     "Content-Disposition": f'attachment; filename="{filename}"'})
+    return web.json_response(result)
+
+
+async def device_system_log(request):
+    runtime = _runtime(request)
+    device = _device(request)
+    args = _system_log_arguments(request)
+    try:
+        result = await asyncio.to_thread(
+            _system_log_payload, runtime, args,
+            allowed_devices=[device.id])
+    except (KeyError, ValueError) as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    if isinstance(result, tuple):
+        body, content_type, extension = result
+        stamp = iso_now().replace(":", "").replace("-", "")[:15]
+        filename = f"ari-sofar-system-log-{device.id}-{stamp}.{extension}"
+        return web.Response(
+            text=body,
+            headers={"Content-Type": content_type,
+                     "Content-Disposition": f'attachment; filename="{filename}"'})
+    return web.json_response(result)
+
+
+async def system_log_health(request):
+    runtime = _runtime(request)
+    health = await asyncio.to_thread(runtime.system_log.health)
+    return web.json_response({
+        "contract": "system_log_health_v1",
+        "read_only": True,
+        "generated_at": iso_now(),
+        "health": health,
+        "stream": {
+            "dropped_messages": runtime.system_log_stream_dropped,
+            "subscribers": len(runtime.system_log_subscribers),
+        },
+    })
+
+
+async def storage_overview(request):
+    runtime = _runtime(request)
+    payload = await asyncio.to_thread(_system_log.storage_overview, runtime)
+    return web.json_response(payload)
 
 
 async def device_control_events(request):
@@ -413,3 +627,9 @@ def register_control_routes(app):
                        device_control_events)
     app.router.add_get("/api/v1/activity", activity)
     app.router.add_get("/api/v1/devices/{device_id}/activity", device_activity)
+    app.router.add_get("/api/v1/system-log", system_log)
+    app.router.add_get("/api/v1/system-log/health", system_log_health)
+    app.router.add_get("/api/v1/system-log/storage", storage_overview)
+    app.router.add_get("/api/v1/storage/overview", storage_overview)
+    app.router.add_get("/api/v1/devices/{device_id}/system-log",
+                       device_system_log)

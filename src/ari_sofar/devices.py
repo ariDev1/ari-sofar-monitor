@@ -211,6 +211,19 @@ class Settings:
     meter_database: str | None = None
     meter_registry: str | None = None
     retention_hours: int | None = None
+    system_log_max_size_mb: int = 50
+
+
+def parse_system_log_max_size_mb(value) -> int:
+    if value is None:
+        return 50
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("system_log_max_size_mb must be a positive number")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("system_log_max_size_mb must be a positive number")
+    if value > 102400:
+        raise ValueError("system_log_max_size_mb must not exceed 102400 MB")
+    return int(value) if float(value).is_integer() else value
 
 
 def configured_interfaces(device: Device) -> tuple[CommunicationInterface, ...]:
@@ -687,6 +700,8 @@ def load_settings(path: str | Path) -> Settings:
                     index[seen] = device.id
     unsafe = {name for name, _ in invalid}
     retention_hours = parse_retention_hours(data.get("retention_hours"))
+    system_log_max_size_mb = parse_system_log_max_size_mb(
+        data.get("system_log_max_size_mb", 50))
     return Settings(str(resolved_database),
                      str(resolve_config_path(config_path, catalogue_raw)),
                      tuple(d for d in devices if d.id not in unsafe),
@@ -694,7 +709,8 @@ def load_settings(path: str | Path) -> Settings:
                      str(resolved_meter_database) if resolved_meter_database is not None else None,
                      str(resolve_config_path(config_path, meter_registry_raw))
                      if meter_registry_raw is not None else None,
-                     retention_hours)
+                     retention_hours,
+                     system_log_max_size_mb)
 
 
 def get_device(settings: Settings, device_id: str) -> Device:
