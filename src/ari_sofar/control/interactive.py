@@ -3654,14 +3654,14 @@ class InteractiveControlManager:
         path = _control_audit_path(self.runtime)
         if not path.is_file():
             return []
-        store = self._open_audit()
+        store = ControlAuditStore(path, read_only=True)
         try:
-            rows = store.device_events(device_id, limit=20)
+            rows = store.recent_device_events(device_id, limit=20)
         except Exception:
             rows = []
         finally:
             store.close()
-        return list(reversed(rows))
+        return rows
 
     def _evidence_pair(self, device):
         current = read_persisted_control_evidence(self.runtime.queries.path, device.id)
@@ -3705,6 +3705,10 @@ class InteractiveControlManager:
             self._physical_authorization_for_detail(device)
         restrictions = _filter_restrictions_for_authorization(
             restrictions, physical_authorization)
+        # The authorization-setup summary and manual-research control payload
+        # use the same capabilities arguments; compute once for this request.
+        manual_research_capabilities = self._capabilities_for(
+            device, authorization=physical_authorization)
         manual_research = None
         with self._lock:
             session = self._sessions.get(device.id)
@@ -3726,7 +3730,8 @@ class InteractiveControlManager:
                     physical_auth_error,
                     auth_error_info=physical_auth_error_info,
                     actual_physical_mode=_actual_int(
-                        records.get("energy_storage_mode")))
+                        records.get("energy_storage_mode")),
+                    capabilities=manual_research_capabilities)
                 proposed_values = dict(session["proposed"])
                 if physical_authorization is not None:
                     scope_labels = [
@@ -3761,7 +3766,8 @@ class InteractiveControlManager:
                     physical_auth_error,
                     auth_error_info=physical_auth_error_info,
                     actual_physical_mode=_actual_int(
-                        records.get("energy_storage_mode")))
+                        records.get("energy_storage_mode")),
+                    capabilities=manual_research_capabilities)
         verified_mode_for_capabilities = _actual_int(
             records.get("energy_storage_mode"))
         if isinstance(session, Mapping):
@@ -4473,7 +4479,9 @@ class InteractiveControlManager:
         }
 
     def _authorization_setup_status(self, device=None, *,
-                                    authorization=None) -> dict[str, Any]:
+                                    authorization=None,
+                                    capabilities: Mapping[str, Any] | None = None
+                                    ) -> dict[str, Any]:
         limits = {
             "max_commands": MAX_SESSION_COMMANDS,
             "max_session_duration_s": MAX_SESSION_DURATION_S,
@@ -4517,8 +4525,9 @@ class InteractiveControlManager:
         except PhysicalCommandError as exc:
             configured = False
             error = str(exc)
-        capabilities = self._capabilities_for(
-            device, authorization=authorization)
+        if capabilities is None:
+            capabilities = self._capabilities_for(
+                device, authorization=authorization)
         scopes = [
             scope for scope in scopes
             if _scope_capability_available(capabilities, scope)
@@ -5133,8 +5142,12 @@ class InteractiveControlManager:
                                  live: Mapping[str, Any],
                                  authorization, auth_error,
                                  auth_error_info: Mapping[str, Any] | None = None,
-                                 actual_physical_mode: int | None = None
+                                 actual_physical_mode: int | None = None,
+                                 capabilities: Mapping[str, Any] | None = None
                                  ) -> dict[str, Any]:
+        if capabilities is None:
+            capabilities = self._capabilities_for(
+                device, authorization=authorization)
         now = datetime.now(timezone.utc)
         control = self._active_acquisition_control(device.id)
         hold = (control.control_hold_snapshot()
@@ -5326,9 +5339,9 @@ class InteractiveControlManager:
             "restoration_renewal_available": renewal_available,
             "restoration_renewal_reason": renewal_reason,
             "authorization_setup": self._authorization_setup_status(
-                device, authorization=authorization),
-            "control_capabilities": self._capabilities_for(
-                device, authorization=authorization),
+                device, authorization=authorization,
+                capabilities=capabilities),
+            "control_capabilities": capabilities,
             "continuous_acquisition": {
                 "available": control is not None,
                 "active": bool(hold and hold.get("active")),

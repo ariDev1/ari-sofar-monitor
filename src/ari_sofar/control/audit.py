@@ -508,6 +508,82 @@ class ControlAuditStore:
                                       item["event_chain"], item["sequence"]))
         return events[:bound]
 
+    def recent_device_events(self, device_id: str, *,
+                             limit: int = 20) -> list[dict[str, Any]]:
+        """Return newest event markers for one device, newest-first.
+
+        Device filtering, deterministic ordering and bounds are applied to
+        small metadata rows in SQL before payload_json is fetched. Only the
+        selected bounded rows are fetched and decoded. This method does not
+        alter the chronological semantics of ``device_events()``.
+        """
+        bound = max(1, min(int(limit), 2000))
+        sources = (
+            ("control", "control_audit_events"),
+            ("physical", "physical_audit_events"),
+        )
+        candidates: list[tuple[str, tuple[Any, ...]]] = []
+        with self._lock:
+            for source, table in sources:
+                rows = self.db.execute(
+                    f"""SELECT e.event_id,e.session_id,e.sequence,e.created_at,
+                               e.event_type,s.firmware,s.operator
+                        FROM {table} e
+                        JOIN control_sessions s ON s.session_id=e.session_id
+                        WHERE s.device_id=?
+                        ORDER BY e.created_at DESC,e.sequence DESC,
+                                 e.event_id DESC
+                        LIMIT ?""",
+                    (device_id, bound)).fetchall()
+                candidates.extend((source, tuple(row)) for row in rows)
+        # Deterministic newest-first merge. event_id is a stable per-chain
+        # tie-breaker; the chain name makes cross-chain ties deterministic.
+        candidates.sort(
+            key=lambda item: (
+                item[1][3] or "",
+                item[0],
+                int(item[1][2] or 0),
+                int(item[1][0] or 0),
+            ),
+            reverse=True,
+        )
+        selected = candidates[:bound]
+        payloads: dict[tuple[str, int], str | None] = {}
+        with self._lock:
+            for source, table in sources:
+                ids = [int(row[0]) for src, row in selected if src == source]
+                if not ids:
+                    continue
+                placeholders = ",".join("?" for _ in ids)
+                rows = self.db.execute(
+                    f"""SELECT event_id,payload_json FROM {table}
+                        WHERE event_id IN ({placeholders})""",
+                    ids).fetchall()
+                for event_id, payload_json in rows:
+                    payloads[(source, int(event_id))] = payload_json
+        events: list[dict[str, Any]] = []
+        for source, row in selected:
+            try:
+                payload = json.loads(payloads.get((source, int(row[0]))))
+            except (TypeError, ValueError):
+                payload = {}
+            if not isinstance(payload, Mapping):
+                payload = {}
+            label = payload.get("display_label") or payload.get(
+                "summary") or row[4]
+            events.append({
+                "event_id": row[0], "session_id": row[1],
+                "sequence": row[2], "created_at": row[3],
+                "event_type": row[4], "payload": payload, "label": label,
+                "summary": payload.get("summary") or label,
+                "device_id": device_id, "firmware": row[5],
+                "operator": row[6],
+                "physical_transmission": bool(payload.get(
+                    "physical_transmission", False)),
+                "event_chain": source, "marker": True,
+            })
+        return events
+
 
     def activity_snapshot(self, device_ids: list[str] | tuple[str, ...],
                           *, start_at: str | None = None,

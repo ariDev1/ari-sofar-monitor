@@ -173,7 +173,11 @@ effect and exact original-word restoration.
 ## 6. API routes
 
 * `GET /api/v1/ems/devices/{device_id}/control` — panel state, parameters,
-  live normalized/raw measurements, restrictions, session, recent events.
+  live normalized/raw measurements, restrictions, session, and newest-first
+  recent events (bounded newest 20 across control/physical audit chains using
+  bounded metadata SQL before decoding only selected payloads; all existing
+  fields, readiness, telemetry, authorization and restoration checks remain
+  unchanged).
 * `POST /api/v1/ems/devices/{device_id}/control/session` — request session.
 * `POST /api/v1/ems/devices/{device_id}/control/propose` — validate/store
   proposed values only.
