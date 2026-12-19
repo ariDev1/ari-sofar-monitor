@@ -384,8 +384,10 @@ def test_shadow_mode_consumes_persisted_cycles_without_acquisition_or_writes(tmp
         assert runner.summary["skipped_duplicate_cycle"] == 1
         assert runner.summary["skipped_interval"] == 1
         assert hashlib.sha256(production.read_bytes()).hexdigest() == after_fixture
+        # An actively owned session is protected from retention even when it
+        # is older than the configured retention window.
         assert runner.prune(now=BASE_TIME + timedelta(days=10)) == {
-            "sessions_deleted": 1, "sessions_preserved": 0,
+            "sessions_deleted": 0, "sessions_preserved": 1,
             "annotations_deleted": 0, "annotations_preserved": 0}
     finally:
         runner.close()
@@ -399,7 +401,7 @@ def test_shadow_mode_consumes_persisted_cycles_without_acquisition_or_writes(tmp
             "SELECT name FROM sqlite_master WHERE name LIKE 'ems_%'").fetchall() == []
     finally:
         prod_store.close()
-    # Closing pruned the session; a fresh run persists a completed lifecycle.
+    # Closing finalizes the session; a fresh run persists a completed lifecycle.
     runner2 = ShadowRunner(
         config, [device], str(production),
         adapter=ProductionMeasurementAdapter(EvidenceQueries(production)))

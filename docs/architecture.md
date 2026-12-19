@@ -22,7 +22,7 @@ application version is in `pyproject.toml`; topic details are indexed in
 | CLI/CHINT | `cli.py`, `chint/` | Operator commands; independent passive CHINT receive-only evidence path |
 | Lifecycle/deployment | `lifecycle.py`, `revision.py`, root `start/stop/restart/status/update-sofar-monitor.sh` | Single lifecycle manager: systemd-user/standalone detection, graceful ownership-checked shutdown, restoration-safe restart/update, immutable per-revision runtime/frontend snapshots, previous-build recovery, running vs local/upstream revision reporting |
 | External EMS research | `ems_research.py`, `tools/ems_diagnostic.py`, `registers/sofar_hyd_g3_ems_research.toml` | Disabled-by-default read-only external-control catalogue/probe; exclusive ownership; separate evidence DB; no write path |
-| EMS research runtime | `ems/*`, `config.ems.example.toml`, viewer EMS workspace | Transport-free normalized frames/validation/strategies/constraints/simulator/shadow/replay; separate research DB; GET-only API; no physical write path, disabled by default |
+| EMS research runtime | `ems/*`, `config.ems.example.toml`, lightweight Viewer recording drawer | Transport-free normalized frames/validation/strategies/constraints/simulator/shadow/replay/recording lifecycle with cross-process session locks; separate research DB; read-only history/session API plus authenticated software-only recording start/stop; minimal recording drawer/REC indicator; no physical write path, disabled by default |
 
 ## Configuration and communication selection
 
@@ -131,7 +131,8 @@ application version is in `pyproject.toml`; topic details are indexed in
   outcomes remain distinct.
 - Phase 2 implements the read-only EMS core, shadow mode (disabled by default;
   consumes persisted cycles only), simulation, historical replay, separate
-  research DB and hidden-by-default viewer workspace; see [ems.md](ems.md).
+  research DB; the former hidden viewer workspace was removed and backend
+  history/API remain available; see [ems.md](ems.md).
 - Future independent active EMS control, CHINT passive monitoring and safety
   gates remain design-only in [ems-architecture.md](ems-architecture.md);
   evidence and live read-only comparison are in

@@ -35,7 +35,7 @@ from ari_sofar.storage import Store, SCHEMA_VERSION
 from ari_sofar.ems.config import (default_disabled_config,
                                   validate_ems_database_separation,
                                   validate_ems_devices)
-from ari_sofar.ems.shadow import ShadowRunner
+from ari_sofar.ems.recording import ResearchRecordingManager
 from ari_sofar.ems.adapter import ProductionMeasurementAdapter
 from ari_sofar.ems.api import register_ems_routes
 from ari_sofar.control.api import register_control_routes
@@ -148,6 +148,23 @@ class MonitorRuntime:
             if self.ems_config.enabled:
                 validate_ems_devices(self.ems_config,
                                      [d.id for d in settings.devices])
+
+        def _ems_runner_changed(runner):
+            self.ems_runner = runner
+            if runner is not None:
+                self.ems_error = None
+
+        def _ems_error_changed(error):
+            self.ems_error = error
+
+        self.ems_recording = ResearchRecordingManager(
+            self.ems_config,
+            list(self.settings.devices),
+            self.queries.path,
+            adapter_factory=lambda: ProductionMeasurementAdapter(self.queries),
+            event_sink=self.record_system_event,
+            runner_changed=_ems_runner_changed,
+            error_changed=_ems_error_changed)
         self.controls = {
             device.id: AcquisitionControl(
                 device.id,
@@ -599,21 +616,24 @@ class MonitorRuntime:
             if queue.full():
                 queue.get_nowait()  # A missed notification never deletes persisted evidence.
             queue.put_nowait(event)
-        if self.ems_runner is not None and cycle_id and self.loop is not None:
+        runner = self.ems_runner
+        if runner is not None and cycle_id and self.loop is not None:
             try:
-                self.loop.call_soon_threadsafe(self._schedule_ems_evaluation, device_id)
+                self.loop.call_soon_threadsafe(
+                    self._schedule_ems_evaluation, device_id, runner)
             except RuntimeError:
                 pass
 
-    def _schedule_ems_evaluation(self, device_id):
-        if (self.ems_runner is None or device_id in self.ems_busy_devices or
-                self.stop.is_set()):
+    def _schedule_ems_evaluation(self, device_id, runner=None):
+        runner = runner if runner is not None else self.ems_runner
+        if (runner is None or runner is not self.ems_runner or
+                device_id in self.ems_busy_devices or self.stop.is_set()):
             return
         self.ems_busy_devices.add(device_id)
 
         async def run():
             try:
-                await asyncio.to_thread(self.ems_runner.evaluate_device, device_id)
+                await asyncio.to_thread(runner.evaluate_device, device_id)
             except Exception as exc:
                 self.ems_error = f"{type(exc).__name__}: {exc}"
                 _LOGGER.error("event=ems_shadow_failure device=%s error_class=%s",
@@ -768,22 +788,16 @@ class MonitorRuntime:
                       "system_log_max_size_mb": getattr(
                           self.settings, "system_log_max_size_mb", 50)})
         try:
-            if (self.ems_config.enabled and
-                    self.ems_config.effective_mode == "shadow"):
-                try:
-                    self.ems_runner = ShadowRunner(
-                        self.ems_config, self.settings.devices,
-                        self.queries.path,
-                        adapter=ProductionMeasurementAdapter(self.queries))
-                    self.ems_runner.start()
-                except Exception as exc:
-                    self.ems_error = f"{type(exc).__name__}: {exc}"
-                    self.ems_runner = None
-                    _LOGGER.error("event=ems_startup_failure error_class=%s",
-                                  type(exc).__name__)
-                if self.ems_runner is not None:
-                    self.ems_prune_task = self.loop.create_task(
-                        self._ems_prune_loop())
+            try:
+                self.ems_recording.startup()
+            except Exception as exc:
+                self.ems_error = f"{type(exc).__name__}: {exc}"
+                _LOGGER.error("EMS research recording startup failed")
+            if self.ems_error:
+                _LOGGER.error("EMS research recording startup error present")
+            if self.ems_recording.retention_should_run():
+                self.ems_prune_task = self.loop.create_task(
+                    self._ems_prune_loop())
             for device in devices:
                 self.workers[device.id] = self.loop.run_in_executor(self.executor, self._run, device)
             _LOGGER.info("event=service_start devices=%d retention=%s ems=%s",
@@ -794,14 +808,17 @@ class MonitorRuntime:
             raise
 
     async def _ems_prune_loop(self):
-        """Periodically enforce EMS research retention without touching production."""
+        """Periodically enforce EMS research retention without touching production.
+
+        EMS retention is independent of whether research recording is active;
+        the recording manager protects any actively owned session.
+        """
         last_prune = None
         while not self.stop.is_set():
             now = time.monotonic()
-            if self.ems_runner is not None and (
-                    last_prune is None or now - last_prune >= 300.0):
+            if last_prune is None or now - last_prune >= 300.0:
                 try:
-                    result = await asyncio.to_thread(self.ems_runner.prune)
+                    result = await asyncio.to_thread(self.ems_recording.prune)
                     last_prune = now
                     _LOGGER.info("event=ems_retention_prune result=%s", result)
                 except asyncio.CancelledError:
@@ -842,6 +859,11 @@ class MonitorRuntime:
             await asyncio.gather(*tuple(self.ems_tasks), return_exceptions=True)
             self.ems_tasks.clear()
         self.executor.shutdown(wait=True)
+        if getattr(self, "ems_recording", None) is not None:
+            try:
+                await asyncio.to_thread(self.ems_recording.shutdown)
+            except Exception:
+                pass
         if self.ems_runner is not None:
             try:
                 await asyncio.to_thread(self.ems_runner.close)

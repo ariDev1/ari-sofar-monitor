@@ -15,7 +15,7 @@ from .config import EmsConfig, validate_ems_database_separation, validate_ems_de
 from .models import MeasurementFrame, iso_now, parse_timestamp
 from .normalize import compute_pv_total
 from .simulator import SimulatedPassiveController
-from .store import EmsResearchStore
+from .store import EmsResearchStore, unregister_active_session
 from .strategies import StrategyEngine
 
 
@@ -182,7 +182,8 @@ def run_replay(production_database: str | Path, ems_database: str | Path,
         },
         source_label="production_measurements",
         started_at=started_at,
-        notes="Offline historical replay read-only; no physical commands")
+        notes="Offline historical replay read-only; no physical commands",
+        claim_ownership=True)
     summary: dict[str, Any] = {
         "session_id": session_id, "kind": "replay",
         "mode": "offline_replay", "shadow_only": True,
@@ -283,4 +284,5 @@ def run_replay(production_database: str | Path, ems_database: str | Path,
             pass
         raise
     finally:
+        unregister_active_session(store.path, session_id)
         store.close()

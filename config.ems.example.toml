@@ -5,6 +5,12 @@
 # capability and only supports "shadow" execution. Offline historical replay
 # uses this same file even while enabled = false.
 #
+# Prepared production target (documented here, not applied by this disabled
+# example): enabled=true, mode="shadow", recording_mode="manual",
+# retention_hours=24, with production measurement retention 6 h and System Log
+# inherited 6 h retention / 50 MiB budget; keep existing configured safety
+# limits unchanged. No production config is modified by this example.
+#
 # Enable shadow mode only in a future operator-approved deployment:
 #   .venv/bin/python -m ari_sofar.cli --config config.toml serve --ems-config config.ems.toml
 # Offline replay / research persistence uses a separate EMS database and never
@@ -19,6 +25,12 @@ mode = "shadow"                 # supported: shadow or disabled; physical contro
 decision_interval_s = 1.0
 database = "ari-sofar-ems.sqlite"
 retention_hours = 168
+# Startup research recording behavior. "automatic" preserves the previous
+# behavior (start a shadow recording session when enabled = true and
+# mode = "shadow"). "manual" starts inactive; recording is started/stopped
+# explicitly through the authenticated API and never auto-resumes after a
+# restart. Existing configurations without this field default to "automatic".
+recording_mode = "automatic"
 
 # Required explicit research limits: never silently unrestricted. These are
 # additional software limits, not replacements for inverter protection/BMS.

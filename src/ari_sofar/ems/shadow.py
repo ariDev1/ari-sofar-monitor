@@ -15,7 +15,8 @@ from .config import EmsConfig, validate_ems_database_separation, validate_ems_de
 from .models import iso_now
 from .reporting import frame_metrics
 from .simulator import SimulatedPassiveController
-from .store import EmsResearchStore
+from .store import (EmsResearchStore, store_maintenance_lock,
+                    unregister_active_session)
 from .strategies import StrategyEngine
 
 
@@ -62,40 +63,60 @@ class ShadowRunner:
         }
         self._lock = threading.RLock()
         self._closed = False
+        self._stop_event = threading.Event()
 
-    def start(self, *, started_at: str | None = None) -> str:
+    @property
+    def active_session_ids(self) -> set[str]:
         with self._lock:
-            if self._closed:
+            if self.session_id and not self._closed:
+                return {str(self.session_id)}
+            return set()
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+    def start(self, *, started_at: str | None = None,
+              session_metadata: Mapping[str, Any] | None = None) -> str:
+        with self._lock:
+            if self._closed or self._stop_event.is_set():
                 raise RuntimeError("ShadowRunner is closed")
             if self.session_id is not None:
                 return self.session_id
             self._started_at = started_at or iso_now()
-            self.session_id = self.store.begin_session(
-                kind="shadow", mode="shadow",
-                devices=[{"device_id": device_id,
-                          "device_name": self.device_by_id[device_id].name,
-                          "identity": {
-                              "model": getattr(self.device_by_id[device_id], "model", ""),
-                              "firmware": getattr(self.device_by_id[device_id], "firmware", ""),
-                              "catalogue": getattr(self.device_by_id[device_id], "catalogue", ""),
-                          }}
-                         for device_id in self.active_device_ids],
-                config={
-                    "enabled": True, "mode": "shadow",
-                    "decision_interval_s": self.config.decision_interval_s,
-                    "limits": self.config.limits_for_output(),
-                    "validation": self.config.validation_for_output(),
-                    "strategies": {device_id: list(
-                        self.config.devices[device_id].strategies)
-                        for device_id in self.active_device_ids},
-                    "shadow_only": True,
-                    "physical_control": False,
-                    "additional_acquisition": False,
-                },
-                source_label="production_measurements",
-                started_at=self._started_at,
-                notes=("Shadow mode consumes persisted acquisition cycles only; "
-                       "no physical control command path exists"))
+            session_config = {
+                "enabled": True, "mode": "shadow",
+                "decision_interval_s": self.config.decision_interval_s,
+                "limits": self.config.limits_for_output(),
+                "validation": self.config.validation_for_output(),
+                "strategies": {device_id: list(
+                    self.config.devices[device_id].strategies)
+                    for device_id in self.active_device_ids},
+                "shadow_only": True,
+                "physical_control": False,
+                "additional_acquisition": False,
+                "recording_mode": getattr(
+                    self.config, "recording_mode", "automatic"),
+            }
+            if session_metadata:
+                for key, value in dict(session_metadata).items():
+                    session_config.setdefault(key, value)
+            with store_maintenance_lock():
+                self.session_id = self.store.begin_session(
+                    kind="shadow", mode="shadow",
+                    devices=[{"device_id": device_id,
+                              "device_name": self.device_by_id[device_id].name,
+                              "identity": {
+                                  "model": getattr(self.device_by_id[device_id], "model", ""),
+                                  "firmware": getattr(self.device_by_id[device_id], "firmware", ""),
+                                  "catalogue": getattr(self.device_by_id[device_id], "catalogue", ""),
+                              }}
+                             for device_id in self.active_device_ids],
+                    config=session_config,
+                    source_label="production_measurements",
+                    started_at=self._started_at,
+                    notes=("Shadow mode consumes persisted acquisition cycles only; "
+                           "no physical control command path exists"),
+                    claim_ownership=True)
             return self.session_id
 
     def evaluate_device(self, device_id: str, *, now: str | None = None,
@@ -106,6 +127,9 @@ class ShadowRunner:
             raise ValueError("Shadow evaluation requires enabled shadow mode")
         if device_id not in self.device_by_id or device_id not in self.active_device_ids:
             raise ValueError(f"Device {device_id!r} is not enabled for EMS shadow mode")
+        if self._closed or self._stop_event.is_set():
+            return {"device_id": device_id, "skipped": True,
+                    "reason": "recording_stopped"}
         device = self.device_by_id[device_id]
         started = time.perf_counter()
         started_clock = clock()
@@ -114,6 +138,9 @@ class ShadowRunner:
             validation_options=self.config.validation.validation_options())
         check_time = clock()
         with self._lock:
+            if self._closed or self._stop_event.is_set():
+                return {"device_id": device_id, "skipped": True,
+                        "reason": "recording_stopped"}
             if not force and frame.cycle_id is not None and \
                     self.last_cycle_by_device.get(device_id) == frame.cycle_id:
                 self.summary["skipped_duplicate_cycle"] += 1
@@ -188,13 +215,22 @@ class ShadowRunner:
 
     def prune(self, *, now=None) -> dict[str, int]:
         with self._lock:
+            active = self.active_session_ids
+            self.store.reconcile_orphaned_sessions(
+                active_session_ids=active, now=now)
             return self.store.prune_expired(
-                self.config.retention_hours, now=now)
+                self.config.retention_hours, now=now,
+                active_session_ids=active)
 
-    def close(self, *, status: str = "completed") -> None:
+    def close(self, *, status: str = "completed",
+              ended_at: str | None = None, reason: str | None = None,
+              extra_summary: Mapping[str, Any] | None = None
+              ) -> dict[str, Any] | None:
+        self._stop_event.set()
         with self._lock:
             if self._closed:
-                return
+                return None
+            summary = None
             try:
                 if self.session_id is not None:
                     summary = {
@@ -205,15 +241,22 @@ class ShadowRunner:
                             if self.summary["frames"] else None),
                         "shadow_only": True, "physical_control": False,
                     }
+                    if reason is not None:
+                        summary["stopped_reason"] = reason
+                    if extra_summary:
+                        summary.update(dict(extra_summary))
                     self.store.finish_session(
                         self.session_id, status=status,
-                        ended_at=iso_now(), summary=summary,
+                        ended_at=ended_at or iso_now(), summary=summary,
                         computational_ms=round(
                             self.summary["computational_ms_total"], 4))
             finally:
+                if self.session_id is not None:
+                    unregister_active_session(self.store.path, self.session_id)
                 if self.owns_store:
                     self.store.close()
                 self._closed = True
+            return summary
 
     def status_payload(self) -> dict[str, Any]:
         with self._lock:
@@ -229,6 +272,8 @@ class ShadowRunner:
                 "database_available": bool(self.store_path),
                 "active_devices": list(self.active_device_ids),
                 "session_id": self.session_id,
+                "started_at": self._started_at,
+                "stopping": self._stop_event.is_set(),
                 "totals": dict(self.summary),
                 "average_frame_computational_ms": (
                     round(self.summary["computational_ms_total"] /

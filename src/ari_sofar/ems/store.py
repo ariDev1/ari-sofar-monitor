@@ -3,17 +3,163 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime, timedelta, timezone
+import errno
+import fcntl
+import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
+import threading
 import uuid
-from typing import Any
+from typing import Any, Mapping
 import zlib
 
 from .models import (MeasurementFrame, SimulationResult, ValidatedDecision,
                      iso_now, parse_timestamp)
 
 EMS_SCHEMA_VERSION = 1
+
+_ACTIVE_SESSION_LOCK = threading.Lock()
+_ACTIVE_SESSION_IDS: dict[str, set[str]] = {}
+_ACTIVE_SESSION_HANDLES: dict[tuple[str, str], tuple[Any, Path]] = {}
+_MAINTENANCE_LOCK = threading.RLock()
+
+
+def store_maintenance_lock() -> threading.RLock:
+    """Process-local lock serializing session reconciliation/pruning and start."""
+    return _MAINTENANCE_LOCK
+
+
+def _store_key(path: str | Path) -> str:
+    return str(Path(path).resolve())
+
+
+def _session_lock_dir(path: str | Path) -> Path:
+    return Path(str(Path(path).resolve()) + ".locks")
+
+
+def _session_lock_path(path: str | Path, session_id: str) -> Path:
+    digest = hashlib.sha256(str(session_id).encode("utf-8")).hexdigest()[:32]
+    return _session_lock_dir(path) / f"{digest}.lock"
+
+
+def register_active_session(path: str | Path, session_id: str) -> None:
+    """Claim cross-process ownership of one active session.
+
+    A process-local set alone is insufficient because independent CLI replay
+    or maintenance processes open the same EMS database.  The per-session
+    advisory lock is released automatically by the OS if the owning process
+    crashes, so absence from another process's local registry is never treated
+    as abandonment while the lock is held.
+    """
+    key = _store_key(path)
+    sid = str(session_id)
+    with _ACTIVE_SESSION_LOCK:
+        if sid in _ACTIVE_SESSION_IDS.get(key, ()):
+            return
+        lock_dir = _session_lock_dir(path)
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = _session_lock_path(path, sid)
+        handle = open(lock_path, "a+b")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.close()
+            raise RuntimeError(
+                f"EMS session {sid!r} is already owned by another process") from exc
+        _ACTIVE_SESSION_IDS.setdefault(key, set()).add(sid)
+        _ACTIVE_SESSION_HANDLES[(key, sid)] = (handle, lock_path)
+
+
+def unregister_active_session(path: str | Path, session_id: str) -> None:
+    key = _store_key(path)
+    sid = str(session_id)
+    with _ACTIVE_SESSION_LOCK:
+        handle = _ACTIVE_SESSION_HANDLES.pop((key, sid), None)
+        values = _ACTIVE_SESSION_IDS.get(key)
+        if values is not None:
+            values.discard(sid)
+            if not values:
+                _ACTIVE_SESSION_IDS.pop(key, None)
+    if handle is None:
+        return
+    file_handle, lock_path = handle
+    try:
+        # Unlink while still holding the advisory lock so another process
+        # cannot recreate the path and mistake a new inode for this session.
+        try:
+            lock_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        fcntl.flock(file_handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        file_handle.close()
+
+
+def active_sessions_for_store(path: str | Path) -> set[str]:
+    key = _store_key(path)
+    with _ACTIVE_SESSION_LOCK:
+        return set(_ACTIVE_SESSION_IDS.get(key, ()))
+
+
+def session_lock_is_held(path: str | Path, session_id: str) -> bool:
+    """Return True when another process (or this process) owns the session."""
+    key = _store_key(path)
+    sid = str(session_id)
+    with _ACTIVE_SESSION_LOCK:
+        if sid in _ACTIVE_SESSION_IDS.get(key, ()):
+            return True
+    lock_path = _session_lock_path(path, sid)
+    try:
+        fd = os.open(lock_path, os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # An unreadable ownership marker is treated conservatively; never
+        # abandon a session merely because its marker cannot be inspected.
+        return True
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _remove_stale_session_lock(path: str | Path, session_id: str) -> None:
+    lock_path = _session_lock_path(path, session_id)
+    try:
+        fd = os.open(lock_path, os.O_RDWR)
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            # Ownership appeared between the caller's check and cleanup.
+            return
+        try:
+            lock_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
 
 
 _COMPRESSED_PREFIX = "z85:"
@@ -41,6 +187,7 @@ class EmsResearchStore:
     def __init__(self, path: str | Path, *, readonly: bool = False):
         self.path = str(path)
         self.readonly = bool(readonly)
+        self.last_active_frames_pruned = 0
         db_path = Path(self.path)
         if self.readonly:
             if not db_path.is_file():
@@ -185,34 +332,51 @@ class EmsResearchStore:
     def close(self):
         self.db.close()
 
+    def _effective_active_session_ids(self, active_session_ids: Any = None) -> set[str]:
+        active = {str(item) for item in (active_session_ids or ()) if item}
+        active.update(active_sessions_for_store(self.path))
+        return active
+
     # ---- sessions ---------------------------------------------------------
     def begin_session(self, *, kind: str, mode: str, devices: list[dict[str, Any]],
                       config: dict[str, Any], source_label: str,
                       started_at: str | None = None, notes: str | None = None,
-                      session_id: str | None = None) -> str:
+                      session_id: str | None = None,
+                      claim_ownership: bool = False) -> str:
         if kind not in ("shadow", "replay"):
             raise ValueError("Unsupported EMS session kind")
         if mode not in ("shadow", "offline_replay"):
             raise ValueError("Unsupported EMS session mode; physical control is never permitted")
         session_id = session_id or str(uuid.uuid4())
         stamp = started_at or iso_now()
+        registered = False
         try:
-            self.db.execute(
-                """INSERT INTO ems_sessions(session_id,kind,mode,started_at,status,
-                   source_label,config_json,notes) VALUES(?,?,?,?,?,?,?,?)""",
-                (session_id, kind, mode, stamp, "in_progress", source_label,
-                 _json(config), notes))
-            for device in devices:
+            if claim_ownership:
+                # Acquire the cross-process ownership lock before the
+                # in_progress row becomes visible to another process.
+                register_active_session(self.path, session_id)
+                registered = True
+            try:
                 self.db.execute(
-                    """INSERT OR IGNORE INTO ems_session_devices(
-                       session_id,device_id,device_name,identity_json)
-                       VALUES(?,?,?,?)""",
-                    (session_id, device["device_id"], device.get("device_name",
-                     device["device_id"]), _json(device.get("identity") or {})))
-            self.db.commit()
-        except sqlite3.IntegrityError as exc:
-            self.db.rollback()
-            raise ValueError(f"EMS session {session_id!r} already exists") from exc
+                    """INSERT INTO ems_sessions(session_id,kind,mode,started_at,status,
+                       source_label,config_json,notes) VALUES(?,?,?,?,?,?,?,?)""",
+                    (session_id, kind, mode, stamp, "in_progress", source_label,
+                     _json(config), notes))
+                for device in devices:
+                    self.db.execute(
+                        """INSERT OR IGNORE INTO ems_session_devices(
+                           session_id,device_id,device_name,identity_json)
+                           VALUES(?,?,?,?)""",
+                        (session_id, device["device_id"], device.get("device_name",
+                         device["device_id"]), _json(device.get("identity") or {})))
+                self.db.commit()
+            except sqlite3.IntegrityError as exc:
+                self.db.rollback()
+                raise ValueError(f"EMS session {session_id!r} already exists") from exc
+        except BaseException:
+            if registered:
+                unregister_active_session(self.path, session_id)
+            raise
         return session_id
 
     def finish_session(self, session_id: str, *, status: str = "completed",
@@ -228,6 +392,7 @@ class EmsResearchStore:
              _json(summary) if summary is not None else None,
              computational_ms, session_id))
         self.db.commit()
+        unregister_active_session(self.path, session_id)
 
     def session(self, session_id: str) -> dict[str, Any] | None:
         row = self.db.execute("SELECT * FROM ems_sessions WHERE session_id=?",
@@ -661,46 +826,166 @@ class EmsResearchStore:
             (device_id,)).fetchone()
         return row[0] if row else None
 
-    def prune_expired(self, retention_hours: float, *, now: datetime | None = None,
-                      batch_size: int = 200) -> dict[str, int]:
-        """Prune expired sessions while preserving annotated research evidence.
+    def reconcile_orphaned_sessions(
+            self, *, active_session_ids: Any = None,
+            now: datetime | None = None) -> dict[str, int]:
+        """Mark unowned in-progress sessions interrupted (never completed).
 
-        Annotations are small research metadata and are never deleted
-        automatically. A session is preserved when it is explicitly linked to
-        an annotation or contains frames whose reference time overlaps any
-        annotation for that device, so future converter-experiment evidence
-        remains reproducible after ordinary research frames expire.
+        Active session IDs owned by a live recording/runtime are left untouched.
+        A session left ``in_progress`` by an interrupted process is marked
+        ``interrupted`` with its original ``ended_at`` left unknown/null and an
+        explicit summary marker; it is never silently classified as completed.
+        """
+        with _MAINTENANCE_LOCK:
+            active = self._effective_active_session_ids(active_session_ids)
+            stamp = ((now or datetime.now(timezone.utc))
+                     .astimezone(timezone.utc).isoformat())
+            rows = self.db.execute(
+                """SELECT session_id,summary_json FROM ems_sessions
+                   WHERE status='in_progress'""").fetchall()
+            interrupted = 0
+            for session_id, summary_json in rows:
+                if (str(session_id) in active or
+                        session_lock_is_held(self.path, session_id)):
+                    continue
+                summary = _load(summary_json) if summary_json else None
+                if not isinstance(summary, dict):
+                    summary = {}
+                summary.setdefault("interrupted_reason",
+                                   "abandoned_in_progress_session")
+                summary.setdefault("reconciled_at", stamp)
+                cursor = self.db.execute(
+                    """UPDATE ems_sessions SET status='interrupted',summary_json=?
+                       WHERE session_id=? AND status='in_progress'""",
+                    (_json(summary), session_id))
+                if cursor.rowcount:
+                    interrupted += 1
+                    _remove_stale_session_lock(self.path, session_id)
+            if interrupted:
+                self.db.commit()
+            return {"sessions_interrupted": interrupted}
+
+    def _prune_active_session_frames(self, active_ids: list[str], cutoff: str,
+                                     limit: int) -> int:
+        """Bound expired unannotated frames inside actively recording sessions.
+
+        The active session row and ownership remain intact, but expired
+        unannotated evidence inside a continuously running session is pruned
+        (decisions/simulations cascade) so active-session protection cannot
+        exempt the database from configured retention indefinitely. Frames
+        overlapping an annotation window are preserved.
+        """
+        if not active_ids:
+            return 0
+        placeholders = ",".join("?" for _ in active_ids)
+        rows = self.db.execute(
+            f"""SELECT f.frame_id FROM ems_frames f
+                JOIN ems_sessions s ON s.session_id=f.session_id
+                WHERE f.session_id IN ({placeholders})
+                  AND s.status='in_progress'
+                  AND f.reference_time < ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM ems_annotations a
+                      WHERE a.device_id=f.device_id
+                        AND a.start_at <= f.reference_time
+                        AND f.reference_time <= a.end_at)
+                ORDER BY f.reference_time, f.frame_id LIMIT ?""",
+            (*active_ids, cutoff, max(1, int(limit)))).fetchall()
+        ids = [int(row[0]) for row in rows]
+        deleted = 0
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            chunk_placeholders = ",".join("?" for _ in chunk)
+            cursor = self.db.execute(
+                f"DELETE FROM ems_frames WHERE frame_id IN ({chunk_placeholders})",
+                chunk)
+            deleted += max(0, int(cursor.rowcount))
+        return deleted
+
+    def prune_expired(self, retention_hours: float, *, now: datetime | None = None,
+                      batch_size: int = 200,
+                      active_session_ids: Any = None) -> dict[str, int]:
+        """Prune expired sessions while preserving active and annotated evidence.
+
+        Active sessions explicitly owned by the current recorder are never
+        pruned. Abandoned in-progress sessions are first reconciled to status
+        ``interrupted`` (not ``completed``). Annotated sessions and sessions
+        whose frames overlap an annotation are preserved. Eligible sessions are
+        selected in SQL after excluding preserved/active sessions, so older
+        preserved sessions cannot starve later eligible sessions.
         """
         if retention_hours <= 0:
             raise ValueError("retention_hours must be positive")
         reference = now or datetime.now(timezone.utc)
+        if reference.tzinfo is None:
+            reference = reference.replace(tzinfo=timezone.utc)
+        reference = reference.astimezone(timezone.utc)
         cutoff = (reference - timedelta(hours=retention_hours)).isoformat()
-        rows = self.db.execute(
-            """SELECT session_id FROM ems_sessions
-               WHERE COALESCE(ended_at, started_at) < ?
-               ORDER BY started_at LIMIT ?""",
-            (cutoff, max(1, int(batch_size)))).fetchall()
-        deleted = 0
-        preserved = 0
-        for (session_id,) in rows:
-            pinned = self.db.execute(
-                "SELECT 1 FROM ems_annotations WHERE session_id=? LIMIT 1",
-                (session_id,)).fetchone()
-            if pinned is None:
-                pinned = self.db.execute(
-                    """SELECT 1 FROM ems_annotations a
-                       JOIN ems_frames f ON f.device_id=a.device_id
-                       WHERE f.session_id=?
-                         AND a.start_at <= f.reference_time
-                         AND f.reference_time <= a.end_at
-                       LIMIT 1""", (session_id,)).fetchone()
-            if pinned is not None:
-                preserved += 1
-                continue
-            self.db.execute("DELETE FROM ems_sessions WHERE session_id=?",
-                            (session_id,))
-            deleted += 1
-        self.db.commit()
-        return {"sessions_deleted": deleted, "sessions_preserved": preserved,
-                "annotations_deleted": 0, "annotations_preserved":
-                    self.db.execute("SELECT count(*) FROM ems_annotations").fetchone()[0]}
+        with _MAINTENANCE_LOCK:
+            active_ids = set(
+                self._effective_active_session_ids(active_session_ids))
+            self.reconcile_orphaned_sessions(
+                active_session_ids=active_ids, now=reference)
+            # Reconcile preserves other processes' actively owned in-progress
+            # sessions; include those cross-process owners in the active set so
+            # expired active sessions are never deleted.
+            for (running_id,) in self.db.execute(
+                    "SELECT session_id FROM ems_sessions WHERE status='in_progress'"):
+                if session_lock_is_held(self.path, running_id):
+                    active_ids.add(str(running_id))
+            active_ids = sorted(active_ids)
+            self.last_active_frames_pruned = self._prune_active_session_frames(
+                active_ids, cutoff,
+                max(1000, max(1, int(batch_size)) * 10))
+            activity = ("""COALESCE(
+                s.ended_at,
+                (SELECT MAX(f.reference_time) FROM ems_frames f
+                 WHERE f.session_id=s.session_id),
+                s.started_at) < ?""")
+            if active_ids:
+                placeholders = ",".join("?" for _ in active_ids)
+                active_clause = f"s.session_id IN ({placeholders})"
+                active_params = tuple(active_ids)
+            else:
+                active_clause = "0"
+                active_params = ()
+            pinned_clause = """(
+                EXISTS (SELECT 1 FROM ems_annotations a
+                        WHERE a.session_id=s.session_id)
+                OR EXISTS (
+                    SELECT 1 FROM ems_annotations a
+                    JOIN ems_frames f ON f.device_id=a.device_id
+                    WHERE f.session_id=s.session_id
+                      AND a.start_at <= f.reference_time
+                      AND f.reference_time <= a.end_at)
+            )"""
+            preserved_row = self.db.execute(
+                f"""SELECT count(*) FROM ems_sessions s
+                    WHERE {activity} AND ({active_clause} OR {pinned_clause})""",
+                (cutoff, *active_params)).fetchone()
+            preserved = int(preserved_row[0] or 0) if preserved_row else 0
+            rows = self.db.execute(
+                f"""SELECT s.session_id FROM ems_sessions s
+                    WHERE {activity}
+                      AND NOT ({active_clause})
+                      AND NOT {pinned_clause}
+                    ORDER BY s.started_at, s.session_id LIMIT ?""",
+                (cutoff, *active_params, max(1, int(batch_size)))).fetchall()
+            deleted = 0
+            for (session_id,) in rows:
+                # Recheck ownership immediately before deletion so a session
+                # started concurrently after the active snapshot is never
+                # removed.
+                if (session_lock_is_held(self.path, session_id) or
+                        str(session_id) in self._effective_active_session_ids()):
+                    continue
+                cursor = self.db.execute(
+                    "DELETE FROM ems_sessions WHERE session_id=?",
+                    (session_id,))
+                deleted += max(0, int(cursor.rowcount))
+            self.db.commit()
+            return {"sessions_deleted": deleted, "sessions_preserved": preserved,
+                    "annotations_deleted": 0, "annotations_preserved":
+                        self.db.execute(
+                            "SELECT count(*) FROM ems_annotations"
+                        ).fetchone()[0]}

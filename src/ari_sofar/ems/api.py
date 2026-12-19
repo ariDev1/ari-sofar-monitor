@@ -1,4 +1,4 @@
-"""Read-only HTTP API for the EMS research workspace (GET only)."""
+"""EMS research API: read-only history/status plus software-only recording lifecycle."""
 from __future__ import annotations
 
 import asyncio
@@ -10,6 +10,7 @@ from aiohttp import web
 from ..web.keys import RUNTIME
 from .config import EMS_STRATEGY_IDS
 from .models import parse_timestamp
+from .recording import (RECORDING_CONTRACT, ResearchRecordingError)
 from .reporting import (analyze_event_window, compact_history_points,
                         comparison_report, frame_metrics, history_points)
 from .store import EmsResearchStore
@@ -101,6 +102,9 @@ def _status_payload(runtime) -> dict:
             for device_id in active_devices}})
     runner = getattr(runtime, "ems_runner", None)
     runner_status = runner.status_payload() if runner is not None else {}
+    recorder = getattr(runtime, "ems_recording", None)
+    recording_status = (recorder.status_payload()
+                        if recorder is not None else None)
     return {
         "research_only": True, "shadow_only": True,
         "physical_control": False, "physical_write_capability": False,
@@ -119,6 +123,10 @@ def _status_payload(runtime) -> dict:
         "runner_running": runner is not None,
         "runner": runner_status,
         "runner_error": getattr(runtime, "ems_error", None),
+        "recording": recording_status,
+        "startup_recording_mode": (
+            getattr(config, "recording_mode", "automatic")
+            if config is not None else None),
         "note": ("Read-only/hypothetical EMS research. Shadow mode has no "
                  "physical control or Modbus write capability."),
     }
@@ -194,8 +202,7 @@ def _latest_payload(runtime, device, config, *, compact: bool = False,
         }
 
     empty = {"frame_record": None, "frame": None, "metrics": None, "decisions": []}
-    data = (_with_readonly_store(runtime, read_store, empty)
-            if config and config.enabled else empty)
+    data = _with_readonly_store(runtime, read_store, empty)
     return {
         "research_only": True, "shadow_only": True,
         "physical_control": False, "physical_write_capability": False,
@@ -249,8 +256,7 @@ def _history_payload(runtime, device, config, start, end, limit, strategy_id,
     default = {"device_id": device.id, "start": start, "end": end,
                "point_count": 0, "points": [],
                "note": "EMS research database unavailable or no stored frames"}
-    data = (_with_readonly_store(runtime, read_store, default)
-            if config and config.enabled else default)
+    data = _with_readonly_store(runtime, read_store, default)
     return {
         "research_only": True, "shadow_only": True,
         "physical_control": False,
@@ -281,8 +287,7 @@ def _comparison_payload(runtime, device_a, device_b, start, end) -> dict:
         "device_a": device_a, "device_b": device_b, "start": start, "end": end,
         "devices": {}, "metrics": {}, "limitations": ["ems_research_database_unavailable"],
     }
-    data = (_with_readonly_store(runtime, read_store, default)
-            if config and config.enabled else default)
+    data = _with_readonly_store(runtime, read_store, default)
     return {"enabled": bool(config and config.enabled),
             "mode": config.effective_mode if config else "disabled", **data}
 
@@ -360,11 +365,6 @@ async def ems_annotations(request):
     runtime = _runtime(request)
     device = _device(request)
     config = getattr(runtime, "ems_config", None)
-    if not config or not config.enabled:
-        return web.json_response({
-            "research_only": True, "shadow_only": True,
-            "physical_control": False, "enabled": False,
-            "device_id": device.id, "annotations": []})
 
     def read_store(store):
         return store.annotations(device.id, limit=200)
@@ -372,15 +372,13 @@ async def ems_annotations(request):
     items = _with_readonly_store(runtime, read_store, [])
     return web.json_response({
         "research_only": True, "shadow_only": True,
-        "physical_control": False, "enabled": True,
+        "physical_control": False,
+        "enabled": bool(config and config.enabled),
         "device_id": device.id, "annotations": items})
 
 
 async def ems_event_analysis(request):
     runtime = _runtime(request)
-    config = getattr(runtime, "ems_config", None)
-    if not config or not config.enabled:
-        raise web.HTTPNotFound(text="EMS research is disabled")
     try:
         annotation_id = int(request.match_info["annotation_id"])
         pre = float(request.query.get("pre_seconds", 60.0))
@@ -403,8 +401,141 @@ async def ems_event_analysis(request):
     return web.json_response(result)
 
 
+async def _recording_json_object(request):
+    if not request.can_read_body:
+        return {}
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise web.HTTPBadRequest(text="Invalid JSON request body") from exc
+    if body is None:
+        return {}
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="JSON object required")
+    return body
+
+
+def _recording_manager(request):
+    runtime = _runtime(request)
+    manager = getattr(runtime, "ems_recording", None)
+    if manager is None:
+        raise web.HTTPServiceUnavailable(
+            text="EMS research recording lifecycle unavailable")
+    return manager
+
+
+def _recording_error_status(category: str) -> int:
+    if category in (
+            "recording_already_active", "recording_unavailable",
+            "unknown_device", "device_not_enabled", "device_not_configured",
+            "no_configured_devices"):
+        return 409
+    if category in (
+            "invalid_devices", "invalid_strategies", "invalid_duration",
+            "unknown_strategy", "strategy_not_configured"):
+        return 400
+    return 500
+
+
+async def ems_recording_status(request):
+    manager = _recording_manager(request)
+    return web.json_response(await asyncio.to_thread(manager.status_payload))
+
+
+async def ems_recording_sessions(request):
+    runtime = _runtime(request)
+    try:
+        limit = max(1, min(int(request.query.get("limit", 25)), 50))
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="Invalid limit") from exc
+
+    def read_store(store):
+        return store.sessions(limit)
+
+    sessions = _with_readonly_store(runtime, read_store, [])
+    return web.json_response({
+        "research_only": True, "shadow_only": True,
+        "physical_control": False,
+        "database_available": _store_available(runtime) is not None,
+        "limit": limit,
+        "sessions": sessions,
+    })
+
+
+async def ems_recording_start(request):
+    manager = _recording_manager(request)
+    body = await _recording_json_object(request)
+    allowed = {"devices", "strategies", "duration_s", "duration_seconds"}
+    unknown = sorted(set(body) - allowed)
+    if unknown:
+        return web.json_response({
+            "contract": RECORDING_CONTRACT,
+            "request_status": "failure",
+            "error_category": "invalid_request",
+            "error_message": "Unknown field(s): " + ", ".join(unknown),
+        }, status=400)
+    if "duration_s" in body and "duration_seconds" in body:
+        return web.json_response({
+            "contract": RECORDING_CONTRACT,
+            "request_status": "failure",
+            "error_category": "invalid_request",
+            "error_message": "Specify only one of duration_s or duration_seconds",
+        }, status=400)
+    duration = body.get("duration_s", body.get("duration_seconds"))
+    try:
+        result = await asyncio.to_thread(
+            manager.start_recording,
+            devices=body.get("devices"),
+            strategies=body.get("strategies"),
+            duration_s=duration,
+            trigger="operator_start")
+    except ResearchRecordingError as exc:
+        return web.json_response({
+            "contract": RECORDING_CONTRACT,
+            "request_status": "failure",
+            "error_category": exc.category,
+            "error_message": exc.message,
+        }, status=_recording_error_status(exc.category))
+    return web.json_response({
+        "contract": RECORDING_CONTRACT,
+        "request_status": "success",
+        **result,
+    })
+
+
+async def ems_recording_stop(request):
+    manager = _recording_manager(request)
+    body = await _recording_json_object(request)
+    if body:
+        return web.json_response({
+            "contract": RECORDING_CONTRACT,
+            "request_status": "failure",
+            "error_category": "invalid_request",
+            "error_message": "Stop recording accepts an empty JSON object only",
+        }, status=400)
+    try:
+        result = await asyncio.to_thread(
+            manager.stop_recording, reason="manual_stop", status="completed")
+    except ResearchRecordingError as exc:
+        return web.json_response({
+            "contract": RECORDING_CONTRACT,
+            "request_status": "failure",
+            "error_category": exc.category,
+            "error_message": exc.message,
+        }, status=_recording_error_status(exc.category))
+    return web.json_response({
+        "contract": RECORDING_CONTRACT,
+        "request_status": "success",
+        **result,
+    })
+
+
 def register_ems_routes(app):
     app.router.add_get("/api/v1/ems/status", ems_status)
+    app.router.add_get("/api/v1/ems/recording", ems_recording_status)
+    app.router.add_get("/api/v1/ems/recording/sessions", ems_recording_sessions)
+    app.router.add_post("/api/v1/ems/recording/start", ems_recording_start)
+    app.router.add_post("/api/v1/ems/recording/stop", ems_recording_stop)
     app.router.add_get("/api/v1/ems/devices/{device_id}/latest", ems_latest)
     app.router.add_get("/api/v1/ems/devices/{device_id}/history", ems_history)
     app.router.add_get("/api/v1/ems/devices/{device_id}/annotations", ems_annotations)
