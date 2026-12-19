@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-from aiohttp import web, WSMsgType
+from aiohttp import web, WSCloseCode, WSMsgType
 
 from ari_sofar import __version__
 from ari_sofar.acquisition import run_worker
@@ -106,6 +106,11 @@ class MonitorRuntime:
         self.ownership = None
         self.subscribers = set()
         self.system_log_subscribers = set()
+        self._websockets = set()
+        self._websocket_tasks = set()
+        self._shutdown_started = False
+        self._closed = False
+        self._async_stop = None
         self.system_log_stream_dropped = 0
         self._system_log_pending_messages = deque(maxlen=512)
         self._system_log_state_lock = threading.RLock()
@@ -153,8 +158,80 @@ class MonitorRuntime:
         from ari_sofar.control.interactive import InteractiveControlManager
         self.interactive_control = InteractiveControlManager(self)
 
+    def begin_shutdown(self):
+        """Stop new acquisition/EMS/retention work at the first shutdown stage."""
+        if self._shutdown_started:
+            return
+        self._shutdown_started = True
+        self.stop.set()
+        if self._async_stop is not None:
+            try:
+                self._async_stop.set()
+            except Exception:
+                pass
+        for control in self.controls.values():
+            try:
+                control.request_pause()
+            except Exception:
+                pass
+        retention = getattr(self, "retention", None)
+        request_stop = getattr(retention, "request_stop", None)
+        if callable(request_stop):
+            try:
+                request_stop()
+            except Exception:
+                pass
+        # Discard pending live notifications so WebSocket close frames are
+        # not queued behind stale display updates during shutdown.
+        for queue in (*tuple(self.subscribers),
+                      *tuple(self.system_log_subscribers)):
+            try:
+                while True:
+                    queue.get_nowait()
+            except Exception:
+                pass
+
+    def track_websocket(self, ws):
+        self._websockets.add(ws)
+        task = asyncio.current_task()
+        if task is not None:
+            self._websocket_tasks.add(task)
+
+    def untrack_websocket(self, ws):
+        self._websockets.discard(ws)
+        task = asyncio.current_task()
+        if task is not None:
+            self._websocket_tasks.discard(task)
+
+    async def close_websockets(self, *, timeout: float = 0.75):
+        """Explicitly close browser WebSockets before aiohttp waits on handlers."""
+        sockets = list(self._websockets)
+        if sockets:
+            async def close_one(ws):
+                try:
+                    await asyncio.wait_for(
+                        ws.close(code=WSCloseCode.GOING_AWAY,
+                                 message=b"Service shutting down"),
+                        timeout=timeout)
+                except (Exception, asyncio.CancelledError):
+                    pass
+            await asyncio.gather(*(close_one(ws) for ws in sockets),
+                                 return_exceptions=True)
+        tasks = [task for task in list(self._websocket_tasks)
+                 if not task.done()]
+        if tasks:
+            done, pending = await asyncio.wait(tasks, timeout=timeout)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        self._websockets.clear()
+        self._websocket_tasks.clear()
+
     def _system_log_message(self, message):
         """Thread-safe bridge from recorder/pollers/logging to event-loop clients."""
+        if self._shutdown_started:
+            return
         try:
             loop = self.loop
             if loop is not None and loop.is_running():
@@ -166,6 +243,8 @@ class MonitorRuntime:
             pass
 
     def _broadcast_system_log_message(self, message):
+        if self._shutdown_started:
+            return
         for queue in tuple(self.system_log_subscribers):
             try:
                 if queue.full():
@@ -220,6 +299,8 @@ class MonitorRuntime:
                 break
         if self.loop is not None:
             try:
+                if self._async_stop is None:
+                    self._async_stop = asyncio.Event()
                 self._system_log_monitor_task = self.loop.create_task(
                     self._system_log_monitor_loop())
             except Exception:
@@ -236,8 +317,15 @@ class MonitorRuntime:
                 raise
             except Exception:
                 pass
+            if self.stop.is_set():
+                break
             try:
-                await asyncio.sleep(1.0)
+                if self._async_stop is not None:
+                    await asyncio.wait_for(self._async_stop.wait(), timeout=1.0)
+                else:
+                    await asyncio.sleep(1.0)
+            except asyncio.TimeoutError:
+                pass
             except asyncio.CancelledError:
                 return
 
@@ -503,6 +591,8 @@ class MonitorRuntime:
     def publish(self, device_id, cycle_id, **errors):
         if errors:
             self.last_errors[device_id] = {key: str(value) for key, value in errors.items()}
+        if self._shutdown_started:
+            return
         event = {"type": "cycle" if cycle_id else "worker_error", "device_id": device_id,
                  "cycle_id": cycle_id, "errors": {k: str(v) for k, v in errors.items()}}
         for queue in tuple(self.subscribers):
@@ -648,6 +738,7 @@ class MonitorRuntime:
 
     async def start(self):
         self.loop = asyncio.get_running_loop()
+        self._async_stop = asyncio.Event()
         if self.start_retention:
             self.retention.start()
         devices = [d for d in self.settings.devices if d.id in self.catalogues]
@@ -718,18 +809,31 @@ class MonitorRuntime:
                 except Exception as exc:
                     _LOGGER.error("event=ems_retention_prune_failure error_class=%s",
                                   type(exc).__name__)
+            if self.stop.is_set():
+                break
             try:
-                await asyncio.sleep(5.0)
+                if self._async_stop is not None:
+                    await asyncio.wait_for(self._async_stop.wait(), timeout=5.0)
+                else:
+                    await asyncio.sleep(5.0)
+            except asyncio.TimeoutError:
+                pass
             except asyncio.CancelledError:
                 return
 
     async def close(self):
-        self.stop.set()
+        if self._closed:
+            return
+        self._closed = True
+        self.begin_shutdown()
+        await self.close_websockets()
         if self._system_log_monitor_task is not None:
-            self._system_log_monitor_task.cancel()
             await asyncio.gather(self._system_log_monitor_task,
                                  return_exceptions=True)
             self._system_log_monitor_task = None
+        if self.ems_prune_task is not None:
+            await asyncio.gather(self.ems_prune_task, return_exceptions=True)
+            self.ems_prune_task = None
         self.retention.close()
         if self.workers:
             await asyncio.gather(*self.workers.values(), return_exceptions=True)
@@ -738,10 +842,6 @@ class MonitorRuntime:
             await asyncio.gather(*tuple(self.ems_tasks), return_exceptions=True)
             self.ems_tasks.clear()
         self.executor.shutdown(wait=True)
-        if self.ems_prune_task is not None:
-            self.ems_prune_task.cancel()
-            await asyncio.gather(self.ems_prune_task, return_exceptions=True)
-            self.ems_prune_task = None
         if self.ems_runner is not None:
             try:
                 await asyncio.to_thread(self.ems_runner.close)
@@ -809,14 +909,23 @@ def create_app(settings, catalogues, database, *, start_workers=True,
         return web.FileResponse(path)
 
     async def websocket(request):
+        runtime = request.app[RUNTIME]
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1024)
         await ws.prepare(request)
+        if runtime._shutdown_started:
+            await ws.close(code=WSCloseCode.GOING_AWAY,
+                           message=b"Service shutting down")
+            return ws
+        runtime.track_websocket(ws)
         queue = asyncio.Queue(maxsize=2)
         runtime.subscribers.add(queue)
         async def send():
-            while not ws.closed:
-                event = await queue.get()
-                await ws.send_json(event)
+            try:
+                while not ws.closed:
+                    event = await queue.get()
+                    await ws.send_json(event)
+            except (ConnectionError, RuntimeError, asyncio.CancelledError):
+                pass
         sender = asyncio.create_task(send())
         try:
             async for message in ws:
@@ -824,6 +933,7 @@ def create_app(settings, catalogues, database, *, start_workers=True,
                     break
                 # The socket accepts no acquisition or physical control commands.
         finally:
+            runtime.untrack_websocket(ws)
             runtime.subscribers.discard(queue)
             sender.cancel()
             await asyncio.gather(sender, return_exceptions=True)
@@ -833,6 +943,11 @@ def create_app(settings, catalogues, database, *, start_workers=True,
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16_384)
         await ws.prepare(request)
         runtime = request.app[RUNTIME]
+        if runtime._shutdown_started:
+            await ws.close(code=WSCloseCode.GOING_AWAY,
+                           message=b"Service shutting down")
+            return ws
+        runtime.track_websocket(ws)
         if runtime.loop is None:
             runtime.loop = asyncio.get_running_loop()
             runtime._ensure_system_log_runtime()
@@ -860,6 +975,7 @@ def create_app(settings, catalogues, database, *, start_workers=True,
                     break
                 # Read-only: clients cannot submit commands or logging records.
         finally:
+            runtime.untrack_websocket(ws)
             runtime.system_log_subscribers.discard(queue)
             sender.cancel()
             await asyncio.gather(sender, return_exceptions=True)
@@ -872,6 +988,10 @@ def create_app(settings, catalogues, database, *, start_workers=True,
     register_routes(app)
     register_ems_routes(app)
     register_control_routes(app)
+    async def shutdown_hook(app):
+        runtime.begin_shutdown()
+        await runtime.close_websockets()
+    app.on_shutdown.append(shutdown_hook)
     if start_workers:
         async def context(app):
             runtime.loop = asyncio.get_running_loop()
@@ -1011,7 +1131,7 @@ def main(argv=None):
                                meter_queries=meter_queries,
                                config_path=str(config_path)),
                     host=args.host, port=args.port, print=announce,
-                    handle_signals=True)
+                    handle_signals=True, shutdown_timeout=10.0)
     except ServiceOwnershipError as exc:
         print("ARI SOFAR Monitor: cannot start.", file=sys.stderr)
         print(f"  {exc}", file=sys.stderr)

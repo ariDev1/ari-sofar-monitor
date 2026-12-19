@@ -70,7 +70,17 @@ local lifecycle health/shutdown checks and is never displayed.
   and reconciliation workflow first.
 - Shutdown sends a graceful termination (systemd stop or SIGTERM), waits for
   workers/network connections to stop and verifies all local channel ownership
-  locks are released.
+  locks are released. The application's shutdown hook first marks the runtime
+  stopping, closes the acquisition gate so no new acquisition cycle/block
+  starts, stops retention/background tasks, and explicitly closes active
+  Measurement and System Log WebSockets with a Going-Away close frame before
+  aiohttp waits on request handlers. Cleanup then awaits any bounded in-flight
+  acquisition operation, releases ownership, records application/worker stop
+  events, flushes pending System Log records and closes stores. The aiohttp
+  fallback shutdown timeout is 10 s; systemd `TimeoutStopSec=30` is preserved
+  and the lifecycle wrapper allows a 40 s default stop timeout (systemd
+  timeout plus 10 s margin) so it cannot time out before systemd reports the
+  real stop result.
 - Starting after a failed/crashed physical session with unresolved restoration
   is also refused.
 

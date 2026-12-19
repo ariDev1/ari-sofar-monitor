@@ -374,6 +374,35 @@ def test_stop_restart_and_status_report_without_credentials(tmp_path, monkeypatc
     assert lifecycle.status()["application"]["running"] is True
 
 
+def test_lifecycle_stop_timeout_has_margin_beyond_systemd(tmp_path, monkeypatch):
+    work, _remote, lifecycle, _state_file = _prepare_workstation(tmp_path, monkeypatch)
+    default_env = {key: value for key, value in lifecycle.env.items()
+                   if key != "ARI_SOFAR_STOP_TIMEOUT"}
+    default_lifecycle = Lifecycle(work, state_dir=work / ".ari-sofar-runtime",
+                                  env=default_env)
+    assert default_lifecycle.systemd_stop_timeout == 30.0
+    assert default_lifecycle.stop_timeout >= 40.0
+    unit = default_lifecycle._render_unit(default_lifecycle.service_options())
+    assert "TimeoutStopSec=30" in unit
+
+    captured = []
+    original = lifecycle._systemctl
+
+    def spy(*args, **kwargs):
+        captured.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    lifecycle._systemctl = spy
+    lifecycle.start()
+    stopped = lifecycle.stop()
+    assert stopped["stopped"] and stopped["was_running"]
+    stop_calls = [item for item in captured
+                  if item[0] and item[0][0] == "stop"]
+    assert stop_calls
+    assert stop_calls[-1][1]["timeout"] >= (
+        default_lifecycle.systemd_stop_timeout + 10.0)
+
+
 def test_unresolved_restoration_prevents_stop_restart_and_update(tmp_path, monkeypatch):
     work, remote, lifecycle, state_file = _prepare_workstation(tmp_path, monkeypatch)
     lifecycle.start()

@@ -44,6 +44,8 @@ DEPLOYMENT_CONTRACT = "ari_sofar_deployment_v1"
 ACTIVE_CONTRACT = "ari_sofar_active_deployment_v1"
 RUNTIME_PATHS = ("pyproject.toml", "src/ari_sofar", "registers")
 DEFAULT_EXTRAS = ("solarman", "rtu", "gateway")
+SYSTEMD_STOP_TIMEOUT_S = 30.0
+STOP_TIMEOUT_MARGIN_S = 10.0
 SECRET_KEY_HINTS = ("token", "secret", "password", "credential", "authorization",
                     "cookie", "api_key", "private_key")
 
@@ -214,7 +216,10 @@ class Lifecycle:
             or self.root / ".venv" / "bin" / "python")
         self.sleep = sleep
         self.start_timeout = float(self.env.get("ARI_SOFAR_START_TIMEOUT", "25"))
-        self.stop_timeout = float(self.env.get("ARI_SOFAR_STOP_TIMEOUT", "30"))
+        self.systemd_stop_timeout = SYSTEMD_STOP_TIMEOUT_S
+        self.stop_timeout = float(self.env.get(
+            "ARI_SOFAR_STOP_TIMEOUT",
+            str(self.systemd_stop_timeout + STOP_TIMEOUT_MARGIN_S)))
 
     # ------------------------------------------------------------------ state
     @property
@@ -657,7 +662,7 @@ class Lifecycle:
             f"run --config {self.config_path}",
             "Restart=on-failure",
             "RestartSec=5",
-            "TimeoutStopSec=30",
+            f"TimeoutStopSec={self.systemd_stop_timeout:g}",
             "KillSignal=SIGTERM",
             "",
             "[Install]",
@@ -1339,8 +1344,14 @@ class Lifecycle:
         self._assert_safe_to_stop(options, instance)
         pid = instance.get("pid")
         if instance.get("managed_by") == "systemd":
+            # The subprocess wait must outlive systemd's own TimeoutStopSec
+            # plus a margin so systemd can report its real result instead of
+            # our wrapper timing out first.
+            systemctl_timeout = max(
+                10.0, self.stop_timeout,
+                self.systemd_stop_timeout + STOP_TIMEOUT_MARGIN_S)
             result = self._systemctl("stop", SERVICE_NAME,
-                                     timeout=max(10.0, self.stop_timeout))
+                                     timeout=systemctl_timeout)
             if result.returncode != 0:
                 raise LifecycleError(
                     "systemctl stop failed: "

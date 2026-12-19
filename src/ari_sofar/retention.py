@@ -356,9 +356,12 @@ class RetentionManager:
                                         daemon=True)
         self._thread.start()
 
-    def close(self):
+    def request_stop(self):
         self._stop.set()
         self._wake.set()
+
+    def close(self):
+        self.request_stop()
         if self._thread:
             self._thread.join(timeout=10)
             self._thread = None
