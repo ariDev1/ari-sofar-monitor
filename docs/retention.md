@@ -53,9 +53,12 @@ The persistent System Log uses bounded operational storage in the dedicated
   exports are created automatically.
 - Read-only storage accounting is available at `GET /api/v1/storage/overview`
   (alias `/api/v1/system-log/storage`) and in the System Log **Storage
-  overview** panel: measurement DB, System Log DB, control audit DB, WAL/SHM,
-  filesystem capacity, estimated growth/hour, estimated steady-state storage
-  and configured retention periods. See [system-log](system-log.md).
+  overview** panel: measurement DB, EMS research DB, System Log DB, control
+  audit DB, allocated main files, reusable SQLite freelist space, estimated
+  occupied bytes (no dbstat), WAL/SHM, combined filesystem footprint,
+  filesystem capacity, bounded in-memory physical growth observations,
+  logical-generation status, configured retention periods and automatic
+  pruning flags. See [system-log](system-log.md).
 
 ## Rolling semantics
 

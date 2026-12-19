@@ -1219,23 +1219,35 @@ def test_system_log_storage_overview_inherits_config_and_is_read_only(tmp_path):
                 assert [entry["main_bytes"], entry["wal_bytes"],
                         entry["shm_bytes"]] == sizes
                 assert entry["total_bytes"] == total
+            database_keys = (
+                "measurement_database", "ems_research_database",
+                "system_log_database", "control_audit_database")
+            assert payload["ems_research_database"]["exists"] is False
+            assert payload["ems_research_database"]["role"] == "ems_research"
+            assert payload["ems_research_database"]["automatic_pruning"] is False
+            for key in database_keys:
+                entry = payload[key]
+                assert entry["allocated_main_bytes"] == entry["main_bytes"]
+                assert entry["filesystem_footprint_bytes"] == entry["total_bytes"]
+                assert "estimated_occupied_bytes" in entry
+                assert "automatic_pruning" in entry
+                assert "retention" in entry
             assert payload["wal_shm"]["wal_bytes"] == sum(
-                payload[key]["wal_bytes"] for key in (
-                    "measurement_database", "system_log_database",
-                    "control_audit_database"))
+                payload[key]["wal_bytes"] for key in database_keys)
             assert payload["wal_shm"]["shm_bytes"] == sum(
-                payload[key]["shm_bytes"] for key in (
-                    "measurement_database", "system_log_database",
-                    "control_audit_database"))
+                payload[key]["shm_bytes"] for key in database_keys)
             assert payload["totals"]["total_bytes"] == sum(
-                payload[key]["total_bytes"] for key in (
-                    "measurement_database", "system_log_database",
-                    "control_audit_database"))
+                payload[key]["total_bytes"] for key in database_keys)
+            assert payload["totals"]["monitored_database_count"] == 4
             assert payload["system_log_database"]["stored_events"] >= 1
             assert payload["system_log_database"]["retention_hours"] == 6
             assert payload["system_log_database"]["max_size_mb"] == 50
-            assert "estimated_growth_per_hour_bytes" in payload
-            assert "estimated_steady_state_bytes" in payload
+            assert payload["physical_growth"]["status"] == "collecting"
+            assert payload["estimated_growth_per_hour_bytes"] is None
+            assert payload["estimated_steady_state_bytes"] is None
+            assert payload["logical_generation"]["status"] == "unavailable"
+            assert payload["safety"]["growth_observations_persisted"] is False
+            assert payload["safety"]["database_files_created"] is False
             assert payload["control_audit_database"]["immutable_not_auto_pruned"] is True
             after_files = {path.name for path in tmp_path.iterdir() if path.is_file()}
             assert after_files == before_files  # no archive/backup/export created

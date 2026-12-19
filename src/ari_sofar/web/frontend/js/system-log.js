@@ -898,41 +898,75 @@ function renderStorageOverview(payload) {
   const body = el("system-log-storage-body");
   if (!body) return;
   const measurement = payload.measurement_database || {};
+  const ems = payload.ems_research_database || {};
   const system = payload.system_log_database || {};
   const audit = payload.control_audit_database || {};
   const wal = payload.wal_shm || {};
   const filesystem = payload.filesystem || {};
   const retention = payload.retention || {};
+  const totals = payload.totals || {};
+  const physicalGrowth = payload.physical_growth || {};
+  const logical = payload.logical_generation || {};
+  const databaseSummary = db =>
+    `${formatBytes(db.total_bytes)} footprint · main ${formatBytes(db.main_bytes)} · ` +
+    `occupied ${formatBytes(db.estimated_occupied_bytes)} · reusable ${formatBytes(db.reusable_bytes)} · ` +
+    `WAL ${formatBytes(db.wal_bytes)} · SHM ${formatBytes(db.shm_bytes)} · ` +
+    `retention ${db.retention?.configured_hours == null ? "not time-limited" : `${db.retention.configured_hours} h`} · ` +
+    `${db.automatic_pruning ? "automatic pruning" : "no automatic pruning"}`;
+  const growthLabel = (() => {
+    if (physicalGrowth.status === "estimated") {
+      return `${formatBytes(physicalGrowth.growth_bytes_per_hour)}/h physical main-file growth ` +
+        `(${Math.round(physicalGrowth.elapsed_seconds ?? 0)} s observation)`;
+    }
+    if (physicalGrowth.status === "collecting") {
+      return `Collecting data (${Math.round(physicalGrowth.elapsed_seconds ?? 0)} s of ` +
+        `${Math.round(physicalGrowth.minimum_elapsed_seconds ?? 0)} s minimum)`;
+    }
+    return "Unavailable";
+  })();
   const dl = document.createElement("dl");
   dl.className = "syslog-storage-list";
-  storageRow(dl, "Measurement DB",
-    `${formatBytes(measurement.total_bytes)} (WAL ${formatBytes(measurement.wal_bytes)}, SHM ${formatBytes(measurement.shm_bytes)})`);
-  storageRow(dl, "System Log DB",
-    `${formatBytes(system.total_bytes)} (WAL ${formatBytes(system.wal_bytes)}, SHM ${formatBytes(system.shm_bytes)})`);
-  storageRow(dl, "Control audit DB",
-    `${formatBytes(audit.total_bytes)} (WAL ${formatBytes(audit.wal_bytes)}, SHM ${formatBytes(audit.shm_bytes)})`);
+  storageRow(dl, "Measurement DB", databaseSummary(measurement));
+  storageRow(dl, "EMS research DB", databaseSummary(ems));
+  storageRow(dl, "Control audit DB", databaseSummary(audit));
+  storageRow(dl, "System Log DB", databaseSummary(system));
+  storageRow(dl, "Monitored DB footprint",
+    `${formatBytes(totals.monitored_database_footprint_bytes ?? totals.total_bytes)} across ` +
+    `${totals.monitored_database_count ?? 4} databases` +
+    (totals.estimated_occupied_bytes == null ? "" :
+      ` (occupied ${formatBytes(totals.estimated_occupied_bytes)}, reuse ${formatBytes(totals.reusable_bytes)})`));
   storageRow(dl, "WAL / SHM total",
     `${formatBytes(wal.wal_bytes)} / ${formatBytes(wal.shm_bytes)}`);
   storageRow(dl, "Filesystem available",
     `${formatBytes(filesystem.available_bytes)} of ${formatBytes(filesystem.total_bytes)} (${filesystem.level || "—"})`);
-  storageRow(dl, "Growth estimate",
-    payload.estimated_growth_per_hour_bytes == null ? "—" :
-      `${formatBytes(payload.estimated_growth_per_hour_bytes)}/h`);
+  storageRow(dl, "Growth estimate", growthLabel);
+  storageRow(dl, "Logical data generation",
+    logical.status === "estimated" && logical.bytes_per_hour != null ?
+      `${formatBytes(logical.bytes_per_hour)}/h` :
+      "Unavailable (not inferred from file allocation)");
   storageRow(dl, "Steady-state estimate",
-    payload.estimated_steady_state_bytes == null ? "—" :
+    payload.estimated_steady_state_bytes == null ? "Unavailable" :
       formatBytes(payload.estimated_steady_state_bytes));
   storageRow(dl, "Retention",
-    `measurement ${retention.measurement_retention_hours ?? "unlimited"} h · System Log ${retention.system_log_retention_hours ?? "unlimited"} h (inherited)`);
+    `measurement ${retention.measurement_retention_hours ?? "unlimited"} h · ` +
+    `EMS ${retention.ems_retention_hours ?? "—"} h · ` +
+    `System Log ${retention.system_log_retention_hours ?? "unlimited"} h (inherited) · ` +
+    `control audit immutable`);
   storageRow(dl, "System Log size budget",
     `${retention.system_log_max_size_mb ?? "—"} MB · ${system.budget_satisfied === false ? "OVER BUDGET" : "within budget"}`);
   storageRow(dl, "System Log events",
     `${system.stored_events ?? 0}`);
   const note = document.createElement("p");
   note.className = "syslog-storage-note";
-  note.textContent = "Read-only overview. No archives, backups or measurement exports are created automatically; immutable control audit history is not deleted.";
+  note.textContent = "Read-only overview. No archives, backups or measurement exports are created automatically; immutable control audit history is not deleted. Physical growth uses bounded in-memory observations; logical data generation is not inferred from file allocation.";
   body.replaceChildren(dl, note);
   const summary = el("system-log-storage-summary");
-  if (summary) summary.textContent = `Storage · ${formatBytes(measurement.total_bytes + system.total_bytes + audit.total_bytes)}`;
+  if (summary) {
+    const footprint = totals.monitored_database_footprint_bytes ??
+      (measurement.total_bytes || 0) + (ems.total_bytes || 0) +
+      (system.total_bytes || 0) + (audit.total_bytes || 0);
+    summary.textContent = `Storage · ${formatBytes(footprint)}`;
+  }
 }
 async function loadStorageOverview() {
   if (!state.open || document.visibilityState === "hidden") return;

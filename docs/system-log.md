@@ -161,13 +161,26 @@ or calling these routes performs no device request.
   combined SQLite+WAL+SHM usage, queue/writer/stream health, stored event count
   and oldest/newest range. No POST route exists; POST returns 405.
 * `GET /api/v1/storage/overview` (alias `/api/v1/system-log/storage`) returns
-  the read-only `storage_overview_v1` report: measurement DB, System Log DB and
-  immutable control-audit DB sizes; per-store and combined WAL/SHM bytes;
-  filesystem available/used/total capacity; estimated growth per hour and
-  estimated steady-state consumption (measurement + System Log; immutable audit
-  excluded as unpruned); configured measurement/System Log retention periods
-  and size budget; and explicit safety flags. It never creates archives,
-  backups, exports or databases and never deletes evidence.
+  the read-only `storage_overview_v1` report for four monitored databases:
+  measurement, EMS research (`ari-sofar-ems.sqlite`), immutable control-audit
+  and System Log. For each database it reports allocated main-file bytes,
+  SQLite page/freelist reusable bytes and estimated occupied bytes derived
+  from inexpensive page-count/page-size/freelist PRAGMAs (never dbstat),
+  WAL/SHM bytes, combined filesystem footprint, configured retention policy
+  and whether automatic pruning applies. It reports filesystem
+  available/used/total capacity and the total monitored database footprint.
+  Growth is separated into bounded in-memory observations of physical
+  allocated-main-file growth (requiring sufficient elapsed observation time)
+  and explicit logical-generation status (unavailable/not inferred from
+  allocation); no persistent growth-tracking database or file is created.
+  Insufficient observation history is reported as `collecting` or
+  `unavailable` rather than extrapolated. When a database has a SQLite WAL
+  header but no `-shm` sidecar, safe no-side-effect read-only SQLite opening is
+  unavailable: file sizes are reported normally while occupancy is marked
+  `unavailable` without creating sidecars or using immutable mode. The response
+  preserves the existing compact fields, optional 50 MB System Log budget and
+  safety flags. It never creates archives, backups, exports or databases and
+  never deletes evidence.
 * The System Log toolbar includes a **Storage overview** expandable read-only
   panel showing the same fields and refreshing while open. No POST route exists;
   POST returns 405.
@@ -263,14 +276,18 @@ or calling these routes performs no device request.
 * Observed changes are detection-time observations from polling, not exact
   physical transition instants; missed/failed observations never imply
   clearance or recovery.
-* Growth/hour and steady-state figures in the storage overview are lightweight
-  estimates from current file bytes and retained event/session spans, not
-  forecasts; the immutable control audit is reported but excluded from the
-  steady-state total because it is not auto-pruned. A size-budget enforcement
-  may transiently report `over_budget` while a concurrent SQLite reader
-  prevents WAL truncation; size pruning pauses instead of over-deleting recent
-  events, and subsequent checks retry/recover without ever deleting immutable
-  audit or measurement evidence.
+* Storage-overview physical growth is estimated only from bounded in-memory
+  observations of allocated main-file bytes over sufficient elapsed time; it
+  is not derived from total allocation divided by retention hours and is not
+  a logical data-generation measurement. Logical generation remains explicitly
+  unavailable unless separately tracked. Steady-state bytes are not inferred
+  from allocation; per-database occupied/reusable bytes, WAL/SHM and
+  configured retention policies are reported instead. The immutable control
+  audit is reported as not automatically pruned. A size-budget enforcement may
+  transiently report `over_budget` while a concurrent SQLite reader prevents
+  WAL truncation; size pruning pauses instead of over-deleting recent events,
+  and subsequent checks retry/recover without ever deleting immutable audit or
+  measurement evidence.
 * The System Log is a display/diagnostic aid and never replaces the
   hash-chained audit chains, raw measurement evidence, Activity Log or existing
   exports.

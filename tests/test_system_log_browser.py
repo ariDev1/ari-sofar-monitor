@@ -395,12 +395,15 @@ def test_system_log_dock_live_filters_details_copy_exports_and_controls(tmp_path
                 page.wait_for_function(
                     """() => {
                       const text = document.getElementById('system-log-storage-body')?.textContent || '';
-                      return ['Measurement DB', 'System Log DB', 'Control audit DB',
-                        'WAL / SHM total', 'Filesystem available', 'Growth estimate',
-                        'Steady-state estimate', 'Retention', 'System Log size budget']
+                      return ['Measurement DB', 'EMS research DB', 'System Log DB',
+                        'Control audit DB', 'Monitored DB footprint', 'WAL / SHM total',
+                        'Filesystem available', 'Growth estimate',
+                        'Logical data generation', 'Steady-state estimate',
+                        'Retention', 'System Log size budget']
                         .every(label => text.includes(label));
                     }""", timeout=10000)
                 storage_text = page.locator("#system-log-storage-body").inner_text()
+                assert "footprint · main" in storage_text
                 assert "50 MB · within budget" in storage_text
                 assert "Read-only overview" in storage_text
                 assert "No archives, backups or measurement exports" in storage_text
