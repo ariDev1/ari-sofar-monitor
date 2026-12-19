@@ -1,6 +1,29 @@
 import pytest
 
-from ari_sofar.chint.comparison import compare
+from ari_sofar.chint.comparison import _pair, compare
+
+
+def test_comparison_pairing_is_one_to_one_and_nearest_first():
+    meter_rows = [
+        {"observed_at": "2026-01-01T00:00:00+00:00", "value": "A"},
+        {"observed_at": "2026-01-01T00:00:00.10+00:00", "value": "B"},
+    ]
+    inverter_rows = [
+        {"observed_at": "2025-12-31T23:59:59.94+00:00", "value": "X"},
+        {"observed_at": "2026-01-01T00:00:00.09+00:00", "value": "Y"},
+    ]
+    pairs, unused = _pair(meter_rows, inverter_rows, 0.5)
+    assert len(pairs) == 2
+    assert len({id(pair[1]) for pair in pairs}) == 2
+    assert [(meter["value"], inverter["value"]) for meter, inverter, _ in pairs] == [
+        ("A", "X"), ("B", "Y")]
+    assert unused == 0
+
+    # Without a second counterpart, only the globally nearest candidate is
+    # paired; the other meter observation remains explicitly unmatched.
+    only_one, unused = _pair(meter_rows, inverter_rows[:1], 0.5)
+    assert len(only_one) == 1 and only_one[0][0]["value"] == "A"
+    assert unused == 0
 
 
 def test_comparison_pairs_independent_sources_without_simultaneity(chint_demo):

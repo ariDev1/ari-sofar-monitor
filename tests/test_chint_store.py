@@ -92,6 +92,47 @@ def test_source_identity_change_is_refused(chint_demo, tmp_path):
     store.close()
 
 
+def test_history_pagination_never_skips_or_repeats_observations(chint_demo):
+    queries = MeterReadQueries(chint_demo.meter_db)
+    start, end = "2026-12-13T05:59:00+00:00", "2026-12-13T06:01:00+00:00"
+    complete = queries.history(
+        chint_demo.home.meter_id, "grid_active_power_total", start, end, 1000)
+    expected = [sample["observation_id"] for sample in complete["samples"]]
+    assert len(expected) >= 5
+
+    backward = []
+    cursor = None
+    while True:
+        page = queries.history(
+            chint_demo.home.meter_id, "grid_active_power_total", start, end,
+            2, cursor=cursor)
+        ids = [sample["observation_id"] for sample in page["samples"]]
+        assert ids == sorted(ids)
+        backward.extend(ids)
+        if page["complete"]:
+            assert page["next_cursor"] is None
+            break
+        assert page["next_cursor"] is not None
+        cursor = page["next_cursor"]
+    assert sorted(backward) == expected
+    assert len(backward) == len(set(backward))
+
+    forward = []
+    cursor = 0
+    while True:
+        page = queries.history(
+            chint_demo.home.meter_id, "grid_active_power_total", start, end,
+            2, cursor=cursor, after=True)
+        forward.extend(sample["observation_id"] for sample in page["samples"])
+        if page["complete"]:
+            assert page["next_cursor"] is None
+            break
+        assert page["next_cursor"] is not None
+        cursor = page["next_cursor"]
+    assert forward == expected
+    assert len(forward) == len(set(forward))
+
+
 def test_synthetic_and_passive_sessions_keep_distinct_labels(chint_demo, tmp_path):
     store = MeterStore(tmp_path / "labels.sqlite")
     records = [

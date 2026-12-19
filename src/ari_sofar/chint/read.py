@@ -24,6 +24,7 @@ class MeterReadQueries:
             return
         db = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=10)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
         try:
             yield db
         finally:
@@ -148,8 +149,12 @@ class MeterReadQueries:
         samples = [self._observation(row) for row in rows[:limit]]
         if not after:
             samples.reverse()
+        # The next page continues strictly after/before the last returned row,
+        # never skipping the first observation of the following page.
+        next_cursor = (rows[limit - 1]["observation_id"]
+                       if len(rows) > limit else None)
         return {"samples": samples,
-                "next_cursor": rows[limit]["observation_id"] if len(rows) > limit else None,
+                "next_cursor": next_cursor,
                 "complete": len(rows) <= limit,
                 "synthetic": any(s["source_label"] == "synthetic_fixture"
                                  for s in samples),

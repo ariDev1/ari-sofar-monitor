@@ -159,11 +159,15 @@ details drawer is unchanged. A new CHINT meter drawer shows:
 * reported PF separately from backend-calculated RMS S/PF/N;
 * communication diagnostics, CRC/partial/exception/timeout/duplicate counts and
   definition coverage;
-* exact historical channel points in a discrete-sample chart;
+* exact historical channel points in a discrete-sample chart; history
+  pagination uses an exact last-returned cursor (backward or forward `after=1`)
+  and never skips or repeats observations;
 * original frames and request/response associations;
 * an explicit offline comparison with inverter-reported values, including
-  alignment offsets, missing coverage, sign disagreements and unqualified
-  energy integration.
+  one-to-one deterministic nearest-time pairing within tolerance, alignment
+  offsets, missing coverage, sign disagreements and unqualified energy
+  integration. Meter source identity/catalogue/transport/measurement-point
+  changes are refused rather than relabelled.
 
 No UI redesign or replacement of the accepted inverter workspace was made.
 

@@ -144,11 +144,13 @@ class MeterStore:
 
     def ensure_source(self, meter: MeterSource, catalogue: MeterCatalogue):
         row = self.db.execute(
-            "SELECT installation_id,model,catalogue_id,catalogue_version FROM meter_sources "
+            "SELECT installation_id,model,catalogue_id,catalogue_version,transport,"
+            "measurement_point FROM meter_sources "
             "WHERE meter_id=?", (meter.meter_id,)).fetchone()
         if row is not None:
-            if (row[0], row[1], row[2], row[3]) != (
-                    meter.installation_id, meter.model, catalogue.id, catalogue.version):
+            if (row[0], row[1], row[2], row[3], row[4], row[5]) != (
+                    meter.installation_id, meter.model, catalogue.id,
+                    catalogue.version, meter.transport, meter.measurement_point):
                 raise ValueError("Meter identity or catalogue changed; refusing to relabel evidence")
             return
         self.db.execute("""INSERT INTO meter_sources(

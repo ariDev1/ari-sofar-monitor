@@ -155,21 +155,38 @@ def _meter_samples(queries, meter_id, register_id, start, end, limit=20000):
 
 
 def _pair(meter_rows, inverter_rows, tolerance_s):
+    """Deterministic one-to-one nearest-time pairing within tolerance.
+
+    Each stored meter observation and each stored inverter observation may be
+    used at most once per comparison. Candidate pairs are considered by
+    ascending absolute time offset (then input order), preserving missing and
+    unmatched observations without inventing counterparts.
+    """
     times = [_parse(row["observed_at"]) for row in inverter_rows]
-    pairs, used = [], set()
-    for meter in meter_rows:
+    candidates = []
+    for meter_index, meter in enumerate(meter_rows):
         at = _parse(meter["observed_at"])
         index = bisect_left(times, at)
-        candidates = [i for i in (index - 1, index) if 0 <= i < len(times)]
-        if not candidates:
+        for inverter_index in (index - 1, index):
+            if not 0 <= inverter_index < len(times):
+                continue
+            offset = abs((times[inverter_index] - at).total_seconds())
+            if offset <= tolerance_s:
+                candidates.append((offset, meter_index, inverter_index))
+    candidates.sort()
+    chosen: dict[int, tuple[int, float]] = {}
+    used: set[int] = set()
+    for offset, meter_index, inverter_index in candidates:
+        if meter_index in chosen or inverter_index in used:
             continue
-        best = min(candidates, key=lambda i: abs((times[i] - at).total_seconds()))
-        offset = abs((times[best] - at).total_seconds())
-        if offset > tolerance_s:
-            continue
-        used.add(best)
-        pairs.append((meter, inverter_rows[best], offset))
-    return pairs, len(set(range(len(inverter_rows))) - used)
+        chosen[meter_index] = (inverter_index, offset)
+        used.add(inverter_index)
+    pairs = [
+        (meter_rows[meter_index], inverter_rows[inverter_index], offset)
+        for meter_index in sorted(chosen)
+        for inverter_index, offset in (chosen[meter_index],)
+    ]
+    return pairs, len(inverter_rows) - len(used)
 
 
 def compare(store_path, inverter_database, meter_id: str, installation_id: str,

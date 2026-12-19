@@ -1048,8 +1048,10 @@ async def meter_history(request):
     limit = _bounded_int(request.query.get("limit", 600), "limit", 2000, 1)
     cursor = (request.query.get("cursor")
               and _bounded_int(request.query.get("cursor"), "cursor", 2**63 - 1, 1))
+    after = request.query.get("after", "").lower() in ("1", "true", "yes")
     return web.json_response(await _meter_query(
-        request, "history", meter.meter_id, channel, start, end, limit, cursor))
+        request, "history", meter.meter_id, channel, start, end, limit,
+        cursor, after))
 
 
 async def meter_sessions(request):
