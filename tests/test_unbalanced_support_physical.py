@@ -2248,9 +2248,11 @@ def test_viewer_explicit_charging_windows_and_observation_hold_are_read_only(tmp
             assert [item["bup_w"] for item in windows["windows"]] == [
                 100, 200, 300, 400]
             parameters = {item["key"]: item for item in state["parameters"]}
-            assert parameters["gdes_w"]["proposal_bounds"] == {"min": -200, "max": 400}
+            assert parameters["gdes_w"]["proposal_bounds"] == {"min": -500, "max": 400}
             assert parameters["blo_w"]["proposal_bounds"] == {"min": -200, "max": 400}
             assert parameters["bup_w"]["proposal_bounds"] == {"min": 0, "max": 400}
+            assert state["manual_research"]["schedule_control"]["bounds"] == {
+                "gdes_w": [-500, 400], "blo_w": [-200, 400], "bup_w": [0, 400]}
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/session",
                 json={"operator": "test-op", "experiment_id": "windows"})
@@ -2292,6 +2294,22 @@ def test_viewer_explicit_charging_windows_and_observation_hold_are_read_only(tmp
         finally:
             await client.close()
     asyncio.run(run())
+
+
+def test_reviewed_schedule_bounds_clip_gdes_to_configured_ems_limits():
+    from ari_sofar.control.interactive import _schedule_bounds
+    limits = {
+        "max_charge_w": 500, "max_discharge_w": 500,
+        "max_grid_import_w": 500, "max_grid_export_w": 500,
+    }
+    assert _schedule_bounds(limits) == {
+        "gdes_w": (-500, 400), "blo_w": (-200, 400), "bup_w": (0, 400)}
+    assert _schedule_bounds({**limits, "max_grid_export_w": 250})[
+        "gdes_w"] == (-250, 400)
+    assert _schedule_bounds({**limits, "max_grid_export_w": 1000})[
+        "gdes_w"] == (-500, 400)
+    assert _schedule_bounds({**limits, "max_grid_import_w": 300})[
+        "gdes_w"] == (-500, 300)
 
 
 def test_control_state_is_not_blocked_by_command_refresh_wait(tmp_path):
@@ -2355,9 +2373,12 @@ def test_control_state_is_not_blocked_by_command_refresh_wait(tmp_path):
 
 
 def test_gateway_command_config_supports_expanded_gdes_blo_bup_bounds(tmp_path):
+    from ari_sofar.command.unbalanced_support import (
+        PhysicalCommandError, parse_physical_command_scope)
+
     rule = {
         "register_address": 0x1187, "width": 6, "function_code": 16,
-        "gdes_min_w": -200, "gdes_max_w": 400,
+        "gdes_min_w": -500, "gdes_max_w": 400,
         "blo_min_w": -200, "blo_max_w": 400,
         "bup_min_w": 0, "bup_max_w": 400,
         "require_blo_le_bup": True,
@@ -2367,21 +2388,23 @@ def test_gateway_command_config_supports_expanded_gdes_blo_bup_bounds(tmp_path):
     schedule_rule = config.command.rule_for(0x1187, 6)
     assert schedule_rule is not None
     assert schedule_rule.schedule_bounds_dict == {
-        "gdes_w": (-200, 400), "blo_w": (-200, 400), "bup_w": (0, 400)}
+        "gdes_w": (-500, 400), "blo_w": (-200, 400), "bup_w": (0, 400)}
     assert schedule_rule.validate_words(
         encode_passive_setpoints(400, 400, 400)) is True
     assert schedule_rule.validate_words(
-        encode_passive_setpoints(-200, -200, 0)) is True
+        encode_passive_setpoints(-500, -200, 0)) is True
     assert schedule_rule.validate_words(
         encode_passive_setpoints(150, 100, 250)) is True
     assert schedule_rule.validate_words(
         encode_passive_setpoints(401, 0, 0)) is False
     assert schedule_rule.validate_words(
-        encode_passive_setpoints(-201, 0, 0)) is False
+        encode_passive_setpoints(-501, 0, 0)) is False
     assert schedule_rule.validate_words(
         encode_passive_setpoints(0, 401, 400)) is False
     assert schedule_rule.validate_words(
         encode_passive_setpoints(0, -201, 0)) is False
+    assert schedule_rule.validate_words(
+        encode_passive_setpoints(0, -500, 0)) is False
     assert schedule_rule.validate_words(
         encode_passive_setpoints(0, 0, 401)) is False
     assert schedule_rule.validate_words(
@@ -2389,7 +2412,19 @@ def test_gateway_command_config_supports_expanded_gdes_blo_bup_bounds(tmp_path):
     public = schedule_rule.to_public_dict()
     assert (public["gdes_min_w"], public["gdes_max_w"],
             public["blo_min_w"], public["blo_max_w"],
-            public["bup_min_w"], public["bup_max_w"]) == (-200, 400, -200, 400, 0, 400)
+            public["bup_min_w"], public["bup_max_w"]) == (-500, 400, -200, 400, 0, 400)
+    scope_raw = {"kind": "passive_schedule", **rule}
+    scope = parse_physical_command_scope(scope_raw)
+    assert scope.bounds_dict == {
+        "gdes_w": (-500, 400), "blo_w": (-200, 400), "bup_w": (0, 400)}
+    with pytest.raises(PhysicalCommandError):
+        parse_physical_command_scope({**scope_raw, "gdes_min_w": -501})
+    bad_dir = tmp_path / uuid.uuid4().hex
+    bad_dir.mkdir()
+    bad_path, _, _, _ = _gateway_config_files(
+        bad_dir, rules=[{**rule, "gdes_min_w": -501}])
+    with pytest.raises(GatewayConfigurationError):
+        load_gateway_config(bad_path)
 
 
 def test_gateway_command_config_supports_expanded_bup_400_bounds(tmp_path):
@@ -2649,7 +2684,7 @@ def test_expanded_gdes_blo_bup_scope_apply_restore_simulated(tmp_path):
             bounds = {scope["kind"]: scope.get("bounds")
                       for scope in state["manual_research"]["authorization_setup"]["scopes"]}
             assert bounds["passive_schedule"] == {
-                "gdes_w": [-200, 400], "blo_w": [-200, 400], "bup_w": [0, 400]}
+                "gdes_w": [-500, 400], "blo_w": [-200, 400], "bup_w": [0, 400]}
             created = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/authorization",
                 json={"operator": "owner-on-site",
@@ -2668,7 +2703,7 @@ def test_expanded_gdes_blo_bup_scope_apply_restore_simulated(tmp_path):
                 schedule_scope["gdes_min_w"], schedule_scope["gdes_max_w"],
                 schedule_scope["blo_min_w"], schedule_scope["blo_max_w"],
                 schedule_scope["bup_min_w"], schedule_scope["bup_max_w"],
-                schedule_scope["require_blo_le_bup"]) == (-200, 400, -200, 400, 0, 400, True)
+                schedule_scope["require_blo_le_bup"]) == (-500, 400, -200, 400, 0, 400, True)
             started = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/session",
                 json={"operator": "owner-on-site",
@@ -2688,13 +2723,14 @@ def test_expanded_gdes_blo_bup_scope_apply_restore_simulated(tmp_path):
             # Signed bounds: negative Gdes/Blo proposals are accepted in bounds;
             # out-of-range values and Blo > Bup are rejected.
             for values in (
+                    {"gdes_w": -500, "blo_w": -200, "bup_w": 0},
                     {"gdes_w": -200, "blo_w": -200, "bup_w": 0},
                     {"gdes_w": 400, "blo_w": 400, "bup_w": 400}):
                 proposed = await (await client.post(
                     f"/api/v1/ems/devices/{home.id}/control/propose",
                     json={"values": values})).json()
                 assert proposed["request_status"] == "success", proposed
-            for key, bad in (("gdes_w", 401), ("gdes_w", -201),
+            for key, bad in (("gdes_w", 401), ("gdes_w", -501),
                              ("blo_w", 401), ("blo_w", -201),
                              ("bup_w", 401), ("bup_w", -1)):
                 proposed = await (await client.post(
@@ -2703,7 +2739,7 @@ def test_expanded_gdes_blo_bup_scope_apply_restore_simulated(tmp_path):
                 assert proposed["request_status"] == "failure", (key, bad, proposed)
             proposed = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
-                json={"values": {"gdes_w": 200, "blo_w": -200,
+                json={"values": {"gdes_w": -500, "blo_w": -200,
                                  "bup_w": 200}})).json()
             assert proposed["request_status"] == "success", proposed
             review_started = time.perf_counter()
@@ -2732,7 +2768,8 @@ def test_expanded_gdes_blo_bup_scope_apply_restore_simulated(tmp_path):
                 if item["command_type"] == "prepare_combined_passive_target")
             assert schedule_command["executable"] is True
             assert schedule_command["raw_encoded_words"] == encode_passive_setpoints(
-                200, -200, 200)
+                -500, -200, 200)
+            assert schedule_command["raw_encoded_words"][:2] == [0xFFFF, 0xFE0C]
             _refresh_telemetry_timestamps(production, home.id)
             apply_started = time.perf_counter()
             applied = await (await client.post(
@@ -2742,12 +2779,14 @@ def test_expanded_gdes_blo_bup_scope_apply_restore_simulated(tmp_path):
             assert applied["request_status"] == "success", applied
             assert applied["physical_transmission"] is True
             assert fake_client.writes == [
-                (0x1110, [3]), (0x1187, encode_passive_setpoints(200, -200, 200))]
+                (0x1110, [3]), (0x1187, encode_passive_setpoints(-500, -200, 200))]
+            assert applied["readback"]["decoded"] == {
+                "gdes_w": -500, "blo_w": -200, "bup_w": 200}
             state = await (await client.get(
                 f"/api/v1/ems/devices/{home.id}/control")).json()
             manual = state["manual_research"]
             assert manual["schedule_control"]["current_verified"] == {
-                "gdes_w": 200, "blo_w": -200, "bup_w": 200}
+                "gdes_w": -500, "blo_w": -200, "bup_w": 200}
             assert manual["restoration"]["required"] is True
             assert set(manual["restoration"]["differences"]) == {
                 "energy_storage_mode", "gdes_w", "blo_w", "bup_w"}
@@ -3476,7 +3515,7 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
         allowed_commands=[
             {"kind": "passive_schedule", "register_address": 0x1187,
              "width": 6, "function_code": 16,
-             "gdes_min_w": -200, "gdes_max_w": 400,
+             "gdes_min_w": -500, "gdes_max_w": 400,
              "blo_min_w": -200, "blo_max_w": 400,
              "bup_min_w": 0, "bup_max_w": 400,
              "require_blo_le_bup": True},
@@ -3793,7 +3832,7 @@ def _recovery_service(tmp_path, *, max_commands=6,
         allowed_commands=[
             {"kind": "passive_schedule", "register_address": 0x1187,
              "width": 6, "function_code": 16,
-             "gdes_min_w": -200, "gdes_max_w": 400,
+             "gdes_min_w": -500, "gdes_max_w": 400,
              "blo_min_w": -200, "blo_max_w": 400,
              "bup_min_w": 0, "bup_max_w": 400,
              "require_blo_le_bup": True},
@@ -4159,7 +4198,7 @@ def test_remote_power_block_apply_q_pf_import_restore_synthetic(tmp_path):
              "width": 1, "function_code": 16, "allowed_values": [0, 3]},
             {"kind": "passive_schedule", "register_address": 0x1187,
              "width": 6, "function_code": 16,
-             "gdes_min_w": -200, "gdes_max_w": 400,
+             "gdes_min_w": -500, "gdes_max_w": 400,
              "blo_min_w": -200, "blo_max_w": 400,
              "bup_min_w": 0, "bup_max_w": 400,
              "require_blo_le_bup": True},
@@ -5081,7 +5120,7 @@ def test_extended_ten_word_passive_schedule_apply_restore_synthetic(tmp_path):
     extended_scope = {
         "kind": "passive_schedule_extended", "register_address": 0x1187,
         "width": 10, "function_code": 16,
-        "gdes_min_w": -200, "gdes_max_w": 400,
+        "gdes_min_w": -500, "gdes_max_w": 400,
         "blo_min_w": -200, "blo_max_w": 400,
         "bup_min_w": 0, "bup_max_w": 400,
         "allowed_feed_in_min_w": -500, "allowed_feed_in_max_w": 500,
@@ -5212,7 +5251,7 @@ def test_extended_ten_word_passive_schedule_apply_restore_synthetic(tmp_path):
 def test_gateway_command_config_and_endpoint_exact_extended_ten_word_schedule(tmp_path):
     extended_rule = {
         "register_address": 0x1187, "width": 10, "function_code": 16,
-        "gdes_min_w": -200, "gdes_max_w": 400,
+        "gdes_min_w": -500, "gdes_max_w": 400,
         "blo_min_w": -200, "blo_max_w": 400,
         "bup_min_w": 0, "bup_max_w": 400,
         "allowed_feed_in_min_w": -500, "allowed_feed_in_max_w": 500,
@@ -5651,7 +5690,7 @@ def _gateway_status_rules(device=None, *, feed_in=True, remote_on_off=False,
          "kind": "single_u16", "allowed_values": [0, 3]},
         {"register_address": 0x1187, "width": 6, "function_code": 16,
          "kind": "passive_schedule", "allowed_values": [],
-         "gdes_min_w": -200, "gdes_max_w": 400,
+         "gdes_min_w": -500, "gdes_max_w": 400,
          "blo_min_w": -200, "blo_max_w": 400,
          "bup_min_w": 0, "bup_max_w": 400},
     ]
@@ -5686,7 +5725,7 @@ def test_feed_in_limit_complete_gateway_command_path_simulated_hardware(tmp_path
     existing_rules = [
         {"register_address": 0x1038, "allowed_values": [0, 1]},
         {"register_address": 0x1110, "allowed_values": [0, 3]},
-        {"register_address": 0x1187, "width": 6, "gdes_min_w": -200,
+        {"register_address": 0x1187, "width": 6, "gdes_min_w": -500,
          "gdes_max_w": 400, "blo_min_w": -200, "blo_max_w": 400,
          "bup_min_w": 0, "bup_max_w": 400, "require_blo_le_bup": True},
         {"register_address": 0x1105, "width": 5, "field_bounds": {

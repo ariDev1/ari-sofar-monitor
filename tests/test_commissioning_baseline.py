@@ -26,7 +26,7 @@ def _control_service(tmp_path):
         allowed_commands=[
             {"kind": "passive_schedule", "register_address": 0x1187,
              "width": 6, "function_code": 16,
-             "gdes_min_w": -200, "gdes_max_w": 400,
+             "gdes_min_w": -500, "gdes_max_w": 400,
              "blo_min_w": -200, "blo_max_w": 400,
              "bup_min_w": 0, "bup_max_w": 400,
              "require_blo_le_bup": True},

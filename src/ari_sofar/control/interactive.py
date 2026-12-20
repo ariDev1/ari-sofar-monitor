@@ -271,7 +271,7 @@ REVIEWED_BUP_MAX_CHARGE_W = 400
 # charging experiments. Gdes: + import / - export; Blo: + charge / - discharge;
 # Bup: 0..400 W maximum charging (Blo <= Bup enforced everywhere).
 REVIEWED_SCHEDULE_BOUNDS = {
-    "gdes_w": (-200, 400),
+    "gdes_w": (-500, 400),
     "blo_w": (-200, 400),
     "bup_w": (0, REVIEWED_BUP_MAX_CHARGE_W),
 }
@@ -669,7 +669,7 @@ PARAMETERS = (
         "restriction": ("Restricted: reviewed physical scheduling uses six-word FC16 0x1187/6 "
                         "Gdes (+ grid import / − export), Blo (+ charge / − discharge), Bup "
                         "(0..400 W maximum charge) within explicit authorization bounds "
-                        "(-200..+400 W Gdes/Blo reviewed); ten-word 0x118D-0x1190 extension is "
+                        "(reviewed Gdes -500..+400 W, Blo -200..+400 W); ten-word 0x118D-0x1190 extension is "
                         "not written; Gdes targets grid exchange but does not guarantee actual "
                         "zero import/export."),
     },

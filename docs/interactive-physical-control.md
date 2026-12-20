@@ -607,7 +607,7 @@ functions.
   Gdes/Blo/Bup controls (slider + precise integer input each) showing actual,
   proposed and verified readback for every schedule word. One explicit **Apply
   schedule** sends only the exact six-word FC16 `0x1187/6` block in verified
-  Passive Mode. Reviewed manual bounds are Gdes `-200..+400 W`
+  Passive Mode. Reviewed manual bounds are Gdes `-500..+400 W`
   (`+` grid import / `−` export), Blo `-200..+400 W` (`+` battery charging /
   `−` discharging) and Bup `0..400 W` (positive maximum charging), clipped by
   configured EMS limits with `Blo <= Bup` enforced and updated in both the

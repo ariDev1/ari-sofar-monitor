@@ -736,6 +736,10 @@ def test_inverter_control_target_organization_terminology_and_atomic_schedule(tm
                 assert gdes_row.is_visible()
                 assert gdes_row.get_attribute("data-schedule") == "gdes_w"
                 assert "0x1187/2" in (gdes_row.get_attribute("title") or "")
+                assert page.locator("#control-gdes-number").get_attribute("min") == "-500"
+                assert page.locator("#control-gdes-number").get_attribute("max") == "400"
+                assert page.locator("#control-blo-number").get_attribute("min") == "-200"
+                assert page.locator("#control-blo-number").get_attribute("max") == "400"
                 battery = page.locator("#control-schedule-block")
                 assert battery.is_visible()
                 battery_text = battery.inner_text()
@@ -884,13 +888,13 @@ def test_integrated_control_original_proportions_policy_and_fine_adjustment(tmp_
                 visible_main = page.locator("#control-auth-form").evaluate(
                     "e => e.innerText")
                 assert "0x" not in visible_main
-                assert "Gdes -200..400 W" not in visible_main
+                assert "Gdes -500..400 W" not in visible_main
                 assert page.locator("#control-auth-technical").evaluate("e => e.open") is False
                 page.locator("#control-auth-technical > summary").click()
                 assert page.locator("#control-auth-technical").evaluate("e => e.open") is True
                 scope_note = page.locator("#control-auth-setup-note").inner_text()
                 assert "Authorized scope" in scope_note
-                assert "Gdes -200..400 W" in scope_note
+                assert "Gdes -500..400 W" in scope_note
                 assert "0x1105/5" in scope_note
                 assert "1800 s" not in scope_note and "2700 s" not in scope_note
                 assert "2 h" in scope_note

@@ -590,7 +590,7 @@ function scheduleBoundsFromSetup(setup) {
   const scope = (setup?.scopes || []).find(item => item.kind === "passive_schedule");
   const bounds = scope?.bounds || {};
   return {
-    gdes_w: bounds.gdes_w || [-200, 400],
+    gdes_w: bounds.gdes_w || [-500, 400],
     blo_w: bounds.blo_w || [-200, 400],
     bup_w: bounds.bup_w || [0, 400],
   };
@@ -613,7 +613,7 @@ function scheduleProposalBounds(payload, manual, key) {
   if (Array.isArray(fromControl) && fromControl.length === 2) {
     return [Number(fromControl[0]), Number(fromControl[1])];
   }
-  return {gdes_w: [-200, 400], blo_w: [-200, 400], bup_w: [0, 400]}[key];
+  return {gdes_w: [-500, 400], blo_w: [-200, 400], bup_w: [0, 400]}[key];
 }
 
 function scheduleVerifiedValues(manual, session) {

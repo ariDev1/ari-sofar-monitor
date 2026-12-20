@@ -78,7 +78,7 @@ def _start_fake_gateway(tmp_path: Path):
         ("power_factor_setpoint_raw", (-100, 100)),
     )
     schedule_bounds = (
-        ("gdes_w", (-200, 400)), ("blo_w", (-200, 400)),
+        ("gdes_w", (-500, 400)), ("blo_w", (-200, 400)),
         ("bup_w", (0, 400)))
     command = GatewayCommandConfig(
         token_file=str(command_token), channel="inverter_1", slave_id=1,
