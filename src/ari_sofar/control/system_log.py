@@ -1272,7 +1272,8 @@ def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
         parts = []
         if changes:
             for item in changes[:8]:
-                if isinstance(item, Mapping):
+                if isinstance(item, Mapping) and (
+                        item.get("old") is not None or item.get("new") is not None):
                     parts.append(f"{item.get('field')}: {item.get('old')} → {item.get('new')}")
         if parts:
             message = f"{message} ({'; '.join(parts)})"
@@ -2566,13 +2567,15 @@ class SystemLogService:
             except Exception:
                 pass
 
-    def publish_audit_changes(self, runtime, device_ids: list[str] | None = None) -> list[dict[str, Any]]:
+    def publish_audit_changes(self, runtime, device_ids: list[str] | None = None,
+                              *, start_at: str | None = None,
+                              end_at: str | None = None) -> list[dict[str, Any]]:
         """Broadcast newly persisted control/physical audit events to live clients."""
         configured = [{"id": d.id, "name": getattr(d, "name", d.id)}
                       for d in getattr(runtime.settings, "devices", ())]
         if device_ids is not None:
             configured = _devices_for(runtime, list(device_ids))
-        events = _load_audit_events(runtime, configured, None, None)
+        events = _load_audit_events(runtime, configured, start_at, end_at)
         published = []
         with self._lock:
             for event in events:

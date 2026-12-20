@@ -19,6 +19,7 @@ from ari_sofar.acquisition import run_worker
 from ari_sofar.chint.catalogue import load_meter_catalogue
 from ari_sofar.chint.read import MeterReadQueries
 from ari_sofar.chint.registry import load_meter_registry
+from ari_sofar.control.progress import ProgressStream
 from ari_sofar.devices import (device_has_active_interface, load_settings,
                                 resolve_config_path)
 from ari_sofar.observability import configure_logging, get_logger, redact_text
@@ -105,6 +106,7 @@ class MonitorRuntime:
         self.last_errors = {}
         self.ownership = None
         self.subscribers = set()
+        self.control_progress = ProgressStream()
         self.system_log_subscribers = set()
         self._websockets = set()
         self._websocket_tasks = set()
@@ -113,6 +115,10 @@ class MonitorRuntime:
         self._async_stop = None
         self.system_log_stream_dropped = 0
         self._system_log_pending_messages = deque(maxlen=512)
+        self._audit_projection_condition = threading.Condition()
+        self._audit_projection_pending = {}
+        self._audit_projection_thread = None
+        self._audit_projection_closed = False
         self._system_log_state_lock = threading.RLock()
         self._system_log_comm_state = {}
         self._system_log_stale_reported = {}
@@ -181,6 +187,7 @@ class MonitorRuntime:
             return
         self._shutdown_started = True
         self.stop.set()
+        self._stop_control_audit_projection(wait=False)
         if self._async_stop is not None:
             try:
                 self._async_stop.set()
@@ -207,6 +214,63 @@ class MonitorRuntime:
                     queue.get_nowait()
             except Exception:
                 pass
+
+    def schedule_control_audit_projection(self, device_id, start_at, end_at):
+        """Coalesce live-only audit projections onto one bounded worker."""
+        if self._shutdown_started or not self.system_log_subscribers:
+            return False
+        try:
+            if not start_at or not end_at or start_at > end_at:
+                return False
+            with self._audit_projection_condition:
+                if self._audit_projection_closed:
+                    return False
+                previous = self._audit_projection_pending.get(device_id)
+                if previous is None:
+                    self._audit_projection_pending[device_id] = (start_at, end_at)
+                else:
+                    self._audit_projection_pending[device_id] = (
+                        min(previous[0], start_at), max(previous[1], end_at))
+                if (self._audit_projection_thread is None or
+                        not self._audit_projection_thread.is_alive()):
+                    self._audit_projection_thread = threading.Thread(
+                        target=self._run_control_audit_projection,
+                        name="sofar-audit-live", daemon=True)
+                    self._audit_projection_thread.start()
+                self._audit_projection_condition.notify_all()
+            return True
+        except Exception:
+            return False
+
+    def _run_control_audit_projection(self):
+        while True:
+            with self._audit_projection_condition:
+                while (not self._audit_projection_closed and
+                       not self._audit_projection_pending):
+                    self._audit_projection_condition.wait()
+                if self._audit_projection_closed:
+                    return
+                pending = self._audit_projection_pending
+                self._audit_projection_pending = {}
+            for device_id, (start_at, end_at) in pending.items():
+                if self._shutdown_started or self._audit_projection_closed:
+                    return
+                try:
+                    self.system_log.publish_audit_changes(
+                        self, [device_id], start_at=start_at, end_at=end_at)
+                except Exception:
+                    pass  # Live display only; persisted audit remains authoritative.
+
+    def _stop_control_audit_projection(self, *, wait):
+        thread = None
+        with self._audit_projection_condition:
+            self._audit_projection_closed = True
+            self._audit_projection_pending.clear()
+            self._audit_projection_condition.notify_all()
+            thread = self._audit_projection_thread
+        if (wait and thread is not None and thread.is_alive() and
+                thread is not threading.current_thread()):
+            thread.join(timeout=5.0)
 
     def track_websocket(self, ws):
         self._websockets.add(ws)
@@ -885,6 +949,7 @@ class MonitorRuntime:
             except Exception:
                 pass
             self._system_log_handler = None
+        self._stop_control_audit_projection(wait=True)
         try:
             self.system_log.close()
         except Exception:
@@ -949,6 +1014,7 @@ def create_app(settings, catalogues, database, *, start_workers=True,
             except (ConnectionError, RuntimeError, asyncio.CancelledError):
                 pass
         sender = asyncio.create_task(send())
+        progress = asyncio.create_task(runtime.control_progress.send(ws))
         try:
             async for message in ws:
                 if message.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
@@ -958,7 +1024,8 @@ def create_app(settings, catalogues, database, *, start_workers=True,
             runtime.untrack_websocket(ws)
             runtime.subscribers.discard(queue)
             sender.cancel()
-            await asyncio.gather(sender, return_exceptions=True)
+            progress.cancel()
+            await asyncio.gather(sender, progress, return_exceptions=True)
         return ws
 
     async def system_log_websocket(request):

@@ -8,6 +8,7 @@ while the execution prerequisites remain unresolved.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Mapping
 
 from aiohttp import web
@@ -22,6 +23,7 @@ from ari_sofar.control.readiness import evaluate_control_readiness
 from ari_sofar.control.interactive import control_events as _control_events
 from ari_sofar.control.interactive import activity_log as _activity_log
 from ari_sofar.control import system_log as _system_log
+from ari_sofar.control.progress import Operation
 
 
 def _runtime(request):
@@ -96,15 +98,6 @@ def _readiness_payload(runtime, device) -> dict:
     return payload
 
 
-def _notify_system_log_audit(runtime, device_id):
-    try:
-        system_log_service = getattr(runtime, "system_log", None)
-        if system_log_service is not None:
-            system_log_service.publish_audit_changes(runtime, [device_id])
-    except Exception:
-        pass
-
-
 def _record_authorization_outcome(runtime, device, result, *, kind):
     try:
         success = isinstance(result, Mapping) and \
@@ -152,106 +145,87 @@ async def control_state(request):
         _manager(request).state, device.id))
 
 
-async def control_session_start(request):
+async def _control_response(request, method, *, body=True, authorization=None,
+                            progress=False):
     device = _device(request)
     runtime = _runtime(request)
-    body = await _json_object(request)
-    result = await asyncio.to_thread(
-        _manager(request).request_session, device.id, body)
-    _notify_system_log_audit(runtime, device.id)
-    return web.json_response(result)
+    args = (device.id, await _json_object(request)) if body else (device.id,)
+    start_at = iso_now()
+    fn = getattr(_manager(request), method)
+    op = None
+    if progress:
+        try:
+            op = Operation(runtime.control_progress, device.id, method,
+                           request.headers.get("X-Control-Trace", ""))
+        except Exception:
+            pass
+    if op is None:
+        result = await asyncio.to_thread(fn, *args)
+    else:
+        result = await asyncio.to_thread(op.run, fn, *args)
+    if authorization:
+        _record_authorization_outcome(runtime, device, result, kind=authorization)
+    # Audit is already durable. Only live followers need the derived display
+    # rows; historical queries and reconnect catch-up read the original store.
+    if getattr(runtime, "system_log_subscribers", None):
+        try:
+            runtime.schedule_control_audit_projection(
+                device.id, start_at, iso_now())
+        except Exception:
+            pass
+    started = time.monotonic()
+    response = web.json_response(result)
+    if op:
+        op.timings["json"] = time.monotonic() - started
+        op.timings["backend"] = time.monotonic() - op.started
+        response.headers["Server-Timing"] = ", ".join(
+            f"{key};dur={seconds * 1000:.2f}" for key, seconds in op.timings.items())
+        response.headers["X-Control-Operation"] = op.event["operation_id"]
+    return response
+
+
+async def control_session_start(request):
+    return await _control_response(request, "request_session")
 
 
 async def control_propose(request):
-    device = _device(request)
-    runtime = _runtime(request)
-    body = await _json_object(request)
-    result = await asyncio.to_thread(
-        _manager(request).propose, device.id, body)
-    _notify_system_log_audit(runtime, device.id)
-    return web.json_response(result)
+    return await _control_response(request, "propose", progress=True)
 
 
 async def control_review(request):
-    device = _device(request)
-    runtime = _runtime(request)
-    body = await _json_object(request)
-    result = await asyncio.to_thread(
-        _manager(request).review, device.id, body)
-    _notify_system_log_audit(runtime, device.id)
-    return web.json_response(result)
+    return await _control_response(request, "review", progress=True)
 
 
 async def control_apply(request):
-    device = _device(request)
-    runtime = _runtime(request)
-    body = await _json_object(request)
-    result = await asyncio.to_thread(
-        _manager(request).apply, device.id, body)
-    _notify_system_log_audit(runtime, device.id)
-    return web.json_response(result)
+    return await _control_response(request, "apply", progress=True)
 
 
 async def control_restore(request):
-    device = _device(request)
-    runtime = _runtime(request)
-    body = await _json_object(request)
-    result = await asyncio.to_thread(
-        _manager(request).restore, device.id, body)
-    _notify_system_log_audit(runtime, device.id)
-    return web.json_response(result)
+    return await _control_response(request, "restore", progress=True)
 
 
 async def control_session_end(request):
-    device = _device(request)
-    runtime = _runtime(request)
-    body = await _json_object(request)
-    result = await asyncio.to_thread(
-        _manager(request).end_session, device.id, body)
-    _notify_system_log_audit(runtime, device.id)
-    return web.json_response(result)
+    return await _control_response(request, "end_session", progress=True)
 
 
 async def control_authorization_create(request):
-    device = _device(request)
-    runtime = _runtime(request)
-    body = await _json_object(request)
-    result = await asyncio.to_thread(
-        _manager(request).create_physical_authorization, device.id, body)
-    _record_authorization_outcome(runtime, device, result, kind="grant")
-    _notify_system_log_audit(runtime, device.id)
-    return web.json_response(result)
+    return await _control_response(request, "create_physical_authorization", authorization="grant")
 
 
 async def control_authorization_revoke(request):
-    device = _device(request)
-    runtime = _runtime(request)
-    result = await asyncio.to_thread(
-        _manager(request).revoke_physical_authorization, device.id)
-    _record_authorization_outcome(runtime, device, result, kind="revoke")
-    _notify_system_log_audit(runtime, device.id)
-    return web.json_response(result)
+    return await _control_response(request, "revoke_physical_authorization",
+                                   body=False, authorization="revoke")
 
 
 async def control_restoration_authorization(request):
     """Explicit on-site renewal bound to the active immutable restoration snapshot."""
-    device = _device(request)
-    runtime = _runtime(request)
-    body = await _json_object(request)
-    result = await asyncio.to_thread(
-        _manager(request).create_restoration_authorization, device.id, body)
-    _record_authorization_outcome(runtime, device, result, kind="restoration_grant")
-    _notify_system_log_audit(runtime, device.id)
-    return web.json_response(result)
+    return await _control_response(request, "create_restoration_authorization",
+                                   authorization="restoration_grant")
 
 
 async def control_reconcile_restoration(request):
-    device = _device(request)
-    runtime = _runtime(request)
-    result = await asyncio.to_thread(
-        _manager(request).reconcile_restored_session, device.id)
-    _notify_system_log_audit(runtime, device.id)
-    return web.json_response(result)
+    return await _control_response(request, "reconcile_restored_session",
+                                   body=False, progress=True)
 
 
 async def control_preflight_verification(request):
@@ -265,24 +239,12 @@ async def control_preflight_verification(request):
 
 async def control_observation_acquisition(request):
     """Read-only: start/stop bounded sustained control acquisition, never write."""
-    device = _device(request)
-    runtime = _runtime(request)
-    body = await _json_object(request)
-    result = await asyncio.to_thread(
-        _manager(request).observation_acquisition, device.id, body)
-    _notify_system_log_audit(runtime, device.id)
-    return web.json_response(result)
+    return await _control_response(request, "observation_acquisition")
 
 
 async def control_research_envelope(request):
     """Update bounded experimental grid-import criteria inside an active session."""
-    device = _device(request)
-    runtime = _runtime(request)
-    body = await _json_object(request)
-    result = await asyncio.to_thread(
-        _manager(request).update_research_envelope, device.id, body)
-    _notify_system_log_audit(runtime, device.id)
-    return web.json_response(result)
+    return await _control_response(request, "update_research_envelope")
 
 
 def _events_payload(runtime, device_id, *, start, end, limit):
