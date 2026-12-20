@@ -1607,3 +1607,120 @@ distinction and not-electrical-isolation limitation, and retains explicit
 `remote_on_off` opt-in authorization. Passive/other modes and all other
 devices remain fail-closed; gateway permissions and configuration were not
 changed and no additional physical write was performed during this review.
+
+## 32. Operator status and command bar redesign (2026-12-20, v0.9.2.4)
+
+The Inverter Control header is a compact operator status and command bar with
+distinct areas: selected inverter and verified operating mode; authorization
+status/expiry and remaining validity; active/inactive session and remaining
+session time; electrical readiness; effective command permission; command
+budget split; restoration status; latest command result and execution
+duration. Broad screens use a horizontal one-row status strip; narrower screens
+wrap into four or two columns without horizontal overflow. The existing
+Session & authorization dialog and Restore & finish action remain in the bar;
+technical identifiers and exact refusal/audit evidence remain in the
+expandable Details view, Advanced diagnostics and audit logs. Operational
+status colours use the shared status tokens and stay separate from electrical
+measurement encoding across Dark, Light and Instrument themes.
+
+Authoritative backend additions to `manual_research` (additive to
+`manual_research_control_v1`):
+
+* `command_budget`: `total_authorized`, `commands_consumed`,
+  `commands_available_for_experiments`,
+  `commands_reserved_for_restoration`, `restoration_commands_required`,
+  `total_remaining_capacity`, `restoration_only`, `reserve_basis`. The legacy
+  `authorization.commands_used` / `commands_remaining` fields remain
+  unchanged. Reserved restoration writes come from the same
+  `_restoration_step_kinds(original, current_verified)` plan used by Apply;
+  each Apply still recomputes the projected post-proposal reserve and all
+  mandatory backend preflight checks remain mandatory.
+* `command_permission`: authoritative pre-Apply/Restore summary with
+  `blocked`, `blocker_code`, `reason`, `preflight_required` and effective
+  scopes. Definitive restrictions already known to the backend — missing or
+  invalid authorization, inactive/unbound session, restoration-only grant,
+  command-budget exhaustion, restoration reserve/time reserve, session
+  duration, recovery reconciliation and uncertain physical writes — disable
+  experimental Apply controls with the backend reason. Restoration is never
+  disabled by experimental budget/authorization restrictions; the existing
+  restoration-only authorization flow remains available.
+* `latest_command`: action, outcome classification (`verified`,
+  `already_original`, `refused`, `failed`, `uncertain`), exact status/error
+  classification, blocker list, readback match, request time and execution
+  duration (`total_s` for Apply; cumulative request preparation plus last-step
+  `total_s` for restoration sequences). When no session is active the latest
+  audited physical outcome is used without fabricating a session.
+* `operator_status`: contextual state machine (`locked`,
+  `authorized_inactive`, `active_available`, `active_blocked`,
+  `restoration_only`, `restoration_required`, `restoration_verified`,
+  `failed_or_uncertain`, plus transient `command_executing` and
+  `restoration_in_progress` from the existing progress stream).
+
+When the experimental command budget is fully reserved for restoration the
+header shows **Restoration only** and the backend's actual
+`commands_available_for_experiments` (for example `0 experimental available ·
+2 reserved for restoration`), while Restore & finish remains enabled. The
+frontend does not calculate or approximate the reserve, expiry or permission
+decisions.
+
+### Command budget review (no production limits changed)
+
+* **Limit configuration:** the operator request field `max_commands` defaults
+  to `DEFAULT_SESSION_COMMANDS = 20`, is explicitly bounded to
+  `1..MAX_SESSION_COMMANDS = 30` in
+  `command/unbalanced_support.py` / `control/interactive.py`, and is stored in
+  the short-lived owner-only authorization file. The authorization dialog
+  accepts 1–30 (default 20). The interactive service uses
+  `min(authorization.max_commands, MAX_SESSION_COMMANDS)`. Restoration-only
+  grants are derived separately: `RESTORATION_MAX_COMMANDS = 2` for legacy
+  mode+schedule restoration plus one command for each captured remote power
+  block, feed-in limit, remote on/off or Unbalanced Support scope and one
+  optional temporary Passive prerequisite, with 600 s session / 900 s validity
+  maxima. Gateway bench grants have their own gateway config `max_commands`
+  (default 20, separately bounded) and are not this interactive budget.
+* **Operations consuming commands:** each `_execute_physical_command_body`
+  attempt that passes pre-transmission checks and reaches the "Recording
+  command attempt" stage increments `physical_execution.command_count`
+  (experimental authorization) or `restoration_execution.command_count`
+  (restoration-only authorization) immediately before transmission, covering
+  Apply, every restoration step and intermediate temporary Passive restoration
+  prerequisites. Refusals before transmission (authorization, budget reserve,
+  time reserve, preflight, gateway capability) do not increment the counter.
+  A failed or uncertain transmission that reached the attempt stage still
+  consumes one command and is never retried automatically.
+* **Restoration reserve calculation:** `_restoration_step_kinds(original,
+  current_verified)` counts required writes for remote power block, feed-in
+  limit, remote on/off, Passive schedule + mode (including a temporary Passive
+  transition when a non-original schedule remains in Self-use), and
+  Unbalanced Support. Experimental Apply reserves the projected post-proposal
+  plan (`command_count + 1 + projected_reserve <= limit_commands`) and also
+  requires > 60 s session/authorization time reserve. Thus the displayed
+  `commands_reserved_for_restoration` is the current plan requirement, while
+  the backend Apply check remains authoritative for the proposed next state.
+* **Operator configurability:** the operator can already choose 1–30 commands
+  per authorization session (and session duration 1–120 min within the
+  reviewed maxima) in the authorization dialog; the 20-command value is only
+  the default, not a fixed cap. A single grant cannot exceed 30 commands
+  without a code/policy change, and the original authorization/restoration
+  pairing is not silently extended.
+* **Recommendations without weakening authorization or restoration guarantees:**
+  keep the 30-command hard maximum and restoration-only separation for now;
+  for extended scientific protocols, prefer an explicit owner-confirmed
+  per-session budget extension/renewal that preserves the immutable original
+  snapshot, recomputes and reserves the full restoration plan, requires fresh
+  on-site/independent-shutdown confirmation and never converts a
+  restoration-only grant into experimental authority. Expose the same split
+  budget and planned-change estimate in the authorization dialog so an
+  operator can request enough commands up front; consider a workstation-level
+  reviewed maximum above 30 only as a separately documented safety-policy
+  change, with rate limits, expiry, exact scope, readback verification and
+  restoration reserve unchanged.
+
+Synthetic coverage in `tests/test_control_operator_header.py` exercises the
+backend budget/permission/states, restoration-budget exhaustion with the
+synthetic fake gateway, refusal details, command/restoration progress states,
+uncertain outcomes, session expiration, all three themes, original and compact
+layouts, widths 420/760/960/1440/1920 px and the existing Electrical response
+panel. No physical command, production configuration, allowlist, safety
+threshold, gateway setting, acquisition worker or version was changed
+(v0.9.2.4).

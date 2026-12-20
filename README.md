@@ -1,18 +1,18 @@
 # ARI SOFAR Monitor
 
-**Version 0.9.2.3 — ARI Electrical Visualization Standard** is the published
-release. It adopts the ARI Emonio Viewer v0.4.33 electrical/channel tokens and
-boundary-specific active-power direction presentation across Dark, Light and
-Instrument themes: verified inverter AC, battery and PV boundaries use
-directional red/green, while unvalidated PCC and AC LOAD/EPS boundaries remain
-neutral with explicit subtle `†` qualification for nonzero values. Animated
-active-power bars settle to the neutral zero state, and Electrical Response
-Samples, Step trace and Trend layer controls independently reflect their
-selections. Existing SOLARMAN v5, native local Modbus RTU (FC03), and
-authenticated `remote_rtu` gateway interfaces remain supported with explicit
-per-device active-interface selection; no automatic fallback or runtime
-switching is introduced. Application version is 0.9.2.3 and schema remains
-**v9**.
+**Version 0.9.2.4 — Operator status and command bar** is the published
+release. It redesigns the Inverter Control header into a compact, responsive
+operator status and command bar with backend-authoritative command-budget
+split, effective permissions, restoration states, latest-command result and
+execution duration, while retaining exact technical details and refusal
+reasons in expandable Details and audit logs. The ARI Electrical Visualization
+Standard from v0.9.2.3 remains in force across Dark, Light and Instrument
+themes, including boundary-specific active-power direction presentation and
+independent Electrical Response samples/step-trace/trend layers. Existing
+SOLARMAN v5, native local Modbus RTU (FC03), and authenticated `remote_rtu`
+gateway interfaces remain supported with explicit per-device active-interface
+selection; no automatic fallback or runtime switching is introduced.
+Application version is 0.9.2.4 and schema remains **v9**.
 Current features include local-first read-only SOFAR HYD acquisition, raw-before-
 decode SQLite evidence storage with schema **v9**,
 bounded indexed history/calculated queries, compact/full API projections,
@@ -23,7 +23,7 @@ themes, Measurement History, Focus Mode, diagnostics, drawers, sample
 inspector and paused/resumed acquisition or chart follow. No cloud service,
 external frontend assets or Node build is required. Existing schema-v8
 deployments remain on v8 until a separately operator-authorized migration;
-v0.9.2.3 introduces no schema change beyond v9.
+v0.9.2.4 introduces no schema change beyond v9.
 See [CHANGELOG.md](CHANGELOG.md) for authoritative release history and
 [docs/README.md](docs/README.md) for the complete documentation index,
 including historical reports available from their original release tags.

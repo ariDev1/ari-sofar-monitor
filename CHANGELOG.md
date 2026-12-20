@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.9.2.4 — Operator status and command bar
+- Redesign the Inverter Control header into a compact operator status and
+  command bar with distinct selected-inverter/verified-mode, authorization and
+  expiry, active-session and remaining-time, readiness, effective permission,
+  command-budget, restoration and latest-command/duration areas; keep both
+  original and compact layouts responsive across widths and all three themes.
+- Add additive backend-authoritative `command_budget`, `command_permission`,
+  `latest_command` and `operator_status` payloads to `manual_research`:
+  explicitly separate total authorized, consumed, experimental-available,
+  restoration-reserved and remaining capacity; classify contextual states
+  (locked, authorized inactive, active available, temporarily blocked,
+  restoration only/required/in progress/verified and failed/uncertain) while
+  retaining exact technical/blocker evidence in expandable Details, Advanced
+  diagnostics and audit logs.
+- Prominently display **Restoration only** with the actual number of
+  experimental commands available when the remaining budget is reserved for
+  restoration; disable experimental Apply controls for definitive backend
+  restrictions while never blocking authorized restoration and preserving
+  mandatory backend preflight checks.
+- Add focused synthetic backend/browser acceptance in
+  `tests/test_control_operator_header.py` covering restoration-budget
+  exhaustion, authoritative readback/duration, command/restoration progress,
+  uncertain outcomes, active-blocked time reserve, session expiry/restoration,
+  themes, original/compact layouts and 420/760/960/1440/1920 px widths.
+- Document the operator header, budget split, budget configuration/consumption/
+  restoration-reserve analysis and recommendations in
+  `docs/interactive-physical-control.md` §32; vocabulary/wording kept concise
+  for operators while exact implementation identifiers remain in details/audit.
+- Database schema remains v9; no migration, physical command encoding,
+  register allowlist, electrical safety threshold, authorization scope,
+  restoration guarantee, gateway configuration, acquisition behavior or
+  production command limit is changed by v0.9.2.4.
+
 ## 0.9.2.3 — ARI Electrical Visualization Standard
 - Adopt the ARI Emonio Viewer v0.4.33 electrical, channel and alias tokens for
   Dark, Light and Instrument themes while retaining SOFAR-specific

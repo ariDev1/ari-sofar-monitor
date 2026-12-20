@@ -1,6 +1,6 @@
 # Measurement origin and presentation semantics
 
-> **Color/direction amendment (v0.9.2.3 presentation):** the origin,
+> **Color/direction amendment (v0.9.2.3 presentation, carried forward in v0.9.2.4):** the origin,
 > qualification and calculation-transparency contracts in this document remain
 > authoritative. Electrical quantity colors, phase/channel identities and
 > boundary-specific active-power direction colors now follow the published ARI

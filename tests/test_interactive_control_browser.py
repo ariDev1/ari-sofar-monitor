@@ -1149,6 +1149,10 @@ def test_browser_disconnect_and_expired_grant_restore_finish_workflow(tmp_path):
                     "restore required"
                 assert page.locator("#control-status-badge").get_attribute(
                     "data-state") == "warning"
+                assert page.locator("#control-operator-bar").get_attribute(
+                    "data-operator-state") == "restoration_required"
+                assert "Restoration required" in page.locator(
+                    "#control-operator-state").inner_text()
                 assert page.locator("#control-restore-finish").is_visible()
                 _refresh_control_evidence_timestamps(
                     service["production"], service["home"].id)

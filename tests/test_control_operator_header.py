@@ -1,0 +1,638 @@
+"""Focused synthetic coverage for the operator status and command bar.
+
+All communication uses the existing fake serial command client and temporary
+SQLite fixtures. No physical device, production configuration or service is
+used.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import threading
+
+import pytest
+
+from test_interactive_control_browser import (
+    _authorize_ui, _open_control_workspace, _start_control_service,
+)
+
+
+def _operator_state(payload: dict) -> dict:
+    return payload["manual_research"]["operator_status"]
+
+
+def _manual(payload: dict) -> dict:
+    return payload["manual_research"]
+
+
+def test_backend_operator_budget_permission_and_states_are_authoritative(tmp_path):
+    service = _start_control_service(tmp_path, with_template=True)
+    manager = service["manager"]
+    home = service["home"]
+    try:
+        locked = manager.state(home.id)
+        manual = _manual(locked)
+        assert _operator_state(locked)["state"] == "locked"
+        assert manual["command_budget"]["available"] is False
+        assert manual["command_permission"]["apply"]["blocked"] is True
+        assert manual["command_permission"]["apply"]["blocker_code"] == (
+            "authorization_required")
+        assert manual["command_permission"]["restore"]["blocked"] is True
+        assert manual["latest_command"]["available"] is False
+
+        created = manager.create_physical_authorization(home.id, {
+            "operator": "synthetic-operator",
+            "experiment_id": "header-budget",
+            "max_commands": 4,
+            "max_session_duration_s": 1200,
+            "operator_on_site": True,
+            "independent_shutdown_ready": True,
+            "explicit_write_authorization": True,
+        })
+        assert created["request_status"] == "success", created
+        authorized = manager.state(home.id)
+        manual = _manual(authorized)
+        assert _operator_state(authorized)["state"] == "authorized_inactive"
+        assert manual["command_permission"]["apply"]["blocked"] is True
+        assert manual["command_permission"]["apply"]["blocker_code"] == (
+            "session_inactive")
+        assert manual["command_budget"] == {
+            **manual["command_budget"],
+            "available": True,
+            "purpose": "experiment",
+            "total_authorized": 4,
+            "commands_consumed": 0,
+            "commands_available_for_experiments": 4,
+            "commands_reserved_for_restoration": 0,
+            "restoration_commands_required": 0,
+            "total_remaining_capacity": 4,
+            "commands_remaining": 4,
+            "restoration_only": False,
+        }
+
+        started = manager.request_session(home.id, {
+            "operator": "synthetic-operator",
+            "experiment_id": "header-budget",
+        })
+        assert started["request_status"] == "success", started
+        active = manager.state(home.id)
+        manual = _manual(active)
+        assert _operator_state(active)["state"] == "active_available"
+        assert manual["command_permission"]["apply"]["blocked"] is False
+        assert manual["command_permission"]["restore"]["blocked"] is False
+        assert manual["command_budget"]["commands_available_for_experiments"] == 4
+
+        assert manager.propose(home.id, {
+            "values": {"energy_storage_mode": 3}})["request_status"] == "success"
+        assert manager.review(home.id, {})["request_status"] == "success"
+        mode_applied = manager.apply(home.id, {})
+        assert mode_applied["request_status"] == "success", mode_applied
+        after_mode = manager.state(home.id)
+        manual = _manual(after_mode)
+        assert manual["command_budget"]["commands_consumed"] == 1
+        assert manual["command_budget"]["restoration_commands_required"] == 1
+        assert manual["command_budget"]["commands_reserved_for_restoration"] == 1
+        assert manual["command_budget"]["commands_available_for_experiments"] == 2
+        assert manual["command_budget"]["total_remaining_capacity"] == 3
+        assert manual["latest_command"]["action"] == "apply"
+        assert manual["latest_command"]["outcome"] == "verified"
+        assert manual["latest_command"]["duration_s"] is not None
+
+        assert manager.propose(home.id, {
+            "values": {"gdes_w": 0, "blo_w": 0, "bup_w": 120}},
+        )["request_status"] == "success"
+        assert manager.review(home.id, {})["request_status"] == "success"
+        schedule_applied = manager.apply(home.id, {})
+        assert schedule_applied["request_status"] == "success", schedule_applied
+        restoration_only = manager.state(home.id)
+        manual = _manual(restoration_only)
+        assert _operator_state(restoration_only)["state"] == "restoration_only"
+        budget = manual["command_budget"]
+        assert budget["total_authorized"] == 4
+        assert budget["commands_consumed"] == 2
+        assert budget["commands_available_for_experiments"] == 0
+        assert budget["commands_reserved_for_restoration"] == 2
+        assert budget["total_remaining_capacity"] == 2
+        assert budget["restoration_only"] is True
+        assert manual["command_permission"]["apply"]["blocked"] is True
+        assert manual["command_permission"]["apply"]["blocker_code"] == (
+            "restoration_command_budget_reserved")
+        assert manual["command_permission"]["restore"]["blocked"] is False
+        assert "0 experimental commands available" in _operator_state(
+            restoration_only)["detail"]
+
+        # The backend still refuses the experimental command before any write,
+        # while the frontend permission payload already exposes the restriction.
+        assert manager.propose(home.id, {
+            "values": {"energy_storage_mode": 0}})["request_status"] == "success"
+        assert manager.review(home.id, {})["request_status"] == "success"
+        refused = manager.apply(home.id, {})
+        assert refused["request_status"] == "failure"
+        assert refused["status"] == "REFUSED_RESTORATION_BUDGET_RESERVED"
+        assert refused["physical_transmission"] is False
+        refused_state = manager.state(home.id)
+        manual = _manual(refused_state)
+        assert manual["latest_command"]["outcome"] == "refused"
+        assert "restoration_command_budget_reserved" in manual[
+            "latest_command"]["blocker_codes"]
+        assert manual["restoration"]["required"] is True
+        assert _operator_state(refused_state)["state"] == "restoration_only"
+
+        restored = manager.restore(home.id, {"recovery_wait_s": 0})
+        assert restored["request_status"] == "success", restored
+        assert restored["restoration_verified"] is True
+        verified = manager.state(home.id)
+        manual = _manual(verified)
+        assert manual["restoration"]["required"] is False
+        assert manual["latest_command"]["action"] == "restore"
+        assert manual["latest_command"]["outcome"] == "verified"
+        assert manual["latest_command"]["duration_s"] is not None
+        assert _operator_state(verified)["state"] == "restoration_verified"
+
+        ended = manager.end_session(home.id, {"revoke_authorization": True})
+        assert ended["request_status"] == "success", ended
+        after_end = manager.state(home.id)
+        manual = _manual(after_end)
+        assert manual["session_active"] is False
+        assert manual["latest_command"]["action"] == "restore"
+        assert manual["latest_command"]["outcome"] == "verified"
+        assert _operator_state(after_end)["state"] == "restoration_verified"
+    finally:
+        service["stop"]()
+
+
+def test_browser_operator_bar_restoration_only_blocks_apply_but_not_restore(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1440, "height": 1000})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                assert page.locator("#control-operator-bar").get_attribute(
+                    "data-operator-state") == "locked"
+                assert page.locator("#control-status-badge").text_content().strip() == "Locked"
+                assert "Locked — authorization required" in page.locator(
+                    "#control-operator-state").inner_text()
+                assert "Authorize to start" in page.locator(
+                    "#control-operator-state-detail").inner_text()
+                assert "No active authorization" in page.locator(
+                    "#control-budget-state").inner_text()
+                assert page.locator("#control-mode-apply").is_disabled()
+                # Exact technical details remain expandable.
+                page.locator("#control-operator-details > summary").click()
+                details = page.locator("#control-operator-technical").inner_text()
+                assert "Operator state: locked" in details
+                assert "Apply permission:" in details
+                assert "Command budget:" in details
+                page.locator("#control-operator-details > summary").click()
+
+                _authorize_ui(page, max_commands="4", duration="20")
+                page.wait_for_function("""() => document.getElementById(
+                    'control-operator-bar')?.dataset.operatorState === 'active_available'""",
+                    timeout=10000)
+                assert page.locator("#control-status-badge").text_content().strip() == (
+                    "Session active")
+                assert "Active — commands available" in page.locator(
+                    "#control-operator-state").inner_text()
+                assert page.locator("#control-budget-state").inner_text().strip() == (
+                    "4 available for experiments")
+                budget_detail = page.locator("#control-budget-state-detail").inner_text()
+                assert "Total authorized 4" in budget_detail
+                assert "consumed 0" in budget_detail
+                assert "reserved 0" in budget_detail
+                assert "remaining capacity 4" in budget_detail
+                assert page.locator("#control-command-state").inner_text().strip() == (
+                    "Available")
+                assert "Preflight on Apply" in page.locator(
+                    "#control-command-state-detail").inner_text()
+                assert page.locator("#control-last-command-state").inner_text().strip() == (
+                    "No command yet")
+
+                # Apply mode then schedule through the mocked gateway.
+                page.locator("#control-mode-select").select_option("3")
+                page.locator("#control-mode-apply").click()
+                page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                page.wait_for_function("""() => /Applied · readback verified/.test(
+                    document.getElementById('control-last-command-state')?.textContent || '')""",
+                    timeout=10000)
+                latest_detail = page.locator(
+                    "#control-last-command-state-detail").inner_text()
+                assert " s · " in latest_detail
+                page.locator("#control-bup-number").fill("120")
+                page.locator("#control-bup-number").dispatch_event("input")
+                page.locator("#control-bup-apply").click()
+                page.wait_for_function("""() => /Bup 120 W applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                page.wait_for_function("""() => document.getElementById(
+                    'control-operator-bar')?.dataset.operatorState === 'restoration_only'""",
+                    timeout=10000)
+
+                assert page.locator("#control-status-badge").text_content().strip() == (
+                    "Restoration only")
+                assert "Restoration only" in page.locator(
+                    "#control-operator-state").inner_text()
+                context_detail = page.locator("#control-operator-state-detail").inner_text()
+                assert "0 experimental commands available" in context_detail
+                assert "2 reserved for restoration" in context_detail
+                assert page.locator("#control-budget-state").inner_text().strip() == (
+                    "0 available for experiments")
+                budget_detail = page.locator("#control-budget-state-detail").inner_text()
+                assert "Total authorized 4" in budget_detail
+                assert "consumed 2" in budget_detail
+                assert "reserved 2" in budget_detail
+                assert "remaining capacity 2" in budget_detail
+                assert page.locator("#control-command-state").inner_text().strip() == (
+                    "Restoration only")
+                assert "Restore & finish available" in page.locator(
+                    "#control-command-state-detail").inner_text()
+                assert page.locator("#control-restoration-state").get_attribute(
+                    "data-actionable") == "true"
+                assert page.locator("#control-mode-select").is_disabled()
+                assert page.locator("#control-mode-apply").is_disabled()
+                assert page.locator("#control-bup-apply").is_disabled()
+                assert page.locator("#control-remote-apply").is_disabled()
+                # Restoration remains available and never blocked by the
+                # experimental budget restriction.
+                assert page.locator("#control-restore-finish").is_enabled()
+
+                page.locator("#control-operator-details > summary").click()
+                technical = page.locator("#control-operator-technical").inner_text()
+                assert "restoration_command_budget_reserved" in technical
+                assert "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED" in technical
+                assert "readback_match=true" in technical
+                assert "differences=operating mode, Bup" in technical
+                page.locator("#control-operator-details > summary").click()
+
+                page.locator("#control-restore-finish").click()
+                page.wait_for_function("""() => /restored and verified/.test(
+                    document.getElementById('control-message')?.textContent || '') &&
+                    /session finished/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                page.wait_for_function("""() => document.getElementById(
+                    'control-operator-bar')?.dataset.operatorState === 'restoration_verified'""",
+                    timeout=10000)
+                assert page.locator("#control-status-badge").text_content().strip() == (
+                    "Restoration verified")
+                assert "Restoration successfully verified" in page.locator(
+                    "#control-operator-state").inner_text()
+                assert page.locator("#control-last-command-state").inner_text().strip() == (
+                    "Restoration verified · readback verified")
+                assert "Original restored" in page.locator(
+                    "#control-restoration-state").inner_text()
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_browser_operator_executing_and_restoration_in_progress_states(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    manager = service["manager"]
+    client = service["fake_client"]
+    original_write = client.write_words
+    entered_apply, release_apply = threading.Event(), threading.Event()
+    entered_restore, release_restore = threading.Event(), threading.Event()
+    restore_phase = {"active": False}
+
+    def delayed_write(*args, **kwargs):
+        if restore_phase["active"]:
+            entered_restore.set()
+            assert release_restore.wait(15)
+        else:
+            entered_apply.set()
+            assert release_apply.wait(15)
+        return original_write(*args, **kwargs)
+
+    client.write_words = delayed_write
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 960, "height": 1000})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                _authorize_ui(page, max_commands="6", duration="20")
+                page.locator("#control-mode-select").select_option("3")
+                page.locator("#control-mode-apply").click()
+                assert entered_apply.wait(10)
+                page.wait_for_function("""() => document.getElementById(
+                    'control-operator-bar')?.dataset.operatorState === 'command_executing'""",
+                    timeout=10000)
+                assert page.locator("#control-status-badge").text_content().strip() == (
+                    "Command executing")
+                assert "Command executing" in page.locator(
+                    "#control-operator-state").inner_text()
+                release_apply.set()
+                page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+
+                restore_phase["active"] = True
+                page.locator("#control-restore-finish").click()
+                assert entered_restore.wait(10)
+                page.wait_for_function("""() => document.getElementById(
+                    'control-operator-bar')?.dataset.operatorState === 'restoration_in_progress'""",
+                    timeout=10000)
+                assert page.locator("#control-status-badge").text_content().strip() == (
+                    "Restoration in progress")
+                assert "Restoration in progress" in page.locator(
+                    "#control-operator-state").inner_text()
+                assert page.locator("#control-restore-finish").is_disabled()
+                release_restore.set()
+                page.wait_for_function("""() => /restored and verified/.test(
+                    document.getElementById('control-message')?.textContent || '') &&
+                    /session finished/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert page.locator("#control-status-badge").text_content().strip() == (
+                    "Restoration verified")
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        entered_apply.set()
+        entered_restore.set()
+        service["stop"]()
+
+
+def test_browser_operator_failed_or_uncertain_outcome_blocks_new_apply(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    manager = service["manager"]
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 960, "height": 1000})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                _authorize_ui(page, max_commands="6", duration="20")
+                # A definitive backend restriction (restoration time reserve)
+                # disables experimental Apply controls while keeping restore.
+                auth_data = json.loads(service["auth_path"].read_text())
+                now = datetime.now(timezone.utc)
+                near_expiry = dict(auth_data)
+                near_expiry["issued_at"] = (now - timedelta(minutes=17)).isoformat()
+                near_expiry["expires_at"] = (now + timedelta(seconds=45)).isoformat()
+                service["auth_path"].write_text(json.dumps(near_expiry))
+                service["auth_path"].chmod(0o600)
+                page.evaluate("""id => window.dispatchEvent(new CustomEvent(
+                    'ari:measurement-cycle', {detail: {device_id: id}}))""",
+                    service["home"].id)
+                page.wait_for_function("""() => document.getElementById(
+                    'control-operator-bar')?.dataset.operatorState === 'active_blocked'""",
+                    timeout=15000)
+                assert page.locator("#control-status-badge").text_content().strip() == (
+                    "Command blocked")
+                assert "Active — command blocked" in page.locator(
+                    "#control-operator-state").inner_text()
+                assert page.locator("#control-mode-apply").is_disabled()
+                assert page.locator("#control-restore-finish").is_enabled()
+                service["auth_path"].write_text(json.dumps(auth_data))
+                service["auth_path"].chmod(0o600)
+                page.evaluate("""id => window.dispatchEvent(new CustomEvent(
+                    'ari:measurement-cycle', {detail: {device_id: id}}))""",
+                    service["home"].id)
+                page.wait_for_function("""() => document.getElementById(
+                    'control-operator-bar')?.dataset.operatorState === 'active_available'""",
+                    timeout=15000)
+                with manager._lock:
+                    session = manager._sessions[service["home"].id]
+                    session["last_apply"] = {
+                        "request_status": "failure",
+                        "status": "PHYSICAL_WRITE_OUTCOME_UNKNOWN",
+                        "error_category": "communication_failure",
+                        "outcome_unknown": True,
+                        "physical_transmission": True,
+                        "executed": True,
+                        "requested_at": "2026-12-20T12:00:00+00:00",
+                        "message": "synthetic uncertain write outcome",
+                        "timing": {"total_s": 0.75},
+                    }
+                    session["uncertain_physical_writes"] = [{
+                        "register_address": 0x1110,
+                        "register_width": 1,
+                        "status": "PHYSICAL_WRITE_OUTCOME_UNKNOWN",
+                        "outcome_unknown": True,
+                        "physical_transmission": True,
+                        "recorded_at": "2026-12-20T12:00:00+00:00",
+                    }]
+                page.evaluate("""id => window.dispatchEvent(new CustomEvent(
+                    'ari:measurement-cycle', {detail: {device_id: id}}))""",
+                    service["home"].id)
+                page.wait_for_function("""() => document.getElementById(
+                    'control-operator-bar')?.dataset.operatorState === 'failed_or_uncertain'""",
+                    timeout=15000)
+                assert page.locator("#control-status-badge").text_content().strip() == (
+                    "Critical alert")
+                assert "Failed or uncertain command outcome" in page.locator(
+                    "#control-operator-state").inner_text()
+                assert page.locator("#control-last-command-state").inner_text().strip() == (
+                    "Outcome uncertain · verify readback")
+                assert "0.75 s" in page.locator(
+                    "#control-last-command-state-detail").inner_text()
+                assert page.locator("#control-mode-apply").is_disabled()
+                assert page.locator("#control-bup-apply").is_disabled()
+                assert page.locator("#control-restore-finish").is_enabled()
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def _assert_status_bar_geometry(page, width, theme, compact):
+    metrics = page.evaluate("""() => {
+      const band = document.querySelector('#control-operator-bar');
+      const panel = document.querySelector('#inverter-control-panel');
+      const response = document.querySelector('#control-response-card');
+      const visible = node => {
+        const style = getComputedStyle(node);
+        const rect = node.getBoundingClientRect();
+        return style.display !== 'none' && style.visibility !== 'hidden' &&
+          rect.width > 0 && rect.height > 0;
+      };
+      const rect = node => {
+        const r = node.getBoundingClientRect();
+        return {left: r.left, right: r.right, top: r.top, bottom: r.bottom,
+          width: r.width, height: r.height};
+      };
+      const overlaps = (a, b) => a.left < b.right - 0.5 &&
+        a.right > b.left + 0.5 && a.top < b.bottom - 0.5 &&
+        a.bottom > b.top + 0.5;
+      const groups = [
+        ...band.querySelectorAll('.control-operator-top > *'),
+        ...band.querySelectorAll('.control-state-strip > *'),
+      ].filter(visible);
+      const overlapsFound = [];
+      for (let i = 0; i < groups.length; i++) {
+        for (let j = i + 1; j < groups.length; j++) {
+          if (overlaps(rect(groups[i]), rect(groups[j]))) {
+            overlapsFound.push([groups[i].className, groups[j].className]);
+          }
+        }
+      }
+      const bandRect = rect(band);
+      const outside = groups.filter(node => {
+        const r = rect(node);
+        return r.left < bandRect.left - 1 || r.right > bandRect.right + 1 ||
+          r.top < bandRect.top - 1 || r.bottom > bandRect.bottom + 1;
+      }).map(node => node.className);
+      const clipped = [...band.querySelectorAll(
+        '.control-status-badge, .control-auth-open, .control-restore-button, ' +
+        '.control-close, .control-state-label, .control-state-value, ' +
+        '.control-state-sub, .control-operator-state, .control-operator-state-detail'
+      )].filter(visible).filter(node =>
+        node.scrollWidth > node.clientWidth + 1 ||
+        node.scrollHeight > node.clientHeight + 1
+      ).map(node => ({cls: node.className, id: node.id,
+        text: node.innerText.slice(0, 80)}));
+      const cells = [...band.querySelectorAll('.control-state-strip > *')]
+        .filter(visible).map(node => Math.round(node.getBoundingClientRect().top));
+      const warning = getComputedStyle(document.documentElement)
+        .getPropertyValue('--warning').trim();
+      const probe = document.createElement('span');
+      probe.style.color = warning;
+      document.body.append(probe);
+      const warningRgb = getComputedStyle(probe).color;
+      probe.remove();
+      const stateColor = getComputedStyle(
+        document.querySelector('#control-operator-state')).color;
+      const contextBorder = getComputedStyle(
+        document.querySelector('#control-operator-context')).borderLeftColor;
+      const labelSize = parseFloat(getComputedStyle(
+        document.querySelector('.control-state-label')).fontSize);
+      const valueSize = parseFloat(getComputedStyle(
+        document.querySelector('.control-state-value')).fontSize);
+      const badgeSize = parseFloat(getComputedStyle(
+        document.querySelector('#control-status-badge')).fontSize);
+      return {
+        bandHeight: band.getBoundingClientRect().height,
+        bandOverflowX: band.scrollWidth - band.clientWidth,
+        panelOverflowX: panel.scrollWidth - panel.clientWidth,
+        pageOverflowX: document.documentElement.scrollWidth -
+          document.documentElement.clientWidth,
+        overlapsFound, outside, clipped,
+        rowCount: new Set(cells).size,
+        responseVisible: Boolean(response && visible(response)),
+        responsePlots: document.querySelectorAll(
+          '#control-response-plots .response-plot').length,
+        stateColor, contextBorder, warningRgb,
+        labelSize, valueSize, badgeSize,
+        state: document.getElementById('control-operator-bar')?.dataset.operatorState,
+      };
+    }""")
+    assert metrics["state"] == "restoration_only", (width, theme, compact, metrics)
+    assert metrics["bandOverflowX"] <= 1, (width, theme, compact, metrics)
+    assert metrics["panelOverflowX"] <= 1, (width, theme, compact, metrics)
+    assert metrics["pageOverflowX"] <= 1, (width, theme, compact, metrics)
+    assert not metrics["overlapsFound"], (width, theme, compact, metrics)
+    assert not metrics["outside"], (width, theme, compact, metrics)
+    assert not metrics["clipped"], (width, theme, compact, metrics)
+    assert metrics["responseVisible"], (width, theme, compact, metrics)
+    assert metrics["responsePlots"] >= 1, (width, theme, compact, metrics)
+    assert metrics["bandHeight"] < (420 if width <= 420 else 230), (
+        width, theme, compact, metrics)
+    if width >= 1440:
+        assert metrics["rowCount"] == 1, (width, theme, compact, metrics)
+    elif width <= 420:
+        assert metrics["rowCount"] >= 3, (width, theme, compact, metrics)
+    else:
+        assert metrics["rowCount"] == 2, (width, theme, compact, metrics)
+    # Operational state styling follows the active theme's status token.
+    assert metrics["contextBorder"] == metrics["warningRgb"], (
+        width, theme, compact, metrics)
+    assert metrics["stateColor"] == metrics["warningRgb"], (
+        width, theme, compact, metrics)
+    assert metrics["labelSize"] >= 8.5, metrics
+    assert metrics["valueSize"] >= 10.0, metrics
+    assert metrics["badgeSize"] >= 9.5, metrics
+
+
+def test_browser_operator_bar_original_and_compact_themes_widths_and_response(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1440, "height": 1000})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                _authorize_ui(page, max_commands="4", duration="20")
+                page.locator("#control-mode-select").select_option("3")
+                page.locator("#control-mode-apply").click()
+                page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                page.locator("#control-bup-number").fill("120")
+                page.locator("#control-bup-number").dispatch_event("input")
+                page.locator("#control-bup-apply").click()
+                page.wait_for_function("""() => /Bup 120 W applied and verified/.test(
+                    document.getElementById('control-message')?.textContent || '')""",
+                    timeout=25000)
+                page.wait_for_function("""() => document.getElementById(
+                    'control-operator-bar')?.dataset.operatorState === 'restoration_only'""",
+                    timeout=10000)
+                page.wait_for_function("""() => document.querySelectorAll(
+                    '#control-response-plots .response-plot').length >= 1""",
+                    timeout=15000)
+
+                for width in (420, 760, 960, 1440, 1920):
+                    page.set_viewport_size({"width": width, "height": 1000})
+                    for compact in (False, True):
+                        is_compact = page.evaluate(
+                            "document.body.classList.contains('compact-console')")
+                        if is_compact != compact:
+                            page.locator("#compact-console").click()
+                        assert page.evaluate(
+                            "document.body.classList.contains('compact-console')") == compact
+                        for theme in ("dark", "light", "instrument"):
+                            page.evaluate("""theme => {
+                              for (let n = 0; n < 4 &&
+                                   document.documentElement.dataset.theme !== theme; n++)
+                                document.querySelector('#theme-toggle').click();
+                            }""", theme)
+                            page.wait_for_function(
+                                "theme => document.documentElement.dataset.theme === theme",
+                                arg=theme, timeout=3000)
+                            page.wait_for_timeout(80)
+                            _assert_status_bar_geometry(page, width, theme, compact)
+                assert not errors, errors
+            finally:
+                page.close()
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()

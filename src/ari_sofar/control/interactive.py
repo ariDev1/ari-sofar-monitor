@@ -3727,6 +3727,7 @@ class InteractiveControlManager:
         # use the same capabilities arguments; compute once for this request.
         manual_research_capabilities = self._capabilities_for(
             device, authorization=physical_authorization)
+        recent_events = self._recent_events(device.id)
         manual_research = None
         with self._lock:
             session = self._sessions.get(device.id)
@@ -3749,7 +3750,8 @@ class InteractiveControlManager:
                     auth_error_info=physical_auth_error_info,
                     actual_physical_mode=_actual_int(
                         records.get("energy_storage_mode")),
-                    capabilities=manual_research_capabilities)
+                    capabilities=manual_research_capabilities,
+                    recent_events=recent_events)
                 proposed_values = dict(session["proposed"])
                 if physical_authorization is not None:
                     scope_labels = [
@@ -3785,7 +3787,8 @@ class InteractiveControlManager:
                     auth_error_info=physical_auth_error_info,
                     actual_physical_mode=_actual_int(
                         records.get("energy_storage_mode")),
-                    capabilities=manual_research_capabilities)
+                    capabilities=manual_research_capabilities,
+                    recent_events=recent_events)
         verified_mode_for_capabilities = _actual_int(
             records.get("energy_storage_mode"))
         if isinstance(session, Mapping):
@@ -4027,7 +4030,7 @@ class InteractiveControlManager:
             "live_summary": live_summary,
             "session": session_public,
             "session_active": session_public is not None,
-            "recent_events": self._recent_events(device.id),
+            "recent_events": recent_events,
             "readiness": {
                 "overall_status": readiness.get("overall_status"),
                 "readiness_reasons": readiness.get("readiness_reasons") or [],
@@ -4165,6 +4168,596 @@ class InteractiveControlManager:
         original = session.get("original") or {}
         current = session.get("current_verified") or original
         return len(_restoration_step_kinds(original, current))
+
+    def _command_budget_breakdown(self, session: Mapping[str, Any] | None,
+                                  authorization) -> dict[str, Any]:
+        """Authoritative command budget split for the operator header.
+
+        ``commands_remaining`` retains its historical meaning (authorized total
+        minus consumed). The explicit experimental/restoration split reflects
+        the restoration writes required by the current verified state. Each
+        Apply still re-evaluates the projected post-proposal restoration
+        reserve in the backend preflight.
+        """
+        if authorization is None:
+            return {
+                "available": False,
+                "purpose": None,
+                "total_authorized": None,
+                "commands_consumed": 0,
+                "commands_available_for_experiments": 0,
+                "commands_reserved_for_restoration": 0,
+                "restoration_commands_required": 0,
+                "total_remaining_capacity": 0,
+                "commands_remaining": 0,
+                "restoration_only": False,
+                "reservation_active": False,
+                "reserve_basis": "no_authorization",
+                "note": "No active physical command authorization.",
+            }
+        restoration_grant = authorization.purpose == "restore_only"
+        total = min(int(authorization.max_commands), MAX_SESSION_COMMANDS)
+        execution_key = ("restoration_execution" if restoration_grant
+                         else "physical_execution")
+        execution = ((session or {}).get(execution_key) or {})
+        consumed = int(execution.get("command_count", 0)) if session else 0
+        remaining = max(0, total - consumed)
+        required = (self._restoration_steps_needed(session)
+                    if session is not None else 0)
+        if restoration_grant:
+            reserved = remaining
+            experimental = 0
+            reserve_basis = "restoration_only_grant"
+        else:
+            reserved = min(required, remaining)
+            experimental = max(0, remaining - required)
+            reserve_basis = "current_restoration_plan"
+        reservation_active = bool(
+            remaining > 0 and
+            (restoration_grant or (required > 0 and experimental == 0)))
+        return {
+            "available": True,
+            "purpose": authorization.purpose,
+            "total_authorized": total,
+            "commands_consumed": consumed,
+            "commands_available_for_experiments": experimental,
+            "commands_reserved_for_restoration": reserved,
+            "restoration_commands_required": required,
+            "total_remaining_capacity": remaining,
+            "commands_remaining": remaining,
+            "restoration_only": bool(restoration_grant or (
+                session is not None and required > 0 and
+                experimental == 0 and remaining > 0)),
+            "reservation_active": reservation_active,
+            "reserve_basis": reserve_basis,
+            "note": (
+                "Commands reserved for restoration are derived from the "
+                "current verified state; every Apply rechecks the projected "
+                "post-proposal restoration reserve and all mandatory backend "
+                "preflight checks."),
+        }
+
+    def _command_permission_payload(
+            self, device, session: Mapping[str, Any] | None, authorization,
+            auth_error, *,
+            budget: Mapping[str, Any],
+            restoration: Mapping[str, Any],
+            capabilities: Mapping[str, Any],
+            now: datetime) -> dict[str, Any]:
+        """Backend-authoritative pre-Apply/Restore permission summary.
+
+        This exposes only definitive restrictions already known to the backend.
+        A non-blocked Apply remains subject to the unchanged mandatory backend
+        preflight. Restore is never blocked by an experimental budget/authority
+        restriction here; the explicit restoration-only authorization workflow
+        remains available from the frontend.
+        """
+        forbidden = self._forbidden(device)
+        write_path = capabilities.get("write_path") or capabilities.get(
+            "transport") or {}
+        write_available = bool(
+            write_path.get("available", capabilities.get(
+                "transport", {}).get("available", False)))
+
+        def block(code: str, reason: str) -> dict[str, str]:
+            return {"code": code, "reason": reason}
+
+        apply_block = None
+        if forbidden is not None:
+            apply_block = block(
+                "control_forbidden",
+                forbidden.get("reason") or
+                "Physical control is unavailable for this inverter.")
+        elif not write_available:
+            reason = str(write_path.get("reason") or
+                         capabilities.get("transport", {}).get("reason") or
+                         "no verified physical write transport")
+            apply_block = block(
+                "physical_write_unavailable",
+                "Physical writes are unavailable: " +
+                reason.replace("_", " ") + ".")
+        elif session is None:
+            if authorization is None:
+                if auth_error:
+                    apply_block = block(
+                        "physical_authorization_invalid",
+                        "Authorization file is invalid: " + str(auth_error))
+                else:
+                    apply_block = block(
+                        "authorization_required",
+                        "Authorization and an active session are required.")
+            else:
+                apply_block = block(
+                    "session_inactive",
+                    "Start the session to enable experimental Apply controls.")
+        elif session.get("recovery_requires_reconciliation"):
+            apply_block = block(
+                "recovered_session_restoration_only",
+                "Recovered session requires fresh readback reconciliation; "
+                "experimental Apply is disabled.")
+        elif self._has_uncertain_writes(session):
+            apply_block = block(
+                "uncertain_physical_write_requires_reconciliation",
+                "Uncertain physical write requires reconciliation; "
+                "Restore & finish remains available.")
+        elif authorization is None:
+            apply_block = block(
+                "physical_authorization_invalid" if auth_error
+                else "physical_authorization_missing",
+                ("Authorization is invalid or expired. "
+                 "Restore & finish remains available.")
+                if auth_error else
+                ("Authorization is missing or expired. "
+                 "Restore & finish remains available."))
+        elif authorization.purpose == "restore_only":
+            apply_block = block(
+                "restoration_only_authorization",
+                "Restoration-only authorization — experimental Apply is disabled.")
+        else:
+            execution = session.get("physical_execution") or {}
+            bound = (not execution.get("authorization_id") or
+                     execution.get("authorization_id") ==
+                     authorization.authorization_id)
+            if not bound:
+                apply_block = block(
+                    "physical_authorization_session_mismatch",
+                    "Authorization is bound to a different session. "
+                    "Restore & finish remains available.")
+            else:
+                started = parse_timestamp(
+                    execution.get("started_at") or session.get("started_at"))
+                limit_duration = min(
+                    int(authorization.max_session_duration_s),
+                    MAX_SESSION_DURATION_S)
+                elapsed = ((now - started).total_seconds()
+                           if started is not None else None)
+                expires = parse_timestamp(authorization.expires_at)
+                auth_remaining = ((expires - now).total_seconds()
+                                  if expires is not None else None)
+                session_remaining = (limit_duration - elapsed
+                                     if elapsed is not None else None)
+                time_remaining = min(
+                    value for value in (auth_remaining, session_remaining)
+                    if value is not None) if (
+                        auth_remaining is not None or
+                        session_remaining is not None) else None
+                if elapsed is not None and elapsed > limit_duration:
+                    apply_block = block(
+                        "physical_session_duration_exceeded",
+                        "Session duration reached — experimental Apply "
+                        "stopped; Restore & finish remains available.")
+                elif (time_remaining is not None and
+                      time_remaining <= RESTORATION_TIME_RESERVE_S):
+                    apply_block = block(
+                        "restoration_time_reserved",
+                        "Restoration time reserve: insufficient session or "
+                        "authorization time remains for an experimental change.")
+                elif (budget.get("commands_consumed", 0) >=
+                      (budget.get("total_authorized") or 0)):
+                    apply_block = block(
+                        "physical_command_budget_exhausted",
+                        "Command budget exhausted — restoration required.")
+                elif budget.get(
+                        "commands_available_for_experiments", 0) <= 0:
+                    if (restoration.get("required") or
+                            budget.get("commands_reserved_for_restoration", 0) > 0):
+                        apply_block = block(
+                            "restoration_command_budget_reserved",
+                            "Remaining command budget is reserved for "
+                            "restoration — restoration only.")
+                    else:
+                        apply_block = block(
+                            "physical_command_budget_exhausted",
+                            "Command budget exhausted.")
+
+        restore_block = None
+        if forbidden is not None:
+            restore_block = block(
+                "control_forbidden",
+                forbidden.get("reason") or
+                "Physical control is unavailable for this inverter.")
+        elif not write_available:
+            reason = str(write_path.get("reason") or
+                         capabilities.get("transport", {}).get("reason") or
+                         "no verified physical write transport")
+            restore_block = block(
+                "physical_write_unavailable",
+                "Physical writes are unavailable: " +
+                reason.replace("_", " ") + ".")
+        elif session is None:
+            restore_block = block(
+                "session_inactive",
+                "No active session to restore and finish.")
+
+        scopes = []
+        if authorization is not None:
+            labels = {
+                "unbalanced_support": "Unbalanced Support",
+                "operating_mode": "Operating mode",
+                "passive_schedule": "Passive schedule",
+                "passive_schedule_extended": "Extended Passive schedule",
+                "remote_power_block": "Inverter AC regulation block",
+                "feed_in_limit": "Feed-in limitation",
+                "remote_on_off": "Remote on/off",
+            }
+            for scope in authorization.command_scopes:
+                scopes.append({
+                    "kind": scope.kind,
+                    "label": labels.get(scope.kind, scope.kind.replace("_", " ")),
+                    "register_hex": f"0x{scope.register_address:04X}",
+                    "width": scope.register_width,
+                })
+        return {
+            "apply": {
+                "blocked": apply_block is not None,
+                "allowed_subject_to_preflight": apply_block is None,
+                "preflight_required": True,
+                "blocker_code": (apply_block or {}).get("code"),
+                "reason": ((apply_block or {}).get("reason") or
+                           "Available subject to command preflight."),
+            },
+            "restore": {
+                "blocked": restore_block is not None,
+                "allowed_subject_to_preflight": restore_block is None,
+                "preflight_required": True,
+                "blocker_code": (restore_block or {}).get("code"),
+                "reason": ((restore_block or {}).get("reason") or
+                           "Available subject to restoration authorization "
+                           "and readback preflight."),
+                "requires_renewal": bool(
+                    restoration.get("renewal_available")),
+            },
+            "effective_scopes": scopes,
+        }
+
+    @staticmethod
+    def _command_duration(outcome: Mapping[str, Any],
+                          action: str) -> tuple[float | None, str | None]:
+        timing = outcome.get("timing")
+        if not isinstance(timing, Mapping):
+            return None, None
+        total = timing.get("total_s")
+        prep = timing.get("request_preparation_s")
+        total_ok = isinstance(total, (int, float)) and not isinstance(total, bool)
+        prep_ok = isinstance(prep, (int, float)) and not isinstance(prep, bool)
+        if action == "restore" and total_ok and prep_ok:
+            return round(float(prep) + float(total), 3), (
+                "restoration_request_preparation_plus_total")
+        if total_ok:
+            return round(float(total), 3), "total_s"
+        return None, None
+
+    def _latest_command_from_outcome(self, action: str,
+                                     outcome: Mapping[str, Any]) -> dict[str, Any]:
+        status = str(outcome.get("status") or "")
+        request_status = str(outcome.get("request_status") or "")
+        error_category = outcome.get("error_category")
+        result_classification = outcome.get("result_classification")
+        readback = outcome.get("readback")
+        readback = readback if isinstance(readback, Mapping) else {}
+        readback_match = readback.get("match")
+        physical_transmission = bool(outcome.get("physical_transmission"))
+        executed = bool(outcome.get("executed"))
+        outcome_unknown = bool(outcome.get("outcome_unknown")) or \
+            "OUTCOME_UNKNOWN" in status
+        blockers = [dict(item) for item in outcome.get("blockers") or []
+                    if isinstance(item, Mapping)]
+        blocker_codes = [str(item.get("code")) for item in blockers
+                         if item.get("code")]
+        if status == "ALREADY_ORIGINAL_NO_WRITE":
+            kind = "already_original"
+        elif (outcome_unknown or status == "PHYSICAL_READBACK_MISMATCH" or
+              error_category == "readback_mismatch"):
+            kind = "uncertain"
+        elif request_status == "success":
+            kind = "verified"
+        elif physical_transmission or executed:
+            kind = "failed"
+        else:
+            kind = "refused"
+        labels = {
+            ("apply", "verified"): "Applied · readback verified",
+            ("restore", "verified"): "Restoration verified · readback verified",
+            ("apply", "already_original"): "Already original · no write",
+            ("restore", "already_original"): "Already original · no write",
+            ("apply", "uncertain"): "Outcome uncertain · verify readback",
+            ("restore", "uncertain"): "Restoration outcome uncertain · verify readback",
+            ("apply", "failed"): "Command failed · verify readback",
+            ("restore", "failed"): "Restoration failed · verify readback",
+            ("apply", "refused"): "Refused · no command sent",
+            ("restore", "refused"): "Restoration refused · no command sent",
+        }
+        duration_s, duration_basis = self._command_duration(outcome, action)
+        return {
+            "available": True,
+            "action": action,
+            "outcome": kind,
+            "label": labels.get((action, kind), kind.replace("_", " ")),
+            "status": status or None,
+            "request_status": request_status or None,
+            "error_category": error_category,
+            "result_classification": result_classification,
+            "message": outcome.get("message") or outcome.get("error_message"),
+            "blockers": blockers,
+            "blocker_codes": blocker_codes,
+            "executed": executed,
+            "physical_transmission": physical_transmission,
+            "outcome_unknown": outcome_unknown,
+            "readback_match": readback_match,
+            "requested_at": outcome.get("requested_at"),
+            "duration_s": duration_s,
+            "duration_basis": duration_basis,
+            "timing": dict(outcome.get("timing")) if isinstance(
+                outcome.get("timing"), Mapping) else None,
+        }
+
+    @staticmethod
+    def _fallback_command_from_events(
+            recent_events: Sequence[Mapping[str, Any]] | None
+    ) -> tuple[str, dict[str, Any]] | None:
+        if not recent_events:
+            return None
+        success_statuses = {
+            "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED",
+            "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED",
+            "ALREADY_ORIGINAL_NO_WRITE",
+        }
+        for event in recent_events:
+            if not isinstance(event, Mapping):
+                continue
+            event_type = event.get("event_type")
+            payload = event.get("payload")
+            payload = payload if isinstance(payload, Mapping) else {}
+            if event_type == "interactive_control_apply_requested":
+                status = str(payload.get("status") or "")
+                synthetic = {
+                    "request_status": ("success" if status in success_statuses
+                                       else "failure"),
+                    "status": status,
+                    "error_category": payload.get("error_category"),
+                    "result_classification": payload.get(
+                        "result_classification"),
+                    "message": payload.get("error_message"),
+                    "blockers": payload.get("blockers") or [],
+                    "executed": bool(payload.get("executed")),
+                    "physical_transmission": bool(
+                        status == "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED"),
+                    "timing": payload.get("timing"),
+                }
+                return "apply", synthetic
+            if event_type == "interactive_control_restore_requested":
+                status = str(payload.get("status") or "")
+                synthetic = {
+                    "request_status": ("success" if status in success_statuses
+                                       else "failure"),
+                    "status": status,
+                    "error_category": payload.get("error_category"),
+                    "result_classification": payload.get(
+                        "result_classification"),
+                    "message": payload.get("summary"),
+                    "blockers": [
+                        {"code": code} for code in
+                        (payload.get("blocker_codes") or []) if code],
+                    "executed": bool(payload.get("executed")),
+                    "physical_transmission": bool(
+                        status in success_statuses and
+                        status != "ALREADY_ORIGINAL_NO_WRITE"),
+                    "restoration_verified": bool(
+                        status in (
+                            "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED",
+                            "ALREADY_ORIGINAL_NO_WRITE")),
+                    "timing": payload.get("timing"),
+                    "requested_at": event.get("created_at"),
+                }
+                return "restore", synthetic
+            if event_type in (
+                    "physical_restoration_sequence_completed",
+                    "physical_restoration_sequence_failed"):
+                status = str(payload.get("status") or "")
+                completed = (event_type ==
+                             "physical_restoration_sequence_completed")
+                synthetic = {
+                    "request_status": "success" if completed else "failure",
+                    "status": status,
+                    "result_classification": payload.get(
+                        "result_classification"),
+                    "restoration_verified": bool(
+                        payload.get("restoration_verified")),
+                    "physical_transmission": bool(
+                        payload.get("physical_transmission")),
+                    "executed": bool(payload.get("physical_transmission")),
+                    "message": payload.get("summary"),
+                    "blockers": [],
+                    "timing": payload.get("timing"),
+                    "requested_at": event.get("created_at"),
+                }
+                return "restore", synthetic
+        return None
+
+    def _latest_command_payload(
+            self, session: Mapping[str, Any] | None,
+            recent_events: Sequence[Mapping[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        candidates = []
+        if isinstance(session, Mapping):
+            for action, key in (("apply", "last_apply"),
+                                ("restore", "last_restore")):
+                outcome = session.get(key)
+                if not isinstance(outcome, Mapping):
+                    continue
+                stamp = parse_timestamp(outcome.get("requested_at"))
+                if stamp is None:
+                    stamp = datetime.min.replace(tzinfo=timezone.utc)
+                candidates.append((stamp, 1 if action == "restore" else 0,
+                                   action, outcome))
+        if candidates:
+            _stamp, _order, action, outcome = max(
+                candidates, key=lambda item: (item[0], item[1]))
+            return self._latest_command_from_outcome(action, outcome)
+        fallback = (self._fallback_command_from_events(recent_events)
+                    if session is None else None)
+        if fallback is not None:
+            action, outcome = fallback
+            return self._latest_command_from_outcome(action, outcome)
+        return {
+            "available": False,
+            "action": None,
+            "outcome": None,
+            "label": "No command yet",
+            "status": None,
+            "request_status": None,
+            "error_category": None,
+            "result_classification": None,
+            "message": None,
+            "blockers": [],
+            "blocker_codes": [],
+            "executed": False,
+            "physical_transmission": False,
+            "outcome_unknown": False,
+            "readback_match": None,
+            "requested_at": None,
+            "duration_s": None,
+            "duration_basis": None,
+            "timing": None,
+        }
+
+    def _operator_status_payload(
+            self, device, session: Mapping[str, Any] | None, authorization,
+            auth_error, *,
+            budget: Mapping[str, Any],
+            permission: Mapping[str, Any],
+            restoration: Mapping[str, Any],
+            latest_command: Mapping[str, Any]) -> dict[str, Any]:
+        forbidden = self._forbidden(device)
+        experimental = budget.get("commands_available_for_experiments", 0)
+        reserved = budget.get("commands_reserved_for_restoration", 0)
+        latest_outcome = latest_command.get("outcome")
+        latest_action = latest_command.get("action")
+
+        def payload(state, label, detail, tone):
+            return {
+                "contract": "control_operator_status_v1",
+                "state": state,
+                "label": label,
+                "detail": detail,
+                "tone": tone,
+            }
+
+        if forbidden is not None:
+            return payload(
+                "forbidden", "Control unavailable",
+                forbidden.get("reason") or
+                "Physical control is unavailable for this inverter.", "danger")
+        if session is None:
+            if authorization is not None:
+                if authorization.purpose == "restore_only":
+                    return payload(
+                        "restoration_only", "Restoration only",
+                        f"{experimental} experimental commands available · "
+                        f"{reserved} reserved for restoration.", "warning")
+                return payload(
+                    "authorized_inactive", "Authorized — session inactive",
+                    "Start the session to unlock controls and begin an "
+                    "authorized experiment.", "accent")
+            if (latest_action == "restore" and latest_outcome == "verified"):
+                return payload(
+                    "restoration_verified",
+                    "Restoration successfully verified",
+                    "Captured original configuration was restored and "
+                    "verified by immediate readback.", "good")
+            if auth_error:
+                return payload(
+                    "locked", "Locked — authorization required",
+                    "Authorization file invalid: " + str(auth_error),
+                    "neutral")
+            return payload(
+                "locked", "Locked — authorization required",
+                "Authorize and start a session to enable experimental commands.",
+                "neutral")
+
+        renewal_reason = restoration.get("renewal_reason")
+        renewal_messages = {
+            "command_budget_exhausted": (
+                "Original settings differ and the command budget is "
+                "exhausted. Authorize restoration only to restore and finish."),
+            "authorization_invalid_or_expired": (
+                "Original settings differ and the authorization is invalid or "
+                "expired. Authorize restoration only to restore and finish."),
+            "authorization_missing": (
+                "Original settings differ and no authorization is present. "
+                "Authorize restoration only to restore and finish."),
+            "session_time_or_authorization_expired": (
+                "Original settings differ and session/authorization time is "
+                "exhausted. Authorize restoration only to restore and finish."),
+            "gateway_unavailable": (
+                "Gateway status is temporarily unavailable; restoration "
+                "authorization could not yet be validated."),
+        }
+        if latest_outcome in ("uncertain", "failed"):
+            return payload(
+                "failed_or_uncertain", "Failed or uncertain command outcome",
+                latest_command.get("message") or
+                "Verify physical readback and restore if required.",
+                "danger")
+        if restoration.get("required") and restoration.get("renewal_available"):
+            return payload(
+                "restoration_required", "Restoration required",
+                renewal_messages.get(
+                    renewal_reason,
+                    "Original settings differ and require restoration "
+                    "authorization before the session can finish."),
+                "warning")
+        if authorization is not None and authorization.purpose == "restore_only":
+            return payload(
+                "restoration_only", "Restoration only",
+                f"{experimental} experimental commands available · "
+                f"{reserved} reserved for restoration. Restore & finish "
+                "remains available.", "warning")
+        if budget.get("restoration_only") and restoration.get("required"):
+            return payload(
+                "restoration_only", "Restoration only",
+                f"{experimental} experimental commands available · "
+                f"{reserved} reserved for restoration. Restore & finish "
+                "remains available.", "warning")
+        if (latest_action == "restore" and
+                latest_outcome in ("verified", "already_original") and
+                not restoration.get("required")):
+            return payload(
+                "restoration_verified",
+                "Restoration successfully verified",
+                "Exact captured original configuration restored and verified "
+                "by immediate readback.", "good")
+        if permission.get("apply", {}).get("blocked"):
+            return payload(
+                "active_blocked", "Active — command temporarily blocked",
+                permission.get("apply", {}).get("reason") or
+                "Backend command permission is temporarily blocked.",
+                "warning")
+        return payload(
+            "active_available",
+            "Active — commands available subject to preflight",
+            "Each Apply rechecks electrical readiness, protections, "
+            "authorization and restoration reserve.", "accent")
 
     def _authorization_can_complete_restoration(
         self, session: Mapping[str, Any] | None,
@@ -5161,7 +5754,8 @@ class InteractiveControlManager:
                                  authorization, auth_error,
                                  auth_error_info: Mapping[str, Any] | None = None,
                                  actual_physical_mode: int | None = None,
-                                 capabilities: Mapping[str, Any] | None = None
+                                 capabilities: Mapping[str, Any] | None = None,
+                                 recent_events: Sequence[Mapping[str, Any]] | None = None
                                  ) -> dict[str, Any]:
         if capabilities is None:
             capabilities = self._capabilities_for(
@@ -5199,6 +5793,11 @@ class InteractiveControlManager:
             "max_commands": None,
             "commands_used": 0,
             "commands_remaining": 0,
+            "commands_available_for_experiments": 0,
+            "commands_reserved_for_restoration": 0,
+            "restoration_commands_required": 0,
+            "total_remaining_capacity": 0,
+            "restoration_only": False,
             "session_duration_limit_s": None,
             "session_remaining_s": None,
             "session_authorization_bound": None,
@@ -5345,6 +5944,28 @@ class InteractiveControlManager:
                 "renewal_available": renewal_available,
                 "renewal_reason": renewal_reason,
             }
+        command_budget = self._command_budget_breakdown(session, authorization)
+        if authorization is not None:
+            authorization_payload.update({
+                "commands_available_for_experiments":
+                    command_budget["commands_available_for_experiments"],
+                "commands_reserved_for_restoration":
+                    command_budget["commands_reserved_for_restoration"],
+                "restoration_commands_required":
+                    command_budget["restoration_commands_required"],
+                "total_remaining_capacity":
+                    command_budget["total_remaining_capacity"],
+                "restoration_only": command_budget["restoration_only"],
+            })
+        command_permission = self._command_permission_payload(
+            device, session, authorization, auth_error,
+            budget=command_budget, restoration=restoration,
+            capabilities=capabilities, now=now)
+        latest_command = self._latest_command_payload(session, recent_events)
+        operator_status = self._operator_status_payload(
+            device, session, authorization, auth_error,
+            budget=command_budget, permission=command_permission,
+            restoration=restoration, latest_command=latest_command)
         return {
             "contract": "manual_research_control_v1",
             "device_id": device.id,
@@ -5354,6 +5975,10 @@ class InteractiveControlManager:
             "experimental_policy_info": active_policy_info,
             "physical_write_authorized": authorization is not None,
             "authorization": authorization_payload,
+            "command_budget": command_budget,
+            "command_permission": command_permission,
+            "latest_command": latest_command,
+            "operator_status": operator_status,
             "restoration_renewal_available": renewal_available,
             "restoration_renewal_reason": renewal_reason,
             "authorization_setup": self._authorization_setup_status(
