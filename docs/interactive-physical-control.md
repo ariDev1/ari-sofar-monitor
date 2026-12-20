@@ -6,6 +6,68 @@ in the running monitor service in its restricted preparation/review state. No
 physical Modbus write, physical Passive activation or Labor control was
 performed or enabled.
 
+## Viewer command progress and timing (v0.9.2.2, 2026-12-20)
+
+The existing read-only `/ws/v1/measurements` stream also carries
+`type: "control_progress"` messages. Each session-bound proposal, review,
+Apply, Restore, reconciliation or session end has a server `operation_id`,
+`device_id`, `session_id`, increasing `sequence`, `action`, `stage`,
+`elapsed_s` and `finished`. Restore adds `kind`, `step` (one-based) and
+`steps` from the actual plan. The optional `X-Control-Trace` request header
+is a per-request display correlation value; it grants no permissions.
+Messages are transient, coalesced per device and replayed on connect only
+while active. The socket ignores inbound commands. A lost display connection
+does not cancel a running worker. A browser that closes between HTTP requests
+does not issue the remaining requests; check current session state before
+taking further action. Never resend an uncertain write automatically.
+
+The initiating browser measures the entire workflow with `performance.now()`
+through receipt and parsing of the final response. Other tabs show elapsed
+backend time for the current request. The 100 ms display tick is local.
+The five-second advisory changes no deadline or outcome. Measurement events
+still refresh live readings during execution; progress messages do not
+trigger a state fetch. The gateway combines transmission, acknowledgement
+and immediate FC03 readback. Local verification checks the returned words.
+Neither verification nor the subsequent stored snapshot proves electrical
+response.
+
+Timing scopes (seconds unless marked):
+
+* Physical audit `timing.total_s` is one execution body. It excludes
+  `request_preparation_s` and final verification-event persistence.
+  `review_s` can refer to an earlier POST. Activity and System Log show
+  execution duration on physical rows. Restore sequence duration through
+  the last attempted step is its cumulative `request_preparation_s` plus
+  its `total_s`. It excludes final bookkeeping, state generation and
+  the separate session-end request.
+* `preflight_waits` are included in `preflight_s`. `gateway_timing` (ms)
+  is inside `write_s`; `readback_verification_s` aliases local `readback_s`.
+  `post_write_cycle_wait_s` measures a persisted snapshot lookup after
+  queuing asynchronous refresh. It does not await a new electrical cycle.
+* New `through_execution_s` spans the POST after body parsing through that
+  step, including executor and lock waits. `inclusive_s` includes nested
+  durations to that point. `Server-Timing` (ms) additionally covers worker
+  completion, control state and response JSON generation. `session_wait`
+  includes `command_lock`; `state` may include gateway probes and live
+  snapshots. Do not sum nested totals. Browser duration and HTTP headers
+  are not persisted.
+* Each failed preflight attempt records fresh `freshness_blockers` details
+  (measurement, source, observed time, stored IDs, age at attempt start and at
+  the frame reference, classification and control threshold), split timings
+  for frame assembly, persisted evidence and validation, plus bounded
+  diagnostic block observations. When every remaining blocker is solely
+  essential electrical/optional telemetry freshness, the retry requests a
+  fresh cycle without repeating diagnostic plans that just completed; any
+  diagnostic-derived or non-freshness blocker retains the full plan.
+* Durable hash-chained evidence is written before live System Log projection.
+  With live subscribers, projection is coalesced per device onto one bounded
+  background worker and limited to the control request interval; absent
+  subscribers it is skipped. Shutdown stops queued live work and joins the
+  worker. Full history, reconnect catch-up and exports still query stored
+  evidence. No progress ticks enter the measurement, audit or System Log stores.
+* The session state label reads `Active · N min remaining`; its value still
+  comes from `auth.session_remaining_s`, with no change to session logic.
+
 ## 1. Implemented operator controls and workflow
 
 Opening the viewer → selecting ARI (`inverter_home`) → opening the EMS workspace
