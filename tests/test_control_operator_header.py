@@ -178,19 +178,28 @@ def test_browser_operator_bar_restoration_only_blocks_apply_but_not_restore(tmp_
                 assert page.locator("#control-operator-bar").get_attribute(
                     "data-operator-state") == "locked"
                 assert page.locator("#control-status-badge").text_content().strip() == "Locked"
-                assert "Locked — authorization required" in page.locator(
+                assert "Authorization required" in page.locator(
                     "#control-operator-state").inner_text()
                 assert "Authorize to start" in page.locator(
                     "#control-operator-state-detail").inner_text()
-                assert "No active authorization" in page.locator(
-                    "#control-budget-state").inner_text()
+                # No active session: command-budget fields are omitted.
+                assert page.locator("#control-budget-state").is_hidden()
+                assert page.locator("#control-restoration-reserve").is_hidden()
                 assert page.locator("#control-mode-apply").is_disabled()
-                # Exact technical details remain expandable.
+                # Details open a compact popover, formatted as fields rather
+                # than raw backend JSON, without expanding the toolbar height.
+                header_height = page.locator("#control-operator-bar").bounding_box()["height"]
                 page.locator("#control-operator-details > summary").click()
+                page.locator("#control-operator-popover").wait_for(
+                    state="visible", timeout=5000)
                 details = page.locator("#control-operator-technical").inner_text()
-                assert "Operator state: locked" in details
-                assert "Apply permission:" in details
-                assert "Command budget:" in details
+                low_details = details.lower()
+                assert "operator state" in low_details and "locked" in low_details
+                assert "permissions" in low_details and "apply" in low_details
+                assert "blocked" in low_details
+                assert "{" not in details and "[" not in details
+                assert abs(page.locator(
+                    "#control-operator-bar").bounding_box()["height"] - header_height) <= 1
                 page.locator("#control-operator-details > summary").click()
 
                 _authorize_ui(page, max_commands="4", duration="20")
@@ -199,21 +208,29 @@ def test_browser_operator_bar_restoration_only_blocks_apply_but_not_restore(tmp_
                     timeout=10000)
                 assert page.locator("#control-status-badge").text_content().strip() == (
                     "Session active")
-                assert "Active — commands available" in page.locator(
+                assert "Available — preflight on Apply" in page.locator(
                     "#control-operator-state").inner_text()
+                assert "Active ·" in page.locator("#control-session-state").inner_text()
+                assert "remaining" in page.locator("#control-session-state").inner_text()
                 assert page.locator("#control-budget-state").inner_text().strip() == (
-                    "4 available for experiments")
-                budget_detail = page.locator("#control-budget-state-detail").inner_text()
-                assert "Total authorized 4" in budget_detail
-                assert "consumed 0" in budget_detail
-                assert "reserved 0" in budget_detail
-                assert "remaining capacity 4" in budget_detail
-                assert page.locator("#control-command-state").inner_text().strip() == (
-                    "Available")
-                assert "Preflight on Apply" in page.locator(
-                    "#control-command-state-detail").inner_text()
+                    "4 available")
+                assert page.locator("#control-restoration-reserve").inner_text().strip() == "0"
+                assert page.locator("#control-budget-state").is_visible()
+                assert page.locator("#control-restoration-reserve").is_visible()
+                assert "permission" in page.locator(
+                    "#control-command-state").inner_text().lower()
                 assert page.locator("#control-last-command-state").inner_text().strip() == (
                     "No command yet")
+                page.locator("#control-operator-details > summary").click()
+                details = page.locator("#control-operator-technical").inner_text()
+                low_details = details.lower()
+                assert "command budget" in low_details
+                assert "total authorized" in low_details and "4 commands" in low_details
+                assert "consumed" in low_details and "0 commands" in low_details
+                assert "available for experiments" in low_details
+                assert "reserved for restoration" in low_details
+                assert "total remaining capacity" in low_details
+                page.locator("#control-operator-details > summary").click()
 
                 # Apply mode then schedule through the mocked gateway.
                 page.locator("#control-mode-select").select_option("3")
@@ -221,7 +238,7 @@ def test_browser_operator_bar_restoration_only_blocks_apply_but_not_restore(tmp_
                 page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
-                page.wait_for_function("""() => /Applied · readback verified/.test(
+                page.wait_for_function("""() => /Applied · verified/.test(
                     document.getElementById('control-last-command-state')?.textContent || '')""",
                     timeout=10000)
                 latest_detail = page.locator(
@@ -239,24 +256,38 @@ def test_browser_operator_bar_restoration_only_blocks_apply_but_not_restore(tmp_
 
                 assert page.locator("#control-status-badge").text_content().strip() == (
                     "Restoration only")
-                assert "Restoration only" in page.locator(
-                    "#control-operator-state").inner_text()
-                context_detail = page.locator("#control-operator-state-detail").inner_text()
-                assert "0 experimental commands available" in context_detail
-                assert "2 reserved for restoration" in context_detail
-                assert page.locator("#control-budget-state").inner_text().strip() == (
-                    "0 available for experiments")
-                budget_detail = page.locator("#control-budget-state-detail").inner_text()
-                assert "Total authorized 4" in budget_detail
-                assert "consumed 2" in budget_detail
-                assert "reserved 2" in budget_detail
-                assert "remaining capacity 2" in budget_detail
-                assert page.locator("#control-command-state").inner_text().strip() == (
-                    "Restoration only")
                 assert "Restore & finish available" in page.locator(
-                    "#control-command-state-detail").inner_text()
+                    "#control-operator-state").inner_text()
+                assert page.locator("#control-budget-state").inner_text().strip() == (
+                    "0 available")
+                assert page.locator("#control-restoration-reserve").inner_text().strip() == "2"
+                assert page.locator("#control-budget-state").is_visible()
+                assert page.locator("#control-restoration-reserve").is_visible()
                 assert page.locator("#control-restoration-state").get_attribute(
                     "data-actionable") == "true"
+                # The Operating mode note occupies its own row and never overlaps
+                # the verified value or description in the deployed Viewer.
+                mode_boxes = page.evaluate("""() => {
+                  const ids = ['control-mode-verified', 'control-mode-availability',
+                    'control-mode-description'];
+                  const rects = ids.map(id => {
+                    const el = document.getElementById(id);
+                    if (!el || el.hidden) return null;
+                    const r = el.getBoundingClientRect();
+                    return {id, left:r.left, right:r.right, top:r.top, bottom:r.bottom};
+                  }).filter(Boolean);
+                  const overlap = (a,b) => a.left < b.right - 0.5 &&
+                    a.right > b.left + 0.5 && a.top < b.bottom - 0.5 &&
+                    a.bottom > b.top + 0.5;
+                  const overlaps = [];
+                  for (let i = 0; i < rects.length; i++)
+                    for (let j = i + 1; j < rects.length; j++)
+                      if (overlap(rects[i], rects[j])) overlaps.push([rects[i].id, rects[j].id]);
+                  return {overlaps,
+                    note: document.getElementById('control-mode-availability')?.innerText || ''};
+                }""")
+                assert not mode_boxes["overlaps"], mode_boxes
+                assert "restoration" in mode_boxes["note"].lower(), mode_boxes
                 assert page.locator("#control-mode-select").is_disabled()
                 assert page.locator("#control-mode-apply").is_disabled()
                 assert page.locator("#control-bup-apply").is_disabled()
@@ -269,8 +300,9 @@ def test_browser_operator_bar_restoration_only_blocks_apply_but_not_restore(tmp_
                 technical = page.locator("#control-operator-technical").inner_text()
                 assert "restoration_command_budget_reserved" in technical
                 assert "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED" in technical
-                assert "readback_match=true" in technical
-                assert "differences=operating mode, Bup" in technical
+                assert "readback match" in technical.lower() and "yes" in technical.lower()
+                assert "operating mode, Bup" in technical
+                assert "{" not in technical and "[" not in technical
                 page.locator("#control-operator-details > summary").click()
 
                 page.locator("#control-restore-finish").click()
@@ -287,9 +319,11 @@ def test_browser_operator_bar_restoration_only_blocks_apply_but_not_restore(tmp_
                 assert "Restoration successfully verified" in page.locator(
                     "#control-operator-state").inner_text()
                 assert page.locator("#control-last-command-state").inner_text().strip() == (
-                    "Restoration verified · readback verified")
+                    "Restored · verified")
                 assert "Original restored" in page.locator(
                     "#control-restoration-state").inner_text()
+                assert page.locator("#control-budget-state").is_hidden()
+                assert page.locator("#control-restoration-reserve").is_hidden()
                 assert not errors, errors
             finally:
                 page.close()
@@ -339,7 +373,7 @@ def test_browser_operator_executing_and_restoration_in_progress_states(tmp_path)
                     timeout=10000)
                 assert page.locator("#control-status-badge").text_content().strip() == (
                     "Command executing")
-                assert "Command executing" in page.locator(
+                assert "Command in progress" in page.locator(
                     "#control-operator-state").inner_text()
                 release_apply.set()
                 page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
@@ -354,7 +388,7 @@ def test_browser_operator_executing_and_restoration_in_progress_states(tmp_path)
                     timeout=10000)
                 assert page.locator("#control-status-badge").text_content().strip() == (
                     "Restoration in progress")
-                assert "Restoration in progress" in page.locator(
+                assert "Restoring original" in page.locator(
                     "#control-operator-state").inner_text()
                 assert page.locator("#control-restore-finish").is_disabled()
                 release_restore.set()
@@ -409,7 +443,7 @@ def test_browser_operator_failed_or_uncertain_outcome_blocks_new_apply(tmp_path)
                     timeout=15000)
                 assert page.locator("#control-status-badge").text_content().strip() == (
                     "Command blocked")
-                assert "Active — command blocked" in page.locator(
+                assert "Restoration time reserve" in page.locator(
                     "#control-operator-state").inner_text()
                 assert page.locator("#control-mode-apply").is_disabled()
                 assert page.locator("#control-restore-finish").is_enabled()
@@ -453,7 +487,7 @@ def test_browser_operator_failed_or_uncertain_outcome_blocks_new_apply(tmp_path)
                 assert "Failed or uncertain command outcome" in page.locator(
                     "#control-operator-state").inner_text()
                 assert page.locator("#control-last-command-state").inner_text().strip() == (
-                    "Outcome uncertain · verify readback")
+                    "Uncertain · verify readback")
                 assert "0.75 s" in page.locator(
                     "#control-last-command-state-detail").inner_text()
                 assert page.locator("#control-mode-apply").is_disabled()
@@ -488,8 +522,9 @@ def _assert_status_bar_geometry(page, width, theme, compact):
         a.right > b.left + 0.5 && a.top < b.bottom - 0.5 &&
         a.bottom > b.top + 0.5;
       const groups = [
-        ...band.querySelectorAll('.control-operator-top > *'),
-        ...band.querySelectorAll('.control-state-strip > *'),
+        ...band.querySelectorAll('.control-toolbar-row1 > *'),
+        ...band.querySelectorAll('.control-toolbar-row2 > *'),
+        ...band.querySelectorAll('.control-toolbar-row3 > *'),
       ].filter(visible);
       const overlapsFound = [];
       for (let i = 0; i < groups.length; i++) {
@@ -507,15 +542,15 @@ def _assert_status_bar_geometry(page, width, theme, compact):
       }).map(node => node.className);
       const clipped = [...band.querySelectorAll(
         '.control-status-badge, .control-auth-open, .control-restore-button, ' +
-        '.control-close, .control-state-label, .control-state-value, ' +
-        '.control-state-sub, .control-operator-state, .control-operator-state-detail'
+        '.control-close, .control-operator-details > summary, ' +
+        '.control-state-label, .control-state-value, .control-state-sub'
       )].filter(visible).filter(node =>
         node.scrollWidth > node.clientWidth + 1 ||
         node.scrollHeight > node.clientHeight + 1
       ).map(node => ({cls: node.className, id: node.id,
         text: node.innerText.slice(0, 80)}));
-      const cells = [...band.querySelectorAll('.control-state-strip > *')]
-        .filter(visible).map(node => Math.round(node.getBoundingClientRect().top));
+      const rows = ['.control-toolbar-row1', '.control-toolbar-row2',
+        '.control-toolbar-row3'].map(sel => rect(band.querySelector(sel)));
       const warning = getComputedStyle(document.documentElement)
         .getPropertyValue('--warning').trim();
       const probe = document.createElement('span');
@@ -525,8 +560,8 @@ def _assert_status_bar_geometry(page, width, theme, compact):
       probe.remove();
       const stateColor = getComputedStyle(
         document.querySelector('#control-operator-state')).color;
-      const contextBorder = getComputedStyle(
-        document.querySelector('#control-operator-context')).borderLeftColor;
+      const badgeColor = getComputedStyle(
+        document.querySelector('#control-status-badge')).color;
       const labelSize = parseFloat(getComputedStyle(
         document.querySelector('.control-state-label')).fontSize);
       const valueSize = parseFloat(getComputedStyle(
@@ -540,11 +575,13 @@ def _assert_status_bar_geometry(page, width, theme, compact):
         pageOverflowX: document.documentElement.scrollWidth -
           document.documentElement.clientWidth,
         overlapsFound, outside, clipped,
-        rowCount: new Set(cells).size,
+        rowTops: rows.map(r => Math.round(r.top)),
+        rowsOrdered: rows[0].bottom <= rows[1].top + 1 &&
+          rows[1].bottom <= rows[2].top + 1,
         responseVisible: Boolean(response && visible(response)),
         responsePlots: document.querySelectorAll(
           '#control-response-plots .response-plot').length,
-        stateColor, contextBorder, warningRgb,
+        stateColor, badgeColor, warningRgb,
         labelSize, valueSize, badgeSize,
         state: document.getElementById('control-operator-bar')?.dataset.operatorState,
       };
@@ -556,24 +593,21 @@ def _assert_status_bar_geometry(page, width, theme, compact):
     assert not metrics["overlapsFound"], (width, theme, compact, metrics)
     assert not metrics["outside"], (width, theme, compact, metrics)
     assert not metrics["clipped"], (width, theme, compact, metrics)
+    assert metrics["rowsOrdered"], (width, theme, compact, metrics)
     assert metrics["responseVisible"], (width, theme, compact, metrics)
     assert metrics["responsePlots"] >= 1, (width, theme, compact, metrics)
-    assert metrics["bandHeight"] < (420 if width <= 420 else 230), (
-        width, theme, compact, metrics)
-    if width >= 1440:
-        assert metrics["rowCount"] == 1, (width, theme, compact, metrics)
-    elif width <= 420:
-        assert metrics["rowCount"] >= 3, (width, theme, compact, metrics)
+    if width >= 960:
+        assert 80 <= metrics["bandHeight"] <= 105, (
+            width, theme, compact, metrics)
     else:
-        assert metrics["rowCount"] == 2, (width, theme, compact, metrics)
-    # Operational state styling follows the active theme's status token.
-    assert metrics["contextBorder"] == metrics["warningRgb"], (
-        width, theme, compact, metrics)
+        assert metrics["bandHeight"] < 260, (width, theme, compact, metrics)
     assert metrics["stateColor"] == metrics["warningRgb"], (
         width, theme, compact, metrics)
-    assert metrics["labelSize"] >= 8.5, metrics
-    assert metrics["valueSize"] >= 10.0, metrics
-    assert metrics["badgeSize"] >= 9.5, metrics
+    assert metrics["badgeColor"] == metrics["warningRgb"], (
+        width, theme, compact, metrics)
+    assert metrics["labelSize"] >= 8.0, metrics
+    assert metrics["valueSize"] >= 9.0, metrics
+    assert metrics["badgeSize"] >= 8.5, metrics
 
 
 def test_browser_operator_bar_original_and_compact_themes_widths_and_response(tmp_path):

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.9.2.5 — Compact operator toolbar corrective revision
+- Replace the oversized v0.9.2.4 Inverter Control header with a compact
+  three-row operator toolbar (~80–105 px at 960 px and desktop widths under
+  normal conditions): row 1 inverter/device/verified mode/actions/Close; row 2
+  current session, remaining time, experimental availability, restoration
+  reserve and permission restriction; row 3 readiness, restoration obligation
+  and latest command result. Natural wrapping is retained on smaller screens.
+- Omit command-budget fields when no session is active; remove duplicate labels,
+  duplicate restoration messages, oversized status containers and unnecessary
+  borders.
+- Move exact technical details into a compact floating formatted popover
+  (state, authorization, command budget, permissions, latest command/blockers
+  and restoration) that never expands the header grid or renders raw backend
+  JSON.
+- Fix the overlapping Operating mode verified/note/description layout seen in
+  the deployed Viewer by assigning the application-note row its own grid area.
+- Preserve all authoritative backend command-budget, permission, authorization,
+  restoration-state and safety functionality from v0.9.2.4; no physical
+  command, register allowlist, safety threshold, restoration protection,
+  gateway configuration or production command limit is changed. Database schema
+  remains v9.
+- Add focused synthetic browser checks for toolbar geometry/no overlap at
+  960/1920 px, restoration-only behavior, omitted inactive budget fields,
+  formatted non-expanding popover and the Operating mode overlap; capture
+  focused 960/1920 Instrument-theme screenshots outside Git.
+
 ## 0.9.2.4 — Operator status and command bar
 - Redesign the Inverter Control header into a compact operator status and
   command bar with distinct selected-inverter/verified-mode, authorization and

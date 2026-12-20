@@ -945,88 +945,96 @@ function mountSkeleton() {
   host.replaceChildren();
   const shell = el("div", {className: "control-shell control-inline"});
 
-  const statusBand = el("section", {className: "control-status-band control-toolbar",
+  const statusBand = el("section", {className: "control-status-band control-operator-bar",
     id: "control-operator-bar", "aria-label": "Operator status and command bar"});
-  const statusTop = el("div", {className: "control-operator-top"});
-  const statusBadge = el("span", {className: "control-status-badge", id: "control-status-badge"}, "Loading");
-  const statusIdentity = el("div", {className: "control-operator-identity"});
+  const statusTop = el("div", {className: "control-toolbar-row control-toolbar-row1"});
+  const toolbarTitle = el("strong", {className: "control-toolbar-title"}, "Inverter Control");
   const statusText = el("span", {className: "control-status-text", id: "control-status-text"}, "Loading inverter control…");
   const verifiedMode = el("span", {className: "control-verified-mode", id: "control-verified-mode"}, "Mode —");
-  statusIdentity.append(statusText, verifiedMode);
-  const contextBar = el("div", {className: "control-operator-context",
-    id: "control-operator-context", role: "status", "aria-live": "polite"});
-  const operatorState = el("strong", {className: "control-operator-state",
-    id: "control-operator-state"}, "Loading");
-  const operatorStateDetail = el("span", {className: "control-operator-state-detail",
-    id: "control-operator-state-detail"}, "Loading inverter control…");
-  const operatorDetails = el("details", {className: "control-operator-details",
-    id: "control-operator-details"});
-  operatorDetails.append(el("summary", {}, "Details"));
-  const operatorTechnical = el("pre", {className: "control-operator-technical",
-    id: "control-operator-technical"}, "—");
-  operatorDetails.append(operatorTechnical);
-  contextBar.append(operatorState, operatorStateDetail, operatorDetails);
-
   const statusActions = el("div", {className: "control-operator-actions"});
   const authOpen = el("button", {type: "button", className: "control-auth-open",
     id: "control-authorize-open", "aria-expanded": "false"}, "Session & authorization");
   const restoreFinish = el("button", {type: "button", className: "control-restore-button control-restore-compact",
     id: "control-restore-finish"}, "Restore & finish");
   restoreFinish.hidden = true;
-  statusActions.append(authOpen, restoreFinish);
+  const operatorDetails = el("details", {className: "control-operator-details",
+    id: "control-operator-details"});
+  const operatorDetailsSummary = el("summary", {}, "Details");
+  const operatorPopover = el("div", {className: "control-operator-popover",
+    id: "control-operator-popover", role: "region", "aria-label": "Operator technical details"});
+  const operatorTechnical = el("div", {className: "control-operator-technical",
+    id: "control-operator-technical"});
+  operatorPopover.append(operatorTechnical);
+  operatorDetails.append(operatorDetailsSummary, operatorPopover);
+  statusActions.append(authOpen, restoreFinish, operatorDetails);
   const closeButton = document.getElementById("control-close");
   if (closeButton) statusActions.append(closeButton);
-  statusTop.append(statusBadge, statusIdentity, contextBar, statusActions);
+  statusTop.append(toolbarTitle, statusText, verifiedMode, statusActions);
 
   const stateGrid = el("div", {className: "control-state-strip", id: "control-state-strip",
     "aria-label": "Control states"});
-  const stateCell = (label, id, text, {
-    legacy = false, valueClass = "", cellClass = "", cellId = null,
-    valueId = null, subId = null,
+  const toolbarItem = (label, valueTag, valueId, text, {
+    className = "", itemId = null, valueClass = "",
   } = {}) => {
-    const cell = el("div", {
-      className: `control-operator-cell${legacy ? " control-state-item" : ""}${cellClass ? ` ${cellClass}` : ""}`.trim(),
-      id: cellId || undefined});
-    const main = el("div", {className: "control-state-main"});
-    const value = el("strong", {
+    const item = el("span", {
+      className: `control-toolbar-item ${className}`.trim(),
+      id: itemId || undefined});
+    const value = el(valueTag, {
       className: `control-state-value ${valueClass}`.trim(),
-      id: valueId || id}, text);
-    const sub = el("span", {
-      className: "control-state-sub", id: subId || `${id}-detail`}, "");
-    main.append(el("span", {className: "control-state-label"}, label), value);
-    cell.append(main, sub);
-    return {cell, value, sub};
+      id: valueId}, text);
+    item.append(el("span", {className: "control-state-label"}, label), value);
+    return {item, value};
   };
-  const authorizationCell = stateCell(
-    "Authorization", "control-authorization-state", "No authorization", {legacy: true});
-  const sessionCell = stateCell(
-    "Control session", "control-session-value", "Inactive", {
-      legacy: true, cellId: "control-session-state",
-      valueId: "control-session-value", subId: "control-session-detail",
-    });
-  const budgetCell = stateCell(
-    "Command budget", "control-budget-state", "No active authorization",
-    {cellClass: "control-budget-cell"});
-  const commandCell = stateCell(
-    "Command permission", "control-command-state", "Locked", {legacy: true});
-  const readinessCell = stateCell(
-    "Electrical readiness", "control-readiness-state", "Checking…", {legacy: true});
-  const restorationCell = stateCell(
-    "Restoration", "control-restoration-state", "Original matches",
-    {legacy: true, valueClass: "control-restoration-note"});
-  const latestCell = stateCell(
-    "Latest command", "control-last-command-state", "No command yet");
-  const authorizationDetail = authorizationCell.sub;
-  const sessionDetail = sessionCell.sub;
-  const budgetState = budgetCell.value;
-  const budgetDetail = budgetCell.sub;
-  const commandDetail = commandCell.sub;
-  const readinessDetail = readinessCell.sub;
-  const restorationDetail = restorationCell.sub;
-  const latestDetail = latestCell.sub;
-  const restorationState = restorationCell.value;
-  stateGrid.append(authorizationCell.cell, sessionCell.cell, budgetCell.cell,
-    commandCell.cell, readinessCell.cell, restorationCell.cell, latestCell.cell);
+
+  const row2 = el("div", {className: "control-toolbar-row control-toolbar-row2"});
+  const statusBadge = el("span", {className: "control-status-badge", id: "control-status-badge"}, "Loading");
+  const sessionItem = toolbarItem(
+    "Session", "strong", "control-session-state", "Inactive",
+    {className: "control-state-item"});
+  const authorizationItem = toolbarItem(
+    "Authorization", "strong", "control-authorization-state", "None",
+    {className: "control-state-item"});
+  const experimentItem = toolbarItem(
+    "Experimental commands", "strong", "control-budget-state", "—",
+    {className: "control-toolbar-budget-item"});
+  const reserveItem = toolbarItem(
+    "Reserved for restoration", "strong", "control-restoration-reserve", "—",
+    {className: "control-toolbar-budget-item"});
+  const commandItem = el("span", {
+    className: "control-toolbar-item control-state-item",
+    id: "control-command-state"});
+  const operatorState = el("strong", {className: "control-state-value",
+    id: "control-operator-state"}, "Loading");
+  const operatorStateDetail = el("span", {className: "control-state-sub",
+    id: "control-operator-state-detail"}, "");
+  commandItem.append(
+    el("span", {className: "control-state-label"}, "Permission"),
+    operatorState, operatorStateDetail);
+  row2.append(statusBadge, sessionItem.item, authorizationItem.item,
+    experimentItem.item, reserveItem.item, commandItem);
+
+  const row3 = el("div", {className: "control-toolbar-row control-toolbar-row3"});
+  const readinessItem = toolbarItem(
+    "Readiness", "strong", "control-readiness-state", "Checking…",
+    {className: "control-state-item"});
+  const restorationItem = toolbarItem(
+    "Restoration", "strong", "control-restoration-state", "No obligation",
+    {className: "control-state-item", valueClass: "control-restoration-note"});
+  const latestItem = toolbarItem(
+    "Latest command", "strong", "control-last-command-state", "No command yet");
+  const latestDetail = el("span", {className: "control-state-sub",
+    id: "control-last-command-state-detail"}, "");
+  latestItem.item.append(latestDetail);
+  row3.append(readinessItem.item, restorationItem.item, latestItem.item);
+  stateGrid.append(row2, row3);
+
+  const budgetState = experimentItem.value;
+  const restorationReserve = reserveItem.value;
+  const authorizationState = authorizationItem.value;
+  const sessionState = sessionItem.value;
+  const readinessState = readinessItem.value;
+  const restorationState = restorationItem.value;
+  const latestCommandState = latestItem.value;
 
   const criticalAlerts = el("div", {className: "control-critical-alerts",
     id: "control-critical-alerts", role: "alert", "aria-live": "assertive"});
@@ -1541,8 +1549,9 @@ function mountSkeleton() {
   host.append(shell);
 
   state.elements = {
-    statusBand, statusBadge, statusText, verifiedMode, contextBar,
-    operatorState, operatorStateDetail, operatorDetails, operatorTechnical,
+    statusBand, statusBadge, statusText, verifiedMode,
+    operatorState, operatorStateDetail, operatorDetails, operatorPopover,
+    operatorTechnical,
     authOpen, authModal, authClose, authCard,
     authSummary, authForm, authStandardControls, authStandardTitle,
     authStandardList, authGuidance, authSetupNote, authScopeSummary,
@@ -1586,15 +1595,12 @@ function mountSkeleton() {
     criteriaDetails, criteriaDetailsSummary, criteriaCurrent, criteriaRows,
     criteriaConfig, criteriaInputs, criteriaSave, baselineRecapture,
     criticalAlerts, warningBanner,
-    restorationState, restorationDetail, restoreFinish, gridBreach,
+    restorationState, restoreFinish, gridBreach,
     energySession, energyWindow, message,
-    sessionState: sessionCell.value, sessionDetail,
-    sessionCell: sessionCell.cell,
-    authorizationState: authorizationCell.value, authorizationDetail,
-    budgetState, budgetDetail,
-    readinessState: readinessCell.value, readinessDetail,
-    commandState: commandCell.value, commandDetail,
-    latestCommandState: latestCell.value, latestCommandDetail: latestDetail,
+    sessionState, authorizationState, budgetState, restorationReserve,
+    experimentItem: experimentItem.item, reserveItem: reserveItem.item,
+    readinessState, commandItem,
+    latestCommandState, latestCommandDetail: latestDetail,
     authStatusDetail,
   };
 
@@ -2303,25 +2309,50 @@ function restorationFieldLabel(key) {
   return labels[key] || key.replaceAll("_", " ");
 }
 
+function permissionRestrictionText(applyPermission) {
+  const code = String(applyPermission.blocker_code || "");
+  if (/restoration_only|restoration_command_budget_reserved/.test(code)) {
+    return {label: "Restore & finish available", detail: ""};
+  }
+  if (code === "restoration_time_reserved") {
+    return {label: "Restoration time reserve", detail: "Restore & finish available"};
+  }
+  if (code === "physical_session_duration_exceeded") {
+    return {label: "Session time reached", detail: "Restore & finish available"};
+  }
+  if (code === "physical_command_budget_exhausted") {
+    return {label: "Command budget exhausted", detail: "Restoration authorization required"};
+  }
+  if (code === "recovered_session_restoration_only" ||
+      code === "uncertain_physical_write_requires_reconciliation") {
+    return {label: "Readback reconciliation required", detail: "Restore & finish reconciles"};
+  }
+  if (/authorization|session_inactive/.test(code)) {
+    return {label: "Authorization required", detail: "Session inactive"};
+  }
+  if (code === "physical_write_unavailable") {
+    return {label: "Physical writes unavailable", detail: ""};
+  }
+  return {label: applyPermission.reason || "Backend restriction", detail: ""};
+}
+
 function operatorPresentation(payload, manual, session, auth, alerts) {
   const operator = manual.operator_status || {};
-  const budget = manual.command_budget || {};
   const permission = manual.command_permission || {};
   const applyPermission = permission.apply || {};
-  const restorePermission = permission.restore || {};
   const progress = activeProgress();
   if (progress) {
     const stage = String(progress.stage || "");
     const restoring = progress.action === "restore" || progress.step != null ||
       /restor/i.test(stage);
-    const detail = progressText() || stage || "Control request in progress";
     if (restoring) {
       return {state: "restoration_in_progress", badge: "Restoration in progress",
-        badgeState: "warning", label: "Restoration in progress", detail,
+        badgeState: "warning", label: "Restoring original", detail: progressLabel() || stage,
         tone: "warning"};
     }
     return {state: "command_executing", badge: "Command executing",
-      badgeState: "accent", label: "Command executing", detail, tone: "accent"};
+      badgeState: "accent", label: "Command in progress", detail: progressLabel() || stage,
+      tone: "accent"};
   }
   const state = String(operator.state || "");
   const templates = {
@@ -2337,40 +2368,33 @@ function operatorPresentation(payload, manual, session, auth, alerts) {
   };
   if (templates[state]) {
     const template = templates[state];
-    let label = operator.label || template.badge;
-    let detail = operator.detail || "";
-    if (state === "active_available") {
-      label = "Active — commands available";
-      detail = "Subject to preflight on Apply.";
-    } else if (state === "active_blocked") {
-      label = "Active — command blocked";
-      detail = applyPermission.reason || operator.detail || "Backend permission blocked.";
+    let label = "Available — preflight on Apply";
+    let detail = "";
+    if (state === "active_blocked") {
+      const restriction = permissionRestrictionText(applyPermission);
+      label = restriction.label;
+      detail = restriction.detail;
     } else if (state === "restoration_only") {
-      label = "Restoration only";
-      const experimental = budget.commands_available_for_experiments ?? 0;
-      const reserved = budget.commands_reserved_for_restoration ?? 0;
-      detail = `${experimental} experimental commands available · ${reserved} reserved for restoration`;
+      label = "Restore & finish available";
+      detail = "";
     } else if (state === "restoration_required") {
       label = "Restoration required";
-      detail = operator.detail || "Restore & finish requires restoration authorization.";
+      detail = "Restore & finish";
     } else if (state === "restoration_verified") {
       label = "Restoration successfully verified";
-      detail = operator.detail ||
-        "Exact captured original configuration restored and verified by immediate readback.";
+      detail = "";
     } else if (state === "failed_or_uncertain") {
       label = "Failed or uncertain command outcome";
-      detail = operator.detail || "Verify physical readback and restore if required.";
+      detail = "Verify readback; restore if required";
     } else if (state === "locked") {
-      label = "Locked — authorization required";
-      detail = auth.error ? `Invalid authorization file: ${auth.error}` :
-        "Authorize to start.";
+      label = "Authorization required";
+      detail = auth.error ? "Invalid authorization file" : "Authorize to start";
     } else if (state === "authorized_inactive") {
-      label = "Authorized — session inactive";
-      detail = "Start the session to unlock controls.";
+      label = "Commands locked";
+      detail = "Start session to unlock";
     } else if (state === "forbidden") {
       label = "Control unavailable";
-      detail = operator.detail || payload.control_forbidden_reason ||
-        "Physical control is unavailable for this inverter.";
+      detail = "";
     }
     let result = {state, ...template, label, detail};
     if (alerts.critical.length && state !== "failed_or_uncertain") {
@@ -2378,8 +2402,8 @@ function operatorPresentation(payload, manual, session, auth, alerts) {
         tone: state === "restoration_required" ? "danger" : result.tone};
       if (state === "active_available") {
         result.state = "active_blocked";
-        result.label = "Active — command temporarily blocked";
-        result.detail = alerts.critical[0].detail || result.detail;
+        result.label = "Temporary restriction";
+        result.detail = alerts.critical[0].title || "";
       }
     }
     return result;
@@ -2387,46 +2411,75 @@ function operatorPresentation(payload, manual, session, auth, alerts) {
   // Conservative fallback for a legacy backend without operator_status.
   if (!payload.control_allowed) {
     return {state: "forbidden", badge: "Forbidden", badgeState: "danger",
-      label: "Control unavailable", tone: "danger",
-      detail: payload.control_forbidden_reason || "Physical control unavailable"};
+      label: "Control unavailable", tone: "danger", detail: ""};
   }
   if (alerts.critical.length) {
     return {state: "failed_or_uncertain", badge: "Critical alert",
       badgeState: "danger", label: "Failed or uncertain command outcome",
-      detail: alerts.critical[0].detail || "", tone: "danger"};
+      detail: "Verify readback; restore if required", tone: "danger"};
   }
   if (session && manual.restoration_renewal_available) {
     return {state: "restoration_required", badge: "Restore required",
       badgeState: "warning", label: "Restoration required",
-      detail: "Restore & finish requires restoration authorization.", tone: "warning"};
+      detail: "Restore & finish", tone: "warning"};
   }
   if (session && auth.granted) {
     if (Object.prototype.hasOwnProperty.call(applyPermission, "blocked") &&
         applyPermission.blocked) {
       const restorationOnly = /restoration_only|restoration_command_budget_reserved/.test(
         String(applyPermission.blocker_code || ""));
+      const restriction = permissionRestrictionText(applyPermission);
       return {state: restorationOnly ? "restoration_only" : "active_blocked",
-        badge: restorationOnly ? "Restoration only" : "Session active",
-        badgeState: restorationOnly ? "warning" : "accent",
-        label: restorationOnly ? "Restoration only" :
-          "Active — command temporarily blocked",
-        detail: applyPermission.reason || "", tone: restorationOnly ? "warning" : "warning"};
+        badge: restorationOnly ? "Restoration only" : "Command blocked",
+        badgeState: "warning",
+        label: restriction.label, detail: restriction.detail, tone: "warning"};
     }
     return {state: "active_available", badge: "Session active",
-      badgeState: "accent", label: "Active — commands available subject to preflight",
-      detail: "Each Apply rechecks electrical readiness, protections, authorization and restoration reserve.",
-      tone: "accent"};
+      badgeState: "accent", label: "Available — preflight on Apply",
+      detail: "", tone: "accent"};
   }
   if (auth.granted) {
     return {state: "authorized_inactive", badge: "Authorized",
-      badgeState: "accent", label: "Authorized — session inactive",
-      detail: "Start the session to unlock controls.", tone: "accent"};
+      badgeState: "accent", label: "Commands locked",
+      detail: "Start session to unlock", tone: "accent"};
   }
   return {state: "locked", badge: "Locked", badgeState: "idle",
-    label: "Locked — authorization required",
-    detail: auth.error ? `Invalid authorization file: ${auth.error}` :
-      "Authorize to start.",
+    label: "Authorization required",
+    detail: auth.error ? "Invalid authorization file" : "Authorize to start",
     tone: "neutral"};
+}
+
+function detailValue(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  if (value === true) return "yes";
+  if (value === false) return "no";
+  return String(value);
+}
+
+function detailSection(title, rows) {
+  const section = el("section", {className: "control-popover-section"});
+  section.append(el("h4", {className: "control-popover-title"}, title));
+  const list = el("dl", {className: "control-popover-grid"});
+  for (const [label, value] of rows) {
+    if (value === null || value === undefined || value === "") continue;
+    list.append(el("dt", {}, label), el("dd", {}, detailValue(value)));
+  }
+  section.append(list);
+  return section;
+}
+
+function compactLatestCommandLabel(latestCommand) {
+  if (!latestCommand.available && !latestCommand.outcome && !latestCommand.status) {
+    return "No command yet";
+  }
+  const outcome = String(latestCommand.outcome || "");
+  const restore = latestCommand.action === "restore";
+  if (outcome === "verified") return restore ? "Restored · verified" : "Applied · verified";
+  if (outcome === "already_original") return "Already original";
+  if (outcome === "uncertain") return restore ? "Restoration uncertain" : "Uncertain · verify readback";
+  if (outcome === "failed") return restore ? "Restoration failed" : "Failed · verify readback";
+  if (outcome === "refused") return restore ? "Restoration refused" : "Refused · no command";
+  return latestCommand.label || "Command result";
 }
 
 function renderStatus(payload, manual, session) {
@@ -2462,49 +2515,43 @@ function renderStatus(payload, manual, session) {
   const presentation = operatorPresentation(payload, manual, session, auth, alerts);
   sameText(e.statusBadge, presentation.badge);
   e.statusBadge.dataset.state = presentation.badgeState;
-  e.contextBar.dataset.state = presentation.state;
-  e.contextBar.dataset.tone = presentation.tone || "neutral";
   e.statusBand.dataset.operatorState = presentation.state;
+  e.statusBand.dataset.tone = presentation.tone || "neutral";
   sameText(e.operatorState, presentation.label);
   sameText(e.operatorStateDetail, presentation.detail || "");
-  if (e.operatorState) e.operatorState.dataset.tone = presentation.tone || "neutral";
-  if (e.operatorStateDetail) {
-    e.operatorStateDetail.dataset.tone = presentation.tone || "neutral";
-  }
+  e.operatorState.dataset.tone = presentation.tone || "neutral";
+  e.operatorStateDetail.dataset.tone = presentation.tone || "neutral";
+  e.commandItem.dataset.tone = presentation.tone || "neutral";
+  e.commandItem.dataset.blockerCode = String(applyPermission.blocker_code || "");
+  e.commandItem.title = [presentation.label, presentation.detail,
+    applyPermission.reason].filter(Boolean).join(" · ");
 
   const capabilityNote = controlCapabilityNote(payload);
   sameText(e.statusText, payload.control_allowed
     ? (payload.device_name || payload.device_id)
     : (payload.control_forbidden_reason || "Physical control unavailable"));
-  if (capabilityNote && e.operatorStateDetail && !presentation.detail) {
-    sameText(e.operatorStateDetail, capabilityNote);
-  }
   const verifiedMode = verifiedActualMode(payload, manual);
   sameText(e.verifiedMode, verifiedMode === null
     ? "Mode unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`);
   e.verifiedMode.dataset.mode = verifiedMode === null ? "" : String(verifiedMode);
+  if (capabilityNote) e.statusText.title = capabilityNote;
 
   const sessionActive = Boolean(session);
   const sessionSeconds = auth.session_remaining_s === null ||
     auth.session_remaining_s === undefined ? null : Number(auth.session_remaining_s);
   const authorizationSeconds = auth.remaining_s === null ||
     auth.remaining_s === undefined ? null : Number(auth.remaining_s);
-  sameText(e.sessionState, sessionActive ? "Active" : "Inactive");
+  sameText(e.sessionState, sessionActive
+    ? `Active · ${formatRemaining(sessionSeconds)} remaining` : "Inactive");
   e.sessionState.dataset.tone = sessionActive ? "accent" : "neutral";
-  sameText(e.sessionDetail, sessionActive
-    ? `${formatRemaining(sessionSeconds)} remaining of ${formatRemaining(auth.session_duration_limit_s)}` +
-      (auth.purpose === "restore_only" ? " · restoration session" : "")
-    : "No active session");
+  e.sessionState.dataset.warning = String(Boolean(
+    sessionActive && sessionSeconds !== null &&
+    sessionSeconds <= authorizationWarningThreshold(manual)));
 
   sameText(e.authorizationState, auth.granted
-    ? `${auth.purpose === "restore_only" ? "Restoration only" : "Authorized"} · ${formatRemaining(authorizationSeconds)}`
-    : (auth.error ? "Authorization invalid" : "None"));
+    ? `${auth.purpose === "restore_only" ? "Restoration grant" : "Authorized"} · ${formatRemaining(authorizationSeconds)}`
+    : (auth.error ? "Invalid" : manual.restoration_renewal_available ? "Restoration required" : "None"));
   e.authorizationState.dataset.tone = auth.granted ? "accent" : "neutral";
-  sameText(e.authorizationDetail, auth.granted
-    ? `Expires ${formatTimestamp(auth.expires_at)}`
-    : (manual.restoration_renewal_available
-      ? "Restoration authorization required"
-      : (auth.error ? "Invalid authorization file" : "No active authorization")));
 
   const total = budget.total_authorized ?? auth.max_commands ?? 0;
   const consumed = budget.commands_consumed ?? auth.commands_used ?? 0;
@@ -2512,114 +2559,42 @@ function renderStatus(payload, manual, session) {
   const reserved = budget.commands_reserved_for_restoration ?? 0;
   const remaining = budget.total_remaining_capacity ??
     budget.commands_remaining ?? auth.commands_remaining ?? 0;
-  if (auth.granted) {
-    sameText(e.budgetState, `${experimental} available for experiments`);
-    sameText(e.budgetDetail,
-      `Total authorized ${total} · consumed ${consumed} · reserved ${reserved} · remaining capacity ${remaining}`);
+  const showBudget = Boolean(sessionActive && auth.granted);
+  e.experimentItem.hidden = !showBudget;
+  e.reserveItem.hidden = !showBudget;
+  if (showBudget) {
+    sameText(e.budgetState, `${experimental} available`);
+    sameText(e.restorationReserve, String(reserved));
     e.budgetState.dataset.tone = (experimental <= 0 || reserved > 0) ? "warning" : "accent";
     e.budgetState.dataset.restorationOnly = String(Boolean(budget.restoration_only));
+    e.restorationReserve.dataset.tone = reserved > 0 ? "warning" : "accent";
     e.budgetState.title =
       `Total authorized: ${total} commands · consumed: ${consumed} · ` +
       `available for experiments: ${experimental} · reserved for restoration: ${reserved} · ` +
       `total remaining capacity: ${remaining}`;
+    e.restorationReserve.title = e.budgetState.title;
   } else {
-    sameText(e.budgetState, manual.restoration_renewal_available
-      ? "Restoration authorization available" : "No active authorization");
-    sameText(e.budgetDetail, manual.restoration_renewal_available
-      ? "No experimental commands available" : "Authorize to view command budget");
+    sameText(e.budgetState, "");
+    sameText(e.restorationReserve, "");
     e.budgetState.dataset.tone = "neutral";
+    e.restorationReserve.dataset.tone = "neutral";
     e.budgetState.dataset.restorationOnly = "false";
     e.budgetState.title = "";
-  }
-
-  const warningThreshold = authorizationWarningThreshold(manual);
-  e.budgetState.dataset.warning = String(Boolean(
-    (session && auth.granted && sessionSeconds !== null && sessionSeconds <= warningThreshold) ||
-    (auth.granted && authorizationSeconds !== null &&
-     authorizationSeconds <= warningThreshold && session)));
-  if (e.sessionDetail) {
-    e.sessionDetail.dataset.warning = String(Boolean(
-      sessionActive && sessionSeconds !== null && sessionSeconds <= warningThreshold));
+    e.restorationReserve.title = "";
   }
 
   const readiness = readinessPresentation(payload, alerts);
   sameText(e.readinessState, readiness.text);
   e.readinessState.dataset.tone = readiness.tone;
   e.readinessState.title = readiness.title;
-  if (e.readinessDetail) {
-    const detail = readiness.tone === "danger" ? "Active protection evidence"
-      : readiness.tone === "warning" ? "Action needed before Apply"
-        : readiness.tone === "limited" && readiness.text.includes("BMS")
-          ? (session?.last_apply?.result_classification === "verified_readback"
-            ? "Provisional disclosure · preflight passed"
-            : "Provisional disclosure · not a fault")
-          : "Fresh evidence checked on Apply";
-    sameText(e.readinessDetail, detail);
-    e.readinessDetail.dataset.tone = readiness.tone;
-  }
 
-  let commandText = "Locked";
-  let commandTone = "neutral";
-  let commandDetail = "";
-  if (!allowed) {
-    commandText = "Unavailable";
-    commandTone = "danger";
-    commandDetail = "Control unavailable";
-  } else if (state.busy) {
-    commandText = "Executing";
-    commandTone = "accent";
-    commandDetail = "Awaiting acknowledgement and readback";
-  } else if (applyPermission.blocked === true) {
-    const code = String(applyPermission.blocker_code || "");
-    if (/restoration_only|restoration_command_budget_reserved/.test(code)) {
-      commandText = "Restoration only";
-      commandDetail = "Restore & finish available";
-    } else if (code === "restoration_time_reserved") {
-      commandText = "Blocked — time";
-      commandDetail = "Restore & finish available";
-    } else if (code === "physical_session_duration_exceeded") {
-      commandText = "Blocked — session time";
-      commandDetail = "Restore & finish available";
-    } else if (code === "physical_command_budget_exhausted") {
-      commandText = "Blocked — budget";
-      commandDetail = "Restoration authorization required";
-    } else if (code === "recovered_session_restoration_only" ||
-               code === "uncertain_physical_write_requires_reconciliation") {
-      commandText = "Blocked — reconciliation";
-      commandDetail = "Restore & finish reconciles readback";
-    } else if (/authorization|session_inactive/.test(code)) {
-      commandText = "Locked";
-      commandDetail = "Authorization required";
-    } else {
-      commandText = "Blocked";
-      commandDetail = "Backend restriction";
-    }
-    commandTone = "warning";
-    e.commandState.title = applyPermission.reason || "";
-  } else if (applyPermission.allowed_subject_to_preflight === true) {
-    commandText = "Available";
-    commandTone = "accent";
-    commandDetail = restorePermission.blocked === false
-      ? "Preflight on Apply · Restore allowed"
-      : "Preflight required on each Apply";
-    e.commandState.title = applyPermission.reason || "";
-  } else {
-    const fallback = commandExecutionPresentation(
-      payload, manual, session, auth, allowed, state.busy);
-    commandText = fallback.text;
-    commandTone = fallback.tone;
-    commandDetail = "";
-  }
-  sameText(e.commandState, commandText);
-  e.commandState.dataset.tone = commandTone;
-  e.commandState.dataset.blockerCode = String(applyPermission.blocker_code || "");
-  sameText(e.commandDetail, commandDetail);
-  e.commandDetail.dataset.tone = commandTone;
-
-  sameText(e.message, progressText() || state.message || (state.error
+  const messageText = progressText() || state.message || (state.error
     ? "Temporary API failure — showing last valid state."
-    : (!allowed ? (payload.control_forbidden_reason || "") : "")));
+    : (!allowed ? (payload.control_forbidden_reason || "") : ""));
+  sameText(e.message, messageText);
+  e.message.title = messageText;
 
+  const warningThreshold = authorizationWarningThreshold(manual);
   const warningParts = [];
   if (session && auth.granted && authorizationSeconds !== null &&
       authorizationSeconds <= warningThreshold) {
@@ -2649,9 +2624,7 @@ function renderStatus(payload, manual, session) {
   const restorationDiff = restoration.differences || {};
   const diffKeys = Object.keys(restorationDiff);
   const diffLabels = diffKeys.map(restorationFieldLabel);
-  const diffSummary = diffLabels.length
-    ? `${diffLabels.length} setting${diffLabels.length === 1 ? "" : "s"}: ${diffLabels.join(", ")}`
-    : "";
+  const diffSummary = diffLabels.join(", ");
   const uncertainWrites = restoration.uncertain_writes || [];
   let restorationText;
   let restorationActionable = false;
@@ -2674,33 +2647,26 @@ function renderStatus(payload, manual, session) {
   } else if (latestCommand.action === "restore" && latestCommand.outcome === "verified") {
     restorationText = "Original restored";
   } else {
-    restorationText = "Not modified";
+    restorationText = "No obligation";
   }
-  e.restorationState.title = restorationText + (diffSummary ? ` · ${diffSummary}` : "");
+  e.restorationState.title = [
+    restorationText, diffSummary ? `Differences: ${diffSummary}` : null,
+    restoration.required
+      ? (manual.restoration_renewal_available
+        ? "Restoration authorization required"
+        : restoration.restore_available === false
+          ? "Restoration unavailable — open Details"
+          : "Restore & finish available")
+      : null,
+  ].filter(Boolean).join(" · ");
   sameText(e.restorationState, restorationText);
   e.restorationState.dataset.required = String(Boolean(restoration.required));
   e.restorationState.dataset.actionable = String(restorationActionable);
   e.restorationState.dataset.renewal = String(Boolean(manual.restoration_renewal_available));
   e.restorationState.dataset.tone = restorationActionable ? "warning" :
-    (restoration.verified_original && session ? "good" : "neutral");
-  let restorationInfo = "No physical change recorded";
-  if (restoration.required) {
-    restorationInfo = restoration.gateway_unavailable
-      ? "Gateway unavailable · not rejected"
-      : manual.restoration_renewal_available
-        ? "Restoration authorization required"
-        : restoration.restore_available === false
-          ? "Restoration unavailable · details"
-          : "Restore & finish available";
-  } else if (session?.recovery_requires_reconciliation) {
-    restorationInfo = "Reconcile and finish session";
-  } else if (latestCommand.action === "restore" && latestCommand.outcome === "verified") {
-    restorationInfo = "Verified by immediate readback";
-  } else if (session) {
-    restorationInfo = "Original matches captured snapshot";
-  }
-  sameText(e.restorationDetail, restorationInfo);
-  e.restorationDetail.dataset.tone = restorationActionable ? "warning" : "neutral";
+    (restoration.verified_original && session ? "good" :
+      (latestCommand.action === "restore" && latestCommand.outcome === "verified" ? "good" : "neutral"));
+
   e.restoreFinish.hidden = !session;
   e.restoreFinish.disabled = Boolean(!allowed || !session || state.busy);
   e.restoreFinish.title = session
@@ -2714,80 +2680,103 @@ function renderStatus(payload, manual, session) {
   const latestAvailable = latestCommand.available === true ||
     Boolean(latestCommand.outcome || latestCommand.status);
   if (latestAvailable) {
-    sameText(e.latestCommandState, latestCommand.label ||
-      (latestCommand.outcome || "Command result"));
+    sameText(e.latestCommandState, compactLatestCommandLabel(latestCommand));
     const duration = latestCommand.duration_s !== null &&
       latestCommand.duration_s !== undefined && Number.isFinite(Number(latestCommand.duration_s))
       ? `${Number(latestCommand.duration_s).toFixed(2)} s` : null;
     const when = latestCommand.requested_at
       ? formatTimestamp(latestCommand.requested_at).slice(11) : null;
     sameText(e.latestCommandDetail,
-      [duration ? `${duration}` : "No duration",
-       when].filter(Boolean).join(" · "));
+      [duration, when].filter(Boolean).join(" · "));
     const outcome = String(latestCommand.outcome || "");
     e.latestCommandState.dataset.outcome = outcome;
     e.latestCommandState.dataset.tone = outcome === "verified" ? "good"
       : outcome === "uncertain" || outcome === "failed" ? "danger"
         : outcome === "refused" ? "warning" : "neutral";
     e.latestCommandState.title = [
-      latestCommand.action ? `Action: ${latestCommand.action}` : null,
-      latestCommand.status ? `Status: ${latestCommand.status}` : null,
-      latestCommand.request_status ? `Request: ${latestCommand.request_status}` : null,
-      latestCommand.error_category ? `Error: ${latestCommand.error_category}` : null,
       latestCommand.message || null,
+      latestCommand.status ? `Status: ${latestCommand.status}` : null,
       (latestCommand.blocker_codes || []).length
         ? `Blockers: ${(latestCommand.blocker_codes || []).join(", ")}` : null,
     ].filter(Boolean).join(" · ");
   } else {
     sameText(e.latestCommandState, "No command yet");
-    sameText(e.latestCommandDetail, session
-      ? "No physical command recorded in this session"
-      : "No physical command recorded");
+    sameText(e.latestCommandDetail, "");
     e.latestCommandState.dataset.outcome = "";
     e.latestCommandState.dataset.tone = "neutral";
     e.latestCommandState.title = "";
   }
 
-  const technical = [
-    `Operator state: ${operator.state || presentation.state} · ${presentation.label}`,
-    `Detail: ${presentation.detail || "—"}`,
-    `Authorization: granted=${auth.granted} · purpose=${auth.purpose || "—"} · ` +
-      `id=${auth.authorization_id || "—"} · expires=${auth.expires_at || "—"} · ` +
-      `remaining_s=${authorizationSeconds ?? "—"} · bound=${auth.session_authorization_bound}`,
-    `Authorization error: ${auth.error || "—"} (${auth.error_category || "—"})`,
-    `Session: ${session ? `${session.session_id} · ${session.status}` : "inactive"} · ` +
-      `session_remaining_s=${sessionSeconds ?? "—"}`,
-    `Command budget: total=${total} · consumed=${consumed} · ` +
-      `available_for_experiments=${experimental} · reserved_for_restoration=${reserved} · ` +
-      `restoration_steps_required=${budget.restoration_commands_required ?? "—"} · ` +
-      `total_remaining=${remaining} · reserve_basis=${budget.reserve_basis || "—"} · ` +
-      `restoration_only=${Boolean(budget.restoration_only)}`,
-    `Apply permission: blocked=${applyPermission.blocked} · ` +
-      `blocker=${applyPermission.blocker_code || "—"} · preflight_required=${applyPermission.preflight_required} · ` +
-      `reason=${applyPermission.reason || "—"}`,
-    `Restore permission: blocked=${restorePermission.blocked} · ` +
-      `blocker=${restorePermission.blocker_code || "—"} · ` +
-      `requires_renewal=${restorePermission.requires_renewal} · reason=${restorePermission.reason || "—"}`,
-    `Effective scopes: ${(permission.effective_scopes || []).map(item =>
-      `${item.label} (${item.register_hex}/${item.width})`).join(", ") || "—"}`,
-    `Latest command: ${latestAvailable
-      ? `${latestCommand.action} · outcome=${latestCommand.outcome} · status=${latestCommand.status || "—"} · ` +
-        `request=${latestCommand.request_status || "—"} · classification=${latestCommand.result_classification || "—"} · ` +
-        `duration_s=${latestCommand.duration_s ?? "—"} (${latestCommand.duration_basis || "—"}) · ` +
-        `executed=${latestCommand.executed} · physical_transmission=${latestCommand.physical_transmission} · ` +
-        `outcome_unknown=${latestCommand.outcome_unknown} · readback_match=${latestCommand.readback_match}`
-      : "none"}`,
-    `Latest message: ${latestCommand.message || "—"}`,
-    `Refusal/blocker details: ${JSON.stringify(latestCommand.blockers || [])}`,
-    `Restoration: required=${Boolean(restoration.required)} · ` +
-      `verified_original=${Boolean(restoration.verified_original)} · ` +
-      `restore_available=${Boolean(restoration.restore_available)} · ` +
-      `renewal_available=${Boolean(manual.restoration_renewal_available)} · ` +
-      `renewal_reason=${manual.restoration_renewal_reason || "—"} · ` +
-      `differences=${diffLabels.join(", ") || "none"} (` +
-      `${JSON.stringify(diffKeys)}) · uncertain_writes=${uncertainWrites.length}`,
-  ];
-  sameText(e.operatorTechnical, technical.join("\n"));
+  const sections = [];
+  sections.push(detailSection("State", [
+    ["Operator state", operator.state || presentation.state],
+    ["Context", `${presentation.label}${presentation.detail ? ` · ${presentation.detail}` : ""}`],
+    ["Device", payload.device_name || payload.device_id],
+    ["Verified mode", verifiedMode === null ? "Unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`],
+  ]));
+  sections.push(detailSection("Authorization", [
+    ["Status", auth.granted
+      ? (auth.purpose === "restore_only" ? "Restoration grant" : "Authorized")
+      : (auth.error ? "Invalid authorization" : "No authorization")],
+    ["Expires", auth.expires_at ? formatTimestamp(auth.expires_at) : "—"],
+    ["Remaining", auth.granted ? formatRemaining(authorizationSeconds) : "—"],
+    ["Session bound", auth.granted
+      ? (auth.session_authorization_bound === false ? "No" :
+        auth.session_authorization_bound === true ? "Yes" : "—") : "—"],
+    ["Authorization ID", auth.authorization_id || "—"],
+    ["Error", auth.error || ""],
+  ]));
+  if (auth.granted) {
+    sections.push(detailSection("Command budget", [
+      ["Total authorized", `${total} commands`],
+      ["Consumed", `${consumed} commands`],
+      ["Available for experiments", `${experimental} commands`],
+      ["Reserved for restoration", `${reserved} commands`],
+      ["Restoration steps required", detailValue(budget.restoration_commands_required)],
+      ["Total remaining capacity", `${remaining} commands`],
+      ["Reserve basis", String(budget.reserve_basis || "—").replaceAll("_", " ")],
+    ]));
+  }
+  sections.push(detailSection("Permissions", [
+    ["Apply", applyPermission.blocked ? "Blocked" :
+      "Available subject to preflight"],
+    ["Apply restriction", applyPermission.reason || "—"],
+    ["Apply blocker code", applyPermission.blocker_code || "—"],
+    ["Preflight required", applyPermission.preflight_required === false ? "No" : "Yes"],
+    ["Restore", restorePermission.blocked ? "Blocked" :
+      "Available subject to authorization and readback preflight"],
+    ["Restore restriction", restorePermission.reason || "—"],
+    ["Restoration renewal", restorePermission.requires_renewal ? "Required" : "Not required"],
+    ["Effective scopes", (permission.effective_scopes || []).map(item =>
+      `${item.label} (${item.register_hex}/${item.width})`).join(", ") || "None"],
+  ]));
+  sections.push(detailSection("Latest command", latestAvailable ? [
+    ["Result", latestCommand.label || "Command result"],
+    ["Action", latestCommand.action || "—"],
+    ["Outcome", latestCommand.outcome || "—"],
+    ["Duration", latestCommand.duration_s !== null &&
+      latestCommand.duration_s !== undefined
+      ? `${Number(latestCommand.duration_s).toFixed(3)} s` : "—"],
+    ["Status", latestCommand.status || "—"],
+    ["Request status", latestCommand.request_status || "—"],
+    ["Classification", latestCommand.result_classification || "—"],
+    ["Readback match", detailValue(latestCommand.readback_match)],
+    ["Message", latestCommand.message || "—"],
+    ["Blockers", (latestCommand.blockers || []).map(item =>
+      `${item.code || "blocker"}${item.detail ? ` — ${item.detail}` : ""}`).join("; ") || "None"],
+    ["Requested", latestCommand.requested_at || "—"],
+  ] : [["Status", "No physical command recorded"]]));
+  sections.push(detailSection("Restoration", [
+    ["Obligation", restoration.required ? "Required" : "None"],
+    ["Original verified", restoration.verified_original ? "Yes" : "No"],
+    ["Restore available", restoration.restore_available ? "Yes" : "No"],
+    ["Renewal available", manual.restoration_renewal_available ? "Yes" : "No"],
+    ["Renewal reason", manual.restoration_renewal_reason || "—"],
+    ["Differences", diffLabels.join(", ") || "None"],
+    ["Uncertain writes", String(uncertainWrites.length)],
+    ["Last restore status", restoration.last_restore_status || "—"],
+  ]));
+  e.operatorTechnical.replaceChildren(...sections);
 
   // Session-wide and current-setting energy remain separate and explicit.
   const energy = manual.integrated_energy || {};

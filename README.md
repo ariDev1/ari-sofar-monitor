@@ -1,18 +1,19 @@
 # ARI SOFAR Monitor
 
-**Version 0.9.2.4 — Operator status and command bar** is the published
-release. It redesigns the Inverter Control header into a compact, responsive
-operator status and command bar with backend-authoritative command-budget
-split, effective permissions, restoration states, latest-command result and
-execution duration, while retaining exact technical details and refusal
-reasons in expandable Details and audit logs. The ARI Electrical Visualization
+**Version 0.9.2.5 — Compact operator toolbar** is the published corrective
+release. It replaces the oversized v0.9.2.4 header with a compact three-row
+operator toolbar at approximately 80–105 px height on 960 px and desktop
+views, omits command-budget fields when no session is active, moves exact
+technical details into a formatted floating popover, and fixes the Operating
+mode note overlap while preserving all authoritative backend command-budget,
+permission, authorization and restoration-state functionality. The ARI Electrical Visualization
 Standard from v0.9.2.3 remains in force across Dark, Light and Instrument
 themes, including boundary-specific active-power direction presentation and
 independent Electrical Response samples/step-trace/trend layers. Existing
 SOLARMAN v5, native local Modbus RTU (FC03), and authenticated `remote_rtu`
 gateway interfaces remain supported with explicit per-device active-interface
 selection; no automatic fallback or runtime switching is introduced.
-Application version is 0.9.2.4 and schema remains **v9**.
+Application version is 0.9.2.5 and schema remains **v9**.
 Current features include local-first read-only SOFAR HYD acquisition, raw-before-
 decode SQLite evidence storage with schema **v9**,
 bounded indexed history/calculated queries, compact/full API projections,
@@ -23,7 +24,7 @@ themes, Measurement History, Focus Mode, diagnostics, drawers, sample
 inspector and paused/resumed acquisition or chart follow. No cloud service,
 external frontend assets or Node build is required. Existing schema-v8
 deployments remain on v8 until a separately operator-authorized migration;
-v0.9.2.4 introduces no schema change beyond v9.
+v0.9.2.5 introduces no schema change beyond v9.
 See [CHANGELOG.md](CHANGELOG.md) for authoritative release history and
 [docs/README.md](docs/README.md) for the complete documentation index,
 including historical reports available from their original release tags.

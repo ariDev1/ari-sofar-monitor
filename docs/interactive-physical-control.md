@@ -1724,3 +1724,22 @@ layouts, widths 420/760/960/1440/1920 px and the existing Electrical response
 panel. No physical command, production configuration, allowlist, safety
 threshold, gateway setting, acquisition worker or version was changed
 (v0.9.2.4).
+
+## 33. Compact operator toolbar corrective revision (2026-12-20, v0.9.2.5)
+
+The deployed v0.9.2.4 header was visually rejected as oversized. v0.9.2.5 keeps
+all v0.9.2.4 authoritative backend payloads and safety behavior unchanged and
+corrects only the Inverter Control toolbar presentation: a compact three-row
+toolbar (row 1 inverter/device/verified mode/actions/Close; row 2 session,
+remaining time, experimental availability, restoration reserve and permission
+restriction; row 3 readiness, restoration obligation and latest command),
+omitting command-budget fields when no session is active; a formatted floating
+Details popover that does not expand the toolbar or render raw JSON; removal of
+duplicate labels/restoration messages, oversized containers and unnecessary
+borders; and a dedicated Operating mode note grid row fixing the deployed
+overlap between verified mode, application restriction note and description.
+The toolbar targets approximately 80–105 px at 960 px and desktop widths under
+normal conditions with natural wrapping on smaller screens. Focused synthetic
+screenshots are retained outside Git under
+`/tmp/opencode/control-header-v0925/`; no physical command, safety check,
+permission, restoration protection, gateway configuration or limit is changed.
