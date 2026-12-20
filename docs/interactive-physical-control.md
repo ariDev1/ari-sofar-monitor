@@ -68,6 +68,24 @@ Timing scopes (seconds unless marked):
 * The session state label reads `Active · N min remaining`; its value still
   comes from `auth.session_remaining_s`, with no change to session logic.
 
+### Integrated electrical response chart
+
+The right-hand Inverter Control column below Experiment observation and
+Commissioning contains a collapsible, compact **Electrical response** chart.
+It reuses the shared SVG time-series renderer, stored history API, channel
+mapping, qualification indicators and trend geometry; it adds no acquisition
+path or storage. Available points cover Inverter AC, Grid (PCC), AC LOAD / EPS,
+Battery, PV/DC input and Internal live channels with compatible units on shared
+axes and separate synchronized plots for different units. Per-device browser
+preferences retain channels, default 2-minute (or selected) time range, live
+follow/pause, sample/step/trend layers, trend settings, axis bounds and
+collapse state. Sample click inspection shows stored provenance and raw words.
+Vertical markers come from persisted control audit evidence: verified readback
+parameter changes carry concise labels (for example `Mode 0 → 3`,
+`Bup 100 → 350 W`), while refused, failed, uncertain and unverified outcomes use
+distinct marker classes and never appear as verified parameter changes. The
+existing bottom Measurement history panel is unchanged.
+
 ## 1. Implemented operator controls and workflow
 
 Opening the viewer → selecting ARI (`inverter_home`) → opening the EMS workspace

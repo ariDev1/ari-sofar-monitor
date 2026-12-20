@@ -9,6 +9,9 @@ import {
   interactiveControlRestorationAuthorization, interactiveControlReconcile,
 } from "./api.js";
 import {baselineForField, getBaselineState} from "./baseline.js";
+import {
+  loadResponseWorkspace, mountResponseCard, pauseResponseWorkspace,
+} from "./control-response.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const REFRESH_MS = 5000;
@@ -1467,7 +1470,8 @@ function mountSkeleton() {
   controlsColumn.append(settingsCard, gridBlock, remoteBlock, scheduleBlock,
     acLoadScopeNote);
   const observationColumn = el("div", {className: "control-observation-column"});
-  observationColumn.append(experimentCard, commissioning);
+  const responseCard = mountResponseCard();
+  observationColumn.append(experimentCard, commissioning, responseCard);
   const mainGrid = el("div", {className: "control-main-grid"});
   mainGrid.append(controlsColumn, observationColumn);
   shell.append(statusBand, settingsStatus, mainGrid, authModal);
@@ -1687,12 +1691,21 @@ function resetWorkspaceForDevice(deviceId) {
   // mountSkeleton() and updated in place; never clear them on device switches.
 }
 
+function notifyControlState(payload) {
+  if (!payload?.device_id || typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("ari:control-state", {
+    detail: {deviceId: payload.device_id,
+      recent_events: payload.recent_events || []},
+  }));
+}
+
 function applyControlResult(result) {
   if (result?.state) {
     if (localOperations.has(state.deviceId)) state.controller?.abort();
     state.control = result.state;
     state.controlDeviceId = state.deviceId;
     state.error = false;
+    notifyControlState(result.state);
   }
 }
 
@@ -4015,6 +4028,7 @@ async function refresh() {
     state.control = data;
     state.controlDeviceId = deviceId;
     state.error = false;
+    notifyControlState(data);
     updateTimer();
     queueRender();
   } catch (error) {
@@ -4269,6 +4283,13 @@ async function runPhysicalSequence(values, label) {
     } else {
       state.message = (applied.status === "PHYSICAL_WRITE_FAILED" ? "Command failed — " : "Command refused — ") +
         conciseRefusal(label, applied);
+    }
+    if (applied.physical_transmission === true || applied.outcome_unknown ||
+        applied.result_classification === "readback_mismatch") {
+      window.dispatchEvent(new CustomEvent("ari:control-command-completed", {
+        detail: {deviceId, verified: applied.request_status === "success" &&
+          applied.readback?.match === true},
+      }));
     }
   } catch (error) {
     if (deviceId === state.deviceId) state.message = `Command response unavailable — verify outcome · ${error?.message || error}`;
@@ -4552,6 +4573,12 @@ async function restoreAndFinish() {
       : await interactiveControlRestore(deviceId, phase("Preparing restoration"));
     if (deviceId !== state.deviceId) return;
     applyControlResult(restored);
+    if (restored.physical_transmission === true ||
+        restored.restoration_verified === true || restored.outcome_unknown) {
+      window.dispatchEvent(new CustomEvent("ari:control-command-completed", {
+        detail: {deviceId, verified: restored.restoration_verified === true},
+      }));
+    }
     if (restored.request_status !== "success" ||
         !(restored.restoration_verified === true || restored.status === "ALREADY_ORIGINAL_NO_WRITE")) {
       if (restored.status === "REFUSED_GATEWAY_UNAVAILABLE" ||
@@ -4689,6 +4716,7 @@ export async function loadControlWorkspace(deviceId) {
   if (!state.mounted) mountSkeleton();
   state.active = true;
   updateTimer();
+  loadResponseWorkspace(deviceId).catch(console.error);
   if (changed) state.generation++;
   if (state.timers.refresh === null) {
     state.timers.refresh = setInterval(() => {
@@ -4707,6 +4735,7 @@ export async function loadControlWorkspace(deviceId) {
 export function pauseControlWorkspace() {
   if (!state.active && state.timers.refresh === null && state.controller === null) return;
   state.active = false;
+  pauseResponseWorkspace();
   updateTimer();
   if (state.timers.refresh !== null) {
     clearInterval(state.timers.refresh);

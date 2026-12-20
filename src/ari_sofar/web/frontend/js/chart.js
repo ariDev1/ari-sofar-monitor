@@ -2,14 +2,14 @@
 //
 // Drawing follows the proven measurement history plot: stored samples are
 // connected with a gap-aware step/hold trace (trend.js), axes use readable
-// "nice" ticks, active power is zero-centred with an explicit zero reference,
-// and verified control events are drawn as labelled vertical markers. Series
+// "nice" ticks, signed power channels are zero-centred with an explicit zero
+// reference, and verified control events are drawn as vertical markers. Series
 // paths are always unfilled lines; no filled polygons are created here.
 //
 // Live polls update the existing SVG nodes, path data and text in place. Axes,
 // labels, traces and markers are only rebuilt when their structure (dimensions,
 // tick count, series set or event identity set) actually changes.
-import {stepPath} from "./trend.js";
+import {monotonePath, rollingTrend, stepPath} from "./trend.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const chartState = new WeakMap();
@@ -102,13 +102,15 @@ function emptyCache(svg, width, height, emptyMessage) {
   return state;
 }
 
-function buildCache(svg, width, height, xTickCount) {
+function buildCache(svg, width, height, xTickCount, optionsKey) {
   svg.replaceChildren();
+  const sampleLayer = svgNode("g", {class: "control-chart-samples"});
   const state = {
     empty: false,
     width,
     height,
     xTickCount,
+    optionsKey,
     xGrid: [],
     xLabels: [],
     yGrid: [],
@@ -121,11 +123,12 @@ function buildCache(svg, width, height, xTickCount) {
       class: "control-chart-axis-label", "text-anchor": "end",
     }, "UTC"),
     series: new Map(),
+    sampleLayer,
     events: [],
     eventSignature: null,
   };
   svg.append(state.zeroLine, state.axisLeft, state.axisBottom,
-    state.unitLabel, state.utcLabel);
+    state.unitLabel, state.utcLabel, sampleLayer);
   chartState.set(svg, state);
   return state;
 }
@@ -133,36 +136,47 @@ function buildCache(svg, width, height, xTickCount) {
 function ensureSeries(state, svg, item) {
   let entry = state.series.get(item.key);
   if (entry) return entry;
+  const trendPath = svgNode("path", {
+    fill: "none",
+    class: `control-chart-trend control-series-${item.cls}`,
+    "data-series": item.key,
+    "aria-label": `${item.label || item.key} derived trend`,
+  });
   const path = svgNode("path", {
     fill: "none",
     class: `control-chart-series control-series-${item.cls}`,
     "data-series": item.key,
-    "aria-label": `${item.label || item.key} gap-aware step trace of live samples`,
+    "aria-label": `${item.label || item.key} gap-aware step trace of stored samples`,
   });
   const circle = svgNode("circle", {
     r: 0, class: `control-chart-point control-series-${item.cls}`,
     "data-series": item.key,
   });
-  svg.append(path, circle);
-  entry = {path, circle};
+  svg.insertBefore(trendPath, state.sampleLayer);
+  svg.insertBefore(path, state.sampleLayer);
+  svg.insertBefore(circle, state.sampleLayer);
+  entry = {path, circle, trendPath};
   state.series.set(item.key, entry);
   return entry;
 }
 
-function renderEvents(svg, state, visibleEvents, geometry) {
+function renderEvents(svg, state, visibleEvents, geometry, eventLabels) {
   const {left, top, plotBottom, plotRight, plotWidth, x} = geometry;
   const signature = visibleEvents.map(event =>
-    `${event.eventId || event.index}:${event.at}:${event.label || ""}:${event.summary || ""}`).join("|");
+    `${event.eventId || event.index}:${event.at}:${event.state || ""}:${event.label || ""}:${event.summary || ""}`).join("|")
+    + `|labels:${eventLabels ? "1" : "0"}`;
   if (signature !== state.eventSignature) {
     for (const entry of state.events) {
       entry.marker.remove();
-      entry.label.remove();
+      entry.label?.remove();
     }
     state.events = visibleEvents.map((event, index) => {
       const marker = svgNode("line", {
-        class: "control-chart-event history-command-event",
+        class: "control-chart-event history-command-event" +
+          (event.state ? ` control-event-${event.state}` : ""),
         "data-event-type": event.eventType || "control_event",
         "data-event-id": event.eventId || "",
+        "data-command-state": event.state || "",
         "data-parameter-change": event.parameterChange ? "true" : "false",
       });
       marker.append(svgNode("title", {}, [
@@ -170,11 +184,16 @@ function renderEvents(svg, state, visibleEvents, geometry) {
         event.summary || "",
         event.at ? new Date(event.at).toISOString() : "",
       ].filter(Boolean).join(" · ")));
-      const label = svgNode("text", {
-        class: "control-chart-event-label",
-        "data-event-id": event.eventId || "",
-      }, (event.label || event.eventType || "change").slice(0, 26));
-      svg.append(marker, label);
+      let label = null;
+      if (eventLabels) {
+        label = svgNode("text", {
+          class: "control-chart-event-label" +
+            (event.state ? ` control-event-label-${event.state}` : ""),
+          "data-event-id": event.eventId || "",
+        }, (event.label || event.eventType || "change").slice(0, 32));
+        svg.append(label);
+      }
+      svg.append(marker);
       return {marker, label, event, index};
     });
     state.eventSignature = signature;
@@ -185,14 +204,16 @@ function renderEvents(svg, state, visibleEvents, geometry) {
     setAttrs(entry.marker, {
       x1: eventX, x2: eventX, y1: top, y2: plotBottom,
     });
-    const anchor = eventX > left + plotWidth * 0.72 ? "end" : "start";
-    const labelX = anchor === "end"
-      ? Math.max(left + 2, eventX - 3)
-      : Math.min(plotRight - 2, Math.max(left + 2, eventX + 3));
-    setAttrs(entry.label, {
-      x: labelX, y: top + 10 + (index % 2) * 11, "text-anchor": anchor,
-    });
-    setText(entry.label, (event.label || event.eventType || "change").slice(0, 26));
+    if (entry.label) {
+      const anchor = eventX > left + plotWidth * 0.72 ? "end" : "start";
+      const labelX = anchor === "end"
+        ? Math.max(left + 2, eventX - 3)
+        : Math.min(plotRight - 2, Math.max(left + 2, eventX + 3));
+      setAttrs(entry.label, {
+        x: labelX, y: top + 10 + (index % 2) * 11, "text-anchor": anchor,
+      });
+      setText(entry.label, (event.label || event.eventType || "change").slice(0, 32));
+    }
     const title = entry.marker.querySelector("title");
     if (title) setText(title, [
       event.label || event.eventType || "verified parameter change",
@@ -208,13 +229,29 @@ export function renderTimeSeriesChart(svg, {
   unit = "W",
   gapSeconds = 6,
   emptyMessage = "Waiting for live electrical samples…",
+  startTime = null,
+  endTime = null,
+  signed = true,
+  yMin = null,
+  yMax = null,
+  interactive = false,
+  selectedPointKey = null,
+  onPointClick = null,
+  trend = null,
+  eventLabels = true,
 } = {}) {
   if (!svg) return;
   const {width, height} = chartDimensions(svg);
   const prepared = series.map(item => ({
     ...item,
     points: (item.points || [])
-      .map(point => ({time: finiteNumber(point.time), value: finiteNumber(point.value)}))
+      .map(point => ({
+        time: finiteNumber(point.time),
+        value: finiteNumber(point.value),
+        pointKey: point.key ?? null,
+        sample: point.sample ?? null,
+        indicator: point.indicator ?? null,
+      }))
       .filter(point => point.time !== null && point.value !== null)
       .sort((a, b) => a.time - b.time),
   }));
@@ -236,11 +273,16 @@ export function renderTimeSeriesChart(svg, {
   const plotRight = left + plotWidth;
   const plotBottom = top + plotHeight;
   const xTickCount = width < 320 ? 3 : 4;
+  const trendEnabled = Boolean(trend?.enabled);
+  const optionsKey = [
+    interactive ? "i" : "-", eventLabels ? "l" : "-",
+    trendEnabled ? `t:${trend.windowSeconds}:${trend.method}` : "-",
+  ].join("|");
 
   let state = chartState.get(svg);
   if (!state || state.empty || state.width !== width || state.height !== height ||
-      state.xTickCount !== xTickCount) {
-    state = buildCache(svg, width, height, xTickCount);
+      state.xTickCount !== xTickCount || state.optionsKey !== optionsKey) {
+    state = buildCache(svg, width, height, xTickCount, optionsKey);
   }
   if (svg.getAttribute("viewBox") !== `0 0 ${width} ${height}`) {
     svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
@@ -251,26 +293,59 @@ export function renderTimeSeriesChart(svg, {
       ...event, at: finiteNumber(event.at), index,
     }))
     .filter(event => event.at !== null);
-  let xMin = Math.min(...samples.map(point => point.time));
-  let xMaxRaw = Math.max(...samples.map(point => point.time));
-  // Include nearby verified change markers in the visible time domain so a
-  // marker that arrives between live samples is not hidden until the next one.
-  for (const event of allEvents) {
-    if (event.at >= xMin - 120000 && event.at <= xMaxRaw + 120000) {
-      xMin = Math.min(xMin, event.at);
-      xMaxRaw = Math.max(xMaxRaw, event.at);
+  const fixedStart = finiteNumber(startTime);
+  const fixedEnd = finiteNumber(endTime);
+  let xMin, xMaxRaw;
+  if (fixedStart !== null && fixedEnd !== null && fixedEnd > fixedStart) {
+    xMin = fixedStart;
+    xMaxRaw = fixedEnd;
+  } else {
+    xMin = Math.min(...samples.map(point => point.time));
+    xMaxRaw = Math.max(...samples.map(point => point.time));
+    // Include nearby verified change markers in the visible time domain so a
+    // marker that arrives between live samples is not hidden until the next one.
+    for (const event of allEvents) {
+      if (event.at >= xMin - 120000 && event.at <= xMaxRaw + 120000) {
+        xMin = Math.min(xMin, event.at);
+        xMaxRaw = Math.max(xMaxRaw, event.at);
+      }
     }
   }
   const xMax = xMaxRaw > xMin ? xMaxRaw : xMin + 1000;
-  // Active power is signed: keep zero centred in the visible range so the
-  // zero reference is always explicitly visible, including while values are
-  // small or all on one side of zero.
-  const maxAbs = Math.max(0, ...samples.map(point => Math.abs(point.value)));
-  const limit = maxAbs > 0 ? maxAbs * 1.1 : 1;
-  const yMin = -limit;
-  const yMax = limit;
+  let minimum, maximum;
+  const explicitMin = finiteNumber(yMin);
+  const explicitMax = finiteNumber(yMax);
+  if (explicitMin !== null && explicitMax !== null && explicitMin >= explicitMax) {
+    emptyCache(svg, width, height, "Invalid Y-axis range · minimum must be less than maximum");
+    return;
+  }
+  if (signed) {
+    const maxAbs = Math.max(0, ...samples.map(point => Math.abs(point.value)));
+    const limit = maxAbs > 0 ? maxAbs * 1.1 : 1;
+    minimum = -limit;
+    maximum = limit;
+  } else {
+    minimum = Math.min(...samples.map(point => point.value));
+    maximum = Math.max(...samples.map(point => point.value));
+    if (!(maximum > minimum)) {
+      const padding = Math.max(1, Math.abs(minimum) * 0.1);
+      minimum -= padding;
+      maximum += padding;
+    } else {
+      const padding = Math.max(0.01, (maximum - minimum) * 0.1,
+        Math.abs(minimum) * 0.005);
+      minimum -= padding;
+      maximum += padding;
+    }
+  }
+  if (explicitMin !== null) minimum = explicitMin;
+  if (explicitMax !== null) maximum = explicitMax;
+  if (!(maximum > minimum)) {
+    emptyCache(svg, width, height, "Invalid Y-axis range · minimum must be less than maximum");
+    return;
+  }
   const x = time => left + ((time - xMin) / Math.max(1, xMax - xMin)) * plotWidth;
-  const y = value => top + (1 - (value - yMin) / (yMax - yMin)) * plotHeight;
+  const y = value => top + (1 - (value - minimum) / (maximum - minimum)) * plotHeight;
   const clamp = value => Math.max(top, Math.min(plotBottom - 1, value));
 
   ensureCount(state.xGrid, Math.max(0, xTickCount - 2), () =>
@@ -291,7 +366,7 @@ export function renderTimeSeriesChart(svg, {
     setText(label, utcClock(at));
   });
 
-  const ticks = niceTickValues(yMin, yMax, plotHeight < 140 ? 3 : 4);
+  const ticks = niceTickValues(minimum, maximum, plotHeight < 140 ? 3 : 4);
   if (!ticks.some(value => Math.abs(value) < 1e-9)) ticks.push(0);
   ticks.sort((a, b) => a - b);
   const visibleTicks = ticks.filter(value => {
@@ -322,6 +397,7 @@ export function renderTimeSeriesChart(svg, {
   if (state.axisBottom.parentNode !== svg) svg.append(state.axisBottom);
   if (state.unitLabel.parentNode !== svg) svg.append(state.unitLabel);
   if (state.utcLabel.parentNode !== svg) svg.append(state.utcLabel);
+  if (state.sampleLayer.parentNode !== svg) svg.append(state.sampleLayer);
   setAttrs(state.axisLeft, {x1: left, y1: top, x2: left, y2: plotBottom});
   setAttrs(state.axisBottom, {x1: left, y1: plotBottom, x2: plotRight, y2: plotBottom});
   setAttrs(state.unitLabel, {x: 4, y: top - 7});
@@ -329,17 +405,34 @@ export function renderTimeSeriesChart(svg, {
   setAttrs(state.utcLabel, {x: plotRight, y: top - 7});
 
   const activeKeys = new Set();
+  const pointNodes = [];
   for (const item of prepared) {
     activeKeys.add(item.key);
     const entry = ensureSeries(state, svg, item);
+    const stroke = item.color || "var(--accent)";
+    const dash = item.dash || null;
     setAttrs(entry.path, {
-      class: `control-chart-series control-series-${item.cls}`,
+      class: `control-chart-series control-series-${item.cls}` +
+        (item.estimated ? " is-estimated" : ""),
       "data-series": item.key,
       fill: "none",
+      stroke,
+      "stroke-width": item.strokeWidth || 1.6,
+      "stroke-dasharray": dash || "none",
+    });
+    setAttrs(entry.trendPath, {
+      class: `control-chart-trend control-series-${item.cls}`,
+      "data-series": item.key,
+      fill: "none",
+      stroke,
+      "stroke-width": 1.2,
+      opacity: 0.65,
+      "stroke-dasharray": item.trendDash || "4 3",
     });
     if (!item.points.length) {
       setAttrs(entry.path, {d: ""});
       setAttrs(entry.circle, {r: 0});
+      setAttrs(entry.trendPath, {d: ""});
       continue;
     }
     const geometry = stepPath(item.points, {x, y, gapSeconds, clamp});
@@ -350,28 +443,82 @@ export function renderTimeSeriesChart(svg, {
         "data-segments": geometry.segments,
       });
     }
+    if (trendEnabled) {
+      const trendPoints = rollingTrend(item.points, {
+        windowSeconds: trend.windowSeconds || 15,
+        method: trend.method || "mean",
+        gapSeconds,
+        minSamples: 3,
+      });
+      const trendGeometry = trendPoints.length > 1 ?
+        monotonePath(trendPoints, {x, y, gapSeconds, clamp}) : null;
+      setAttrs(entry.trendPath, {
+        d: trendGeometry?.d || "",
+        "data-segments": trendGeometry?.segments || 0,
+      });
+    } else {
+      setAttrs(entry.trendPath, {d: ""});
+    }
     if (item.points.length === 1) {
       const point = item.points[0];
       setAttrs(entry.circle, {
         cx: x(point.time).toFixed(1),
         cy: clamp(y(point.value)).toFixed(1),
         r: 3,
+        fill: stroke,
       });
     } else {
       setAttrs(entry.circle, {r: 0});
+    }
+    if (interactive) {
+      for (const point of item.points) {
+        const px = x(point.time), actualY = y(point.value), py = clamp(actualY);
+        const pointKey = `${item.key}|${point.pointKey ?? `${point.time}:${point.value}`}`;
+        const sampleInfo = point.indicator || point.sample?.indicator || {};
+        const selected = selectedPointKey && selectedPointKey === pointKey;
+        const circle = svgNode("circle", {
+          cx: px.toFixed(2),
+          cy: py.toFixed(2),
+          r: selected ? 3.6 : 2.1,
+          fill: stroke,
+          class: "control-chart-sample" + (selected ? " is-selected" : ""),
+          opacity: selected ? 1 : 0.78,
+          stroke: selected ? "var(--text)" : "none",
+          "stroke-width": selected ? 1.3 : 0,
+          "data-series": item.key,
+          "data-point-key": pointKey,
+          "data-measurement-id": point.sample?.measurement_id ?? null,
+          "data-evidence-id": point.sample?.evidence_id ?? null,
+          "data-indicator": sampleInfo.symbols || "",
+          "data-capability": point.sample?.capability_status || "",
+          "data-outside-range": actualY !== py ? "true" : "false",
+        });
+        circle.append(svgNode("title", {}, `${item.label || item.key} · ` +
+          `${new Date(point.time).toISOString()} · ${point.value} ${unit}` +
+          `${sampleInfo.symbols ? ` ${sampleInfo.originLabel || ""}` : ""}`));
+        if (onPointClick) {
+          circle.addEventListener("click", event => {
+            event.stopPropagation();
+            onPointClick(item, point);
+          });
+        }
+        pointNodes.push(circle);
+      }
     }
   }
   for (const [key, entry] of state.series) {
     if (!activeKeys.has(key)) {
       entry.path.remove();
       entry.circle.remove();
+      entry.trendPath.remove();
       state.series.delete(key);
     }
   }
+  state.sampleLayer.replaceChildren(...pointNodes);
 
   const visibleEvents = allEvents.filter(event =>
     event.at >= xMin && event.at <= xMax);
   renderEvents(svg, state, visibleEvents, {
     left, top, plotBottom, plotRight, plotWidth, x,
-  });
+  }, eventLabels);
 }
