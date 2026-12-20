@@ -72,10 +72,10 @@ export const meterComparison = (id, start, end, tolerance = 2) => get(
   `/api/v1/meters/comparison?${new URLSearchParams({meter_id: id, start, end,
     tolerance_s: tolerance})}`);
 
-async function postJson(path, body = undefined) {
+async function postJson(path, body = undefined, trace = null) {
   const response = await fetch(path, {
     method: "POST", credentials: "same-origin",
-    headers: {"Content-Type": "application/json"},
+    headers: {"Content-Type": "application/json", ...(trace ? {"X-Control-Trace": trace} : {})},
     body: JSON.stringify(body || {}),
   });
   if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
@@ -116,18 +116,18 @@ export const interactiveControlAuthorizationRevoke = id =>
   postJson(`${controlPath(id)}/authorization/revoke`, {});
 export const interactiveControlRestorationAuthorization = (id, body) =>
   postJson(`${controlPath(id)}/authorization/restore`, body);
-export const interactiveControlReconcile = id =>
-  postJson(`${controlPath(id)}/reconcile`, {});
-export const interactiveControlPropose = (id, values) =>
-  postJson(`${controlPath(id)}/propose`, {values});
-export const interactiveControlReview = id =>
-  postJson(`${controlPath(id)}/review`, {});
-export const interactiveControlApply = id =>
-  postJson(`${controlPath(id)}/apply`, {});
-export const interactiveControlRestore = id =>
-  postJson(`${controlPath(id)}/restore`, {});
-export const interactiveControlEnd = (id, body = {}) =>
-  postJson(`${controlPath(id)}/session/end`, body);
+export const interactiveControlReconcile = (id, trace) =>
+  postJson(`${controlPath(id)}/reconcile`, {}, trace);
+export const interactiveControlPropose = (id, values, trace) =>
+  postJson(`${controlPath(id)}/propose`, {values}, trace);
+export const interactiveControlReview = (id, trace) =>
+  postJson(`${controlPath(id)}/review`, {}, trace);
+export const interactiveControlApply = (id, trace) =>
+  postJson(`${controlPath(id)}/apply`, {}, trace);
+export const interactiveControlRestore = (id, trace) =>
+  postJson(`${controlPath(id)}/restore`, {}, trace);
+export const interactiveControlEnd = (id, body = {}, trace) =>
+  postJson(`${controlPath(id)}/session/end`, body, trace);
 export const interactiveControlResearchEnvelope = (id, body) =>
   postJson(`${controlPath(id)}/research-envelope`, body);
 export const controlEvents = (id, start, end, signal) => get(

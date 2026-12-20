@@ -349,15 +349,23 @@ async function select(id) {
 function connect() {
   if (socket) socket.close();
   socket = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/v1/measurements`);
+  const connection = socket;
   text("stream-state", "Connecting");
   socket.onopen = () => {
+    if (socket !== connection) return;
+    window.dispatchEvent(new CustomEvent("ari:progress-reset"));
     text("stream-state", "Connected");
     // Allow the first fallback watchdog to run if this socket stays silent.
     lastSocketMessageAt = Date.now() - 6000;
   };
   socket.onmessage = event => {
-    lastSocketMessageAt = Date.now();
+    if (socket !== connection) return;
     const payload = JSON.parse(event.data);
+    if (payload.type === "control_progress") {
+      window.dispatchEvent(new CustomEvent("ari:control-progress", {detail: payload}));
+      return;
+    }
+    lastSocketMessageAt = Date.now();
     window.dispatchEvent(new CustomEvent("ari:measurement-cycle", {detail: payload}));
     if (payload.device_id === selected) {
       refresh(selected, generation).catch(showError);
@@ -366,6 +374,7 @@ function connect() {
     }
   };
   socket.onclose = () => {
+    if (socket !== connection) return;
     text("stream-state", "Reconnecting");
     reconnectTimer = setTimeout(connect, 2000);
   };

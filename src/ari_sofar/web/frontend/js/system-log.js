@@ -754,7 +754,11 @@ async function loadOlder() {
 }
 
 async function catchUp() {
-  if (!state.newest || !state.open) return;
+  if (!state.open) return;
+  if (!state.newest) {
+    await reload({silent: true});
+    return;
+  }
   let cursor = state.newest;
   for (let pass = 0; pass < 4; pass += 1) {
     let params;

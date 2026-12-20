@@ -141,7 +141,9 @@ const state = {
   control: null,
   controlDeviceId: null,
   error: false,
-  busy: false,
+  localBusy: false,
+  get busy() { return this.localBusy || Boolean(activeProgress()); },
+  set busy(value) { this.localBusy = value; },
   message: "",
   scheduleDrafts: {gdes_w: null, blo_w: null, bup_w: null},
   extendedDrafts: {allowed_feed_in_w: null, allowed_grid_import_w: null},
@@ -725,7 +727,7 @@ function scheduleApplyReason(payload, manual, session, values) {
   if (!authorized) {
     return "Physical authorization missing, expired or not bound to this session — Apply disabled.";
   }
-  if (state.busy) return "Command in progress — waiting for authoritative readback…";
+  if (state.busy) return progressLabel() || "Control request in progress";
   if (verifiedActualMode(payload, manual) !== 3) return PASSIVE_REQUIRED_MESSAGE;
   for (const spec of SCHEDULE_FIELDS) {
     const value = values[spec.key];
@@ -1687,6 +1689,7 @@ function resetWorkspaceForDevice(deviceId) {
 
 function applyControlResult(result) {
   if (result?.state) {
+    if (localOperations.has(state.deviceId)) state.controller?.abort();
     state.control = result.state;
     state.controlDeviceId = state.deviceId;
     state.error = false;
@@ -2181,7 +2184,7 @@ function commandExecutionPresentation(payload, manual, session, auth, allowed, b
     return {text: "Blocked — session unbound", tone: "warning"};
   }
   if (busy) {
-    return {text: "Applying — awaiting readback", tone: "accent"};
+    return {text: "Request in progress", tone: "accent"};
   }
   if (!payload.remote_power_control?.physical_readback_complete) {
     return {text: "Blocked — readback incomplete", tone: "warning"};
@@ -2243,7 +2246,7 @@ function renderStatus(payload, manual, session) {
   const sessionSeconds = auth.session_remaining_s === null || auth.session_remaining_s === undefined
     ? null : Number(auth.session_remaining_s);
   sameText(e.sessionState, sessionActive
-    ? `Active · ${formatRemaining(sessionSeconds)}`
+    ? `Active · ${formatRemaining(sessionSeconds)} remaining`
     : "Inactive");
   sameText(e.authorizationState, auth.granted
     ? `${auth.purpose === "restore_only" ? "Restoration only" : "Authorized"} · ${formatRemaining(auth.remaining_s)}`
@@ -2275,7 +2278,7 @@ function renderStatus(payload, manual, session) {
   const commandState = commandExecutionPresentation(payload, manual, session, auth, allowed, state.busy);
   sameText(e.commandState, commandState.text);
   e.commandState.dataset.tone = commandState.tone;
-  sameText(e.message, state.message || (state.error
+  sameText(e.message, progressText() || state.message || (state.error
     ? "Temporary API failure — showing last valid state."
     : (!allowed ? (payload.control_forbidden_reason || "") : "")));
   const warningParts = [];
@@ -2618,7 +2621,7 @@ function renderSettings(payload, manual, session) {
       : !authorized
         ? "Controls locked — authorization is missing, expired or not bound to this session."
         : busy
-          ? "Command in progress — waiting for verified readback…"
+          ? "Control request in progress"
           : "Session authorized — edit values, then press Apply. Each Apply runs fresh electrical/protection preflight.");
   const mode = manual.mode_control || {};
   const liveValues = manual.live?.values || {};
@@ -3132,11 +3135,24 @@ function formatCommandTiming(timing) {
       const blockers = (wait.blocker_codes || []).join(", ") || "(none)";
       lines.push(`  Preflight wait #${wait.attempt ?? "?"} (${wait.check || "preflight"}): ` +
         `evidence=${wait.evidence_source || "acquisition"} · requested=${Boolean(wait.acquisition_requested)} · ` +
-        `waited ${formatTimingSeconds(wait.waited_s)} · evaluation ${formatTimingSeconds(wait.preflight_evaluation_s)} · ` +
+        `waited ${formatTimingSeconds(wait.waited_s)} · evaluation ${formatTimingSeconds(wait.preflight_evaluation_s)} ` +
+        `(frame ${formatTimingSeconds(wait.preflight_frame_s)}, evidence ${formatTimingSeconds(wait.preflight_evidence_s)}, ` +
+        `validation ${formatTimingSeconds(wait.preflight_validation_s)}) · ` +
         `ready=${wait.ready} · blockers=${blockers} · ` +
         `diagnostics=${JSON.stringify(wait.requested_diagnostics || [])} · ` +
         `blocks=${JSON.stringify(wait.requested_diagnostic_blocks || {})} · ` +
         `optional=${JSON.stringify(wait.requested_optional || [])}`);
+      for (const item of wait.freshness_blockers || []) {
+        lines.push(`    ${item.measurement || "?"}: source ${item.source || "unknown"} · ` +
+          `observed ${item.observed_at || "—"} · age(ref) ${formatTimingSeconds(item.age_at_frame_reference_s)} · ` +
+          `control limit ${formatTimingSeconds(item.control_max_age_s)} · ` +
+          `${item.quality || "?"}/${item.classification || "?"}`);
+      }
+      const observations = Object.values(wait.diagnostic_observations || {});
+      if (observations.length) {
+        lines.push(`    Diagnostic observations: ` + observations.map(item =>
+          `${item.plan}/${item.block}=${item.outcome}${item.latency_ms != null ? ` ${Number(item.latency_ms).toFixed(1)} ms` : ""}`).join(" · "));
+      }
     }
   }
   lines.push(`Pre-write readback: ${formatTimingSeconds(timing.pre_write_readback_s)} · ` +
@@ -3874,6 +3890,113 @@ function render() {
   renderExperiment(payload, manual, session);
 }
 
+// The browser clock spans the whole click, including all HTTP requests.
+// Other tabs can only measure the current server operation.
+const SLOW_COMMAND_MS = 5000;
+const localOperations = new Map();
+const remoteOperations = new Map();
+const sequences = new Map();
+const ownTraces = new Set();
+let progressTimer = null;
+
+function activeProgress() {
+  const local = localOperations.get(state.deviceId);
+  if (local) return local;
+  const remote = remoteOperations.get(state.deviceId);
+  return remote && currentPayload()?.session?.session_id === remote.session_id ? remote : null;
+}
+
+function progressLabel() {
+  const op = activeProgress();
+  if (!op) return "";
+  const name = ({
+    passive_schedule: "battery schedule", operating_mode: "operating mode",
+    remote_power_block: "remote power", feed_in_limit: "feed-in limit",
+    remote_on_off: "remote on/off", unbalanced_support: "unbalanced support",
+  })[op.kind] || op.kind?.replaceAll("_", " ");
+  if (!name || !op.step) return op.stage;
+  if (op.stage.startsWith("Transmitting command")) {
+    return `Restoring ${name} · ${op.step}/${op.steps} · transmission, acknowledgement and readback`;
+  }
+  const stage = op.stage === "Verifying register readback" ? `Verifying ${name}`
+    : op.stage === "Preparing restoration" ? `Restoring ${name}`
+    : `${op.stage} · ${name}`;
+  return `${stage} · ${op.step}/${op.steps}`;
+}
+
+function progressText() {
+  const op = activeProgress();
+  if (!op) return "";
+  const ms = performance.now() - op.start;
+  return `${progressLabel()} · ${(ms / 1000).toFixed(1)} s` +
+    (ms >= SLOW_COMMAND_MS ? " · taking longer than usual" : "");
+}
+
+function updateTimer() {
+  clearInterval(progressTimer);
+  if (state.active && activeProgress()) {
+    progressTimer = setInterval(() => {
+      const text = progressText();
+      if (text) sameText(state.elements.message, text);
+    }, 100);
+  }
+}
+
+function startOperation(deviceId, stage) {
+  const op = {stage, start: performance.now(), session_id: currentPayload()?.session?.session_id};
+  localOperations.set(deviceId, op);
+  state.controller?.abort();
+  updateTimer();
+  return label => {
+    let trace = null;
+    try {
+      trace = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        n => n.toString(16).padStart(2, "0")).join("");
+      ownTraces.add(trace);
+    } catch { /* Correlation is optional; the POST remains authoritative. */ }
+    if (ownTraces.size > 64) ownTraces.delete(ownTraces.values().next().value);
+    Object.assign(op, {trace, stage: label, step: null});
+    return trace;
+  };
+}
+
+function finishOperation(deviceId) {
+  const op = localOperations.get(deviceId);
+  localOperations.delete(deviceId);
+  if (state.deviceId !== deviceId) return;
+  state.busy = false;
+  state.message += ` · ${((performance.now() - op.start) / 1000).toFixed(2)} s total`;
+  updateTimer();
+  if (state.active) render();
+}
+
+function receiveProgress({detail: event}) {
+  const id = event.device_id;
+  if (!event.operation_id || !event.session_id ||
+      event.sequence <= (sequences.get(id) || 0)) return;
+  sequences.set(id, event.sequence);
+  const local = localOperations.get(id);
+  if (ownTraces.has(event.trace)) {
+    if (!local || event.trace !== local.trace || event.session_id !== local.session_id) return;
+    Object.assign(local, event);
+    if (id === state.deviceId && state.active) {
+      sameText(state.elements.message, progressText());
+      if (!state.elements.scheduleBody.hidden) sameText(state.elements.bupModeHint, progressLabel());
+    }
+    return;
+  } else if (event.finished) {
+    remoteOperations.delete(id);
+    if (!local && id === state.deviceId && event.session_id === currentPayload()?.session?.session_id) {
+      state.message = `${event.stage} · ${event.elapsed_s.toFixed(2)} s backend`;
+    }
+  } else {
+    remoteOperations.set(id, {...event, start: performance.now() - event.elapsed_s * 1000});
+  }
+  if (id !== state.deviceId || !state.active) return;
+  updateTimer();
+  queueRender();
+}
+
 async function refresh() {
   if (!state.active || !state.deviceId || state.inFlight) return;
   const generation = state.generation;
@@ -3883,7 +4006,8 @@ async function refresh() {
   state.controller = controller;
   try {
     const data = await interactiveControlState(deviceId, controller.signal);
-    if (generation !== state.generation || deviceId !== state.deviceId || !state.active) return;
+    if (controller.signal.aborted || generation !== state.generation ||
+        deviceId !== state.deviceId || !state.active) return;
     if (!data || data.contract !== "interactive_physical_control_v1" ||
         data.device_id !== deviceId || !Array.isArray(data.parameters)) {
       throw new Error("Invalid or mismatched interactive control response");
@@ -3891,6 +4015,7 @@ async function refresh() {
     state.control = data;
     state.controlDeviceId = deviceId;
     state.error = false;
+    updateTimer();
     queueRender();
   } catch (error) {
     if (error?.name === "AbortError" || generation !== state.generation ||
@@ -4083,24 +4208,38 @@ async function runPhysicalSequence(values, label) {
   if (!state.active || !state.deviceId || state.busy) return;
   const deviceId = state.deviceId;
   state.busy = true;
+  const phase = startOperation(deviceId, "Preparing command");
   state.message = `${label}: validating and reviewing…`;
   render();
   try {
-    const proposed = await interactiveControlPropose(deviceId, values);
+    const proposed = await interactiveControlPropose(deviceId, values, phase("Preparing command"));
+    if (deviceId !== state.deviceId) return;
     applyControlResult(proposed);
     if (proposed.request_status !== "success") {
       state.message = `${label} proposal refused: ${proposed.error_message || proposed.error_category || "validation failed"}`;
       return;
     }
-    const reviewed = await interactiveControlReview(deviceId);
+    const reviewed = await interactiveControlReview(deviceId, phase("Requesting command review"));
+    if (deviceId !== state.deviceId) return;
     applyControlResult(reviewed);
     if (reviewed.review?.executable !== true) {
-      state.message = `${label} not applied — prerequisites not met. No write sent.`;
+      const reason = reviewed.error_category || reviewed.review?.blockers?.[0]?.code || "prerequisites not met";
+      state.message = `Command refused — ${label} not applied — ${reason}. No write sent.`;
       return;
     }
-    const applied = await interactiveControlApply(deviceId);
+    const applied = await interactiveControlApply(deviceId, phase("Submitting command"));
+    if (deviceId !== state.deviceId) return;
     applyControlResult(applied);
-    if (applied.request_status === "success" && applied.physical_transmission === true) {
+    if (applied.outcome_unknown) {
+      state.message = `Transmission uncertain — verification required · ${applied.status || label}`;
+    } else if (applied.result_classification === "readback_mismatch") {
+      state.message = "Command failed — acknowledged but readback differs; verification required. No automatic retry.";
+    } else if (applied.request_status !== "success" &&
+        ["communication_failure", "inverter_rejection"].includes(applied.result_classification)) {
+      state.message = `Command failed — ${applied.error_category || applied.status}. No automatic retry.`;
+    } else if (applied.physical_transmission && applied.readback?.match !== true) {
+      state.message = "Readback unverified — verification required. No automatic retry.";
+    } else if (applied.request_status === "success" && applied.physical_transmission === true) {
       clearScheduleDrafts();
       state.modeDraft = null;
       if (values && ["reactive_power_setpoint_raw",
@@ -4128,13 +4267,13 @@ async function runPhysicalSequence(values, label) {
     } else if (applied.request_status === "success") {
       state.message = `${label} completed without physical transmission (${applied.status || "already original"}).`;
     } else {
-      state.message = conciseRefusal(label, applied);
+      state.message = (applied.status === "PHYSICAL_WRITE_FAILED" ? "Command failed — " : "Command refused — ") +
+        conciseRefusal(label, applied);
     }
   } catch (error) {
-    state.message = `${label} failed: ${error?.message || error}`;
+    if (deviceId === state.deviceId) state.message = `Command response unavailable — verify outcome · ${error?.message || error}`;
   } finally {
-    state.busy = false;
-    if (state.active && state.deviceId === deviceId) render();
+    finishOperation(deviceId);
   }
 }
 
@@ -4404,12 +4543,14 @@ async function restoreAndFinish() {
   }
   state.busy = true;
   state.message = "Restore and finish: restoring original configuration…";
+  const phase = startOperation(deviceId, "Preparing restoration");
   render();
   try {
     const reconciled = Boolean(state.control?.session?.recovery_requires_reconciliation);
     let restored = reconciled && !restoration.required
-      ? await interactiveControlReconcile(deviceId)
-      : await interactiveControlRestore(deviceId);
+      ? await interactiveControlReconcile(deviceId, phase("Requesting reconciliation"))
+      : await interactiveControlRestore(deviceId, phase("Preparing restoration"));
+    if (deviceId !== state.deviceId) return;
     applyControlResult(restored);
     if (restored.request_status !== "success" ||
         !(restored.restoration_verified === true || restored.status === "ALREADY_ORIGINAL_NO_WRITE")) {
@@ -4433,12 +4574,14 @@ async function restoreAndFinish() {
         return;
       }
       const blockers = (restored.blockers || []).map(item => item.code).filter(Boolean);
-      state.message = `Restore refused/failed — session remains active: ${restored.status || restored.error_category || "failure"}` +
+      state.message = (restored.outcome_unknown ? "Transmission uncertain — verification required · " : "") +
+        `Restoration incomplete — session remains active: ${restored.status || restored.error_category || "failure"}` +
         (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "");
       return;
     }
     if (state.control?.session?.recovery_requires_reconciliation) {
-      restored = await interactiveControlReconcile(deviceId);
+      restored = await interactiveControlReconcile(deviceId, phase("Requesting reconciliation"));
+      if (deviceId !== state.deviceId) return;
       applyControlResult(restored);
       if (restored.request_status !== "success" ||
           restored.restoration_verified !== true) {
@@ -4447,7 +4590,9 @@ async function restoreAndFinish() {
         return;
       }
     }
-    const ended = await interactiveControlEnd(deviceId, {revoke_authorization: true});
+    const ended = await interactiveControlEnd(deviceId, {revoke_authorization: true},
+      phase("Requesting session closure"));
+    if (deviceId !== state.deviceId) return;
     applyControlResult(ended);
     if (ended.request_status !== "success") {
       state.message = `Restoration verified but session end refused: ${ended.error_message || ended.error_category || ended.status || "failure"}`;
@@ -4473,10 +4618,9 @@ async function restoreAndFinish() {
     state.message = `Original configuration restored and verified (${restored.status}); session finished and authorization removed.` +
       (ended.authorization_revoked ? "" : " · authorization file was already absent.");
   } catch (error) {
-    state.message = `Restore and finish failed: ${error?.message || error}`;
+    if (deviceId === state.deviceId) state.message = `Restoration response unavailable — verify outcome · ${error?.message || error}`;
   } finally {
-    state.busy = false;
-    if (state.active && state.deviceId === deviceId) render();
+    finishOperation(deviceId);
   }
 }
 
@@ -4524,6 +4668,13 @@ function onMeasurementCycle(event) {
 }
 
 if (typeof window !== "undefined") {
+  window.addEventListener("ari:control-progress", receiveProgress);
+  window.addEventListener("ari:progress-reset", () => {
+    remoteOperations.clear();
+    sequences.clear();
+    updateTimer();
+    if (state.active) queueRender();
+  });
   window.addEventListener("ari:measurement-cycle", onMeasurementCycle);
   window.addEventListener("ari:baseline-change", () => queueRender());
 }
@@ -4537,10 +4688,11 @@ export async function loadControlWorkspace(deviceId) {
   if (changed) resetWorkspaceForDevice(deviceId);
   if (!state.mounted) mountSkeleton();
   state.active = true;
+  updateTimer();
   if (changed) state.generation++;
   if (state.timers.refresh === null) {
     state.timers.refresh = setInterval(() => {
-      if (state.active && !state.inFlight) refresh();
+      if (state.active && !state.inFlight && !activeProgress()) refresh();
     }, REFRESH_MS);
   }
   if (changed) {
@@ -4555,6 +4707,7 @@ export async function loadControlWorkspace(deviceId) {
 export function pauseControlWorkspace() {
   if (!state.active && state.timers.refresh === null && state.controller === null) return;
   state.active = false;
+  updateTimer();
   if (state.timers.refresh !== null) {
     clearInterval(state.timers.refresh);
     state.timers.refresh = null;
