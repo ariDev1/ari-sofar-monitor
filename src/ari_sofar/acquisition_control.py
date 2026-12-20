@@ -151,6 +151,7 @@ class AcquisitionControl:
             "diagnostic_blocks": {},
             "remaining_optional": [],
             "remaining_diagnostics": [],
+            "observations": {},
             "completed_at": None,
         }
         self._control_hold = {
@@ -191,6 +192,9 @@ class AcquisitionControl:
                         self._priority_refresh["diagnostic_blocks"]),
                     "remaining_optional": list(self._priority_refresh["remaining_optional"]),
                     "remaining_diagnostics": list(self._priority_refresh["remaining_diagnostics"]),
+                    "observations": {
+                        key: dict(value) for key, value in
+                        (self._priority_refresh.get("observations") or {}).items()},
                 },
                 "control_hold": self._control_hold_public_locked(),
             }
@@ -395,6 +399,7 @@ class AcquisitionControl:
                 "diagnostic_blocks": blocks,
                 "remaining_optional": list(optional),
                 "remaining_diagnostics": list(plans),
+                "observations": {},
                 "completed_at": None,
             }
             self._updated_at = _now()
@@ -409,6 +414,9 @@ class AcquisitionControl:
                 value[key] = list(value[key])
             value["diagnostic_blocks"] = _copy_diagnostic_blocks(
                 value.get("diagnostic_blocks", {}))
+            value["observations"] = {
+                key: dict(item) for key, item in
+                (value.get("observations") or {}).items()}
             return value
 
     def priority_refresh_pending(self):
@@ -451,7 +459,8 @@ class AcquisitionControl:
             return self.priority_refresh_snapshot()
 
     def update_priority_refresh(self, *, completed_optional=(),
-                                remaining_diagnostics=None, generation=None):
+                                remaining_diagnostics=None, generation=None,
+                                observations=None):
         with self._condition:
             state = self._priority_refresh
             if (generation is not None and
@@ -459,6 +468,9 @@ class AcquisitionControl:
                 return self.priority_refresh_snapshot()
             if not state["pending"]:
                 return self.priority_refresh_snapshot()
+            if observations is not None:
+                state["observations"] = {
+                    key: dict(item) for key, item in observations.items()}
             done = set(completed_optional or ())
             state["remaining_optional"] = [
                 name for name in state["remaining_optional"] if name not in done]
@@ -483,6 +495,9 @@ class AcquisitionControl:
                 value[key] = list(value[key])
             value["diagnostic_blocks"] = _copy_diagnostic_blocks(
                 value.get("diagnostic_blocks", {}))
+            value["observations"] = {
+                key: dict(item) for key, item in
+                (value.get("observations") or {}).items()}
             return value
 
     def begin_request(self):

@@ -330,6 +330,9 @@ function renderEventDetails(event) {
   content.append(dl);
 
   const eventDetails = event.details || {};
+  if (eventDetails.execution_timing) {
+    content.append(detailsSection("Backend execution timing", eventDetails.execution_timing));
+  }
   const transmission = eventDetails.transmission || eventDetails.modbus_acknowledgement;
   if (transmission && typeof transmission === "object") {
     const box = document.createElement("div");

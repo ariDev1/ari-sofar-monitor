@@ -534,6 +534,9 @@ def _command_event(command: Mapping[str, Any], related: list[dict[str, Any]],
         summary = completed_payload.get("summary") or _labelize(
             command.get("command_type"))
 
+    execution = verification_payload.get("timing") or verification_record.get("execution_timing")
+    if isinstance(execution, Mapping) and isinstance(execution.get("total_s"), (int, float)):
+        summary += f" · {execution['total_s']:.2f} s"
     warnings = _collect_warnings([
         validation, validation.get("preflight") if isinstance(validation, Mapping) else None,
         completed_payload, verification_record,
@@ -595,6 +598,7 @@ def _command_event(command: Mapping[str, Any], related: list[dict[str, Any]],
         "electrical_after": command.get("electrical_after"),
         "restoration_outcome": restoration,
         "timing": transmission.get("timing") or verification_payload.get("timing"),
+        "execution_timing": execution,
         "warnings": warnings,
         "blockers": blockers,
         "related_audit_events": related_public,
@@ -690,6 +694,17 @@ def _physical_standalone_event(event: Mapping[str, Any],
             label = payload.get("display_label") or "Physical restoration verified"
             summary = payload.get("summary") or (
                 "Captured original configuration restored and verified")
+    sequence_timing = None
+    steps = payload.get("restoration_steps")
+    if steps and isinstance(steps, list) and isinstance(steps[-1], Mapping):
+        last = steps[-1].get("timing")
+        # Preparation is cumulative from restore() entry, including earlier
+        # steps. The envelope's total_s alone covers only the final step.
+        if isinstance(last, Mapping) and all(isinstance(last.get(k), (int, float))
+                                             for k in ("request_preparation_s", "total_s")):
+            duration = round(last["request_preparation_s"] + last["total_s"], 3)
+            sequence_timing = {"restore_through_last_step_s": duration}
+            summary += f" · {duration:.2f} s"
     raw_restored = payload.get("restored_original_values")
     old_values = payload.get("original_values")
     new_values = raw_restored if raw_restored is not None else payload.get("current_verified_values")
@@ -699,6 +714,7 @@ def _physical_standalone_event(event: Mapping[str, Any],
     blockers = _collect_blockers(payload)
     details = {
         "record_class": "physical_event",
+        "execution_timing": sequence_timing,
         "source_table": "physical_audit_events",
         "event_id": event.get("event_id"),
         "sequence": event.get("sequence"),

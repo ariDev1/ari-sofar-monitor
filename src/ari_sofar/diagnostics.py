@@ -1015,6 +1015,7 @@ class DiagnosticsJob:
         self.priority_plans = ()
         self.priority_pending = []
         self.priority_blocks = {}
+        self.priority_block_results = {}
         self.control_hold_plans = ()
         self.plan_last_completed = {plan.name: 0.0 for plan in self.plans}
         self.plan_latencies = {plan.name: deque(maxlen=LATENCY_HISTORY)
@@ -1036,6 +1037,8 @@ class DiagnosticsJob:
                       if name in self.plan_by_name)
         if generation is not None and self.priority_generation == generation:
             return list(self.priority_pending)
+        if generation is None or self.priority_generation != generation:
+            self.priority_block_results = {}
         self.priority_generation = generation
         self.priority_plans = names
         self.priority_pending = list(names)
@@ -1198,9 +1201,38 @@ class DiagnosticsJob:
         self.mask_observed[mask_address] = self.clock()
         return words
 
+    def _record_priority_block(self, plan_name, block_name, *,
+                               outcome, request_started_at=None,
+                               response_received_at=None, latency_ms=None,
+                               decoding_outcome=None, storage_outcome=None,
+                               error=None):
+        if plan_name in self.priority_pending:
+            self.priority_block_results[f"{plan_name}:{block_name}"] = {
+                "plan": plan_name,
+                "block": block_name,
+                "outcome": outcome,
+                "success": outcome == "success" and decoding_outcome != "error",
+                "request_started_at": (
+                    request_started_at.isoformat()
+                    if isinstance(request_started_at, datetime)
+                    else request_started_at),
+                "response_received_at": (
+                    response_received_at.isoformat()
+                    if isinstance(response_received_at, datetime)
+                    else response_received_at),
+                "latency_ms": latency_ms,
+                "decode_outcome": decoding_outcome,
+                "storage_outcome": storage_outcome,
+                "error": error,
+            }
+
     def _record_skip(self, store, block, outcome, detail):
         self.plan_failed = True
         at = datetime.now(timezone.utc)
+        if self.plan is not None:
+            self._record_priority_block(
+                self.plan.name, block.name, outcome=outcome,
+                request_started_at=at, error=detail)
         store.add_auxiliary_block(self.snapshot_id, block.name, BlockResult(
             block.name, block.address, block.count, at, None, None, None,
             outcome, detail))
@@ -1469,6 +1501,14 @@ class DiagnosticsJob:
                 self.definitions)
         self.deferrals = 0
         self.last_result = result
+        self._record_priority_block(
+            plan.name, block.name, outcome=result.outcome,
+            request_started_at=result.request_started_at,
+            response_received_at=result.response_received_at,
+            latency_ms=result.latency_ms,
+            decoding_outcome=result.decoding_outcome,
+            storage_outcome=result.storage_outcome,
+            error=result.error)
         self.last_decision = {
             "status": "requested", "request": True, "plan": plan.name,
             "block": block.name, "outcome": result.outcome}

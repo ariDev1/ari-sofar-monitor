@@ -18,6 +18,8 @@ import time
 import uuid
 from typing import Any, Mapping, Sequence
 
+from ari_sofar.control import progress
+
 from ari_sofar.command.physical import (
     ARI_DEVICE_ID, ARI_FIRMWARE, ARI_PROTOCOL_VERSION,
     PhysicalCommissioningError, build_physical_restoration_plan,
@@ -205,6 +207,18 @@ DEFAULT_RESTORE_RECOVERY_WAIT_S = 90.0
 DEFAULT_APPLY_RECOVERY_WAIT_S = 20.0
 DEFAULT_POST_WRITE_REFRESH_WAIT_S = 25.0
 CONTROL_ACQUISITION_OPTIONAL = ("state", "dc_bus_voltage")
+# Required measurements refreshed by an essential electrical/optional cycle.
+# Diagnostic-derived evidence (faults, BMS, mode, passive config) is excluded.
+ELECTRICAL_ONLY_FRESHNESS_MEASUREMENTS = frozenset({
+    "pcc_active_power_total_w", "pcc_l1_active_power_w",
+    "pcc_l2_active_power_w", "pcc_l3_active_power_w",
+    "inverter_active_power_total_w", "l1_active_power_w",
+    "l2_active_power_w", "l3_active_power_w",
+    "battery_power_w", "battery_voltage_v", "battery_current_a",
+    "battery_soc_pct", "battery_temperature_c", "pv_power_w",
+    "dc_bus_voltage_v", "inverter_operating_state",
+    "load_active_power_total_w",
+})
 CONTROL_ACQUISITION_DIAGNOSTICS = (
     "fault_status", "bms", "energy_storage_mode",
     "passive_configuration", "passive_scheduling", "battery_limits")
@@ -1388,6 +1402,7 @@ def _build_readiness(runtime, device, *, evidence=None, frame=None) -> dict[str,
     return payload
 
 
+@progress.measured("live_snapshot")
 def _live_payload(runtime, device, *, frame=None) -> dict[str, Any]:
     config = getattr(runtime, "ems_config", None) or default_disabled_config()
     options = config.validation.validation_options()
@@ -3531,6 +3546,7 @@ class InteractiveControlManager:
             }
         return None
 
+    @progress.measured("gateway_probe")
     def _probe_gateway_capability_result(self, device):
         probe = getattr(self, "gateway_command_capability_probe", None)
         if probe is None:
@@ -3637,6 +3653,7 @@ class InteractiveControlManager:
     def _open_audit(self) -> ControlAuditStore:
         return ControlAuditStore(_control_audit_path(self.runtime))
 
+    @progress.measured("audit")
     def _record_event(self, session: Mapping[str, Any], event_type: str,
                       payload: Mapping[str, Any]) -> None:
         audit_session_id = session.get("audit_session_id")
@@ -3679,6 +3696,7 @@ class InteractiveControlManager:
                                                     LABOR_DEVICE_ID)
         return current, ari, labor
 
+    @progress.measured("state", "Updating control state")
     def state(self, device_id: str) -> dict[str, Any]:
         device = self._device(device_id)
         forbidden = self._forbidden(device)
@@ -5965,10 +5983,11 @@ class InteractiveControlManager:
         session = self._sessions.get(device.id)
         if session is None:
             raise ValueError("No active interactive control session; request a session first")
+        progress.stage(session_id=session.get("session_id"))
         return device, session
 
     def propose(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        with self._command_lock:
+        with progress.command_lock(self._command_lock):
             error = None
             with self._lock:
                 try:
@@ -6937,7 +6956,7 @@ class InteractiveControlManager:
 
     def review(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         review_started = time.perf_counter()
-        with self._command_lock:
+        with progress.command_lock(self._command_lock):
             error = None
             with self._lock:
                 try:
@@ -7130,6 +7149,7 @@ class InteractiveControlManager:
                 f"Configured {device.name} slave_id must match authorization slave_id")
         return authorization, None, None
 
+    @progress.measured("frame")
     def _fresh_frame_for_physical(self, device):
         config = getattr(self.runtime, "ems_config", None) or default_disabled_config()
         options = config.validation.validation_options()
@@ -7218,6 +7238,7 @@ class InteractiveControlManager:
         """Record that the captured session uses the 0x1104 remote on/off path."""
         self._mark_recovery_capture(session, "remote_on_off_used")
 
+    @progress.measured("audit")
     def _physical_audit_event(self, session, event_type: str,
                               payload: Mapping[str, Any]) -> None:
         audit_session_id = session.get("audit_session_id")
@@ -7358,6 +7379,8 @@ class InteractiveControlManager:
             "pending_diagnostic_blocks": current.get("diagnostic_blocks") or {},
             "requested_at": req.get("requested_at"),
             "completed_at": current.get("completed_at"),
+            "diagnostic_observations": dict(
+                current.get("observations") or {}),
             "note": ("Fresh acquisition via existing single-owner worker was "
                      "requested without relaxing thresholds or protections"),
         }
@@ -7446,7 +7469,9 @@ class InteractiveControlManager:
                             action: str = "apply",
                             register_address: int | None = None):
         frame = self._fresh_frame_for_physical(device)
-        evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
+        with progress.timed("evidence"):
+            evidence = read_persisted_control_evidence(
+                self.runtime.queries.path, device.id)
         if register_address is not None:
             register = register_address
         elif authorization is not None:
@@ -7584,6 +7609,7 @@ class InteractiveControlManager:
             register_address=register_address, register_width=register_width,
             recovery_wait_s=recovery_wait_s, timing=timing)
         timing["total_s"] = round(time.perf_counter() - started, 3)
+        timing.update(progress.operation_timing())
         outcome = dict(outcome)
         with self._lock:
             mode_after = ((session.get("current_verified") or
@@ -7992,6 +8018,7 @@ class InteractiveControlManager:
                         and item.get("register_width") == width]
             if len(matching) == 1:
                 plan["command_id"] = matching[0].get("command_id", plan["command_id"])
+        progress.stage("Reading persisted telemetry")
         live_before = _live_payload(self.runtime, device)
         electrical_before = self._electrical_snapshot(live_before)
 
@@ -8172,6 +8199,7 @@ class InteractiveControlManager:
             {OPERATING_MODE_REGISTER_ADDRESS: "operating_mode",
              COMMAND_REGISTER_ADDRESS: "unbalanced_support"}.get(register))
         if gateway_command_id is not None:
+            progress.stage("Checking gateway capability")
             gateway_capability = self._gateway_capability_for_command(
                 device, gateway_command_id)
             gateway_unavailable = bool(
@@ -8292,6 +8320,8 @@ class InteractiveControlManager:
                 (*preflight_plans, "passive_scheduling")))
         preflight_blocks = dict(preflight_spec.get("diagnostic_blocks") or {})
         initial_evidence_source = None
+        refresh_plans = preflight_plans
+        refresh_blocks = preflight_blocks
         while True:
             # First evaluate the already persisted telemetry through the
             # unchanged fail-closed freshness/protection policy. Only when
@@ -8320,14 +8350,18 @@ class InteractiveControlManager:
                 }
                 evidence_source = "existing_fresh_persisted_evidence"
             else:
+                progress.stage("Refreshing required measurements")
                 refresh_started = time.perf_counter()
                 last_control_acquisition = self._request_control_acquisition(
                     acquisition_control, reason=f"preflight:{action}",
-                    wait_s=refresh_wait, diagnostics_plans=preflight_plans,
-                    diagnostic_blocks=preflight_blocks)
+                    wait_s=refresh_wait, diagnostics_plans=refresh_plans,
+                    diagnostic_blocks=refresh_blocks)
                 refresh_elapsed = time.perf_counter() - refresh_started
                 evidence_source = "fresh_priority_acquisition"
+            progress.stage("Checking telemetry freshness")
             evaluation_started = time.perf_counter()
+            attempt_wall_start = iso_now()
+            component_before = progress.timing_values()
             preflight, frame = self._physical_preflight(
                 device, session, authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
@@ -8335,6 +8369,52 @@ class InteractiveControlManager:
                 current_mode=current_verified.get("energy_storage_mode"),
                 action=action, register_address=register)
             evaluation_elapsed = time.perf_counter() - evaluation_started
+            component_after = progress.timing_values()
+            component_s = {
+                name: round(max(0.0, component_after.get(name, 0.0) -
+                                component_before.get(name, 0.0)), 4)
+                for name in ("frame", "evidence")
+            }
+            validation_s = round(max(
+                0.0, evaluation_elapsed - component_s["frame"] -
+                component_s["evidence"]), 4)
+            freshness_blockers = []
+            for item in preflight.get("blockers") or []:
+                if not isinstance(item, Mapping) or item.get(
+                        "code") != "required_measurement_not_control_fresh":
+                    continue
+                name = item.get("measurement")
+                measurement = (frame.measurements.get(name)
+                               if frame is not None and name else None)
+                evaluation = (DEFAULT_FRESHNESS_POLICY.classify(
+                    measurement, name, reference_time=frame.reference_time)
+                    if measurement is not None and frame is not None else None)
+                observed = measurement.observed_at if measurement else None
+                observed_ts = parse_timestamp(observed) if observed else None
+                attempt_ts = parse_timestamp(attempt_wall_start)
+                freshness_blockers.append({
+                    "measurement": name,
+                    "quality": measurement.quality if measurement else "missing",
+                    "classification": (evaluation.classification
+                                       if evaluation is not None else None),
+                    "observed_at": observed,
+                    "cycle_id": measurement.cycle_id if measurement else None,
+                    "measurement_id": (measurement.measurement_id
+                                       if measurement else None),
+                    "block_id": measurement.block_id if measurement else None,
+                    "source": measurement.source if measurement else None,
+                    "age_at_frame_reference_s": (
+                        round(measurement.age_s, 3)
+                        if measurement is not None and
+                        measurement.age_s is not None else None),
+                    "age_at_attempt_start_s": (
+                        round((attempt_ts - observed_ts).total_seconds(), 3)
+                        if attempt_ts is not None and observed_ts is not None
+                        else None),
+                    "control_max_age_s": (
+                        DEFAULT_FRESHNESS_POLICY.rule_for(name).control_max_age_s
+                        if name else None),
+                })
             attempts += 1
             if initial_evidence_source is None:
                 initial_evidence_source = evidence_source
@@ -8362,8 +8442,20 @@ class InteractiveControlManager:
                     "completed": bool(last_control_acquisition.get("completed")),
                     "timed_out": bool(last_control_acquisition.get("timed_out")),
                     "preflight_evaluation_s": round(evaluation_elapsed, 3),
+                    "preflight_frame_s": component_s["frame"],
+                    "preflight_evidence_s": component_s["evidence"],
+                    "preflight_validation_s": validation_s,
+                    "attempt_reference_time": attempt_wall_start,
+                    "frame_reference_time": (
+                        frame.reference_time if frame is not None else None),
+                    "freshness_blockers": freshness_blockers,
+                    "diagnostic_observations": (
+                        last_control_acquisition.get(
+                            "diagnostic_observations") or {}),
                     "ready": bool(preflight.get("ready")),
                     "blocker_codes": blocker_codes,
+                    "next_refresh_diagnostics": list(refresh_plans),
+                    "next_refresh_diagnostic_blocks": dict(refresh_blocks),
                 })
             if preflight.get("ready"):
                 break
@@ -8373,6 +8465,28 @@ class InteractiveControlManager:
                     code not in RETRYABLE_FRESHNESS_BLOCKER_CODES
                     for code in blocker_codes):
                 break
+            # If every remaining blocker is electrical/optional telemetry
+            # freshness, a new essential cycle refreshes it without repeating
+            # reviewed diagnostics that just completed. Any other blocker
+            # (including diagnostic-derived or blocked diagnostic evidence)
+            # retains the full requested plan.
+            only_electrical_freshness = bool(
+                freshness_blockers and
+                all(code == "required_measurement_not_control_fresh"
+                    for code in blocker_codes) and
+                all(item.get("measurement") in
+                    ELECTRICAL_ONLY_FRESHNESS_MEASUREMENTS
+                    for item in freshness_blockers))
+            refresh_plans = () if only_electrical_freshness else preflight_plans
+            refresh_blocks = {} if only_electrical_freshness else preflight_blocks
+            if timing is not None:
+                timing["preflight_waits"][-1]["next_refresh_diagnostics"] = list(
+                    refresh_plans)
+                timing["preflight_waits"][-1][
+                    "next_refresh_diagnostic_blocks"] = dict(refresh_blocks)
+                timing["preflight_waits"][-1][
+                    "diagnostic_fetch_skipped_as_fresh"] = (
+                        only_electrical_freshness)
             if attempts >= 2:
                 if recovery_wait_requested <= 0:
                     break
@@ -8430,6 +8544,7 @@ class InteractiveControlManager:
         # Pause/drain monitoring before the fresh pre-write readback and keep
         # the single serial owner quiet until write+readback finishes. This
         # avoids gateway_busy races and preserves exact channel ownership.
+        progress.stage("Waiting for communication channel")
         gate_pause_started = time.perf_counter()
         control, should_resume, gate_note = self._acquire_acquisition_gate(device.id)
         if timing is not None:
@@ -8445,6 +8560,7 @@ class InteractiveControlManager:
 
         try:
             # Fresh live readback immediately before transmission. No write yet.
+            progress.stage("Reading current register values")
             pre_readback_started = time.perf_counter()
             try:
                 pre_readback = self._readback_with_scope(client, register, width)
@@ -8635,8 +8751,10 @@ class InteractiveControlManager:
             if is_feed_in_limit else [proposed_value])
         nonce = str(uuid.uuid4())
         request_id = str(uuid.uuid4())
+        progress.stage("Capturing pre-write telemetry")
         attempt_before = self._electrical_snapshot(
             _live_payload(self.runtime, device))
+        progress.stage("Recording command attempt")
         self._physical_audit_event(session, "physical_command_attempt_prepared", {
             "action": action,
             "request_id": request_id,
@@ -8659,6 +8777,7 @@ class InteractiveControlManager:
             physical_state["command_count"] = count + 1
         envelope = None
         error = None
+        progress.stage("Transmitting command · acknowledgement and readback")
         write_started = time.perf_counter()
         try:
             try:
@@ -8688,6 +8807,7 @@ class InteractiveControlManager:
             release_gate()
 
         if error is not None:
+            progress.stage("Recording communication failure")
             transmission = error.envelope or {
                 "request_status": "failure",
                 "error_category": error.category,
@@ -8754,6 +8874,7 @@ class InteractiveControlManager:
             })
             return outcome
 
+        progress.stage("Requesting post-write telemetry")
         post_refresh_started = time.perf_counter()
         telemetry_refresh = self._request_post_write_telemetry_refresh(control)
         if timing is not None:
@@ -8766,6 +8887,7 @@ class InteractiveControlManager:
                 not telemetry_refresh.get("completed"))
             timing["post_write_refresh_pending_diagnostics"] = list(
                 telemetry_refresh.get("pending_diagnostics") or [])
+        progress.stage("Verifying register readback")
         readback_verify_started = time.perf_counter()
         readback_words = envelope.get("readback_raw_words")
         readback_valid = (isinstance(readback_words, list) and
@@ -8819,6 +8941,7 @@ class InteractiveControlManager:
                 "combined gateway call and readback_s is local response "
                 "decode/verification.")
         # Resume polling only after the acquisition gate has been released.
+        progress.stage("Reading post-write telemetry")
         cycle_wait_started = time.perf_counter()
         live_after, new_cycle_observed = self._wait_for_post_write_cycle(
             device, live_before.get("cycle_id"))
@@ -8839,6 +8962,7 @@ class InteractiveControlManager:
         if is_block:
             readback["decoded"] = readback_value
             readback["register_width"] = width
+        progress.stage("Recording readback evidence")
         self._record_physical_command_audit(
             session, plan, preflight, envelope, readback,
             electrical_before, electrical_after, True)
@@ -9047,6 +9171,7 @@ class InteractiveControlManager:
             action=action, changes=changes, review=review,
             register_address=COMMAND_REGISTER_ADDRESS)
 
+    @progress.measured("audit")
     def _record_physical_command_audit(self, session, plan, preflight,
                                        transmission, readback,
                                        electrical_before, electrical_after,
@@ -9069,7 +9194,7 @@ class InteractiveControlManager:
 
     def apply(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         apply_started = time.perf_counter()
-        with self._command_lock:
+        with progress.command_lock(self._command_lock):
             error = None
             with self._lock:
                 try:
@@ -9553,7 +9678,7 @@ class InteractiveControlManager:
 
     def restore(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         restore_started = time.perf_counter()
-        with self._command_lock:
+        with progress.command_lock(self._command_lock):
             error = None
             with self._lock:
                 try:
@@ -9638,6 +9763,7 @@ class InteractiveControlManager:
                 return {**outcome, "state": self.state(device_id)}
             # Fresh command-specific telemetry is acquired inside each
             # restoration step preflight; no redundant full-plan refresh here.
+            progress.stage("Validating restoration authorization")
             _auth_probe, _ = self._physical_authorization_for(device)
             evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
             readiness = _build_readiness(self.runtime, device, evidence=evidence)
@@ -9768,6 +9894,8 @@ class InteractiveControlManager:
                     current_verified = dict(
                         session.get("current_verified") or original)
 
+                if self._has_uncertain_writes(session):
+                    progress.stage("Reconciling uncertain writes")
                 reconciliation = self._reconcile_uncertain_writes(
                     device, session, authorization)
                 if not reconciliation.get("reconciled"):
@@ -10127,7 +10255,9 @@ class InteractiveControlManager:
 
                 step_outcomes = []
                 completed_steps = []
-                for step in steps_plan:
+                for index, step in enumerate(steps_plan, 1):
+                    progress.stage("Preparing restoration", step=index,
+                                   steps=len(steps_plan), kind=step["kind"])
                     register = step["register_address"]
                     width = step["register_width"]
                     if step["kind"] == "passive_schedule":
@@ -10820,7 +10950,7 @@ class InteractiveControlManager:
 
     def reconcile_restored_session(self, device_id: str) -> dict[str, Any]:
         """Read-only confirmation after externally verified emergency restoration."""
-        with self._command_lock:
+        with progress.command_lock(self._command_lock):
             with self._lock:
                 try:
                     device, session = self._require_session(device_id)
@@ -10836,6 +10966,7 @@ class InteractiveControlManager:
                 return {"request_status": "failure",
                         "error_category": "acquisition_unavailable"}
             spec = COMMAND_PREFLIGHT_ACQUISITION[OPERATING_MODE_REGISTER_ADDRESS]
+            progress.stage("Refreshing required measurements")
             refreshed = self._request_control_acquisition(
                 control, reason="reconcile:restored_original",
                 diagnostics_plans=spec["diagnostics_plans"],
@@ -10917,12 +11048,13 @@ class InteractiveControlManager:
 
     def end_session(self, device_id: str,
                     body: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        with self._command_lock:
+        with progress.command_lock(self._command_lock):
             device = self._device(device_id)
             session = None
             with self._lock:
                 session = self._sessions.get(device.id)
                 if session is not None:
+                    progress.stage(session_id=session.get("session_id"))
                     differences = self._restoration_differences(session)
                     uncertain_writes = self._uncertain_writes(session)
                     if not differences and not uncertain_writes and not session.get(

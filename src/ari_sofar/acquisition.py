@@ -801,6 +801,8 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                             remaining_diagnostics=(
                                 diagnostics_job.priority_pending_names()
                                 if ancillary_ok and active else None),
+                            observations=getattr(
+                                diagnostics_job, "priority_block_results", {}),
                             generation=priority.get("generation"))
                     # else already updated above
                 wait = 0.0
