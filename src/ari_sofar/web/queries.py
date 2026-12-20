@@ -1035,9 +1035,13 @@ class EvidenceQueries:
         return comparison
 
     def _latest_internal_mask(self, db, device_id):
+        # Match the (device_id, name, block_id DESC) index directly. Using
+        # the generic successful-block index would scan every newer electrical
+        # block when an internal-mask block has not been read recently.
         row = db.execute("""
-            SELECT * FROM blocks WHERE device_id=? AND name='internal_mask'
-              AND outcome='success' AND raw_words_json IS NOT NULL
+            SELECT * FROM blocks
+            WHERE device_id=? AND name='internal_mask'
+              AND +outcome='success' AND raw_words_json IS NOT NULL
             ORDER BY block_id DESC LIMIT 1
         """, (device_id,)).fetchone()
         return _block(row) if row is not None else None
