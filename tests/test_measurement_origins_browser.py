@@ -16,11 +16,16 @@ from test_diagnostic_browser import diagnostic_service  # noqa: F401
 POWER_POSITIVE = "rgb(255, 83, 72)"
 POWER_NEGATIVE = "rgb(43, 255, 136)"
 WARNING = "rgb(255, 176, 0)"
-APPARENT = "rgb(139, 165, 197)"
-PF = "rgb(178, 199, 185)"
-NONACTIVE = "rgb(130, 155, 154)"
+VOLTAGE = "rgb(53, 224, 255)"
+CURRENT = "rgb(46, 230, 196)"
+REACTIVE = "rgb(255, 176, 0)"
+APPARENT = "rgb(166, 205, 188)"
+PF = "rgb(166, 205, 188)"
+NONACTIVE = "rgb(166, 205, 188)"
 DEFAULT_TEXT = "rgb(217, 255, 230)"
 MUTED = "rgb(107, 138, 122)"
+ZERO = "rgb(143, 183, 165)"
+UNAVAILABLE = "rgb(92, 124, 108)"
 
 
 def indicator(page, selector):
@@ -52,6 +57,14 @@ def read_cell(page, channel):
     }""", channel)
 
 
+def _render_fresh(page, device_id):
+    page.evaluate("""async id => {
+      const measurements = await import('/static/js/measurements.js');
+      const snapshot = await (await fetch(`/api/v1/devices/${id}/latest`)).json();
+      measurements.renderMeasurements(snapshot, {id}, {fresh: true});
+    }""", device_id)
+
+
 def open_history(page, service):
     page.add_init_script(
         "try{localStorage.setItem('ari-sofar-viewer-theme', 'instrument')}catch(e){}")
@@ -71,12 +84,13 @@ def test_measurement_symbol_semantics_and_tooltips(workspace_service):
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         open_viewer(page, workspace_service)
+        _render_fresh(page, workspace_service["first"].id)
         # Directly reported supported values have no origin symbol.
         reported = read_cell(page, "ac_voltage_l1")
         assert reported["symbol"] == ""
         assert reported["origin"] == "reported"
         assert reported["badge"] is False
-        assert reported["colour"] == DEFAULT_TEXT
+        assert reported["colour"] == VOLTAGE
         direct_power = read_cell(page, "inverter_active_power_l1")
         assert direct_power["symbol"] == ""
         assert direct_power["origin"] == "reported"
@@ -84,7 +98,7 @@ def test_measurement_symbol_semantics_and_tooltips(workspace_service):
         apparent = read_cell(page, "inverter_apparent_power_l1")
         assert apparent["symbol"] == "*"
         assert apparent["origin"] == "calculated"
-        assert apparent["colour"] == DEFAULT_TEXT
+        assert apparent["colour"] == APPARENT
         assert "S = U_RMS × I_RMS" in apparent["title"]
         assert "Calculated by ARI SOFAR Monitor" in apparent["title"]
         assert "Source measurements:" in apparent["title"]
@@ -234,6 +248,7 @@ def test_diagnostic_color_restoration_and_warning_independence(diagnostic_servic
         page.locator("#device-select").select_option(device_id)
         page.locator("#footer-cycle").get_by_text("SYNTHETIC LABOR").wait_for(timeout=8000)
         page.wait_for_timeout(700)
+        _render_fresh(page, device_id)
         l1 = page.locator("td[data-channel=inverter_active_power_l1]")
         l3 = page.locator("td[data-channel=inverter_active_power_l3]")
         assert l1.locator(".measurement-indicator").inner_text() == "†"
@@ -259,8 +274,8 @@ def test_diagnostic_color_restoration_and_warning_independence(diagnostic_servic
         n = page.locator("td[data-channel=inverter_non_active_power_l1]")
         assert pf.locator(".measurement-indicator").inner_text() == "*†"
         assert n.locator(".measurement-indicator").inner_text() == "*†"
-        assert pf.locator("strong").evaluate("e => getComputedStyle(e).color") == DEFAULT_TEXT
-        assert n.locator("strong").evaluate("e => getComputedStyle(e).color") == DEFAULT_TEXT
+        assert pf.locator("strong").evaluate("e => getComputedStyle(e).color") == PF
+        assert n.locator("strong").evaluate("e => getComputedStyle(e).color") == APPARENT
         assert pf.locator(".meter-level.pos").evaluate(
             "e => getComputedStyle(e).backgroundColor") == PF
         assert "PF = P / S" in pf.locator("strong").get_attribute("title")
@@ -304,11 +319,11 @@ def test_stale_warning_color_remains_operational(workspace_service):
         assert page.locator("#ac-stale").is_visible()
         assert page.locator("#ac-stale").evaluate(
             "e => getComputedStyle(e).color") == WARNING
-        # Stale is an operational warning; measurement values keep their own
-        # colors and symbols rather than becoming warning-colored.
+        # Stale is an operational warning; the numeric value retains its text
+        # and symbol but uses the standard muted neutral quality token.
         apparent = read_cell(page, "inverter_apparent_power_l1")
         assert apparent["symbol"] == "*"
-        assert apparent["colour"] == DEFAULT_TEXT
+        assert apparent["colour"] == UNAVAILABLE
         page.close()
         browser.close()
 
@@ -447,9 +462,8 @@ def test_quadrant_readout_symbols_and_geometry_preserved(workspace_service):
         assert rows["Active power (P)"]["symbol"] == ""
         # Existing geometry and sign color are unchanged by presentation.
         assert readouts["plotWidth"] == readouts["plotHeight"]
-        assert rows["Active power (P)"]["colour"] == POWER_POSITIVE or \
-            rows["Active power (P)"]["colour"] == POWER_NEGATIVE or \
-            rows["Active power (P)"]["colour"] == "rgb(107, 138, 122)"
+        assert rows["Active power (P)"]["colour"] in (
+            POWER_POSITIVE, POWER_NEGATIVE, ZERO, UNAVAILABLE)
         page.locator("[data-focus-toggle=quadrant]").click()
         page.wait_for_timeout(600)
         focused = page.evaluate("""() => {

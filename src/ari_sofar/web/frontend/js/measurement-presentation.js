@@ -19,12 +19,16 @@ export const INDICATOR_LEGEND = Object.freeze([
   Object.freeze({symbol: INDICATOR_SYMBOL.calculated,
     label: "Calculated by ARI SOFAR Monitor"}),
   Object.freeze({symbol: INDICATOR_SYMBOL.qualified,
-    label: "Diagnostic or unvalidated source"}),
+    label: "Diagnostic or unvalidated source or direction"}),
   Object.freeze({symbol: INDICATOR_SYMBOL.estimated,
     label: "Estimated from an explicit assumption"}),
   Object.freeze({symbol: INDICATOR_SYMBOL.unavailable,
     label: "Unavailable measurement"}),
 ]);
+
+export const DIRECTION_QUALIFICATION_TEXT =
+  "Active-power direction unvalidated: native sign is preserved, but the " +
+  "measurement direction is not independently validated; directional colors withheld";
 
 const UNVALIDATED_STATUSES = new Set([
   "candidate", "documented_unverified", "unvalidated", "unverified",
@@ -256,6 +260,7 @@ const ELIGIBILITY_TEXT = Object.freeze({
 export function qualificationDescription(measurement) {
   const kind = qualificationKind(measurement);
   if (!kind) return "";
+  if (kind === "unvalidated_direction") return DIRECTION_QUALIFICATION_TEXT;
   if (measurement.diagnostic_display === true ||
       measurement.basis === "diagnostic_mask_unsupported_phase_active_power") {
     return "Diagnostic or unvalidated reported source: capability mask declares this " +
@@ -287,7 +292,9 @@ export function qualificationDescription(measurement) {
 export function measurementIndicator(measurement, options = {}) {
   const unavailable = isUnavailableMeasurement(measurement, options);
   const calculated = !unavailable && isCalculatedMeasurement(measurement);
-  const qualified = !unavailable && isQualifiedMeasurement(measurement);
+  const directionUnvalidated = !unavailable && options.direction?.unvalidated === true;
+  const qualified = !unavailable &&
+    (isQualifiedMeasurement(measurement) || directionUnvalidated);
   const estimated = !unavailable && isEstimatedMeasurement(measurement);
   const symbols = unavailable ? "" :
     `${calculated ? INDICATOR_SYMBOL.calculated : ""}` +
@@ -308,8 +315,13 @@ export function measurementIndicator(measurement, options = {}) {
     estimated && !calculated ? "Estimated from an explicit assumption" :
     origin === "diagnostic" ? "Diagnostic stored observation" :
     "Directly reported measurement";
-  const qualification = unavailable ? null : qualificationKind(measurement);
-  const qualificationText = unavailable ? "" : qualificationDescription(measurement);
+  const baseQualification = unavailable ? null : qualificationKind(measurement);
+  const qualification = baseQualification ||
+    (directionUnvalidated ? "unvalidated_direction" : null);
+  const qualificationText = unavailable ? "" :
+    [qualificationDescription(measurement),
+      directionUnvalidated ? DIRECTION_QUALIFICATION_TEXT : null]
+      .filter(Boolean).join("; ");
   const sourceLocation = calculationSourceLocation(measurement);
   const location = calculationLocation(measurement);
   const quantity = calculationQuantity(measurement);
@@ -376,7 +388,7 @@ export function measurementIndicator(measurement, options = {}) {
   const description = lines.join(". ") + (lines.length ? "." : "");
   const symbolLabels = [
     calculated ? "asterisk: calculated by ARI SOFAR Monitor" : null,
-    qualified ? "dagger: diagnostic or unvalidated measurement source" : null,
+    qualified ? "dagger: diagnostic or unvalidated measurement source or direction" : null,
     estimated ? "approximately equal: estimated quantity relying on an explicit assumption" : null,
   ].filter(Boolean).join("; ");
   const accessibleLabel = [
@@ -386,7 +398,7 @@ export function measurementIndicator(measurement, options = {}) {
   ].filter(Boolean).join(". ");
   return {
     calculated, qualified, estimated, unavailable,
-    qualification, origin, originLabel, symbols,
+    qualification, qualificationText, origin, originLabel, symbols,
     formula, assumption, sourceLocation, location, quantity, version,
     estimateStatus: estimationStatus, sourceQualification, topology,
     eligibility, eligibilityLabel, sources, sourceText, withheld,

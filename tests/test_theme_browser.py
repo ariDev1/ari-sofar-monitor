@@ -1,4 +1,4 @@
-"""Browser acceptance for the complete ARI Emonio Viewer v0.4.32 theme system.
+"""Browser acceptance for the complete ARI Emonio Viewer v0.4.33 theme system and ARI Electrical Visualization Standard.
 
 Synthetic isolated fixtures only; no physical device or operational service is
 used. Assertions consume computed browser styles, not chart pixels.
@@ -16,12 +16,23 @@ REFERENCE_THEMES = {
         "--text": "#edf3f8", "--muted": "#92a2b2",
         "--accent": "#70d7ff", "--good": "#76e2a0", "--warning": "#ffd166",
         "--danger": "#ff7d7d", "--inset": "#0e141b",
+        "--electrical-voltage": "#70d7ff",
+        "--electrical-current": "#4fd1c5",
+        "--electrical-active-forward": "#ff7d7d",
+        "--electrical-active-reverse": "#76e2a0",
+        "--electrical-active-zero": "#9aa9b8",
+        "--electrical-reactive": "#ffd166",
+        "--electrical-apparent": "#a7b4c1",
+        "--electrical-pf": "#a7b4c1",
+        "--electrical-frequency": "#a7b4c1",
+        "--electrical-unavailable": "#6f7f8f",
         "--plot-grid": "#2a3744", "--plot-grid-minor": "#1a2a35",
         "--plot-axis": "#60758a", "--plot-zero": "#7b91a5",
-        "--phase-a": "#70d7ff", "--phase-b": "#76e2a0",
-        "--phase-c": "#ffd166", "--phase-t": "#ff8bd1",
-        "--plot-p": "#ffb454", "--plot-q": "#4fd1c5",
-        "--plot-angle": "#c6a0ff",
+        "--phase-a": "#70d7ff", "--phase-b": "#b7a6ff",
+        "--phase-c": "#ff8bd1", "--phase-t": "#dce6ee",
+        "--plot-p": "#ff7d7d",
+        "--plot-q": "#ffd166",
+        "--plot-angle": "#a7b4c1",
         "--accent-soft": "rgba(112, 215, 255, 0.08)",
         "--accent-soft-2": "rgba(80, 183, 219, 0.1)",
         "--danger-soft": "rgba(174, 70, 70, 0.08)",
@@ -31,7 +42,8 @@ REFERENCE_THEMES = {
         "--legend-border": "rgba(96, 117, 138, 0.55)",
         "--plot-frame": "rgba(113, 151, 180, 0.04)",
         "--density-cell-stroke": "rgba(237, 243, 248, 0.28)",
-        "--trace-u-label": "#9dcde2", "--trace-i-label": "#c7b783",
+        "--trace-u-label": "#70d7ff",
+        "--trace-i-label": "#4fd1c5",
         "--scope-ok-border": "#4cbf8a", "--scope-ok-text": "#79e5ad",
         "--scope-hold-border": "#b99a45", "--scope-hold-text": "#e2c361",
         "--scope-connect-border": "#4f9fcb",
@@ -48,12 +60,23 @@ REFERENCE_THEMES = {
         "--text": "#16202a", "--muted": "#4f6174",
         "--accent": "#0069a8", "--good": "#1c7a44", "--warning": "#8a5a00",
         "--danger": "#bc3030", "--inset": "#e6ebf0",
+        "--electrical-voltage": "#0069a8",
+        "--electrical-current": "#00776a",
+        "--electrical-active-forward": "#bc3030",
+        "--electrical-active-reverse": "#1c7a44",
+        "--electrical-active-zero": "#4f6174",
+        "--electrical-reactive": "#8a5a00",
+        "--electrical-apparent": "#52616f",
+        "--electrical-pf": "#52616f",
+        "--electrical-frequency": "#52616f",
+        "--electrical-unavailable": "#667480",
         "--plot-grid": "#c2ced8", "--plot-grid-minor": "#d3dce2",
         "--plot-axis": "#75889b", "--plot-zero": "#4c6072",
-        "--phase-a": "#0069a8", "--phase-b": "#1c7a44",
-        "--phase-c": "#8f6600", "--phase-t": "#ad1f76",
-        "--plot-p": "#a85a00", "--plot-q": "#00776a",
-        "--plot-angle": "#673ab0",
+        "--phase-a": "#0069a8", "--phase-b": "#5b3fa3",
+        "--phase-c": "#ad1f76", "--phase-t": "#536577",
+        "--plot-p": "#bc3030",
+        "--plot-q": "#8a5a00",
+        "--plot-angle": "#52616f",
         "--accent-soft": "rgba(0, 105, 168, 0.1)",
         "--accent-soft-2": "rgba(0, 105, 168, 0.12)",
         "--danger-soft": "rgba(188, 48, 48, 0.08)",
@@ -63,7 +86,8 @@ REFERENCE_THEMES = {
         "--legend-border": "rgba(110, 132, 152, 0.6)",
         "--plot-frame": "rgba(60, 90, 110, 0.08)",
         "--density-cell-stroke": "rgba(22, 32, 42, 0.4)",
-        "--trace-u-label": "#0069a8", "--trace-i-label": "#7a5f00",
+        "--trace-u-label": "#0069a8",
+        "--trace-i-label": "#00776a",
         "--scope-ok-border": "#1c7a44", "--scope-ok-text": "#1c7a44",
         "--scope-hold-border": "#8f6600", "--scope-hold-text": "#7a5200",
         "--scope-connect-border": "#0069a8",
@@ -80,12 +104,23 @@ REFERENCE_THEMES = {
         "--text": "#d9ffe6", "--muted": "#6b8a7a",
         "--accent": "#35e0ff", "--good": "#2bff88", "--warning": "#ffb000",
         "--danger": "#ff5348", "--inset": "#060b0e",
+        "--electrical-voltage": "#35e0ff",
+        "--electrical-current": "#2ee6c4",
+        "--electrical-active-forward": "#ff5348",
+        "--electrical-active-reverse": "#2bff88",
+        "--electrical-active-zero": "#8fb7a5",
+        "--electrical-reactive": "#ffb000",
+        "--electrical-apparent": "#a6cdbc",
+        "--electrical-pf": "#a6cdbc",
+        "--electrical-frequency": "#a6cdbc",
+        "--electrical-unavailable": "#5c7c6c",
         "--plot-grid": "#14342a", "--plot-grid-minor": "#0d241d",
         "--plot-axis": "#2e6b57", "--plot-zero": "#4da37f",
-        "--phase-a": "#ffe600", "--phase-b": "#00d5ff",
-        "--phase-c": "#ff4fd8", "--phase-t": "#7cff6b",
-        "--plot-p": "#ffb000", "--plot-q": "#00d5ff",
-        "--plot-angle": "#c792ff",
+        "--phase-a": "#35e0ff", "--phase-b": "#c792ff",
+        "--phase-c": "#ff7ad9", "--phase-t": "#d9ffe6",
+        "--plot-p": "#ff5348",
+        "--plot-q": "#ffb000",
+        "--plot-angle": "#a6cdbc",
         "--accent-soft": "rgba(53, 224, 255, 0.1)",
         "--accent-soft-2": "rgba(53, 224, 255, 0.14)",
         "--danger-soft": "rgba(255, 83, 72, 0.1)",
@@ -95,7 +130,8 @@ REFERENCE_THEMES = {
         "--legend-border": "rgba(63, 107, 88, 0.6)",
         "--plot-frame": "rgba(43, 255, 136, 0.06)",
         "--density-cell-stroke": "rgba(217, 255, 230, 0.3)",
-        "--trace-u-label": "#8fe6ff", "--trace-i-label": "#ffd97a",
+        "--trace-u-label": "#35e0ff",
+        "--trace-i-label": "#2ee6c4",
         "--scope-ok-border": "#2bff88", "--scope-ok-text": "#2bff88",
         "--scope-hold-border": "#ffb000", "--scope-hold-text": "#ffb000",
         "--scope-connect-border": "#35e0ff",
@@ -110,33 +146,33 @@ REFERENCE_THEMES = {
 
 SOFAR_AUTHORITIES = {
     "dark": {
-        "--phase-l1": "#70d7ff", "--phase-l2": "#76e2a0",
-        "--phase-l3": "#ffd166", "--phase-total": "#edf3f8",
-        "--quantity-voltage": "#55c7f3", "--quantity-current": "#42d6b0",
-        "--quantity-reactive": "#9d94e8", "--quantity-apparent": "#8ba5c5",
-        "--quantity-nonactive": "#829b9a", "--quantity-pf": "#b2c7b9",
-        "--quantity-frequency": "#c8d9e5", "--quantity-soc": "#42b8a0",
-        "--quantity-zero": "#92a2b2",
+        "--phase-l1": "#70d7ff", "--phase-l2": "#b7a6ff",
+        "--phase-l3": "#ff8bd1", "--phase-total": "#dce6ee",
+        "--quantity-voltage": "#70d7ff", "--quantity-current": "#4fd1c5",
+        "--quantity-reactive": "#ffd166", "--quantity-apparent": "#a7b4c1",
+        "--quantity-nonactive": "#a7b4c1", "--quantity-pf": "#a7b4c1",
+        "--quantity-frequency": "#a7b4c1", "--quantity-soc": "#42b8a0",
+        "--quantity-zero": "#9aa9b8",
         "--power-positive": "#ff7d7d", "--power-negative": "#76e2a0",
     },
     "light": {
-        "--phase-l1": "#0069a8", "--phase-l2": "#1c7a44",
-        "--phase-l3": "#8f6600", "--phase-total": "#16202a",
+        "--phase-l1": "#0069a8", "--phase-l2": "#5b3fa3",
+        "--phase-l3": "#ad1f76", "--phase-total": "#536577",
         "--quantity-voltage": "#0069a8", "--quantity-current": "#00776a",
-        "--quantity-reactive": "#673ab0", "--quantity-apparent": "#4c6072",
-        "--quantity-nonactive": "#4f6174", "--quantity-pf": "#3f604f",
-        "--quantity-frequency": "#3f5568", "--quantity-soc": "#1c7a44",
+        "--quantity-reactive": "#8a5a00", "--quantity-apparent": "#52616f",
+        "--quantity-nonactive": "#52616f", "--quantity-pf": "#52616f",
+        "--quantity-frequency": "#52616f", "--quantity-soc": "#1c7a44",
         "--quantity-zero": "#4f6174",
         "--power-positive": "#bc3030", "--power-negative": "#1c7a44",
     },
     "instrument": {
-        "--phase-l1": "#35e0ff", "--phase-l2": "#6dd69c",
-        "--phase-l3": "#ebc65b", "--phase-total": "#e2e8f0",
-        "--quantity-voltage": "#55c7f3", "--quantity-current": "#42d6b0",
-        "--quantity-reactive": "#9d94e8", "--quantity-apparent": "#8ba5c5",
-        "--quantity-nonactive": "#829b9a", "--quantity-pf": "#b2c7b9",
-        "--quantity-frequency": "#c8d9e5", "--quantity-soc": "#42b8a0",
-        "--quantity-zero": "#6b8a7a",
+        "--phase-l1": "#35e0ff", "--phase-l2": "#c792ff",
+        "--phase-l3": "#ff7ad9", "--phase-total": "#d9ffe6",
+        "--quantity-voltage": "#35e0ff", "--quantity-current": "#2ee6c4",
+        "--quantity-reactive": "#ffb000", "--quantity-apparent": "#a6cdbc",
+        "--quantity-nonactive": "#a6cdbc", "--quantity-pf": "#a6cdbc",
+        "--quantity-frequency": "#a6cdbc", "--quantity-soc": "#42b8a0",
+        "--quantity-zero": "#8fb7a5",
         "--power-positive": "#ff5348", "--power-negative": "#2bff88",
     },
 }
@@ -156,7 +192,7 @@ def _expect_rgb(hex_value):
         int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16))
 
 
-def test_reference_themes_match_emonio_viewer_v0432_tokens(workspace_service):
+def test_reference_themes_match_emonio_viewer_v0433_standard_tokens(workspace_service):
     playwright = pytest.importorskip("playwright.sync_api")
     with playwright.sync_playwright() as tool:
         browser = tool.chromium.launch()
@@ -241,6 +277,11 @@ def test_theme_changes_update_every_so_far_component_immediately(workspace_servi
         page.on("console", lambda message: errors.append(message.text)
                 if message.type == "error" else None)
         open_viewer(page, workspace_service, theme=None)
+        page.evaluate("""async id => {
+          const measurements = await import('/static/js/measurements.js');
+          const snapshot = await (await fetch(`/api/v1/devices/${id}/latest`)).json();
+          measurements.renderMeasurements(snapshot, {id}, {fresh: true});
+        }""", workspace_service["first"].id)
         page.locator("#show-l1").check()
         page.wait_for_timeout(250)
         # Open one drawer to include drawer/dialog surfaces in the theme check.
@@ -271,7 +312,7 @@ def test_theme_changes_update_every_so_far_component_immediately(workspace_servi
                 dc: style('.dc-panel').backgroundColor,
                 science: style('.science-panel').backgroundColor,
                 chart: style('.chart-wrap').backgroundColor,
-                text: style('.ac-table td strong').color,
+                text: style('.identity strong').color,
                 muted: style('.ac-table tbody th').color,
                 button: style('#history-pause').backgroundColor,
                 themeButton: style('#theme-toggle').backgroundColor,
@@ -349,9 +390,9 @@ def test_theme_init_runs_before_styles_without_inline_script(workspace_service):
         page.goto(workspace_service["url"])
         html = page.content()
         head = html.split("</head>", 1)[0]
-        assert 'src="/static/js/theme-init.js"' in head
-        assert head.index('src="/static/js/theme-init.js"') < \
-            head.index('href="/static/css/base.css"')
+        assert 'src="/static/js/theme-init.js' in head
+        assert head.index('src="/static/js/theme-init.js') < \
+            head.index('href="/static/css/base.css')
         assert "<script>" not in head and "<script type=\"module\">" not in head
         # Even with the application module blocked, the stored theme is applied
         # by the synchronous head script before stylesheets paint.

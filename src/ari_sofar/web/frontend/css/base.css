@@ -1,6 +1,6 @@
 :root {
   color-scheme: dark;
-  /* ARI Emonio Viewer v0.4.32 theme tokens · Dark (default). */
+  /* ARI Electrical Visualization Standard · Reference Emonio v0.4.33, Dark (default). */
   --bg: #0c1014;
   --surface: #121820;
   --surface-2: #171f29;
@@ -12,18 +12,36 @@
   --good: #76e2a0;
   --warning: #ffd166;
   --danger: #ff7d7d;
+  /*
+   * ARI Electrical Visualization Standard.
+   * Quantity colors describe measurements. Operational state colors
+   * (--good, --warning, --danger, --accent) remain reserved for status and
+   * user-interface actions outside electrical measurement encoding.
+   */
+  --electrical-voltage: #70d7ff;
+  --electrical-current: #4fd1c5;
+  --electrical-active-forward: #ff7d7d;
+  --electrical-active-reverse: #76e2a0;
+  --electrical-active-zero: #9aa9b8;
+  --electrical-reactive: #ffd166;
+  --electrical-apparent: #a7b4c1;
+  --electrical-pf: #a7b4c1;
+  --electrical-frequency: #a7b4c1;
+  --electrical-unavailable: #6f7f8f;
+  /* Inset plot/control surfaces, grid strokes, and trace colors. */
   --inset: #0e141b;
   --plot-grid: #2a3744;
   --plot-grid-minor: #1a2a35;
   --plot-axis: #60758a;
   --plot-zero: #7b91a5;
+  /* Channel identification colors; never permanent directional red/green. */
   --phase-a: #70d7ff;
-  --phase-b: #76e2a0;
-  --phase-c: #ffd166;
-  --phase-t: #ff8bd1;
-  --plot-p: #ffb454;
-  --plot-q: #4fd1c5;
-  --plot-angle: #c6a0ff;
+  --phase-b: #b7a6ff;
+  --phase-c: #ff8bd1;
+  --phase-t: #dce6ee;
+  --plot-p: var(--electrical-active-forward);
+  --plot-q: var(--electrical-reactive);
+  --plot-angle: var(--electrical-apparent);
   --accent-soft: rgba(112, 215, 255, 0.08);
   --accent-soft-2: rgba(80, 183, 219, 0.1);
   --danger-soft: rgba(174, 70, 70, 0.08);
@@ -33,8 +51,8 @@
   --legend-border: rgba(96, 117, 138, 0.55);
   --plot-frame: rgba(113, 151, 180, 0.04);
   --density-cell-stroke: rgba(237, 243, 248, 0.28);
-  --trace-u-label: #9dcde2;
-  --trace-i-label: #c7b783;
+  --trace-u-label: var(--electrical-voltage);
+  --trace-i-label: var(--electrical-current);
   --scope-ok-border: #4cbf8a;
   --scope-ok-text: #79e5ad;
   --scope-hold-border: #b99a45;
@@ -52,24 +70,24 @@
   --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 
-  /* SOFAR semantic extensions · Dark. Same electrical meaning across themes. */
+  /* SOFAR semantic extensions · Dark. Aliases mirror the shared standard. */
   --warn-soft: var(--warn-tone-bg);
   --overlay-shadow: 0 8px 20px rgba(0, 0, 0, 0.6);
-  --quantity-voltage: #55c7f3;
-  --quantity-current: #42d6b0;
-  --quantity-reactive: #9d94e8;
-  --quantity-apparent: #8ba5c5;
-  --quantity-nonactive: #829b9a;
-  --quantity-pf: #b2c7b9;
-  --quantity-frequency: #c8d9e5;
+  --quantity-voltage: #70d7ff;
+  --quantity-current: #4fd1c5;
+  --quantity-reactive: #ffd166;
+  --quantity-apparent: #a7b4c1;
+  --quantity-nonactive: #a7b4c1;
+  --quantity-pf: #a7b4c1;
+  --quantity-frequency: #a7b4c1;
   --quantity-soc: #42b8a0;
-  --quantity-zero: var(--muted);
-  --power-positive: var(--danger);
-  --power-negative: var(--good);
+  --quantity-zero: #9aa9b8;
+  --power-positive: #ff7d7d;
+  --power-negative: #76e2a0;
   --phase-l1: #70d7ff;
-  --phase-l2: #76e2a0;
-  --phase-l3: #ffd166;
-  --phase-total: #edf3f8;
+  --phase-l2: #b7a6ff;
+  --phase-l3: #ff8bd1;
+  --phase-total: #dce6ee;
 
   /* SOFAR typography scale and geometry. */
   --text-app: 1rem;
@@ -90,7 +108,7 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
-  /* ARI Emonio Viewer v0.4.32 theme tokens · Light. */
+  /* ARI Electrical Visualization Standard · Reference Emonio v0.4.33, Light. */
   --bg: #e9edf1;
   --surface: #ffffff;
   --surface-2: #f1f5f8;
@@ -102,18 +120,28 @@
   --good: #1c7a44;
   --warning: #8a5a00;
   --danger: #bc3030;
+  --electrical-voltage: #0069a8;
+  --electrical-current: #00776a;
+  --electrical-active-forward: #bc3030;
+  --electrical-active-reverse: #1c7a44;
+  --electrical-active-zero: #4f6174;
+  --electrical-reactive: #8a5a00;
+  --electrical-apparent: #52616f;
+  --electrical-pf: #52616f;
+  --electrical-frequency: #52616f;
+  --electrical-unavailable: #667480;
   --inset: #e6ebf0;
   --plot-grid: #c2ced8;
   --plot-grid-minor: #d3dce2;
   --plot-axis: #75889b;
   --plot-zero: #4c6072;
   --phase-a: #0069a8;
-  --phase-b: #1c7a44;
-  --phase-c: #8f6600;
-  --phase-t: #ad1f76;
-  --plot-p: #a85a00;
-  --plot-q: #00776a;
-  --plot-angle: #673ab0;
+  --phase-b: #5b3fa3;
+  --phase-c: #ad1f76;
+  --phase-t: #536577;
+  --plot-p: var(--electrical-active-forward);
+  --plot-q: var(--electrical-reactive);
+  --plot-angle: var(--electrical-apparent);
   --accent-soft: rgba(0, 105, 168, 0.1);
   --accent-soft-2: rgba(0, 105, 168, 0.12);
   --danger-soft: rgba(188, 48, 48, 0.08);
@@ -123,8 +151,8 @@
   --legend-border: rgba(110, 132, 152, 0.6);
   --plot-frame: rgba(60, 90, 110, 0.08);
   --density-cell-stroke: rgba(22, 32, 42, 0.4);
-  --trace-u-label: #0069a8;
-  --trace-i-label: #7a5f00;
+  --trace-u-label: var(--electrical-voltage);
+  --trace-i-label: var(--electrical-current);
   --scope-ok-border: #1c7a44;
   --scope-ok-text: #1c7a44;
   --scope-hold-border: #8f6600;
@@ -140,29 +168,29 @@
   --input: #ffffff;
   --ok: #1c7a44;
 
-  /* SOFAR semantic extensions · Light (contrast-preserving equivalents). */
+  /* SOFAR semantic extensions · Light (aliases mirror the shared standard). */
   --warn-soft: var(--warn-tone-bg);
   --overlay-shadow: 0 8px 18px rgba(40, 60, 80, 0.22);
   --quantity-voltage: #0069a8;
   --quantity-current: #00776a;
-  --quantity-reactive: #673ab0;
-  --quantity-apparent: #4c6072;
-  --quantity-nonactive: #4f6174;
-  --quantity-pf: #3f604f;
-  --quantity-frequency: #3f5568;
+  --quantity-reactive: #8a5a00;
+  --quantity-apparent: #52616f;
+  --quantity-nonactive: #52616f;
+  --quantity-pf: #52616f;
+  --quantity-frequency: #52616f;
   --quantity-soc: #1c7a44;
-  --quantity-zero: var(--muted);
-  --power-positive: var(--danger);
-  --power-negative: var(--good);
+  --quantity-zero: #4f6174;
+  --power-positive: #bc3030;
+  --power-negative: #1c7a44;
   --phase-l1: #0069a8;
-  --phase-l2: #1c7a44;
-  --phase-l3: #8f6600;
-  --phase-total: #16202a;
+  --phase-l2: #5b3fa3;
+  --phase-l3: #ad1f76;
+  --phase-total: #536577;
 }
 
 :root[data-theme="instrument"] {
   color-scheme: dark;
-  /* ARI Emonio Viewer v0.4.32 theme tokens · Instrument. */
+  /* ARI Electrical Visualization Standard · Reference Emonio v0.4.33, Instrument. */
   --bg: #05080a;
   --surface: #090e12;
   --surface-2: #0d1319;
@@ -174,18 +202,28 @@
   --good: #2bff88;
   --warning: #ffb000;
   --danger: #ff5348;
+  --electrical-voltage: #35e0ff;
+  --electrical-current: #2ee6c4;
+  --electrical-active-forward: #ff5348;
+  --electrical-active-reverse: #2bff88;
+  --electrical-active-zero: #8fb7a5;
+  --electrical-reactive: #ffb000;
+  --electrical-apparent: #a6cdbc;
+  --electrical-pf: #a6cdbc;
+  --electrical-frequency: #a6cdbc;
+  --electrical-unavailable: #5c7c6c;
   --inset: #060b0e;
   --plot-grid: #14342a;
   --plot-grid-minor: #0d241d;
   --plot-axis: #2e6b57;
   --plot-zero: #4da37f;
-  --phase-a: #ffe600;
-  --phase-b: #00d5ff;
-  --phase-c: #ff4fd8;
-  --phase-t: #7cff6b;
-  --plot-p: #ffb000;
-  --plot-q: #00d5ff;
-  --plot-angle: #c792ff;
+  --phase-a: #35e0ff;
+  --phase-b: #c792ff;
+  --phase-c: #ff7ad9;
+  --phase-t: #d9ffe6;
+  --plot-p: var(--electrical-active-forward);
+  --plot-q: var(--electrical-reactive);
+  --plot-angle: var(--electrical-apparent);
   --accent-soft: rgba(53, 224, 255, 0.1);
   --accent-soft-2: rgba(53, 224, 255, 0.14);
   --danger-soft: rgba(255, 83, 72, 0.1);
@@ -195,8 +233,8 @@
   --legend-border: rgba(63, 107, 88, 0.6);
   --plot-frame: rgba(43, 255, 136, 0.06);
   --density-cell-stroke: rgba(217, 255, 230, 0.3);
-  --trace-u-label: #8fe6ff;
-  --trace-i-label: #ffd97a;
+  --trace-u-label: var(--electrical-voltage);
+  --trace-i-label: var(--electrical-current);
   --scope-ok-border: #2bff88;
   --scope-ok-text: #2bff88;
   --scope-hold-border: #ffb000;
@@ -212,24 +250,24 @@
   --input: #060b0e;
   --ok: #2bff88;
 
-  /* SOFAR semantic extensions · Instrument (established approved palette). */
+  /* SOFAR semantic extensions · Instrument (aliases mirror the shared standard). */
   --warn-soft: var(--warn-tone-bg);
   --overlay-shadow: 0 8px 20px rgba(0, 0, 0, 0.6);
-  --quantity-voltage: #55c7f3;
-  --quantity-current: #42d6b0;
-  --quantity-reactive: #9d94e8;
-  --quantity-apparent: #8ba5c5;
-  --quantity-nonactive: #829b9a;
-  --quantity-pf: #b2c7b9;
-  --quantity-frequency: #c8d9e5;
+  --quantity-voltage: #35e0ff;
+  --quantity-current: #2ee6c4;
+  --quantity-reactive: #ffb000;
+  --quantity-apparent: #a6cdbc;
+  --quantity-nonactive: #a6cdbc;
+  --quantity-pf: #a6cdbc;
+  --quantity-frequency: #a6cdbc;
   --quantity-soc: #42b8a0;
-  --quantity-zero: var(--muted);
-  --power-positive: var(--danger);
-  --power-negative: var(--good);
+  --quantity-zero: #8fb7a5;
+  --power-positive: #ff5348;
+  --power-negative: #2bff88;
   --phase-l1: #35e0ff;
-  --phase-l2: #6dd69c;
-  --phase-l3: #ebc65b;
-  --phase-total: #e2e8f0;
+  --phase-l2: #c792ff;
+  --phase-l3: #ff7ad9;
+  --phase-total: #d9ffe6;
 }
 
 * { box-sizing: border-box; }
@@ -244,9 +282,26 @@ strong, code, output, dd { font-variant-numeric: tabular-nums; }
 h1, h2, h3, p { margin: 0; }
 h2 { font-size: var(--text-title); font-weight: 700; letter-spacing: .02em; }
 .eyebrow { color: var(--muted); font-size: .68rem; font-weight: 800; letter-spacing: .13em; }
-.power-positive { color: var(--power-positive) !important; }
-.power-negative { color: var(--power-negative) !important; }
-.power-zero { color: var(--quantity-zero) !important; }
+/* ARI Electrical Visualization Standard quantity and direction utilities.
+   Direction colors apply only where measurement direction is established;
+   unvalidated boundaries use the neutral active-zero token with an explicit
+   qualification in the value tooltip/aria label (see color-semantics.js). */
+.electrical-value { color: inherit; }
+.electrical-voltage { color: var(--electrical-voltage); }
+.electrical-current { color: var(--electrical-current); }
+.electrical-active-forward { color: var(--electrical-active-forward); }
+.electrical-active-reverse { color: var(--electrical-active-reverse); }
+.electrical-active-zero { color: var(--electrical-active-zero); }
+.electrical-reactive { color: var(--electrical-reactive); }
+.electrical-apparent { color: var(--electrical-apparent); }
+.electrical-pf { color: var(--electrical-pf); }
+.electrical-frequency { color: var(--electrical-frequency); }
+.electrical-unavailable { color: var(--electrical-unavailable); }
+/* Compatibility aliases for legacy SOFAR classes; new code uses the
+   boundary-aware electrical-value classes above. */
+.power-positive { color: var(--electrical-active-forward) !important; }
+.power-negative { color: var(--electrical-active-reverse) !important; }
+.power-zero { color: var(--electrical-active-zero) !important; }
 .error { color: var(--danger) !important; }
 .muted { color: var(--muted) !important; }
 .derived { border-left: 2px solid var(--accent); padding-left: 4px; }

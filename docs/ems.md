@@ -1,7 +1,7 @@
 # EMS research subsystem (shadow mode, replay and simulation)
 
 Status: Phase 2 research foundation, branch
-`research/external-energy-management`. Application version is `0.9.2.2`,
+`research/external-energy-management`. Application version is `0.9.2.3`,
 production schema remains v9 and production acquisition/web behaviour is
 unchanged when no EMS configuration is supplied. **The EMS subsystem has no
 physical Modbus write path, cannot activate Passive Mode and cannot change

@@ -1,7 +1,7 @@
 # Native Modbus RTU transport
 
 Authoritative operating reference for the read-only native Modbus RTU transport
-(v0.9.2.2, application version 0.9.2.2, database schema v9).
+(v0.9.2.3, application version 0.9.2.3, database schema v9).
 
 This is a focused transport integration, not a separate acquisition pipeline.
 It implements the existing `RegisterTransport` contract:

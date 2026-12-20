@@ -19,26 +19,30 @@ export const PHASES = ["l1", "l2", "l3", "total"];
 // Single-channel, quantity-specific history keeps a stable series colour.
 // Phase-resolved AC/DC history uses channel identity above.
 const QUANTITY_TOKENS = Object.freeze({
-  voltage: "--quantity-voltage", current: "--quantity-current",
-  reactive: "--quantity-reactive", apparent: "--quantity-apparent",
-  nonactive: "--quantity-nonactive", pf: "--quantity-pf",
-  frequency: "--quantity-frequency", soc: "--quantity-soc",
+  voltage: "--electrical-voltage", current: "--electrical-current",
+  reactive: "--electrical-reactive", apparent: "--electrical-apparent",
+  nonactive: "--electrical-apparent", pf: "--electrical-pf",
+  frequency: "--electrical-frequency", soc: "--quantity-soc",
 });
 const FIELD_QUANTITY = Object.freeze({
   P: "active", Q: "reactive", U: "voltage", I: "current", S: "apparent",
   N: "nonactive", PF: "pf", f: "frequency", SOC: "soc",
 });
 export function seriesColor(group, field, phase, channel = "") {
-  if (group === "ac" || group === "pv") return COLORS[phase] || COLORS.total;
-  if (group === "counters") return token("--accent");
+  // Phase-resolved AC, DC-input and signed LOAD history keep channel identity
+  // colors and marker shapes; active-power plots never use permanent
+  // directional red/green for channels.
+  if (group === "ac" || group === "pv" || group === "load")
+    return COLORS[phase] || COLORS.total;
+  if (group === "counters") return token("--phase-total");
   const quantity = FIELD_QUANTITY[field];
-  // Non-phase active power keeps one stable, non-pink series colour across sign
-  // changes; the instantaneous numeric readout carries the red/green convention.
+  // Single-channel active power keeps one stable neutral channel identity
+  // across sign changes; the numeric inspector carries directional colors.
   if (quantity === "active") return token("--phase-total");
   if (quantity && QUANTITY_TOKENS[quantity])
     return token(QUANTITY_TOKENS[quantity]) || COLORS.total;
-  if (/voltage/i.test(channel)) return token("--quantity-voltage") || COLORS.total;
-  if (/current/i.test(channel)) return token("--quantity-current") || COLORS.total;
+  if (/voltage/i.test(channel)) return token("--electrical-voltage") || COLORS.total;
+  if (/current/i.test(channel)) return token("--electrical-current") || COLORS.total;
   return token("--phase-total");
 }
 export const GROUPS = Object.freeze({

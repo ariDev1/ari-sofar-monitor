@@ -11,19 +11,22 @@ import pytest
 
 from test_workspace_browser import PANELS, open_viewer, workspace_service  # noqa: F401
 
-VOLTAGE = "rgb(85, 199, 243)"       # #55c7f3
-CURRENT = "rgb(66, 214, 176)"       # #42d6b0
-REACTIVE = "rgb(157, 148, 232)"     # #9d94e8
-APPARENT = "rgb(139, 165, 197)"     # #8ba5c5
-NONACTIVE = "rgb(130, 155, 154)"    # #829b9a
-PF = "rgb(178, 199, 185)"           # #b2c7b9
-FREQUENCY = "rgb(200, 217, 229)"    # #c8d9e5
-SOC = "rgb(66, 184, 160)"           # #42b8a0
-ZERO = "rgb(107, 138, 122)"         # #6b8a7a
-POWER_POSITIVE = "rgb(255, 83, 72)"   # #ff5348
-POWER_NEGATIVE = "rgb(43, 255, 136)"  # #2bff88
-PHASE = {"l1": "#35e0ff", "l2": "#6dd69c", "l3": "#ebc65b",
-         "total": "#e2e8f0"}
+VOLTAGE = "rgb(53, 224, 255)"        # #35e0ff
+CURRENT = "rgb(46, 230, 196)"        # #2ee6c4
+REACTIVE = "rgb(255, 176, 0)"        # #ffb000
+APPARENT = "rgb(166, 205, 188)"      # #a6cdbc
+NONACTIVE = "rgb(166, 205, 188)"     # #a6cdbc
+PF = "rgb(166, 205, 188)"            # #a6cdbc
+FREQUENCY = "rgb(166, 205, 188)"     # #a6cdbc
+SOC = "rgb(66, 184, 160)"            # #42b8a0
+ZERO = "rgb(143, 183, 165)"          # #8fb7a5
+UNAVAILABLE = "rgb(92, 124, 108)"    # #5c7c6c
+POWER_FORWARD = "rgb(255, 83, 72)"   # #ff5348  (--electrical-active-forward)
+POWER_REVERSE = "rgb(43, 255, 136)"  # #2bff88  (--electrical-active-reverse)
+POWER_POSITIVE = POWER_FORWARD
+POWER_NEGATIVE = POWER_REVERSE
+PHASE = {"l1": "#35e0ff", "l2": "#c792ff", "l3": "#ff7ad9",
+         "total": "#d9ffe6"}
 
 
 def _render_fresh(page, device_id):
@@ -31,8 +34,12 @@ def _render_fresh(page, device_id):
     worker, so its status starts stale and would otherwise leave meters at rest)."""
     page.evaluate("""async id => {
       const measurements = await import('/static/js/measurements.js');
+      const workspace = await import('/static/js/workspace.js');
+      const {quadrantSummary} = await import('/static/js/quadrant.js');
       const snapshot = await (await fetch(`/api/v1/devices/${id}/latest`)).json();
       measurements.renderMeasurements(snapshot, {id}, {fresh: true});
+      workspace.updateSummaries({snapshot, status: {fresh: true},
+        quadrant: quadrantSummary(snapshot)});
     }""", device_id)
 
 
@@ -86,12 +93,15 @@ def test_quantity_bar_colours_are_identical_across_measurement_locations(
           const cell = document.querySelector(selector);
           if (!cell) return null;
           const level = cell.querySelector('.meter-level.pos');
-          const trail = cell.querySelector('.meter-level.neg');
+          const neg = cell.querySelector('.meter-level.neg');
           const instant = cell.querySelector('.meter-instant');
-          if (!level || !trail || !instant) return {missingMeter: selector};
-          return {sign: cell.dataset.sign || '', state: cell.dataset.meterState || '',
+          if (!level || !neg || !instant) return {missingMeter: selector};
+          return {boundary: cell.dataset.powerBoundary || '',
+            direction: cell.dataset.direction || '',
+            unvalidated: cell.dataset.directionUnvalidated || '',
+            sign: cell.dataset.sign || '', state: cell.dataset.meterState || '',
             pos: getComputedStyle(level).backgroundColor,
-            neg: getComputedStyle(trail).backgroundColor,
+            neg: getComputedStyle(neg).backgroundColor,
             instant: getComputedStyle(instant).backgroundColor};
         })""", active_rows)
         colours = _backgrounds(page, voltage + current + [
@@ -106,32 +116,65 @@ def test_quantity_bar_colours_are_identical_across_measurement_locations(
             assert colours[selector] == CURRENT, (selector, colours[selector])
         assert all(state is not None and "missingMeter" not in state
                    for state in active_states), active_states
-        assert {state["sign"] for state in active_states} >= {"positive", "zero"}
         for state in active_states:
+            boundary = state["boundary"]
+            assert boundary in {"inverter_ac", "battery", "pv_dc",
+                                "grid_pcc", "load_eps"}, state
             if state["sign"] == "positive":
-                assert state["pos"] == POWER_POSITIVE, state
+                expected_pos = {
+                    "inverter_ac": POWER_FORWARD,
+                    "battery": POWER_REVERSE,
+                    "pv_dc": POWER_FORWARD,
+                    "grid_pcc": ZERO,
+                    "load_eps": ZERO,
+                }[boundary]
+                assert state["pos"] == expected_pos, state
             elif state["sign"] == "negative":
-                assert state["neg"] == POWER_NEGATIVE, state
+                expected_neg = {
+                    "inverter_ac": POWER_REVERSE,
+                    "battery": POWER_FORWARD,
+                    "pv_dc": ZERO,
+                    "grid_pcc": ZERO,
+                    "load_eps": ZERO,
+                }[boundary]
+                assert state["neg"] == expected_neg, state
             else:
-                # The fixture has both measured zeros and unavailable/unknown
-                # zero words; both keep a neutral instant marker and no
-                # sign-coloured numeric emphasis.
                 assert state["state"] in ("zero", "na"), state
                 assert state["instant"] == ZERO, state
-                assert state["pos"] in (POWER_POSITIVE, ZERO), state
-            assert state["instant"] in (POWER_POSITIVE, POWER_NEGATIVE, ZERO), state
+            # Unvalidated boundaries never use directional red/green.
+            if boundary in {"grid_pcc", "load_eps"}:
+                assert state["pos"] == ZERO and state["neg"] == ZERO, state
+                assert state["instant"] == ZERO, state
+                assert state["direction"] in ("unvalidated", "zero", ""), state
+            if boundary == "battery":
+                if state["direction"] == "zero":
+                    assert state["pos"] == ZERO and state["neg"] == ZERO, state
+                else:
+                    assert state["pos"] == POWER_REVERSE, state
+                    assert state["neg"] == POWER_FORWARD, state
+            assert state["instant"] in (POWER_FORWARD, POWER_REVERSE, ZERO), state
         assert colours[
             "td[data-channel=inverter_apparent_power_l1] .meter-level.pos"] == APPARENT
         assert colours[
             "td[data-channel=inverter_calculated_pf_l1] .meter-level.pos"] == PF
         assert colours[
-            "td[data-channel=inverter_active_power_l1] .meter-peak.pos"] == POWER_POSITIVE
+            "td[data-channel=inverter_active_power_l1] .meter-peak.pos"] == POWER_FORWARD
         assert colours[
-            "td[data-channel=inverter_active_power_l1] .meter-peak.neg"] == POWER_NEGATIVE
-        # The approved palette is defined once and no pink token remains.
+            "td[data-channel=inverter_active_power_l1] .meter-peak.neg"] == POWER_REVERSE
+        assert page.locator(
+            "#ac-keys [data-channel=pcc_active_power_total]").evaluate(
+                "e => getComputedStyle(e).borderLeftColor") == ZERO
+        # The ARI standard is defined once and both reference and SOFAR alias
+        # tokens resolve to the same exact values.
         tokens = page.evaluate("""() => {
           const style = getComputedStyle(document.documentElement);
-          const names = ['--quantity-voltage','--quantity-current',
+          const names = ['--electrical-voltage', '--electrical-current',
+            '--electrical-active-forward', '--electrical-active-reverse',
+            '--electrical-active-zero', '--electrical-reactive',
+            '--electrical-apparent', '--electrical-pf',
+            '--electrical-frequency', '--electrical-unavailable',
+            '--plot-p', '--plot-q', '--plot-angle',
+            '--quantity-voltage','--quantity-current',
             '--quantity-reactive','--quantity-apparent','--quantity-nonactive',
             '--quantity-pf','--quantity-frequency','--quantity-soc',
             '--quantity-zero','--power-positive','--power-negative',
@@ -140,34 +183,45 @@ def test_quantity_bar_colours_are_identical_across_measurement_locations(
           return Object.fromEntries(names.map(n => [n,
             style.getPropertyValue(n).trim()]));
         }""")
-        assert tokens["--quantity-voltage"] == "#55c7f3"
-        assert tokens["--quantity-current"] == "#42d6b0"
-        assert tokens["--quantity-reactive"] == "#9d94e8"
-        assert tokens["--quantity-apparent"] == "#8ba5c5"
-        assert tokens["--quantity-nonactive"] == "#829b9a"
-        assert tokens["--quantity-pf"] == "#b2c7b9"
-        assert tokens["--quantity-frequency"] == "#c8d9e5"
+        assert tokens["--electrical-voltage"] == "#35e0ff"
+        assert tokens["--electrical-current"] == "#2ee6c4"
+        assert tokens["--electrical-active-forward"] == "#ff5348"
+        assert tokens["--electrical-active-reverse"] == "#2bff88"
+        assert tokens["--electrical-active-zero"] == "#8fb7a5"
+        assert tokens["--electrical-reactive"] == "#ffb000"
+        assert tokens["--electrical-apparent"] == "#a6cdbc"
+        assert tokens["--electrical-pf"] == "#a6cdbc"
+        assert tokens["--electrical-frequency"] == "#a6cdbc"
+        assert tokens["--electrical-unavailable"] == "#5c7c6c"
+        assert tokens["--plot-p"] == "#ff5348"
+        assert tokens["--plot-q"] == "#ffb000"
+        assert tokens["--plot-angle"] == "#a6cdbc"
+        assert tokens["--quantity-voltage"] == "#35e0ff"
+        assert tokens["--quantity-current"] == "#2ee6c4"
+        assert tokens["--quantity-reactive"] == "#ffb000"
+        assert tokens["--quantity-apparent"] == "#a6cdbc"
+        assert tokens["--quantity-nonactive"] == "#a6cdbc"
+        assert tokens["--quantity-pf"] == "#a6cdbc"
+        assert tokens["--quantity-frequency"] == "#a6cdbc"
         assert tokens["--quantity-soc"] == "#42b8a0"
-        assert tokens["--quantity-zero"] == "#6b8a7a"
+        assert tokens["--quantity-zero"] == "#8fb7a5"
         assert tokens["--power-positive"] == "#ff5348"
         assert tokens["--power-negative"] == "#2bff88"
         for phase, value in PHASE.items():
             assert tokens[f"--phase-{phase}"] == value
-        # Emonio's reference --phase-a/b/c/t tokens are present for the full
-        # transferred theme system, but SOFAR components use --phase-l1/l2/l3/
-        # total exclusively; no SOFAR phase rendering uses pink.
-        assert tokens["--phase-t"] == "#7cff6b"
-        pink = {"rgb(255, 139, 209)", "rgb(255, 79, 216)"}
+        assert tokens["--phase-a"] == "#35e0ff"
+        assert tokens["--phase-b"] == "#c792ff"
+        assert tokens["--phase-c"] == "#ff7ad9"
+        assert tokens["--phase-t"] == "#d9ffe6"
         rendered = page.evaluate("""() => [
           ...document.querySelectorAll('.ac-table thead th[data-phase]'),
-          ...document.querySelectorAll('.history-legend span'),
-          ...document.querySelectorAll('#pq-plot .vector-endpoint'),
-        ].map(node => getComputedStyle(node).color + '|' +
-          getComputedStyle(node).fill)""")
-        assert all(not any(p in value for p in pink) for value in rendered), rendered
+          ...document.querySelectorAll('.history-legend span[data-series]'),
+        ].map(node => getComputedStyle(node).color)""")
+        assert all(colour in {
+            "rgb(53, 224, 255)", "rgb(199, 146, 255)",
+            "rgb(255, 122, 217)", "rgb(217, 255, 230)"} for colour in rendered), rendered
         page.close()
         browser.close()
-
 
 def test_active_power_sign_colours_follow_live_values_without_touching_other_quantities(
         workspace_service):
@@ -236,7 +290,10 @@ def test_active_power_sign_colours_follow_live_values_without_touching_other_qua
           workspace.updateSummaries({snapshot, status: {fresh: true}});
           const summary = selector => {
             const node = document.querySelector(selector);
-            const span = node.querySelector('span.power-negative, span.power-positive');
+            const span = [...node.querySelectorAll('span')].find(item =>
+              item.classList.contains('electrical-active-forward') ||
+              item.classList.contains('electrical-active-reverse') ||
+              item.classList.contains('electrical-active-zero'));
             return span ? {text: node.textContent, colour: getComputedStyle(span).color,
                            klass: span.className} : {
               text: node.textContent, colour: null, klass: null};
@@ -271,21 +328,25 @@ def test_active_power_sign_colours_follow_live_values_without_touching_other_qua
         assert result["unsupported"]["text"] == "—"
         assert result["unsupported"]["hidden"] is True
         assert result["missing"]["text"] != result["zero"]["text"]
-        # Current keeps the readable text colour and its own numeric sign; the
-        # active-power convention is never borrowed by another quantity.
+        # Current uses the current quantity token and its own numeric sign;
+        # the active-power direction convention is never borrowed.
         for current in (result["positiveCurrent"], result["negativeCurrent"]):
-            assert current["colour"] == "rgb(217, 255, 230)", current
+            assert current["colour"] == CURRENT, current
+            assert "electrical-current" in current["klass"], current
             assert "power-" not in current["klass"], current
             assert current["sign"] == "", current
         assert result["positiveCurrent"]["text"] == "5.50"
         assert result["negativeCurrent"]["text"] == "-5.50"
-        # Red/green is presentation only: no warning or fault is raised.
+        assert result["positive"]["klass"].find("electrical-active-forward") >= 0
+        assert result["negative"]["klass"].find("electrical-active-reverse") >= 0
+        # Direction colours are presentation only: no warning or fault is raised.
         assert result["staleBadge"] is True
         assert "error" not in result["activeClasses"]
         assert "unexpected" not in result["activeClasses"]
-        assert result["acSummary"]["colour"] == POWER_NEGATIVE
+        assert result["acSummary"]["colour"] == POWER_REVERSE
         assert "-130" in result["acSummary"]["text"]
-        assert result["batterySummary"]["colour"] == POWER_NEGATIVE
+        # Native battery sign is charge-positive: -90 W is discharging (forward red).
+        assert result["batterySummary"]["colour"] == POWER_FORWARD
         assert "-90" in result["batterySummary"]["text"]
         page.close()
         browser.close()
@@ -311,18 +372,20 @@ def test_history_series_and_quadrant_use_channel_and_quantity_colours(
         assert fills["inverter_active_power_l2"] == PHASE["l2"]
         assert fills["inverter_active_power_l3"] == PHASE["l3"]
         assert fills["inverter_active_power_total"] == PHASE["total"]
-        assert "255, 139, 209" not in page.evaluate(
+        old_channel_colors = {"rgb(109, 214, 156)", "rgb(235, 198, 91)"}
+        rendered_history = page.evaluate(
             "() => [...document.querySelectorAll('#history-plot *')]"
-            ".map(e => getComputedStyle(e).fill + getComputedStyle(e).stroke)"
+            ".map(e => getComputedStyle(e).fill + ' ' + getComputedStyle(e).stroke)"
             ".join(' ')")
+        assert all(colour not in rendered_history for colour in old_channel_colors)
         header = page.evaluate("""() => Object.fromEntries(
           ['l1','l2','l3','total'].map(phase => [phase, getComputedStyle(
             document.querySelector(`.ac-table thead th[data-phase=${phase}]`)
           ).color]))""")
         assert header["l1"] == "rgb(53, 224, 255)"
-        assert header["l2"] == "rgb(109, 214, 156)"
-        assert header["l3"] == "rgb(235, 198, 91)"
-        assert header["total"] == "rgb(226, 232, 240)"
+        assert header["l2"] == "rgb(199, 146, 255)"
+        assert header["l3"] == "rgb(255, 122, 217)"
+        assert header["total"] == "rgb(217, 255, 230)"
         # Single-channel quantity history uses the quantity colour (and a
         # stable neutral series colour for non-phase active power).
         page.locator("#history-group").select_option("battery")
@@ -334,12 +397,12 @@ def test_history_series_and_quadrant_use_channel_and_quantity_colours(
         page.wait_for_timeout(500)
         voltage = page.locator("#history-plot circle[data-series=battery1_voltage]").first
         voltage.wait_for(timeout=10000)
-        assert voltage.get_attribute("fill") == "#55c7f3"
+        assert voltage.get_attribute("fill") == "#35e0ff"
         page.locator("#history-fields button[data-field=I]").click()
         page.wait_for_timeout(500)
         current = page.locator("#history-plot circle[data-series=battery1_current]").first
         current.wait_for(timeout=10000)
-        assert current.get_attribute("fill") == "#42d6b0"
+        assert current.get_attribute("fill") == "#2ee6c4"
         # Quadrant vector: Total is silver-white, a selected phase keeps its
         # identity colour, and the numeric P readout follows the sign.
         quadrant = page.evaluate("""() => {
@@ -352,7 +415,7 @@ def test_history_series_and_quadrant_use_channel_and_quantity_colours(
         }""")
         assert quadrant["fill"] == PHASE["total"]
         assert quadrant["pColour"] == POWER_POSITIVE
-        assert quadrant["pClass"] == "power-positive"
+        assert "electrical-active-forward" in quadrant["pClass"]
         page.locator("#show-l1").check()
         page.wait_for_timeout(400)
         phase_quadrant = page.evaluate("""() => {
@@ -392,13 +455,15 @@ def test_collapsed_panels_and_responsive_layout_keep_the_colour_language(
             text = by_id[panel]["text"]
             if text == "not available":
                 continue
-            assert any(part["className"] in (
-                "power-positive", "power-negative", "power-zero")
-                for part in by_id[panel]["coloured"]), (panel, text)
+            assert any("electrical-active-" in part["className"]
+                       for part in by_id[panel]["coloured"]), (panel, text)
         for panel in ("ac-inverter", "battery"):
-            for part in by_id[panel]["coloured"]:
-                assert part["colour"] in (POWER_POSITIVE, POWER_NEGATIVE, ZERO), part
-        assert any(part["colour"] == POWER_POSITIVE
+            active = [part for part in by_id[panel]["coloured"]
+                      if "electrical-active-" in part["className"]]
+            assert active
+            for part in active:
+                assert part["colour"] in (POWER_FORWARD, POWER_REVERSE, ZERO), part
+        assert any(part["colour"] == POWER_FORWARD
                    for part in by_id["ac-inverter"]["coloured"])
         assert by_id["history"]["text"]
         page.locator("#workspace-expand").click()
@@ -421,6 +486,6 @@ def test_collapsed_panels_and_responsive_layout_keep_the_colour_language(
                 "#battery-measurements [data-channel=battery1_current] .meter-level.pos"] == CURRENT
             assert colours[
                 "#battery-measurements [data-channel=battery1_power] .meter-level.pos"] in (
-                    POWER_POSITIVE, POWER_NEGATIVE)
+                    POWER_FORWARD, POWER_REVERSE, ZERO)
         page.close()
         browser.close()

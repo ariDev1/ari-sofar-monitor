@@ -1,14 +1,18 @@
 # ARI SOFAR Monitor
 
-**Version 0.9.2.2 — Control latency, live command progress and operational research logging** is the
-published release. It adds persistent read-only Activity and System Logs,
-operator-controlled EMS research recording, compact Viewer navigation, graceful
-shutdown with active WebSockets, and measured control-command latency,
-freshness instrumentation and live execution progress. Existing SOLARMAN v5,
-native local Modbus RTU (FC03), and authenticated `remote_rtu` gateway
-interfaces remain supported with explicit per-device active-interface
-selection; no automatic fallback or runtime switching is introduced.
-Application version is 0.9.2.2 and schema remains **v9**.
+**Version 0.9.2.3 — ARI Electrical Visualization Standard** is the published
+release. It adopts the ARI Emonio Viewer v0.4.33 electrical/channel tokens and
+boundary-specific active-power direction presentation across Dark, Light and
+Instrument themes: verified inverter AC, battery and PV boundaries use
+directional red/green, while unvalidated PCC and AC LOAD/EPS boundaries remain
+neutral with explicit subtle `†` qualification for nonzero values. Animated
+active-power bars settle to the neutral zero state, and Electrical Response
+Samples, Step trace and Trend layer controls independently reflect their
+selections. Existing SOLARMAN v5, native local Modbus RTU (FC03), and
+authenticated `remote_rtu` gateway interfaces remain supported with explicit
+per-device active-interface selection; no automatic fallback or runtime
+switching is introduced. Application version is 0.9.2.3 and schema remains
+**v9**.
 Current features include local-first read-only SOFAR HYD acquisition, raw-before-
 decode SQLite evidence storage with schema **v9**,
 bounded indexed history/calculated queries, compact/full API projections,
@@ -19,7 +23,7 @@ themes, Measurement History, Focus Mode, diagnostics, drawers, sample
 inspector and paused/resumed acquisition or chart follow. No cloud service,
 external frontend assets or Node build is required. Existing schema-v8
 deployments remain on v8 until a separately operator-authorized migration;
-v0.9.2.2 introduces no schema change beyond v9.
+v0.9.2.3 introduces no schema change beyond v9.
 See [CHANGELOG.md](CHANGELOG.md) for authoritative release history and
 [docs/README.md](docs/README.md) for the complete documentation index,
 including historical reports available from their original release tags.
@@ -103,12 +107,12 @@ one authoritative acquisition workstation at a time.
 
 For private-network access, set `ARI_SOFAR_WEB_TOKEN` to a strong local secret and pass `--host` with a private interface address. HTTP Basic authentication on plain HTTP does **not** encrypt credentials; use a trusted network or a secure tunnel. Never expose the server or logger ports to the public internet. Default loopback binding requires no token. No endpoint performs Modbus writes or scanning.
 
-The interface provides the complete ARI Emonio Viewer v0.4.32 Dark, Light and Instrument theme system with independently implemented SOFAR-specific measurement panels and drawers. The reference has a **source-available license restricting company use**; no reference source code is copied. See [theme system](docs/theme-system.md), [visual compatibility](docs/design-compatibility.md), [API](docs/web-api.md), and [architecture](docs/architecture.md).
+The interface provides the complete ARI Emonio Viewer v0.4.33 Dark, Light and Instrument theme system and ARI Electrical Visualization Standard with independently implemented SOFAR-specific measurement panels and drawers. The reference has a **source-available license restricting company use**; no reference source code is copied. See [theme system](docs/theme-system.md), [visual compatibility](docs/design-compatibility.md), [API](docs/web-api.md), and [architecture](docs/architecture.md).
 
 The history workspace plots available L1/L2/L3 and independently reported TOTAL channels together. Choose AC, PV INTERFACE or BATTERY; AC offers P/Q/|Q|est/U/I/S/N/PF/f and INVERTER AC/PCC location controls, including experimental estimated channels whose stored applicability is resolved per recorded cycle. Unavailable combinations (such as total current or estimated totals) are disabled, not fabricated. Phase visibility, windows from 30 seconds to 60 minutes, manual Y bounds, keyboard sample navigation, **Pause chart / Resume chart** and a compact inspector with expandable complete provenance are independent of acquisition. Live-follow chart refresh is explicitly labelled as at most every 4 s (`Live · chart refreshes ≤4 s`) and uses incremental tails after the initial window; it does not change the acquisition cadence. **Return to live** is disabled when already live with no pinned selection, and resuming the chart preserves the selected/pinned sample. **Pause acquisition / Resume acquisition** in the device strip is the separate acquisition worker control. A clicked sample remains pinned until explicitly changed or the measurement/device context changes. Identity colors describe phases; green/yellow signed number colors describe **arithmetic signs only**. Displays round to engineering precision, while original values and exports remain unchanged. The energy panel reports signed E+/E−/net **per visible measured power series** and coverage against the complete requested time interval; it never extrapolates beyond observed samples.
 
 Display symbols: no symbol means directly reported measurement, `*` means
-calculated by ARI SOFAR Monitor, `†` means diagnostic or unvalidated source,
+calculated by ARI SOFAR Monitor, `†` means diagnostic or unvalidated source or direction,
 `≈` means estimated using an explicit assumption, and `—` means unavailable.
 Tooltips and the sample inspector expose the underlying formula, sources and
 assumptions; visualization is never authoritative for measurement truth.

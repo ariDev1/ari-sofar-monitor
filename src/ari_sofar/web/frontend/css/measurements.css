@@ -3,9 +3,13 @@
 .ac-header { display: flex; align-items: center; gap: 7px; padding: 3px 6px 0; }
 .ac-keys { display: flex; gap: 6px; flex-wrap: wrap; flex: 1; min-width: 0; }
 .ac-key { display: flex; align-items: baseline; gap: 5px; padding: 2px 9px; border-left: 2px solid var(--accent); background: var(--inset); }
-.ac-key[data-sign=positive] { border-left-color: var(--power-positive); }
-.ac-key[data-sign=negative] { border-left-color: var(--power-negative); }
-.ac-key[data-sign=zero] { border-left-color: var(--quantity-zero); }
+.ac-key[data-direction=forward] { border-left-color: var(--electrical-active-forward); }
+.ac-key[data-direction=reverse] { border-left-color: var(--electrical-active-reverse); }
+.ac-key[data-direction=zero],
+.ac-key[data-direction=unvalidated],
+.ac-key[data-direction=neutral] { border-left-color: var(--electrical-active-zero); }
+.ac-key[data-quantity=frequency] { border-left-color: var(--electrical-frequency); }
+.ac-key[data-stale=true] { border-left-color: var(--electrical-unavailable); }
 .ac-key .label { color: var(--muted); font: .54rem/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; }
 .ac-key strong { font: 700 .92rem/1.1 var(--mono); font-variant-numeric: tabular-nums; }
 .ac-key .unit { color: var(--muted); font: .57rem/1 var(--mono); min-width: 16px; }
@@ -20,8 +24,8 @@
 }
 .ac-matrices[data-expanded-count="1"] .ac-matrix[data-location="load"],
 .ac-matrices[data-expanded-count="0"] .ac-matrix[data-location="load"] { grid-column: 1; }
-.ac-matrix[data-location="load"] td[data-measurement-state="unsupported"] strong { color: var(--muted); font-style: italic; }
-.ac-matrix[data-location="load"] td[data-measurement-state="unavailable"] strong { color: var(--muted); }
+.ac-matrix[data-location="load"] td[data-measurement-state="unsupported"] strong { color: var(--electrical-unavailable); font-style: italic; }
+.ac-matrix[data-location="load"] td[data-measurement-state="unavailable"] strong { color: var(--electrical-unavailable); }
 .ac-matrix { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-panel); background: var(--surface); }
 .ac-matrix > header { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 10px; border-bottom: 1px solid var(--border); background: var(--surface-2); border-radius: var(--radius-panel) var(--radius-panel) 0 0; }
 .ac-matrix h2 { font-size: var(--text-title); font-weight: 700; }
@@ -60,22 +64,32 @@
 .ac-table td[data-meter=unsigned] .meter-level.neg,
 .ac-table td[data-meter=unsigned] .meter-trail.neg,
 .ac-table td[data-meter=unsigned] .meter-peak.neg { display: none; }
-:is(.ac-table td[data-quantity=voltage], .measurement-row[data-quantity=voltage]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-voltage); }
-:is(.ac-table td[data-quantity=current], .measurement-row[data-quantity=current]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-current); }
-:is(.ac-table td[data-quantity=reactive], .measurement-row[data-quantity=reactive]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-reactive); }
-:is(.ac-table td[data-quantity=apparent], .measurement-row[data-quantity=apparent]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-apparent); }
-:is(.ac-table td[data-quantity=nonactive], .measurement-row[data-quantity=nonactive]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-nonactive); }
-:is(.ac-table td[data-quantity=pf], .measurement-row[data-quantity=pf]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-pf); }
-:is(.ac-table td[data-quantity=frequency], .measurement-row[data-quantity=frequency]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-frequency); }
+:is(.ac-table td[data-quantity=voltage], .measurement-row[data-quantity=voltage]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--electrical-voltage); }
+:is(.ac-table td[data-quantity=current], .measurement-row[data-quantity=current]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--electrical-current); }
+:is(.ac-table td[data-quantity=reactive], .measurement-row[data-quantity=reactive]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--electrical-reactive); }
+:is(.ac-table td[data-quantity=apparent], .measurement-row[data-quantity=apparent]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--electrical-apparent); }
+:is(.ac-table td[data-quantity=nonactive], .measurement-row[data-quantity=nonactive]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--electrical-apparent); }
+:is(.ac-table td[data-quantity=pf], .measurement-row[data-quantity=pf]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--electrical-pf); }
+:is(.ac-table td[data-quantity=frequency], .measurement-row[data-quantity=frequency]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--electrical-frequency); }
 :is(.ac-table td[data-quantity=soc], .measurement-row[data-quantity=soc]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--quantity-soc); }
-:is(.ac-table td[data-quantity=active], .measurement-row[data-quantity=active]) :is(.meter-level.pos, .meter-trail.pos, .meter-peak.pos) { background: var(--power-positive); }
-:is(.ac-table td[data-quantity=active], .measurement-row[data-quantity=active]) :is(.meter-level.neg, .meter-trail.neg, .meter-peak.neg) { background: var(--power-negative); }
-:is(.ac-table td[data-quantity=active], .measurement-row[data-quantity=active]) .meter-instant { background: var(--quantity-zero); }
-:is(.ac-table td[data-quantity=active][data-sign=positive], .measurement-row[data-quantity=active][data-sign=positive]) .meter-instant { background: var(--power-positive); }
-:is(.ac-table td[data-quantity=active][data-sign=negative], .measurement-row[data-quantity=active][data-sign=negative]) .meter-instant { background: var(--power-negative); }
-/* Unsigned active power uses the left-origin bar for either sign. */
-:is(.ac-table td[data-quantity=active][data-meter=unsigned][data-sign=negative], .measurement-row[data-quantity=active][data-meter=unsigned][data-sign=negative]) :is(.meter-level.pos, .meter-trail.pos, .meter-peak.pos) { background: var(--power-negative); }
-:is(.ac-table td[data-quantity=active][data-meter=unsigned][data-sign=zero], .measurement-row[data-quantity=active][data-meter=unsigned][data-sign=zero]) :is(.meter-level.pos, .meter-trail.pos) { background: var(--quantity-zero); }
+/* Active power starts neutral (zero or unvalidated); directional colors are
+   assigned only for the verified boundaries below. */
+:is(.ac-table td[data-quantity=active], .measurement-row[data-quantity=active]) :is(.meter-level, .meter-trail, .meter-peak, .meter-instant) { background: var(--electrical-active-zero); }
+:is(.ac-table td[data-quantity=active][data-power-boundary=inverter_ac], .measurement-row[data-quantity=active][data-power-boundary=inverter_ac]) :is(.meter-level.pos, .meter-trail.pos, .meter-peak.pos) { background: var(--electrical-active-forward); }
+/* Battery native sign is charge-positive: positive side = charging (green). */
+:is(.ac-table td[data-quantity=active][data-power-boundary=battery], .measurement-row[data-quantity=active][data-power-boundary=battery]) :is(.meter-level.pos, .meter-trail.pos, .meter-peak.pos) { background: var(--electrical-active-reverse); }
+:is(.ac-table td[data-quantity=active][data-power-boundary=battery], .measurement-row[data-quantity=active][data-power-boundary=battery]) :is(.meter-level.neg, .meter-trail.neg, .meter-peak.neg) { background: var(--electrical-active-forward); }
+/* PV/DC input: positive is energy drawn from the DC source (forward red);
+   reverse DC input flow is not supported/documented (neutral). */
+:is(.ac-table td[data-quantity=active][data-power-boundary=pv_dc], .measurement-row[data-quantity=active][data-power-boundary=pv_dc]) :is(.meter-level.pos, .meter-trail.pos, .meter-peak.pos) { background: var(--electrical-active-forward); }
+:is(.ac-table td[data-quantity=active][data-power-boundary=pv_dc], .measurement-row[data-quantity=active][data-power-boundary=pv_dc]) :is(.meter-level.neg, .meter-trail.neg, .meter-peak.neg) { background: var(--electrical-active-zero); }
+:is(.ac-table td[data-quantity=active][data-power-boundary=pv_dc][data-direction=neutral], .measurement-row[data-quantity=active][data-power-boundary=pv_dc][data-direction=neutral]) :is(.meter-level, .meter-trail, .meter-peak) { background: var(--electrical-active-zero); }
+:is(.ac-table td[data-quantity=active][data-power-boundary=inverter_ac], .measurement-row[data-quantity=active][data-power-boundary=inverter_ac]) :is(.meter-level.neg, .meter-trail.neg, .meter-peak.neg) { background: var(--electrical-active-reverse); }
+:is(.ac-table td[data-quantity=active][data-direction=forward], .measurement-row[data-quantity=active][data-direction=forward]) .meter-instant { background: var(--electrical-active-forward); }
+:is(.ac-table td[data-quantity=active][data-direction=reverse], .measurement-row[data-quantity=active][data-direction=reverse]) .meter-instant { background: var(--electrical-active-reverse); }
+:is(.ac-table td[data-quantity=active][data-direction=zero], .measurement-row[data-quantity=active][data-direction=zero]) :is(.meter-level.pos, .meter-level.neg, .meter-trail.pos, .meter-trail.neg, .meter-peak.pos, .meter-peak.neg, .meter-instant) { background: var(--electrical-active-zero); }
+:is(.ac-table td[data-quantity=active][data-direction=unvalidated], .measurement-row[data-quantity=active][data-direction=unvalidated]) .meter-instant,
+:is(.ac-table td[data-quantity=active][data-direction=neutral], .measurement-row[data-quantity=active][data-direction=neutral]) .meter-instant { background: var(--electrical-active-zero); }
 .ac-table td[data-meter-state=na] .cell-meter { display: none; }
 .ac-table td[data-meter=unsigned][data-meter-state=zero] .meter-instant { left: 0 !important; }
 .ac-table td[data-meter=signed][data-meter-state=zero] .meter-instant { left: 50% !important; }
@@ -95,7 +109,7 @@
 .measurement-row .unit { min-width: 19px; color: var(--muted); font-size: var(--text-unit); }
 .derived-values { display: grid; grid-template-columns: repeat(2, 1fr); gap: 2px 6px; padding: 5px 8px; border-top: 1px solid var(--border); font: .58rem var(--mono); }
 .derived-values > span { color: var(--muted); display: flex; justify-content: space-between; }
-.derived-values strong { color: var(--accent); }
+:where(.derived-values strong) { color: var(--text); }
 .dc-panel { padding-bottom: 4px; }
 .dc-panel .section-title { display: flex; justify-content: space-between; align-items: center; margin: 0; padding: 5px 10px; border-bottom: 1px solid var(--border); background: var(--surface-2); border-radius: var(--radius-panel) var(--radius-panel) 0 0; }
 .dc-panel h2 { font-size: var(--text-title); font-weight: 700; }
@@ -143,7 +157,7 @@
 .meter-chart { overflow-x: auto; border: 1px solid var(--border); background: var(--inset); }
 .meter-chart svg { display: block; width: 100%; min-width: 560px; height: auto; }
 .meter-axis { stroke: var(--border-strong); stroke-width: 1; }
-.meter-point { fill: var(--accent); }
+.meter-point { fill: currentColor; }
 .meter-chart-title { fill: var(--muted); font: 10px var(--mono); }
 .meter-chart text { fill: var(--muted); font: 9px var(--mono); }
 .meter-group table, .meter-raw table, .meter-comparison table { display: block; overflow-x: auto; }
@@ -206,14 +220,22 @@
 }
 .ac-table td.unavailable .measurement-indicator,
 .measurement-row.unavailable .measurement-indicator { visibility: hidden; }
-.ac-table td.provisional strong,
-.measurement-row.provisional strong { color: inherit; }
-.ac-table td.provisional strong.power-positive,
-.measurement-row.provisional strong.power-positive { color: var(--power-positive) !important; }
-.ac-table td.provisional strong.power-negative,
-.measurement-row.provisional strong.power-negative { color: var(--power-negative) !important; }
-.ac-table td.provisional strong.power-zero,
-.measurement-row.provisional strong.power-zero { color: var(--quantity-zero) !important; }
+
+/* Quality presentation: missing/invalid/unsupported and stale values keep
+   their exact text but use the muted neutral token; provisional/estimated
+   values retain their electrical token plus the indicator symbol. */
+.electrical-unavailable,
+.ac-table td .electrical-unavailable,
+.measurement-row .electrical-unavailable { color: var(--electrical-unavailable); }
+.ac-section[data-stale=true] :is(.ac-table td, .ac-key) strong,
+.measurement-row[data-stale=true] strong,
+.derived-values span[data-stale=true] strong,
+[data-stale=true] .electrical-value,
+.ac-table td[data-diagnostic=false][data-measurement-state=unavailable] strong,
+.ac-table td[data-diagnostic=false][data-measurement-state=unsupported] strong {
+  color: var(--electrical-unavailable) !important;
+}
+.ac-section[data-stale=true] .ac-key strong { color: var(--electrical-unavailable) !important; }
 
 .measurement-indicator-legend {
   display: flex;

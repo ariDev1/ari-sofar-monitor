@@ -242,12 +242,21 @@ export class AcPersistence {
                                     decayMs / 1000, decayMs / 1000);
         }
       }
-      if (state.displayPos < 1e-9) state.displayPos = 0;
-      if (state.displayNeg < 1e-9) state.displayNeg = 0;
-      if (state.trailPos < 1e-9) state.trailPos = 0;
-      if (state.trailNeg < 1e-9) state.trailNeg = 0;
-      if (state.peakPos < 1e-9) state.peakPos = 0;
-      if (state.peakNeg < 1e-9) state.peakNeg = 0;
+      // Snap to the exact target once within the settled tolerance so the
+      // resting DOM geometry/state matches the neutral settled view.
+      const settledEpsilon = this.options.settledEpsilon;
+      if (Math.abs(state.displayPos - targetPos) <= settledEpsilon)
+        state.displayPos = targetPos;
+      if (Math.abs(state.displayNeg - targetNeg) <= settledEpsilon)
+        state.displayNeg = targetNeg;
+      if (Math.abs(state.trailPos - targetPos) <= settledEpsilon)
+        state.trailPos = targetPos;
+      if (Math.abs(state.trailNeg - targetNeg) <= settledEpsilon)
+        state.trailNeg = targetNeg;
+      if (Math.abs(state.peakPos - targetPos) <= settledEpsilon)
+        state.peakPos = targetPos;
+      if (Math.abs(state.peakNeg - targetNeg) <= settledEpsilon)
+        state.peakNeg = targetNeg;
     }
     return this.views();
   }

@@ -5,13 +5,32 @@
 .inline-controls select { min-height: 27px; padding: 3px 6px; font-size: .62rem; }
 .inline-controls label:has(input[type=radio]) { padding: 4px 6px; border: 1px solid var(--border); cursor: pointer; }
 .inline-controls label:has(input[type=radio]:checked) { border-color: var(--accent); color: var(--text); background: var(--accent-soft); }
+.inline-controls label[data-phase] { display: inline-flex; align-items: center; gap: 3px; }
+.inline-controls label[data-phase]::before {
+  content: ""; display: inline-block; width: 7px; height: 7px;
+  border: 1px solid currentColor; box-sizing: border-box; flex: 0 0 auto;
+}
+.inline-controls label[data-phase]:has(input[type=radio]:checked) { color: var(--text); }
+.inline-controls label[data-phase=l1] { color: var(--phase-l1); }
+.inline-controls label[data-phase=l1]::before { border-radius: 50%; background: currentColor; }
+.inline-controls label[data-phase=l2] { color: var(--phase-l2); }
+.inline-controls label[data-phase=l2]::before { border-radius: 0; background: currentColor; }
+.inline-controls label[data-phase=l3] { color: var(--phase-l3); }
+.inline-controls label[data-phase=l3]::before { border-radius: 0; background: currentColor; transform: rotate(45deg); }
+.inline-controls label[data-phase=total] { color: var(--phase-total); }
+.inline-controls label[data-phase=total]::before { border-radius: 50%; background: transparent; border-width: 1.5px; }
 .inline-controls input[type=radio] { position: absolute; opacity: 0; width: 1px; }
 #pq-plot { display: block; width: min(100%, 620px); height: auto; margin: 0 auto; }
 .plot-grid { stroke: var(--plot-grid); stroke-width: .8; vector-effect: non-scaling-stroke; }
 .plot-axis { stroke: var(--plot-axis); stroke-width: 1.2; vector-effect: non-scaling-stroke; }
-.vector { stroke-width: 3.5; vector-effect: non-scaling-stroke; }
+.vector { stroke-width: 3.2; vector-effect: non-scaling-stroke; }
 .vector-endpoint { stroke: var(--text); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 .active-only { stroke-width: 2; stroke-dasharray: 6 4; vector-effect: non-scaling-stroke; }
+.plot-p-component { stroke-width: 2.4; vector-effect: non-scaling-stroke; }
+.plot-q-component { stroke: var(--electrical-reactive); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.plot-q-projection { stroke-width: 1; stroke-dasharray: 3 4; opacity: .55; vector-effect: non-scaling-stroke; }
+.plot-angle-arc { fill: none; stroke: var(--plot-angle); stroke-width: 1.25; opacity: .95; vector-effect: non-scaling-stroke; }
+.plot-angle-label { fill: var(--plot-angle); font: 10px var(--mono); }
 .plot-label { fill: var(--muted); font: 13px var(--mono); letter-spacing: .02em; }
 .plot-quadrant { fill: var(--muted); opacity: .42; font: 15px var(--mono); }
 .plot-tick { fill: var(--muted); font: 10px var(--mono); }
@@ -20,7 +39,8 @@
 .pq-calculations { display: grid; grid-template-columns: 1fr; gap: 4px 12px; padding: 6px 4px; font: .72rem var(--mono); }
 .pq-calculations span { display: flex; justify-content: space-between; gap: 5px; border-bottom: 1px solid var(--border); min-width: 0; }
 .pq-calculations b { color: var(--muted); font-weight: 500; }
-.pq-calculations strong { color: var(--text); font-size: .82rem; font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.pq-calculations strong { font-size: .82rem; font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
+:where(.pq-calculations strong) { color: var(--text); }
 .pq-evidence { border-top: 1px solid var(--border); padding-top: 5px; color: var(--muted); font: .56rem var(--mono); }
 .pq-evidence summary { cursor: pointer; color: var(--accent); }
 .pq-evidence #pq-diagnostics { max-height: 170px; overflow: auto; overflow-wrap: anywhere; padding: 6px; line-height: 1.6; }
@@ -82,6 +102,23 @@
 .history-legend { display: flex; flex-wrap: wrap; gap: 13px; padding: 0 8px 4px; color: var(--text); font: .65rem var(--mono); }
 .history-legend span { white-space: nowrap; }
 .history-legend > span:not(:last-child)::after { content: " ·"; color: var(--muted); }
+.history-legend span[data-marker]::before,
+.history-phase-controls label[data-series]::before {
+  content: ""; display: inline-block; width: 7px; height: 7px;
+  margin-right: 3px; vertical-align: middle; border: 1px solid currentColor;
+  box-sizing: border-box; flex: 0 0 auto;
+}
+.history-legend span[data-marker=circle]::before,
+.history-phase-controls label[data-series=l1]::before { border-radius: 50%; background: currentColor; }
+.history-legend span[data-marker=square]::before,
+.history-phase-controls label[data-series=l2]::before { border-radius: 0; background: currentColor; }
+.history-legend span[data-marker=diamond]::before,
+.history-phase-controls label[data-series=l3]::before { border-radius: 0; background: currentColor; transform: rotate(45deg); }
+.history-legend span[data-marker=ring]::before,
+.history-phase-controls label[data-series=total]::before { border-radius: 50%; background: transparent; border-width: 1.5px; }
+.history-sample-point { vector-effect: non-scaling-stroke; }
+.history-sample-point.is-ring { fill: var(--inset); }
+.history-sample-hit { pointer-events: all; }
 .history-legend .measurement-indicator { margin-left: 2px; min-width: 0; }
 .history-gap { stroke: var(--danger); stroke-width: 1; opacity: .5; stroke-dasharray: 2 3; }
 .sample-inspector { background: var(--surface-2); border-left: 1px solid var(--border); min-width: 0; }
@@ -93,6 +130,7 @@
 #sample-summary span { overflow-wrap: anywhere; }
 #sample-summary span:nth-child(-n+2) { grid-column: 1 / -1; color: var(--text); font-weight: 700; }
 #sample-summary .sample-marker { font-weight: 800; }
+#sample-summary .sample-value { font: inherit; font-weight: 800; white-space: nowrap; overflow-wrap: normal; word-break: normal; }
 #sample-evidence { border-top: 1px solid var(--border); padding: 5px; }
 #sample-evidence summary { cursor: pointer; color: var(--accent); font: .58rem var(--mono); }
 #sample-details details summary { cursor: pointer; color: var(--accent); }
@@ -102,6 +140,7 @@
 .history-workspace:has(#sample-evidence[open]) .sample-inspector { border-left: 0; border-top: 1px solid var(--border); }
 @media (max-width: 700px) {
   .pq-calculations { grid-template-columns: 1fr; }
+  #sample-summary { grid-template-columns: minmax(0, 1fr); }
   .history-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .history-row { gap: 3px 6px; }
   .history-navigation { margin-left: 0; }

@@ -1,5 +1,15 @@
 # Measurement origin and presentation semantics
 
+> **Color/direction amendment (v0.9.2.3 presentation):** the origin,
+> qualification and calculation-transparency contracts in this document remain
+> authoritative. Electrical quantity colors, phase/channel identities and
+> boundary-specific active-power direction colors now follow the published ARI
+> Electrical Visualization Standard and the SOFAR implementation in
+> [electrical-visualization](electrical-visualization.md). Older color-value
+> examples below are historical release notes where they differ from that
+> standard; numerical values, signs, calculations and provenance are
+> unchanged.
+
 Targeted presentation and transparency refinement on stable v0.8.1
 (`245338fe5d493e2377771f9fab863edfebb6edea`). Acquisition, electrical
 calculations, measurement semantics, sign conventions, history integration,
@@ -24,7 +34,7 @@ longer creates permanent rectangular DIAG badges in ordinary measurement tables.
 |---|---|
 | no symbol | Directly reported measurement without additional qualification |
 | `*` | Calculated by ARI SOFAR Monitor |
-| `†` | Diagnostic or unvalidated measurement source |
+| `†` | Diagnostic or unvalidated measurement source or direction |
 | `≈` | Estimated quantity relying on an explicit assumption |
 | `—` | Unavailable measurement |
 
@@ -32,7 +42,9 @@ Examples implemented by the central presenter:
 
 - `228.6 V` — directly reported voltage (no symbol).
 - `−10 W†` — directly reported mask-unsupported phase active power with the
-  diagnostic/unvalidated source qualification (not marked calculated).
+  diagnostic/unvalidated source qualification (not marked calculated);
+  nonzero unvalidated-direction PCC/AC LOAD/EPS active power also uses `†`
+  while exact zero does not.
 - `150.9 VA*` — calculated apparent power from co-located stored U/I.
 - `150.5 VA*†` — calculated nonactive magnitude using the diagnostically
   qualified phase active power input.

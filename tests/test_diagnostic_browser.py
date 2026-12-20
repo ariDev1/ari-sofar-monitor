@@ -114,6 +114,11 @@ def test_browser_diagnostic_labor_phase_power(diagnostic_service):
         page.locator("#footer-cycle").get_by_text("SYNTHETIC LABOR").wait_for(
             timeout=8000)
         page.wait_for_timeout(700)
+        page.evaluate("""async id => {
+          const measurements = await import('/static/js/measurements.js');
+          const snapshot = await (await fetch(`/api/v1/devices/${id}/latest`)).json();
+          measurements.renderMeasurements(snapshot, {id}, {fresh: true});
+        }""", device_id)
 
         l1 = page.locator("td[data-channel=inverter_active_power_l1]")
         l2 = page.locator("td[data-channel=inverter_active_power_l2]")
@@ -142,12 +147,12 @@ def test_browser_diagnostic_labor_phase_power(diagnostic_service):
         assert "PF = P / S" in pf.locator("strong").get_attribute("title")
         assert "N = √(S² − P²)" in n.locator("strong").get_attribute("title")
         assert pf.locator("strong").evaluate("e => getComputedStyle(e).color") == \
-            "rgb(217, 255, 230)"
+            "rgb(166, 205, 188)"
         assert n.locator("strong").evaluate("e => getComputedStyle(e).color") == \
-            "rgb(217, 255, 230)"
+            "rgb(166, 205, 188)"
         pf_level = pf.locator(".meter-level.pos").evaluate(
             "e => getComputedStyle(e).backgroundColor")
-        assert pf_level == "rgb(178, 199, 185)"
+        assert pf_level == "rgb(166, 205, 188)"
 
         # A mask-unsupported reactive register must remain hidden.
         q = page.locator("td[data-channel=inverter_reactive_power_l1]")

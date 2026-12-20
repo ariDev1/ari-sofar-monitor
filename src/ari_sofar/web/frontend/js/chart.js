@@ -235,6 +235,8 @@ export function renderTimeSeriesChart(svg, {
   yMin = null,
   yMax = null,
   interactive = false,
+  showSamples = true,
+  showTrace = true,
   selectedPointKey = null,
   onPointClick = null,
   trend = null,
@@ -430,18 +432,20 @@ export function renderTimeSeriesChart(svg, {
       "stroke-dasharray": item.trendDash || "4 3",
     });
     if (!item.points.length) {
-      setAttrs(entry.path, {d: ""});
+      setAttrs(entry.path, {d: "", "data-segments": 0});
       setAttrs(entry.circle, {r: 0});
-      setAttrs(entry.trendPath, {d: ""});
+      setAttrs(entry.trendPath, {d: "", "data-segments": 0});
       continue;
     }
-    const geometry = stepPath(item.points, {x, y, gapSeconds, clamp});
-    if (geometry.d) {
+    if (showTrace) {
+      const geometry = stepPath(item.points, {x, y, gapSeconds, clamp});
       setAttrs(entry.path, {
-        d: geometry.d,
+        d: geometry.d || "",
         fill: "none",
-        "data-segments": geometry.segments,
+        "data-segments": geometry.segments || 0,
       });
+    } else {
+      setAttrs(entry.path, {d: "", fill: "none", "data-segments": 0});
     }
     if (trendEnabled) {
       const trendPoints = rollingTrend(item.points, {
@@ -459,7 +463,7 @@ export function renderTimeSeriesChart(svg, {
     } else {
       setAttrs(entry.trendPath, {d: ""});
     }
-    if (item.points.length === 1) {
+    if (showSamples && item.points.length === 1) {
       const point = item.points[0];
       setAttrs(entry.circle, {
         cx: x(point.time).toFixed(1),
@@ -470,39 +474,62 @@ export function renderTimeSeriesChart(svg, {
     } else {
       setAttrs(entry.circle, {r: 0});
     }
-    if (interactive) {
+    if (interactive && showSamples) {
       for (const point of item.points) {
         const px = x(point.time), actualY = y(point.value), py = clamp(actualY);
         const pointKey = `${item.key}|${point.pointKey ?? `${point.time}:${point.value}`}`;
         const sampleInfo = point.indicator || point.sample?.indicator || {};
         const selected = selectedPointKey && selectedPointKey === pointKey;
-        const circle = svgNode("circle", {
-          cx: px.toFixed(2),
-          cy: py.toFixed(2),
-          r: selected ? 3.6 : 2.1,
-          fill: stroke,
+        const marker = item.marker || "circle";
+        const radius = marker === "ring" ? (selected ? 4.2 : 2.8) :
+          (selected ? 3.6 : 2.1);
+        const common = {
           class: "control-chart-sample" + (selected ? " is-selected" : ""),
           opacity: selected ? 1 : 0.78,
-          stroke: selected ? "var(--text)" : "none",
-          "stroke-width": selected ? 1.3 : 0,
+          fill: marker === "ring" ? "var(--inset)" : stroke,
+          stroke: marker === "ring" ? (selected ? "var(--text)" : stroke) :
+            (selected ? "var(--text)" : "none"),
+          "stroke-width": marker === "ring" || selected ? 1.3 : 0,
           "data-series": item.key,
           "data-point-key": pointKey,
+          "data-marker": marker,
           "data-measurement-id": point.sample?.measurement_id ?? null,
           "data-evidence-id": point.sample?.evidence_id ?? null,
           "data-indicator": sampleInfo.symbols || "",
           "data-capability": point.sample?.capability_status || "",
           "data-outside-range": actualY !== py ? "true" : "false",
-        });
-        circle.append(svgNode("title", {}, `${item.label || item.key} · ` +
+        };
+        let sampleNode;
+        if (marker === "square" || marker === "diamond") {
+          const size = (selected ? 6.2 : 4.2);
+          const rectAttrs = {
+            ...common,
+            x: (px - size / 2).toFixed(2),
+            y: (py - size / 2).toFixed(2),
+            width: size.toFixed(2),
+            height: size.toFixed(2),
+          };
+          if (marker === "diamond")
+            rectAttrs.transform = `rotate(45 ${px.toFixed(2)} ${py.toFixed(2)})`;
+          sampleNode = svgNode("rect", rectAttrs);
+        } else {
+          sampleNode = svgNode("circle", {
+            ...common,
+            cx: px.toFixed(2),
+            cy: py.toFixed(2),
+            r: radius,
+          });
+        }
+        sampleNode.append(svgNode("title", {}, `${item.label || item.key} · ` +
           `${new Date(point.time).toISOString()} · ${point.value} ${unit}` +
           `${sampleInfo.symbols ? ` ${sampleInfo.originLabel || ""}` : ""}`));
         if (onPointClick) {
-          circle.addEventListener("click", event => {
+          sampleNode.addEventListener("click", event => {
             event.stopPropagation();
             onPointClick(item, point);
           });
         }
-        pointNodes.push(circle);
+        pointNodes.push(sampleNode);
       }
     }
   }

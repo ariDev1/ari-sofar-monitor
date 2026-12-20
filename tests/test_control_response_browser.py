@@ -354,6 +354,131 @@ def test_response_chart_channels_live_markers_preferences_and_inspection(
         service["stop"]()
 
 
+def test_response_layers_reflect_samples_trace_and_trend_selections(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_response_service(tmp_path)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 1024})
+            errors = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            page.on("console", lambda msg: errors.append(msg.text)
+                    if msg.type == "error" else None)
+            _open_control_workspace(page, service)
+            _authorize_ui(page)
+            _wait_response(page)
+            page.locator("#control-response-pause").click()
+            page.wait_for_function("""() => /Paused/.test(
+                document.querySelector('.response-summary-status')?.textContent || '')""")
+
+            def layers():
+                return page.evaluate("""() => ({
+                  samples: document.querySelectorAll(
+                    '#control-response-plots .control-chart-sample').length,
+                  trace: [...document.querySelectorAll(
+                    '#control-response-plots .control-chart-series')]
+                    .map(node => (node.getAttribute('d') || '').trim()),
+                  trend: [...document.querySelectorAll(
+                    '#control-response-plots .control-chart-trend')]
+                    .map(node => (node.getAttribute('d') || '').trim()),
+                  samplesChecked: document.getElementById(
+                    'control-response-samples').checked,
+                  traceChecked: document.getElementById(
+                    'control-response-trace').checked,
+                  trendChecked: document.getElementById(
+                    'control-response-trend').checked,
+                  trendControlsHidden: document.querySelector(
+                    '.response-trend-controls')?.hidden ?? null,
+                })""")
+
+            state = layers()
+            assert state["samplesChecked"] and state["traceChecked"]
+            assert not state["trendChecked"] and state["trendControlsHidden"]
+            assert state["samples"] > 0
+            assert state["trace"] and all(state["trace"])
+            assert not any(state["trend"])
+
+            # Samples only: exact sample markers disappear while trace remains.
+            page.locator("#control-response-samples").uncheck()
+            page.wait_for_function("""() => document.querySelectorAll(
+                '#control-response-plots .control-chart-sample').length === 0""")
+            state = layers()
+            assert state["samples"] == 0
+            assert state["trace"] and all(state["trace"])
+            assert not any(state["trend"])
+            assert json.loads(page.evaluate(
+                "() => localStorage.getItem('ari-sofar.control-response.v1:inverter_home')")
+            )["layerSamples"] is False
+
+            # Trace off: neither trace nor samples shown.
+            page.locator("#control-response-trace").uncheck()
+            page.wait_for_function("""() => [...document.querySelectorAll(
+                '#control-response-plots .control-chart-series')]
+                .every(node => !(node.getAttribute('d') || '').trim())""")
+            state = layers()
+            assert state["samples"] == 0
+            assert not any(state["trace"])
+            assert not any(state["trend"])
+
+            # Samples on, trend on: trend renders, trace is decluttered off.
+            page.locator("#control-response-samples").check()
+            page.locator("#control-response-trend").check()
+            page.wait_for_function("""() => {
+              const trend = [...document.querySelectorAll(
+                '#control-response-plots .control-chart-trend')];
+              return trend.length > 0 && trend.every(node => (node.getAttribute('d') || '').trim());
+            }""")
+            state = layers()
+            assert state["samples"] > 0
+            assert not state["traceChecked"]
+            assert state["trace"] and not any(state["trace"])
+            assert state["trend"] and all(state["trend"])
+            assert state["trendControlsHidden"] is False
+
+            # Operator can re-enable trace alongside trend.
+            page.locator("#control-response-trace").check()
+            page.wait_for_function("""() => {
+              const trace = [...document.querySelectorAll(
+                '#control-response-plots .control-chart-series')];
+              return trace.length > 0 && trace.every(node => (node.getAttribute('d') || '').trim());
+            }""")
+            state = layers()
+            assert state["samples"] > 0
+            assert state["trace"] and all(state["trace"])
+            assert state["trend"] and all(state["trend"])
+
+            # Samples off with trace + trend on keeps both line layers only.
+            page.locator("#control-response-samples").uncheck()
+            page.wait_for_function("""() => document.querySelectorAll(
+                '#control-response-plots .control-chart-sample').length === 0""")
+            state = layers()
+            assert state["samples"] == 0
+            assert state["trace"] and all(state["trace"])
+            assert state["trend"] and all(state["trend"])
+
+            # Trend off leaves samples + trace unaffected.
+            page.locator("#control-response-samples").check()
+            page.locator("#control-response-trend").uncheck()
+            page.wait_for_function("""() => [...document.querySelectorAll(
+                '#control-response-plots .control-chart-trend')]
+                .every(node => !(node.getAttribute('d') || '').trim())""")
+            state = layers()
+            assert state["samples"] > 0
+            assert state["trace"] and all(state["trace"])
+            assert not any(state["trend"])
+            stored = json.loads(page.evaluate(
+                "() => localStorage.getItem('ari-sofar.control-response.v1:inverter_home')"))
+            assert stored["layerSamples"] is True
+            assert stored["layerTrace"] is True
+            assert stored["layerTrend"] is False
+            assert not errors, errors
+            page.close()
+            browser.close()
+    finally:
+        service["stop"]()
+
+
 def test_response_chart_responsive_themes_and_screenshots(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_response_service(tmp_path)

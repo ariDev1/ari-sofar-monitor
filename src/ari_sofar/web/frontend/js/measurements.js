@@ -1,6 +1,7 @@
 // SOFAR labels map to stable catalogue IDs, never to inferred flow directions.
 import {formatValue} from "./formatting.js";
-import {quantityOf, powerSignClass} from "./color-semantics.js";
+import {quantityOf, electricalPresentation, applyElectricalValue,
+  activePowerDirection} from "./color-semantics.js";
 import {attachPanel} from "./workspace.js";
 import {AcPersistence} from "./ac-persistence.js";
 import {applyMeasurementIndicator, measurementIndicator}
@@ -171,24 +172,33 @@ function attachMeter(row, {group, phase = "total", config}) {
   return item;
 }
 
-function setValue(element, m, channel) {
+function setValue(element, m, channel, {stale = false} = {}) {
   const number = element.querySelector("strong");
   const diagnostic = Boolean(m?.diagnostic_display || m?.diagnostic_only ||
     m?.source === "diagnostic" ||
     m?.basis === "diagnostic_mask_unsupported_phase_active_power");
-  const quantity = quantityOf(channel, m?.unit);
-  element.dataset.quantity = quantity;
   number.textContent = m ? formatValue(m.value, channel, m.unit) : "—";
   if (m?.capability_status === "unsupported" && !diagnostic)
     number.textContent = "—";
-  // Active power alone follows the arithmetic-sign colour convention; other
-  // quantities keep the primary readable text colour. Qualification never
-  // overrides the quantity/sign colour language.
-  const powerClass = quantity === "active" && m && m.value != null &&
-    number.textContent !== "—" ? powerSignClass(m.value) : "";
+  const presentation = electricalPresentation(channel, m?.value, m, {
+    valueText: number.textContent, stale,
+  });
   number.classList.remove("power-positive", "power-negative", "power-zero");
-  if (powerClass) number.classList.add(powerClass);
-  if (powerClass) element.dataset.sign = powerClass.replace("power-", "");
+  applyElectricalValue(number, presentation);
+  element.dataset.quantity = presentation.quantity;
+  element.dataset.stale = stale ? "true" : "false";
+  if (presentation.boundary) element.dataset.powerBoundary = presentation.boundary;
+  else delete element.dataset.powerBoundary;
+  if (presentation.direction) {
+    element.dataset.direction = presentation.direction.state;
+    element.dataset.directionUnvalidated = presentation.direction.unvalidated ? "true" : "false";
+  } else {
+    delete element.dataset.direction;
+    delete element.dataset.directionUnvalidated;
+  }
+  const sign = presentation.quantity === "active" && !presentation.missing && m
+    ? presentation.direction?.arithmeticSign || "" : "";
+  if (sign) element.dataset.sign = sign;
   else delete element.dataset.sign;
   const word = m?.capability_word;
   const diagnosticNote = diagnostic ?
@@ -202,17 +212,33 @@ function setValue(element, m, channel) {
     m.response_received_at || "calculation"}${
     m.outside_expected_range ? "; OUTSIDE EXPECTED |PF| ≤ 1 (unchanged)" : ""}${diagnosticNote}` :
     "No acquired measurement in latest cycle";
-  const info = measurementIndicator(m, {valueText: number.textContent});
-  number.title = m ? `${rawTitle}; ${info.description}${activeLoadNote ? `; ${activeLoadNote}` : ""}` : rawTitle;
+  const info = measurementIndicator(m, {
+    valueText: number.textContent, direction: presentation.direction,
+  });
+  const directionNote = presentation.direction ?
+    presentation.direction.accessibleLabel : "";
+  number.title = m ? `${rawTitle}; ${info.description}` +
+    `${directionNote ? `; ${directionNote}` : ""}${activeLoadNote ? `; ${activeLoadNote}` : ""}` : rawTitle;
+  if (presentation.direction) {
+    number.setAttribute("aria-label", `${number.textContent} ${m?.unit === "1" ? "" : m?.unit || ""}` +
+      `${directionNote ? `; ${directionNote}` : ""}`);
+  } else {
+    number.removeAttribute("aria-label");
+  }
   const label = element.querySelector(".label");
-  if (label) label.title = activeLoadNote ? activeLoadNote : m?.outside_expected_range ?
-    "Unexpected calculated PF magnitude; original P/S is preserved" :
-    diagnostic ?
-      "Diagnostic only: mask-unsupported phase active power; not independently validated or calculation-eligible" :
-    m?.capability_status === "unsupported" ?
-      "Declared unsupported by this response's capability mask; the original word remains stored" :
-    channel.includes("power_factor_") && channel.endsWith("_candidate") ?
-      "Candidate inverter power-factor definition; validation pending" : "";
+  if (label) {
+    const baseLabelTitle = activeLoadNote ? activeLoadNote : m?.outside_expected_range ?
+      "Unexpected calculated PF magnitude; original P/S is preserved" :
+      diagnostic ?
+        "Diagnostic only: mask-unsupported phase active power; not independently validated or calculation-eligible" :
+      m?.capability_status === "unsupported" ?
+        "Declared unsupported by this response's capability mask; the original word remains stored" :
+      channel.includes("power_factor_") && channel.endsWith("_candidate") ?
+        "Candidate inverter power-factor definition; validation pending" : "";
+    label.title = [baseLabelTitle,
+      presentation.direction?.unvalidated ? presentation.direction.qualification : null]
+      .filter(Boolean).join(" · ");
+  }
   element._titleBase = number.title;
   element.classList.toggle("unexpected", Boolean(m?.outside_expected_range));
   element.classList.toggle("provisional", Boolean(m && (
@@ -243,24 +269,31 @@ function setValue(element, m, channel) {
   const numeric = m && number.textContent !== "—" ? Number(m.value) : null;
   element.dataset.numeric = numeric != null && Number.isFinite(numeric) ? String(numeric) : "";
 }
-function setRow(element, m) {
-  setValue(element, m, element.dataset.channel);
+function setRow(element, m, {stale = false} = {}) {
+  setValue(element, m, element.dataset.channel, {stale});
 }
-function setDerivedRow(row, value, unit, title, provisional = false, measurement = null) {
+function setDerivedRow(row, value, unit, title, provisional = false, measurement = null,
+                       {stale = false, channel = null} = {}) {
   if (!row) return;
   const strong = row.querySelector("strong");
   strong.textContent = value == null ? "—" : value;
   strong.title = title || "";
   row.querySelector(".unit").textContent = unit || "";
+  const name = channel || row.dataset.channel || "derived";
+  const presentation = electricalPresentation(name, typeof value === "number" ? value : null,
+    measurement, {valueText: strong.textContent, unit, stale});
   strong.classList.remove("power-positive", "power-negative", "power-zero");
-  if (row.dataset.quantity === "active" && value != null) {
-    const klass = powerSignClass(value);
-    if (klass) strong.classList.add(klass);
-    if (klass) row.dataset.sign = klass.replace("power-", "");
+  applyElectricalValue(strong, presentation);
+  row.dataset.quantity = presentation.quantity;
+  row.dataset.stale = stale ? "true" : "false";
+  if (presentation.quantity === "active" && value != null) {
+    const sign = presentation.direction?.arithmeticSign;
+    if (sign) row.dataset.sign = sign;
+    if (presentation.direction) row.dataset.direction = presentation.direction.state;
   }
   row.classList.toggle("provisional", Boolean(provisional));
   const info = measurementIndicator(measurement || {value, unit},
-    {valueText: strong.textContent});
+    {valueText: strong.textContent, direction: presentation.direction});
   if (title && info.description && measurement)
     strong.title = `${title}; ${info.description}`;
   const indicator = [...row.children].find(child =>
@@ -632,12 +665,10 @@ function applyMeter(item, view) {
   const state = view.value === 0 ? "zero" : "set";
   if (cell.dataset.meterState !== state) cell.dataset.meterState = state;
   if (cell.dataset.quantity === "active") {
-    const klass = powerSignClass(view.value);
-    const sign = klass ? klass.replace("power-", "") : null;
-    if (cell.dataset.sign !== (sign || undefined)) {
-      if (sign) cell.dataset.sign = sign;
-      else delete cell.dataset.sign;
-    }
+    const direction = activePowerDirection(cell.dataset.channel || item.channel, view.value);
+    cell.dataset.sign = direction.arithmeticSign || "";
+    cell.dataset.direction = direction.state;
+    cell.dataset.directionUnvalidated = direction.unvalidated ? "true" : "false";
   }
   const base = item.config.signed ? 50 : 100;
   setScale(parts.levelPos, view.pctPos, base);
@@ -650,6 +681,12 @@ function applyMeter(item, view) {
   } else {
     setMeasure(parts.peakPos, "left", `${view.peakPctPos.toFixed(2)}%`);
   }
+  // Keep the peak-hold marker only while it has non-zero geometry; once it
+  // decays to zero the neutral measured-zero tick is the only marker.
+  if (parts.peakPos)
+    setMeasure(parts.peakPos, "opacity", view.peakPctPos > 0 ? "0.6" : "0");
+  if (parts.peakNeg)
+    setMeasure(parts.peakNeg, "opacity", view.peakPctNeg > 0 ? "0.6" : "0");
   if (parts.instant) {
     const left = item.config.signed ?
       (view.value < 0 ? `calc(50% - ${view.instPct.toFixed(2)}%)` :
@@ -807,8 +844,7 @@ function renderAcWorkspace(snapshot, map, deviceId, stale = false) {
         sign_status: "diagnostic_mask_unsupported",
         diagnostic_only: true};
     }
-    setValue(item.cell, measurement, item.channel);
-    item.cell.dataset.stale = stale ? "true" : "false";
+    setValue(item.cell, measurement, item.channel, {stale});
     if (item.meter) {
       const raw = item.cell.dataset.numeric;
       const value = raw === "" ? null : Number(raw);
@@ -821,7 +857,7 @@ function renderAcWorkspace(snapshot, map, deviceId, stale = false) {
     }
   }
   for (const key of acKeyCells)
-    setValue(key, map.get(key.dataset.channel), key.dataset.channel);
+    setValue(key, map.get(key.dataset.channel), key.dataset.channel, {stale});
   const now = performance.now();
   if (stale) {
     acPersistence.markStale(now);
@@ -954,7 +990,7 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     pv.append(combined);
   }
   for (const row of pv.querySelectorAll("[data-channel]:not([data-derived])"))
-    setRow(row, map.get(row.dataset.channel));
+    setRow(row, map.get(row.dataset.channel), {stale});
   const battery = document.getElementById("battery-measurements");
   if (!battery.childElementCount) {
     const electrical = createGroup("Electrical", batteryElectrical);
@@ -991,7 +1027,7 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     battery.append(electrical, createGroup("Battery status", batteryStatus), soc, details);
   }
   for (const row of battery.querySelectorAll("[data-channel]:not([data-derived])"))
-    setRow(row, map.get(row.dataset.channel));
+    setRow(row, map.get(row.dataset.channel), {stale});
   const inferred = device?.battery_capacity_inferred;
   const capacityMeasurement = inferred ? {
     value: inferred.nominal_kwh, unit: "kWh", calculated: true,
@@ -1024,7 +1060,18 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     const strong = directionRow.querySelector("strong");
     strong.textContent = directionText;
     strong.title = power == null ? "Battery power unavailable" :
-      "Positive battery power/current = charging; documented by SOFAR 0x0605/0x0606 and consistent with stored SOC and lifetime counters; not independently meter-validated";
+      "Positive battery power/current = charging (green); negative = discharging (red); " +
+      "documented by SOFAR 0x0605/0x0606 and consistent with stored SOC and lifetime counters; " +
+      "not independently meter-validated";
+    const direction = activePowerDirection("battery1_power", power);
+    applyElectricalValue(strong, electricalPresentation("battery1_power", power, batteryPower, {
+      valueText: directionText, stale,
+    }));
+    directionRow.dataset.quantity = "active";
+    directionRow.dataset.powerBoundary = "battery";
+    directionRow.dataset.direction = direction.state;
+    directionRow.dataset.directionUnvalidated = "false";
+    directionRow.dataset.stale = stale ? "true" : "false";
     directionRow.querySelector(".unit").textContent = "";
     directionRow.classList.add("derived");
   }
@@ -1052,8 +1099,18 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     const calculation = derived[name] ? {...derived[name], calculated: true,
       semantic_status: "calculated"} : null;
     strong.textContent = derived[name] ? `${formatValue(derived[name].value, name, derived[name].unit)} ${derived[name].unit}` : "—";
-    strong.className = quantityOf(name, derived[name]?.unit) === "active" ?
-      powerSignClass(derived[name]?.value) : "";
+    const presentation = electricalPresentation(name, derived[name]?.value, calculation, {
+      valueText: strong.textContent, stale,
+    });
+    strong.className = "";
+    applyElectricalValue(strong, presentation);
+    span.dataset.quantity = presentation.quantity;
+    span.dataset.stale = stale ? "true" : "false";
+    if (presentation.boundary) span.dataset.powerBoundary = presentation.boundary;
+    if (presentation.direction) {
+      span.dataset.direction = presentation.direction.state;
+      span.dataset.directionUnvalidated = presentation.direction.unvalidated ? "true" : "false";
+    }
     const loadCalculation = name.startsWith("load_active_");
     const evidence = loadCalculation ?
       (name.includes("difference") ?
@@ -1062,7 +1119,9 @@ export function renderMeasurements(snapshot, device = null, status = null) {
       name.includes("difference") ?
       "Δ = sum of three reported phases − independently reported total; only when all inputs share a block" :
       "Σ = sum of all three reported phase values from the same block; unavailable if any input is unavailable";
-    const info = measurementIndicator(calculation, {valueText: strong.textContent});
+    const info = measurementIndicator(calculation, {
+      valueText: strong.textContent, direction: presentation.direction,
+    });
     span.title = calculation ? `${evidence}; ${info.description}` : evidence;
     if (calculation) {
       const indicator = document.createElement("sup");
@@ -1074,9 +1133,10 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     span.append(label, strong);
     sums.append(span);
   }
-  setRow(pv.querySelector("[data-derived='pv']"),
-          derived.pv_interface_combined_power ? {...derived.pv_interface_combined_power,
-            calculated: true, semantic_status: "calculated", sign_status: "unvalidated"} : null);
+  setValue(pv.querySelector("[data-derived='pv']"),
+    derived.pv_interface_combined_power ? {...derived.pv_interface_combined_power,
+      calculated: true, semantic_status: "calculated", sign_status: "unvalidated"} : null,
+    "pv_interface_combined_power", {stale});
   renderDcMeters(deviceId, stale);
 }
 function createGroup(heading, definitions, calculated = false) {

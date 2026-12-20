@@ -1091,7 +1091,7 @@ def test_history_l3_negative_visible_without_changing_evidence(browser_service):
         assert all(49 <= y <= 222 for y in values["y"])
         assert all("-180 W" in label for label in values["labels"])
         markers = page.locator("#history-plot circle[data-series=inverter_active_power_l3]")
-        assert all(markers.nth(i).get_attribute("fill") == "#ebc65b" for i in range(2))
+        assert all(markers.nth(i).get_attribute("fill") == "#ff7ad9" for i in range(2))
         browser.close()
 
 

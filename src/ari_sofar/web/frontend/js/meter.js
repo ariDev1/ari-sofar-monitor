@@ -2,6 +2,7 @@
 // and raw frames; this module never opens a meter interface or starts a worker.
 import {meters, meterLatest, meterHistory, meterSessions, meterFrames,
   meterExchanges, meterComparison} from "./api.js";
+import {electricalPresentation} from "./color-semantics.js";
 
 const body = () => document.getElementById("meter-body");
 const summary = () => document.getElementById("meter-summary");
@@ -40,12 +41,27 @@ function table(headers, rows, className = "raw-table") {
     const tr = document.createElement("tr");
     for (const value of row) {
       const td = document.createElement("td");
-      td.textContent = value == null ? "—" : String(value);
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        td.textContent = value.text == null ? "—" : String(value.text);
+        if (value.className) td.classList.add(...value.className.split(/\s+/).filter(Boolean));
+        if (value.title) td.title = value.title;
+      } else {
+        td.textContent = value == null ? "—" : String(value);
+      }
       tr.append(td);
     }
     tableElement.append(tr);
   }
   return tableElement;
+}
+
+function meterValueCell(text, registerId, rawValue, unit) {
+  const info = electricalPresentation(registerId, rawValue, null, {valueText: text, unit});
+  return {
+    text,
+    className: info.className,
+    title: info.direction ? info.direction.accessibleLabel : "",
+  };
 }
 
 export async function refreshMeterSummary(deviceId) {
@@ -165,17 +181,22 @@ function latestMeasurements(latest) {
     details.append(table(
       ["Quantity", "Secondary value", "Primary candidate", "Raw words",
         "Observed (UTC)", "Decode", "Semantic / sign", "Eligibility"],
-      rows.sort((a, b) => a.register_id.localeCompare(b.register_id)).map(o => [
-        o.register_id,
-        `${num(o.value_secondary)} ${o.unit} · scale ×${num(o.fixed_scale)}`,
-        o.value_primary == null ? label(o.primary_status) :
-          `${num(o.value_primary)} ${o.unit} · ${label(o.primary_status)}`,
-        JSON.stringify(o.raw_words),
-        utc(o.observed_at),
-        o.decode_status + (o.decode_error ? ` · ${o.decode_error}` : ""),
-        `${o.semantic_status} · ${label(o.sign_status)}`,
-        o.eligibility,
-      ])));
+      rows.sort((a, b) => a.register_id.localeCompare(b.register_id)).map(o => {
+        const secondaryText = `${num(o.value_secondary)} ${o.unit} · scale ×${num(o.fixed_scale)}`;
+        const primaryText = o.value_primary == null ? label(o.primary_status) :
+          `${num(o.value_primary)} ${o.unit} · ${label(o.primary_status)}`;
+        return [
+          o.register_id,
+          meterValueCell(secondaryText, o.register_id, o.value_secondary, o.unit),
+          o.value_primary == null ? primaryText :
+            meterValueCell(primaryText, o.register_id, o.value_primary, o.unit),
+          JSON.stringify(o.raw_words),
+          utc(o.observed_at),
+          o.decode_status + (o.decode_error ? ` · ${o.decode_error}` : ""),
+          `${o.semantic_status} · ${label(o.sign_status)}`,
+          o.eligibility,
+        ];
+      })));
     container.append(details);
   }
   const calculated = latest.calculated || {};
@@ -191,10 +212,11 @@ function latestMeasurements(latest) {
         "Δt voltage→current (s)", "Δt P→voltage (s)", "Sources"],
       rms.map(item => [
         item.phase,
-        num(item.apparent_power_va),
-        item.power_factor == null ? "—" : num(item.power_factor),
-        num(item.non_active_power_va),
-        num(item.active_power_w),
+        meterValueCell(num(item.apparent_power_va), "chint_apparent_power", item.apparent_power_va, "VA"),
+        item.power_factor == null ? "—" :
+          meterValueCell(num(item.power_factor), "chint_power_factor", item.power_factor, "1"),
+        meterValueCell(num(item.non_active_power_va), "chint_non_active_power", item.non_active_power_va, "VA"),
+        meterValueCell(num(item.active_power_w), "grid_active_power_total", item.active_power_w, "W"),
         item.status,
         item.time_alignment?.voltage_to_current_offset_s ?? "—",
         item.time_alignment?.active_power_to_voltage_offset_s ?? "—",
@@ -337,8 +359,13 @@ function drawChart(svg, samples, channel, synthetic) {
     circle.setAttribute("cy", y(sample.value_secondary));
     circle.setAttribute("r", "2.4");
     circle.setAttribute("class", "meter-point");
+    const info = electricalPresentation(channel, sample.value_secondary, null, {
+      valueText: "value", unit: sample.unit,
+    });
+    circle.classList.add(...info.className.split(/\s+/).filter(Boolean));
     const title = document.createElementNS(ns, "title");
-    title.textContent = `${sample.observed_at} · ${num(sample.value_secondary)} ${sample.unit} · raw ${JSON.stringify(sample.raw_words)}`;
+    title.textContent = `${sample.observed_at} · ${num(sample.value_secondary)} ${sample.unit} · raw ${JSON.stringify(sample.raw_words)}` +
+      (info.direction ? ` · ${info.direction.accessibleLabel}` : "");
     circle.append(title);
     svg.append(circle);
   }

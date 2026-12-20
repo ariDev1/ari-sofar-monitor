@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.9.2.3 — ARI Electrical Visualization Standard
+- Adopt the ARI Emonio Viewer v0.4.33 electrical, channel and alias tokens for
+  Dark, Light and Instrument themes while retaining SOFAR-specific
+  independently implemented panels, drawers and compatibility aliases.
+- Implement shared boundary-specific active-power direction presentation:
+  inverter AC positive red / negative green; battery charging green /
+  discharging red; PV positive red; reactive Q amber for both signs; Grid PCC
+  and AC LOAD/EPS neutral because local direction is unvalidated. Native
+  decoded signs, values, calculations and stored raw evidence are unchanged.
+- Distinguish nonzero unvalidated PCC and AC LOAD/EPS active power from
+  confirmed zero using the existing subtle `†` qualification indicator and
+  accessible tooltip in live tables, keys, phase sums, quadrant readouts,
+  history inspection and response sample inspection; confirmed zero remains
+  neutral without direction qualification. Update indicator legend/help text.
+- Keep animated active-power bars, trails and peak-hold timing intact while
+  snapping settled geometry to exact zero, hiding zero-geometry peak markers,
+  and rendering resting zero bars/ticks in the neutral active-zero token.
+- Make Electrical Response Samples, Step trace and Trend selections render
+  independently in the shared chart (`showSamples`/`showTrace`), preserving
+  preference persistence and Trend decluttering of Step trace with the
+  operator still able to re-enable both.
+- Add phase/channel marker shapes and legends, scientific plot tokens,
+  direction/qualification browser acceptance coverage and authoritative
+  documentation in `docs/electrical-visualization.md`; document the
+  pre-existing 1665 px header overlap separately in
+  `docs/header-overlap-1665.md` without mixing it into this release.
+- Database schema remains v9; no migration, evidence rewrite, backend
+  acquisition/control behavior change, physical command or configuration
+  change is introduced by v0.9.2.3.
+
 ## 0.9.2.2 — Control latency, live command progress and operational research logging
 - Optimize control API and System Log delivery by moving live audit projection
   off the request path into one bounded coalescing worker per runtime, skipped

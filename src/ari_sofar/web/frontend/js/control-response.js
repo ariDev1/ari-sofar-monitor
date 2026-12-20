@@ -13,6 +13,8 @@ import {
   FIELDS, PHASES, fieldLabel, isCalculatedHistoryChannel,
   isEstimatedHistoryChannel, seriesColor, seriesFor,
 } from "./history-config.js";
+import {channelMarker, electricalPresentation, applyElectricalValue,
+  activePowerDirection} from "./color-semantics.js";
 import {
   applyMeasurementIndicator, measurementIndicator,
   qualificationDescription,
@@ -113,8 +115,11 @@ function responseColorKey(name) {
 }
 
 function colorPalette() {
-  const values = ["--accent", "--good", "--warning", "--phase-t", "--phase-a",
-    "--phase-b", "--phase-c"].map(responseColorKey).filter(Boolean);
+  // Non-conflicting channel-identity palette only: cyan/violet/magenta/neutral.
+  // Directional red/green, reactive amber and operational status tokens are
+  // never used as permanent chart channel identities.
+  const values = ["--phase-a", "--phase-b", "--phase-c", "--phase-t"]
+    .map(responseColorKey).filter(Boolean);
   return values.length ? values : ["currentColor"];
 }
 
@@ -132,8 +137,25 @@ function colourEntries(entries) {
     }
     used.add(color);
     entry.color = color;
+    entry.marker = channelMarker(entry.descriptor.phase, source.group);
     entry.colorClass = `response-${index}`;
   });
+}
+
+function styleChannelDot(dot, entry) {
+  dot.dataset.marker = entry.marker;
+  if (entry.marker === "ring") {
+    dot.style.background = "transparent";
+    dot.style.borderColor = entry.color;
+    dot.style.borderWidth = "2px";
+  } else {
+    dot.style.background = entry.color;
+    dot.style.borderColor = entry.color;
+  }
+  if (entry.marker === "square" || entry.marker === "diamond") {
+    dot.style.borderRadius = "0";
+  }
+  if (entry.marker === "diamond") dot.style.transform = "rotate(45deg)";
 }
 
 export const responseState = {
@@ -244,6 +266,7 @@ function resolvedChannels() {
       available: Boolean(channel),
       label: descriptorLabel(descriptor),
       unit: unitFor(descriptor.field),
+      marker: channelMarker(descriptor.phase, source.group),
     };
     entries.push(entry);
   }
@@ -490,7 +513,7 @@ function renderChannels(entries) {
       dataset: {channel: entry.channel || "", unavailable: String(!entry.available)},
     });
     const dot = node("span", {className: "response-dot"});
-    dot.style.background = entry.color;
+    styleChannelDot(dot, entry);
     chip.append(dot, node("span", {className: "response-channel-name"},
       `${entry.label}${entry.unit ? ` (${entry.unit})` : ""}`));
     if (!entry.available) {
@@ -746,7 +769,7 @@ function renderLegend(entries, events) {
     const item = node("span", {className: "response-legend-item",
       dataset: {channel: entry.channel || "", unavailable: String(!entry.available)}});
     const dot = node("span", {className: "response-dot"});
-    dot.style.background = entry.color;
+    styleChannelDot(dot, entry);
     item.append(dot, document.createTextNode(
       `${entry.label}${entry.unit ? ` (${entry.unit})` : ""}`));
     if (!entry.available) {
@@ -813,18 +836,31 @@ function renderSampleInspector(entries) {
   const sample = selected.sample;
   const exact = responseState.selectedDetails?.exact || null;
   const display = exact ? {...sample, ...exact} : sample;
-  const info = measurementIndicator({...sample, ...(exact || {})});
   const time = exact?.response_received_at || sample.response_received_at ||
     sample.observed_at || "";
+  const sampleText = `${formatValue(sample.value, selected.channel, sample.unit || selected.unit)} ` +
+    `${sample.unit || selected.unit || ""}`;
+  const presentation = electricalPresentation(selected.channel, sample.value, display, {
+    valueText: sampleText,
+  });
+  const info = measurementIndicator(display, {direction: presentation.direction});
   head.append(node("strong", {}, "Selected sample"),
     node("span", {className: "response-sample-time"},
       `${time ? new Date(time).toISOString().replace("T", " ").slice(0, 19) + " UTC" : "—"}` +
       ` · ${selected.label}`));
   el.sample.append(head, close);
   const valueLine = node("div", {className: "response-sample-value"});
-  valueLine.append(document.createTextNode(
-    `${formatValue(sample.value, selected.channel, sample.unit || selected.unit)} ` +
-    `${sample.unit || selected.unit || ""}`));
+  valueLine.append(document.createTextNode(sampleText));
+  applyElectricalValue(valueLine, presentation);
+  valueLine.dataset.quantity = presentation.quantity;
+  if (presentation.boundary) valueLine.dataset.powerBoundary = presentation.boundary;
+  if (presentation.direction) {
+    valueLine.dataset.direction = presentation.direction.state;
+    valueLine.dataset.directionUnvalidated = presentation.direction.unvalidated ? "true" : "false";
+    valueLine.title = presentation.direction.accessibleLabel;
+    valueLine.setAttribute("aria-label", `${sampleText}; ` +
+      presentation.direction.accessibleLabel);
+  }
   if (info.symbols) {
     const sup = node("sup", {className: "measurement-indicator"});
     valueLine.append(sup);
@@ -844,7 +880,7 @@ function renderSampleInspector(entries) {
     ["Channel", selected.channel],
     ["Origin", info.originLabel || "—"],
     ["Qualification", info.qualified ?
-      (qualificationDescription(display) || info.qualified) : "—"],
+      (info.qualificationText || qualificationDescription(display) || info.qualified) : "—"],
     ["Calculation", info.formula || "—"],
     ["Assumptions", info.assumption || "—"],
     ["Measurement ID", display.measurement_id ?? sample.measurement_id ?? "—"],
@@ -954,6 +990,7 @@ function renderResponse() {
           label: entry.label,
           cls: entry.colorClass,
           color: entry.color,
+          marker: entry.marker,
           strokeWidth: 1.8,
           estimated: isEstimatedHistoryChannel(entry.channel || "") ||
             samples.some(item => item.estimated === true),
@@ -962,7 +999,10 @@ function renderResponse() {
             value: sample.value,
             key: sampleIdentity(entry.channel, sample),
             sample,
-            indicator: measurementIndicator(sample),
+            indicator: measurementIndicator(sample, {
+              direction: entry.descriptor.field === "P" ?
+                activePowerDirection(entry.channel, sample.value) : undefined,
+            }),
           })),
         };
       });
@@ -976,6 +1016,8 @@ function renderResponse() {
         signed: group.unit === "W" || group.unit === "var",
         yMin, yMax,
         interactive: true,
+        showSamples: responseState.layerSamples,
+        showTrace: responseState.layerTrace,
         selectedPointKey: responseState.selectedKey,
         onPointClick: (chartItem, point) => {
           const entry = group.entries.find(item => item.key === chartItem.key);

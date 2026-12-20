@@ -6,6 +6,7 @@ import {loadMeterDrawer} from "./meter.js";
 import {loadControlTechnicalDiagnostics} from "./inverter-control.js";
 import {loadActivityDrawer} from "./activity.js";
 import {loadResearchRecordingDrawer} from "./research-recording.js";
+import {electricalPresentation} from "./color-semantics.js";
 let currentDevice = null, currentCycle = null, lastRaw = null;
 // A drawer render is superseded only by another drawer render or by a device
 // change. Background measurement refreshes advance their own context counter
@@ -469,10 +470,25 @@ function diagnosticSummaryTable(plan) {
       unresolved ? "unresolved" : (field.unit || "—"),
       unresolved ? "unit unresolved" : (field.semantic_status || "documented_unverified"),
     ];
-    for (const value of cells) {
-      const td = document.createElement("td"); td.textContent = String(value);
+    cells.forEach((value, index) => {
+      const td = document.createElement("td");
+      td.textContent = String(value);
+      if (index === 1 && !unresolved) {
+        const info = electricalPresentation(name, field.value, {
+          ...field, source: "diagnostic", diagnostic_only: true,
+          capability_status: "unknown",
+        }, {
+          valueText: String(value), unit: field.unit || "",
+          stale: Boolean(plan.stale),
+        });
+        td.classList.add(...info.className.split(/\s+/).filter(Boolean));
+        if (info.direction) {
+          td.dataset.direction = info.direction.state;
+          td.title = `${info.direction.accessibleLabel}; ${info.direction.qualification}`;
+        }
+      }
       tr.append(td);
-    }
+    });
     if (unresolved) tr.title = unresolved.detail;
     table.append(tr);
   }

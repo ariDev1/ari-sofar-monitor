@@ -15,7 +15,7 @@ Pinned reference: `ari-emonio-viewer` commit `a0c19118f5a83fb61c559c1470b6aeb095
 | Right-hand utility drawers | DIAG, RAW, EXPORT, CATALOGUE and device experiment metadata; no CT, SCOPE, recording control or register scan |
 | Dark tokens / monospace alignment | User-specified ARI tokens, three-pixel panels, two-pixel controls, six-pixel layout gaps, compact uppercase labels |
 
-**Directly reused source components:** none. **Justified differences:** no waveform SCOPE (SOFAR has no waveform evidence), no CT/Telnet controls, no Emonio network discovery, no acquisition lifecycle button in the browser, and PV is described as *interface* power rather than solar production. Sign colors refer to arithmetic sign, not desirability or physical direction.
+**Directly reused source components:** none. **Justified differences:** no waveform SCOPE (SOFAR has no waveform evidence), no CT/Telnet controls, no Emonio network discovery, no acquisition lifecycle button in the browser, and PV is described as *interface* power rather than solar production. Electrical color semantics now follow the published ARI Electrical Visualization Standard (Emonio v0.4.33) and the SOFAR boundary-specific implementation in [electrical-visualization](electrical-visualization.md): red/green active-power direction is applied only at verified measurement boundaries, while unvalidated boundaries remain neutral with explicit qualification; stored/displayed arithmetic signs are unchanged.
 
 Visual screenshots were captured from headless Chromium at identical viewport dimensions for both projects:
 

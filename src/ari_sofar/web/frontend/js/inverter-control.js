@@ -9,6 +9,8 @@ import {
   interactiveControlRestorationAuthorization, interactiveControlReconcile,
 } from "./api.js";
 import {baselineForField, getBaselineState} from "./baseline.js";
+import {ELECTRICAL_CLASSES, electricalPresentation, applyElectricalValue}
+  from "./color-semantics.js";
 import {
   loadResponseWorkspace, mountResponseCard, pauseResponseWorkspace,
 } from "./control-response.js";
@@ -2105,11 +2107,21 @@ function collectAlerts(payload, session) {
   return {critical, warnings};
 }
 
-function renderKpiValue(node, labelText, valueText, metaText) {
+function renderKpiValue(node, labelText, valueText, metaText, presentation = null) {
   if (!node) return;
+  const value = el("strong", {className: "control-kpi-number"}, valueText);
+  if (presentation) {
+    applyElectricalValue(value, presentation);
+    value.dataset.quantity = presentation.quantity;
+    if (presentation.direction) {
+      value.dataset.direction = presentation.direction.state;
+      value.dataset.directionUnvalidated = presentation.direction.unvalidated ? "true" : "false";
+      node.title = presentation.direction.accessibleLabel;
+    }
+  }
   node.replaceChildren(
     el("span", {className: "control-kpi-label"}, labelText),
-    el("strong", {className: "control-kpi-number"}, valueText),
+    value,
     el("span", {className: "control-kpi-meta"}, metaText || ""),
   );
 }
@@ -2909,9 +2921,14 @@ function renderSettings(payload, manual, session) {
       ? "Baseline Q: — · Δ from baseline: —"
       : `Baseline Q: ${formatNumber(qBaseline.baseline, "var")} · Δ from baseline: ` +
         `${qBaseline.difference === null ? "—" : formatSigned(qBaseline.difference, "var")}`;
+    const measuredQText = measuredQ === null || measuredQ === undefined ? "—" :
+      formatSigned(measuredQ, "var");
     renderKpiValue(e.remoteActual, "Measured inverter Q total (reported sign)",
-      measuredQ === null || measuredQ === undefined ? "—" : formatSigned(measuredQ, "var"),
-      `actual electrical measurement · ${baselineQText}`);
+      measuredQText,
+      `actual electrical measurement · ${baselineQText}`,
+      electricalPresentation("inverter_reactive_power_total", measuredQ, null, {
+        valueText: measuredQText, unit: "var",
+      }));
     e.remoteActual.append(el("span", {className: "sr-only"},
       "Command % sign separate from reported sign · power base not established"));
   } else {
@@ -2921,9 +2938,14 @@ function renderSettings(payload, manual, session) {
       ? "Baseline P: — · Δ from baseline: —"
       : `Baseline P: ${formatNumber(pBaseline.baseline, "W")} · Δ from baseline: ` +
         `${pBaseline.difference === null ? "—" : formatSigned(pBaseline.difference, "W")}`;
+    const measuredPText = measuredP === null || measuredP === undefined ? "—" :
+      formatSigned(measuredP, "W");
     renderKpiValue(e.remoteActual, "Measured inverter P total (reported sign)",
-      measuredP === null || measuredP === undefined ? "—" : formatSigned(measuredP, "W"),
-      `actual electrical measurement · ${baselinePText}`);
+      measuredPText,
+      `actual electrical measurement · ${baselinePText}`,
+      electricalPresentation("inverter_active_power_total", measuredP, null, {
+        valueText: measuredPText, unit: "W",
+      }));
     e.remoteActual.append(el("span", {className: "sr-only"},
       "Aggregate percentage limit · not a PCC watt target or battery charge command"));
   }
@@ -3461,12 +3483,37 @@ function renderExperiment(payload, manual, session) {
     if (value === null || value === undefined) return "—";
     return unit === "Wh" ? formatWh(value) : formatNumber(value, unit);
   };
-  const setSummary = (key, valueText, metaText, tone = "neutral", signValue = null) => {
+  const setSummary = (key, valueText, metaText, tone = "neutral", signValue = null,
+                      presentation = null) => {
     const cell = e.summaryCells?.[key];
     if (!cell) return;
     sameText(cell.value, valueText);
     sameText(cell.meta, metaText);
     cell.cell.dataset.tone = tone;
+    cell.value.classList.remove(...ELECTRICAL_CLASSES);
+    cell.value.removeAttribute("title");
+    cell.value.removeAttribute("aria-label");
+    if (presentation) {
+      applyElectricalValue(cell.value, presentation);
+      cell.value.dataset.quantity = presentation.quantity;
+      if (presentation.boundary) cell.cell.dataset.powerBoundary = presentation.boundary;
+      else delete cell.cell.dataset.powerBoundary;
+      if (presentation.direction) {
+        cell.cell.dataset.direction = presentation.direction.state;
+        cell.cell.dataset.directionUnvalidated =
+          presentation.direction.unvalidated ? "true" : "false";
+        const directionalTitle = presentation.direction.accessibleLabel;
+        cell.value.title = directionalTitle;
+        cell.value.setAttribute("aria-label", `${valueText}; ${directionalTitle}`);
+      } else {
+        delete cell.cell.dataset.direction;
+        delete cell.cell.dataset.directionUnvalidated;
+      }
+    } else {
+      delete cell.cell.dataset.powerBoundary;
+      delete cell.cell.dataset.direction;
+      delete cell.cell.dataset.directionUnvalidated;
+    }
     if (signValue === null || signValue === undefined) delete cell.cell.dataset.sign;
     else cell.cell.dataset.sign = signValue > 0 ? "positive"
       : signValue < 0 ? "negative" : "zero";
@@ -3502,16 +3549,25 @@ function renderExperiment(payload, manual, session) {
   const livePccRaw = pccTelemetry.raw;
   const livePccNormalized = pccTelemetry.normalized ??
     finiteNumber(liveValues.pcc_total_w);
+  const pccText = livePccRaw === null ? "—" : formatSigned(livePccRaw, "W");
   setSummary("now",
-    livePccRaw === null ? "—" : formatSigned(livePccRaw, "W"),
+    pccText,
     livePccRaw === null
       ? (livePccNormalized === null ? "no sample" : "SOFAR sign unavailable")
       : "SOFAR instrument sign · unvalidated",
-    "neutral", livePccRaw);
+    "neutral", livePccRaw,
+    electricalPresentation("pcc_active_power_total", livePccRaw, null, {
+      valueText: pccText, unit: "W",
+    }));
   if (e.summaryCells?.now?.cell) {
+    const direction = electricalPresentation("pcc_active_power_total", livePccRaw, null, {
+      valueText: pccText, unit: "W",
+    });
     e.summaryCells.now.cell.title =
       "Original signed SOFAR PCC active power, matching the Grid (PCC) instrument. " +
-      "Physical import/export direction has not been validated locally. " +
+      "Physical import/export direction has not been validated locally; " +
+      "directional color withheld (neutral). " +
+      `${direction.direction?.qualification || ""} ` +
       `Backend normalized criteria value (+ import / − export): ` +
       `${livePccNormalized === null ? "—" : formatSigned(livePccNormalized, "W")}.`;
   }
@@ -3520,18 +3576,42 @@ function renderExperiment(payload, manual, session) {
   const batteryDelta = batteryPower === null || batteryBaseline.baseline === null
     ? null : (batteryBaseline.difference ??
       Number((batteryPower - batteryBaseline.baseline).toFixed(3)));
-  setSummary("battery",
-    batteryPower === null ? "—" : formatSigned(batteryPower, "W"),
+  const batteryText = batteryPower === null ? "—" : formatSigned(batteryPower, "W");
+  const batteryPresentation = electricalPresentation("battery1_power", batteryPower, null, {
+    valueText: batteryText, unit: "W",
+  });
+  setSummary("battery", batteryText,
     batteryPower === null ? "no sample"
       : `${batteryPower > 0 ? "charging" : batteryPower < 0 ? "discharging" : "idle"} · Δ ` +
         `${batteryDelta === null ? "—" : formatSigned(batteryDelta, "W")}`,
-    "neutral", batteryPower);
+    "neutral", batteryPower, batteryPresentation);
+  if (e.summaryCells?.battery?.value) {
+    const direction = batteryPresentation.direction;
+    e.summaryCells.battery.value.title = direction ? direction.accessibleLabel : "";
+  }
   const pvPower = finiteNumber(liveValues.pv_power_w);
-  setSummary("pv", pvPower === null ? "—" : formatNumber(pvPower, "W"),
-    pvPower === null ? "no sample" : "experimental DC input", "neutral", pvPower);
+  const pvText = pvPower === null ? "—" : formatNumber(pvPower, "W");
+  const pvPresentation = electricalPresentation("pv_power_w", pvPower, null, {
+    valueText: pvText, unit: "W",
+  });
+  setSummary("pv", pvText,
+    pvPower === null ? "no sample" : "experimental DC input", "neutral", pvPower, pvPresentation);
+  if (e.summaryCells?.pv?.value) {
+    const direction = pvPresentation.direction;
+    e.summaryCells.pv.value.title = direction ? direction.accessibleLabel : "";
+  }
   const loadPower = finiteNumber(liveValues.load_active_power_total_w);
-  setSummary("load", loadPower === null ? "—" : formatSigned(loadPower, "W"),
-    loadPower === null ? "no sample" : "signed AC load", "neutral", loadPower);
+  const loadText = loadPower === null ? "—" : formatSigned(loadPower, "W");
+  const loadPresentation = electricalPresentation("load_active_power_total", loadPower, null, {
+    valueText: loadText, unit: "W",
+  });
+  setSummary("load", loadText,
+    loadPower === null ? "no sample" : "signed AC load · direction unvalidated",
+    "neutral", loadPower, loadPresentation);
+  if (e.summaryCells?.load?.value) {
+    const direction = loadPresentation.direction;
+    e.summaryCells.load.value.title = direction ? direction.accessibleLabel : "";
+  }
 
   const flowParts = [];
   if (livePccNormalized !== null) {

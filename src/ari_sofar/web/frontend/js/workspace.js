@@ -4,7 +4,7 @@
 // calculations or provenance. The workspace preference belongs to this browser
 // and is keyed by stable panel identifiers, never by device.
 import {formatValue} from "./formatting.js";
-import {powerSignClass, quantityOf} from "./color-semantics.js";
+import {electricalPresentation} from "./color-semantics.js";
 
 export const PANEL_IDS = Object.freeze([
   "ac-inverter", "ac-pcc", "ac-load", "dc-input", "battery", "internal", "quadrant", "history",
@@ -368,17 +368,20 @@ const statusText = (measurement, status) => {
   if (measurement?.capability_status === "unsupported") marks.push("unsupported");
   return marks.length ? ` · ${marks.join(" · ")}` : "";
 };
-const signClass = (measurement, name) => measurement &&
-  quantityOf(name || measurement.name, measurement.unit) === "active" ?
-  powerSignClass(measurement.value) : "";
 const valueText = (measurement, name) => measurement ?
   `${formatValue(measurement.value, name, measurement.unit)} ${measurement.unit}` :
   "not available";
-// Active-power fragments carry the red/green arithmetic-sign convention; all
-// other summary values stay neutral text. The rendered text is unchanged.
-const valuePart = (measurement, name) => measurement ? {
-  text: valueText(measurement, name), className: signClass(measurement, name),
-} : "not available";
+const valuePart = (measurement, name, {stale = false} = {}) => {
+  if (!measurement) return "not available";
+  const info = electricalPresentation(name || measurement.name, measurement.value,
+    measurement, {valueText: "value", stale});
+  return {
+    text: valueText(measurement, name),
+    className: info.className,
+    title: info.direction ? info.direction.accessibleLabel : "",
+    direction: info.direction?.state || "",
+  };
+};
 const find = (snapshot, name) =>
   (snapshot?.measurements || []).find(item => item.name === name) || null;
 const humanState = value => {
@@ -413,23 +416,27 @@ function setPanelSummaryParts(id, parts) {
     }
     const span = document.createElement("span");
     span.textContent = part.text;
-    if (part.className) span.classList.add(part.className);
+    if (part.className) span.classList.add(...part.className.split(/\s+/).filter(Boolean));
+    if (part.title) span.title = part.title;
+    if (part.direction) span.dataset.direction = part.direction;
     target.append(span);
   }
   target.title = target.textContent || "—";
 }
 export function updateSummaries({snapshot, status, quadrant} = {}) {
+  const stale = Boolean(status && status.fresh === false);
   const inverterPower = find(snapshot, "inverter_active_power_total");
   const frequency = find(snapshot, "ac_frequency");
   if (!isPanelHiddenByFocus("ac-inverter"))
     setPanelSummaryParts("ac-inverter", [
-      valuePart(inverterPower, "inverter_active_power_total"), " · ",
-      valuePart(frequency, "ac_frequency"),
+      valuePart(inverterPower, "inverter_active_power_total", {stale}), " · ",
+      valuePart(frequency, "ac_frequency", {stale}),
       statusText(inverterPower || frequency, status)]);
   const pccPower = find(snapshot, "pcc_active_power_total");
   if (!isPanelHiddenByFocus("ac-pcc"))
     setPanelSummaryParts("ac-pcc", [
-      valuePart(pccPower, "pcc_active_power_total"), statusText(pccPower, status)]);
+      valuePart(pccPower, "pcc_active_power_total", {stale}),
+      statusText(pccPower, status)]);
   const loadPower = find(snapshot, "load_active_power_total");
   const loadRegister = (snapshot?.load_capability?.registers || []).find(
     item => item.measurement_id === "load_active_power_total");
@@ -438,22 +445,31 @@ export function updateSummaries({snapshot, status, quadrant} = {}) {
       setPanelSummary("ac-load", "unsupported");
     else
       setPanelSummaryParts("ac-load", [
-        valuePart(loadPower, "load_active_power_total"),
+        valuePart(loadPower, "load_active_power_total", {stale}),
         loadPower ? statusText(loadPower, status) : ""]);
   }
   const combined = snapshot?.derived?.pv_interface_combined_power;
-  if (!isPanelHiddenByFocus("dc-input"))
-    setPanelSummaryParts("dc-input", combined ? [{
-      text: `${formatValue(combined.value, "pv_interface_combined_power", combined.unit)} ` +
-        `${combined.unit} *`,
-      className: signClass(combined, "pv_interface_combined_power"),
-    }] : ["not available"]);
+  if (!isPanelHiddenByFocus("dc-input")) {
+    if (combined) {
+      const derived = {...combined, calculated: true, semantic_status: "calculated",
+        sign_status: "unvalidated"};
+      const info = electricalPresentation("pv_interface_combined_power",
+        combined.value, derived, {valueText: "value", unit: combined.unit, stale});
+      setPanelSummaryParts("dc-input", [{
+        text: `${formatValue(combined.value, "pv_interface_combined_power", combined.unit)} ` +
+          `${combined.unit} *`,
+        className: info.className,
+        title: info.direction ? info.direction.accessibleLabel : "",
+        direction: info.direction?.state || "",
+      }]);
+    } else setPanelSummaryParts("dc-input", ["not available"]);
+  }
   const soc = find(snapshot, "battery1_soc");
   const power = find(snapshot, "battery1_power");
   if (!isPanelHiddenByFocus("battery"))
     setPanelSummaryParts("battery", [
-      "SOC ", valuePart(soc, "battery1_soc"), " · ",
-      valuePart(power, "battery1_power"), statusText(power || soc, status)]);
+      "SOC ", valuePart(soc, "battery1_soc", {stale}), " · ",
+      valuePart(power, "battery1_power", {stale}), statusText(power || soc, status)]);
   const bus = snapshot?.internal?.dc_bus;
   const state = snapshot?.internal?.state;
   const stateText = state?.measurement ?
@@ -465,14 +481,22 @@ export function updateSummaries({snapshot, status, quadrant} = {}) {
   if (quadrant && !isPanelHiddenByFocus("quadrant")) {
     const location = quadrant.location === "pcc" ? "Grid (PCC)" : "Inverter AC";
     const phase = quadrant.phase === "total" ? "Total" : quadrant.phase.toUpperCase();
-    const p = quadrant.p ? `${formatValue(quadrant.p.value,
-      `${quadrant.location}_active_power_${quadrant.phase}`, quadrant.p.unit)} ` +
+    const pName = `${quadrant.location}_active_power_${quadrant.phase}`;
+    const qName = `${quadrant.location}_reactive_power_${quadrant.phase}`;
+    const pInfo = quadrant.p ? electricalPresentation(pName, quadrant.p.value,
+      quadrant.p, {valueText: "value", unit: quadrant.p.unit, stale}) : null;
+    const qInfo = quadrant.q ? electricalPresentation(qName, quadrant.q.value,
+      quadrant.q, {valueText: "value", unit: quadrant.q.unit, stale}) : null;
+    const p = quadrant.p ? `${formatValue(quadrant.p.value, pName, quadrant.p.unit)} ` +
       `${quadrant.p.unit}` : "not available";
-    const q = quadrant.q ? `${formatValue(quadrant.q.value,
-      `${quadrant.location}_reactive_power_${quadrant.phase}`, quadrant.q.unit)} ` +
+    const q = quadrant.q ? `${formatValue(quadrant.q.value, qName, quadrant.q.unit)} ` +
       `${quadrant.q.unit}` : "not available";
     setPanelSummaryParts("quadrant", [location, " · ", phase, " · P ", {
-      text: p, className: quadrant.p ? powerSignClass(quadrant.p.value) : "",
-    }, " · Q ", q]);
+      text: p, className: pInfo?.className || "", title: pInfo?.direction ?
+        pInfo.direction.accessibleLabel : "",
+      direction: pInfo?.direction?.state || "",
+    }, " · Q ", {
+      text: q, className: qInfo?.className || "",
+    }]);
   }
 }

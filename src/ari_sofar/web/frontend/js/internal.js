@@ -3,6 +3,7 @@
 import {showInternalHistory} from "./history.js";
 import {closeDrawers} from "./drawers.js";
 import {revealPanel} from "./workspace.js";
+import {electricalPresentation, applyElectricalValue} from "./color-semantics.js";
 
 const text = (id, value) => {
   const node = document.getElementById(id);
@@ -46,6 +47,17 @@ const human = value => {
 function renderItem(prefix, item, unitFallback) {
   const measurement = item?.measurement;
   text(`${prefix}-value`, measurement ? num(measurement.value) : "Not observed");
+  if (prefix === "internal-bus") {
+    const valueNode = document.getElementById(`${prefix}-value`);
+    const unavailable = !measurement || ["unsupported", "capability_unknown",
+      "never_acquired", "communication_failure"].includes(item?.status);
+    applyElectricalValue(valueNode, electricalPresentation(
+      measurement?.name || "dc_bus_voltage", measurement?.value, measurement, {
+        valueText: measurement ? "value" : "—",
+        stale: item?.status === "stale_observation",
+        unavailable,
+      }));
+  }
   text(`${prefix}-unit`, measurement ? (measurement.unit === "1" ? "" :
     measurement.unit || unitFallback || "") : "");
   text(`${prefix}-status`, STATUS_TEXT[item?.status] ||

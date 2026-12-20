@@ -5,15 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ARI SOFAR Monitor · Electrical monitoring</title>
   <link rel="icon" href="data:,">
-  <script src="/static/js/theme-init.js?v=0.9.2.2-response"></script>
-  <link rel="stylesheet" href="/static/css/base.css?v=0.9.2.2-response">
-  <link rel="stylesheet" href="/static/css/layout.css?v=0.9.2.2-response">
-  <link rel="stylesheet" href="/static/css/measurements.css?v=0.9.2.2-response">
-  <link rel="stylesheet" href="/static/css/science.css?v=0.9.2.2-response">
-  <link rel="stylesheet" href="/static/css/control.css?v=0.9.2.2-response">
-  <link rel="stylesheet" href="/static/css/system-log.css?v=0.9.2.2-response">
-  <link rel="stylesheet" href="/static/css/research-recording.css?v=0.9.2.2-response">
-  <script type="module" src="/static/js/app.js?v=0.9.2.2-response"></script>
+  <script src="/static/js/theme-init.js?v=0.9.2.3"></script>
+  <link rel="stylesheet" href="/static/css/base.css?v=0.9.2.3">
+  <link rel="stylesheet" href="/static/css/layout.css?v=0.9.2.3">
+  <link rel="stylesheet" href="/static/css/measurements.css?v=0.9.2.3">
+  <link rel="stylesheet" href="/static/css/science.css?v=0.9.2.3">
+  <link rel="stylesheet" href="/static/css/control.css?v=0.9.2.3">
+  <link rel="stylesheet" href="/static/css/system-log.css?v=0.9.2.3">
+  <link rel="stylesheet" href="/static/css/research-recording.css?v=0.9.2.3">
+  <script type="module" src="/static/js/app.js?v=0.9.2.3"></script>
 </head>
 <body>
 <main class="workstation">
@@ -79,8 +79,8 @@
       <button id="ac-help" class="context-help" type="button"
               aria-label="About calculated and reported values"
               aria-describedby="ac-help-text"
-              title="Measurement indicators: * calculated by ARI SOFAR Monitor; † diagnostic or unvalidated source; ≈ estimated from an explicit assumption; — unavailable. Reported totals are independent.">ⓘ</button>
-      <span id="ac-help-text" class="sr-only">Measurement indicators: asterisk means calculated by ARI SOFAR Monitor; dagger means diagnostic or unvalidated measurement source; approximately-equal means an estimated quantity relying on an explicit assumption; em dash means unavailable. Reported totals are independently reported and are not phase sums. Unavailable or unsupported values are not shown as zero.</span>
+              title="Measurement indicators: * calculated by ARI SOFAR Monitor; † diagnostic or unvalidated source or direction; ≈ estimated from an explicit assumption; — unavailable. Reported totals are independent.">ⓘ</button>
+      <span id="ac-help-text" class="sr-only">Measurement indicators: asterisk means calculated by ARI SOFAR Monitor; dagger means diagnostic or unvalidated measurement source or direction; approximately-equal means an estimated quantity relying on an explicit assumption; em dash means unavailable. Reported totals are independently reported and are not phase sums. Unavailable or unsupported values are not shown as zero.</span>
       <button id="ac-consistency-toggle" class="ac-toggle" type="button"
               aria-expanded="false" aria-controls="ac-consistency"
               title="Phase sums and differences; reported totals are independent">Σ / Δ</button>
@@ -137,7 +137,7 @@
   <section class="science-grid">
     <article class="science-panel quadrant-panel" data-workspace-panel="quadrant">
       <div class="section-title panel-header"><h2>Four-quadrant power diagram</h2><span class="panel-summary" data-panel-summary="quadrant" aria-live="off">—</span><button type="button" class="panel-collapse" data-workspace-toggle="quadrant" aria-expanded="true" aria-controls="workspace-panel-quadrant" aria-label="Collapse Four-quadrant power diagram" title="Collapse Four-quadrant power diagram"><span class="chevron" aria-hidden="true">▾</span></button></div>
-      <div class="inline-controls"><label for="pq-location">Measurement point</label><select id="pq-location"><option value="inverter">Inverter AC</option><option value="pcc">Grid (PCC)</option></select><span>Phase</span><label><input id="show-l1" name="pq-phase" type="radio"> L1</label><label><input id="show-l2" name="pq-phase" type="radio"> L2</label><label><input id="show-l3" name="pq-phase" type="radio"> L3</label><label><input id="show-total" name="pq-phase" type="radio" checked> Total</label><span class="axis-control"><label for="pq-scale">Axis range ±</label><input id="pq-scale" type="number" min="0" step="any" placeholder="Auto" aria-label="Manual P/Q axis limit; blank for automatic"></span></div>
+      <div class="inline-controls"><label for="pq-location">Measurement point</label><select id="pq-location"><option value="inverter">Inverter AC</option><option value="pcc">Grid (PCC)</option></select><span>Phase</span><label data-phase="l1"><input id="show-l1" name="pq-phase" type="radio"> L1</label><label data-phase="l2"><input id="show-l2" name="pq-phase" type="radio"> L2</label><label data-phase="l3"><input id="show-l3" name="pq-phase" type="radio"> L3</label><label data-phase="total"><input id="show-total" name="pq-phase" type="radio" checked> Total</label><span class="axis-control"><label for="pq-scale">Axis range ±</label><input id="pq-scale" type="number" min="0" step="any" placeholder="Auto" aria-label="Manual P/Q axis limit; blank for automatic"></span></div>
       <div class="quadrant-display">
         <div class="quadrant-graphic">
           <svg id="pq-plot" viewBox="0 0 470 430" role="img" aria-label="Measured signed P/Q vectors with common axis scale"></svg>
@@ -266,8 +266,8 @@
       </aside>
     </div>
   </section>
-  <footer class="footer"><strong>ARI SOFAR Monitor</strong><span id="footer-cycle">No acquisition history</span><button type="button" id="calculated-help" class="context-help" aria-label="About measurement origin and qualification indicators" aria-describedby="calculated-help-text" title="Measurement indicators: * calculated by ARI SOFAR Monitor; † diagnostic or unvalidated source; ≈ estimated from an explicit assumption; — unavailable.">ⓘ</button>
-<span id="calculated-help-text" class="sr-only">Measurement indicators: * calculated by ARI SOFAR Monitor; † diagnostic or unvalidated measurement source; ≈ estimated quantity relying on an explicit assumption; — unavailable measurement. Reported measurements remain independent; missing values are never shown as zero.</span><span class="workspace-controls" role="group" aria-label="Workspace panels"><button type="button" id="workspace-expand" title="Expand every workspace panel">Expand all</button><button type="button" id="workspace-collapse" title="Collapse every workspace panel">Collapse all</button><button type="button" id="workspace-reset" title="Restore the default expanded workspace">Reset layout</button></span><span title="Modbus function code 03; no configuration or control requests">Read-only</span><button type="button" data-open="catalogue">Register catalogue</button><button type="button" data-open="device">Device details</button></footer>
+  <footer class="footer"><strong>ARI SOFAR Monitor</strong><span id="footer-cycle">No acquisition history</span><button type="button" id="calculated-help" class="context-help" aria-label="About measurement origin and qualification indicators" aria-describedby="calculated-help-text" title="Measurement indicators: * calculated by ARI SOFAR Monitor; † diagnostic or unvalidated source or direction; ≈ estimated from an explicit assumption; — unavailable.">ⓘ</button>
+<span id="calculated-help-text" class="sr-only">Measurement indicators: * calculated by ARI SOFAR Monitor; † diagnostic or unvalidated measurement source or direction; ≈ estimated quantity relying on an explicit assumption; — unavailable measurement. Reported measurements remain independent; missing values are never shown as zero.</span><span class="workspace-controls" role="group" aria-label="Workspace panels"><button type="button" id="workspace-expand" title="Expand every workspace panel">Expand all</button><button type="button" id="workspace-collapse" title="Collapse every workspace panel">Collapse all</button><button type="button" id="workspace-reset" title="Restore the default expanded workspace">Reset layout</button></span><span title="Modbus function code 03; no configuration or control requests">Read-only</span><button type="button" data-open="catalogue">Register catalogue</button><button type="button" data-open="device">Device details</button></footer>
 </main>
 <aside class="drawer activity-drawer" data-drawer="activity" hidden aria-label="Activity Log">
   <header><span>Activity Log · read-only ARI / Labor history</span><button data-close type="button">Close</button></header>
