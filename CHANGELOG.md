@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.9.2.2 — Control latency, live command progress and operational research logging
+- Optimize control API and System Log delivery by moving live audit projection
+  off the request path into one bounded coalescing worker per runtime, skipped
+  when no System Log subscribers exist; keep durable hash-chained audit writes
+  authoritative and allow reconnect catch-up from persisted history.
+- Add control-command execution timing and live backend-driven progress over
+  the existing read-only measurement WebSocket: monotonic server elapsed time,
+  browser-side 0.1 s local timer, per-operation IDs, stale-event rejection,
+  restore step counts, distinct verified/refused/failed/uncertain outcomes,
+  combined gateway transmission/acknowledgement/readback stage and a five
+  second longer-than-usual indication.
+- Record per-attempt preflight timing and freshness detail (measurement source,
+  observation time/IDs, age at attempt and frame reference, control threshold,
+  frame/evidence/validation split, and bounded diagnostic block observations)
+  in existing physical/control audit timing fields; surface execution duration
+  and expanded technical timing in Activity and System Log.
+- Avoid repeating reviewed diagnostic plans on a preflight retry when every
+  remaining blocker is solely essential electrical/optional telemetry freshness;
+  retain full diagnostic plans for diagnostic-derived or non-freshness blockers
+  without relaxing freshness thresholds, required measurements or authorization.
+- Optimize latest internal-mask evidence lookup to use the named-block index
+  instead of scanning newer successful electrical blocks; keep schema v9 and
+  all stored evidence compatible.
+- Fix session state wording to `Active · N min remaining` derived from existing
+  session remaining time, without changing session logic.
+- Add persistent read-only Activity Log and bounded real-time System Log
+  (6-hour retention, 50 MiB budget) with filters, exports, storage overview,
+  compact Viewer navigation, activity/system-log search and details.
+- Add operator-controlled EMS research recording lifecycle and Viewer Research
+  drawer with cross-process session protection, manual recording inactive by
+  default, bounded recording history and storage accounting; include EMS
+  research storage in overview reporting.
+- Improve operational robustness: graceful monitor shutdown with active
+  WebSocket clients, accurate storage accounting, recent control-audit event
+  ordering, Viewer CSV local-time export fixes, and history layout cleanup.
+- Database schema remains v9; no migration or evidence rewrite is introduced by
+  v0.9.2.2. Focused control freshness/retry, live progress, System Log
+  coalescing/reconnect/shutdown, persisted-evidence query-plan and version/UI
+  checks pass without physical commands or production configuration changes.
+
 ## 0.9.2.1 — Native Modbus RTU, flexible interfaces and remote RS485 gateway
 - Add native read-only Modbus RTU transport (`ari_sofar.transport.modbus_rtu`)
   and authenticated `remote_rtu` transport through the existing transport
