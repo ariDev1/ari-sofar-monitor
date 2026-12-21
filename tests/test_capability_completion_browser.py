@@ -1,9 +1,8 @@
-"""Browser acceptance: live Emonio, capability maturity, profiles and EMS advisory UI."""
+"""Browser acceptance: capability maturity, profiles and independent EMS advisory UI."""
 from __future__ import annotations
 
 import copy
-from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 import json
 import sqlite3
@@ -11,15 +10,13 @@ import sqlite3
 import pytest
 
 from ari_sofar.control.profiles import ControlProfileRepository, build_control_profile
-from ari_sofar.ems.config import (EmsConfig, EmsDeviceConfig, EmsEmonioConfig,
-                                  EmsLimits)
+from ari_sofar.ems.config import EmsConfig, EmsLimits
 from ari_sofar.ems.regulation import SupervisedRegulationConfig
 from ari_sofar.web.keys import RUNTIME
-from test_emonio_viewer_api import _ViewerServer
 from test_interactive_control_browser import _start_control_service
 
 
-def _services_config(tmp_path, viewer_url, *, regulation_enabled=True):
+def _services_config(tmp_path, *, regulation_enabled=True):
     return EmsConfig(
         enabled=True, mode="shadow", decision_interval_s=1.0,
         database=str(tmp_path / "capability-browser-ems.sqlite"),
@@ -31,82 +28,19 @@ def _services_config(tmp_path, viewer_url, *, regulation_enabled=True):
                          battery_max_temperature_c=45),
         devices={},
         strategies={},
-        emonio=EmsEmonioConfig(enabled=True, viewer_url=viewer_url,
-                               device_id="emonio-test", max_age_s=300),
         regulation=SupervisedRegulationConfig(
             enabled=regulation_enabled, target_pcc_w=0, deadband_w=10,
             max_step_w=100, min_update_interval_s=1.0,
-            require_independent_emonio=True,
-            independent_emonio_max_abs_difference_w=5000,
             required_operating_mode=3),
     )
 
 
-def test_viewer_shows_live_emonio_and_sofar_simultaneously_with_provenance(tmp_path):
-    playwright = pytest.importorskip("playwright.sync_api")
-    viewer_server = _ViewerServer(timestamp=datetime.now(timezone.utc) - timedelta(seconds=0.2))
-    service = _start_control_service(tmp_path, with_template=True)
-    service["runtime"].ems_config = _services_config(
-        tmp_path, viewer_server.url, regulation_enabled=False)
-    try:
-        with playwright.sync_playwright() as tool:
-            browser = tool.chromium.launch()
-            page = browser.new_page(viewport={"width": 1440, "height": 950})
-            errors = []
-            page.on("pageerror", lambda error: errors.append(str(error)))
-            page.on("console", lambda message: errors.append(message.text)
-                    if message.type == "error" else None)
-            page.goto(service["url"])
-            page.locator("#device-select option").nth(1).wait_for(state="attached", timeout=20000)
-            page.locator("#history-plot circle").first.wait_for(timeout=20000)
-            page.wait_for_function(
-                "() => document.getElementById('emonio-status-badge')?.dataset.status === 'available'",
-                timeout=15000)
-            assert page.locator("#emonio-strip").is_visible()
-            assert "Fresh: yes" in page.locator("#emonio-freshness").inner_text()
-            assert "A→L1" in page.locator("#emonio-phase-note").inner_text()
-            assert "B→L2" in page.locator("#emonio-phase-note").inner_text()
-            assert "emonio-test" in page.locator("#emonio-device-note").inner_text()
-            assert "inverter_home" in page.locator("#emonio-sofar-label").inner_text()
-            # SOFAR PCC P and independent Emonio P/Q are visible in the same compact strip.
-            page.wait_for_function(
-                "() => document.querySelector('[data-emonio-p=\"total\"]')?.textContent?.includes('103')",
-                timeout=10000)
-            table_text = page.locator("#emonio-compare-table").inner_text()
-            for expected in ("SOFAR PCC active power P", "Emonio active P", "Emonio reactive Q"):
-                assert expected in table_text
-            assert "W" in page.locator('[data-emonio-p="total"]').inner_text()
-            assert "var" in page.locator('[data-emonio-q="total"]').inner_text()
-            assert "live" in page.locator("#emonio-provenance-line").inner_text().lower()
-            page.locator("#emonio-open").click()
-            page.locator("#emonio-drawer").wait_for(state="visible", timeout=5000)
-            drawer_text = page.locator("#emonio-drawer-body").inner_text()
-            for expected in ("Freshness, phase alignment and provenance",
-                             "Viewer source", "emonio-test", "Phase alignment",
-                             "A", "L1", "Sign conventions", "Boundary / sync note",
-                             "existing_emonio_viewer_local_http_api",
-                             "P3-3.0.79-verified"):
-                assert expected in drawer_text, expected
-            assert page.locator("#emonio-detail-table tbody tr").count() >= 7
-            page.locator("#emonio-drawer-close").click()
-            page.locator("#emonio-drawer").wait_for(state="hidden", timeout=5000)
-            # Emonio Viewer was contacted read-only over HTTP GET only.
-            assert {method for method, _ in viewer_server.requests} == {"GET"}
-            assert not errors, errors
-            page.close()
-            browser.close()
-    finally:
-        viewer_server.close()
-        service["stop"]()
-
-
 def test_control_maturity_profiles_compare_reproduce_and_ems_advisory_ui(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
-    viewer_server = _ViewerServer(timestamp=datetime.now(timezone.utc) - timedelta(seconds=0.2))
     service = _start_control_service(tmp_path, with_template=True)
     runtime = service["runtime"]
     runtime.ems_config = _services_config(
-        tmp_path, viewer_server.url, regulation_enabled=True)
+        tmp_path, regulation_enabled=True)
     try:
         with playwright.sync_playwright() as tool:
             browser = tool.chromium.launch()
@@ -343,5 +277,51 @@ def test_control_maturity_profiles_compare_reproduce_and_ems_advisory_ui(tmp_pat
             page.close()
             browser.close()
     finally:
-        viewer_server.close()
+        service["stop"]()
+
+
+def test_dashboard_has_no_emonio_panel_requests_or_chart_source_without_viewer(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    service["runtime"].ems_config = _services_config(
+        tmp_path, regulation_enabled=False)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 950})
+            errors = []
+            requests = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            page.on("request", lambda request: requests.append(request.url))
+            page.goto(service["url"])
+            page.locator("#device-select option").nth(1).wait_for(
+                state="attached", timeout=20000)
+            page.locator("#history-plot circle").first.wait_for(timeout=20000)
+            assert page.locator("#emonio-strip").count() == 0
+            assert page.locator("#emonio-drawer").count() == 0
+            assert "Independent Emonio P3" not in page.locator("body").inner_text()
+            # Dashboard compact layout restored: AC section immediately precedes DC grid.
+            adjacency = page.evaluate("""() => {
+              const dc = document.querySelector('.dc-grid');
+              return Boolean(dc && dc.previousElementSibling?.classList.contains('ac-section'));
+            }""")
+            assert adjacency is True
+            # Open Inverter Control response config: no Emonio chart source/fields.
+            page.locator("#control-open").click()
+            page.locator("#inverter-control-panel").wait_for(state="visible", timeout=10000)
+            page.locator("#control-response-card").wait_for(state="visible", timeout=10000)
+            page.locator("#control-response-config > summary").click()
+            source_values = page.locator("#control-response-source option").evaluate_all(
+                "options => options.map(option => option.value)")
+            assert "emonio" not in source_values
+            # No live Emonio API or Viewer URL was requested by the application.
+            assert not [url for url in requests if "/api/v1/emonio" in url]
+            assert not [url for url in requests if "127.0.0.1:8787" in url]
+            assert not errors, errors
+            page.close()
+            browser.close()
+    finally:
         service["stop"]()

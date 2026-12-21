@@ -1744,28 +1744,30 @@ screenshots are retained outside Git under
 `/tmp/opencode/control-header-v0925/`; no physical command, safety check,
 permission, restoration protection, gateway configuration or limit is changed.
 
-## 34. Capability completion, firmware semantics, live Emonio and profiles (2026-12-21, offline)
+## 34. Capability completion, firmware semantics and profiles (2026-12-21, offline; Emonio live integration removed)
 
-The existing control workflow is unchanged. The new exhaustive control-function
-inventory, V120005/V112351 firmware-semantic interpretation, live read-only
-Emonio Viewer recording feed, disabled-by-default supervised regulation
-proposals and reproducible configuration profiles are documented in
-[control capability completion](control-capabilities-completion.md). New API
-routes are read-only/additive (`/api/v1/control/inventory/{device_id}`,
+The existing control workflow is unchanged. The exhaustive control-function
+inventory, V120005/V112351 firmware-semantic interpretation, independent
+disabled-by-default supervised regulation proposals and reproducible
+configuration profiles are documented in
+[control capability completion](control-capabilities-completion.md). Live
+Emonio Viewer/device integration, its configuration, endpoints, history and UI
+panel were removed by the independence correction. New API routes are
+read-only/additive (`/api/v1/control/inventory/{device_id}`,
 `/api/v1/control/profiles`); no new physical write endpoint, authorization
 broadening, gateway rule or production service restart was performed.
 
 
-## 35. Integrated capability, profile, Emonio and EMS inspection UI (2026-12-21)
+## 35. Integrated capability, profile and EMS inspection UI (2026-12-21; Emonio live UI removed)
 
 The Inverter Control panel's Details popover opens a compact read-only
 drawer with three collapsible sections (keeping the compact panel height unchanged): `Control capability maturity` (implemented / commissioned /
 firmware-restricted / unavailable with exact blockers), `Configuration
 profiles` (save, inspect, compare and prepare advisory reproduction plan), and
-`EMS advisory proposals` (inspection of on-demand read-only advisory
+`EMS advisory proposals` (inspection of independent read-only advisory
 evaluation, blockers and prepared proposal body; no apply control). The main
-Viewer adds a compact independent Emonio strip and provenance drawer showing
-live Emonio vs SOFAR PCC measurements, freshness, phase alignment and
-provenance. Existing authorization, preflight, gateway, readback, restoration
+Viewer has no live Emonio panel, provenance drawer, Emonio chart source or
+localhost Viewer dependency; the compact SOFAR AC/DC/internal dashboard layout
+is restored. Existing authorization, preflight, gateway, readback, restoration
 and Labor read-only boundaries are unchanged; see
 [control capability completion](control-capabilities-completion.md) §9.

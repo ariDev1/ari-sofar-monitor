@@ -104,52 +104,6 @@ class EmsValidationConfig:
 
 
 @dataclass(frozen=True)
-class EmsEmonioConfig:
-    """Optional read-only live feed from existing Emonio Viewer recordings.
-
-    Disabled by default.  When enabled it reads the newest recording CSV row;
-    it never opens a socket, starts a Modbus master or writes to the Viewer.
-    """
-    enabled: bool = False
-    recordings_dir: str | None = None
-    file_path: str | None = None
-    viewer_url: str | None = None
-    device_id: str | None = None
-    request_timeout_s: float = 2.5
-    max_age_s: float = 30.0
-    measurement_location: str = (
-        "operator_topology_upstream_of_transformer_branch_and_CHINT")
-    phase_mapping: tuple[tuple[str, str], ...] = (("A", "L1"), ("B", "L2"),
-                                                  ("C", "L3"))
-    sign_conventions: tuple[tuple[str, str], ...] = (
-        ("pcc_active", "signed_preserved_no_inversion"),
-        ("reactive", "signed_preserved_capacitive_negative_per_meter"),
-        ("source", "Emonio P3 meter float registers written by existing Viewer"),
-    )
-    synchronization_uncertainty_s: float | None = 0.75
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "enabled": self.enabled,
-            "recordings_dir": self.recordings_dir,
-            "file_path": self.file_path,
-            "viewer_url": self.viewer_url,
-            "device_id": self.device_id,
-            "request_timeout_s": self.request_timeout_s,
-            "max_age_s": self.max_age_s,
-            "source_type": ("viewer_api" if self.viewer_url else
-                             "recording_csv" if (self.recordings_dir or self.file_path)
-                             else None),
-            "measurement_location": self.measurement_location,
-            "phase_mapping": dict(self.phase_mapping),
-            "sign_conventions": dict(self.sign_conventions),
-            "synchronization_uncertainty_s": self.synchronization_uncertainty_s,
-            "read_only_source": True,
-            "physical_control": False,
-        }
-
-
-@dataclass(frozen=True)
 class EmsDeviceConfig:
     device_id: str
     enabled: bool = True
@@ -173,7 +127,6 @@ class EmsConfig:
     strategies: dict[str, dict[str, Any]] = field(default_factory=dict)
     config_path: str | None = None
     recording_mode: str = "automatic"
-    emonio: EmsEmonioConfig = field(default_factory=EmsEmonioConfig)
     regulation: SupervisedRegulationConfig = field(
         default_factory=SupervisedRegulationConfig)
 
@@ -267,95 +220,6 @@ def _parse_limits(raw: Any) -> EmsLimits:
                      soc_min, soc_max, tmin, tmax)
 
 
-def _parse_emonio(raw: Any, config_path: Path) -> EmsEmonioConfig:
-    if raw is None:
-        return EmsEmonioConfig()
-    if not isinstance(raw, dict):
-        raise ValueError("ems.emonio must be a table")
-    allowed = {
-        "enabled", "recordings_dir", "file_path", "viewer_url",
-        "device_id", "request_timeout_s", "max_age_s",
-        "measurement_location", "phase_mapping", "sign_conventions",
-        "synchronization_uncertainty_s",
-    }
-    extra = sorted(set(raw) - allowed)
-    if extra:
-        raise ValueError("Unsupported ems.emonio field(s): " + ", ".join(extra))
-    enabled = raw.get("enabled", False)
-    if not isinstance(enabled, bool):
-        raise ValueError("ems.emonio.enabled must be a boolean")
-    def optional_path(key):
-        value = raw.get(key)
-        if value is None:
-            return None
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(f"ems.emonio.{key} must be a non-empty path string")
-        return str(resolve_config_path(config_path, value))
-    recordings_dir = optional_path("recordings_dir")
-    file_path = optional_path("file_path")
-    viewer_url = raw.get("viewer_url")
-    if viewer_url is not None:
-        from ari_sofar.emonio_live import validate_viewer_url
-        viewer_url = validate_viewer_url(viewer_url)
-    device_id = raw.get("device_id")
-    if device_id is not None:
-        from ari_sofar.emonio_live import validate_device_id
-        device_id = validate_device_id(device_id)
-    if viewer_url is not None and device_id is None:
-        raise ValueError(
-            "ems.emonio.viewer_url requires explicit device_id; automatic "
-            "selection across Emonio Viewer devices is refused")
-    if device_id is not None and viewer_url is None:
-        raise ValueError(
-            "ems.emonio.device_id requires viewer_url for the live Viewer API source")
-    if enabled and not recordings_dir and not file_path and not viewer_url:
-        raise ValueError(
-            "ems.emonio.enabled requires viewer_url+device_id or "
-            "recordings_dir/file_path; no Emonio transport or competing poller "
-            "is created by EMS")
-    request_timeout = _number(raw.get("request_timeout_s", 2.5),
-                              "ems.emonio.request_timeout_s",
-                              positive=True, maximum=30)
-    if request_timeout < 0.1:
-        raise ValueError("ems.emonio.request_timeout_s must be at least 0.1")
-    max_age = _number(raw.get("max_age_s", 30.0), "ems.emonio.max_age_s",
-                      positive=True, maximum=86400)
-    location = raw.get("measurement_location",
-                       "operator_topology_upstream_of_transformer_branch_and_CHINT")
-    if not isinstance(location, str) or not location.strip():
-        raise ValueError("ems.emonio.measurement_location must be non-empty text")
-    def string_map(key, default):
-        value = raw.get(key, default)
-        if not isinstance(value, dict) or not value:
-            raise ValueError(f"ems.emonio.{key} must be a non-empty table")
-        result = {}
-        for map_key, map_value in value.items():
-            if (not isinstance(map_key, str) or not map_key.strip() or
-                    not isinstance(map_value, str) or not map_value.strip()):
-                raise ValueError(
-                    f"ems.emonio.{key} keys and values must be non-empty strings")
-            result[map_key] = map_value
-        return tuple(sorted(result.items()))
-    phase_mapping = string_map("phase_mapping", {"A": "L1", "B": "L2", "C": "L3"})
-    sign_conventions = string_map("sign_conventions", {
-        "pcc_active": "signed_preserved_no_inversion",
-        "reactive": "signed_preserved_capacitive_negative_per_meter",
-        "source": "Emonio P3 meter float registers written by existing Viewer",
-    })
-    uncertainty = raw.get("synchronization_uncertainty_s", 0.75)
-    if uncertainty is not None:
-        uncertainty = _number(uncertainty,
-                              "ems.emonio.synchronization_uncertainty_s",
-                              non_negative=True, maximum=3600)
-    return EmsEmonioConfig(
-        enabled=enabled, recordings_dir=recordings_dir, file_path=file_path,
-        viewer_url=viewer_url, device_id=device_id,
-        request_timeout_s=request_timeout, max_age_s=max_age,
-        measurement_location=location.strip(),
-        phase_mapping=phase_mapping, sign_conventions=sign_conventions,
-        synchronization_uncertainty_s=uncertainty)
-
-
 def _parse_regulation(raw: Any) -> SupervisedRegulationConfig:
     if raw is None:
         return SupervisedRegulationConfig()
@@ -363,9 +227,8 @@ def _parse_regulation(raw: Any) -> SupervisedRegulationConfig:
         raise ValueError("ems.regulation must be a table")
     allowed = {
         "enabled", "mode", "target_pcc_w", "deadband_w", "max_step_w",
-        "min_update_interval_s", "require_independent_emonio",
-        "independent_emonio_max_abs_difference_w",
-        "required_operating_mode", "evaluation_interval_s", "note",
+        "min_update_interval_s", "required_operating_mode",
+        "evaluation_interval_s", "note",
     }
     extra = sorted(set(raw) - allowed)
     if extra:
@@ -390,16 +253,6 @@ def _parse_regulation(raw: Any) -> SupervisedRegulationConfig:
     interval = _number(raw.get("min_update_interval_s", 10.0),
                        "ems.regulation.min_update_interval_s",
                        positive=True, maximum=86400)
-    require_emonio = raw.get("require_independent_emonio", True)
-    if not isinstance(require_emonio, bool):
-        raise ValueError(
-            "ems.regulation.require_independent_emonio must be a boolean")
-    discrepancy = raw.get("independent_emonio_max_abs_difference_w")
-    if discrepancy is not None:
-        discrepancy = _number(
-            discrepancy,
-            "ems.regulation.independent_emonio_max_abs_difference_w",
-            non_negative=True)
     required_mode = _integer(raw.get("required_operating_mode", 3),
                              "ems.regulation.required_operating_mode",
                              minimum=0, maximum=4)
@@ -418,8 +271,6 @@ def _parse_regulation(raw: Any) -> SupervisedRegulationConfig:
         enabled=enabled, mode=mode, target_pcc_w=target,
         deadband_w=deadband, max_step_w=max_step,
         min_update_interval_s=interval,
-        require_independent_emonio=require_emonio,
-        independent_emonio_max_abs_difference_w=discrepancy,
         required_operating_mode=required_mode,
         evaluation_interval_s=evaluation_interval, note=note.strip())
 
@@ -521,7 +372,7 @@ def load_ems_config(path: str | Path) -> EmsConfig:
         raise ValueError("EMS configuration requires an [ems] table")
     allowed = {"enabled", "mode", "decision_interval_s", "database",
                "retention_hours", "recording_mode", "limits", "validation",
-               "devices", "strategies", "emonio", "regulation"}
+               "devices", "strategies", "regulation"}
     extra = sorted(set(raw) - allowed)
     if extra:
         raise ValueError("Unsupported ems field(s): " + ", ".join(extra))
@@ -549,7 +400,6 @@ def load_ems_config(path: str | Path) -> EmsConfig:
             "ems.recording_mode must be 'automatic' or 'manual'")
     limits = _parse_limits(raw.get("limits"))
     validation = _parse_validation(raw.get("validation"))
-    emonio = _parse_emonio(raw.get("emonio"), path)
     regulation = _parse_regulation(raw.get("regulation"))
     strategies_raw = raw.get("strategies") or {}
     if not isinstance(strategies_raw, dict):
@@ -600,7 +450,7 @@ def load_ems_config(path: str | Path) -> EmsConfig:
         enabled=enabled, mode=mode, decision_interval_s=decision_interval,
         database=database, retention_hours=retention, limits=limits,
         validation=validation, devices=devices, strategies=strategies,
-        config_path=str(path), recording_mode=recording_mode, emonio=emonio,
+        config_path=str(path), recording_mode=recording_mode,
         regulation=regulation)
 
 

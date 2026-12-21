@@ -566,21 +566,20 @@ preparation and simulation are covered by `tests/test_control_phase4.py` (no
 physical transmissions); core/runtime regressions remain in
 `tests/test_ems_core.py`, `tests/test_ems_runtime.py`.
 
-## 17. Live Emonio feed, supervised proposals and configuration profiles (2026-12-21)
+## 17. Independent supervised proposals and configuration profiles (2026-12-21, corrected)
 
-The EMS now includes two additional disabled-by-default modules; see
-[control capabilities completion](control-capabilities-completion.md) for the
-full contract and audit:
+The live Emonio feed/Viewer API integration and its configuration were removed;
+SOFAR Monitor assumes no Emonio device or external Viewer. The pre-existing
+offline `EmonioRecordedAdapter` boundary (§14) and generic CHINT meter interface
+remain. The retained capability modules are independent of Emonio:
 
-* `[ems.emonio]` (`emonio.py`) tails the newest `measurements.csv` from an
-  existing Emonio Viewer recording as a read-only independent-source feed. It
-  creates no socket/Modbus master or competing acquisition process and never
-  merges Emonio values into SOFAR PCC measurements.
 * `[ems.regulation]` (`regulation.py`) produces bounded advisory aggregate
-  Passive Gdes/Blo/Bup proposals with Emonio freshness/discrepancy and mode
-  blockers, deadband/rate limiting, and no physical write capability. Physical
-  execution remains exclusively through the existing explicit authorization,
-  preflight, gateway, readback and restoration control workflow.
+  Passive Gdes/Blo/Bup proposals from independent SOFAR production evidence with
+  mode/frame/fault/BMS blockers, deadband/rate limiting, and no physical write
+  capability. There is no `[ems.emonio]` table, localhost HTTP dependency,
+  external measurement prerequisite or background Emonio acquisition task.
+* `ems/supervisor.py` keeps the advisory service state per runtime; it never
+  contacts an external meter or writes the inverter.
 * Control-configuration profiles (`control/profiles.py`, API routes
   `/api/v1/control/profiles`) capture observed/verified settings with integrity,
   compare profiles and emit advisory reproduction plans while unresolved or
@@ -590,54 +589,39 @@ Firmware-aware V120005/V112351 register and measurement interpretation is
 attached to capabilities, control state and EMS measurement frames without
 changing stored values, signs or write authority.
 
-
-## 18. Live Emonio Viewer API source, Viewer visibility and advisory inspection
-
-The Emonio live integration supports two read-only modes (disabled by default):
-
-* `viewer_url = "http://127.0.0.1:8787"` + explicit `device_id`: HTTP GET-only
-  reads from the already-running local ARI Emonio Viewer canonical API. The
-  Viewer remains the sole Modbus/TCP owner; EMS opens no Emonio connection,
-  never starts/stops Viewer recording and never sends Viewer commands.
-  `GET /api/v1/emonio/live` and the compact `Independent Emonio P3` Viewer strip
-  expose live values, freshness, phase alignment and provenance beside SOFAR.
-* `recordings_dir`/`file_path`: existing read-only `measurements.csv` tail for
-  offline or recorded Viewer data.
+## 18. Advisory inspection and guarded transfer (2026-12-21)
 
 `GET /api/v1/ems/devices/{device_id}/supervised-regulation` returns
 `ems_supervised_regulation_inspection_v1`: advisory evaluation from the
 runtime-persistent `SupervisedRegulationService` (when `[ems.regulation]
 enabled=true`, `proposal_only`), exact blockers, config, proposal/control-
 proposal body when ready, bounded evaluation/transfer history, closed-loop
-metadata, Emonio supervision state and latest stored evidence. The Inverter
-Control panel's `EMS advisory proposals` section displays this inspection-only
-view. A proposal or eligible saved-profile reproduction can be transferred
-only through the explicit operator transfer endpoints into the existing guarded
-control session's proposed values; no review, apply, restore or transmission
-occurs automatically and physical execution remains exclusively through the
-existing explicit authorization/preflight/gateway/readback/restoration control
-workflow.
+metadata and latest stored evidence. The Inverter Control panel's `EMS advisory
+proposals` section displays this inspection-only view. A proposal or eligible
+saved-profile reproduction can be transferred only through explicit operator
+transfer endpoints into the existing guarded control session's proposed values;
+no review, apply, restore or transmission occurs automatically and physical
+execution remains exclusively through the existing explicit authorization/
+preflight/gateway/readback/restoration control workflow.
 
-`GET /api/v1/emonio/history` returns bounded in-memory fresh independent Emonio
-samples (`emonio_live_history_v1`) for the Electrical response chart. Only fresh
-available samples are appended; stale/offline/unavailable updates change status
-without fabricating points. The chart displays independent Emonio P/Q/U/I/S/PF
-channels beside SOFAR measurements with explicit provenance and stale-source
-warnings.
+Removed live Emonio endpoints `/api/v1/emonio/live` and
+`/api/v1/emonio/history` now return 404; the compact Independent Emonio P3
+panel, provenance drawer, Emonio-specific chart channels/controls and runtime
+Emonio sampler/history are removed. The SOFAR dashboard restores its previous
+compact AC/DC/internal layout and operates without an Emonio Viewer running or
+configured.
 
+## 19. Supervised closed-loop preparation and guarded transfer (2026-12-21)
 
-## 19. Supervised closed-loop preparation, guarded transfer and live Emonio chart integration (2026-12-21)
-
-This increment makes the existing advisory workflow usable end-to-end while
-keeping physical execution disabled unless the operator explicitly uses the
+This keeps physical execution disabled unless the operator explicitly uses the
 existing authorized Inverter Control workflow.
 
 * **Persistent supervision:** `ems/supervisor.py` keeps one
   `SupervisedRegulationService` per runtime for continuous evaluation sequence,
   rate-limit state, bounded evaluation history (240) and transfer audit (64).
   `[ems.regulation].evaluation_interval_s` (`0.5..60`, default `2`) controls the
-  background evaluation cadence. Evaluation never creates a transport, writes
-  the inverter or calls review/apply/restore.
+  background advisory evaluation cadence. Evaluation never creates a transport,
+  contacts an external meter, writes the inverter or calls review/apply/restore.
 * **Guarded transfer:** advisory proposals (`POST /api/v1/ems/devices/{device_id}/
   supervised-regulation/transfer`) and eligible profile reproduction
   (`POST /api/v1/control/profiles/{profile_name}/reproduce/transfer?device_id=...`)
@@ -646,16 +630,14 @@ existing authorized Inverter Control workflow.
   profiles and never auto-review/apply. Gdes/Blo/Bup remain clamped to reviewed
   existing control bounds; unresolved PCC bias/feed-in modes 2/3/extended
   Passive/watchdog restrictions remain blocked.
-* **Emonio live history/chart:** bounded in-memory fresh Emonio history
-  (`GET /api/v1/emonio/history`, max 2 h window) feeds the Electrical response
-  chart as an independent source selectable alongside SOFAR channels, with
-  independent provenance in the sample inspector and explicit stale/unavailable
-  warnings. Requested apply/restore events appear as distinct `requested`
-  markers, never as verified parameter changes.
-* **Validation:** offline/stale/connection-loss/rejected/restoration/interrupted
-  session cases, blocked candidate preservation, and browser acceptance for
-  transfer buttons, simultaneous charts, provenance and requested markers are
-  covered by `tests/test_supervision_integration.py`,
+* **Response markers:** requested apply/restore events appear as distinct
+  `requested` markers, never as verified parameter changes.
+* **Validation:** independent regulation, advisory/profile transfer,
+  rejected/restoration/interrupted sessions, blocked candidate preservation,
+  Emonio-independence/negative endpoint checks and browser acceptance for the
+  standalone dashboard, transfer buttons and requested markers are covered by
+  `tests/test_ems_supervised_regulation.py`,
+  `tests/test_supervision_integration.py`, `tests/test_emonio_independence.py`,
   `tests/test_control_response_browser.py` and
   `tests/test_capability_completion_browser.py` plus the full regression and
   browser acceptance suites.

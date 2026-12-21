@@ -92,39 +92,6 @@
       <div id="phase-sums" class="derived-values" aria-label="Calculated phase-sum comparisons"></div>
     </div>
   </section>
-  <section class="emonio-strip" id="emonio-strip" aria-label="Independent Emonio live measurements">
-    <div class="emonio-head">
-      <h2>Independent Emonio P3</h2>
-      <span class="emonio-badge" id="emonio-status-badge" data-status="loading">Loading</span>
-      <span class="emonio-meta" id="emonio-freshness">Freshness —</span>
-      <span class="emonio-meta" id="emonio-phase-note">Phase alignment: A→L1 · B→L2 · C→L3</span>
-      <span class="emonio-meta" id="emonio-device-note">Emonio Viewer API</span>
-      <span class="emonio-note">Independent source · kept separate from SOFAR</span>
-      <span class="emonio-head-actions">
-        <button type="button" id="emonio-open" aria-controls="emonio-drawer" title="Open Emonio freshness, phase alignment and measurement provenance details">Details / provenance</button>
-        <button type="button" id="emonio-toggle" aria-expanded="true" aria-controls="emonio-body" title="Collapse or expand the independent Emonio comparison">Collapse</button>
-      </span>
-    </div>
-    <div class="emonio-body" id="emonio-body">
-      <div class="emonio-table-wrap">
-        <table class="emonio-table" id="emonio-compare-table" aria-label="Simultaneous SOFAR PCC and independent Emonio active and reactive power comparison">
-          <thead>
-            <tr><th>Quantity</th><th>L1 / A</th><th>L2 / B</th><th>L3 / C</th><th>TOTAL (meter)</th></tr>
-          </thead>
-          <tbody>
-            <tr data-emonio-row="sofar-p"><td id="emonio-sofar-label">SOFAR PCC active power P · selected device</td><td data-emonio-sofar-p="l1">—</td><td data-emonio-sofar-p="l2">—</td><td data-emonio-sofar-p="l3">—</td><td data-emonio-sofar-p="total">—</td></tr>
-            <tr data-emonio-row="emonio-p"><td>Emonio active P</td><td data-emonio-p="l1">—</td><td data-emonio-p="l2">—</td><td data-emonio-p="l3">—</td><td data-emonio-p="total">—</td></tr>
-            <tr data-emonio-row="emonio-q"><td>Emonio reactive Q</td><td data-emonio-q="l1">—</td><td data-emonio-q="l2">—</td><td data-emonio-q="l3">—</td><td data-emonio-q="total">—</td></tr>
-            <tr data-emonio-row="emonio-u"><td>Emonio voltage RMS</td><td data-emonio-u="l1">—</td><td data-emonio-u="l2">—</td><td data-emonio-u="l3">—</td><td data-emonio-u="total">—</td></tr>
-            <tr data-emonio-row="emonio-i"><td>Emonio current RMS</td><td data-emonio-i="l1">—</td><td data-emonio-i="l2">—</td><td data-emonio-i="l3">—</td><td data-emonio-i="total">—</td></tr>
-            <tr data-emonio-row="emonio-pf"><td>Emonio power factor</td><td data-emonio-pf="l1">—</td><td data-emonio-pf="l2">—</td><td data-emonio-pf="l3">—</td><td data-emonio-pf="total">—</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <p class="emonio-meta emonio-provenance-line" id="emonio-provenance-line">Independent Emonio live source not loaded yet.</p>
-      <p class="emonio-meta emonio-provenance-line" id="emonio-source-line">Source —</p>
-    </div>
-  </section>
   <section class="dc-grid" aria-label="DC interface measurements">
     <article class="dc-panel" data-workspace-panel="dc-input"><div class="section-title panel-header"><h2>DC input</h2><span class="panel-summary" data-panel-summary="dc-input" aria-live="off">—</span><button type="button" class="panel-collapse" data-workspace-toggle="dc-input" aria-expanded="true" aria-controls="workspace-panel-dc-input" aria-label="Collapse DC input" title="Collapse DC input"><span class="chevron" aria-hidden="true">▾</span></button></div><div id="pv-measurements" class="dc-table" title="PV1 and PV2 are hardware input designations; energy source is not inferred"></div></article>
     <article class="dc-panel" data-workspace-panel="battery"><div class="section-title panel-header"><h2>Battery</h2><span class="panel-summary" data-panel-summary="battery" aria-live="off">—</span><button type="button" class="context-help" aria-label="Battery sign convention" aria-describedby="battery-help-text" title="Positive current and power mean charging; negative means discharging. Documented convention, not independently meter-validated.">ⓘ</button>
@@ -412,10 +379,6 @@
       <div id="rr-history-body" class="rr-history-body" aria-live="polite"></div>
     </details>
   </div>
-</aside>
-<aside class="drawer emonio-drawer" id="emonio-drawer" hidden aria-label="Independent Emonio live measurements and provenance">
-  <header><span>Independent Emonio P3 · live measurements and provenance</span><button type="button" id="emonio-drawer-close">Close</button></header>
-  <div id="emonio-drawer-body" class="drawer-body emonio-drawer"></div>
 </aside>
 <aside class="drawer control-extensions-drawer" id="control-extensions-drawer" hidden aria-label="Control capabilities, configuration profiles and EMS advisory">
   <header><span>Control capabilities, profiles &amp; EMS advisory</span><button type="button" id="control-extensions-close">Close</button></header>

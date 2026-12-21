@@ -12,7 +12,6 @@ from typing import Any, Mapping
 
 from .adapter import MeasurementSourceAdapter, ProductionMeasurementAdapter
 from .config import EmsConfig, validate_ems_database_separation, validate_ems_devices
-from .emonio import build_emonio_source, EMONIO_LIVE_SOURCE
 from .models import iso_now
 from .regulation import SupervisedRegulationEngine
 from .reporting import frame_metrics
@@ -47,11 +46,6 @@ class ShadowRunner:
                 raise ValueError("EMS research database path is required")
             self.store = EmsResearchStore(self.store_path)
         self.engine = StrategyEngine()
-        self.emonio_source = None
-        self.last_emonio_status: dict[str, Any] | None = None
-        emonio_config = getattr(config, "emonio", None)
-        if emonio_config is not None and emonio_config.enabled:
-            self.emonio_source = build_emonio_source(emonio_config)
         from .regulation import SupervisedRegulationConfig
         self.regulation_engine = SupervisedRegulationEngine(
             getattr(config, "regulation", None) or SupervisedRegulationConfig())
@@ -106,17 +100,6 @@ class ShadowRunner:
                 "additional_acquisition": False,
                 "recording_mode": getattr(
                     self.config, "recording_mode", "automatic"),
-                "emonio_live_source": {
-                    "enabled": self.emonio_source is not None,
-                    "source": (getattr(self.emonio_source, "source_id",
-                                        EMONIO_LIVE_SOURCE)
-                               if self.emonio_source else None),
-                    "source_type": (
-                        "viewer_api" if self.emonio_source is not None and
-                        not getattr(self.emonio_source, "read_only_file_feed", True)
-                        else "recording_csv" if self.emonio_source else None),
-                    "independent_measurement_source": True,
-                },
                 "supervised_regulation": self.regulation_engine.config.to_dict(),
             }
             if session_metadata:
@@ -156,32 +139,9 @@ class ShadowRunner:
         started = time.perf_counter()
         started_clock = clock()
         reference_now = now or iso_now()
-        frame_extras = dict(extras or {})
-        emonio_metadata = None
-        if self.emonio_source is not None:
-            live_emonio = self.emonio_source.read(now=reference_now)
-            for key, value in (live_emonio.get("channels") or {}).items():
-                frame_extras.setdefault(key, dict(value))
-            emonio_metadata = dict(live_emonio.get("metadata") or {})
-            self.last_emonio_status = emonio_metadata
         frame = self.adapter.frame_for_device(
-            device, now=reference_now,
-            extras=frame_extras if frame_extras else None,
+            device, now=reference_now, extras=extras,
             validation_options=self.config.validation.validation_options())
-        if emonio_metadata is not None:
-            frame.metadata["independent_emonio"] = emonio_metadata
-            frame.capabilities["independent_emonio"] = {
-                "available": emonio_metadata.get("status") == "available",
-                "fresh": bool(emonio_metadata.get("fresh")),
-                "status": emonio_metadata.get("status"),
-                "source": (emonio_metadata.get("source") or
-                            getattr(self.emonio_source, "source_id",
-                                    EMONIO_LIVE_SOURCE)),
-                "source_type": emonio_metadata.get("source_type"),
-                "not_sofare_measurement": True,
-                "record_timestamp": emonio_metadata.get("record_timestamp"),
-                "age_s": emonio_metadata.get("age_s"),
-            }
         check_time = clock()
         with self._lock:
             if self._closed or self._stop_event.is_set():
@@ -333,27 +293,5 @@ class ShadowRunner:
                           self.summary["frames"], 4)
                     if self.summary["frames"] else None),
                 "limits": self.config.limits_for_output(),
-                "emonio": {
-                    "enabled": self.emonio_source is not None,
-                    "source": ((self.last_emonio_status or {}).get("source") or
-                                (getattr(self.emonio_source, "source_id",
-                                         EMONIO_LIVE_SOURCE)
-                                 if self.emonio_source else None)),
-                    "source_type": ((self.last_emonio_status or {}).get(
-                        "source_type") or
-                        ("viewer_api" if self.emonio_source is not None and
-                         not getattr(self.emonio_source,
-                                     "read_only_file_feed", True)
-                         else "recording_csv" if self.emonio_source else None)),
-                    "independent_measurement_source": True,
-                    "read_only_source": True,
-                    "read_only_file_feed": bool(
-                        self.emonio_source is not None and
-                        getattr(self.emonio_source,
-                                "read_only_file_feed", False)),
-                    "competing_transport_created": False,
-                    "last_status": dict(self.last_emonio_status)
-                    if self.last_emonio_status else None,
-                },
                 "regulation": self.regulation_engine.status_payload(),
             }

@@ -98,9 +98,6 @@ async function recordingPost(path, body = {}) {
   }
   return payload;
 }
-export const emonioLive = signal => get("/api/v1/emonio/live", signal);
-export const emonioHistory = (params, signal) => get(
-  `/api/v1/emonio/history?${new URLSearchParams(params || {})}`, signal);
 export const controlInventory = (id, signal) => get(
   `/api/v1/control/inventory/${encodeURIComponent(id)}`, signal);
 export const controlProfiles = signal => get("/api/v1/control/profiles", signal);

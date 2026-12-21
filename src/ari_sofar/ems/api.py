@@ -10,7 +10,6 @@ from aiohttp import web
 
 from ..web.keys import RUNTIME
 from .config import EMS_STRATEGY_IDS
-from .emonio import build_emonio_source
 from .models import iso_now, parse_timestamp
 from .recording import (RECORDING_CONTRACT, ResearchRecordingError)
 from .reporting import (analyze_event_window, compact_history_points,
@@ -129,22 +128,6 @@ def _status_payload(runtime) -> dict:
         "startup_recording_mode": (
             getattr(config, "recording_mode", "automatic")
             if config is not None else None),
-        "emonio": (runner_status.get("emonio") if runner_status else {
-            "enabled": bool(getattr(getattr(config, "emonio", None),
-                                    "enabled", False)),
-            "source": ("emonio_viewer_live_api"
-                        if getattr(getattr(config, "emonio", None),
-                                   "viewer_url", None)
-                        else "emonio_viewer_live_recording"),
-            "source_type": ("viewer_api"
-                             if getattr(getattr(config, "emonio", None),
-                                        "viewer_url", None)
-                             else "recording_csv"),
-            "read_only_source": True,
-            "read_only_file_feed": not bool(
-                getattr(getattr(config, "emonio", None), "viewer_url", None)),
-            "competing_transport_created": False,
-        }),
         "regulation": (runner_status.get("regulation") if runner_status else {
             "contract": "ems_supervised_regulation_v1",
             "physical_control": False,
@@ -322,119 +305,16 @@ async def ems_status(request):
     return web.json_response(await asyncio.to_thread(_status_payload, _runtime(request)))
 
 
-def _emonio_live_payload(runtime) -> dict:
-    config = getattr(runtime, "ems_config", None)
-    emonio_config = getattr(config, "emonio", None) if config else None
-    if emonio_config is None or not emonio_config.enabled:
-        metadata = {
-            "source": None,
-            "source_type": None,
-            "status": "disabled",
-            "enabled": False,
-            "fresh": False,
-            "independent_measurement_source": True,
-            "not_sofare_measurement": True,
-            "physical_control": False,
-            "read_only_source": True,
-            "competing_transport_created": False,
-            "error": "Emonio live source is disabled in the EMS configuration",
-        }
-        return {
-            "contract": "emonio_live_viewer_feed_v1",
-            "research_only": True,
-            "physical_control": False,
-            "physical_write_capability": False,
-            "independent_measurement_source": True,
-            "not_sofare_measurement": True,
-            "enabled": False,
-            "configured_source": emonio_config.to_dict().get("source_type")
-            if emonio_config is not None else None,
-            "status": "disabled",
-            "fresh": False,
-            "metadata": metadata,
-            "channels": {},
-            "viewer_derived": {},
-            "phase_mapping": {},
-            "phase_alignment": [],
-            "provenance": {},
-            "note": ("Read-only independent Emonio feed disabled; no Emonio "
-                     "Viewer, Modbus/TCP or file access is performed by EMS."),
-        }
-    runner = getattr(runtime, "ems_runner", None)
-    source = getattr(runner, "emonio_source", None) if runner is not None else None
-    if source is None:
-        source = build_emonio_source(emonio_config)
-    result = source.read(now=iso_now())
-    history = getattr(runtime, "emonio_live_history", None)
-    if history is not None:
-        try:
-            history.record(result, recorded_at=iso_now())
-        except Exception:
-            pass
-    metadata = dict(result.get("metadata") or result.get("status") or {})
-    return {
-        "contract": "emonio_live_viewer_feed_v1",
-        "research_only": True,
-        "physical_control": False,
-        "physical_write_capability": False,
-        "independent_measurement_source": True,
-        "not_sofare_measurement": True,
-        "enabled": True,
-        "configured_source": ("viewer_api" if emonio_config.viewer_url
-                               else "recording_csv"),
-        "status": metadata.get("status"),
-        "fresh": bool(metadata.get("fresh")),
-        "metadata": metadata,
-        "channels": result.get("channels") or {},
-        "viewer_derived": (result.get("viewer_derived") or
-                            metadata.get("viewer_derived") or {}),
-        "phase_mapping": metadata.get("phase_mapping") or {},
-        "phase_alignment": metadata.get("phase_alignment") or [],
-        "provenance": metadata.get("provenance") or {
-            "source": metadata.get("source"),
-            "source_type": metadata.get("source_type"),
-            "read_only_http_get_only": metadata.get(
-                "read_only_http_get_only"),
-            "competing_transport_created": False,
-        },
-        "note": ("Independent Emonio measurement feed only; values and signs "
-                 "are preserved separately from SOFAR measurements and never "
-                 "merged into SOFAR PCC or control."),
-    }
-
-
 def _fresh_regulation_evaluation(runtime, device, reg_config) -> dict:
     """Evaluate an advisory proposal on demand without storing or writing."""
     from ari_sofar.ems.adapter import ProductionMeasurementAdapter
     from ari_sofar.ems.regulation import SupervisedRegulationEngine
     config = getattr(runtime, "ems_config", None)
-    emonio_config = getattr(config, "emonio", None) if config else None
-    source = None
-    if emonio_config is not None and emonio_config.enabled:
-        source = build_emonio_source(emonio_config)
-    extras = {}
-    emonio_metadata = None
     now = iso_now()
-    if source is not None:
-        live = source.read(now=now)
-        extras = dict(live.get("channels") or {})
-        emonio_metadata = dict(live.get("metadata") or {})
     options = (config.validation.validation_options() if config else {})
     adapter = ProductionMeasurementAdapter(runtime.queries)
     frame = adapter.frame_for_device(
-        device, now=now, extras=extras or None, validation_options=options)
-    if emonio_metadata is not None:
-        frame.metadata["independent_emonio"] = emonio_metadata
-        frame.capabilities["independent_emonio"] = {
-            "available": emonio_metadata.get("status") == "available",
-            "fresh": bool(emonio_metadata.get("fresh")),
-            "status": emonio_metadata.get("status"),
-            "source": emonio_metadata.get("source"),
-            "source_type": emonio_metadata.get("source_type"),
-            "not_sofare_measurement": True,
-            "record_timestamp": emonio_metadata.get("record_timestamp"),
-            "age_s": emonio_metadata.get("age_s"),
-        }
+        device, now=now, validation_options=options)
     limits = config.limits.to_dict() if config else {}
     result = SupervisedRegulationEngine(reg_config).evaluate(
         frame, limits=limits, timestamp=frame.reference_time)
@@ -512,17 +392,10 @@ def _supervised_regulation_payload(runtime, device) -> dict:
             "latest_frame_record": {
                 key: value for key, value in record.items() if key != "frame"},
             "supervised_regulation": metadata.get("supervised_regulation"),
-            "independent_emonio": metadata.get("independent_emonio"),
         }
 
     stored = _with_readonly_store(runtime, read_store, None)
     runner = getattr(runtime, "ems_runner", None)
-    emonio_status = (service_status.get("last_emonio_status")
-                     if isinstance(service_status, Mapping) else None)
-    if emonio_status is None and runner is not None:
-        emonio_status = getattr(runner, "last_emonio_status", None)
-    if emonio_status is None:
-        emonio_status = evaluation.get("independent_emonio")
     return {
         "contract": "ems_supervised_regulation_inspection_v1",
         "research_only": True,
@@ -563,119 +436,12 @@ def _supervised_regulation_payload(runtime, device) -> dict:
         },
         "last_evaluation": evaluation,
         "latest_stored_frame": stored,
-        "last_emonio_status": (dict(emonio_status)
-                                if isinstance(emonio_status, Mapping) else None),
         "note": ("Advisory proposals only. Closed-loop preparation never "
                  "auto-executes or transmits. Only an explicit operator transfer "
                  "may copy an eligible proposal into the existing guarded control "
                  "session's proposed values; authorization, review, preflight, "
                  "gateway, readback and restoration remain mandatory."),
     }
-
-
-async def emonio_live(request):
-    runtime = _runtime(request)
-    return web.json_response(await asyncio.to_thread(_emonio_live_payload, runtime))
-
-def _emonio_history_payload(runtime, request) -> dict:
-    config = getattr(runtime, "ems_config", None)
-    emonio_config = getattr(config, "emonio", None) if config else None
-    enabled = bool(emonio_config is not None and emonio_config.enabled)
-    now = datetime.now(timezone.utc)
-    end_raw = request.query.get("end")
-    start_raw = request.query.get("start")
-    end = parse_timestamp(end_raw) if end_raw else now
-    if end_raw and end is None:
-        raise ValueError("end must be timezone-qualified ISO-8601")
-    start = parse_timestamp(start_raw) if start_raw else end - timedelta(seconds=120)
-    if start_raw and start is None:
-        raise ValueError("start must be timezone-qualified ISO-8601")
-    if start > end:
-        raise ValueError("start must not exceed end")
-    if end - start > timedelta(hours=2):
-        raise ValueError("Emonio live history window is limited to 2 hours")
-    channel_raw = request.query.get("channels")
-    channels = None
-    if channel_raw:
-        channels = [item.strip() for item in channel_raw.split(",") if item.strip()]
-        if len(channels) > 60:
-            raise ValueError("at most 60 Emonio channels may be requested")
-        if any(not item.startswith("emonio_") for item in channels):
-            raise ValueError("channels must be normalized emonio_* channel names")
-    history = getattr(runtime, "emonio_live_history", None)
-
-    def query():
-        if history is None:
-            return {"metadata": {}, "series": {}, "channels": [],
-                    "sample_count": 0, "available_sample_count": 0,
-                    "last_recorded_at": None}
-        return history.query(start=start.isoformat(), end=end.isoformat(),
-                             channels=channels)
-
-    data = query()
-    if enabled and history is not None and data.get("available_sample_count") == 0:
-        try:
-            source = build_emonio_source(emonio_config)
-            result = source.read(now=iso_now())
-            history.record(result, recorded_at=iso_now())
-            data = query()
-        except Exception:
-            pass
-    metadata = dict(data.get("metadata") or {})
-    if not metadata:
-        metadata = {"status": "not_sampled", "fresh": False}
-    metadata.setdefault("source", "emonio_viewer_live_api")
-    metadata.setdefault("source_type", "viewer_api" if enabled else None)
-    metadata.setdefault("independent_measurement_source", True)
-    metadata.setdefault("not_sofare_measurement", True)
-    if emonio_config is not None:
-        metadata.setdefault("device_id", emonio_config.device_id)
-        metadata.setdefault("measurement_location",
-                            emonio_config.measurement_location)
-        metadata.setdefault("phase_mapping", dict(emonio_config.phase_mapping))
-        metadata.setdefault("sign_conventions", dict(emonio_config.sign_conventions))
-        metadata.setdefault("synchronization_uncertainty_s",
-                            emonio_config.synchronization_uncertainty_s)
-        metadata.setdefault("max_age_s", emonio_config.max_age_s)
-    status = "disabled" if not enabled else metadata.get("status", "not_sampled")
-    if not enabled:
-        metadata["status"] = "disabled"
-        metadata["fresh"] = False
-        metadata["error"] = "Emonio live source is disabled in the EMS configuration"
-    return {
-        "contract": "emonio_live_history_v1",
-        "research_only": True,
-        "physical_control": False,
-        "physical_write_capability": False,
-        "independent_measurement_source": True,
-        "not_sofare_measurement": True,
-        "enabled": enabled,
-        "configured_source": ("viewer_api" if enabled and
-                               getattr(emonio_config, "viewer_url", None)
-                               else "recording_csv" if enabled else None),
-        "status": status,
-        "fresh": bool(metadata.get("fresh")) if enabled else False,
-        "metadata": metadata,
-        "range": {"start": start.isoformat(), "end": end.isoformat()},
-        "sample_count": data.get("sample_count", 0),
-        "available_sample_count": data.get("available_sample_count", 0),
-        "last_recorded_at": data.get("last_recorded_at"),
-        "channels": data.get("channels") or [],
-        "series": data.get("series") or {},
-        "note": ("Bounded in-memory live independent Emonio Viewer history; "
-                 "fresh samples only are appended, gaps and stale/unavailable "
-                 "status are preserved, and values are never merged into SOFAR "
-                 "measurements. Oldest samples expire with the live buffer/range."),
-    }
-
-
-async def emonio_history(request):
-    runtime = _runtime(request)
-    try:
-        return web.json_response(await asyncio.to_thread(
-            _emonio_history_payload, runtime, request))
-    except ValueError as exc:
-        raise web.HTTPBadRequest(text=str(exc)) from exc
 
 
 async def ems_supervised_regulation(request):
@@ -1023,8 +789,6 @@ async def ems_recording_stop(request):
 
 
 def register_ems_routes(app):
-    app.router.add_get("/api/v1/emonio/live", emonio_live)
-    app.router.add_get("/api/v1/emonio/history", emonio_history)
     app.router.add_get("/api/v1/ems/status", ems_status)
     app.router.add_get("/api/v1/ems/recording", ems_recording_status)
     app.router.add_get("/api/v1/ems/recording/sessions", ems_recording_sessions)

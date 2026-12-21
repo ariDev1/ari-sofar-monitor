@@ -1,10 +1,9 @@
-"""Offline integration tests for advisory/profile transfer, Emonio history and supervision."""
+"""Offline integration tests for independent advisory/profile transfer and supervision."""
 from __future__ import annotations
 
 import asyncio
 import copy
-from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -17,15 +16,12 @@ from ari_sofar.control.profiles import (ControlProfileRepository,
                                         build_reproduction_plan,
                                         compare_profiles,
                                         eligible_profile_propose_values)
-from ari_sofar.emonio_live import EmonioLiveHistory, EmonioViewerApiSource
 from ari_sofar.ems.analysis import build_frame
-from ari_sofar.ems.config import EmsEmonioConfig
 from ari_sofar.ems.models import Measurement
 from ari_sofar.ems.regulation import (SupervisedRegulationConfig,
                                       SupervisedRegulationEngine)
 from ari_sofar.web.keys import RUNTIME
 from test_capability_completion_browser import _services_config
-from test_emonio_viewer_api import _ViewerServer
 from test_interactive_control import _service
 
 
@@ -69,164 +65,123 @@ async def _start_session(client, device_id, experiment="supervision-test"):
 
 
 def test_advisory_proposal_transfer_to_existing_guarded_workflow(tmp_path):
-    viewer = _ViewerServer(timestamp=datetime.now(timezone.utc) - timedelta(seconds=0.2))
     app, home, lab, production = _service(tmp_path)
     runtime = app[RUNTIME]
-    runtime.ems_config = _services_config(tmp_path, viewer.url, regulation_enabled=True)
+    runtime.ems_config = _services_config(tmp_path, regulation_enabled=True)
     _set_mode_3(production, home.id)
-    try:
-        async def run():
-            client = TestClient(TestServer(app))
-            await client.start_server()
-            try:
-                advisory = await (await client.get(
-                    f"/api/v1/ems/devices/{home.id}/supervised-regulation")).json()
-                assert advisory["enabled"] is True
-                last = advisory["last_evaluation"]
-                assert last["status"] == "proposal_ready", last
-                assert last["blockers"] == []
-                assert advisory["closed_loop"]["automatic_physical_execution"] is False
-                assert advisory["closed_loop"]["requires_operator_transfer"] is True
-                proposal = last["proposal"]
-                assert proposal["change_requested"] is True
-                assert proposal["target_kind"] == "aggregate_passive_schedule"
-                assert -500 <= proposal["gdes_w"] <= 400
-                assert -200 <= proposal["blo_w"] <= 400
-                assert 0 <= proposal["bup_w"] <= 400
-                body_values = last["control_proposal_body"]["values"]
-                assert set(body_values) == {
-                    "energy_storage_mode", "gdes_w", "blo_w", "bup_w"}
-                assert body_values["energy_storage_mode"] == 3
-
-                # No active session: transfer refused, nothing applied or written.
-                refused = await client.post(
-                    f"/api/v1/ems/devices/{home.id}/supervised-regulation/transfer",
-                    json={})
-                assert refused.status == 409
-                refused_payload = await refused.json()
-                assert refused_payload["transferred"] is False
-                assert refused_payload["physical_transmission"] is False
-                assert refused_payload["error_category"] == "session_or_control_error"
-                state = runtime.interactive_control.state(home.id)
-                assert state["session"] is None
-                assert state["physical_transmission"] is False
-
-                # Create the existing owner-authorized session and transfer.
-                await _start_session(client, home.id)
-                transferred = await client.post(
-                    f"/api/v1/ems/devices/{home.id}/supervised-regulation/transfer",
-                    json={})
-                assert transferred.status == 200
-                payload = await transferred.json()
-                assert payload["request_status"] == "success", payload
-                assert payload["transferred"] is True
-                assert payload["physical_transmission"] is False
-                assert payload["physical_write_capability"] is False
-                assert payload["requires_review_apply"] is True
-                assert payload["automatic_physical_execution"] is False
-                assert payload["proposed_values"]["energy_storage_mode"] == 3
-                assert payload["proposed_values"]["gdes_w"] == proposal["gdes_w"]
-                assert payload["proposed_values"]["blo_w"] == proposal["blo_w"]
-                assert payload["proposed_values"]["bup_w"] == proposal["bup_w"]
-                state = runtime.interactive_control.state(home.id)
-                assert state["session"]["proposed_values"]["gdes_w"] == proposal["gdes_w"]
-                assert state["session"]["last_review"] is None
-                assert state["session"].get("last_apply") is None
-                service_status = runtime.supervised_regulation.status_payload(home.id)
-                assert service_status["transfer_count"] >= 1
-                assert service_status["last_transfer"]["success"] is True
-                assert service_status["automatic_physical_execution"] is False
-
-                # Review through the existing guarded workflow: no automatic apply.
-                review = await (await client.post(
-                    f"/api/v1/ems/devices/{home.id}/control/review",
-                    json={})).json()
-                assert review["request_status"] == "success", review
-                assert any(item.get("register_address") == 0x1187
-                           for item in review["review"]["commands"])
-                assert runtime.interactive_control.state(home.id)["session"].get("last_apply") is None
-
-                # Free-form transfer payload is refused.
-                extra = await client.post(
-                    f"/api/v1/ems/devices/{home.id}/supervised-regulation/transfer",
-                    json={"values": {"gdes_w": 0}})
-                assert extra.status == 400
-            finally:
-                await client.close()
-
-        asyncio.run(run())
-    finally:
-        viewer.close()
-
-
-def test_advisory_blocks_stale_invalid_and_connection_loss_without_transfer(tmp_path):
-    viewer = _ViewerServer(timestamp=datetime.now(timezone.utc) - timedelta(seconds=0.2))
-    app, home, lab, production = _service(tmp_path)
-    runtime = app[RUNTIME]
-    runtime.ems_config = _services_config(tmp_path, viewer.url, regulation_enabled=True)
-    _set_mode_3(production, home.id)
-    try:
-        async def run():
-            client = TestClient(TestServer(app))
-            await client.start_server()
-            try:
-                await _start_session(client, home.id)
-                # Stale independent Emonio sample blocks proposal/transfer.
-                runtime.ems_config = replace(
-                    runtime.ems_config,
-                    emonio=replace(runtime.ems_config.emonio, max_age_s=0.0001))
-                stale = await (await client.get(
-                    f"/api/v1/ems/devices/{home.id}/supervised-regulation")).json()
-                assert stale["last_evaluation"]["status"] == "blocked"
-                assert "independent_emonio_stale" in stale["last_evaluation"]["blockers"]
-                refused = await client.post(
-                    f"/api/v1/ems/devices/{home.id}/supervised-regulation/transfer",
-                    json={})
-                assert refused.status == 409
-                assert (await refused.json())["error_category"] == "advisory_not_ready"
-
-                # Invalid quality blocks explicitly.
-                runtime.ems_config = replace(
-                    runtime.ems_config,
-                    emonio=replace(runtime.ems_config.emonio, max_age_s=30.0))
-                viewer.payloads["/api/v1/devices/emonio-test"]["quality"] = "INVALID"
-                invalid = await (await client.get(
-                    f"/api/v1/ems/devices/{home.id}/supervised-regulation")).json()
-                assert invalid["last_evaluation"]["status"] == "blocked"
-                assert "independent_emonio_invalid" in invalid["last_evaluation"]["blockers"]
-
-                # Connection loss: explicit viewer unavailable blocker.
-                viewer.close()
-                lost = await (await client.get(
-                    f"/api/v1/ems/devices/{home.id}/supervised-regulation")).json()
-                assert lost["last_evaluation"]["status"] == "blocked"
-                assert "independent_emonio_required_unavailable" in \
-                    lost["last_evaluation"]["blockers"]
-                live = await (await client.get("/api/v1/emonio/live")).json()
-                assert live["status"] == "viewer_unavailable"
-                assert live["fresh"] is False
-                history = await (await client.get(
-                    "/api/v1/emonio/history",
-                    params={"start": (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(),
-                            "end": (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat()})).json()
-                assert history["status"] == "viewer_unavailable"
-                assert history["fresh"] is False
-                state = runtime.interactive_control.state(home.id)
-                assert state["session"].get("last_apply") is None
-                refused = await client.post(
-                    f"/api/v1/ems/devices/{home.id}/supervised-regulation/transfer",
-                    json={})
-                assert refused.status == 409
-            finally:
-                await client.close()
-
-        asyncio.run(run())
-    finally:
-        # viewer.close() is idempotent enough for this test teardown guard
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
         try:
-            viewer.close()
-        except Exception:
-            pass
+            advisory = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/supervised-regulation")).json()
+            assert advisory["enabled"] is True
+            last = advisory["last_evaluation"]
+            assert last["status"] == "proposal_ready", last
+            assert last["blockers"] == []
+            assert advisory["closed_loop"]["automatic_physical_execution"] is False
+            assert advisory["closed_loop"]["requires_operator_transfer"] is True
+            proposal = last["proposal"]
+            assert proposal["change_requested"] is True
+            assert proposal["target_kind"] == "aggregate_passive_schedule"
+            assert -500 <= proposal["gdes_w"] <= 400
+            assert -200 <= proposal["blo_w"] <= 400
+            assert 0 <= proposal["bup_w"] <= 400
+            body_values = last["control_proposal_body"]["values"]
+            assert set(body_values) == {
+                "energy_storage_mode", "gdes_w", "blo_w", "bup_w"}
+            assert body_values["energy_storage_mode"] == 3
+
+            # No active session: transfer refused, nothing applied or written.
+            refused = await client.post(
+                f"/api/v1/ems/devices/{home.id}/supervised-regulation/transfer",
+                json={})
+            assert refused.status == 409
+            refused_payload = await refused.json()
+            assert refused_payload["transferred"] is False
+            assert refused_payload["physical_transmission"] is False
+            assert refused_payload["error_category"] == "session_or_control_error"
+            state = runtime.interactive_control.state(home.id)
+            assert state["session"] is None
+            assert state["physical_transmission"] is False
+
+            # Create the existing owner-authorized session and transfer.
+            await _start_session(client, home.id)
+            transferred = await client.post(
+                f"/api/v1/ems/devices/{home.id}/supervised-regulation/transfer",
+                json={})
+            assert transferred.status == 200
+            payload = await transferred.json()
+            assert payload["request_status"] == "success", payload
+            assert payload["transferred"] is True
+            assert payload["physical_transmission"] is False
+            assert payload["physical_write_capability"] is False
+            assert payload["requires_review_apply"] is True
+            assert payload["automatic_physical_execution"] is False
+            assert payload["proposed_values"]["energy_storage_mode"] == 3
+            assert payload["proposed_values"]["gdes_w"] == proposal["gdes_w"]
+            assert payload["proposed_values"]["blo_w"] == proposal["blo_w"]
+            assert payload["proposed_values"]["bup_w"] == proposal["bup_w"]
+            state = runtime.interactive_control.state(home.id)
+            assert state["session"]["proposed_values"]["gdes_w"] == proposal["gdes_w"]
+            assert state["session"]["last_review"] is None
+            assert state["session"].get("last_apply") is None
+            service_status = runtime.supervised_regulation.status_payload(home.id)
+            assert service_status["transfer_count"] >= 1
+            assert service_status["last_transfer"]["success"] is True
+            assert service_status["automatic_physical_execution"] is False
+
+            # Review through the existing guarded workflow: no automatic apply.
+            review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert review["request_status"] == "success", review
+            assert any(item.get("register_address") == 0x1187
+                       for item in review["review"]["commands"])
+            assert runtime.interactive_control.state(home.id)["session"].get("last_apply") is None
+
+            # Free-form transfer payload is refused.
+            extra = await client.post(
+                f"/api/v1/ems/devices/{home.id}/supervised-regulation/transfer",
+                json={"values": {"gdes_w": 0}})
+            assert extra.status == 400
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+def test_advisory_works_without_emonio_config_and_refuses_blocked_transfer(tmp_path):
+    app, home, lab, production = _service(tmp_path)
+    runtime = app[RUNTIME]
+    runtime.ems_config = _services_config(tmp_path, regulation_enabled=True)
+    assert not hasattr(runtime.ems_config, "emonio")
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await _start_session(client, home.id)
+            advisory = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/supervised-regulation")).json()
+            assert advisory["evaluation_source"] == "supervised_regulation_service"
+            assert "last_emonio_status" not in advisory
+            assert "independent_emonio" not in advisory["last_evaluation"]
+            assert advisory["last_evaluation"]["status"] == "blocked"
+            # Synthetic evidence is Self-use; exact mode blocker is exposed.
+            assert "passive_mode_required" in advisory["last_evaluation"]["blockers"]
+            refused = await client.post(
+                f"/api/v1/ems/devices/{home.id}/supervised-regulation/transfer",
+                json={})
+            assert refused.status == 409
+            assert (await refused.json())["error_category"] == "advisory_not_ready"
+            state = runtime.interactive_control.state(home.id)
+            assert state["session"].get("last_apply") is None
+            assert state["physical_transmission"] is False
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
 
 
 def test_regulation_engine_blocks_active_fault_and_bms_protection_and_clamps_bounds():
@@ -236,20 +191,16 @@ def test_regulation_engine_blocks_active_fault_and_bms_protection_and_clamps_bou
                                      "quality": "valid", "observed_at": base.isoformat()},
         "energy_management_mode": {"value": 3, "unit": "mode",
                                    "quality": "valid", "observed_at": base.isoformat()},
-        "emonio_total_active_power_w": {"value": -180.0, "unit": "W",
-                                        "quality": "valid", "observed_at": base.isoformat()},
     }
     frame = build_frame(
         device_id="inverter_home", device_name="ARI", source="test",
         channels=channels, reference_time=base.isoformat(),
         generated_at=base.isoformat(), validation_options={"max_age_s": 60})
-    frame.metadata["independent_emonio"] = {
-        "status": "available", "fresh": True, "source": "emonio_viewer_live_api"}
     frame.measurements["fault_indicators"] = Measurement(
         name="fault_indicators", value={"active": ["F1"], "unknown_active": []},
         unit="flags", quality="valid", source="test")
     engine = SupervisedRegulationEngine(SupervisedRegulationConfig(
-        enabled=True, require_independent_emonio=True, required_operating_mode=3))
+        enabled=True, required_operating_mode=3))
     active_fault = engine.evaluate(frame, limits={"max_charge_w": 1000,
                                                    "max_discharge_w": 1000},
                                    now_monotonic=10.0)
@@ -274,6 +225,7 @@ def test_regulation_engine_blocks_active_fault_and_bms_protection_and_clamps_bou
                                            "max_discharge_w": 1000},
                             now_monotonic=30.0)
     assert ready["status"] == "proposal_ready"
+    assert "independent_emonio" not in ready
     proposal = ready["proposal"]
     assert -200 <= proposal["blo_w"] <= 400
     assert 0 <= proposal["bup_w"] <= 400
@@ -384,105 +336,35 @@ def test_profile_transfer_into_existing_guarded_workflow_and_blockers(tmp_path):
     asyncio.run(run())
 
 
-def test_emonio_live_history_dedupe_stale_quality_and_api_window(tmp_path):
-    now = datetime.now(timezone.utc)
-    viewer = _ViewerServer(timestamp=now - timedelta(seconds=0.2))
-    history = EmonioLiveHistory(max_samples=10)
-    source = EmonioViewerApiSource(viewer_url=viewer.url,
-                                   device_id="emonio-test", max_age_s=10)
-    result = source.read(now=(now).isoformat())
-    assert result["metadata"]["status"] == "available"
-    assert history.record(result, recorded_at=now.isoformat()) is True
-    assert history.record(result, recorded_at=now.isoformat()) is False
-    assert history.sample_count == 1
-    # Stale sample updates status but never appends a point.
-    stale_result = source.read(now=(now + timedelta(seconds=60)).isoformat())
-    assert stale_result["metadata"]["status"] == "stale"
-    assert history.record(stale_result, recorded_at=now.isoformat()) is False
-    assert history.sample_count == 1
-    assert history.last_status["status"] == "stale"
-    query = history.query(start=(now - timedelta(seconds=5)).isoformat(),
-                          end=(now + timedelta(seconds=5)).isoformat(),
-                          channels=["emonio_total_active_power_w"])
-    assert query["sample_count"] == 1
-    assert list(query["series"]) == ["emonio_total_active_power_w"]
-    point = query["series"]["emonio_total_active_power_w"]["points"][0]
-    assert point["value"] == 102.5
-    assert point["provenance"]["mapped_phase"] == "TOTAL"
-
-    app, home, lab, production = _service(tmp_path)
-    runtime = app[RUNTIME]
-    runtime.ems_config = _services_config(tmp_path, viewer.url, regulation_enabled=False)
-    try:
-        async def run():
-            client = TestClient(TestServer(app))
-            await client.start_server()
-            try:
-                live = await (await client.get("/api/v1/emonio/live")).json()
-                assert live["status"] == "available"
-                start = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
-                end = (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat()
-                payload = await (await client.get("/api/v1/emonio/history", params={
-                    "start": start, "end": end,
-                    "channels": "emonio_total_active_power_w,emonio_l1_active_power_w"})).json()
-                assert payload["contract"] == "emonio_live_history_v1"
-                assert payload["enabled"] is True
-                assert payload["sample_count"] >= 1
-                assert set(payload["series"]) <= {
-                    "emonio_total_active_power_w", "emonio_l1_active_power_w"}
-                assert payload["metadata"]["phase_mapping"] == {"A": "L1", "B": "L2", "C": "L3"}
-                assert payload["metadata"]["independent_measurement_source"] is True
-                bad = await client.get("/api/v1/emonio/history", params={
-                    "start": "not-a-time", "end": end})
-                assert bad.status == 400
-                too_wide = await client.get("/api/v1/emonio/history", params={
-                    "start": (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat(),
-                    "end": end})
-                assert too_wide.status == 400
-                bad_channel = await client.get("/api/v1/emonio/history", params={
-                    "start": start, "end": end, "channels": "pcc_active_power_total_w"})
-                assert bad_channel.status == 400
-            finally:
-                await client.close()
-
-        asyncio.run(run())
-    finally:
-        viewer.close()
-
 
 def test_supervision_service_rate_limit_history_and_no_auto_execution(tmp_path):
-    viewer = _ViewerServer(timestamp=datetime.now(timezone.utc) - timedelta(seconds=0.2))
     app, home, lab, production = _service(tmp_path)
     runtime = app[RUNTIME]
-    runtime.ems_config = _services_config(tmp_path, viewer.url, regulation_enabled=True)
+    runtime.ems_config = _services_config(tmp_path, regulation_enabled=True)
     _set_mode_3(production, home.id)
     service = runtime.supervised_regulation
     clock = [100.0]
     service.clock = lambda: clock[0]
-    try:
-        first = service.evaluate_device(home, now=datetime.now(timezone.utc).isoformat())
-        assert first["status"] == "proposal_ready", first
-        assert first["proposal"]["rate_limited_this_evaluation"] is False
-        assert first["evaluation_sequence"] == 1
-        assert first["closed_loop"]["automatic_physical_execution"] is False
-        assert first["closed_loop"]["requires_operator_transfer"] is True
-        assert runtime.interactive_control.state(home.id)["session"] is None
-        clock[0] = 100.5  # within configured min interval
-        second = service.evaluate_device(home, now=datetime.now(timezone.utc).isoformat())
-        assert second["status"] == "proposal_ready"
-        assert second["proposal"]["rate_limited_this_evaluation"] is True
-        assert second["proposal"]["gdes_w"] == first["proposal"]["gdes_w"]
-        assert second["evaluation_sequence"] == 2
-        status = service.status_payload(home.id)
-        assert status["evaluation_count"] == 2
-        assert len(status["evaluation_history"]) == 2
-        assert status["automatic_physical_execution"] is False
-        assert status["transfer_count"] == 0
-        assert runtime.interactive_control.state(home.id)["session"] is None
-        assert runtime.interactive_control.state(home.id)["physical_transmission"] is False
-    finally:
-        viewer.close()
-
+    first = service.evaluate_device(home, now=datetime.now(timezone.utc).isoformat())
+    assert first["status"] == "proposal_ready", first
+    assert first["proposal"]["rate_limited_this_evaluation"] is False
+    assert first["evaluation_sequence"] == 1
+    assert first["closed_loop"]["automatic_physical_execution"] is False
+    assert first["closed_loop"]["requires_operator_transfer"] is True
+    assert runtime.interactive_control.state(home.id)["session"] is None
+    clock[0] = 100.5  # within configured min interval
+    second = service.evaluate_device(home, now=datetime.now(timezone.utc).isoformat())
+    assert second["status"] == "proposal_ready"
+    assert second["proposal"]["rate_limited_this_evaluation"] is True
+    assert second["proposal"]["gdes_w"] == first["proposal"]["gdes_w"]
+    assert second["evaluation_sequence"] == 2
+    status = service.status_payload(home.id)
+    assert status["evaluation_count"] == 2
+    assert len(status["evaluation_history"]) == 2
+    assert status["automatic_physical_execution"] is False
+    assert status["transfer_count"] == 0
+    assert runtime.interactive_control.state(home.id)["session"] is None
+    assert runtime.interactive_control.state(home.id)["physical_transmission"] is False
 
 def test_unresolved_candidate_writes_remain_blocked_across_inventory_profiles_and_control(
         tmp_path):
@@ -619,79 +501,75 @@ def test_unresolved_candidate_writes_remain_blocked_across_inventory_profiles_an
 
 def test_supervision_transfer_rejection_restoration_and_interrupted_session(
         tmp_path):
-    viewer = _ViewerServer(timestamp=datetime.now(timezone.utc) - timedelta(seconds=0.2))
     app, home, lab, production = _service(tmp_path)
     runtime = app[RUNTIME]
-    runtime.ems_config = _services_config(tmp_path, viewer.url, regulation_enabled=True)
+    runtime.ems_config = _services_config(tmp_path, regulation_enabled=True)
     _set_mode_3(production, home.id)
-    try:
-        async def run():
-            client = TestClient(TestServer(app))
-            await client.start_server()
-            try:
-                await _start_session(client, home.id, experiment="transfer-rejection")
-                transferred = await client.post(
-                    f"/api/v1/ems/devices/{home.id}/supervised-regulation/transfer",
-                    json={})
-                assert transferred.status == 200
-                payload = await transferred.json()
-                assert payload["transferred"] is True
-                assert payload["physical_transmission"] is False
-                session = runtime.interactive_control.state(home.id)["session"]
-                assert session["proposed_values"]["energy_storage_mode"] == 3
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await _start_session(client, home.id, experiment="transfer-rejection")
+            transferred = await client.post(
+                f"/api/v1/ems/devices/{home.id}/supervised-regulation/transfer",
+                json={})
+            assert transferred.status == 200
+            payload = await transferred.json()
+            assert payload["transferred"] is True
+            assert payload["physical_transmission"] is False
+            session = runtime.interactive_control.state(home.id)["session"]
+            assert session["proposed_values"]["energy_storage_mode"] == 3
 
-                # Guarded review is prepared; apply is rejected without explicit
-                # physical authorization and never claims a transmission.
-                review = await (await client.post(
-                    f"/api/v1/ems/devices/{home.id}/control/review",
-                    json={})).json()
-                assert review["request_status"] == "success", review
-                assert any(item.get("command_category") == "passive_scheduling"
-                           for item in review["review"]["commands"])
-                rejected = await (await client.post(
-                    f"/api/v1/ems/devices/{home.id}/control/apply",
-                    json={})).json()
-                assert rejected["request_status"] == "failure"
-                assert rejected["executed"] is False
-                assert rejected["physical_transmission"] is False
-                codes = {item["code"] for item in rejected.get("blockers") or []}
-                assert "operator_authorization_not_granted" in codes
-                session = runtime.interactive_control.state(home.id)["session"]
-                assert session.get("last_apply") is not None
-                assert session["last_apply"].get("physical_transmission") is False
+            # Guarded review is prepared; apply is rejected without explicit
+            # physical authorization and never claims a transmission.
+            review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert review["request_status"] == "success", review
+            assert any(item.get("command_category") == "passive_scheduling"
+                       for item in review["review"]["commands"])
+            rejected = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={})).json()
+            assert rejected["request_status"] == "failure"
+            assert rejected["executed"] is False
+            assert rejected["physical_transmission"] is False
+            codes = {item["code"] for item in rejected.get("blockers") or []}
+            assert "operator_authorization_not_granted" in codes
+            session = runtime.interactive_control.state(home.id)["session"]
+            assert session.get("last_apply") is not None
+            assert session["last_apply"].get("physical_transmission") is False
 
-                # Zero-transmission restoration closes safely without authorization
-                # revalidation or any physical write.
-                restored = await (await client.post(
-                    f"/api/v1/ems/devices/{home.id}/control/restore",
-                    json={})).json()
-                assert restored["request_status"] == "success", restored
-                assert restored["status"] == "ALREADY_ORIGINAL_NO_WRITE"
-                assert restored["executed"] is False
-                assert restored["physical_transmission"] is False
-                assert restored["zero_physical_transmissions"] is True
-                assert restored["blockers"] == []
+            # Zero-transmission restoration closes safely without authorization
+            # revalidation or any physical write.
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["status"] == "ALREADY_ORIGINAL_NO_WRITE"
+            assert restored["executed"] is False
+            assert restored["physical_transmission"] is False
+            assert restored["zero_physical_transmissions"] is True
+            assert restored["blockers"] == []
 
-                # Interrupted session: end with staged proposal only; no writes,
-                # and later transfer is refused because no session exists.
-                ended = await (await client.post(
-                    f"/api/v1/ems/devices/{home.id}/control/session/end",
-                    json={})).json()
-                assert ended["request_status"] == "success", ended
-                state = runtime.interactive_control.state(home.id)
-                assert state["session"] is None
-                assert state["physical_transmission"] is False
-                refused = await client.post(
-                    f"/api/v1/ems/devices/{home.id}/supervised-regulation/transfer",
-                    json={})
-                assert refused.status == 409
-                assert (await refused.json())["error_category"] == "session_or_control_error"
-                final_state = await (await client.get(
-                    f"/api/v1/ems/devices/{home.id}/control")).json()
-                assert final_state["session"] is None
-            finally:
-                await client.close()
+            # Interrupted session: end with staged proposal only; no writes,
+            # and later transfer is refused because no session exists.
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={})).json()
+            assert ended["request_status"] == "success", ended
+            state = runtime.interactive_control.state(home.id)
+            assert state["session"] is None
+            assert state["physical_transmission"] is False
+            refused = await client.post(
+                f"/api/v1/ems/devices/{home.id}/supervised-regulation/transfer",
+                json={})
+            assert refused.status == 409
+            assert (await refused.json())["error_category"] == "session_or_control_error"
+            final_state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert final_state["session"] is None
+        finally:
+            await client.close()
 
-        asyncio.run(run())
-    finally:
-        viewer.close()
+    asyncio.run(run())

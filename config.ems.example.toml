@@ -87,34 +87,12 @@ strategies = [
   "phase_aware_research",
 ]
 
-# Optional live independent Emonio measurement feed, disabled by default.
-# It reads the newest measurements.csv written by the existing Emonio Viewer
-# recording; it does not open a Modbus/TCP connection, start a competing
-# acquisition process or modify the Emonio Viewer. When enabled, point
-# recordings_dir or file_path at the existing private Viewer recordings.
-[ems.emonio]
-enabled = false
-# Preferred live source: read-only HTTP GET from the already-running local
-# Emonio Viewer (Viewer remains sole Emonio Modbus/TCP owner). Requires an
-# explicit Viewer device_id in private configuration; no automatic selection
-# across devices and no Viewer recording-control writes are performed.
-# viewer_url = "http://127.0.0.1:8787"
-# device_id = "your-configured-emonio-viewer-device-id"
-# request_timeout_s = 2.5
-# Alternative offline/recording file source (existing Viewer recordings):
-# recordings_dir = "/path/to/existing/ari-emonio-viewer/recordings"
-# file_path = "/path/to/recording/session/measurements.csv"
-max_age_s = 30.0
-measurement_location = "operator_topology_upstream_of_transformer_branch_and_CHINT"
-phase_mapping = { A = "L1", B = "L2", C = "L3" }
-sign_conventions = { pcc_active = "signed_preserved_no_inversion", reactive = "signed_preserved_capacitive_negative_per_meter", source = "Emonio P3 meter float registers written by existing Viewer" }
-synchronization_uncertainty_s = 0.75
-
 # Optional supervised regulation proposals, disabled by default. This engine
-# only produces bounded advisory aggregate Passive Gdes/Blo/Bup proposals and
-# blocker evidence in the EMS research database; it has no transport or write
-# path. Physical execution remains exclusively through the existing explicit
-# authorization -> review -> apply/readback/restore control workflow.
+# only produces bounded advisory aggregate Passive Gdes/Blo/Bup proposals from
+# independent SOFAR measurements and blocker evidence in the EMS research
+# database; it has no external measurement, transport or write path. Physical
+# execution remains exclusively through the existing explicit authorization ->
+# review -> apply/readback/restore control workflow.
 [ems.regulation]
 enabled = false
 mode = "proposal_only"          # proposal_only or simulation_only; no direct write mode
@@ -124,6 +102,4 @@ max_step_w = 100
 min_update_interval_s = 10.0
 # Background/evaluation cadence for advisory inspections (0.5..60 s).
 evaluation_interval_s = 2.0
-require_independent_emonio = true
-# independent_emonio_max_abs_difference_w = 200
 required_operating_mode = 3     # Passive Mode prerequisite for Gdes/Blo/Bup

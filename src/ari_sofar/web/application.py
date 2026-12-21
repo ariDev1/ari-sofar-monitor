@@ -33,12 +33,9 @@ from ari_sofar.acquisition_control import (AcquisitionControl,
                                            AcquisitionStateStore, GatedTransport)
 from ari_sofar.retention import RetentionManager
 from ari_sofar.storage import Store, SCHEMA_VERSION
-from ari_sofar.emonio_live import EmonioLiveHistory
 from ari_sofar.ems.config import (default_disabled_config,
                                   validate_ems_database_separation,
                                   validate_ems_devices)
-from ari_sofar.ems.emonio import build_emonio_source
-from ari_sofar.ems.models import iso_now
 from ari_sofar.ems.recording import ResearchRecordingManager
 from ari_sofar.ems.adapter import ProductionMeasurementAdapter
 from ari_sofar.ems.supervisor import SupervisedRegulationService
@@ -153,8 +150,6 @@ class MonitorRuntime:
         self.ems_tasks = set()
         self.ems_busy_devices = set()
         self.ems_prune_task = None
-        self.emonio_live_history = EmonioLiveHistory()
-        self.emonio_sample_task = None
         self.regulation_task = None
         if ems_config is not None:
             validate_ems_database_separation(self.ems_config, settings.database)
@@ -870,9 +865,6 @@ class MonitorRuntime:
             if self.ems_recording.retention_should_run():
                 self.ems_prune_task = self.loop.create_task(
                     self._ems_prune_loop())
-            if getattr(self.ems_config.emonio, "enabled", False):
-                self.emonio_sample_task = self.loop.create_task(
-                    self._emonio_live_loop())
             if getattr(self.ems_config.regulation, "enabled", False):
                 self.regulation_task = self.loop.create_task(
                     self._regulation_loop())
@@ -894,24 +886,6 @@ class MonitorRuntime:
                 await asyncio.sleep(max(0.1, seconds))
         except asyncio.TimeoutError:
             pass
-
-    async def _emonio_live_loop(self):
-        while not self.stop.is_set():
-            try:
-                source = build_emonio_source(self.ems_config.emonio)
-                if source is not None:
-                    result = await asyncio.to_thread(
-                        source.read, now=iso_now())
-                    self.emonio_live_history.record(
-                        result, recorded_at=iso_now())
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                _LOGGER.debug("event=emonio_live_sample_failure error_class=%s",
-                              type(exc).__name__)
-            if self.stop.is_set():
-                break
-            await self._wait_stop_interval(2.0)
 
     async def _regulation_loop(self):
         while not self.stop.is_set():
@@ -979,12 +953,10 @@ class MonitorRuntime:
         if self.ems_prune_task is not None:
             await asyncio.gather(self.ems_prune_task, return_exceptions=True)
             self.ems_prune_task = None
-        for attr in ("emonio_sample_task", "regulation_task"):
-            task = getattr(self, attr, None)
-            if task is not None:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                setattr(self, attr, None)
+        if self.regulation_task is not None:
+            self.regulation_task.cancel()
+            await asyncio.gather(self.regulation_task, return_exceptions=True)
+            self.regulation_task = None
         self.retention.close()
         if self.workers:
             await asyncio.gather(*self.workers.values(), return_exceptions=True)

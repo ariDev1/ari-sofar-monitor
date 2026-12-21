@@ -1,20 +1,20 @@
 """Supervised EMS regulation proposals (disabled by default, no write path).
 
 This module evaluates bounded aggregate Passive Gdes/Blo/Bup proposals using
-existing normalized measurements and optional live Emonio independent
-measurements.  It has no transport, gateway client, authorization writer or
-physical write method: physical execution remains exclusively through the
-existing explicit authorization -> review -> apply/readback/restore control
-architecture.  A proposed target is therefore advisory evidence with
-``physical_transmission=false`` and ``requires_existing_control_authorization``
-always true.
+existing normalized SOFAR measurements derived from the independent production
+evidence database. It has no transport, gateway client, external measurement
+connection, authorization writer or physical write method: physical execution
+remains exclusively through the existing explicit authorization -> review ->
+apply/readback/restore control architecture. A proposed target is therefore
+advisory evidence with ``physical_transmission=false`` and
+``requires_existing_control_authorization`` always true.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from .models import MeasurementFrame, finite_number, iso_now
+from .models import MeasurementFrame, iso_now
 
 REGULATION_CONTRACT = "ems_supervised_regulation_v1"
 REGULATION_BLOCKERS = frozenset({
@@ -22,10 +22,6 @@ REGULATION_BLOCKERS = frozenset({
     "frame_unusable",
     "required_operating_mode_unverified",
     "passive_mode_required",
-    "independent_emonio_required_unavailable",
-    "independent_emonio_stale",
-    "independent_emonio_invalid",
-    "independent_emonio_discrepancy_exceeded",
     "pcc_measurement_unavailable",
     "battery_bounds_unavailable",
     "active_fault_or_warning",
@@ -50,8 +46,6 @@ class SupervisedRegulationConfig:
     deadband_w: int = 10
     max_step_w: int = 100
     min_update_interval_s: float = 10.0
-    require_independent_emonio: bool = True
-    independent_emonio_max_abs_difference_w: float | None = None
     required_operating_mode: int = 3
     evaluation_interval_s: float = 2.0
     note: str = (
@@ -66,9 +60,6 @@ class SupervisedRegulationConfig:
             "deadband_w": self.deadband_w,
             "max_step_w": self.max_step_w,
             "min_update_interval_s": self.min_update_interval_s,
-            "require_independent_emonio": self.require_independent_emonio,
-            "independent_emonio_max_abs_difference_w": (
-                self.independent_emonio_max_abs_difference_w),
             "required_operating_mode": self.required_operating_mode,
             "evaluation_interval_s": self.evaluation_interval_s,
             "automatic_physical_execution": False,
@@ -138,37 +129,6 @@ class SupervisedRegulationEngine:
         validation = frame.validation
         if validation is None or validation.status in ("invalid", "unavailable"):
             blockers.append("frame_unusable")
-        # Independent Emonio supervision is preserved as a separate source.
-        emonio_meta = (frame.metadata or {}).get("independent_emonio")
-        emonio_available = False
-        emonio_fresh = False
-        emonio_total = frame.usable_value("emonio_total_active_power_w")
-        if self.config.require_independent_emonio:
-            if not isinstance(emonio_meta, Mapping):
-                blockers.append("independent_emonio_required_unavailable")
-            else:
-                status = emonio_meta.get("status")
-                if status in (None, "missing_source", "empty_source",
-                              "read_error", "parse_error", "not_read_yet",
-                              "viewer_unavailable", "device_not_found",
-                              "no_sample", "offline", "viewer_error"):
-                    blockers.append("independent_emonio_required_unavailable")
-                elif status == "stale":
-                    blockers.append("independent_emonio_stale")
-                elif status != "available":
-                    blockers.append("independent_emonio_invalid")
-                else:
-                    emonio_available = True
-                    emonio_fresh = bool(emonio_meta.get("fresh"))
-                    if emonio_meta.get("fresh") is False:
-                        emonio_fresh = False
-                        blockers.append("independent_emonio_stale")
-                    else:
-                        emonio_fresh = True
-        elif isinstance(emonio_meta, Mapping):
-            emonio_available = emonio_meta.get("status") == "available"
-            emonio_fresh = bool(emonio_meta.get("fresh"))
-
         operating_mode = frame.usable_value("energy_management_mode")
         if operating_mode is None:
             blockers.append("required_operating_mode_unverified")
@@ -199,13 +159,6 @@ class SupervisedRegulationEngine:
                 bms_raw.value.get("protection_bits")):
             blockers.append("bms_protection_active")
 
-        difference = None
-        if (pcc is not None and emonio_total is not None and
-                finite_number(pcc) and finite_number(emonio_total)):
-            difference = float(emonio_total) - float(pcc)
-            limit = self.config.independent_emonio_max_abs_difference_w
-            if limit is not None and abs(difference) > float(limit):
-                blockers.append("independent_emonio_discrepancy_exceeded")
         if self.config.mode not in ("proposal_only", "simulation_only"):
             blockers.append("unsupported_regulation_mode")
         if self.config.enabled:
@@ -216,13 +169,7 @@ class SupervisedRegulationEngine:
         if blockers:
             return self._blocked(
                 blockers, frame,
-                current_pcc_w=pcc,
-                independent_emonio={
-                    "available": emonio_available,
-                    "fresh": emonio_fresh,
-                    "total_active_power_w": emonio_total,
-                    "difference_emonio_minus_sofar_pcc_w": difference,
-                })
+                current_pcc_w=pcc)
 
         # Error sign: normalized PCC positive=import; Gdes target positive=import.
         current = int(round(float(pcc)))
@@ -296,14 +243,6 @@ class SupervisedRegulationEngine:
             "blockers": [],
             "proposal": proposal,
             "control_proposal_body": control_proposal_body,
-            "independent_emonio": {
-                "available": emonio_available,
-                "fresh": emonio_fresh,
-                "total_active_power_w": emonio_total,
-                "difference_emonio_minus_sofar_pcc_w": difference,
-                "role": ("independent supervision/observation only; Emonio "
-                         "upstream boundary is not merged into SOFAR PCC"),
-            },
             "physical_transmission": False,
             "physical_write_capability": False,
             "requires_existing_control_authorization": True,

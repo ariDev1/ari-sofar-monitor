@@ -121,19 +121,15 @@ their raw product, 0.9 factor provenance and verification flags and are never
 reported as manufacturer-confirmed permissions.
 
 
-## Capability completion and live Emonio/EMS inspection endpoints (2026-12-21)
+## Capability completion, independent EMS inspection and profiles (2026-12-21, corrected)
 
-* `GET /api/v1/emonio/live` — read-only independent Emonio live feed
-  (`emonio_live_viewer_feed_v1`): Viewer API GET-only or recording CSV source;
-  returns status/freshness, metadata, normalized channels, phase alignment and
-  provenance; never merges into SOFAR and creates no transport. Fresh available
-  samples are also recorded in the bounded runtime live history.
-* `GET /api/v1/emonio/history` — bounded in-memory fresh independent Emonio
-  history (`emonio_live_history_v1`): `start`/`end` (timezone-qualified, max
-  2 h window), optional comma-separated normalized `emonio_*` channels (max
-  60), status/freshness/metadata, per-channel series and provenance. Fresh
-  samples only are appended; stale/offline/unavailable updates status without
-  repeating/fabricating points.
+Live Emonio Viewer/device integration was removed: `/api/v1/emonio/live` and
+`/api/v1/emonio/history` are not registered (404), no `[ems.emonio]`
+configuration/localhost dependency exists, and no background Emonio acquisition
+or history task is created. SOFAR Monitor operates without an Emonio Viewer
+running or configured. The pre-existing generic CHINT meter API and offline
+`EmonioRecordedAdapter` boundary remain unchanged.
+
 * `GET /api/v1/control/inventory/{device_id}` and
   `GET /api/v1/ems/devices/{device_id}/control-inventory` — exhaustive
   read-only control function inventory with exact blockers/question resolutions.
@@ -146,10 +142,10 @@ reported as manufacturer-confirmed permissions.
   an existing guarded control session `propose` step. Blocked/identity-mismatched
   or unchanged profiles return 409; never reviews/applies/transmits.
 * `GET /api/v1/ems/devices/{device_id}/supervised-regulation` — read-only
-  runtime-persistent supervised advisory inspection/config/blockers/proposal
+  runtime-persistent independent EMS advisory inspection/config/blockers/proposal
   body/evaluation and transfer history/closed-loop metadata. Evaluation and
-  inspection perform no storage/write/transmission; automatic physical
-  execution is always false.
+  inspection perform no storage/write/transmission and require no external
+  Emonio source; automatic physical execution is always false.
 * `POST /api/v1/ems/devices/{device_id}/supervised-regulation/transfer` —
   empty JSON object only; copies an eligible ready advisory proposal into an
   existing guarded control session `propose` step. Refused without an active

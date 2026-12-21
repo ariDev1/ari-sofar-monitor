@@ -248,7 +248,7 @@ function renderInventory() {
     const tr = el("tr", {dataset: {entryId: entry.id, maturity: kind}});
     const fn = el("td");
     fn.append(el("strong", {}, entry.label || entry.id), el("br"),
-      el("span", {className: "emonio-meta"}, `${entry.id} · ${entry.category} · ${(entry.registers || []).join(" ") || "no register"}`));
+      el("span", {className: "control-extension-meta"}, `${entry.id} · ${entry.category} · ${(entry.registers || []).join(" ") || "no register"}`));
     const classify = el("td");
     const badges = el("div", {className: "control-extension-badges"});
     badges.append(
@@ -261,10 +261,10 @@ function renderInventory() {
     commissioning.append(el("div", {}, `Commissioned: ${(entry.commissioned_devices || []).join(", ") || "none"} · modes ${(entry.commissioned_modes || []).join("/") || "none"}`));
     const capability = entry.device_capability;
     if (capability) {
-      commissioning.append(el("div", {className: "emonio-meta"}, `Device command: ${capability.status || (capability.available ? "available" : "unavailable")} · gateway ${capability.gateway_capability_available ?? "—"} · physical verified ${capability.physical_command_verified ?? "—"}`));
-      if ((capability.reasons || []).length) commissioning.append(el("div", {className: "emonio-meta"}, (capability.reasons || []).join("; ")));
+      commissioning.append(el("div", {className: "control-extension-meta"}, `Device command: ${capability.status || (capability.available ? "available" : "unavailable")} · gateway ${capability.gateway_capability_available ?? "—"} · physical verified ${capability.physical_command_verified ?? "—"}`));
+      if ((capability.reasons || []).length) commissioning.append(el("div", {className: "control-extension-meta"}, (capability.reasons || []).join("; ")));
     } else {
-      commissioning.append(el("div", {className: "emonio-meta"}, "No device-bound command scope"));
+      commissioning.append(el("div", {className: "control-extension-meta"}, "No device-bound command scope"));
     }
     const blockers = el("td", {className: "control-maturity-blockers"});
     if (entry.exact_outstanding_blocker) blockers.append(el("div", {}, entry.exact_outstanding_blocker));
@@ -273,9 +273,9 @@ function renderInventory() {
     if ((entry.blockers || []).length) blockers.append(list);
     const firmware = el("td");
     firmware.append(el("div", {}, `Physical execution: ${entry.physical_execution}`));
-    for (const note of entry.firmware_notes || []) firmware.append(el("div", {className: "emonio-meta"}, `${note.id}: ${note.note}`));
-    if (entry.notes) firmware.append(el("div", {className: "emonio-meta"}, entry.notes));
-    if (entry.manufacturer_support) firmware.append(el("div", {className: "emonio-meta"}, `Manufacturer: ${entry.manufacturer_support}`));
+    for (const note of entry.firmware_notes || []) firmware.append(el("div", {className: "control-extension-meta"}, `${note.id}: ${note.note}`));
+    if (entry.notes) firmware.append(el("div", {className: "control-extension-meta"}, entry.notes));
+    if (entry.manufacturer_support) firmware.append(el("div", {className: "control-extension-meta"}, `Manufacturer: ${entry.manufacturer_support}`));
     tr.append(fn, classify, commissioning, blockers, firmware);
     rows.push(tr);
   }
@@ -479,7 +479,7 @@ async function compareSelectedProfiles() {
     if ((comparison.equal_fields || []).length) {
       const details = el("details");
       details.append(el("summary", {}, `Equal fields (${comparison.equal_fields.length})`),
-        el("div", {className: "emonio-meta"}, comparison.equal_fields.join(", ")));
+        el("div", {className: "control-extension-meta"}, comparison.equal_fields.join(", ")));
       wrap.append(details);
     }
     e.compareResult.replaceChildren(wrap);
@@ -691,22 +691,6 @@ function renderAdvisory() {
         jsonPre(last.control_proposal_body));
       wrap.append(bodyDetails);
     }
-  }
-  const emonio = last.independent_emonio || payload.last_emonio_status;
-  if (emonio) {
-    const emonioDetails = el("details");
-    emonioDetails.append(el("summary", {}, "Independent Emonio supervision state"));
-    const emonioStatus = payload.last_emonio_status?.status || emonio.status || "—";
-    const emonioGrid = el("div", {className: "control-extension-grid"});
-    emonioGrid.append(
-      kv("Emonio status", emonioStatus),
-      kv("Emonio fresh", String(payload.last_emonio_status?.fresh ?? emonio.fresh ?? "—")),
-      kv("Emonio total P (W)", emonio.total_active_power_w ?? last.independent_emonio?.total_active_power_w ?? "—"),
-      kv("Emonio record age (s)", payload.last_emonio_status?.age_s ?? "—"),
-      kv("Difference Emonio − SOFAR PCC (W)", emonio.difference_emonio_minus_sofar_pcc_w ?? "—"),
-    );
-    emonioDetails.append(emonioGrid);
-    wrap.append(emonioDetails);
   }
   if (payload.latest_stored_frame?.supervised_regulation) {
     const stored = payload.latest_stored_frame;

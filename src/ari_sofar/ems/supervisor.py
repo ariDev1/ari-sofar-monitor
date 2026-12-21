@@ -1,10 +1,10 @@
 """In-memory supervised regulation service for advisory closed-loop preparation.
 
 The service periodically (or on demand) evaluates the read-only production
-measurement frame plus the configured independent Emonio source and keeps
-bounded evaluation/transfer history.  It has no transport, gateway client or
-authorization writer; it never calls review/apply/restore and never transmits a
-physical command.  Only an operator-initiated transfer endpoint may copy an
+measurement frame derived from the independent SOFAR evidence database and keeps
+bounded evaluation/transfer history. It has no external measurement connection,
+transport, gateway client or authorization writer; it never calls
+review/apply/restore and never transmits a physical command.  Only an operator-initiated transfer endpoint may copy an
 eligible proposal into the existing guarded control session's proposed values,
 where the normal explicit review/apply/readback/restoration workflow remains
 mandatory.
@@ -17,7 +17,6 @@ import time
 from typing import Any, Mapping
 
 from .adapter import ProductionMeasurementAdapter
-from .emonio import build_emonio_source
 from .models import iso_now
 from .regulation import (
     REGULATION_BLOCKERS, REGULATION_CONTRACT, SupervisedRegulationConfig,
@@ -59,69 +58,22 @@ class SupervisedRegulationService:
         self._sequences: dict[str, int] = {}
         self._results: dict[str, dict[str, Any]] = {}
         self._transfers: dict[str, list[dict[str, Any]]] = {}
-        self.last_emonio_metadata: dict[str, Any] | None = None
 
     def _config(self):
         return getattr(self.runtime, "ems_config", None)
 
-    def _read_emonio(self, emonio_config, now: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        if emonio_config is None or not getattr(emonio_config, "enabled", False):
-            return {}, None
-        try:
-            source = build_emonio_source(emonio_config)
-            result = source.read(now=now)
-        except Exception as exc:  # noqa: BLE001 - explicit blocker evidence
-            metadata = {
-                "source": "emonio_viewer_live_api",
-                "status": "viewer_error",
-                "fresh": False,
-                "error": f"{type(exc).__name__}: {exc}",
-                "independent_measurement_source": True,
-                "not_sofare_measurement": True,
-            }
-            with self._lock:
-                self.last_emonio_metadata = dict(metadata)
-            return {}, metadata
-        metadata = dict(result.get("metadata") or result.get("status") or {})
-        with self._lock:
-            self.last_emonio_metadata = dict(metadata)
-        history = getattr(self.runtime, "emonio_live_history", None)
-        if history is not None:
-            try:
-                history.record(result, recorded_at=now)
-            except Exception:
-                pass
-        channels = result.get("channels") if isinstance(result.get("channels"), Mapping) else {}
-        return dict(channels or {}), metadata
-
-    def _build_frame(self, device, *, now: str, emonio_channels: Mapping[str, Any],
-                     emonio_metadata: Mapping[str, Any] | None):
+    def _build_frame(self, device, *, now: str):
         config = self._config()
         options = config.validation.validation_options() if config is not None else {}
         adapter = ProductionMeasurementAdapter(self.runtime.queries)
-        frame = adapter.frame_for_device(
-            device, now=now, extras=emonio_channels or None,
-            validation_options=options)
-        if emonio_metadata is not None:
-            frame.metadata["independent_emonio"] = dict(emonio_metadata)
-            frame.capabilities["independent_emonio"] = {
-                "available": emonio_metadata.get("status") == "available",
-                "fresh": bool(emonio_metadata.get("fresh")),
-                "status": emonio_metadata.get("status"),
-                "source": emonio_metadata.get("source"),
-                "source_type": emonio_metadata.get("source_type"),
-                "not_sofare_measurement": True,
-                "record_timestamp": emonio_metadata.get("record_timestamp"),
-                "age_s": emonio_metadata.get("age_s"),
-            }
-        return frame
+        return adapter.frame_for_device(
+            device, now=now, validation_options=options)
 
     def evaluate_device(self, device, *, now: str | None = None,
                         timestamp: str | None = None,
                         now_monotonic: float | None = None) -> dict[str, Any]:
         config = self._config()
         reg_config = getattr(config, "regulation", None) if config is not None else None
-        emonio_config = getattr(config, "emonio", None) if config is not None else None
         if reg_config is None or not reg_config.enabled:
             result = _disabled_result(reg_config)
             result["closed_loop"] = self._closed_loop_payload(
@@ -130,12 +82,8 @@ class SupervisedRegulationService:
                 self._results[device.id] = result
             return result
         reference = now or iso_now()
-        emonio_channels, emonio_metadata = self._read_emonio(
-            emonio_config, reference)
         try:
-            frame = self._build_frame(
-                device, now=reference, emonio_channels=emonio_channels,
-                emonio_metadata=emonio_metadata)
+            frame = self._build_frame(device, now=reference)
         except Exception as exc:  # noqa: BLE001 - inspection reports blocker
             result = {
                 "contract": REGULATION_CONTRACT,
@@ -154,14 +102,6 @@ class SupervisedRegulationService:
                 "generated_at": timestamp or reference,
                 "frame_cycle_id": None,
                 "evaluation_error": f"{type(exc).__name__}: {exc}",
-                "independent_emonio": {
-                    "available": bool(emonio_metadata and
-                                      emonio_metadata.get("status") == "available"),
-                    "fresh": bool(emonio_metadata and
-                                  emonio_metadata.get("fresh")),
-                    "total_active_power_w": None,
-                    "difference_emonio_minus_sofar_pcc_w": None,
-                },
             }
             with self._lock:
                 sequence = self._sequences.get(device.id, 0) + 1
@@ -218,7 +158,6 @@ class SupervisedRegulationService:
             "evaluation_interval_s": getattr(reg_config, "evaluation_interval_s", 2.0),
             "abort_or_block_conditions": sorted(
                 set(REGULATION_BLOCKERS) | {"unsupported_regulation_mode"}),
-            "fault_or_watchdog_preflight_required": True,
         }
 
     def _append_history(self, device_id: str, result: Mapping[str, Any]) -> None:
@@ -232,9 +171,6 @@ class SupervisedRegulationService:
             "frame_cycle_id": result.get("frame_cycle_id"),
             "current_pcc_w": result.get("current_pcc_w"),
             "proposal": dict(proposal) if proposal is not None else None,
-            "independent_emonio": (dict(result.get("independent_emonio") or {})
-                                   if isinstance(result.get("independent_emonio"), Mapping)
-                                   else None),
             "physical_transmission": False,
         })
 
@@ -274,8 +210,6 @@ class SupervisedRegulationService:
             transfers = list(self._transfers.get(device_id) or ())
             last = self._results.get(device_id)
             last = dict(last) if last is not None else None
-            last_emonio = (dict(self.last_emonio_metadata)
-                           if isinstance(self.last_emonio_metadata, Mapping) else None)
             sequence = self._sequences.get(device_id, 0)
         return {
             "contract": SUPERVISION_SERVICE_CONTRACT,
@@ -291,7 +225,6 @@ class SupervisedRegulationService:
             "evaluation_history": history[-20:],
             "transfer_count": len(transfers),
             "last_transfer": transfers[-1] if transfers else None,
-            "last_emonio_status": last_emonio,
             "physical_transmission": False,
             "physical_write_capability": False,
         }

@@ -1,4 +1,4 @@
-# Control capability completion, firmware semantics, live Emonio and profiles
+# Control capability completion, firmware semantics, profiles and independent advisory
 
 Status: 2026-12-21, software/offline development on the branch based on deployed
 revision `f205c2dd015f22550459bfde964f108f1e48c5cf`. No physical inverter
@@ -102,23 +102,18 @@ values, signs or write authority.
 | Extended Passive `0x1187/10` | Ten-word codec/gateway rule validation/restoration implementation retained behind a separate scope; withheld/blocked by unresolved sign/scope and grouping-order questions and undeployed/not-offered gateway rule. |
 | Unbalanced Support `0x1038` | Implementation retained with explicit `0x04` rejection/refusal cause recorded; remains blocked with no automatic retry until new evidence and separate authorization. |
 
-## 4. Live Emonio measurement integration (disabled by default)
+## 4. Independent measurement boundary (offline only; no live Emonio integration)
 
-`src/ari_sofar/ems/emonio.py` adds a read-only file feed over the newest
-`measurements.csv` produced by the **existing Emonio Viewer recording**. It does
-not open a socket, start a Modbus/TCP master, create a competing acquisition
-process or write to the Viewer recording; Emonio Viewer remains the sole owner
-of the meter connection.
+SOFAR Monitor has no live Emonio Viewer/device dependency, localhost HTTP
+client, Emonio configuration table or background Emonio acquisition task. The
+live Emonio Viewer API/CSV source, runtime history buffer, API endpoints,
+dashboard panel/drawer and chart channels were removed in the correction.
 
-Configuration `[ems.emonio]` is disabled by default (`enabled = false`). When
-explicitly enabled with `recordings_dir` or `file_path`, each EMS frame receives
-independent normalized channels (`emonio_l1/l2/l3/total_*`, frequency, energy)
-with preserved record timestamp, quality, phase mapping, sign convention and
-synchronization uncertainty. Emonio values remain separate from SOFAR values
-and are never merged into SOFAR PCC measurements. Missing, stale, invalid or
-empty recordings remain explicit missing/stale/invalid evidence. In the current
-operator topology Emonio is upstream of both the transformer-fed DC branch and
-CHINT, so its boundary metadata is preserved and not assumed equal to SOFAR PCC.
+The pre-existing offline `EmonioRecordedAdapter` in `src/ari_sofar/ems/adapter.py`
+remains a prepared recorded-data boundary accepting supplied normalized
+measurements and metadata without any socket, Viewer API, configuration table or
+background process. Existing generic CHINT passive-meter interfaces and offline
+research capabilities remain unchanged.
 
 ## 5. Supervised regulation proposals (disabled by default)
 
@@ -127,11 +122,11 @@ CHINT, so its boundary metadata is preserved and not assumed equal to SOFAR PCC.
 `simulation_only` only). It evaluates bounded advisory aggregate Passive
 Gdes/Blo/Bup proposals with:
 
-* disabled-by-default config; explicit failure when no independent Emonio source
-  is available/stale/invalid when required;
-* Passive-mode prerequisite (`required_operating_mode = 3`) and frame validation
-  blockers;
-* optional independent Emonio discrepancy bound (never silently merged);
+* disabled-by-default config using only independent SOFAR production evidence;
+  no external Emonio/Viewer source or prerequisite is required or contacted;
+* Passive-mode prerequisite (`required_operating_mode = 3`), frame validation,
+  active fault/warning and BMS protection blockers;
+* configured battery bounds clamped to the reviewed existing control bounds;
 * deadband and per-update max-step/rate limiting using configured research
   limits, Blo/Bup within limits, aggregate-only (never per-phase);
 * mandatory existing control authorization path marker and
@@ -176,10 +171,12 @@ Added focused tests:
 * `tests/test_control_profiles.py`: profile build/save/load/integrity/list,
   compare, reproduction plan encoding and blockers, API routes, and virtual
   Modbus serial bench apply/readback/exact restore using plan words.
-* `tests/test_ems_live_emonio_regulation.py`: disabled-by-default config,
-  live file feed available/stale/invalid/missing behavior and read-only source,
-  regulation blockers/deadband/step/rate/deadband behavior, ShadowRunner
-  integration and persisted frame metadata.
+* `tests/test_ems_supervised_regulation.py`: disabled-by-default config,
+  independent regulation blockers/deadband/step/rate behavior, ShadowRunner
+  integration and persisted frame metadata without any Emonio source.
+* `tests/test_emonio_independence.py`: absence of live Emonio modules,
+  endpoints, configuration, runtime history/tasks and UI/chart integration,
+  while preserving the generic CHINT meter API and offline recorded adapter.
 
 Existing control/EMS/command/browser contracts were preserved; the full
 regression suite is run before publication/deployment as requested.
@@ -195,57 +192,28 @@ regression suite is run before publication/deployment as requested.
 * `0x1038` Unbalanced Support exception `0x04` cause is unresolved; no retry is
   authorized. `0x1069/0x106A/0x106B` remain read-only/blocked;
   `0x110A/0x110B`, watchdog, TOU/timed/Peak Shaving and SVG remain blocked.
-* Emonio integration intentionally depends on the existing Viewer recording
-  file being written; it performs no direct Emonio Modbus polling. The Emonio
-  measurement boundary (upstream of transformer branch and CHINT) is preserved,
-  not equated to SOFAR PCC.
+* Live Emonio integration is intentionally absent. SOFAR operates without any
+  Emonio device, Viewer service or configuration; the pre-existing offline
+  `EmonioRecordedAdapter` remains only as a recorded-data architecture boundary.
 * V112/V120 static firmware findings are code/interpretation evidence; causal
   effects on observed energy-balance residuals and control loops remain
   unproven and require future authorized measurement/external experiments.
 
 
-## 9. Viewer integration, live Emonio Viewer API and exact blockers (2026-12-21 integration)
+## 9. Viewer integration, capability audit and exact blockers (2026-12-21 integration)
 
 The worktree capability work was integrated into `research/external-energy-
 management` and extended so the functionality is directly usable in the
 existing Viewer without adding physical command authority.
 
-### 9.1 Live independent Emonio measurements
+### 9.1 Standalone SOFAR dashboard (no live Emonio panel)
 
-* **Preferred live source:** `[ems.emonio] viewer_url` + explicit `device_id`
-  points at the already-running local ARI Emonio Viewer
-  (`http://127.0.0.1:8787`, loopback only, no URL credentials/path/query).
-  `EmonioViewerApiSource` (`src/ari_sofar/emonio_live.py`) performs bounded
-  HTTP GETs only to `/api/v1/devices`, `/api/v1/devices/{device_id}` and
-  `/api/v1/diagnostics/{device_id}`. It never opens a Modbus/TCP connection,
-  starts a poller, starts/stops Viewer recording, or sends any command.
-* **Fallback source:** the existing read-only `measurements.csv` file tail
-  remains supported for offline or recorded Viewer data. The source is disabled
-  by default in `config.ems.example.toml`.
-* **Freshness and validity:** metadata preserves Viewer state/acquisition state,
-  sample quality (`VALID`/`DEGRADED`/invalid), cycle ID, start/finish UTC,
-  Viewer-reported sample age, computed age vs max age, warnings, register map
-  identity and error reason. Stale/offline/invalid/unavailable states are
-  explicit and never labeled fresh; invalid quality yields no usable channels.
-* **Phase alignment and provenance:** every phase channel records Viewer block
-  `phase_a/b/c/total` → mapped phase `L1/L2/L3/TOTAL` (configurable mapping,
-  default A→L1, B→L2, C→L3), source field, cycle timestamps, quality and sign
-  convention. Viewer-derived phase sums/deltas are preserved separately and
-  never substituted for the meter-reported TOTAL. The present topology
-  (Emonio upstream of the transformer branch and CHINT) is preserved in
-  boundary metadata; values are never merged into SOFAR PCC.
-* **API:** `GET /api/v1/emonio/live` returns the read-only contract
-  `emonio_live_viewer_feed_v1` with status, metadata, channels, phase alignment
-  and provenance. It works independently of the EMS shadow runner/recording
-  state.
-* **Viewer UI:** a compact collapsible `Independent Emonio P3` strip below the AC
-  workspace shows SOFAR PCC active power and independent Emonio
-  P/Q/U/I/PF side by side per phase and TOTAL, with a live freshness badge,
-  phase alignment and source note. `Details / provenance` opens a drawer with
-  full channel table, freshness/age, cycle/quality, Viewer/transport/firmware,
-  register map, phase alignment, sign conventions, synchronization uncertainty,
-  Viewer-derived arithmetic, channel provenance and boundary notes. It polls
-  the local service endpoint every 2 s when the page is visible.
+The recent live Emonio Viewer/device integration was removed completely: the
+`Independent Emonio P3` strip and provenance drawer are gone, the dashboard
+restores the compact SOFAR AC → DC → internal layout, and the SOFAR browser
+makes no `/api/v1/emonio/*` or Viewer localhost requests. SOFAR Monitor assumes
+no Emonio device or external Viewer. The pre-existing offline `EmonioRecordedAdapter`
+architecture boundary and generic CHINT passive-meter interfaces remain.
 
 ### 9.2 Control capability maturity audit in the Viewer
 
@@ -288,12 +256,12 @@ blocked; Labor remains read-only.
   on-demand read-only evaluation when regulation is enabled (no storage/write)
   or reports disabled status; the Viewer shows status, exact blockers,
   regulation config, advisory Gdes/Blo/Bup proposal when ready, prepared
-  control-proposal body for the existing authorized workflow, Emonio
-  supervision state and stored-frame evidence. Inspection-only; there is no
+  control-proposal body for the existing authorized workflow and stored-frame
+  evidence. Inspection-only; there is no
   execute/apply control, and physical execution remains exclusively through
   the existing interactive control workflow.
 
-## 10. Guarded proposal transfer, Emonio live history and response-chart integration (2026-12-21, based on deployed `fb733f3`)
+## 10. Guarded proposal transfer, independent supervision and response-chart markers (2026-12-21, based on deployed `fb733f3`)
 
 This increment builds on the deployed capability-completion revision without
 adding any physical command path. Every unresolved candidate restriction is
@@ -310,12 +278,13 @@ automatic execution was authorized.
   proposal-engine rate limiting and transfer audit (64) persist across Viewer
   requests and background evaluations. The background evaluation loop uses
   `[ems.regulation].evaluation_interval_s` (validated `0.5..60`, default `2`).
-* Read-only evaluation keeps independent Emonio freshness/discrepancy,
-  Passive-mode prerequisite, configured battery bounds, active fault/warning and
-  BMS protection blockers. Advisory Gdes/Blo/Bup values are clamped to the
+* Read-only evaluation uses only independent SOFAR measurements and keeps the
+  Passive-mode prerequisite, configured battery bounds, active fault/warning
+  and BMS protection blockers. Advisory Gdes/Blo/Bup values are clamped to the
   intersection of configured EMS limits and the existing reviewed control
   bounds (`Gdes -500..400 W`, `Blo -200..400 W`, `Bup 0..400 W`) so an
-  eligible proposal can pass existing propose validation.
+  eligible proposal can pass existing propose validation. No Emonio Viewer,
+  device or external source is required or contacted.
 * `POST /api/v1/ems/devices/{device_id}/supervised-regulation/transfer` accepts
   an empty JSON object only. It transfers an eligible `proposal_ready`
   proposal with `change_requested=true` into the existing guarded control
@@ -334,43 +303,25 @@ automatic execution was authorized.
   existing Inverter Control panel is notified to refresh its proposal state;
   no review or apply button is triggered automatically.
 
-### 10.2 Bounded live Emonio history and Electrical Response charts
+### 10.2 Response-chart requested markers (no Emonio chart source)
 
-* `EmonioLiveHistory` (`src/ari_sofar/emonio_live.py`) keeps a bounded
-  in-memory history (1,800 samples) of fresh available independent Emonio
-  Viewer samples. Only fresh, valid/derived samples are appended; duplicate
-  timestamp/cycle pairs are ignored. Stale, offline, invalid or connection-loss
-  updates replace status metadata without appending, repeating or fabricating
-  points. Timestamps, signs, units, quality and provenance are retained
-  unchanged.
-* `GET /api/v1/emonio/history` returns `emonio_live_history_v1` with bounded
-  start/end (maximum 2 h), optional normalized `emonio_*` channel filter (up to
-  60) and per-channel series points plus source metadata/provenance. A fresh
-  sample is also recorded by `GET /api/v1/emonio/live`; when enabled, a runtime
-  background sampler polls the configured read-only source every 2 s.
-* The Inverter Control `Electrical response` chart adds `Emonio P3
-  (independent)` as a selectable source for P/Q/U/I/S/PF phases alongside SOFAR
-  channels in the same synchronized UTC plots. Emonio series are never marked
-  estimated and do not receive SOFAR sign/boundary reinterpretation; sample
-  inspection shows independent-source classification, Viewer source,
-  measurement location, boundary note, point provenance and Viewer request
-  provenance/diagnostics. Stale/disabled/unavailable Emonio source states
-  surface an explicit chart warning.
-* Requested apply/restore events are rendered as distinct `requested` markers
-  and never as verified parameter changes; verified readback changes, refused,
-  failed, uncertain and unverified outcomes keep their existing distinct
-  markers. Existing default channels and saved preferences remain unchanged.
+The live Emonio history buffer, `/api/v1/emonio/history` endpoint, runtime
+background sampler and `Emonio P3 (independent)` chart source/fields/controls
+were removed. The Electrical Response chart retains its previous SOFAR sources
+and defaults. Requested apply/restore events are rendered as distinct
+`requested` markers and never as verified parameter changes; verified readback
+changes, refused, failed, uncertain and unverified outcomes keep their existing
+distinct markers.
 
 ### 10.3 Verification coverage
 
-* `tests/test_supervision_integration.py` covers live Emonio history
-  dedupe/window/API validation, persistent service rate-limit/history/no auto
-  execution, stale/invalid/connection-loss blockers, advisory/profile transfer
+* `tests/test_supervision_integration.py` covers independent persistent
+  service rate-limit/history/no auto execution, advisory/profile transfer
   success and refusal, blocked candidate preservation (PCC bias, feed-in modes
   2/3, extended Passive, watchdog), rejected apply, zero-transmission
-  restoration and interrupted sessions.
-* `tests/test_control_response_browser.py` verifies simultaneous SOFAR/Emonio
-  chart series, independent provenance inspection, stale-source warning and
-  requested command markers; `tests/test_capability_completion_browser.py`
-  exercises profile/advisory transfer buttons, refusal without a session and
-  proposal-only transfer into an active session without writes.
+  restoration and interrupted sessions without any Emonio dependency.
+* `tests/test_control_response_browser.py` verifies requested command markers;
+  `tests/test_capability_completion_browser.py` exercises profile/advisory
+  transfer buttons, refusal without a session, proposal-only transfer into an
+  active session without writes, and the absence of the Emonio panel, drawer,
+  chart source and HTTP requests with the compact SOFAR layout restored.

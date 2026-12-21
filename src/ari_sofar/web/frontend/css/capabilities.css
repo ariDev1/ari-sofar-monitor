@@ -1,88 +1,5 @@
-/* Capability completion UI: independent Emonio viewing, control maturity,
-   configuration profiles and EMS advisory inspection. Read-only presentation. */
-.emonio-strip {
-  border: 1px solid var(--border); border-radius: var(--radius-panel);
-  background: var(--surface); padding: 5px 8px; min-width: 0;
-}
-.emonio-head {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px;
-  min-width: 0;
-}
-.emonio-head h2 {
-  margin: 0; color: var(--text); font: 700 0.68rem var(--mono);
-  letter-spacing: .02em;
-}
-.emonio-badge, .control-badge {
-  display: inline-block; padding: 1px 5px; border: 1px solid var(--border);
-  border-radius: var(--radius-control); background: var(--inset);
-  color: var(--muted); font: 700 0.52rem var(--mono); white-space: nowrap;
-}
-.emonio-badge[data-status="available"], .control-badge[data-kind="commissioned"] {
-  color: var(--good); border-color: var(--good);
-}
-.emonio-badge[data-status="disabled"], .control-badge[data-kind="unknown"] {
-  color: var(--muted);
-}
-.emonio-badge[data-status="stale"], .emonio-badge[data-status="offline"],
-.control-badge[data-kind="implemented_blocked"] {
-  color: var(--warning); border-color: var(--warning);
-}
-.emonio-badge[data-status="viewer_unavailable"], .emonio-badge[data-status="invalid_quality"],
-.emonio-badge[data-status="viewer_error"], .emonio-badge[data-status="device_not_found"],
-.control-badge[data-kind="firmware_restricted"], .control-badge[data-kind="unavailable"] {
-  color: var(--danger); border-color: var(--danger);
-}
-.emonio-meta { color: var(--muted); font: 400 0.54rem/1.3 var(--mono); overflow-wrap: anywhere; }
-.emonio-note { color: var(--muted); font: 400 0.52rem/1.3 var(--mono); }
-.emonio-head-actions { display: flex; gap: 4px; margin-left: auto; }
-.emonio-head button, .control-extension-card button {
-  min-height: 23px; padding: 2px 7px; border: 1px solid var(--border-strong);
-  border-radius: var(--radius-control); background: var(--surface); color: var(--text);
-  font: 700 0.54rem var(--mono); cursor: pointer;
-}
-.emonio-head button:hover, .control-extension-card button:hover:not(:disabled) {
-  border-color: var(--accent); color: var(--accent);
-}
-.control-extension-card button:disabled { opacity: .45; cursor: not-allowed; }
-.emonio-body { margin-top: 4px; min-width: 0; }
-.emonio-body[hidden] { display: none; }
-.emonio-table-wrap, .control-extension-table-wrap { overflow-x: auto; min-width: 0; }
-.emonio-table, .control-extension-table {
-  width: 100%; border-collapse: collapse; font: 400 0.56rem/1.35 var(--mono);
-}
-.emonio-table th, .emonio-table td, .control-extension-table th, .control-extension-table td {
-  padding: 2px 5px; border-bottom: 1px solid var(--row-divider);
-  text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums;
-}
-.emonio-table th:first-child, .emonio-table td:first-child,
-.control-extension-table th:first-child, .control-extension-table td:first-child {
-  text-align: left; white-space: normal;
-}
-.emonio-table th, .control-extension-table th {
-  color: var(--muted); font-weight: 700; text-transform: uppercase;
-  letter-spacing: .04em; font-size: 0.50rem;
-}
-.emonio-table td.emonio-sofar, .control-extension-table td { color: var(--text); }
-.emonio-table tr[data-quality="stale"] td { color: var(--warning); }
-.emonio-table tr[data-quality="invalid"] td { color: var(--muted); }
-.emonio-provenance-line { margin: 3px 0 0; }
-.emonio-drawer-meta {
-  display: grid; grid-template-columns: minmax(110px, .45fr) minmax(0, 1fr);
-  gap: 2px 8px; margin: 0; font: 400 0.56rem/1.4 var(--mono);
-}
-.emonio-drawer-meta dt { color: var(--muted); }
-.emonio-drawer-meta dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
-.emonio-drawer h3, .control-extension-card h4 {
-  margin: 6px 0 3px; color: var(--text); font: 800 0.62rem var(--mono);
-  letter-spacing: .03em;
-}
-.emonio-drawer pre, .control-extension-pre {
-  margin: 4px 0 0; padding: 5px 6px; border: 1px solid var(--border);
-  background: var(--inset); color: var(--text); font: 400 0.54rem/1.4 var(--mono);
-  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow: auto;
-}
-
-/* Inverter Control extension sections */
+/* Capability completion UI: control maturity, configuration profiles and EMS
+   advisory inspection. Read-only presentation. */
 .control-extension-host { padding: 4px 6px; }
 .control-extension-host:empty { display: none; }
 .control-extensions { display: grid; gap: 5px; min-width: 0; }
@@ -116,9 +33,52 @@
 .control-extension-kv { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .control-extension-kv span { color: var(--muted); font-size: .50rem; text-transform: uppercase; letter-spacing: .04em; }
 .control-extension-kv strong { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+.control-extension-meta { color: var(--muted); font: 400 0.54rem/1.3 var(--mono); overflow-wrap: anywhere; }
 .control-extension-badges { display: flex; flex-wrap: wrap; gap: 3px; }
+.control-badge {
+  display: inline-block; padding: 1px 5px; border: 1px solid var(--border);
+  border-radius: var(--radius-control); background: var(--inset);
+  color: var(--muted); font: 700 0.52rem var(--mono); white-space: nowrap;
+}
+.control-badge[data-kind="commissioned"] { color: var(--good); border-color: var(--good); }
+.control-badge[data-kind="unknown"] { color: var(--muted); }
+.control-badge[data-kind="implemented_blocked"] { color: var(--warning); border-color: var(--warning); }
+.control-badge[data-kind="firmware_restricted"], .control-badge[data-kind="unavailable"] {
+  color: var(--danger); border-color: var(--danger);
+}
 .control-badge[data-kind="implemented"] { color: var(--accent); border-color: var(--accent); }
-.control-badge[data-kind="unavailable"] { color: var(--muted); border-color: var(--border-strong); }
+.control-extension-card button {
+  min-height: 23px; padding: 2px 7px; border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control); background: var(--surface); color: var(--text);
+  font: 700 0.54rem var(--mono); cursor: pointer;
+}
+.control-extension-card button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.control-extension-card button:disabled { opacity: .45; cursor: not-allowed; }
+.control-extension-table-wrap { overflow-x: auto; min-width: 0; }
+.control-extension-table {
+  width: 100%; border-collapse: collapse; font: 400 0.56rem/1.35 var(--mono);
+}
+.control-extension-table th, .control-extension-table td {
+  padding: 2px 5px; border-bottom: 1px solid var(--row-divider);
+  text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.control-extension-table th:first-child, .control-extension-table td:first-child {
+  text-align: left; white-space: normal;
+}
+.control-extension-table th {
+  color: var(--muted); font-weight: 700; text-transform: uppercase;
+  letter-spacing: .04em; font-size: 0.50rem;
+}
+.control-extension-table td { color: var(--text); }
+.control-extension-card h4 {
+  margin: 6px 0 3px; color: var(--text); font: 800 0.62rem var(--mono);
+  letter-spacing: .03em;
+}
+.control-extension-pre {
+  margin: 4px 0 0; padding: 5px 6px; border: 1px solid var(--border);
+  background: var(--inset); color: var(--text); font: 400 0.54rem/1.4 var(--mono);
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow: auto;
+}
 .control-maturity-table td { white-space: normal; text-align: left; vertical-align: top; }
 .control-maturity-table td:first-child { min-width: 135px; }
 .control-maturity-table td.control-maturity-blockers { min-width: 180px; }
@@ -132,10 +92,7 @@
 .profile-list button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 @media (max-width: 760px) {
   .profile-layout { grid-template-columns: 1fr; }
-  .emonio-head-actions { margin-left: 0; }
 }
-
-.workstation[data-focus-panel] > .emonio-strip { display: none !important; }
 .drawer.control-extensions-drawer { width: min(760px, calc(100vw - 16px)); }
 .control-operator-popover #control-extensions-open {
   width: 100%; min-height: 25px; margin-top: 5px; padding: 3px 7px;
