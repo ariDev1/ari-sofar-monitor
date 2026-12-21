@@ -264,7 +264,82 @@ def test_control_maturity_profiles_compare_reproduce_and_ems_advisory_ui(tmp_pat
             # No physical writes were transmitted by any of the UI actions.
             assert service["fake_client"].writes == []
             assert service["manager"].state(service["home"].id)["session"] is None
-            assert not errors, errors
+
+            # --- Guarded transfer buttons: refusal without a session, then
+            # proposal-only transfer into an existing authorized session.
+            profile_transfer = page.locator("#profile-reproduce-transfer")
+            profile_transfer.wait_for(state="visible", timeout=5000)
+            assert profile_transfer.is_enabled()
+            profile_transfer.click()
+            page.wait_for_function(
+                "() => /Transfer refused/.test(document.getElementById('profile-reproduce-transfer-status')?.textContent || '')",
+                timeout=10000)
+            advisory_transfer = page.locator("#control-ems-advisory-transfer")
+            advisory_transfer.wait_for(state="visible", timeout=5000)
+            # Wait until advisory reload has enabled transfer (ready + change requested).
+            page.wait_for_function("""() => {
+              const button = document.getElementById('control-ems-advisory-transfer');
+              return button && !button.disabled;
+            }""", timeout=10000)
+            advisory_transfer.click()
+            page.wait_for_function(
+                "() => /Transfer refused/.test(document.getElementById('control-ems-advisory-transfer-status')?.textContent || '')",
+                timeout=10000)
+            assert service["fake_client"].writes == []
+            assert service["manager"].state(service["home"].id)["session"] is None
+
+            session_start = page.evaluate("""async deviceId => (await (await fetch(
+                `/api/v1/ems/devices/${deviceId}/control/session`, {
+                  method: 'POST', headers: {'Content-Type': 'application/json'},
+                  body: JSON.stringify({operator: 'browser-transfer-operator',
+                                        experiment_id: 'browser-transfer'})
+                })).json())""", service["home"].id)
+            assert session_start["request_status"] == "success", session_start
+            profile_transfer.click()
+            page.wait_for_function(
+                "() => /Transferred ui-target/.test(document.getElementById('profile-reproduce-transfer-status')?.textContent || '')",
+                timeout=10000)
+            profile_transfer_status = page.locator("#profile-reproduce-transfer-status").inner_text()
+            assert "physical_transmission=false" in profile_transfer_status
+            state_after_profile = service["manager"].state(service["home"].id)
+            assert state_after_profile["session"]["proposed_values"]["energy_storage_mode"] == 3
+            assert state_after_profile["session"]["proposed_values"]["bup_w"] == 120
+            assert state_after_profile["session"]["last_review"] is None
+            assert state_after_profile["session"].get("last_apply") is None
+            assert service["fake_client"].writes == []
+
+            advisory_transfer.click()
+            page.wait_for_function(
+                "() => /Transferred advisory proposal/.test(document.getElementById('control-ems-advisory-transfer-status')?.textContent || '')",
+                timeout=10000)
+            advisory_transfer_status = page.locator("#control-ems-advisory-transfer-status").inner_text()
+            assert "physical_transmission=false" in advisory_transfer_status
+            state_after_advisory = service["manager"].state(service["home"].id)
+            advisory_proposed = state_after_advisory["session"]["proposed_values"]
+            assert advisory_proposed["energy_storage_mode"] == 3
+            assert isinstance(advisory_proposed["gdes_w"], int)
+            assert state_after_advisory["session"]["last_review"] is None
+            assert state_after_advisory["session"].get("last_apply") is None
+            assert service["fake_client"].writes == []
+            # Existing guarded panel reacted to the transfer event without
+            # reviewing, applying or transmitting anything.
+            page.wait_for_function(
+                "() => /Advisory values transferred/.test(document.getElementById('control-message')?.textContent || '')",
+                timeout=10000)
+            session_end = page.evaluate("""async deviceId => (await (await fetch(
+                `/api/v1/ems/devices/${deviceId}/control/session/end`, {
+                  method: 'POST', headers: {'Content-Type': 'application/json'},
+                  body: '{}'
+                })).json())""", service["home"].id)
+            assert session_end["request_status"] == "success", session_end
+            assert service["manager"].state(service["home"].id)["session"] is None
+            assert service["fake_client"].writes == []
+            # The two intentional no-session refusals return HTTP 409, which
+            # Chromium reports as network resource errors; no other errors.
+            unexpected = [item for item in errors
+                          if "status of 409 (Conflict)" not in item]
+            assert not unexpected, unexpected
+            assert len(errors) == 2, errors
             page.close()
             browser.close()
     finally:

@@ -216,7 +216,9 @@ def test_supervised_regulation_engine_disabled_blockers_and_bounded_proposal():
     body = first["control_proposal_body"]
     assert body["physical_transmission"] is False
     assert body["values"]["energy_storage_mode"] == 3
-    assert body["values"]["passive_manual_gdes"] == -250
+    assert body["values"]["gdes_w"] == -250
+    assert body["values"]["blo_w"] == -200
+    assert body["values"]["bup_w"] == 400
     assert first["requires_existing_control_authorization"] is True
     assert first["physical_write_capability"] is False
     # Rate-limited within min_update_interval keeps previous proposal.

@@ -590,9 +590,122 @@ def build_reproduction_plan(target: Mapping[str, Any],
     }
 
 
+_PROFILE_REMOTE_RAW_KEYS = {
+    "power_control_flags": "power_control_flags",
+    "active_export_limit": "active_export_limit_raw",
+    "active_import_limit": "active_import_limit_raw",
+    "reactive_power_setpoint": "reactive_power_setpoint_raw",
+    "power_factor_setpoint": "power_factor_setpoint_raw",
+}
+
+
+def eligible_profile_propose_values(
+        target: Mapping[str, Any], current: Mapping[str, Any],
+        *, plan: Mapping[str, Any] | None = None
+) -> tuple[dict[str, int] | None, list[str]]:
+    """Map an eligible saved profile to the existing guarded propose body.
+
+    Returns ``(values, errors)``.  Values contain only existing guarded
+    interactive-control proposal keys.  Any blocked, identity-mismatched or
+    unsupported difference fails closed; nothing here reviews, applies or
+    transmits a command.
+    """
+    comparison_plan = plan or build_reproduction_plan(target, current)
+    errors: list[str] = []
+    if comparison_plan.get("identity_match") is not True:
+        errors.append("profile_identity_mismatch")
+    if comparison_plan.get("blocked_changes"):
+        errors.append("profile_has_blocked_changes")
+        for item in comparison_plan.get("blocked_changes") or []:
+            errors.append(f"{item.get('field')}: {item.get('blocked_reason')}")
+    if not comparison_plan.get("steps"):
+        errors.append("no_eligible_changes")
+    if errors:
+        return None, list(dict.fromkeys(errors))
+    target_fields = target.get("fields") if isinstance(target.get("fields"), Mapping) else {}
+    comparison = compare_profiles(current, target)
+    changed = {item["field"] for item in comparison.get("differences") or []}
+
+    def value(field: str):
+        entry = target_fields.get(field)
+        return entry.get("value") if isinstance(entry, Mapping) else None
+
+    def raw(field: str):
+        entry = target_fields.get(field)
+        raw_words = entry.get("raw_words") if isinstance(entry, Mapping) else None
+        return list(raw_words) if isinstance(raw_words, (list, tuple)) else None
+
+    def integer(field: str):
+        item = value(field)
+        if isinstance(item, bool) or not isinstance(item, int):
+            errors.append(f"{field}: non_integer_profile_value")
+            return None
+        return item
+
+    values: dict[str, int] = {}
+    handled: set[str] = set()
+    if "energy_storage_mode" in changed:
+        mode = integer("energy_storage_mode")
+        if mode is not None:
+            if mode not in (0, 3):
+                errors.append("energy_storage_mode: mode_not_offered_or_unverified")
+            else:
+                values["energy_storage_mode"] = mode
+        handled.add("energy_storage_mode")
+    schedule_fields = ("gdes_w", "blo_w", "bup_w")
+    if any(field in changed for field in schedule_fields):
+        schedule_values = {field: integer(field) for field in schedule_fields}
+        handled.update(schedule_fields)
+        if all(item is not None for item in schedule_values.values()):
+            if schedule_values["blo_w"] > schedule_values["bup_w"]:
+                errors.append("schedule: blo_w_greater_than_bup_w")
+            else:
+                values.update({field: int(item) for field, item in schedule_values.items()})
+    feed_fields = ("feed_in_limitation_mode", "feed_in_power_limit_w")
+    if any(field in changed for field in feed_fields):
+        mode = integer("feed_in_limitation_mode")
+        power = integer("feed_in_power_limit_w")
+        handled.update(feed_fields)
+        if mode is not None and mode not in (0, 1):
+            errors.append("feed_in_limitation_mode: modes_2_3_revision_conflict_blocked")
+        if power is not None and (power < 0 or power % 100 != 0):
+            errors.append("feed_in_power_limit_w: non_negative_100w_step_required")
+        if mode in (0, 1) and power is not None and power >= 0 and power % 100 == 0:
+            values.update({"feed_in_limitation_mode": int(mode),
+                           "feed_in_power_limit_w": int(power)})
+    remote_fields = tuple(_PROFILE_REMOTE_RAW_KEYS)
+    if any(field in changed for field in remote_fields):
+        handled.update(remote_fields)
+        remote_values = {}
+        for field, propose_key in _PROFILE_REMOTE_RAW_KEYS.items():
+            raw_words = raw(field)
+            if (not isinstance(raw_words, list) or len(raw_words) != 1 or
+                    isinstance(raw_words[0], bool) or
+                    not isinstance(raw_words[0], int)):
+                errors.append(f"{field}: exact_raw_word_missing")
+            else:
+                remote_values[propose_key] = int(raw_words[0])
+        if len(remote_values) == len(_PROFILE_REMOTE_RAW_KEYS):
+            values.update(remote_values)
+    if "remote_on_off_control" in changed:
+        handled.add("remote_on_off_control")
+        item = integer("remote_on_off_control")
+        if item is not None:
+            if item not in (0, 1):
+                errors.append("remote_on_off_control: invalid_value")
+            else:
+                values["remote_on_off"] = item
+    unhandled = sorted(changed - handled)
+    if unhandled:
+        errors.append("unsupported_eligible_fields: " + ", ".join(unhandled))
+    if errors:
+        return None, list(dict.fromkeys(errors))
+    return values, []
+
+
 __all__ = [
     "PROFILE_CONTRACT", "PROFILE_SCHEMA_VERSION", "PROFILE_NAME_RE",
     "PROFILE_FIELDS", "profile_digest", "build_control_profile",
     "compare_profiles", "ControlProfileRepository",
-    "build_reproduction_plan",
+    "build_reproduction_plan", "eligible_profile_propose_values",
 ]

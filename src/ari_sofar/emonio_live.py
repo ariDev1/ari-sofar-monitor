@@ -11,9 +11,12 @@ block-arithmetic sums and provenance separately from SOFAR measurements.
 """
 from __future__ import annotations
 
+from collections import deque
+from datetime import datetime, timezone
 import json
 import math
 import re
+import threading
 from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -473,7 +476,166 @@ class EmonioViewerApiSource:
         return result
 
 
+class EmonioLiveHistory:
+    """Bounded in-memory history of fresh independent Emonio Viewer samples.
+
+    Only fresh, valid/derived samples are appended; stale/offline/connection
+    loss updates ``last_status`` and never fabricates or repeats points.
+    Values, signs, timestamps and provenance are retained untouched.
+    """
+
+    def __init__(self, max_samples: int = 1800):
+        if isinstance(max_samples, bool) or not isinstance(max_samples, int) or \
+                max_samples < 1:
+            raise ValueError("max_samples must be a positive integer")
+        self._samples: deque[dict[str, Any]] = deque(maxlen=max_samples)
+        self._lock = threading.RLock()
+        self.last_status: dict[str, Any] = {
+            "source": EMONIO_API_SOURCE,
+            "source_type": "viewer_api",
+            "status": "not_sampled",
+            "fresh": False,
+        }
+        self.last_recorded_at: str | None = None
+
+    @staticmethod
+    def _timestamp(value: Any) -> datetime | None:
+        return parse_timestamp(value) if value is not None else None
+
+    def record(self, result: Mapping[str, Any] | None, *,
+               recorded_at: str | None = None) -> bool:
+        if not isinstance(result, Mapping):
+            return False
+        metadata = result.get("metadata") or result.get("status") or {}
+        if not isinstance(metadata, Mapping):
+            metadata = {}
+        status = str(metadata.get("status") or "unknown")
+        with self._lock:
+            self.last_status = dict(metadata)
+            self.last_recorded_at = recorded_at or datetime.now(timezone.utc).isoformat()
+            if status != "available" or metadata.get("fresh") is not True:
+                return False
+            timestamp = metadata.get("record_timestamp")
+            observed = self._timestamp(timestamp)
+            if observed is None:
+                return False
+            cycle_id = metadata.get("cycle_id")
+            if self._samples:
+                last = self._samples[-1]
+                if last.get("record_timestamp") == timestamp and \
+                        last.get("cycle_id") == cycle_id:
+                    return False
+            raw_channels = result.get("channels")
+            if not isinstance(raw_channels, Mapping) or not raw_channels:
+                return False
+            channels: dict[str, dict[str, Any]] = {}
+            for name, channel in raw_channels.items():
+                if not isinstance(channel, Mapping):
+                    continue
+                channels[str(name)] = {
+                    "value": channel.get("value"),
+                    "unit": channel.get("unit"),
+                    "quality": channel.get("quality"),
+                    "observed_at": channel.get("observed_at"),
+                    "source": channel.get("source"),
+                    "raw_value": channel.get("raw_value"),
+                    "sign_conversion": channel.get("sign_conversion"),
+                    "provenance": (dict(channel.get("provenance"))
+                                   if isinstance(channel.get("provenance"), Mapping)
+                                   else None),
+                }
+            self._samples.append({
+                "record_timestamp": timestamp,
+                "timestamp_epoch": observed.timestamp(),
+                "cycle_id": cycle_id,
+                "data_quality": metadata.get("data_quality"),
+                "sample_age_s": metadata.get("sample_age_s"),
+                "source": metadata.get("source"),
+                "source_type": metadata.get("source_type"),
+                "device_id": metadata.get("device_id"),
+                "channels": channels,
+            })
+            return True
+
+    @property
+    def sample_count(self) -> int:
+        with self._lock:
+            return len(self._samples)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._samples.clear()
+            self.last_status = {
+                "source": EMONIO_API_SOURCE,
+                "source_type": "viewer_api",
+                "status": "not_sampled",
+                "fresh": False,
+            }
+            self.last_recorded_at = None
+
+    def query(self, *, start: str | None = None, end: str | None = None,
+              channels: list[str] | tuple[str, ...] | None = None
+              ) -> dict[str, Any]:
+        start_dt = self._timestamp(start) if start else None
+        end_dt = self._timestamp(end) if end else None
+        start_epoch = start_dt.timestamp() if start_dt is not None else None
+        end_epoch = end_dt.timestamp() if end_dt is not None else None
+        requested = ([str(item) for item in channels]
+                     if channels is not None else None)
+        with self._lock:
+            metadata = dict(self.last_status)
+            samples = list(self._samples)
+            last_recorded = self.last_recorded_at
+        selected = []
+        for sample in samples:
+            epoch = sample["timestamp_epoch"]
+            if start_epoch is not None and epoch < start_epoch:
+                continue
+            if end_epoch is not None and epoch > end_epoch:
+                continue
+            selected.append(sample)
+        names = sorted({name for sample in selected
+                        for name in sample["channels"]})
+        if requested is not None:
+            names = [name for name in names if name in set(requested)]
+        series: dict[str, dict[str, Any]] = {}
+        for name in names:
+            points = []
+            unit = None
+            for sample in selected:
+                channel = sample["channels"].get(name)
+                if channel is None:
+                    continue
+                if unit is None:
+                    unit = channel.get("unit")
+                points.append({
+                    "timestamp": sample["record_timestamp"],
+                    "value": channel.get("value"),
+                    "unit": channel.get("unit"),
+                    "quality": channel.get("quality"),
+                    "cycle_id": sample["cycle_id"],
+                    "observed_at": channel.get("observed_at"),
+                    "source": channel.get("source"),
+                    "raw_value": channel.get("raw_value"),
+                    "sign_conversion": channel.get("sign_conversion"),
+                    "provenance": channel.get("provenance"),
+                })
+            if points:
+                series[name] = {"unit": unit, "points": points}
+        return {
+            "metadata": metadata,
+            "last_recorded_at": last_recorded,
+            "sample_count": len(selected),
+            "available_sample_count": len(samples),
+            "series": series,
+            "channels": names,
+            "start": start_dt.isoformat() if start_dt is not None else None,
+            "end": end_dt.isoformat() if end_dt is not None else None,
+        }
+
+
 __all__ = [
-    "EMONIO_API_SOURCE", "EmonioViewerApiSource", "validate_viewer_url",
-    "validate_device_id", "DEFAULT_PHASE_MAPPING", "DEFAULT_SIGN_CONVENTIONS",
+    "EMONIO_API_SOURCE", "EmonioViewerApiSource", "EmonioLiveHistory",
+    "validate_viewer_url", "validate_device_id", "DEFAULT_PHASE_MAPPING",
+    "DEFAULT_SIGN_CONVENTIONS",
 ]

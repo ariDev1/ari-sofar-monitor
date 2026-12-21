@@ -292,3 +292,85 @@ blocked; Labor remains read-only.
   supervision state and stored-frame evidence. Inspection-only; there is no
   execute/apply control, and physical execution remains exclusively through
   the existing interactive control workflow.
+
+## 10. Guarded proposal transfer, Emonio live history and response-chart integration (2026-12-21, based on deployed `fb733f3`)
+
+This increment builds on the deployed capability-completion revision without
+adding any physical command path. Every unresolved candidate restriction is
+preserved: PCC Power Bias `0x1069`, feed-in modes 2/3 on `0x1023/2`, extended
+Passive `0x118D`/`0x118F`, and watchdog `0x1184`/`0x1185` remain read-only or
+blocked in the inventory, control state, profile reproduction/transfer and
+prepared command review. No new physical command, broadcast, write or
+automatic execution was authorized.
+
+### 10.1 Persistent advisory supervision and guarded transfer
+
+* `SupervisedRegulationService` (`src/ari_sofar/ems/supervisor.py`) is created
+  once per runtime so evaluation sequence, bounded history (240),
+  proposal-engine rate limiting and transfer audit (64) persist across Viewer
+  requests and background evaluations. The background evaluation loop uses
+  `[ems.regulation].evaluation_interval_s` (validated `0.5..60`, default `2`).
+* Read-only evaluation keeps independent Emonio freshness/discrepancy,
+  Passive-mode prerequisite, configured battery bounds, active fault/warning and
+  BMS protection blockers. Advisory Gdes/Blo/Bup values are clamped to the
+  intersection of configured EMS limits and the existing reviewed control
+  bounds (`Gdes -500..400 W`, `Blo -200..400 W`, `Bup 0..400 W`) so an
+  eligible proposal can pass existing propose validation.
+* `POST /api/v1/ems/devices/{device_id}/supervised-regulation/transfer` accepts
+  an empty JSON object only. It transfers an eligible `proposal_ready`
+  proposal with `change_requested=true` into the existing guarded control
+  session's proposed values via the existing `propose` step. It never reviews,
+  applies, restores or transmits; no active session or validation refusal
+  returns 409 with explicit blockers. `closed_loop` metadata always reports
+  `automatic_physical_execution=false`, `requires_operator_transfer=true` and
+  `requires_existing_control_authorization=true`.
+* `POST /api/v1/control/profiles/{profile_name}/reproduce/transfer?device_id=...`
+  maps only eligible profile reproduction differences into existing guarded
+  propose keys/raw words. Any identity mismatch, blocked change or empty
+  difference returns 409 `profile_not_transferable`; the transfer remains
+  proposal-only and requires explicit review/apply/restore.
+* Viewer `Details` popover drawer adds profile and advisory transfer buttons
+  with explicit refusal/transfer status. After a successful transfer the
+  existing Inverter Control panel is notified to refresh its proposal state;
+  no review or apply button is triggered automatically.
+
+### 10.2 Bounded live Emonio history and Electrical Response charts
+
+* `EmonioLiveHistory` (`src/ari_sofar/emonio_live.py`) keeps a bounded
+  in-memory history (1,800 samples) of fresh available independent Emonio
+  Viewer samples. Only fresh, valid/derived samples are appended; duplicate
+  timestamp/cycle pairs are ignored. Stale, offline, invalid or connection-loss
+  updates replace status metadata without appending, repeating or fabricating
+  points. Timestamps, signs, units, quality and provenance are retained
+  unchanged.
+* `GET /api/v1/emonio/history` returns `emonio_live_history_v1` with bounded
+  start/end (maximum 2 h), optional normalized `emonio_*` channel filter (up to
+  60) and per-channel series points plus source metadata/provenance. A fresh
+  sample is also recorded by `GET /api/v1/emonio/live`; when enabled, a runtime
+  background sampler polls the configured read-only source every 2 s.
+* The Inverter Control `Electrical response` chart adds `Emonio P3
+  (independent)` as a selectable source for P/Q/U/I/S/PF phases alongside SOFAR
+  channels in the same synchronized UTC plots. Emonio series are never marked
+  estimated and do not receive SOFAR sign/boundary reinterpretation; sample
+  inspection shows independent-source classification, Viewer source,
+  measurement location, boundary note, point provenance and Viewer request
+  provenance/diagnostics. Stale/disabled/unavailable Emonio source states
+  surface an explicit chart warning.
+* Requested apply/restore events are rendered as distinct `requested` markers
+  and never as verified parameter changes; verified readback changes, refused,
+  failed, uncertain and unverified outcomes keep their existing distinct
+  markers. Existing default channels and saved preferences remain unchanged.
+
+### 10.3 Verification coverage
+
+* `tests/test_supervision_integration.py` covers live Emonio history
+  dedupe/window/API validation, persistent service rate-limit/history/no auto
+  execution, stale/invalid/connection-loss blockers, advisory/profile transfer
+  success and refusal, blocked candidate preservation (PCC bias, feed-in modes
+  2/3, extended Passive, watchdog), rejected apply, zero-transmission
+  restoration and interrupted sessions.
+* `tests/test_control_response_browser.py` verifies simultaneous SOFAR/Emonio
+  chart series, independent provenance inspection, stale-source warning and
+  requested command markers; `tests/test_capability_completion_browser.py`
+  exercises profile/advisory transfer buttons, refusal without a session and
+  proposal-only transfer into an active session without writes.

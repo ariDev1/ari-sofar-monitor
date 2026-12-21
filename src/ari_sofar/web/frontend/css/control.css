@@ -1033,12 +1033,14 @@
 .control-chart-event.control-event-uncertain { stroke: var(--warning); stroke-dasharray: 2 3; }
 .control-chart-event.control-event-unverified { stroke: var(--warning); stroke-dasharray: 2 2; }
 .control-chart-event.control-event-refused { stroke: var(--muted); stroke-dasharray: 1 3; }
+.control-chart-event.control-event-requested { stroke: var(--accent); stroke-dasharray: 1 4; }
 .control-chart-event-label {
   fill: var(--warning); font: 8px var(--mono); pointer-events: none;
 }
 .control-chart-event-label.control-event-label-failed { fill: var(--danger); }
 .control-chart-event-label.control-event-label-refused { fill: var(--muted); }
 .control-chart-event-label.control-event-label-unverified { fill: var(--warning); }
+.control-chart-event-label.control-event-label-requested { fill: var(--accent); }
 @container (max-width: 390px) {
   .response-actions { margin-left: 0; }
   .control-response-svg { height: 162px; min-height: 150px; }

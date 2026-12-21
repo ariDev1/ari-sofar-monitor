@@ -605,11 +605,57 @@ The Emonio live integration supports two read-only modes (disabled by default):
   offline or recorded Viewer data.
 
 `GET /api/v1/ems/devices/{device_id}/supervised-regulation` returns
-`ems_supervised_regulation_inspection_v1`: on-demand read-only advisory
-evaluation (when `[ems.regulation] enabled=true`, `proposal_only`), exact
-blockers, config, proposal/control-proposal body when ready, Emonio
-supervision state and latest stored evidence. The Inverter Control panel's
-`EMS advisory proposals` section displays this inspection-only view; it has no
-transport/write path and physical execution remains exclusively through the
+`ems_supervised_regulation_inspection_v1`: advisory evaluation from the
+runtime-persistent `SupervisedRegulationService` (when `[ems.regulation]
+enabled=true`, `proposal_only`), exact blockers, config, proposal/control-
+proposal body when ready, bounded evaluation/transfer history, closed-loop
+metadata, Emonio supervision state and latest stored evidence. The Inverter
+Control panel's `EMS advisory proposals` section displays this inspection-only
+view. A proposal or eligible saved-profile reproduction can be transferred
+only through the explicit operator transfer endpoints into the existing guarded
+control session's proposed values; no review, apply, restore or transmission
+occurs automatically and physical execution remains exclusively through the
 existing explicit authorization/preflight/gateway/readback/restoration control
 workflow.
+
+`GET /api/v1/emonio/history` returns bounded in-memory fresh independent Emonio
+samples (`emonio_live_history_v1`) for the Electrical response chart. Only fresh
+available samples are appended; stale/offline/unavailable updates change status
+without fabricating points. The chart displays independent Emonio P/Q/U/I/S/PF
+channels beside SOFAR measurements with explicit provenance and stale-source
+warnings.
+
+
+## 19. Supervised closed-loop preparation, guarded transfer and live Emonio chart integration (2026-12-21)
+
+This increment makes the existing advisory workflow usable end-to-end while
+keeping physical execution disabled unless the operator explicitly uses the
+existing authorized Inverter Control workflow.
+
+* **Persistent supervision:** `ems/supervisor.py` keeps one
+  `SupervisedRegulationService` per runtime for continuous evaluation sequence,
+  rate-limit state, bounded evaluation history (240) and transfer audit (64).
+  `[ems.regulation].evaluation_interval_s` (`0.5..60`, default `2`) controls the
+  background evaluation cadence. Evaluation never creates a transport, writes
+  the inverter or calls review/apply/restore.
+* **Guarded transfer:** advisory proposals (`POST /api/v1/ems/devices/{device_id}/
+  supervised-regulation/transfer`) and eligible profile reproduction
+  (`POST /api/v1/control/profiles/{profile_name}/reproduce/transfer?device_id=...`)
+  copy values only into the existing guarded session `propose` step. They
+  require an active session, reject blocked/identity-mismatched/unchanged
+  profiles and never auto-review/apply. Gdes/Blo/Bup remain clamped to reviewed
+  existing control bounds; unresolved PCC bias/feed-in modes 2/3/extended
+  Passive/watchdog restrictions remain blocked.
+* **Emonio live history/chart:** bounded in-memory fresh Emonio history
+  (`GET /api/v1/emonio/history`, max 2 h window) feeds the Electrical response
+  chart as an independent source selectable alongside SOFAR channels, with
+  independent provenance in the sample inspector and explicit stale/unavailable
+  warnings. Requested apply/restore events appear as distinct `requested`
+  markers, never as verified parameter changes.
+* **Validation:** offline/stale/connection-loss/rejected/restoration/interrupted
+  session cases, blocked candidate preservation, and browser acceptance for
+  transfer buttons, simultaneous charts, provenance and requested markers are
+  covered by `tests/test_supervision_integration.py`,
+  `tests/test_control_response_browser.py` and
+  `tests/test_capability_completion_browser.py` plus the full regression and
+  browser acceptance suites.

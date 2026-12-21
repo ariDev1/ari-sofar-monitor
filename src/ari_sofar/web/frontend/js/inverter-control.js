@@ -5210,6 +5210,12 @@ if (typeof window !== "undefined") {
   });
   window.addEventListener("ari:measurement-cycle", onMeasurementCycle);
   window.addEventListener("ari:baseline-change", () => queueRender());
+  window.addEventListener("ari:control-proposal-transferred", event => {
+    const detail = event?.detail || {};
+    if (!state.active || !detail.deviceId || detail.deviceId !== state.deviceId) return;
+    state.message = "Advisory values transferred into session proposed values — review and apply remain explicit manual actions (no transmission occurred).";
+    refresh();
+  });
 }
 
 export async function loadControlWorkspace(deviceId) {

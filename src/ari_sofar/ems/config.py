@@ -365,7 +365,7 @@ def _parse_regulation(raw: Any) -> SupervisedRegulationConfig:
         "enabled", "mode", "target_pcc_w", "deadband_w", "max_step_w",
         "min_update_interval_s", "require_independent_emonio",
         "independent_emonio_max_abs_difference_w",
-        "required_operating_mode", "note",
+        "required_operating_mode", "evaluation_interval_s", "note",
     }
     extra = sorted(set(raw) - allowed)
     if extra:
@@ -403,6 +403,11 @@ def _parse_regulation(raw: Any) -> SupervisedRegulationConfig:
     required_mode = _integer(raw.get("required_operating_mode", 3),
                              "ems.regulation.required_operating_mode",
                              minimum=0, maximum=4)
+    evaluation_interval = _number(
+        raw.get("evaluation_interval_s", 2.0),
+        "ems.regulation.evaluation_interval_s", positive=True, maximum=60)
+    if evaluation_interval < 0.5:
+        raise ValueError("ems.regulation.evaluation_interval_s must be at least 0.5")
     note = raw.get(
         "note",
         "Disabled by default. Proposals require the existing explicit control "
@@ -415,7 +420,8 @@ def _parse_regulation(raw: Any) -> SupervisedRegulationConfig:
         min_update_interval_s=interval,
         require_independent_emonio=require_emonio,
         independent_emonio_max_abs_difference_w=discrepancy,
-        required_operating_mode=required_mode, note=note.strip())
+        required_operating_mode=required_mode,
+        evaluation_interval_s=evaluation_interval, note=note.strip())
 
 
 def _parse_validation(raw: Any) -> EmsValidationConfig:

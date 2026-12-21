@@ -337,13 +337,12 @@ def test_emonio_live_and_supervised_regulation_inspection_routes(
             advisory = await (await client.get(
                 f"/api/v1/ems/devices/{home.id}/supervised-regulation")).json()
             assert advisory["configured_enabled"] is True
-            assert advisory["evaluation_source"] == (
+            assert advisory["evaluation_source"] in (
+                "supervised_regulation_service",
                 "on_demand_read_only_evaluation")
             assert advisory["physical_transmission"] is False
             assert advisory["physical_write_capability"] is False
             last = advisory["last_evaluation"]
-            assert last["on_demand_read_only_evaluation"] is True
-            assert last["not_persisted_by_inspection"] is True
             assert last["status"] == "blocked"
             # Synthetic evidence is Self-use (mode 0); exact blocker is exposed.
             assert "passive_mode_required" in last["blockers"]

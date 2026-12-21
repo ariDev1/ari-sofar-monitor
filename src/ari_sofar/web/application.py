@@ -33,11 +33,15 @@ from ari_sofar.acquisition_control import (AcquisitionControl,
                                            AcquisitionStateStore, GatedTransport)
 from ari_sofar.retention import RetentionManager
 from ari_sofar.storage import Store, SCHEMA_VERSION
+from ari_sofar.emonio_live import EmonioLiveHistory
 from ari_sofar.ems.config import (default_disabled_config,
                                   validate_ems_database_separation,
                                   validate_ems_devices)
+from ari_sofar.ems.emonio import build_emonio_source
+from ari_sofar.ems.models import iso_now
 from ari_sofar.ems.recording import ResearchRecordingManager
 from ari_sofar.ems.adapter import ProductionMeasurementAdapter
+from ari_sofar.ems.supervisor import SupervisedRegulationService
 from ari_sofar.ems.api import register_ems_routes
 from ari_sofar.control.api import register_control_routes
 from ari_sofar.control.system_log import (SystemLogHandler, SystemLogService,
@@ -149,6 +153,9 @@ class MonitorRuntime:
         self.ems_tasks = set()
         self.ems_busy_devices = set()
         self.ems_prune_task = None
+        self.emonio_live_history = EmonioLiveHistory()
+        self.emonio_sample_task = None
+        self.regulation_task = None
         if ems_config is not None:
             validate_ems_database_separation(self.ems_config, settings.database)
             if self.ems_config.enabled:
@@ -180,6 +187,7 @@ class MonitorRuntime:
         }
         from ari_sofar.control.interactive import InteractiveControlManager
         self.interactive_control = InteractiveControlManager(self)
+        self.supervised_regulation = SupervisedRegulationService(self)
 
     def begin_shutdown(self):
         """Stop new acquisition/EMS/retention work at the first shutdown stage."""
@@ -862,6 +870,12 @@ class MonitorRuntime:
             if self.ems_recording.retention_should_run():
                 self.ems_prune_task = self.loop.create_task(
                     self._ems_prune_loop())
+            if getattr(self.ems_config.emonio, "enabled", False):
+                self.emonio_sample_task = self.loop.create_task(
+                    self._emonio_live_loop())
+            if getattr(self.ems_config.regulation, "enabled", False):
+                self.regulation_task = self.loop.create_task(
+                    self._regulation_loop())
             for device in devices:
                 self.workers[device.id] = self.loop.run_in_executor(self.executor, self._run, device)
             _LOGGER.info("event=service_start devices=%d retention=%s ems=%s",
@@ -870,6 +884,56 @@ class MonitorRuntime:
         except BaseException:
             await self.close()
             raise
+
+    async def _wait_stop_interval(self, seconds: float) -> None:
+        try:
+            if self._async_stop is not None:
+                await asyncio.wait_for(self._async_stop.wait(),
+                                       timeout=max(0.1, seconds))
+            else:
+                await asyncio.sleep(max(0.1, seconds))
+        except asyncio.TimeoutError:
+            pass
+
+    async def _emonio_live_loop(self):
+        while not self.stop.is_set():
+            try:
+                source = build_emonio_source(self.ems_config.emonio)
+                if source is not None:
+                    result = await asyncio.to_thread(
+                        source.read, now=iso_now())
+                    self.emonio_live_history.record(
+                        result, recorded_at=iso_now())
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _LOGGER.debug("event=emonio_live_sample_failure error_class=%s",
+                              type(exc).__name__)
+            if self.stop.is_set():
+                break
+            await self._wait_stop_interval(2.0)
+
+    async def _regulation_loop(self):
+        while not self.stop.is_set():
+            start = time.monotonic()
+            interval = float(getattr(self.ems_config.regulation,
+                                     "evaluation_interval_s", 2.0))
+            for device in self.settings.devices:
+                if self.stop.is_set():
+                    break
+                try:
+                    await asyncio.to_thread(
+                        self.supervised_regulation.evaluate_device, device)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    _LOGGER.debug(
+                        "event=supervised_regulation_eval_failure device=%s error_class=%s",
+                        device.id, type(exc).__name__)
+            elapsed = time.monotonic() - start
+            if self.stop.is_set():
+                break
+            await self._wait_stop_interval(max(0.1, interval - elapsed))
 
     async def _ems_prune_loop(self):
         """Periodically enforce EMS research retention without touching production.
@@ -915,6 +979,12 @@ class MonitorRuntime:
         if self.ems_prune_task is not None:
             await asyncio.gather(self.ems_prune_task, return_exceptions=True)
             self.ems_prune_task = None
+        for attr in ("emonio_sample_task", "regulation_task"):
+            task = getattr(self, attr, None)
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                setattr(self, attr, None)
         self.retention.close()
         if self.workers:
             await asyncio.gather(*self.workers.values(), return_exceptions=True)

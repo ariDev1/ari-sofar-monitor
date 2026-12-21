@@ -28,8 +28,18 @@ REGULATION_BLOCKERS = frozenset({
     "independent_emonio_discrepancy_exceeded",
     "pcc_measurement_unavailable",
     "battery_bounds_unavailable",
+    "active_fault_or_warning",
+    "bms_protection_active",
     "existing_control_authorization_required",
 })
+# Reviewed existing-control passive schedule bounds.  Proposals are capped by
+# the smaller of these and the configured EMS research limits so an eligible
+# proposal can be transferred into the existing guarded control workflow.
+REVIEWED_PASSIVE_LIMITS = {
+    "gdes_w": (-500, 400),
+    "blo_w": (-200, 400),
+    "bup_w": (0, 400),
+}
 
 
 @dataclass(frozen=True)
@@ -43,6 +53,7 @@ class SupervisedRegulationConfig:
     require_independent_emonio: bool = True
     independent_emonio_max_abs_difference_w: float | None = None
     required_operating_mode: int = 3
+    evaluation_interval_s: float = 2.0
     note: str = (
         "Disabled by default. Proposals require the existing explicit control "
         "authorization, fresh preflight, gateway rule and exact restoration.")
@@ -59,6 +70,9 @@ class SupervisedRegulationConfig:
             "independent_emonio_max_abs_difference_w": (
                 self.independent_emonio_max_abs_difference_w),
             "required_operating_mode": self.required_operating_mode,
+            "evaluation_interval_s": self.evaluation_interval_s,
+            "automatic_physical_execution": False,
+            "requires_operator_transfer": True,
             "physical_control": False,
             "physical_write_capability": False,
             "requires_existing_control_authorization": True,
@@ -104,6 +118,8 @@ class SupervisedRegulationEngine:
             "physical_write_capability": False,
             "requires_existing_control_authorization": True,
             "control_path": "existing_authorized_interactive_control_review_apply_restore",
+            "automatic_physical_execution": False,
+            "requires_operator_transfer": True,
             "generated_at": iso_now(),
             "frame_cycle_id": getattr(frame, "cycle_id", None),
             **extra,
@@ -133,17 +149,22 @@ class SupervisedRegulationEngine:
             else:
                 status = emonio_meta.get("status")
                 if status in (None, "missing_source", "empty_source",
-                              "read_error", "parse_error", "not_read_yet"):
+                              "read_error", "parse_error", "not_read_yet",
+                              "viewer_unavailable", "device_not_found",
+                              "no_sample", "offline", "viewer_error"):
                     blockers.append("independent_emonio_required_unavailable")
-                elif status == "stale" or emonio_meta.get("fresh") is False:
+                elif status == "stale":
                     blockers.append("independent_emonio_stale")
-                elif status not in ("available",):
+                elif status != "available":
                     blockers.append("independent_emonio_invalid")
                 else:
                     emonio_available = True
                     emonio_fresh = bool(emonio_meta.get("fresh"))
-                    if not emonio_fresh:
+                    if emonio_meta.get("fresh") is False:
+                        emonio_fresh = False
                         blockers.append("independent_emonio_stale")
+                    else:
+                        emonio_fresh = True
         elif isinstance(emonio_meta, Mapping):
             emonio_available = emonio_meta.get("status") == "available"
             emonio_fresh = bool(emonio_meta.get("fresh"))
@@ -164,6 +185,19 @@ class SupervisedRegulationEngine:
         max_discharge = int((limits or {}).get("max_discharge_w", 0) or 0)
         if max_charge <= 0 or max_discharge <= 0:
             blockers.append("battery_bounds_unavailable")
+        max_charge = min(max_charge, REVIEWED_PASSIVE_LIMITS["bup_w"][1])
+        max_discharge = min(max_discharge,
+                            -REVIEWED_PASSIVE_LIMITS["blo_w"][0])
+        faults = frame.measurements.get("fault_indicators")
+        if (faults is not None and faults.quality in ("valid", "derived") and
+                isinstance(faults.value, Mapping)):
+            if faults.value.get("active") or faults.value.get("unknown_active"):
+                blockers.append("active_fault_or_warning")
+        bms_raw = frame.measurements.get("bms_alarm_raw")
+        if (bms_raw is not None and bms_raw.quality in ("valid", "derived") and
+                isinstance(bms_raw.value, Mapping) and
+                bms_raw.value.get("protection_bits")):
+            blockers.append("bms_protection_active")
 
         difference = None
         if (pcc is not None and emonio_total is not None and
@@ -194,9 +228,10 @@ class SupervisedRegulationEngine:
         current = int(round(float(pcc)))
         target = int(self.config.target_pcc_w)
         error = target - current
+        gdes_low, gdes_high = REVIEWED_PASSIVE_LIMITS["gdes_w"]
         if abs(error) <= int(self.config.deadband_w):
-            proposed_gdes = current
-            changed = False
+            proposed_gdes = max(gdes_low, min(gdes_high, current))
+            changed = proposed_gdes != current
         else:
             step = max(1, int(self.config.max_step_w))
             delta = max(-step, min(step, error))
@@ -204,6 +239,7 @@ class SupervisedRegulationEngine:
                     self._last_proposed_gdes_w is not None else current)
             proposed_gdes = int(base + delta) if self._last_proposed_gdes_w is not None \
                 else int(current + delta)
+            proposed_gdes = max(gdes_low, min(gdes_high, proposed_gdes))
             changed = proposed_gdes != current
         rate_limited = False
         if (now_monotonic is not None and self._last_proposal_monotonic is not None
@@ -239,9 +275,9 @@ class SupervisedRegulationEngine:
         control_proposal_body = {
             "values": {
                 "energy_storage_mode": int(self.config.required_operating_mode),
-                "passive_manual_gdes": int(proposed_gdes),
-                "passive_battery_min": -int(max_discharge),
-                "passive_battery_max": int(max_charge),
+                "gdes_w": int(proposed_gdes),
+                "blo_w": -int(max_discharge),
+                "bup_w": int(max_charge),
             },
             "required_existing_authorization_scopes": [
                 "passive_schedule", "operating_mode"],
@@ -272,6 +308,8 @@ class SupervisedRegulationEngine:
             "physical_write_capability": False,
             "requires_existing_control_authorization": True,
             "control_path": "existing_authorized_interactive_control_review_apply_restore",
+            "automatic_physical_execution": False,
+            "requires_operator_transfer": True,
             "generated_at": timestamp or iso_now(),
             "frame_cycle_id": frame.cycle_id,
         }

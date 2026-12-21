@@ -3,7 +3,9 @@
 // preparation/display endpoints; no physical command is transmitted here.
 import {
   controlInventory, controlProfiles, controlProfile, controlProfileSave,
-  controlProfileCompare, controlProfileReproduce, emsSupervisedRegulation,
+  controlProfileCompare, controlProfileReproduce,
+  controlProfileReproduceTransfer, emsSupervisedRegulation,
+  emsSupervisedRegulationTransfer,
 } from "./api.js";
 
 const state = {
@@ -567,6 +569,44 @@ async function reproduceSelectedProfile() {
     details.append(el("summary", {}, "Plan JSON (copyable for audit)"));
     details.append(jsonPre(plan));
     wrap.append(details);
+    const transferRow = el("div", {className: "control-extension-row"});
+    const transferButton = el("button", {type: "button", id: "profile-reproduce-transfer",
+      title: "Copy eligible saved-profile values into the existing guarded control session proposed values; no review, apply or transmission occurs"},
+      "Transfer eligible reproduction to Inverter Control proposal (no transmission)");
+    const transferStatus = el("p", {className: "control-extension-status", id: "profile-reproduce-transfer-status"},
+      "Transfer requires an active authorized Inverter Control session and copies proposed values only; explicit review/apply/restore remain manual.");
+    const transferAllowed = plan.identity_match === true &&
+      (plan.blocked_changes || []).length === 0 &&
+      (plan.steps || []).length > 0;
+    if (!transferAllowed) {
+      transferButton.disabled = true;
+      transferButton.textContent = (plan.blocked_changes || []).length
+        ? "Transfer unavailable — blocked changes present"
+        : "Transfer unavailable — no eligible changes";
+    } else {
+      transferButton.addEventListener("click", async () => {
+        const targetName = plan.target_profile || target;
+        transferButton.disabled = true;
+        setStatus(transferStatus, "Transferring eligible profile values into existing guarded control proposal (no transmission)…");
+        try {
+          const result = await controlProfileReproduceTransfer(targetName, state.deviceId);
+          setStatus(transferStatus,
+            `Transferred ${result.target_profile || targetName} into the existing guarded session proposal (${result.request_status}; physical_transmission=${result.physical_transmission}). Explicit review/apply/restore remain manual.`,
+            "ok");
+          transferButton.textContent = "Transferred to guarded session proposal";
+          window.dispatchEvent(new CustomEvent("ari:control-proposal-transferred", {
+            detail: {deviceId: state.deviceId, source: "configuration_profile",
+                     profile: targetName},
+          }));
+        } catch (error) {
+          setStatus(transferStatus, `Transfer refused: ${errorText(error)}`, "error");
+          transferButton.disabled = false;
+        }
+      });
+    }
+    transferRow.append(transferButton);
+    wrap.append(el("h4", {}, "Existing guarded control workflow transfer"), transferRow,
+      transferStatus);
     e.reproduceResult.replaceChildren(wrap);
     setStatus(e.reproduceStatus, `Prepared advisory plan ${plan.current_profile} → ${plan.target_profile}: ${(plan.steps || []).length} step(s), ${(plan.blocked_changes || []).length} blocked; nothing transmitted.`, "ok");
   } catch (error) {
@@ -675,6 +715,42 @@ function renderAdvisory() {
     storedDetails.append(jsonPre(stored.supervised_regulation));
     wrap.append(storedDetails);
   }
+  const transferRow = el("div", {className: "control-extension-row"});
+  const transferButton = el("button", {type: "button", id: "control-ems-advisory-transfer",
+    title: "Copy eligible advisory values into the existing guarded control session proposed values; no review, apply or transmission occurs"},
+    "Transfer to Inverter Control proposal (no transmission)");
+  const transferStatus = el("p", {className: "control-extension-status", id: "control-ems-advisory-transfer-status"},
+    "Transfer copies proposed values only into an active authorized session; review, apply and restoration remain explicit manual actions.");
+  const canTransfer = status === "proposal_ready" && proposal &&
+    proposal.change_requested === true;
+  if (!canTransfer) {
+    transferButton.disabled = true;
+    transferButton.textContent = status === "proposal_ready" && proposal
+      ? "No change requested (within deadband)"
+      : "Transfer unavailable — proposal blocked/not ready";
+  } else {
+    transferButton.addEventListener("click", async () => {
+      if (!state.deviceId) return;
+      transferButton.disabled = true;
+      setStatus(transferStatus, "Transferring eligible advisory values into the existing guarded control proposal (no transmission)…");
+      try {
+        const result = await emsSupervisedRegulationTransfer(state.deviceId);
+        setStatus(transferStatus,
+          `Transferred advisory proposal into the existing guarded control session proposed values (${result.request_status}; physical_transmission=${result.physical_transmission}). Explicit review/apply/restore remain manual.`,
+          "ok");
+        transferButton.textContent = "Transferred to guarded session proposal";
+        window.dispatchEvent(new CustomEvent("ari:control-proposal-transferred", {
+          detail: {deviceId: state.deviceId, source: "ems_advisory"},
+        }));
+      } catch (error) {
+        setStatus(transferStatus, `Transfer refused: ${errorText(error)}`, "error");
+        transferButton.disabled = false;
+      }
+    });
+  }
+  transferRow.append(transferButton);
+  wrap.append(el("h4", {}, "Existing guarded control workflow transfer"), transferRow,
+    transferStatus);
   wrap.append(el("p", {className: "control-extension-status"},
     "Inspection only: EMS has no transport or write path. Any physical execution must use the existing explicit authorization, preflight, gateway, readback and restoration workflow in this Inverter Control panel."));
   e.advisoryContent.replaceChildren(wrap);

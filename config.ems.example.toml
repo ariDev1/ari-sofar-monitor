@@ -122,6 +122,8 @@ target_pcc_w = 0                # normalized import-positive PCC target
 deadband_w = 10
 max_step_w = 100
 min_update_interval_s = 10.0
+# Background/evaluation cadence for advisory inspections (0.5..60 s).
+evaluation_interval_s = 2.0
 require_independent_emonio = true
 # independent_emonio_max_abs_difference_w = 200
 required_operating_mode = 3     # Passive Mode prerequisite for Gdes/Blo/Bup

@@ -3,8 +3,8 @@
 // trend geometry, qualification indicators and control audit events.
 import {
   catalogue as queryCatalogue, calculatedSample as queryCalculatedSample,
-  controlEvents as queryControlEvents, sample as querySample,
-  series as querySeries,
+  controlEvents as queryControlEvents, emonioHistory as queryEmonioHistory,
+  sample as querySample, series as querySeries,
 } from "./api.js";
 import {renderTimeSeriesChart} from "./chart.js";
 import {formatValue} from "./formatting.js";
@@ -33,7 +33,14 @@ const RESPONSE_SOURCES = Object.freeze([
   {id: "battery", short: "Battery", group: "battery", location: "inverter"},
   {id: "pv", short: "DC input", group: "pv", location: "inverter"},
   {id: "internal", short: "Internal", group: "internal", location: "inverter"},
+  {id: "emonio", short: "Emonio P3 (independent)", group: "emonio",
+    location: "emonio", independent: true},
 ]);
+const EMONIO_FIELDS = Object.freeze(["P", "Q", "U", "I", "S", "PF"]);
+const EMONIO_CHANNEL_SUFFIX = Object.freeze({
+  P: "active_power_w", Q: "reactive_power_var", U: "voltage_v",
+  I: "current_a", S: "apparent_power_va", PF: "power_factor",
+});
 const DEFAULT_CHANNELS = Object.freeze([
   {source: "battery", field: "P", phase: "total"},
   {source: "grid_pcc", field: "P", phase: "total"},
@@ -89,6 +96,23 @@ const text = (nodeValue, value) => {
 
 const sourceById = id => RESPONSE_SOURCES.find(item => item.id === id) || null;
 const descriptorKey = item => `${item.source}|${item.field}|${item.phase}`;
+const isEmonioSource = source => Boolean(source && source.id === "emonio");
+function emonioChannel(field, phase) {
+  const suffix = EMONIO_CHANNEL_SUFFIX[field];
+  return suffix ? `emonio_${phase}_${suffix}` : null;
+}
+function seriesForSource(source, field, available) {
+  if (isEmonioSource(source)) {
+    if (!EMONIO_FIELDS.includes(field)) return [];
+    return PHASES.map(phase => ({
+      phase, field, channel: emonioChannel(field, phase), independent: true,
+    })).filter(item => item.channel);
+  }
+  return seriesFor(source.group, source.location, field, available);
+}
+function allowedFieldsForSource(source) {
+  return isEmonioSource(source) ? EMONIO_FIELDS : (FIELDS[source.group] || []);
+}
 
 function unitFor(field) {
   return UNIT_BY_FIELD[field] || "";
@@ -128,8 +152,8 @@ function colourEntries(entries) {
   const palette = colorPalette();
   entries.forEach((entry, index) => {
     const source = entry.source;
-    const base = seriesColor(source.group, entry.descriptor.field,
-      entry.descriptor.phase, entry.channel || "");
+    const base = seriesColor(isEmonioSource(source) ? "ac" : source.group,
+      entry.descriptor.field, entry.descriptor.phase, entry.channel || "");
     let color = base || palette[0];
     if (used.has(color)) {
       color = palette.find(value => !used.has(value)) ||
@@ -137,7 +161,8 @@ function colourEntries(entries) {
     }
     used.add(color);
     entry.color = color;
-    entry.marker = channelMarker(entry.descriptor.phase, source.group);
+    entry.marker = channelMarker(entry.descriptor.phase,
+      isEmonioSource(source) ? "ac" : source.group);
     entry.colorClass = `response-${index}`;
   });
 }
@@ -169,6 +194,7 @@ export const responseState = {
   eventsLoaded: false, eventsWindowKey: null, recentEvents: [],
   controller: null, fetchGeneration: 0, lastRefreshAt: 0, pollTimer: null,
   renderFrame: null, renderSignature: "", status: "",
+  emonioStatus: null, emonioWarning: "",
   plotUnits: [], plotNodes: new Map(), configInitialized: false,
   resizeObserver: null, partial: false, lastError: null,
 };
@@ -180,7 +206,7 @@ function storageKey(deviceId) {
 function normalizeChannel(item) {
   if (!item || typeof item !== "object") return null;
   const source = sourceById(item.source);
-  if (!source || !FIELDS[source.group]?.includes(item.field) ||
+  if (!source || !allowedFieldsForSource(source).includes(item.field) ||
       !PHASES.includes(item.phase)) return null;
   return {source: source.id, field: item.field, phase: item.phase};
 }
@@ -254,8 +280,8 @@ function resolvedChannels() {
   for (const descriptor of responseState.channels) {
     const source = sourceById(descriptor.source);
     if (!source) continue;
-    const matches = seriesFor(source.group, source.location,
-      descriptor.field, responseState.definitions);
+    const matches = seriesForSource(source, descriptor.field,
+      responseState.definitions);
     const found = matches.find(item => item.phase === descriptor.phase) || null;
     const channel = found?.channel || null;
     const entry = {
@@ -278,15 +304,16 @@ function defaultChannelsForDevice() {
   const available = responseState.definitions;
   const preferred = DEFAULT_CHANNELS.filter(item => {
     const source = sourceById(item.source);
-    return source && seriesFor(source.group, source.location, item.field,
-      available).some(series => series.phase === item.phase);
+    return source && seriesForSource(source, item.field, available)
+      .some(series => series.phase === item.phase);
   });
   if (preferred.length) return preferred.map(item => ({...item}));
   const fallback = [];
   for (const source of RESPONSE_SOURCES) {
+    if (isEmonioSource(source)) continue;
     for (const field of FIELDS[source.group]) {
       if (field !== "P") continue;
-      const series = seriesFor(source.group, source.location, field, available);
+      const series = seriesForSource(source, field, available);
       const total = series.find(item => item.phase === "total") || series[0];
       if (total) {
         fallback.push({source: source.id, field, phase: total.phase});
@@ -406,11 +433,23 @@ function classifyResponseEvent(event) {
   if (type === "interactive_control_apply_requested" ||
       type === "interactive_control_restore_requested") {
     const status = String(payload.status || "");
+    const isRestore = type.includes("restore");
     if (/REFUSED|rejected/i.test(`${status} ${payload.result_classification || ""}`)) {
       return {
         ...base, state: "refused",
-        label: type.includes("restore") ? "Restoration refused" : "Command refused",
+        label: isRestore ? "Restoration refused" : "Command refused",
         summary: payload.error_category || payload.summary || status || "No write transmitted",
+      };
+    }
+    if (payload.executed === true ||
+        /PHYSICAL_WRITE|PHYSICAL_RESTORATION|ALREADY_ORIGINAL/i.test(status)) {
+      const change = changeLabel(payload.changes || {});
+      return {
+        ...base, state: "requested", parameterChange: false,
+        label: isRestore ? "Restore requested"
+          : `Requested${change ? ` · ${change}` : ""}`,
+        summary: payload.summary || status ||
+          (isRestore ? "Restore requested" : "Apply requested"),
       };
     }
   }
@@ -469,12 +508,15 @@ function renderSummary(entries, events) {
   text(el.configSummary, `Channels & axes · ${channelCount}`);
   const verified = events.filter(item => item.state === "verified").length;
   const other = events.length - verified;
-  const status = responseState.lastError || responseState.status ||
+  const baseStatus = responseState.lastError || responseState.status ||
     (responseState.paused ? `Display paused · ${verified} verified change${verified === 1 ? "" : "s"}` +
       (other ? ` · ${other} other outcome${other === 1 ? "" : "s"}` : "") : "");
+  const emonioWarning = entries.some(item => isEmonioSource(item.source)) ?
+    responseState.emonioWarning : "";
+  const status = [baseStatus, emonioWarning].filter(Boolean).join(" · ");
   text(el.cardStatus, status);
   el.cardStatus.hidden = !status;
-  el.cardStatus.dataset.tone = responseState.lastError ? "warning" : "";
+  el.cardStatus.dataset.tone = (responseState.lastError || emonioWarning) ? "warning" : "";
 }
 
 function syncControls() {
@@ -569,11 +611,12 @@ function populateFieldSelect() {
   const source = sourceById(el.source.value) || RESPONSE_SOURCES[0];
   const current = el.field.value;
   el.field.replaceChildren();
-  for (const field of FIELDS[source.group]) {
+  const fields = allowedFieldsForSource(source);
+  for (const field of fields) {
     el.field.append(node("option", {value: field},
       FIELD_NAMES[field] || fieldLabel(field)));
   }
-  if (FIELDS[source.group].includes(current)) el.field.value = current;
+  if (fields.includes(current)) el.field.value = current;
   renderPhaseChoices();
 }
 
@@ -582,8 +625,7 @@ function renderPhaseChoices() {
   if (!el) return;
   const source = sourceById(el.source.value) || RESPONSE_SOURCES[0];
   const field = el.field.value;
-  const matches = seriesFor(source.group, source.location, field,
-    responseState.definitions);
+  const matches = seriesForSource(source, field, responseState.definitions);
   el.phases.replaceChildren();
   if (!matches.length) {
     el.phases.append(node("span", {className: "control-note"},
@@ -629,8 +671,7 @@ function addSelectedChannels() {
   const source = sourceById(el.source.value);
   if (!source) return;
   const field = el.field.value;
-  const matches = seriesFor(source.group, source.location, field,
-    responseState.definitions);
+  const matches = seriesForSource(source, field, responseState.definitions);
   const existing = new Set(responseState.channels.map(descriptorKey));
   let added = 0;
   for (const input of el.phases.querySelectorAll(
@@ -797,7 +838,7 @@ function renderLegend(entries, events) {
     marker.textContent = "┆ " + [...counts.entries()].map(([state, count]) =>
       `${state}${state === "verified" ? " change" : ""} (${count})`).join(" · ");
     marker.title = "Verified readback parameter changes are plotted as change markers. " +
-      "Refused, failed, uncertain or unverified commands use distinct marker classes " +
+      "Requested, refused, failed, uncertain or unverified commands use distinct marker classes " +
       "and never appear as verified parameter changes.";
     el.legend.append(marker);
   }
@@ -895,6 +936,17 @@ function renderSampleInspector(entries) {
     ["Observed (UTC)", time],
     ["Source identity", sampleIdentity(selected.channel, sample)],
   ];
+  if (sample.independent_measurement_source) {
+    rows.push(
+      ["Source classification", "Independent Emonio measurement; not a SOFAR measurement"],
+      ["Viewer source", sample.source_type || sample.source || "emonio_viewer_live_api"],
+      ["Measurement location", sample.measurement_location || "—"],
+      ["Boundary note", sample.boundary_note || "—"],
+      ["Point provenance", JSON.stringify(sample.provenance || null)],
+      ["Viewer request provenance", JSON.stringify(sample.viewer_provenance || null)],
+      ["Viewer diagnostics / register map", JSON.stringify(sample.viewer_diagnostics || null)],
+    );
+  }
   for (const [key, value] of rows) {
     dl.append(node("dt", {}, key), node("dd", {}, String(value ?? "—")));
   }
@@ -985,6 +1037,7 @@ function renderResponse() {
       const series = group.entries.map(entry => {
         const samples = entry.channel ?
           (responseState.pages.get(entry.channel) || []) : [];
+        const independent = isEmonioSource(entry.source);
         return {
           key: entry.key,
           label: entry.label,
@@ -992,15 +1045,15 @@ function renderResponse() {
           color: entry.color,
           marker: entry.marker,
           strokeWidth: 1.8,
-          estimated: isEstimatedHistoryChannel(entry.channel || "") ||
-            samples.some(item => item.estimated === true),
+          estimated: !independent && (isEstimatedHistoryChannel(entry.channel || "") ||
+            samples.some(item => item.estimated === true)),
           points: samples.map(sample => ({
             time: Date.parse(sample.response_received_at || sample.observed_at),
             value: sample.value,
             key: sampleIdentity(entry.channel, sample),
             sample,
             indicator: measurementIndicator(sample, {
-              direction: entry.descriptor.field === "P" ?
+              direction: !independent && entry.descriptor.field === "P" ?
                 activePowerDirection(entry.channel, sample.value) : undefined,
             }),
           })),
@@ -1050,9 +1103,53 @@ function queueRender() {
   responseState.renderFrame = requestAnimationFrame(() => renderResponse());
 }
 
-async function loadChannel(entry, startISO, endISO, incremental, signal) {
+async function loadChannel(entry, startISO, endISO, incremental, signal,
+                          emonioCache = null) {
   const channel = entry.channel;
   const previous = responseState.pages.get(channel) || [];
+  if (isEmonioSource(entry.source)) {
+    if (!emonioCache) {
+      return {channel, samples: previous, partial: false, failures: null,
+              error: "Emonio history cache unavailable"};
+    }
+    if (emonioCache.error) {
+      return {
+        channel, samples: previous, partial: false, failures: null,
+        error: `Emonio live history unavailable · ${emonioCache.error?.message || emonioCache.error}`,
+        emonioStatus: responseState.emonioStatus,
+      };
+    }
+    const payload = await emonioCache.promise;
+    const series = payload?.series?.[channel] || null;
+    const status = payload ? {
+      status: payload.status, fresh: payload.fresh,
+      metadata: payload.metadata || {error: null},
+      sample_count: payload.sample_count,
+      available_sample_count: payload.available_sample_count,
+    } : null;
+    const samples = (series?.points || []).map(point => ({
+      ...point,
+      response_received_at: point.timestamp,
+      observed_at: point.observed_at || point.timestamp,
+      unit: point.unit || series?.unit || entry.unit,
+      measurement_id: null,
+      independent_measurement_source: true,
+      semantic_status: "independent_measured",
+      validation_status: point.quality,
+      source_type: payload?.metadata?.source_type || "viewer_api",
+      measurement_location: payload?.metadata?.measurement_location || null,
+      boundary_note: payload?.metadata?.boundary_note || null,
+      provenance: point.provenance || null,
+      viewer_provenance: payload?.metadata?.provenance || null,
+      viewer_diagnostics: payload?.metadata?.diagnostics || null,
+    })).filter(sample => sample.timestamp >= startISO &&
+      sample.timestamp <= endISO)
+      .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+    return {
+      channel, samples, partial: false, failures: null,
+      emonioStatus: status,
+    };
+  }
   const calculated = isCalculatedHistoryChannel(channel);
   const cursorOptions = calculated ? {compact: 1} : {};
   try {
@@ -1134,8 +1231,25 @@ async function refreshResponse(force = false, {fetchEvents = false} = {}) {
     const eventsPromise = needEvents ?
       queryControlEvents(deviceId, startISO, endISO, controller.signal)
         .catch(() => null) : Promise.resolve(null);
+    const emonioEntries = entries.filter(entry => isEmonioSource(entry.source));
+    const emonioCache = {entries: emonioEntries, payload: null, error: null,
+      promise: null};
+    if (emonioEntries.length) {
+      emonioCache.promise = queryEmonioHistory({
+        start: startISO, end: endISO,
+        channels: emonioEntries.map(entry => entry.channel).join(","),
+      }, controller.signal).then(payload => {
+        emonioCache.payload = payload;
+        return payload;
+      }).catch(error => {
+        if (error?.name === "AbortError") throw error;
+        emonioCache.error = error;
+        return null;
+      });
+    }
     const result = await Promise.all(entries.map(entry =>
-      loadChannel(entry, startISO, endISO, incremental, controller.signal)));
+      loadChannel(entry, startISO, endISO, incremental, controller.signal,
+                  emonioCache)));
     const eventsPayload = await eventsPromise;
     if (generation !== responseState.fetchGeneration ||
         deviceId !== responseState.deviceId) return;
@@ -1148,6 +1262,7 @@ async function refreshResponse(force = false, {fetchEvents = false} = {}) {
     const failures = new Map(responseState.failures);
     let partial = false;
     let errors = [];
+    let emonioStatus = responseState.emonioStatus;
     for (const item of result) {
       if (item.error) {
         errors.push(`${item.channel}: ${item.error}`);
@@ -1157,6 +1272,7 @@ async function refreshResponse(force = false, {fetchEvents = false} = {}) {
       pages.set(item.channel, item.samples);
       failures.set(item.channel, item.failures);
       partial = partial || item.partial;
+      if (item.emonioStatus) emonioStatus = item.emonioStatus;
     }
     responseState.pages = pages;
     responseState.failures = failures;
@@ -1165,6 +1281,28 @@ async function refreshResponse(force = false, {fetchEvents = false} = {}) {
     responseState.lastError = errors.length ?
       `History unavailable for ${errors.join("; ")}` : null;
     responseState.status = partial ? "Showing bounded sample window" : "";
+    responseState.emonioStatus = emonioStatus;
+    let emonioWarning = "";
+    if (emonioEntries.length && emonioStatus) {
+      const state = String(emonioStatus.status || "unknown");
+      if (state === "disabled") {
+        emonioWarning = "Emonio live source disabled in configuration";
+      } else if (state === "stale" || emonioStatus.fresh === false &&
+                 state === "available") {
+        emonioWarning = "Emonio live source stale";
+      } else if (state !== "available") {
+        const detail = emonioStatus.metadata?.error ?
+          `: ${emonioStatus.metadata.error}` : "";
+        emonioWarning = `Emonio live source ${state.replaceAll("_", " ")}${detail}`;
+      }
+    } else if (emonioEntries.length && emonioCache.error) {
+      emonioWarning = `Emonio live history unavailable: ${emonioCache.error?.message || emonioCache.error}`;
+    }
+    if (emonioEntries.length && emonioStatus?.fresh === false &&
+        String(emonioStatus.status) === "available") {
+      emonioWarning = "Emonio live sample not fresh";
+    }
+    responseState.emonioWarning = emonioWarning;
     queueRender();
   } catch (error) {
     if (error?.name === "AbortError" || controller.signal.aborted) return;
@@ -1241,6 +1379,8 @@ function resetDeviceRuntime() {
   responseState.lastRefreshAt = 0;
   responseState.lastError = null;
   responseState.status = "";
+  responseState.emonioStatus = null;
+  responseState.emonioWarning = "";
   responseState.plotUnits = [];
   responseState.plotNodes = new Map();
   responseState.axesKey = "";

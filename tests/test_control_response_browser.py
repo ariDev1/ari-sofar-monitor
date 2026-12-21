@@ -270,6 +270,7 @@ def test_response_chart_channels_live_markers_preferences_and_inspection(
             page.locator("#control-response-plots .control-chart-sample").first.click()
             page.locator("#control-response-sample .response-sample-value").wait_for(
                 state="visible", timeout=5000)
+            page.locator("#control-response-sample .response-sample-details > summary").click()
             sample_text = page.locator("#control-response-sample").inner_text()
             assert "Selected sample" in sample_text
             assert "Provenance & raw sample evidence" in sample_text
@@ -324,9 +325,17 @@ def test_response_chart_channels_live_markers_preferences_and_inspection(
                            "nodes => nodes.map(n => ({text: n.textContent}))"))
             refused = page.locator('.control-chart-event[data-command-state="refused"]')
             unverified = page.locator('.control-chart-event[data-command-state="unverified"]')
+            requested = page.locator('.control-chart-event[data-command-state="requested"]')
             assert refused.count() >= 1 and unverified.count() >= 1
+            assert requested.count() >= 1
             assert refused.first.get_attribute("data-parameter-change") == "false"
             assert unverified.first.get_attribute("data-parameter-change") == "false"
+            assert requested.first.get_attribute("data-parameter-change") == "false"
+            assert any("Requested" in (item["text"] or "")
+                       for item in page.locator(".control-chart-event-label").evaluate_all(
+                           "nodes => nodes.map(n => ({text: n.textContent}))"))
+            legend_text = page.locator("#control-response-legend").inner_text()
+            assert "requested" in legend_text and "verified" in legend_text
             assert page.locator("#control-response-legend .response-legend-item").count() == channels_before
             assert _response_summary(page).startswith("Live · 2 min")
 
@@ -531,4 +540,120 @@ def test_response_chart_responsive_themes_and_screenshots(tmp_path):
             assert not errors, errors
             browser.close()
     finally:
+        service["stop"]()
+
+
+def test_response_chart_emonio_independent_series_provenance_and_stale_warning(
+        tmp_path):
+    from ari_sofar.emonio_live import EmonioViewerApiSource
+    from test_capability_completion_browser import _services_config
+    from test_emonio_viewer_api import _ViewerServer
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_response_service(tmp_path)
+    viewer = _ViewerServer(timestamp=datetime.now(timezone.utc) - timedelta(seconds=20))
+    try:
+        # Seed several fresh independent Emonio samples inside the chart window.
+        runtime = service["runtime"]
+        runtime.ems_config = _services_config(
+            tmp_path, viewer.url, regulation_enabled=False)
+        source = EmonioViewerApiSource(
+            viewer_url=viewer.url, device_id="emonio-test", max_age_s=300)
+        base = datetime.now(timezone.utc) - timedelta(seconds=100)
+        expected_values = [102.5, 144.0, 168.5, 191.0]
+        for index, p_total in enumerate(expected_values):
+            viewer.timestamp = base + timedelta(seconds=index * 18)
+            viewer.update_defaults()
+            sample = viewer.payloads["/api/v1/devices/emonio-test"]["sample"]
+            sample["cycle_id"] = str(4242 + index)
+            sample["total"]["p"] = p_total
+            sample["phase_a"]["p"] = p_total * 0.25
+            sample["phase_b"]["p"] = -p_total * 0.1
+            sample["phase_c"]["p"] = p_total * 0.85
+            result = source.read(
+                now=(viewer.timestamp + timedelta(milliseconds=400)).isoformat())
+            assert result["metadata"]["status"] == "available"
+            assert runtime.emonio_live_history.record(
+                result, recorded_at=viewer.timestamp.isoformat()) is True
+        seeded_count = runtime.emonio_live_history.sample_count
+        assert seeded_count == len(expected_values)
+
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 1024})
+            errors = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            page.on("console", lambda msg: errors.append(msg.text)
+                    if msg.type == "error" else None)
+            _open_control_workspace(page, service)
+            _wait_response(page)
+            # Add the independent Emonio P3 active power channel.
+            page.locator("#control-response-config > summary").click()
+            page.locator("#control-response-source").select_option("emonio")
+            page.locator("#control-response-field").select_option("P")
+            page.locator('#control-response-phase-total').check()
+            page.locator("#control-response-add").click()
+            page.locator(
+                '#control-response-legend .response-legend-item').filter(
+                has_text="Emonio P3 (independent) · power · Total").wait_for(
+                timeout=10000)
+            page.wait_for_function("""() => {
+              const trace = document.querySelector(
+                '#control-response-plots .control-chart-series[data-series="emonio|P|total"]');
+              const sofar = document.querySelector(
+                '#control-response-plots .control-chart-series[data-series="grid_pcc|P|total"]');
+              return trace && sofar && (trace.getAttribute('d') || '').trim() &&
+                (sofar.getAttribute('d') || '').trim();
+            }""", timeout=15000)
+            # SOFAR and independent Emonio traces coexist in the same W plot,
+            # and the Emonio series is explicitly marked independent in the legend.
+            w_plot = page.locator('#control-response-plots .response-plot[data-unit="W"]')
+            assert w_plot.locator('.control-chart-series[data-series="emonio|P|total"]').count() == 1
+            assert w_plot.locator('.control-chart-series[data-series="grid_pcc|P|total"]').count() == 1
+            legend_text = page.locator("#control-response-legend").inner_text()
+            assert "Grid PCC" in legend_text and "Emonio P3 (independent)" in legend_text
+            assert "4 channels" in w_plot.locator(".response-plot-meta").inner_text()
+
+            # Select an Emonio sample and verify independent provenance is shown.
+            emonio_sample = page.locator(
+                '#control-response-plots .control-chart-sample[data-series="emonio|P|total"]').first
+            emonio_sample.wait_for(state="visible", timeout=10000)
+            emonio_sample.click()
+            page.locator("#control-response-sample .response-sample-value").wait_for(
+                state="visible", timeout=5000)
+            page.locator("#control-response-sample .response-sample-details > summary").click()
+            sample_text = page.locator("#control-response-sample").inner_text()
+            assert "Independent Emonio measurement; not a SOFAR measurement" in sample_text
+            assert "mapped_phase" in sample_text
+            assert "P3-3.0.79-verified" in sample_text
+            assert "Boundary note" in sample_text
+            page.locator("#control-response-sample .response-sample-close").click()
+
+            # Stale independent Emonio sample updates status without appending
+            # or repeating chart points and surfaces a clear source warning.
+            stale = source.read(
+                now=(viewer.timestamp + timedelta(seconds=600)).isoformat())
+            assert stale["metadata"]["status"] == "stale"
+            assert runtime.emonio_live_history.record(
+                stale, recorded_at=datetime.now(timezone.utc).isoformat()) is False
+            assert runtime.emonio_live_history.sample_count == seeded_count
+            # Trigger an immediate chart refresh with a range change.
+            page.locator("#control-response-window").select_option("300")
+            page.wait_for_function("""() => /Emonio live source stale/.test(
+                document.getElementById('control-response-message')?.textContent || '')""",
+                timeout=15000)
+            status_text = page.locator("#control-response-message").inner_text()
+            assert "Emonio live source stale" in status_text
+            # Retained chart samples still exist; no fabricated point was added.
+            assert page.locator(
+                '#control-response-plots .control-chart-sample[data-series="emonio|P|total"]').count() >= len(expected_values)
+            assert runtime.emonio_live_history.sample_count == seeded_count
+            assert not errors, errors
+            page.close()
+            browser.close()
+    finally:
+        try:
+            viewer.close()
+        except Exception:
+            pass
         service["stop"]()

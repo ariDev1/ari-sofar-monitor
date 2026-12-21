@@ -25,7 +25,8 @@ from ari_sofar.control.interactive import control_events as _control_events
 from ari_sofar.control.interactive import activity_log as _activity_log
 from ari_sofar.control.profiles import (
     ControlProfileRepository, build_control_profile,
-    build_reproduction_plan, compare_profiles)
+    build_reproduction_plan, compare_profiles,
+    eligible_profile_propose_values)
 from ari_sofar.control import system_log as _system_log
 from ari_sofar.control.progress import Operation
 
@@ -287,6 +288,79 @@ async def control_profile_reproduce(request):
         "plan": plan,
         "physical_transmission": False,
         "physical_write_capability": False,
+    })
+
+
+async def control_profile_reproduce_transfer(request):
+    runtime = _runtime(request)
+    body = await _json_object(request)
+    if body:
+        raise web.HTTPBadRequest(
+            text="Profile reproduction transfer accepts an empty JSON object only")
+    device_id = request.match_info.get("device_id") or request.query.get("device_id")
+    if not isinstance(device_id, str) or not device_id:
+        raise web.HTTPBadRequest(text="device_id is required")
+    _profile_device(runtime, device_id)
+    name = request.match_info.get("profile_name")
+    try:
+        target = await asyncio.to_thread(
+            _profile_repository(runtime).load, name)
+        state = await asyncio.to_thread(
+            _manager(request).state, device_id)
+        current = await asyncio.to_thread(
+            build_control_profile, state, name="current",
+            label="Current persisted/verified state")
+        plan = await asyncio.to_thread(
+            build_reproduction_plan, target, current)
+    except FileNotFoundError as exc:
+        raise web.HTTPNotFound(text=str(exc)) from exc
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    values, errors = await asyncio.to_thread(
+        eligible_profile_propose_values, target, current, plan=plan)
+    if errors or values is None:
+        return web.json_response({
+            "contract": "control_configuration_profile_transfer_v1",
+            "request_status": "failure",
+            "error_category": "profile_not_transferable",
+            "error_message": "; ".join(errors),
+            "blockers": errors,
+            "transferred": False,
+            "physical_transmission": False,
+            "physical_write_capability": False,
+            "requires_existing_control_authorization": True,
+        }, status=409)
+    result = await asyncio.to_thread(
+        _manager(request).propose, device_id, {"values": values})
+    if result.get("request_status") != "success":
+        return web.json_response({
+            "contract": "control_configuration_profile_transfer_v1",
+            "request_status": "failure",
+            "error_category": result.get("error_category") or "proposal_refused",
+            "error_message": result.get("error_message") or
+                "Existing guarded control workflow refused the profile proposal",
+            "blockers": list(result.get("errors") or []),
+            "transferred": False,
+            "physical_transmission": False,
+            "physical_write_capability": False,
+            "requires_existing_control_authorization": True,
+        }, status=409)
+    return web.json_response({
+        "contract": "control_configuration_profile_transfer_v1",
+        "request_status": "success",
+        "transferred": True,
+        "target_profile": target.get("name"),
+        "physical_transmission": False,
+        "physical_write_capability": False,
+        "automatic_physical_execution": False,
+        "requires_existing_control_authorization": True,
+        "requires_review_apply": True,
+        "eligible_values": values,
+        "changed_values": result.get("changed_values") or {},
+        "proposed_values": result.get("proposed_values") or {},
+        "note": ("Eligible saved profile values were copied into the existing "
+                 "guarded control session proposed values only. No review, apply "
+                 "or transmission occurred."),
     })
 
 
@@ -724,6 +798,9 @@ def register_control_routes(app):
     app.router.add_post(
         "/api/v1/control/profiles/{profile_name}/reproduce",
         control_profile_reproduce)
+    app.router.add_post(
+        "/api/v1/control/profiles/{profile_name}/reproduce/transfer",
+        control_profile_reproduce_transfer)
     app.router.add_post("/api/v1/ems/devices/{device_id}/control/session",
                         control_session_start)
     app.router.add_post("/api/v1/ems/devices/{device_id}/control/propose",
