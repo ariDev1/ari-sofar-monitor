@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/static/css/control.css?v=0.9.2.5">
   <link rel="stylesheet" href="/static/css/system-log.css?v=0.9.2.5">
   <link rel="stylesheet" href="/static/css/research-recording.css?v=0.9.2.5">
+  <link rel="stylesheet" href="/static/css/capabilities.css?v=0.9.2.5">
   <script type="module" src="/static/js/app.js?v=0.9.2.5"></script>
 </head>
 <body>
@@ -89,6 +90,39 @@
     <div id="ac-matrices" class="ac-matrices"></div>
     <div id="ac-consistency" class="ac-consistency" hidden>
       <div id="phase-sums" class="derived-values" aria-label="Calculated phase-sum comparisons"></div>
+    </div>
+  </section>
+  <section class="emonio-strip" id="emonio-strip" aria-label="Independent Emonio live measurements">
+    <div class="emonio-head">
+      <h2>Independent Emonio P3</h2>
+      <span class="emonio-badge" id="emonio-status-badge" data-status="loading">Loading</span>
+      <span class="emonio-meta" id="emonio-freshness">Freshness —</span>
+      <span class="emonio-meta" id="emonio-phase-note">Phase alignment: A→L1 · B→L2 · C→L3</span>
+      <span class="emonio-meta" id="emonio-device-note">Emonio Viewer API</span>
+      <span class="emonio-note">Independent source · kept separate from SOFAR</span>
+      <span class="emonio-head-actions">
+        <button type="button" id="emonio-open" aria-controls="emonio-drawer" title="Open Emonio freshness, phase alignment and measurement provenance details">Details / provenance</button>
+        <button type="button" id="emonio-toggle" aria-expanded="true" aria-controls="emonio-body" title="Collapse or expand the independent Emonio comparison">Collapse</button>
+      </span>
+    </div>
+    <div class="emonio-body" id="emonio-body">
+      <div class="emonio-table-wrap">
+        <table class="emonio-table" id="emonio-compare-table" aria-label="Simultaneous SOFAR PCC and independent Emonio active and reactive power comparison">
+          <thead>
+            <tr><th>Quantity</th><th>L1 / A</th><th>L2 / B</th><th>L3 / C</th><th>TOTAL (meter)</th></tr>
+          </thead>
+          <tbody>
+            <tr data-emonio-row="sofar-p"><td id="emonio-sofar-label">SOFAR PCC active power P · selected device</td><td data-emonio-sofar-p="l1">—</td><td data-emonio-sofar-p="l2">—</td><td data-emonio-sofar-p="l3">—</td><td data-emonio-sofar-p="total">—</td></tr>
+            <tr data-emonio-row="emonio-p"><td>Emonio active P</td><td data-emonio-p="l1">—</td><td data-emonio-p="l2">—</td><td data-emonio-p="l3">—</td><td data-emonio-p="total">—</td></tr>
+            <tr data-emonio-row="emonio-q"><td>Emonio reactive Q</td><td data-emonio-q="l1">—</td><td data-emonio-q="l2">—</td><td data-emonio-q="l3">—</td><td data-emonio-q="total">—</td></tr>
+            <tr data-emonio-row="emonio-u"><td>Emonio voltage RMS</td><td data-emonio-u="l1">—</td><td data-emonio-u="l2">—</td><td data-emonio-u="l3">—</td><td data-emonio-u="total">—</td></tr>
+            <tr data-emonio-row="emonio-i"><td>Emonio current RMS</td><td data-emonio-i="l1">—</td><td data-emonio-i="l2">—</td><td data-emonio-i="l3">—</td><td data-emonio-i="total">—</td></tr>
+            <tr data-emonio-row="emonio-pf"><td>Emonio power factor</td><td data-emonio-pf="l1">—</td><td data-emonio-pf="l2">—</td><td data-emonio-pf="l3">—</td><td data-emonio-pf="total">—</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="emonio-meta emonio-provenance-line" id="emonio-provenance-line">Independent Emonio live source not loaded yet.</p>
+      <p class="emonio-meta emonio-provenance-line" id="emonio-source-line">Source —</p>
     </div>
   </section>
   <section class="dc-grid" aria-label="DC interface measurements">
@@ -377,6 +411,16 @@
       <summary>Previous recording sessions <span id="rr-history-summary" class="rr-hint">collapsed</span></summary>
       <div id="rr-history-body" class="rr-history-body" aria-live="polite"></div>
     </details>
+  </div>
+</aside>
+<aside class="drawer emonio-drawer" id="emonio-drawer" hidden aria-label="Independent Emonio live measurements and provenance">
+  <header><span>Independent Emonio P3 · live measurements and provenance</span><button type="button" id="emonio-drawer-close">Close</button></header>
+  <div id="emonio-drawer-body" class="drawer-body emonio-drawer"></div>
+</aside>
+<aside class="drawer control-extensions-drawer" id="control-extensions-drawer" hidden aria-label="Control capabilities, configuration profiles and EMS advisory">
+  <header><span>Control capabilities, profiles &amp; EMS advisory</span><button type="button" id="control-extensions-close">Close</button></header>
+  <div class="drawer-body">
+    <section class="control-card control-extension-host" id="control-capability-profiles" aria-label="Control capability maturity, configuration profiles and EMS advisory proposals">Loading capability maturity, profiles and EMS advisory inspection…</section>
   </div>
 </aside>
 <aside class="drawer" data-drawer="diagnostics" hidden aria-label="Communication diagnostics"><header><span>Diagnostics</span><button data-close type="button">Close</button></header><div id="diagnostics-body" class="drawer-body"></div></aside>

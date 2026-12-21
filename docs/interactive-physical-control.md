@@ -1754,3 +1754,18 @@ proposals and reproducible configuration profiles are documented in
 routes are read-only/additive (`/api/v1/control/inventory/{device_id}`,
 `/api/v1/control/profiles`); no new physical write endpoint, authorization
 broadening, gateway rule or production service restart was performed.
+
+
+## 35. Integrated capability, profile, Emonio and EMS inspection UI (2026-12-21)
+
+The Inverter Control panel's Details popover opens a compact read-only
+drawer with three collapsible sections (keeping the compact panel height unchanged): `Control capability maturity` (implemented / commissioned /
+firmware-restricted / unavailable with exact blockers), `Configuration
+profiles` (save, inspect, compare and prepare advisory reproduction plan), and
+`EMS advisory proposals` (inspection of on-demand read-only advisory
+evaluation, blockers and prepared proposal body; no apply control). The main
+Viewer adds a compact independent Emonio strip and provenance drawer showing
+live Emonio vs SOFAR PCC measurements, freshness, phase alignment and
+provenance. Existing authorization, preflight, gateway, readback, restoration
+and Labor read-only boundaries are unchanged; see
+[control capability completion](control-capabilities-completion.md) §9.

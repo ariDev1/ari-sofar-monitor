@@ -589,3 +589,27 @@ full contract and audit:
 Firmware-aware V120005/V112351 register and measurement interpretation is
 attached to capabilities, control state and EMS measurement frames without
 changing stored values, signs or write authority.
+
+
+## 18. Live Emonio Viewer API source, Viewer visibility and advisory inspection
+
+The Emonio live integration supports two read-only modes (disabled by default):
+
+* `viewer_url = "http://127.0.0.1:8787"` + explicit `device_id`: HTTP GET-only
+  reads from the already-running local ARI Emonio Viewer canonical API. The
+  Viewer remains the sole Modbus/TCP owner; EMS opens no Emonio connection,
+  never starts/stops Viewer recording and never sends Viewer commands.
+  `GET /api/v1/emonio/live` and the compact `Independent Emonio P3` Viewer strip
+  expose live values, freshness, phase alignment and provenance beside SOFAR.
+* `recordings_dir`/`file_path`: existing read-only `measurements.csv` tail for
+  offline or recorded Viewer data.
+
+`GET /api/v1/ems/devices/{device_id}/supervised-regulation` returns
+`ems_supervised_regulation_inspection_v1`: on-demand read-only advisory
+evaluation (when `[ems.regulation] enabled=true`, `proposal_only`), exact
+blockers, config, proposal/control-proposal body when ready, Emonio
+supervision state and latest stored evidence. The Inverter Control panel's
+`EMS advisory proposals` section displays this inspection-only view; it has no
+transport/write path and physical execution remains exclusively through the
+existing explicit authorization/preflight/gateway/readback/restoration control
+workflow.

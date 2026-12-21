@@ -137,6 +137,24 @@ def test_profile_reproduction_plan_encoded_steps_and_blocked_unresolved():
     bad_plan = build_reproduction_plan(bad_profile, current)
     assert any(item["field"] == "feed_in_limitation_mode"
                for item in bad_plan["blocked_changes"])
+    # Unresolved/watchdog/ramp/PCC changes carry exact outstanding blockers,
+    # never a claim that documentation alone makes them executable.
+    unresolved_state = _state()
+    unresolved_state["parameters"][1]["actual_physical_value"] = 30
+    unresolved_state["parameters"][1]["actual_raw_words"] = [30]
+    unresolved_state["ac_power_regulation"][8]["actual_physical_value"] = 50
+    unresolved_state["ac_power_regulation"][8]["actual_raw_words"] = [50]
+    unresolved_state["ac_power_regulation"][12]["actual_physical_value"] = 100
+    unresolved_state["ac_power_regulation"][12]["actual_raw_words"] = [100]
+    unresolved_profile = build_control_profile(unresolved_state, name="unresolved")
+    unresolved_plan = build_reproduction_plan(unresolved_profile, current)
+    blocked = {item["field"]: item for item in unresolved_plan["blocked_changes"]}
+    assert blocked["timeout_s"]["command_scope"] == "passive_scheduling"
+    assert "watchdog_write_not_implemented" in blocked["timeout_s"]["blocked_reason"]
+    assert "ramp_0x110A" in blocked["active_power_limit_speed"]["blocked_reason"]
+    assert "0x1069" in blocked["pcc_power_bias_w"]["blocked_reason"]
+    assert unresolved_plan["physical_transmission"] is False
+    assert unresolved_plan["physical_write_capability"] is False
 
 
 def test_profile_reproduction_plan_encoded_words_apply_on_virtual_bench():

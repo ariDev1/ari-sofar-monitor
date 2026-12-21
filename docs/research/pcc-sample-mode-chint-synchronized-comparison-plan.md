@@ -318,6 +318,57 @@ analysis.
   unproven. No write, firmware change or new control surface is justified.
   Read-only evidence/display is the correct next step.
 
+### 4.7 Installation-boundary reconciliation (2026-12-21 update)
+
+The actual ARI installation drawing dated 2026-12-19 establishes the physical
+boundaries that were previously listed as unknown:
+
+* **Emonio P3** measures upstream of both the experimental transformer-fed DC
+  circuit and the CHINT DTSU666. Its current/active/reactive values are the
+  vector sum of the transformer-fed branch and the inverter GRID/CHINT branch
+  (plus any shared upstream wiring/metering).
+* **CHINT DTSU666** measures the inverter GRID branch, downstream of Emonio.
+* The **three 50 uF delta capacitors** are connected to the physical LOAD
+  output of the inverter. The observed Emonio total Q (~-6.24 kvar in the
+  2026-12-14 29-record recording) is consistent in scale with an ideal
+  3 x 50 uF delta bank at ~387.7 V line-line (-7.08 kvar; equivalent ~44.1 uF
+  per branch at the observed voltages), with tolerance/harmonics/waveform/other
+  reactive paths remaining; SOFAR PCC Q/S/PF are mask-unsupported, so reactive
+  comparison is not possible from SOFAR PCC registers.
+
+Reconciliation of the historical simultaneous 2026-12-14 16:10:45 UTC Viewer
+screenshot (Emonio -55.5964/-70.8406/+152.4418 W, total +26.0048 W; SOFAR PCC
++10/+20/+10 W, total +40 W):
+
+* Per-phase differences are -65.60/-90.84/+142.44 W (6.6/9.1/14.2 LSB of the
+  10 W SOFAR phase word); they cancel in the total (-14.00 W). The similar total
+  is not phase agreement. At Emonio phase Q ~-2.0 to -2.25 kvar, the per-phase
+  differences correspond to ~1.8-3.6 degrees of effective phase/current-path
+  difference (scale check only: CT phase error, transformer branch vector,
+  capacitor/LOAD coupling, phase mapping and SOFAR internal processing remain
+  possible).
+* Emonio/SOFAR PCC current ratios in the screenshot are 1.206/1.179/1.310
+  (non-uniform); in the earlier recording overlap they are
+  1.153/1.146/1.316. A single scalar CT ratio cannot reconcile all phases.
+* Emonio includes the transformer-fed DC branch (PV-side input ~160-170 W in
+  the screenshot), which is not in the CHINT GRID branch; exact totals are
+  therefore not expected to match without separately measuring that branch.
+* SOFAR PCC registers have different scaling/availability from native CHINT
+  (10 mA unsigned current, 10 W active P, Q/S/PF unsupported/raw zero; native
+  CHINT uses its own F32 register map/scales). No documented native-CHINT
+  forwarding path exists. The leading hypothesis is that SOFAR PCC values are
+  inverter-processed feedback/telemetry (possibly derived from CHINT), not an
+  unmodified native CHINT image; transformed-native CHINT and
+  boundary/phase-calibration explanations remain compatible until a
+  synchronized passive native CHINT capture is compared with Emonio and SOFAR.
+
+The earlier section 4.5 statement that "physical boundaries are unknown" is
+superseded by this topology update; historical values, non-simultaneity
+qualifications and the need for synchronized native CHINT/Emonio/SOFAR capture
+remain unchanged. Full numerical analysis is in the
+[energy-balance residual investigation](energy-balance-residual-and-regulation-investigation.md)
+section 8.8; private reproducibility artifacts are outside Git.
+
 ## 5. Stale ARI `0x1029` read-only resolution path
 
 * **Last digital observation:** ARI `eps_control` raw `[0]` (documented

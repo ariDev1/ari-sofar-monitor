@@ -98,6 +98,19 @@ async function recordingPost(path, body = {}) {
   }
   return payload;
 }
+export const emonioLive = signal => get("/api/v1/emonio/live", signal);
+export const controlInventory = (id, signal) => get(
+  `/api/v1/control/inventory/${encodeURIComponent(id)}`, signal);
+export const controlProfiles = signal => get("/api/v1/control/profiles", signal);
+export const controlProfile = (name, signal) => get(
+  `/api/v1/control/profiles/${encodeURIComponent(name)}`, signal);
+export const controlProfileSave = body => postJson("/api/v1/control/profiles", body);
+export const controlProfileCompare = body => postJson(
+  "/api/v1/control/profiles/compare", body);
+export const controlProfileReproduce = (name, body) => postJson(
+  `/api/v1/control/profiles/${encodeURIComponent(name)}/reproduce`, body);
+export const emsSupervisedRegulation = (id, signal) => get(
+  `/api/v1/ems/devices/${encodeURIComponent(id)}/supervised-regulation`, signal);
 export const emsStatus = signal => get("/api/v1/ems/status", signal);
 export const emsRecordingStatus = signal => get("/api/v1/ems/recording", signal);
 export const emsRecordingSessions = (limit = 25, signal) => get(

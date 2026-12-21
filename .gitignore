@@ -27,6 +27,7 @@ private/
 .private-evidence/
 control-recovery-snapshots/
 .ari-sofar-runtime/
+ari-sofar-control-profiles/
 *.private.jsonl
 *.private.csv
 *.measurement-export.*

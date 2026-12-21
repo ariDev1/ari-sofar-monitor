@@ -113,6 +113,9 @@ class EmsEmonioConfig:
     enabled: bool = False
     recordings_dir: str | None = None
     file_path: str | None = None
+    viewer_url: str | None = None
+    device_id: str | None = None
+    request_timeout_s: float = 2.5
     max_age_s: float = 30.0
     measurement_location: str = (
         "operator_topology_upstream_of_transformer_branch_and_CHINT")
@@ -130,7 +133,13 @@ class EmsEmonioConfig:
             "enabled": self.enabled,
             "recordings_dir": self.recordings_dir,
             "file_path": self.file_path,
+            "viewer_url": self.viewer_url,
+            "device_id": self.device_id,
+            "request_timeout_s": self.request_timeout_s,
             "max_age_s": self.max_age_s,
+            "source_type": ("viewer_api" if self.viewer_url else
+                             "recording_csv" if (self.recordings_dir or self.file_path)
+                             else None),
             "measurement_location": self.measurement_location,
             "phase_mapping": dict(self.phase_mapping),
             "sign_conventions": dict(self.sign_conventions),
@@ -264,7 +273,8 @@ def _parse_emonio(raw: Any, config_path: Path) -> EmsEmonioConfig:
     if not isinstance(raw, dict):
         raise ValueError("ems.emonio must be a table")
     allowed = {
-        "enabled", "recordings_dir", "file_path", "max_age_s",
+        "enabled", "recordings_dir", "file_path", "viewer_url",
+        "device_id", "request_timeout_s", "max_age_s",
         "measurement_location", "phase_mapping", "sign_conventions",
         "synchronization_uncertainty_s",
     }
@@ -283,10 +293,31 @@ def _parse_emonio(raw: Any, config_path: Path) -> EmsEmonioConfig:
         return str(resolve_config_path(config_path, value))
     recordings_dir = optional_path("recordings_dir")
     file_path = optional_path("file_path")
-    if enabled and not recordings_dir and not file_path:
+    viewer_url = raw.get("viewer_url")
+    if viewer_url is not None:
+        from ari_sofar.emonio_live import validate_viewer_url
+        viewer_url = validate_viewer_url(viewer_url)
+    device_id = raw.get("device_id")
+    if device_id is not None:
+        from ari_sofar.emonio_live import validate_device_id
+        device_id = validate_device_id(device_id)
+    if viewer_url is not None and device_id is None:
         raise ValueError(
-            "ems.emonio.enabled requires recordings_dir or file_path; "
-            "no Emonio transport or competing poller is created by EMS")
+            "ems.emonio.viewer_url requires explicit device_id; automatic "
+            "selection across Emonio Viewer devices is refused")
+    if device_id is not None and viewer_url is None:
+        raise ValueError(
+            "ems.emonio.device_id requires viewer_url for the live Viewer API source")
+    if enabled and not recordings_dir and not file_path and not viewer_url:
+        raise ValueError(
+            "ems.emonio.enabled requires viewer_url+device_id or "
+            "recordings_dir/file_path; no Emonio transport or competing poller "
+            "is created by EMS")
+    request_timeout = _number(raw.get("request_timeout_s", 2.5),
+                              "ems.emonio.request_timeout_s",
+                              positive=True, maximum=30)
+    if request_timeout < 0.1:
+        raise ValueError("ems.emonio.request_timeout_s must be at least 0.1")
     max_age = _number(raw.get("max_age_s", 30.0), "ems.emonio.max_age_s",
                       positive=True, maximum=86400)
     location = raw.get("measurement_location",
@@ -318,7 +349,9 @@ def _parse_emonio(raw: Any, config_path: Path) -> EmsEmonioConfig:
                               non_negative=True, maximum=3600)
     return EmsEmonioConfig(
         enabled=enabled, recordings_dir=recordings_dir, file_path=file_path,
-        max_age_s=max_age, measurement_location=location.strip(),
+        viewer_url=viewer_url, device_id=device_id,
+        request_timeout_s=request_timeout, max_age_s=max_age,
+        measurement_location=location.strip(),
         phase_mapping=phase_mapping, sign_conventions=sign_conventions,
         synchronization_uncertainty_s=uncertainty)
 

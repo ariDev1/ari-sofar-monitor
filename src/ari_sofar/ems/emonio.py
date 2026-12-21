@@ -85,6 +85,11 @@ def discover_latest_recording(recordings_dir: str | Path) -> Path | None:
 
 
 class EmonioViewerLiveSource:
+    """Read-only file feed over an existing Emonio Viewer recording."""
+
+    source_id = EMONIO_LIVE_SOURCE
+    read_only_file_feed = True
+
     """Small read-only source over the newest existing Emonio recording row."""
 
     def __init__(self, *, recordings_dir: str | Path | None = None,
@@ -287,8 +292,33 @@ class EmonioViewerLiveSource:
         return result
 
 
+def build_emonio_source(config):
+    """Build the configured read-only Emonio source (Viewer API or CSV)."""
+    if config is None or not getattr(config, "enabled", False):
+        return None
+    if getattr(config, "viewer_url", None):
+        from ari_sofar.emonio_live import EmonioViewerApiSource
+        return EmonioViewerApiSource(
+            viewer_url=config.viewer_url,
+            device_id=config.device_id,
+            max_age_s=config.max_age_s,
+            request_timeout_s=config.request_timeout_s,
+            measurement_location=config.measurement_location,
+            phase_mapping=dict(config.phase_mapping),
+            sign_conventions=dict(config.sign_conventions),
+            synchronization_uncertainty_s=config.synchronization_uncertainty_s)
+    return EmonioViewerLiveSource(
+        recordings_dir=config.recordings_dir,
+        file_path=config.file_path,
+        max_age_s=config.max_age_s,
+        measurement_location=config.measurement_location,
+        phase_mapping=dict(config.phase_mapping),
+        sign_conventions=dict(config.sign_conventions),
+        synchronization_uncertainty_s=config.synchronization_uncertainty_s)
+
+
 __all__ = [
-    "EMONIO_LIVE_SOURCE", "EmonioViewerLiveSource",
+    "EMONIO_LIVE_SOURCE", "EmonioViewerLiveSource", "build_emonio_source",
     "discover_latest_recording", "DEFAULT_PHASE_MAPPING",
     "DEFAULT_SIGN_CONVENTIONS",
 ]

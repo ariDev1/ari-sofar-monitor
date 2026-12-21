@@ -556,3 +556,19 @@ supervised regulation proposals and reproducible configuration profiles are
 implemented and offline/bench tested. No new physical execution authority was
 granted, no production service/gateway/config was changed, and all previously
 blocked functions remain blocked with explicit reasons.
+
+
+## 10. Capability completion Viewer integration (2026-12-21)
+
+The integrated Viewer now exposes the capability audit/maturity matrix,
+configuration profiles (save/inspect/compare/advisory reproduction plan),
+EMS advisory proposal inspection and live independent Emonio measurements
+(side-by-side strip plus provenance drawer; local Emonio Viewer HTTP API
+GET-only or recorded CSV source). All new surfaces are read-only/preparation
+only; no new physical command was commissioned or enabled. Exact outstanding
+blockers remain visible for unresolved manufacturer-supported functions
+(watchdog, ramp/response, PCC bias/purchase/source, Peak Shaving/TOU/timed,
+SVG, per-phase, Self-use deadband), and Extended Passive/Unbalanced Support
+remain blocked. Labor remains read-only. See
+[control capability completion](control-capabilities-completion.md) §9 and
+[EMS](ems.md) §18.

@@ -119,3 +119,21 @@ Capability masks carry observation ages and fail closed when stale beyond the
 control cap (`600 s`). Research-derived battery power candidates preserve
 their raw product, 0.9 factor provenance and verification flags and are never
 reported as manufacturer-confirmed permissions.
+
+
+## Capability completion and live Emonio/EMS inspection endpoints (2026-12-21)
+
+* `GET /api/v1/emonio/live` — read-only independent Emonio live feed
+  (`emonio_live_viewer_feed_v1`): Viewer API GET-only or recording CSV source;
+  returns status/freshness, metadata, normalized channels, phase alignment and
+  provenance; never merges into SOFAR and creates no transport.
+* `GET /api/v1/control/inventory/{device_id}` and
+  `GET /api/v1/ems/devices/{device_id}/control-inventory` — exhaustive
+  read-only control function inventory with exact blockers/question resolutions.
+* `GET /api/v1/control/profiles`, `POST /api/v1/control/profiles`,
+  `GET /api/v1/control/profiles/{name}`, `POST /api/v1/control/profiles/compare`,
+  `POST /api/v1/control/profiles/{name}/reproduce` — owner-only configuration
+  profile save/inspect/compare/advisory reproduction; no physical transmission.
+* `GET /api/v1/ems/devices/{device_id}/supervised-regulation` — read-only
+  EMS advisory inspection/config/blockers/proposal body; on-demand evaluation
+  performs no storage/write/transmission and there is no execute endpoint.

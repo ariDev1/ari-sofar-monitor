@@ -202,3 +202,93 @@ regression suite is run before publication/deployment as requested.
 * V112/V120 static firmware findings are code/interpretation evidence; causal
   effects on observed energy-balance residuals and control loops remain
   unproven and require future authorized measurement/external experiments.
+
+
+## 9. Viewer integration, live Emonio Viewer API and exact blockers (2026-12-21 integration)
+
+The worktree capability work was integrated into `research/external-energy-
+management` and extended so the functionality is directly usable in the
+existing Viewer without adding physical command authority.
+
+### 9.1 Live independent Emonio measurements
+
+* **Preferred live source:** `[ems.emonio] viewer_url` + explicit `device_id`
+  points at the already-running local ARI Emonio Viewer
+  (`http://127.0.0.1:8787`, loopback only, no URL credentials/path/query).
+  `EmonioViewerApiSource` (`src/ari_sofar/emonio_live.py`) performs bounded
+  HTTP GETs only to `/api/v1/devices`, `/api/v1/devices/{device_id}` and
+  `/api/v1/diagnostics/{device_id}`. It never opens a Modbus/TCP connection,
+  starts a poller, starts/stops Viewer recording, or sends any command.
+* **Fallback source:** the existing read-only `measurements.csv` file tail
+  remains supported for offline or recorded Viewer data. The source is disabled
+  by default in `config.ems.example.toml`.
+* **Freshness and validity:** metadata preserves Viewer state/acquisition state,
+  sample quality (`VALID`/`DEGRADED`/invalid), cycle ID, start/finish UTC,
+  Viewer-reported sample age, computed age vs max age, warnings, register map
+  identity and error reason. Stale/offline/invalid/unavailable states are
+  explicit and never labeled fresh; invalid quality yields no usable channels.
+* **Phase alignment and provenance:** every phase channel records Viewer block
+  `phase_a/b/c/total` → mapped phase `L1/L2/L3/TOTAL` (configurable mapping,
+  default A→L1, B→L2, C→L3), source field, cycle timestamps, quality and sign
+  convention. Viewer-derived phase sums/deltas are preserved separately and
+  never substituted for the meter-reported TOTAL. The present topology
+  (Emonio upstream of the transformer branch and CHINT) is preserved in
+  boundary metadata; values are never merged into SOFAR PCC.
+* **API:** `GET /api/v1/emonio/live` returns the read-only contract
+  `emonio_live_viewer_feed_v1` with status, metadata, channels, phase alignment
+  and provenance. It works independently of the EMS shadow runner/recording
+  state.
+* **Viewer UI:** a compact collapsible `Independent Emonio P3` strip below the AC
+  workspace shows SOFAR PCC active power and independent Emonio
+  P/Q/U/I/PF side by side per phase and TOTAL, with a live freshness badge,
+  phase alignment and source note. `Details / provenance` opens a drawer with
+  full channel table, freshness/age, cycle/quality, Viewer/transport/firmware,
+  register map, phase alignment, sign conventions, synchronization uncertainty,
+  Viewer-derived arithmetic, channel provenance and boundary notes. It polls
+  the local service endpoint every 2 s when the page is visible.
+
+### 9.2 Control capability maturity audit in the Viewer
+
+The Inverter Control panel's Details popover opens a compact `Capabilities, profiles & EMS advisory` drawer containing `Control capability maturity` with:
+counts and filters for commissioned/available, implemented but blocked/
+uncommissioned, firmware-restricted/findings and unavailable/not implemented
+functions; a table showing function/registers, classification badges,
+commissioning and device capability status, exact outstanding blocker text and
+code list, firmware notes and manufacturer support. The inventory now includes
+`exact_outstanding_blocker` for every reviewed function. The peak-shaving entry
+correctly notes that ARI read-only thresholds were acquired while mode 4/write
+trigger semantics remain unavailable. The audit remains read-only and never
+grants physical write authority.
+
+Manufacturer-supported capabilities with unresolved applicability are not
+implemented as physical writes: passive watchdog (`0x1184/2` action-1 conflict,
+reset cadence, stored 0/0 policy), ramp/response (`0x110A` unit conflict,
+`0x110B` interaction/fresh readback), PCC bias/purchase (`0x1069`/`0x106A`/
+`0x106B` mask unsupported, `0x106B` LCD/raw conflict, calibration risk),
+Peak Shaving/TOU/timed (rule/push/mode semantics, mask-unsupported fields), SVG
+(mask unsupported/V1.22-only), per-phase setpoints (no verified register API),
+and Self-use deadband (no register). Their exact blockers are surfaced in the
+Viewer; the already-commissioned ARI paths (mode, six-word Passive schedule,
+Q/PF/output/input, feed-in modes 0/1, remote on/off) remain gated by the
+existing authorization/preflight/gateway/readback/restoration workflow.
+Extended Passive and Unbalanced Support remain implemented but physically
+blocked; Labor remains read-only.
+
+### 9.3 Configuration profiles and EMS advisory inspection
+
+* The same drawer includes `Configuration profiles`: save the current
+  observed/verified snapshot (optionally active-session verified values),
+  inspect all fields with raw words/timestamps/semantics, compare saved
+  profiles or a profile against current state, and prepare an advisory
+  reproduction plan listing ordered encoded-word steps, required scopes and
+  explicitly blocked changes. Unresolved watchdog/ramp/PCC/mode fields carry
+  exact blocked reasons. No profile action transmits or authorizes a write.
+* The same drawer includes `EMS advisory proposals`: the read-only
+  `GET /api/v1/ems/devices/{device_id}/supervised-regulation` performs an
+  on-demand read-only evaluation when regulation is enabled (no storage/write)
+  or reports disabled status; the Viewer shows status, exact blockers,
+  regulation config, advisory Gdes/Blo/Bup proposal when ready, prepared
+  control-proposal body for the existing authorized workflow, Emonio
+  supervision state and stored-frame evidence. Inspection-only; there is no
+  execute/apply control, and physical execution remains exclusively through
+  the existing interactive control workflow.

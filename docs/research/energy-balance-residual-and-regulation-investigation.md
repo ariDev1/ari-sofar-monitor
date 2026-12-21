@@ -602,8 +602,293 @@ Available preserved counter evidence (all raw words retained):
   preserved Labor 30-minute and Phase 0 evidence under
   `.private-evidence/labor-commissioning-20261221/`;
 
+### 8.8 Emonio P3 versus SOFAR PCC: installation-boundary reconciliation
+
+Status: 2026-12-21 offline reconciliation using existing Emonio Viewer data
+(copied read-only outside Git; no competing acquisition started), preserved
+SOFAR records and the 2026-12-19 ARI installation topology. No wiring,
+capacitor, meter, inverter setting, firmware or service was changed for this
+analysis.
+
+#### 8.8.1 Verified installation topology and measurement boundaries
+
+The 2026-12-19 ARI installation drawing/operator boundary description establishes:
+
+1. **Emonio P3** measures **upstream of both** the experimental transformer-fed
+   DC circuit and the CHINT DTSU666. It therefore sees the vector sum of the
+   transformer-fed DC branch and the inverter GRID/CHINT branch (plus any
+   shared upstream wiring/metering), not the inverter GRID branch alone.
+2. **CHINT DTSU666** measures the **inverter GRID branch**. It is downstream of
+   the Emonio point and is not on the experimental transformer-fed DC branch.
+3. The **three 50 uF delta capacitors** are connected to the **physical LOAD
+   output** of the inverter, not directly on the transformer-fed DC branch or
+   as a separate CHINT-branch meter load. Their reactive current reaches the
+   inverter/LOAD path and is subject to inverter/GRID/LOAD coupling; the
+   drawing does not establish a raw native-CHINT forwarding path to SOFAR PCC
+   registers.
+
+Consequences (boundary identities; phase vectors assumed aligned, not yet
+independent CT-polarity verified):
+
+- `I_Emonio,phi = I_transformer_branch,phi + I_CHINT_GRID,phi` (plus any other
+  upstream branch).
+- Emonio `P`/`Q` are vector sums of those branches; SOFAR PCC telemetry is an
+  inverter-reported GRID/PCC quantity, not the Emonio upstream point.
+- Therefore per-phase or total Emonio values are not expected to equal SOFAR PCC
+  values while the transformer-fed DC branch is active (~PV1 input 160-170 W in
+  the preserved 2026-12-14 Viewer screenshots). The transformer branch has no
+  independent digital meter in the preserved evidence and cannot be
+  algebraically subtracted.
+- The capacitor bank explains the large capacitive reactive regime observed at
+  Emonio: from the 29-record recording, mean phase-neutral RMS voltage
+  223.864 V gives a balanced line-line estimate 387.743 V. An ideal 3 x 50 uF
+  delta bank at 50 Hz would give **-7,084.8 var**; observed mean total Q is
+  **-6,244.5 var** (-6,128 to -6,467 var). The implied effective branch
+  capacitance at the observed voltages is **~44.1 uF** (range 43.2-45.6 uF),
+  consistent with capacitor tolerance/harmonics/waveform/other reactive paths;
+  this is a scale check, not a calibrated capacitance measurement.
+
+#### 8.8.2 Common timestamps, sampling and averaging
+
+- **Emonio recording metadata (verified from preserved session/CSV):**
+  2026-12-14 16:19:33.833-16:21:58.789 UTC, 144.96 s, 5 s recording interval,
+  2 s canonical acquisition interval, 29 records written (all `VALID`, 0
+  invalid cycles, 0 missed record points), P3-3.0.79-verified register map,
+  IEEE-754 CDAB floats, Modbus/TCP read-only, application v0.4.31; records
+  span 16:19:35.7306-16:21:55.7115 UTC. Viewer recording stores the canonical
+  sample at recording boundaries without smoothing, interpolation,
+  resampling or gap filling.
+- **Historical simultaneous Viewer screenshot:** file metadata gives
+  2026-12-14 17:10:45 CET = **16:10:45 UTC**, with both Emonio and SOFAR
+  Viewers visible on one desktop (Emonio sample age ~1.17 s; SOFAR sample age
+  ~0.04 s). This is a common capture instant, not a wire-synchronized
+  single-sample trigger. A second preserved screenshot at 17:16:36 CET =
+  16:16:36 UTC corroborates the same pattern.
+- **SOFAR acquisition:** approximately 1 s cycles with sequential block reads
+  (within-cycle offsets are ~0.1-0.4 s; post-activation median battery to
+  inverter/PCC/LOAD ~0.127 s, battery to DC bus ~0.445 s). The historical
+  nearest-time pairing of the 16:19-16:22 Emonio recording (raw now beyond
+  retention; summary preserved in prior docs) had offsets mean +0.047 s,
+  median +0.066 s, range -0.637...+0.750 s. It is not simultaneous. The
+  preserved 2026-12-14 ARI raw export starts 16:30 UTC, after the recording;
+  its nearby 16:30-16:40 context (PCC currents 7.37/7.77/7.80 A, PCC total
+  -1.08 W, inverter total +74.6 W, PV1 +171.5 W) shows a comparable regime but
+  is not paired with the recording.
+- **Averaging:** Emonio per-phase P varies with sample SD ~20-22 W and total Q
+  SD ~129 var across the 29 records; the viewer does not average those
+  records. The Emonio meter's internal measurement window/bandwidth and the
+  SOFAR inverter's internal filtering/averaging in its PCC feedback words are
+  not documented in the preserved evidence and cannot be inferred from
+  non-simultaneous data.
+
+#### 8.8.3 Historical simultaneous screenshot: per-phase reconciliation
+
+At 16:10:45 UTC the screenshot reports:
+
+| Quantity | Emonio A/L1 | Emonio B/L2 | Emonio C/L3 | Emonio TOTAL | SOFAR PCC L1 | SOFAR PCC L2 | SOFAR PCC L3 | SOFAR PCC TOTAL |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Active P (W) | -55.5964 | -70.8406 | +152.4418 | **+26.0048** | +10 | +20 | +10 | **+40** |
+| Reactive Q (var) | -2056.1704 | -2046.3866 | -2252.5513 | **-6355.0283** | unsupported/0 | unsupported/0 | unsupported/0 | unsupported/0 |
+| RMS current (A) | 9.0923 | 9.2811 | 10.0087 | 28.3821 | 7.54 | 7.87 | 7.64 | - |
+| RMS voltage (V) | 226.2261 | 220.6130 | 225.5745 | 224.1379 | 225.8 | 220.0 | 225.8 | - |
+| Power factor | -0.0270 | -0.0346 | +0.0675 | +0.0041 | +0.006 | +0.012 | +0.006 | - |
+
+SOFAR Viewer's displayed `Estimated |Q|` values in the same screenshot
+(1725/1731/1725 var) are calculated from inverter-side voltage, PCC current
+and active P and are not native measured reactive-power registers; SOFAR PCC
+Q, S and phase PF registers are mask-declared unsupported/raw zero. They are
+therefore not substituted for Emonio's signed Q measurement.
+
+Calculated phase differences (Emonio minus SOFAR PCC, assuming A/B/C ->
+L1/L2/L3):
+
+| Phase | Delta P (W) | Delta P / 10 W LSB | Emonio I / SOFAR I | Equivalent angle if all delta P were phase angle at Emonio Q |
+|---|---:|---:|---:|---:|
+| A/L1 | **-65.5964** | -6.6 | 1.206 | -1.83 deg |
+| B/L2 | **-90.8406** | -9.1 | 1.179 | -2.54 deg |
+| C/L3 | **+142.4418** | +14.2 | 1.310 | +3.62 deg |
+| Total | **-13.9952** | -1.4 | - | -0.126 deg (at total Q) |
+
+- The per-phase discrepancies are large (66-142 W, 6.6-14.2 LSB of the 10 W
+  SOFAR phase word) and cancel almost completely in the total (14 W, 0.13 deg).
+  The relatively similar total (`+26 W` vs `+40 W`) is therefore **not**
+  evidence of phase-level agreement. At ~2.0-2.25 kvar capacitive Q per phase,
+  only ~1.8-3.6 degrees of effective phase/current-path difference produces the
+  observed per-phase active-power shifts; the screenshot values alone cannot
+  distinguish CT phase error, transformer branch current, capacitor/LOAD
+  coupling, phase mapping or internal SOFAR processing.
+- A corroborating screenshot at 16:16:36 UTC shows the same structure:
+  Emonio P -26.0056/-52.0111/+153.3431 W (total +75.3264 W, Q total
+  -6442.2031 var) versus SOFAR PCC +10/0/+10 W (total +20 W); per-phase
+  differences -36.0/-52.0/+143.3 W, total difference +55.3 W. The total
+  mismatch changes between the two captures while the strongly unbalanced
+  per-phase pattern persists, consistent with small active residuals on top of
+  large capacitive quadrature currents and changing branch/excitation state.
+- 10 W power quantization cannot explain the per-phase differences; no sign
+  correction, phase permutation or scaling factor has been applied. A cyclic
+  phase permutation cannot reconcile +10/+20/+10 W with
+  -55.6/-70.8/+152.4 W because the Emonio phases have mixed signs and a much
+  larger spread. Phase assignment A/B/C -> L1/L2/L3 is supported by the close
+  phase-voltage ordering in the aligned sample (223.768/222.447/225.376 V vs
+  SOFAR inverter-side 223.345/222.141/225.641 V, differences 0.12-0.19%), but
+  CT polarity/pole labels are not independently verified.
+
+#### 8.8.4 Recording regime (29 VALID records, 16:19-16:22 UTC)
+
+| Quantity (mean) | Phase A/L1 | Phase B/L2 | Phase C/L3 | TOTAL |
+|---|---:|---:|---:|---:|
+| Voltage RMS (V) | 223.768 | 222.447 | 225.376 | 223.864 |
+| Current RMS (A) | 8.662 | 8.983 | 10.270 | 27.915 |
+| Active P (W) | -10.207 | -48.783 | +161.589 | +102.598 |
+| Reactive Q (var) | -1938.096 | -1997.515 | -2308.884 | -6244.495 |
+| Apparent S (VA) | 1938.227 | 1998.229 | 2314.641 | 6251.096 |
+| Power factor | -0.005 | -0.024 | +0.070 | +0.016 |
+
+- Emonio meter TOTAL P/Q/S equal the arithmetic sums of its phase values to
+  floating-point rounding (max |difference| <0.001 W/var/VA); that is the
+  meter's phase-arithmetic equality, not an independently calculated RMS total.
+- The earlier nearest-time SOFAR ARI aligned means (prior pairing, not
+  re-paired because raw expired) were PCC current 7.513/7.841/7.804 A
+  (Emonio/SOFAR ratios 1.153/1.146/1.316, non-uniform) and estimated phase-sum
+  S 5180.9 VA vs Emonio reported 6251.1 VA (~1.207x). This reinforces that a
+  single scalar CT ratio/scaling factor is insufficient to map the two
+  measurement points; different boundary currents, CT/phase calibration,
+  filtering or processing remain candidates.
+
+#### 8.8.5 Do SOFAR PCC values represent native CHINT measurements or processed feedback?
+
+**Verified observations:**
+
+- SOFAR's PCC registers use a different namespace, scaling and availability
+  from native CHINT DTSU666 registers: SOFAR PCC current L1/L2/L3 is unsigned
+  U16 x0.01 A (10 mA); phase/total active P is signed I16 x10 W (10 W LSB);
+  PCC Q, phase Q, reported S and phase PF are mask-declared unsupported and
+  returned raw zero in all retained cycles. Native CHINT DTSU666 is F32
+  ABCD/CDAB-style meter data with x0.001 A current, x0.1 W active power,
+  x0.1 var reactive power and its own meter-side register map; no documented
+  forwarding path exposes native CHINT registers through the inverter.
+- SOFAR PCC total `0x0488` equals the exact arithmetic sum of the three phase
+  active-power words in every retained cycle on both devices; this is an
+  internal reported-block identity, not proof of native meter pass-through.
+- ARI `0x1062` CT ratio is raw `[40]`; `0x1060` is raw `[1]` (meter selected)
+  on ARI, while `V112351` leaves Labor's `0x1060` response word unpopulated, so
+  Labor raw zero is not a decoded "meter disabled" setting. Both are known on
+  ARI; no local evidence proves a native CHINT word-for-word path.
+- The 16:10:45 screenshot's SOFAR PCC phase P values are 6.6-14.2 LSB away from
+  Emonio phase P, while currents differ non-uniformly (ratios 1.18-1.31);
+  SOFAR PCC Q/S/PF are unavailable even though Emonio/native CHINT-type
+  reactive quantities are large (~-6.3 kvar). These facts are inconsistent
+  with a simple raw, unprocessed, same-boundary CHINT pass-through.
+
+**Leading hypothesis (not yet proven):** the SOFAR PCC values are
+**inverter-processed feedback/telemetry values** (possibly derived from the
+CHINT meter, but scaled, filtered, averaged, phase-recombined or otherwise
+processed internally), not an unmodified native CHINT register image. This is
+compatible with the observed quantization/availability differences, near-zero
+PCC active-power totals despite large capacitor reactive current, and
+phase-wise P residuals; it is not established until a passive native CHINT
+capture is compared against SOFAR PCC and Emonio at the same timestamps.
+
+**Alternative hypotheses still compatible with current evidence:**
+
+- **H-boundary:** Emonio includes the active transformer-fed DC branch
+  (~160-170 W PV-side input in screenshots) plus any shared wiring, while
+  CHINT/SOFAR PCC covers the inverter GRID branch; the transformer branch and
+  capacitor/LOAD coupling can shift per-phase currents/P without any meter
+  processing defect. The topology makes this a necessary accounting term; its
+  exact phase vector is not independently measured.
+- **H-CT/phase-calibration:** small per-phase CT ratio/phase-angle/CT
+  orientation or RMS algorithm differences at the upstream point, amplified by
+  the ~-2 kvar/phase capacitive Q, produce the 66-142 W per-phase active shifts
+  and non-uniform 1.18-1.31 current ratios. The two screenshots' changing total
+  difference (14 W vs 55 W) and non-uniform ratios argue against a single
+  fixed gain error, but do not exclude phase-angle or boundary terms.
+- **H-native-transformed:** CHINT readings could be transformed by the
+  inverter (CT ratio, phase rotation, averaging) before appearing at SOFAR PCC
+  registers; this would look like processed feedback in the SOFAR registers
+  while still originating at CHINT. It is not distinguishable from other
+  processed-feedback mechanisms without native CHINT capture.
+
+**Decisive read-only test (not performed; no wiring or new competing poller):**
+a synchronized, receive-only capture of native CHINT `0x200C/.../0x2018` and
+Emonio canonical samples alongside SOFAR ARI cycles during a natural
+capacitor-only/transformer-active operating interval. Predictions: raw
+pass-through -> SOFAR phase P matches CHINT x0.1 within its 10 W quantization
+and phase currents match after ratio; processed feedback -> systematic lag,
+filter-attenuated fast variation, phase redistribution or Q/S unavailable;
+boundary-only -> subtracting an independently measured transformer branch and
+capacitor/LOAD branch reconciles the circuits. No second RS485 master or
+competing acquisition process is authorized for this step.
+
+#### 8.8.6 Reconciliation with previous documents
+
+The earlier statement in the 2026-12-19 PCC plan and ARI/Labor regulation
+comparison that the physical Emonio/CHINT/capacitor boundaries were "unknown"
+is superseded for the **boundary description** by the 2026-12-19 installation
+drawing topology above: Emonio is upstream of the transformer-fed DC branch and
+CHINT; CHINT is on the inverter GRID branch; the 3 x 50 uF delta bank is on the
+physical LOAD output. Historical numbers and uncertainty qualifications remain
+valid as data; they are now interpreted at those different measurement points.
+
 Private reproducibility artifacts:
 `.private-evidence/centralized-monitoring-20261221/analysis/research_analysis.py`,
-`phase_b_analysis.py`, `research-results.json`, `phase-b-results.json` and
-selected raw snapshots; raw evidence under
-`.private-evidence/labor-commissioning-20261221/` with provenance/checksums.
+`phase_b_analysis.py`, `emonio_pcc_analysis.py`, `research-results.json`,
+`phase-b-results.json`, `emonio-pcc-results.json`, copied Emonio recording
+under `analysis/emonio-2026-12-14T161933Z/` and selected raw snapshots; raw
+evidence under `.private-evidence/labor-commissioning-20261221/` with
+provenance/checksums.
+
+
+## 9. Phase A 30-minute post-deployment observation (2026-12-21 14:46-15:17 UTC)
+
+After the Phase A observability deployment (`f205c2d`), a 30-minute read-only
+production observation collected the newly permitted diagnostic blocks and
+reproduced the energy-balance residual over a longer, independent window
+(`analysis/phase-a-post-deployment-results.json`,
+`phase-a-production-observation-20261221T144634Z/final-observation-report.md`).
+
+| Quantity (30-min means, ARI / Labor) | ARI | Labor |
+|---|---:|---:|
+| Cycles / core-complete | 1,842 / 1,840 | 1,641 / 1,640 |
+| Battery power `P_batt` | +103.1 W | +18.3 W |
+| Inverter AC active power | +75.7 W | -1.57 W |
+| PV power | +190.9 W | 0 W |
+| PCC active power | -0.20 W | +0.40 W |
+| Residual `P_batt + P_inv - P_pv` | -12.37 W | +17.29 W |
+| Residual using `V_batt x I_batt` | -9.43 W | +19.43 W |
+| Battery integration (P / VxI) | 53.3 / 54.8 Wh | 8.70 / 9.81 Wh |
+| Energy-counter delta (battery) | 0.06 kWh daily / 0.10 kWh lifetime | 0.01 kWh daily / 0.0 total |
+| Coverage interval (integrated) | 1,864 s (~1,539 s counter window) | 1,863 s (~1,151 s counter window) |
+
+- The ARI and Labor residuals remain opposite-sign and similar in magnitude
+  to Phase B (-12.4 W ARI vs +17.3 W Labor in P form; -9.4 W vs +19.4 W in
+  VxI form), now confirmed with full 30-minute coverage and all core cycles.
+  This strengthens the conclusion that the residual is not a universal sign,
+  timing or quantization artifact, while leaving its physical/control-loop
+  cause unresolved.
+- Energy counters remain resolution-limited (0.01-0.10 kWh increment) and
+  cannot validate 44-45 Wh integration in a 25-minute window; both are
+  consistent within counter quantization and do not independently prove a
+  residual.
+- Split DC-bus readbacks now acquired: ARI 26 pairs, Labor 3 pairs;
+  `dc_voltage_positive + dc_voltage_negative` matched the live DC-bus voltage
+  within +0.21 V mean (ARI, range -3.7..+3.6 V) and -1.90 V (Labor, range
+  -5.0..0.0 V) at nearest samples; `bus_balance_current`, `bus_voltage_llc`
+  and `buck_boost_current` read raw 0 in all samples, consistent with the
+  firmware semantics findings (unpopulated placeholders/copied telemetry) and
+  not proof of physical zero quantities.
+- BMS version/protocol coverage is no longer missing: ARI reports BMS
+  `1.33.86`, protocol 11; Labor `1.12.86`, protocol 11. Diagnostic plans
+  completed for battery limits/configured limits, BMS realtime/alarms, energy,
+  passive configuration/scheduling, internal, fault status, system, remote
+  on/off and (ARI) TOU/timed/Peak Shaving; `0x1060` pcc source mode remains an
+  explicit mask-exception skip and `ct_ratio`=40 read on both.
+- Residual operational findings: Labor `device_metadata` discovery remains
+  deferred/incomplete on the slow remote link (initial slow mask read raised
+  metadata reserve to 0.6 s; snapshot later interrupted by the 15:10:35
+  reconnect), and Labor cycles overrun to 2 s frequently (median 1.0 s, p95
+  2.0 s, max 7.5 s at the isolated network timeout) though every successful
+  cycle is core-complete with zero decode/storage errors. ARI held 1.0 s
+  cadence with 2 isolated single-block timeout partial cycles and zero
+  decode/storage errors. These are recorded as follow-ups; no production
+  changes were made during observation.

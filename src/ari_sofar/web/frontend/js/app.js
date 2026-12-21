@@ -15,6 +15,8 @@ import {setupBaseline, recordSnapshot, renderBaseline} from "./baseline.js";
 import {setupInverterControl} from "./inverter-control.js";
 import {setupSystemLog} from "./system-log.js";
 import {setupResearchRecording} from "./research-recording.js";
+import {setupEmonioView, renderEmonioSnapshot} from "./emonio-view.js";
+import {setupControlExtensions} from "./control-extensions.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
 let selected = null, generation = 0, socket = null, snapshot = null;
@@ -226,6 +228,7 @@ async function refresh(id = selected, token = generation, options = {}) {
     if (snapshot?.cycle?.started_at && data.cycle?.started_at &&
         data.cycle.started_at < snapshot.cycle.started_at) return;
     snapshot = data;
+    renderEmonioSnapshot(data, id);
     recordSnapshot(data, {render: !isFocusMode()});
     // Focus mode hides the measurement workspace; do not redraw hidden tables
     // or animated bars while focused. Leaving focus re-renders this same data.
@@ -393,6 +396,8 @@ async function init() {
   setupSystemLog();
   setupDrawers();
   setupResearchRecording();
+  setupEmonioView();
+  setupControlExtensions();
   setupStorage();
   setupHistory();
   setupInternal();

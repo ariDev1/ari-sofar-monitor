@@ -7,6 +7,17 @@
 > “not used” or as a confirmed configuration difference are superseded; the
 > raw word remains an unpopulated response observation only.
 
+> **Topology reconciliation (2026-12-21):** the actual ARI installation drawing
+> dated 2026-12-19 places Emonio P3 upstream of both the experimental
+> transformer-fed DC circuit and the CHINT DTSU666, with CHINT on the inverter
+> GRID branch and the three 50 uF delta capacitors on the physical LOAD output.
+> Statements below treating the Emonio/CHINT/capacitor measurement boundaries
+> as unknown are superseded for that boundary description; historical numbers,
+> non-simultaneity qualifications and hypotheses remain valid. See the
+> [energy-balance residual investigation](energy-balance-residual-and-regulation-investigation.md)
+> section 8.8 and the [PCC measurement plan](pcc-sample-mode-chint-synchronized-comparison-plan.md)
+> section 4.7 for the reconciled analysis.
+
 Research date: 2026-12-14 (read-only investigation; baseline v0.8.3.1, schema v8,
 retention 6 h). No device was contacted, no register was written, no selector
 was changed, no acquisition worker was started or stopped, and no operational

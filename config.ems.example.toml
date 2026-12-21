@@ -94,6 +94,14 @@ strategies = [
 # recordings_dir or file_path at the existing private Viewer recordings.
 [ems.emonio]
 enabled = false
+# Preferred live source: read-only HTTP GET from the already-running local
+# Emonio Viewer (Viewer remains sole Emonio Modbus/TCP owner). Requires an
+# explicit Viewer device_id in private configuration; no automatic selection
+# across devices and no Viewer recording-control writes are performed.
+# viewer_url = "http://127.0.0.1:8787"
+# device_id = "your-configured-emonio-viewer-device-id"
+# request_timeout_s = 2.5
+# Alternative offline/recording file source (existing Viewer recordings):
 # recordings_dir = "/path/to/existing/ari-emonio-viewer/recordings"
 # file_path = "/path/to/recording/session/measurements.csv"
 max_age_s = 30.0

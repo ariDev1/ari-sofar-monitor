@@ -120,6 +120,30 @@ tokens, serials or private network addresses.
   scheduler changes were made; proposals are in
   [Energy-balance residual and regulation investigation](research/energy-balance-residual-and-regulation-investigation.md).
 
+## 3.1 Phase A observability update (2026-12-21)
+
+After the handover above, the reviewed Phase A observability deployment was
+executed: the ARI gateway read allowlist was expanded from 40 to 69 reviewed
+read-only intervals (6 guarded command rules unchanged), the fair
+earliest-deadline-first diagnostic scheduler and a minimal Viewer topbar layout
+fix were deployed as revision `f205c2dd015f22550459bfde964f108f1e48c5cf`
+(deployment `20261221T144631Z-f205c2dd015f-82ade8c3152e-2070dd`), and the
+monitor service was restarted once through the lifecycle process. The previous
+snapshot `20261220T195752Z-301299291d4c-e917c4fee5b8-b56974` and original
+gateway configuration remain available for rollback. Six-hour retention,
+Viewer read APIs, ARI guarded control and Labor read-only/Self-use state were
+preserved. Details and verification evidence are in
+[Centralized monitoring observability proposal](centralized-monitoring-observability-proposal.md)
+and `.private-evidence/centralized-monitoring-20261221/`. The 30-minute
+post-deployment observation (14:46:34-15:17:39 UTC) confirmed core acquisition,
+all configured diagnostic plan coverage, Viewer/API health, 6 h retention,
+ARI guarded control and Labor read-only state; unresolved residuals are Labor
+`device_metadata` deferral on the slow remote link and Labor 2 s cycle overruns
+(median 1.0 s preserved), documented in the proposal §5.3 and
+`phase-a-production-observation-20261221T144634Z/final-observation-report.md`.
+Retained raw tables were exported read-only before expiry to
+`post-observation-raw-20261221T1523Z/`.
+
 ## 4. Rollback procedure
 
 No database rollback is required or performed: schema v9, 6-hour retention,

@@ -1,10 +1,15 @@
 # Centralized monitoring observability proposal (Phase A)
 
-Status: 2026-12-21, **offline implementation and validation complete; not
-deployed**. The active ARI monitoring service and both RS485 gateways continue
-running unchanged. No register write, firmware change, electrical/capacitor
-change, setting change, gateway configuration change or service restart was
-performed for this proposal.
+Status: 2026-12-21, **deployed and under production verification**. The
+reviewed 29-interval ARI gateway read-allowlist correction was applied and the
+ARI gateway restarted once (69 intervals, 6 guarded command rules preserved);
+the scheduler correction plus a minimal Viewer topbar layout fix was deployed
+through the existing lifecycle update process as revision
+`f205c2dd015f22550459bfde964f108f1e48c5cf`, deployment
+`20261221T144631Z-f205c2dd015f-82ade8c3152e-2070dd`. The previous deployment
+and original gateway configuration are preserved for rollback. No register
+write, firmware change, electrical/capacitor change or inverter setting change
+was performed; Labor remains strictly read-only and autonomous in Self-use mode.
 
 ## 1. Reviewed ARI gateway read-allowlist correction
 
@@ -115,3 +120,113 @@ No change is active yet. Proposed controlled sequence:
    database/retention rollback is needed; evidence and audit files are
    preserved. Keep both gateways/tunnels running; never copy credentials or
    private keys.
+
+
+## 5. Deployment record and verification (2026-12-21)
+
+### 5.1 Executed changes
+
+- **Pre-maintenance evidence preservation:** complete production tables
+  (`cycles`, `blocks`, `measurements`, `auxiliary_snapshots`,
+  `auxiliary_blocks`, `auxiliary_values`, `schema_info`) exported read-only
+  owner-only with SHA-256 manifest under
+  `.private-evidence/centralized-monitoring-20261221/pre-maintenance-raw-20261221T1416Z/`.
+- **Pre-deployment control check:** no active physical control session and no
+  outstanding restoration (`status-sofar-monitor.sh` and control GET agreed).
+- **ARI gateway:** original configuration backed up owner-only on the gateway
+  host (`gateway.toml.backup-phaseA-20261221T141612Z`, SHA-256
+  `52e4f190...8516c`); proposed 29-interval read-only addition installed
+  atomically (new SHA-256 `130fa1af...27041`), `--check` passed with 69
+  intervals/6 command rules; only `ari-sofar-gateway.service` restarted.
+- **Full regression suite:** initial run exposed 3 pre-existing browser failures
+  caused by the topbar status summary overlapping the Diagnostics button at
+  desktop widths; a minimal `layout.css` wrap/grid correction fixed the
+  overlap. Final full suite: **1085 passed, 6 skipped, 0 failed**.
+- **Monitor release:** committed and pushed revision `f205c2d` (fair
+  diagnostic scheduling, layout fix, tests and documentation); deployed using
+  `./update-sofar-monitor.sh` with previous snapshot preserved. Live
+  `config.toml` remained unchanged (SHA-256 `eff441203a08c626c91a3d2dd8150b3f3ae996e4b7429e4b094068585d8fbaf9`, backup under
+  `.ari-sofar-runtime/backups/config.toml.before-phaseA-20261221T144541Z`).
+- **Lifecycle/restarts:** only the ARI gateway and ARI monitor service were
+  restarted. Labor gateway, both SSH tunnels and Labor workstation monitor/tunnel
+  states were untouched; Labor remains read-only, autonomous Self-use, with
+  zero command rules.
+- **Retention/Viewer:** 6-hour retention remains active; Viewer index and read
+  APIs returned 200; ARI guarded control capability remains available; Labor
+  control remains disabled/uncommissioned.
+
+### 5.2 Coverage verification results
+
+Initial 60+ s and 30-minute production observation results (split DC-bus,
+balance current, energy counters, BMS, system/temperature/clock, Passive/TOU
+settings, unsupported/skipped/overdue/failed classification) are recorded in
+the final deployment record and appended observation report under
+`.private-evidence/centralized-monitoring-20261221/phase-a-production-observation-20261221T144634Z/`
+(`final-observation.json`, `final-coverage-classification.json`,
+`final-observation-report.md`, `viewer-api-smoke.json`, `manifest.json`).
+Detailed post-deployment analysis is in
+`.private-evidence/centralized-monitoring-20261221/analysis/phase-a-post-deployment-results.json`;
+full retained-table raw evidence was exported read-only before 6 h expiry to
+`.private-evidence/centralized-monitoring-20261221/post-observation-raw-20261221T1523Z/`
+(SHA-256 manifest; 10,779 cycles, 579,290 measurements, 94,545 blocks, 3,660
+auxiliary snapshots).
+
+### 5.3 30-minute post-deployment observation (2026-12-21 14:46:34-15:17:39 UTC)
+
+- **Core acquisition:** ARI 1,842 cycles / 1,840 core-complete (2 isolated
+  partial-failure cycles), median cadence 1.0 s (p95 1.0002 s, max 3.44 s),
+  18 overruns, 0 decode/storage errors. Labor 1,641 cycles / 1,640
+  core-complete (1 partial-failure cycle), median 1.0 s (p95 2.0002 s, max
+  7.51 s), 111 overruns, 0 decode/storage errors; its remote link produced
+  frequent 2 s cycles and one isolated 7.5 s gap at 15:10:27 (gateway network
+  timeout). Final 65 s: ARI 65/65 core-complete with 0 errors/overruns; Labor
+  48/48 core-complete with 0 errors (8 overruns, p95 2.26 s).
+- **Diagnostics coverage:** all 15 configured ARI plans and all 14 configured
+  Labor candidate10 plans were present and acquired. ARI 973 snapshots =
+  969 completed, 3 `pcc_source` partial, 1 `passive_configuration`
+  interrupted (15:00:23 reconnect after a core timeout); Labor 42 snapshots =
+  38 completed, 2 `pcc_source` partial, 2 interrupted (device_metadata and
+  fault_status at 15:10:35 reconnect). Auxiliary blocks: ARI 1,749 = 1,740
+  success, 6 `unsupported_by_mask` (`battery_string_count`,
+  `inverter_rated_power`), 3 `mask_exception_not_authorized`
+  (`pcc_measurement_source_mode`); Labor 103 = 101 success, 2
+  `mask_exception_not_authorized` (`pcc_measurement_source_mode`); zero
+  failed/decode/storage errors. `ct_ratio` 0x1062 read 40 on both devices;
+  `pcc_source` partial is the expected explicit mask-exception skip, not a
+  failure.
+- **Values acquired:** split DC-bus `internal_a`/`internal_b` (ARI 26 snapshots,
+  Labor 3) with balance current raw 0 and LLC/buck-boost raw 0 placeholders;
+  positive+negative bus sum vs live DC-bus mean difference +0.21 V ARI /
+  -1.90 V Labor; energy counters/statistics (ARI resolution-limited deltas
+  0.01-0.10 kWh vs 44-45 Wh integration over 25.65 min); BMS realtime,
+  version and protocol (ARI 1.33.86/11, Labor 1.12.86/11); configured/current
+  battery limits; passive timeout/setpoints and scheduling/allowed feed-in/
+  import; fault words; system/temperature/runtime/clock; remote on/off;
+  ARI TOU/timed/Peak Shaving read-only blocks (3 snapshots).
+- **Control/gateway/Viewer/retention:** ARI gateway reachable with 69
+  intervals and 6 unchanged command rules; Labor gateway 0 command rules;
+  both no quarantine/recovery, session inactive. ARI control
+  enabled/allowed/locked with no physical write authorized/transmitted;
+  Labor control disabled/uncommissioned/locked. Viewer index HTTP 200 and all
+  34 Viewer API smoke endpoints HTTP 200; all final-capture API endpoints
+  `ok=true`. Six-hour retention policy active with healthy cleanup (cutoff
+  2026-12-21T09:17:04Z, no backlog/errors).
+- **Research reproduction:** 30-min `R_dc = P_battery + P_inverter - P_pv`
+  was ARI -12.37 W (P) / -9.43 W (V×I) and Labor +17.29 W / +19.43 W,
+  reproducing the opposite-sign ARI/Labor residual over a longer window.
+- **Residual findings:** (1) Labor `device_metadata` discovery did not
+  complete: after the first slow (~1.06 s) `general_capability_mask` read the
+  metadata reserve rose to the 0.6 s cap; subsequent blocks were deferred by
+  the Labor remote-link cycle time, and the snapshot was interrupted on the
+  15:10:35 reconnect without a new completed metadata snapshot in the window
+  (prior completed metadata remains stored). Follow-up should review slow-link
+  metadata reserve/deferral; no production change was made. (2) Labor 1 s
+  cadence is not fully held despite 1.0 s median and 100% core completeness;
+  link latency vs diagnostic reserve needs review before tuning. (3) Isolated
+  transport timeouts (2 ARI blocks, 1 Labor network timeout) caused explicit
+  partial-failure/interrupted records and automatic recovery; no fabrication
+  or retry occurred. (4) A historical Labor `tou_timed_peak` entry appears in
+  extended diagnostics from a previous catalogue; it is not a configured
+  Labor plan. No physical experiment/write, gateway change, service restart or
+  new-software deployment occurred; coordination with the owner is required
+  before deploying worktree changes.

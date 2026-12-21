@@ -38,6 +38,45 @@ PROFILE_FIELDS = (
 _PASSIVE_SCHEDULE_FIELDS = ("gdes_w", "blo_w", "bup_w")
 _EXTENDED_SCHEDULE_FIELDS = ("allowed_feed_in_w", "allowed_grid_import_w")
 _FEED_IN_FIELDS = ("feed_in_limitation_mode", "feed_in_power_limit_w")
+_UNRESOLVED_FIELD_BLOCKERS = {
+    "timeout_s": ("passive_scheduling",
+                   "watchdog_write_not_implemented_and_action1_cadence_unresolved"),
+    "timeout_action": ("passive_scheduling",
+                        "watchdog_write_not_implemented_and_action1_semantics_conflict"),
+    "active_power_limit_speed": (
+        "ac_power_regulation",
+        "ramp_0x110A_unit_conflict_grouping_and_fresh_readback_unresolved_no_write_path"),
+    "reactive_power_response_time": (
+        "ac_power_regulation",
+        "response_0x110B_interaction_and_fresh_readback_unresolved_no_write_path"),
+    "pcc_power_bias_w": (
+        "pcc_configuration",
+        "pcc_bias_0x1069_mask_unsupported_calibration_must_not_falsify_read_only"),
+    "pcc_purchase_control_enable": (
+        "pcc_configuration",
+        "pcc_purchase_0x106A_mask_unsupported_and_effective_limit_unverified"),
+    "pcc_purchase_power_limit_w": (
+        "pcc_configuration",
+        "pcc_purchase_0x106B_mask_unsupported_raw_zero_vs_LCD_3kW_conflict"),
+    "timed_control_enable": (
+        "operating_mode",
+        "timed_mode2_selector_rule_encoding_push_semantics_unverified_no_write_path"),
+    "peak_shaving_max_import_power_w": (
+        "operating_mode",
+        "peak_shaving_mode4_not_offered_0x1130_name_direction_conflict_no_write_path"),
+    "peak_shaving_max_export_power_w": (
+        "operating_mode",
+        "peak_shaving_mode4_not_offered_0x1132_name_direction_conflict_no_write_path"),
+    "peak_shaving_grid_charge_enable": (
+        "operating_mode",
+        "peak_shaving_mode4_not_offered_0x1134_mask_unsupported_no_write_path"),
+    "peak_shaving_backup_soc_limit_pct": (
+        "operating_mode",
+        "peak_shaving_mode4_not_offered_0x1135_mask_unsupported_no_write_path"),
+    "self_use_deadband_w": (
+        "firmware_behavior",
+        "no_documented_modbus_register_not_configurable"),
+}
 _REMOTE_SESSION_KEYS = {
     "power_control_flags": ("power_control_flags", 1.0),
     "active_export_limit": ("active_export_limit_raw", 0.1),
@@ -528,8 +567,9 @@ def build_reproduction_plan(target: Mapping[str, Any],
     for field in changed:
         if field in handled:
             continue
-        blocked_entry(field, None,
-                      "not_a_commissioned_write_scope_read_only_or_unresolved")
+        scope, reason = _UNRESOLVED_FIELD_BLOCKERS.get(
+            field, (None, "not_a_commissioned_write_scope_read_only_or_unresolved"))
+        blocked_entry(field, scope, reason)
     return {
         "contract": "control_configuration_reproduction_plan_v1",
         "target_profile": target.get("name"),

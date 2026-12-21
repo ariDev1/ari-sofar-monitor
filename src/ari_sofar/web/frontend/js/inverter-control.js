@@ -964,7 +964,11 @@ function mountSkeleton() {
     id: "control-operator-popover", role: "region", "aria-label": "Operator technical details"});
   const operatorTechnical = el("div", {className: "control-operator-technical",
     id: "control-operator-technical"});
-  operatorPopover.append(operatorTechnical);
+  const extensionsOpen = el("button", {type: "button",
+    id: "control-extensions-open",
+    title: "Open control capability maturity, configuration profiles and EMS advisory inspection"},
+    "Capabilities, profiles & EMS advisory");
+  operatorPopover.append(operatorTechnical, extensionsOpen);
   operatorDetails.append(operatorDetailsSummary, operatorPopover);
   statusActions.append(authOpen, restoreFinish, operatorDetails);
   const closeButton = document.getElementById("control-close");

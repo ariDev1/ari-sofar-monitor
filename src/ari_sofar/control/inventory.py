@@ -286,11 +286,14 @@ CONTROL_FUNCTION_INVENTORY: tuple[dict[str, Any], ...] = (
         "commissioned_modes": [],
         "physical_execution": "blocked",
         "blockers": [
-            "mode_not_offered",
-            "parameters_unacquired_and_names_conflict",
+            "mode_4_not_offered",
+            "0x1130_0x1132_names_direction_conflict_2021_vs_V1.41",
             "0x1134_0x1135_mask_unsupported",
-            "push_semantics_not_proven"],
-        "notes": "Read-only inventory; no control path implemented.",
+            "write_trigger_and_push_semantics_unverified",
+            "write_not_implemented"],
+        "notes": ("Read-only inventory; ARI TOU/timed/Peak Shaving diagnostics acquired "
+                  "the 0x1130/4 threshold block on supported masks, but no control "
+                  "path or write trigger is implemented."),
     },
     {
         "id": "time_of_use",
@@ -446,6 +449,100 @@ CONTROL_QUESTION_RESOLUTIONS = {
 }
 
 
+EXACT_OUTSTANDING_BLOCKERS = {
+    "operating_mode_self_use_passive": (
+        "Eligible and commissioned on ARI V120005/01.36 for modes 0 and 3 only; "
+        "other modes remain unavailable pending separate authorised commissioning."),
+    "passive_schedule_gdes_blo_bup": (
+        "Eligible and commissioned on ARI V120005/01.36 only in verified Passive "
+        "mode; requires authorised schedule scope, passive prerequisite, stored "
+        "watchdog 0/0 and fresh preflight/readback/restoration."),
+    "passive_schedule_extended": (
+        "Not eligible for physical write: 0x118D/0x118F sign/scope conflict "
+        "between V1.41/V1.43 and 2021 Gdzup/Gdzlo usage, ten-word FC16 grouping/"
+        "order not physically confirmed on V120005/01.36, and the deployed "
+        "gateway does not offer an extended command rule."),
+    "passive_watchdog_fallback": (
+        "Physical watchdog write is not implemented in the reviewed command "
+        "path. Fallback action 1 conflicts (restore previous mode in V1.22/2021 "
+        "vs hold last state in V1.41/V1.43), watchdog reset cadence is "
+        "undocumented, and the reviewed scheduling policy requires stored "
+        "timeout/action 0/0; no write scope/rule exists."),
+    "remote_power_reactive_q": (
+        "Eligible and commissioned on ARI V120005/01.36 Self-use via the atomic "
+        "0x1105/5 block; requires authorised scope, Self-use prerequisite, fresh "
+        "preflight/readback and exact restoration."),
+    "remote_power_factor": (
+        "Eligible and commissioned on ARI V120005/01.36 Self-use via 0x1105/5; "
+        "Passive precedence and sign/model-limit relationships remain research-only."),
+    "active_output_limit": (
+        "Eligible and commissioned on ARI V120005/01.36 Self-use via 0x1105/5; "
+        "V1.43 0..110% range difference is documentary only for the reviewed "
+        "0..100% scope."),
+    "active_input_limit": (
+        "Eligible and commissioned on ARI V120005/01.36 Self-use via 0x1105/5; "
+        "same explicit scope/preflight/readback/restoration requirements apply."),
+    "remote_power_ramp_response": (
+        "Not eligible for physical write: 0x110A units conflict (V1.22 percent "
+        "rate vs V1.41/V1.43 1 Pn/min), grouping with 0x1105/0x110B and dynamic "
+        "response interaction are unverified, current persisted 0x110A/0x110B "
+        "readback is missing, and no write path is implemented."),
+    "feed_in_limitation": (
+        "Modes 0/1 are eligible and commissioned on ARI V120005/01.36 Self-use "
+        "with explicit feed_in_limit opt-in; modes 2/3 conflict across revisions "
+        "(average vs total power) and negative/signed power is blocked, so only "
+        "non-negative 100 W multiples and modes 0/1 are offered."),
+    "remote_on_off": (
+        "Eligible and commissioned on ARI V120005/01.36 Self-use with explicit "
+        "remote_on_off opt-in; operational stop/start only, never electrical "
+        "isolation; requires fresh preflight, readback and exact 0/1 restoration."),
+    "unbalanced_support": (
+        "Not eligible for physical write: one supervised ARI FC16 1->0 write was "
+        "rejected with Modbus exception 0x04 (request framing/address/width/value "
+        "ruled out); device-side refusal cause and effective per-phase current "
+        "behavior are unresolved; no blind retry or new procedure is authorised."),
+    "pcc_power_bias": (
+        "Not eligible for physical write: capability mask declares 0x1069 "
+        "unsupported on both devices, write applicability is unverified, and the "
+        "field is a PCC acquisition calibration that could falsify PCC "
+        "measurements/export limits; read-only interpretation only."),
+    "pcc_purchase_control": (
+        "Not eligible for physical write: capability mask declares 0x106A/0x106B "
+        "unsupported on both devices, raw 0x106B conflicts with the ARI LCD "
+        "3.0 kW value, and effective purchase-limit/priority semantics are "
+        "unresolved; read-only interpretation only."),
+    "pcc_meter_control_source": (
+        "Not eligible for physical write: V120005 0x1060 is a persisted boolean "
+        "with no proven ARM consumer/source-selection effect, V112351 0x1060 is "
+        "an unpopulated response placeholder (not 'disabled' or mode 0), and no "
+        "selectable meter-source write procedure is proven."),
+    "peak_shaving": (
+        "Not eligible for physical write: mode 4 is not offered; 0x1130/0x1132 "
+        "names/direction conflict between 2021 and V1.41/V1.43; 0x1134/0x1135 "
+        "are mask-unsupported; and write/trigger/push semantics are unproven "
+        "despite read-only ARI threshold acquisitions."),
+    "time_of_use": (
+        "Not eligible for physical write: 0x1111 selector and 0x1113-0x112F "
+        "rule-word encoding/push semantics are unverified, mode 1 is not offered, "
+        "and no write path is implemented; read-only diagnostics values only."),
+    "timed_charge_discharge": (
+        "Not eligible for physical write: 0x1112 enable bitmask and "
+        "0x1113-0x112F rule-word encoding/push semantics are unverified, mode 2 "
+        "is not offered, and no write path is implemented."),
+    "svg_reactive": (
+        "Not eligible: Remote1 capability mask declares 0x110C unsupported on "
+        "both local devices, the register is V1.22-only and absent from the 2021 "
+        "map, and no write path is implemented."),
+    "per_phase_active_reactive_setpoint": (
+        "Unavailable: no verified manufacturer per-phase active/reactive setpoint "
+        "register API exists; Unbalanced Support is documented per-phase current "
+        "response, not a per-phase power setpoint."),
+    "self_use_deadband": (
+        "Unavailable: firmware behaviour documented in manual V13.2 with no "
+        "documented Modbus register, readback or external configurability."),
+}
+
+
 def control_function_inventory(*, device=None,
                                capabilities: Mapping[str, Any] | None = None,
                                firmware_semantics: Mapping[str, Any] | None = None
@@ -474,6 +571,8 @@ def control_function_inventory(*, device=None,
             **{key: (list(value) if isinstance(value, list) else value)
                for key, value in raw.items()},
             "firmware_notes": [],
+            "exact_outstanding_blocker": EXACT_OUTSTANDING_BLOCKERS.get(
+                raw.get("id"), ""),
         }
         command_id = item.get("command_id")
         if command_id:
@@ -529,4 +628,5 @@ def control_function_inventory(*, device=None,
 
 
 __all__ = ["INVENTORY_CONTRACT", "CONTROL_FUNCTION_INVENTORY",
-           "CONTROL_QUESTION_RESOLUTIONS", "control_function_inventory"]
+           "CONTROL_QUESTION_RESOLUTIONS", "EXACT_OUTSTANDING_BLOCKERS",
+           "control_function_inventory"]
