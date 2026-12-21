@@ -1334,6 +1334,86 @@ def test_operating_mode_preflight_reports_zero_schedule_as_non_neutral(tmp_path)
         "restoration_is_independent_electrical_shutdown"] is False
 
 
+def test_labor_operating_mode_preflight_accepts_mask_unsupported_phase_power_measurements(
+        tmp_path):
+    """Regression for bc4cc385 Labor Passive refusal at 2026-12-21 19:51 UTC.
+
+    V112351/01.08 Labor declares the three inverter phase active-power
+    registers unsupported in its AC capability mask. Those values are recorded
+    as capability-unsupported diagnostic evidence, not as stale telemetry that
+    could become fresh by acquiring again. Command preflight must keep all
+    aggregate electrical/battery/PV/DC-bus/state/fault/BMS measurements
+    mandatory while omitting only explicitly unsupported phase active power.
+    """
+    from ari_sofar.command.unbalanced_support import (
+        evaluate_operating_mode_preflight, load_physical_command_authorization,
+    )
+    from ari_sofar.control.evidence import read_persisted_control_evidence
+
+    app, home, _lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(
+        tmp_path, register_address=0x1110, allowed_values=(0, 3),
+        authorization_id="labor-mode-preflight")
+    auth_data = json.loads(auth_path.read_text())
+    auth_data.update({
+        "device_id": "inverter_lab", "firmware": "V112351",
+        "protocol_version": "01.08"})
+    auth_path.write_text(json.dumps(auth_data))
+    auth_path.chmod(0o600)
+    authorization = load_physical_command_authorization(auth_path)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    frame = manager._fresh_frame_for_physical(home)
+    evidence = read_persisted_control_evidence(production, home.id)
+    unsupported = ("l1_active_power_w", "l2_active_power_w",
+                   "l3_active_power_w")
+    for name in unsupported:
+        frame.measurements[name] = replace(
+            frame.measurements[name], value=None, quality="unsupported")
+    base = dict(
+        frame=frame, evidence=evidence, device_id="inverter_lab",
+        firmware="V112351", protocol_version="01.08",
+        gateway_channel="inverter_1", authorization=authorization,
+        original_value=0, proposed_value=3,
+        changes={"energy_storage_mode": {"original": 0, "proposed": 3}})
+    result = evaluate_operating_mode_preflight(**base)
+    assert result["ready"] is True, result
+    assert result["blocker_codes"] == []
+    assert not any(
+        name in result["required_measurements"] for name in unsupported)
+    assert "pcc_l1_active_power_w" in result["required_measurements"]
+    assert "inverter_active_power_total_w" in result["required_measurements"]
+    assert "load_active_power_total_w" in result["required_measurements"]
+    warning = next(item for item in result["warnings"]
+                   if item["code"] == "phase_active_power_capability_unsupported")
+    assert warning["measurements"] == list(unsupported)
+
+    # Safeguard: a supported measurement that is merely stale/missing remains
+    # a hard blocker and is never omitted as capability-unsupported.
+    stale_name = "pcc_active_power_total_w"
+    frame.measurements[stale_name] = replace(
+        frame.measurements[stale_name], age_s=30.0,
+        observed_at=(datetime.now(timezone.utc) -
+                     timedelta(seconds=30)).isoformat())
+    stale = evaluate_operating_mode_preflight(**base)
+    assert stale["ready"] is False
+    assert any(item.get("code") == "required_measurement_not_control_fresh" and
+               item.get("measurement") == stale_name
+               for item in stale["blockers"]), stale["blockers"]
+    assert stale_name in stale["required_measurements"]
+
+    # Safeguard: an aggregate required measurement marked unsupported still
+    # blocks; only supplementary phase active power may be omitted.
+    frame.measurements[stale_name] = replace(
+        frame.measurements[stale_name], value=None, quality="unsupported")
+    aggregate = evaluate_operating_mode_preflight(**base)
+    assert aggregate["ready"] is False
+    assert any(item.get("code") == "required_measurement_not_control_fresh" and
+               item.get("measurement") == stale_name
+               for item in aggregate["blockers"]), aggregate["blockers"]
+
+
 def test_remote_power_scope_encoder_decoder_and_policy_bounds():
     from ari_sofar.command.unbalanced_support import (
         PhysicalCommandError, decode_remote_power_block,
@@ -3557,6 +3637,73 @@ def test_apply_timing_breakdown_records_preflight_waits_review_write_readback_re
             stored = state["session"]["last_apply"]["timing"]
             assert stored["preflight_waits"][1]["waited_s"] >= 0.055
             assert state["session"]["last_review"]["timing"]["review_s"] >= 0
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_unsupported_capability_blocker_fails_fast_without_refresh_retry(tmp_path):
+    app, home, _lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(
+        tmp_path, register_address=0x1110, allowed_values=(0, 3),
+        authorization_id="unsupported-fast-fail")
+    manager = app[RUNTIME].interactive_control
+    manager.physical_authorization_path = auth_path
+    manager.physical_apply_recovery_wait_s = 0.2
+    fake_client = FakePhysicalClient(value=0, register_address=0x1110,
+                                     allowed_values=(0, 3))
+    manager.physical_client_factory = lambda auth: fake_client
+    blocker = {
+        "code": "required_measurement_not_control_fresh",
+        "detail": ("Required measurement l1_active_power_w is "
+                   "missing/stale/unsupported for control"),
+        "measurement": "l1_active_power_w",
+        "quality": "unsupported",
+        "classification": "unsupported",
+    }
+
+    def unsupported_preflight(*_args, **_kwargs):
+        return {
+            "status": "BLOCKED", "ready": False,
+            "physical_execution_available": False,
+            "blockers": [dict(blocker)],
+            "blocker_codes": ["required_measurement_not_control_fresh"],
+        }, None
+
+    runtime = app[RUNTIME]
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+    manager._physical_preflight = unsupported_preflight
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "fast-fail"})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})
+            started = time.perf_counter()
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 20})).json()
+            elapsed = time.perf_counter() - started
+            assert applied["request_status"] == "failure"
+            assert applied["physical_transmission"] is False
+            assert fake_client.writes == []
+            assert elapsed < 1.0
+            wait = applied["recovery_wait"]
+            assert wait["attempts"] == 1
+            assert wait["capability_unsupported_not_retried"] is True
+            assert wait["only_freshness_blockers_retried"] is False
+            assert any(item.get("measurement") == "l1_active_power_w" and
+                       item.get("classification") == "unsupported"
+                       for item in applied["blockers"])
         finally:
             await client.close()
     asyncio.run(run())

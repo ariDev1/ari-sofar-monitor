@@ -1136,6 +1136,100 @@ def _state_interpretation(value: Any) -> str:
     return f"undocumented state code {numeric} (preserved)"
 
 
+def _specific_blocker_reasons(details: Mapping[str, Any],
+                              event: Mapping[str, Any]) -> str:
+    """Return the concrete blocker detail text for a refused/failed command."""
+    payload = details.get("payload") if isinstance(details, Mapping) else None
+    candidates: list[Mapping[str, Any]] = []
+    verification_candidates: list[Mapping[str, Any]] = []
+    if isinstance(payload, Mapping):
+        for source in (
+                payload.get("blockers"),
+                (payload.get("preflight") or {}).get("blockers")
+                if isinstance(payload.get("preflight"), Mapping) else None,
+                (payload.get("verification_record") or {}).get("blockers")
+                if isinstance(payload.get("verification_record"), Mapping) else None):
+            if isinstance(source, list):
+                candidates.extend(item for item in source if isinstance(item, Mapping))
+        verification = payload.get("verification_record")
+        timing = None
+        if isinstance(verification, Mapping):
+            timing = (verification.get("execution_timing") or
+                      verification.get("timing"))
+        if timing is None and isinstance(payload.get("timing"), Mapping):
+            timing = payload.get("timing")
+        waits = timing.get("preflight_waits") if isinstance(timing, Mapping) else None
+        if isinstance(waits, list) and waits:
+            last_wait = waits[-1] if isinstance(waits[-1], Mapping) else {}
+            for item in last_wait.get("freshness_blockers") or ():
+                if not isinstance(item, Mapping):
+                    continue
+                measurement = item.get("measurement")
+                if not measurement:
+                    continue
+                quality = str(item.get("quality") or "not control-usable")
+                detail = (f"Required measurement {measurement} is "
+                          f"{quality} for control")
+                if quality == "unsupported":
+                    detail = (f"Required measurement {measurement} is unsupported "
+                              "by the capability mask for control")
+                verification_candidates.append({"detail": detail,
+                                                "measurement": measurement})
+        if not candidates:
+            candidates.extend(verification_candidates)
+    for source in (details.get("blockers") if isinstance(details, Mapping) else None,
+                   event.get("blockers")):
+        if isinstance(source, list):
+            candidates.extend(item for item in source if isinstance(item, Mapping))
+    reasons: list[str] = []
+    for item in candidates:
+        detail = (item.get("detail") or item.get("message") or
+                  item.get("reason") or item.get("code"))
+        if not detail:
+            continue
+        text = " ".join(str(detail).split())
+        measurement = item.get("measurement")
+        quality = item.get("quality")
+        if measurement and str(measurement) not in text:
+            text += f" ({measurement})"
+        if (quality and str(quality).lower() not in text.lower() and
+                "unsupported" not in text.lower()):
+            text += f" (quality: {quality})"
+        if text not in reasons:
+            reasons.append(text)
+    if not reasons:
+        blockers = details.get("blockers") if isinstance(details, Mapping) else None
+        if not blockers:
+            blockers = event.get("blockers")
+        if isinstance(blockers, list):
+            reasons = list(dict.fromkeys(
+                " ".join(str(item).split()) for item in blockers if item))
+    return "; ".join(reasons[:6])
+
+
+def _refusal_message(details: Mapping[str, Any], event: Mapping[str, Any],
+                     original_event_type: str, reason: str) -> str:
+    payload = details.get("payload") if isinstance(details, Mapping) else {}
+    action = (details.get("refusal_action") if isinstance(details, Mapping) else None)
+    if not action and isinstance(payload, Mapping):
+        action = payload.get("action")
+    if not action:
+        action = "restore" if "restore" in original_event_type else "apply"
+    label = "Restoration refused" if action == "restore" else "Apply refused"
+    register = event.get("register_hex")
+    if not register and isinstance(details, Mapping):
+        register_info = details.get("register")
+        if isinstance(register_info, Mapping):
+            register = register_info.get("hex")
+    if not register and isinstance(payload, Mapping):
+        command = payload.get("command")
+        if isinstance(command, Mapping):
+            register = command.get("register_hex")
+    if register:
+        label += f" ({register})"
+    return f"{label}: {reason}"
+
+
 def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
     original_event_type = event.get("event_type") or "activity_event"
     event_type = original_event_type
@@ -1277,6 +1371,10 @@ def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
                     parts.append(f"{item.get('field')}: {item.get('old')} → {item.get('new')}")
         if parts:
             message = f"{message} ({'; '.join(parts)})"
+    blocker_reason = _specific_blocker_reasons(details, event)
+    if blocker_reason and result in ("rejected", "failed"):
+        message = _refusal_message(
+            details, event, original_event_type, blocker_reason)
     return make_event(
         event_id=f"activity:{event.get('activity_id')}",
         event_type=event_type,
@@ -1322,6 +1420,7 @@ def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
             "old_values": old_values,
             "new_values": new_values,
             "changes": changes,
+            "blocker_reason": blocker_reason or None,
         },
         details={"activity_details": details},
     )

@@ -1672,6 +1672,58 @@ def exact_changes_summary(original: Mapping[str, Any],
             for key in sorted(keys) if original.get(key) != proposed.get(key)}
 
 
+_REQUIRED_CONTROL_BASE_MEASUREMENTS = (
+    "pcc_active_power_total_w", "pcc_l1_active_power_w",
+    "pcc_l2_active_power_w", "pcc_l3_active_power_w",
+    "inverter_active_power_total_w", "l1_active_power_w",
+    "l2_active_power_w", "l3_active_power_w",
+    "battery_power_w", "battery_voltage_v", "battery_current_a",
+    "battery_soc_pct", "battery_temperature_c", "pv_power_w",
+    "dc_bus_voltage_v", "inverter_operating_state",
+    "fault_indicators", "bms_alarm_raw")
+_PHASE_ACTIVE_POWER_MEASUREMENTS = frozenset({
+    "pcc_l1_active_power_w", "pcc_l2_active_power_w", "pcc_l3_active_power_w",
+    "l1_active_power_w", "l2_active_power_w", "l3_active_power_w",
+})
+
+
+def _required_control_measurements(frame, warn) -> tuple[str, ...]:
+    """Return command-required electrical measurements for this frame.
+
+    Aggregate AC/battery/PV/DC-bus/state/fault/BMS measurements are always
+    required. Phase active-power measurements are required only when they are
+    not explicitly declared unsupported by the AC capability mask; an explicit
+    mask declaration is recorded as an unavailable capability, not treated as
+    stale telemetry (which cannot be fixed by refreshing acquisition). Signed
+    LOAD total retains its existing 0x0500-mask-dependent requirement.
+    """
+    measurements = getattr(frame, "measurements", {}) or {}
+    required: list[str] = []
+    unsupported_phases: list[str] = []
+    for name in _REQUIRED_CONTROL_BASE_MEASUREMENTS:
+        measurement = measurements.get(name)
+        if (name in _PHASE_ACTIVE_POWER_MEASUREMENTS and
+                measurement is not None and
+                getattr(measurement, "quality", None) == "unsupported"):
+            unsupported_phases.append(name)
+            continue
+        required.append(name)
+    if unsupported_phases:
+        warn("phase_active_power_capability_unsupported",
+             "Phase active power measurement(s) " + ", ".join(unsupported_phases) +
+             " are declared unsupported by the AC capability mask; unavailable. "
+             "Aggregate grid/inverter/battery and protection measurements remain required.",
+             measurements=unsupported_phases)
+    load_measurement = measurements.get("load_active_power_total_w")
+    if load_measurement is None or getattr(
+            load_measurement, "quality", None) != "unsupported":
+        required.append("load_active_power_total_w")
+    else:
+        warn("load_capability_unsupported",
+             "Signed AC LOAD total is declared unsupported by the 0x0500 mask; unavailable")
+    return tuple(required)
+
+
 def evaluate_unbalanced_support_preflight(
     *, frame, evidence: Mapping[str, Any], device_id: str, firmware: str,
     authorization: PhysicalCommandAuthorization | None,
@@ -1799,23 +1851,7 @@ def evaluate_unbalanced_support_preflight(
     if validation is None or not validation.identity_valid or validation.errors:
         block("measurement_frame_not_valid",
               "Read-only measurement frame is missing or has validation errors")
-    required = (
-        "pcc_active_power_total_w", "pcc_l1_active_power_w",
-        "pcc_l2_active_power_w", "pcc_l3_active_power_w",
-        "inverter_active_power_total_w", "l1_active_power_w",
-        "l2_active_power_w", "l3_active_power_w",
-        "battery_power_w", "battery_voltage_v", "battery_current_a",
-        "battery_soc_pct", "battery_temperature_c", "pv_power_w",
-        "dc_bus_voltage_v", "inverter_operating_state",
-        "fault_indicators", "bms_alarm_raw")
-    # LOAD total is required whenever the new LOAD capability mask declares it
-    # supported; unsupported remains explicitly unavailable and is recorded.
-    load_measurement = frame.measurements.get("load_active_power_total_w")
-    if load_measurement is None or load_measurement.quality != "unsupported":
-        required = required + ("load_active_power_total_w",)
-    else:
-        warn("load_capability_unsupported",
-             "Signed AC LOAD total is declared unsupported by the 0x0500 mask; unavailable")
+    required = _required_control_measurements(frame, warn)
     freshness = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
         frame, reference_time=frame.reference_time)
     for name in required:
@@ -2201,21 +2237,7 @@ def evaluate_operating_mode_preflight(
     if validation is None or not validation.identity_valid or validation.errors:
         block("measurement_frame_not_valid",
               "Read-only measurement frame is missing or has validation errors")
-    required = (
-        "pcc_active_power_total_w", "pcc_l1_active_power_w",
-        "pcc_l2_active_power_w", "pcc_l3_active_power_w",
-        "inverter_active_power_total_w", "l1_active_power_w",
-        "l2_active_power_w", "l3_active_power_w",
-        "battery_power_w", "battery_voltage_v", "battery_current_a",
-        "battery_soc_pct", "battery_temperature_c", "pv_power_w",
-        "dc_bus_voltage_v", "inverter_operating_state",
-        "fault_indicators", "bms_alarm_raw")
-    load_measurement = frame.measurements.get("load_active_power_total_w")
-    if load_measurement is None or load_measurement.quality != "unsupported":
-        required = required + ("load_active_power_total_w",)
-    else:
-        warn("load_capability_unsupported",
-             "Signed AC LOAD total is declared unsupported by the 0x0500 mask; unavailable")
+    required = _required_control_measurements(frame, warn)
     freshness = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
         frame, reference_time=frame.reference_time)
     for name in required:
@@ -2717,21 +2739,7 @@ def evaluate_passive_schedule_preflight(
     if validation is None or not validation.identity_valid or validation.errors:
         block("measurement_frame_not_valid",
               "Read-only measurement frame is missing or has validation errors")
-    required = (
-        "pcc_active_power_total_w", "pcc_l1_active_power_w",
-        "pcc_l2_active_power_w", "pcc_l3_active_power_w",
-        "inverter_active_power_total_w", "l1_active_power_w",
-        "l2_active_power_w", "l3_active_power_w",
-        "battery_power_w", "battery_voltage_v", "battery_current_a",
-        "battery_soc_pct", "battery_temperature_c", "pv_power_w",
-        "dc_bus_voltage_v", "inverter_operating_state",
-        "fault_indicators", "bms_alarm_raw")
-    load_measurement = frame.measurements.get("load_active_power_total_w")
-    if load_measurement is None or load_measurement.quality != "unsupported":
-        required = required + ("load_active_power_total_w",)
-    else:
-        warn("load_capability_unsupported",
-             "Signed AC LOAD total is declared unsupported by the 0x0500 mask; unavailable")
+    required = _required_control_measurements(frame, warn)
     freshness = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
         frame, reference_time=frame.reference_time)
     # 0x0644/0x0645 are measured pack limits; 0x104B/0x104C are
@@ -3437,21 +3445,7 @@ def evaluate_feed_in_limit_preflight(
     if validation is None or not validation.identity_valid or validation.errors:
         block("measurement_frame_not_valid",
               "Read-only measurement frame is missing or has validation errors")
-    required = (
-        "pcc_active_power_total_w", "pcc_l1_active_power_w",
-        "pcc_l2_active_power_w", "pcc_l3_active_power_w",
-        "inverter_active_power_total_w", "l1_active_power_w",
-        "l2_active_power_w", "l3_active_power_w",
-        "battery_power_w", "battery_voltage_v", "battery_current_a",
-        "battery_soc_pct", "battery_temperature_c", "pv_power_w",
-        "dc_bus_voltage_v", "inverter_operating_state",
-        "fault_indicators", "bms_alarm_raw")
-    load_measurement = frame.measurements.get("load_active_power_total_w")
-    if load_measurement is None or load_measurement.quality != "unsupported":
-        required = required + ("load_active_power_total_w",)
-    else:
-        warn("load_capability_unsupported",
-             "Signed AC LOAD total is declared unsupported by the 0x0500 mask; unavailable")
+    required = _required_control_measurements(frame, warn)
     freshness = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
         frame, reference_time=frame.reference_time)
     for name in required:
@@ -3833,21 +3827,7 @@ def evaluate_remote_on_off_preflight(
     if validation is None or not validation.identity_valid or validation.errors:
         block("measurement_frame_not_valid",
               "Read-only measurement frame is missing or has validation errors")
-    required = (
-        "pcc_active_power_total_w", "pcc_l1_active_power_w",
-        "pcc_l2_active_power_w", "pcc_l3_active_power_w",
-        "inverter_active_power_total_w", "l1_active_power_w",
-        "l2_active_power_w", "l3_active_power_w",
-        "battery_power_w", "battery_voltage_v", "battery_current_a",
-        "battery_soc_pct", "battery_temperature_c", "pv_power_w",
-        "dc_bus_voltage_v", "inverter_operating_state",
-        "fault_indicators", "bms_alarm_raw")
-    load_measurement = frame.measurements.get("load_active_power_total_w")
-    if load_measurement is None or load_measurement.quality != "unsupported":
-        required = required + ("load_active_power_total_w",)
-    else:
-        warn("load_capability_unsupported",
-             "Signed AC LOAD total is declared unsupported by the 0x0500 mask; unavailable")
+    required = _required_control_measurements(frame, warn)
     freshness = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
         frame, reference_time=frame.reference_time)
     for name in required:
@@ -4276,21 +4256,7 @@ def evaluate_remote_power_block_preflight(
     if validation is None or not validation.identity_valid or validation.errors:
         block("measurement_frame_not_valid",
               "Read-only measurement frame is missing or has validation errors")
-    required = (
-        "pcc_active_power_total_w", "pcc_l1_active_power_w",
-        "pcc_l2_active_power_w", "pcc_l3_active_power_w",
-        "inverter_active_power_total_w", "l1_active_power_w",
-        "l2_active_power_w", "l3_active_power_w",
-        "battery_power_w", "battery_voltage_v", "battery_current_a",
-        "battery_soc_pct", "battery_temperature_c", "pv_power_w",
-        "dc_bus_voltage_v", "inverter_operating_state",
-        "fault_indicators", "bms_alarm_raw")
-    load_measurement = frame.measurements.get("load_active_power_total_w")
-    if load_measurement is None or load_measurement.quality != "unsupported":
-        required = required + ("load_active_power_total_w",)
-    else:
-        warn("load_capability_unsupported",
-             "Signed AC LOAD total is declared unsupported by the 0x0500 mask; unavailable")
+    required = _required_control_measurements(frame, warn)
     freshness = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
         frame, reference_time=frame.reference_time)
     for name in required:

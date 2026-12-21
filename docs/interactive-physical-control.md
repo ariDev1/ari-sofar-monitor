@@ -1790,3 +1790,36 @@ is restored. Existing authorization, preflight, gateway, readback, restoration
 and electrical/protection boundaries are unchanged; the 2026-12-21
 equal-access correction supersedes the former Labor read-only restriction; see
 [control capability completion](control-capabilities-completion.md) §9.
+
+## 36. Labor mask-unsupported phase-power preflight correction (2026-12-21)
+
+The first intended Labor Passive Mode activation after equal operator access
+(`session 78ad54ca-9833-4e87-bb11-792147933f0a`, requested `0x1110` 0 -> 3 at
+`2026-12-21T19:51:13Z`) was refused as `REFUSED_PRECONDITIONS_NOT_SATISFIED`
+(`software_refusal`, no physical transmission). Audit events
+`physical_audit_events` 959/960 and control event 1182 record three blockers:
+`required_measurement_not_control_fresh` for `l1_active_power_w`,
+`l2_active_power_w` and `l3_active_power_w`, all with
+`quality=unsupported` / `classification=unsupported`. Labor's observed AC
+capability mask explicitly declares those phase active-power registers
+unsupported; the frame correctly marks them unavailable for control. The
+preflight required list treated that explicit mask declaration like stale
+telemetry, so acquisition refreshed 14 times over the higher-latency remote
+link for 20.01 s without any possible resolution. ARI's previously successful
+Passive transitions had all phase measurements supported and therefore passed
+the same preflight.
+
+Command preflight now derives the required electrical measurement list from the
+frame: all aggregate AC/PV/battery/DC-bus/state/fault/BMS measurements (and
+supported phase measurements and LOAD total under its 0x0500 mask rule) remain
+mandatory; only phase active-power measurements explicitly marked
+`quality=unsupported` by the AC capability mask are omitted with the
+`phase_active_power_capability_unsupported` warning. Missing, stale or
+unsupported aggregate measurements still block fail-closed. A capability-
+unsupported blocker also stops the preflight retry loop immediately instead of
+re-requesting acquisition over a slow link. The System Log now maps refused
+command records to concrete blocker details (for example `Apply refused
+(0x1110): Required measurement l1_active_power_w is ...`) rather than only the
+generic "Preconditions not satisfied" label. No electrical protection,
+authorization, readback, restoration or gateway rule was relaxed, and no
+physical command was transmitted during this correction.

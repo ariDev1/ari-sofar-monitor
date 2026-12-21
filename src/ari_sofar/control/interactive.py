@@ -8993,6 +8993,7 @@ class InteractiveControlManager:
         preflight_started = time.perf_counter()
         attempts = 0
         initial_blocker_codes = None
+        capability_unsupported_blockers = False
         preflight = None
         frame = None
         acquisition_control = self._active_acquisition_control(device.id)
@@ -9110,6 +9111,14 @@ class InteractiveControlManager:
             attempts += 1
             if initial_evidence_source is None:
                 initial_evidence_source = evidence_source
+            if any(
+                    item.get("classification") == "unsupported" or
+                    item.get("quality") == "unsupported"
+                    for item in (
+                        *freshness_blockers,
+                        *(blocker for blocker in (preflight.get("blockers") or [])
+                          if isinstance(blocker, Mapping)))):
+                capability_unsupported_blockers = True
             blocker_codes = [item.get("code") for item in preflight.get("blockers") or []]
             if timing is not None:
                 timing["preflight_waits"].append({
@@ -9156,6 +9165,11 @@ class InteractiveControlManager:
             if not blocker_codes or any(
                     code not in RETRYABLE_FRESHNESS_BLOCKER_CODES
                     for code in blocker_codes):
+                break
+            # An explicit capability-mask unsupported result cannot become
+            # control-usable by refreshing acquisition; fail fast with the
+            # specific reason instead of waiting/retrying over a slow link.
+            if capability_unsupported_blockers:
                 break
             # If every remaining blocker is electrical/optional telemetry
             # freshness, a new essential cycle refreshes it without repeating
@@ -9204,7 +9218,10 @@ class InteractiveControlManager:
             "only_freshness_blockers_retried": bool(
                 initial_blocker_codes and all(
                     code in RETRYABLE_FRESHNESS_BLOCKER_CODES
-                    for code in initial_blocker_codes)),
+                    for code in initial_blocker_codes) and
+                not capability_unsupported_blockers),
+            "capability_unsupported_not_retried": bool(
+                capability_unsupported_blockers),
             "protections_bypassed": False,
             "last_control_acquisition": last_control_acquisition,
         }

@@ -320,6 +320,42 @@ def test_system_log_control_mapping_and_verification_distinction():
     assert rejected["verification_status"] == "rejected"
     assert rejected["severity"] == "ERROR"
 
+    # A refused command exposes the concrete blocker reason rather than only
+    # the generic REFUSED_PRECONDITIONS_NOT_SATISFIED label.
+    refusal = _map_activity_event({
+        "activity_id": "physical_event:959",
+        "created_at": "2026-12-21T19:51:13.280200+00:00",
+        "device_id": "inverter_lab", "device_name": "Labor",
+        "event_class": "physical_event", "layer": "physical",
+        "category": "command_refusal",
+        "event_type": "physical_command_refused",
+        "result": "rejected",
+        "summary": ("Physical apply refused "
+                    "(REFUSED_PRECONDITIONS_NOT_SATISFIED); no write transmitted"),
+        "physical_transmission": False,
+        "register_hex": "0x1110",
+        "details": {
+            "refusal_action": "apply",
+            "payload": {
+                "action": "apply",
+                "status": "REFUSED_PRECONDITIONS_NOT_SATISFIED",
+                "blockers": [{
+                    "code": "required_measurement_not_control_fresh",
+                    "detail": ("Required measurement l1_active_power_w is "
+                               "missing/stale/unsupported for control"),
+                    "measurement": "l1_active_power_w",
+                    "quality": "unsupported",
+                    "classification": "unsupported"}],
+            },
+        },
+    })
+    assert refusal["event_type"] == "command_rejected"
+    assert refusal["message"].startswith("Apply refused (0x1110): ")
+    assert "Required measurement l1_active_power_w" in refusal["message"]
+    assert "unsupported for control" in refusal["message"]
+    assert refusal["metadata"]["blocker_reason"]
+    assert "Preconditions not satisfied" not in refusal["message"]
+
 
 def test_system_log_api_filters_pagination_csv_txt_jsonl_and_read_only(tmp_path):
     app, home, lab, production = _service(tmp_path)

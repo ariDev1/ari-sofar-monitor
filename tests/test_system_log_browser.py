@@ -108,6 +108,64 @@ def _open_log(page, service):
         state="visible", timeout=15000)
 
 
+def test_system_log_displays_specific_command_refusal_reason(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    from ari_sofar.control.system_log import _map_activity_event
+
+    service = _start_system_log_service(tmp_path)
+    try:
+        mapped = _map_activity_event({
+            "activity_id": "physical_event:browser-refusal",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "device_id": service["lab"].id,
+            "device_name": service["lab"].name,
+            "event_class": "physical_event", "layer": "physical",
+            "category": "command_refusal",
+            "event_type": "physical_command_refused",
+            "result": "rejected",
+            "summary": ("Physical apply refused "
+                        "(REFUSED_PRECONDITIONS_NOT_SATISFIED); no write transmitted"),
+            "physical_transmission": False,
+            "register_hex": "0x1110",
+            "details": {
+                "refusal_action": "apply",
+                "payload": {
+                    "action": "apply",
+                    "blockers": [{
+                        "code": "required_measurement_not_control_fresh",
+                        "detail": ("Required measurement l1_active_power_w is "
+                                   "missing/stale/unsupported for control"),
+                        "measurement": "l1_active_power_w",
+                        "quality": "unsupported"}],
+                },
+            },
+        })
+        service["runtime"].system_log.record_event(mapped)
+        assert service["runtime"].system_log.flush(5.0)
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            try:
+                _open_log(page, service)
+                row = page.locator(
+                    "#system-log-rows .syslog-row",
+                    has_text="Required measurement l1_active_power_w").first
+                row.wait_for(state="visible", timeout=10000)
+                message = row.locator(".syslog-message").inner_text()
+                assert "Apply refused (0x1110)" in message
+                assert "Required measurement l1_active_power_w" in message
+                assert "unsupported for control" in message
+                assert "Preconditions not satisfied" not in message
+                assert not errors, errors
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
 def test_system_log_dock_live_filters_details_copy_exports_and_controls(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_system_log_service(tmp_path, bulk_events=320)

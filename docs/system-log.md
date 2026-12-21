@@ -118,6 +118,11 @@ System Log mappings preserve the Activity Log/audit evidence:
   an immediate matching readback are both evidenced. If `result` claims
   verification without matching readback evidence, the System Log downgrades it
   to `unverified_readback` with `WARNING` severity.
+* Refused/failed command events include their concrete blocker detail in the
+  displayed message when the audit record provides it (for example the exact
+  required measurement and capability/staleness classification) instead of
+  showing only the generic `Preconditions not satisfied` phrase; the complete
+  structured blockers remain in audit details.
 * `failed`, `rejected`, `unverified/uncertain`, `requested`, `proposed`,
   `reviewed`, `restored` and `verified_readback` remain distinct
   `verification_status` values.
