@@ -522,8 +522,7 @@ def _supervised_regulation_payload(runtime, device) -> dict:
                           "review_apply_restore"),
         "device_id": device.id,
         "device_name": device.name,
-        "enabled": bool(reg_config is not None and reg_config.enabled and
-                         runner is not None),
+        "enabled": bool(reg_config is not None and reg_config.enabled),
         "configured_enabled": bool(reg_config is not None and reg_config.enabled),
         "mode": getattr(reg_config, "mode", "proposal_only"),
         "config": config_payload,
