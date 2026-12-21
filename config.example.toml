@@ -125,21 +125,26 @@ poll_interval = 1.0
 enabled = false
 catalogue = "sofar_hyd_g3"
 # Device-independent control configuration. Control is disabled only when
-# control_enabled=false (or, for writes, when no verified transport/commissioned
-# command exists). protocol_version disambiguates firmware-dependent command
-# profiles; commissioned_commands is an explicit per-device list and does not
-# inherit another installation's commissioning status. An explicit empty list
-# disables all physical command commissioning for this device.
+# control_enabled=false (or, for writes, when no verified transport or
+# commissioned command exists). protocol_version disambiguates firmware-dependent
+# command profiles; both V120005/01.36 and V112351/01.08 define reviewed command
+# support. control_commissioned_commands is an explicit per-device operator list
+# and never inherits another inverter's configuration or physical commissioning
+# evidence. Omitted or explicit empty commissioning enables no physical command.
 # firmware = "V120005"
 # protocol_version = "01.36"
 # control_enabled = true
 # control_commissioned_commands = [
 #   "operating_mode", "passive_schedule", "remote_power_block",
+#   "feed_in_limit", "remote_on_off",
 # ]
-# Note: remote_power_block commissioning covers reactive Q only; PF and active
-# input/output limits are implemented but not physically commissioned.
-# Unbalanced Support 0x1038 was physically rejected with exception 0x04 and is
-# not physically commissioned.
+# Note: remote_power_block commissioning covers reactive Q and the reviewed
+# active output/input limit and power-factor functions on the selected profile.
+# Unbalanced Support 0x1038 was physically rejected with exception 0x04 and
+# remains uncommissioned/blocked pending new evidence; extended ten-word Passive
+# scheduling remains blocked by unresolved sign/scope and grouping semantics.
+# Physical writes also require an active verified remote_rtu gateway channel,
+# short-lived device-bound authorization and exact deployed gateway command rules.
 # Enable only after reviewing applicability on this specific device.
 # metadata_catalogue = "registers/sofar_g3_aux_122_candidate4.toml"
 # metadata_interval_s = 3600
@@ -177,10 +182,16 @@ slave_id = 1
 poll_interval = 1.0
 enabled = true
 catalogue = "sofar_hyd_g3"
-# Labor is independently configurable; its default SOLARMAN V5 transport is
-# read-only for physical control. Physical writes require an explicitly
-# configured, verified remote_rtu gateway channel and per-device commissioning.
+# Labor has the same independent operator control configuration as every other
+# inverter. Its V112351/01.08 firmware profile defines reviewed command support,
+# but ARI physical commissioning evidence is never inherited. Physical writes
+# require an explicitly configured, verified remote_rtu gateway channel and
+# this device's own commissioned command list; SOLARMAN V5 acquisition itself is
+# never a write transport.
 # firmware = "V112351"
 # protocol_version = "01.08"
 # control_enabled = true
-# control_commissioned_commands = []  # do not inherit ARI commissioning
+# control_commissioned_commands = [
+#   "operating_mode", "passive_schedule", "remote_power_block",
+#   "feed_in_limit", "remote_on_off",
+# ]

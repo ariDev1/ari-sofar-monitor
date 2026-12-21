@@ -147,8 +147,14 @@ id = "inverter_home"
 name = "ARI synthetic integration"
 model = "HYD 10KTL-3PH"
 firmware = "V120005"
+protocol_version = "01.36"
 inverter_serial = "SP2ESYNTHETIC"
 logger_firmware = "LSW3_SYNTHETIC"
+control_enabled = true
+control_commissioned_commands = [
+  "operating_mode", "passive_schedule", "remote_power_block",
+  "feed_in_limit", "remote_on_off",
+]
 transport = "remote_rtu"
 address = "127.0.0.1"
 port = {gateway_port}

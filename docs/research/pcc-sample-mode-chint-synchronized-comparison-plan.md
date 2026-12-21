@@ -3,8 +3,11 @@
 Status: 2026-12-19, read-only investigation and measurement design. No Modbus
 write, firmware update/downgrade, inverter or battery configuration change,
 gateway permission change, service interruption/restart, capacitor change or
-physical CHINT tap was performed. Labor remains autonomous and read-only; the
-delta capacitors remain connected at both sites. Private serials, network
+physical CHINT tap was performed. Labor remained autonomous and read-only at
+that investigation increment (the 2026-12-21 equal-access correction now
+provides independent operator control configuration without changing the
+autonomous Self-use baseline or transmitting writes); the delta capacitors
+remain connected at both sites. Private serials, network
 addresses and raw captures are excluded from this document.
 
 **Correction (2026-12-21):** prior firmware analysis established that `V112351`
@@ -515,8 +518,11 @@ hardware.
    force.
 3. Meter slave address, baud, parity/data/stop bits established only from
    observed complete CRC-valid frames. Record unknown values as unknown.
-4. Keep Labor autonomous/read-only; delta capacitors remain connected; do not
-   change `0x1060`, EPS, firmware, battery settings or service.
+4. Keep Labor autonomous Self-use during passive measurement; delta capacitors
+   remain connected; do not change `0x1060`, EPS, firmware, battery settings or
+   service in that measurement plan. Independent operator control configuration
+   is governed separately by the 2026-12-21 equal-access contract and existing
+   protections.
 
 ### 8.2 Synchronized capture profile
 

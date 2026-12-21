@@ -21,6 +21,9 @@ from ari_sofar.command.unbalanced_support import (
 from ari_sofar.control.capabilities import (
     resolve_control_capabilities, resolve_firmware_profile,
 )
+from ari_sofar.control.gateway_capability import (
+    gateway_status_command_capability,
+)
 from ari_sofar.devices import Settings, load_settings
 from ari_sofar.web.application import create_app
 from ari_sofar.web.keys import RUNTIME
@@ -45,6 +48,10 @@ def _device(tmp_path, *, device_id="inverter_home", name="ARI", **overrides):
         gateway_channel=overrides.pop("gateway_channel", "inverter_1"),
         slave_id=1,
         token_file=None,
+        control_commissioned_commands=overrides.pop(
+            "control_commissioned_commands",
+            ("operating_mode", "passive_schedule", "remote_power_block",
+             "feed_in_limit", "remote_on_off")),
     )
     return replace(device, **overrides)
 
@@ -93,11 +100,14 @@ disabled_reason = "laboratory bench maintenance"
 
 
 def test_independent_capabilities_firmware_transport_and_commissioning():
-    home = _device(None, transport="solarman_v5")
+    home = _device(None, transport="remote_rtu")
+    ari_solarman = _device(None, transport="solarman_v5", gateway_channel="")
     lab_solarman = _device(
         None, device_id="inverter_lab", name="Labor",
         firmware="V112351", protocol_version="01.08",
-        transport="solarman_v5", gateway_channel="")
+        transport="solarman_v5", gateway_channel="",
+        control_commissioned_commands=(
+            "operating_mode", "passive_schedule", "remote_power_block"))
     lab_remote = _device(
         None, device_id="inverter_lab", name="Labor",
         firmware="V112351", protocol_version="01.08",
@@ -107,6 +117,7 @@ def test_independent_capabilities_firmware_transport_and_commissioning():
         None, control_commissioned_commands=())
 
     ari_caps = resolve_control_capabilities(home)
+    ari_solarman_caps = resolve_control_capabilities(ari_solarman)
     lab_solar_caps = resolve_control_capabilities(lab_solarman)
     lab_remote_caps = resolve_control_capabilities(lab_remote)
     ari_empty_caps = resolve_control_capabilities(ari_uncommissioned)
@@ -118,28 +129,145 @@ def test_independent_capabilities_firmware_transport_and_commissioning():
     by_function = {item["id"]: item for item in ari_caps["functions"]}
     for key in ("reactive_power_target", "power_factor_target",
                 "active_output_limit", "active_input_limit",
-                "feed_in_limit"):
+                "feed_in_limit", "remote_on_off"):
         assert by_function[key]["commissioned"] is True
     for key in ("unbalanced_support", "extended_passive_schedule"):
         assert by_function[key]["commissioned"] is False
         assert by_function[key]["available"] is False
     assert by_function["power_factor_target"]["status"] == "physically_commissioned"
     assert by_function["power_factor_target"]["physical_command_verified"] is True
-    # Different firmware/protocol profile; never inherit ARI commissioning.
-    assert resolve_firmware_profile(home).id != resolve_firmware_profile(lab_solarman).id
+    # A SOLARMAN V5 read transport is never a physical write path, even for
+    # ARI firmware with matching protocol/commissioning configuration.
+    assert ari_solarman_caps["transport"]["available"] is False
+    assert "solarman_v5" in ari_solarman_caps["transport"]["reason"]
+    # Different firmware/protocol profile; never inherit ARI commissioning or
+    # physical evidence.
+    assert resolve_firmware_profile(home).id != resolve_firmware_profile(lab_remote).id
+    assert resolve_firmware_profile(lab_solarman).id == (
+        "hyd_g3_v112351_0108")
     assert lab_solar_caps["control_allowed"] is True
     assert lab_solar_caps["transport"]["available"] is False
     assert "solarman_v5" in lab_solar_caps["transport"]["reason"]
     assert lab_solar_caps["available_commands"] == []
     assert any("RS485" in item for item in lab_solar_caps["transport"]["requirements"])
-    # Explicit per-device commissioning works only with a verified transport.
+    # Explicit per-device commissioning works for both firmware profiles only
+    # with a verified remote_rtu transport.
     assert lab_remote_caps["transport"]["available"] is True
     assert set(lab_remote_caps["available_commands"]) == {
         "operating_mode", "remote_power_block"}
     assert "passive_schedule" not in lab_remote_caps["available_commands"]
+    assert lab_remote_caps["firmware_profile"]["command_profile_supported"] is True
+    assert lab_remote_caps["firmware_profile"]["firmware_write_verified"] is False
+    assert lab_remote_caps["firmware_profile"]["physically_verified_commands"] == []
+    lab_commands = {item["id"]: item for item in lab_remote_caps["commands"]}
+    assert lab_commands["operating_mode"]["firmware_supported"] is True
+    assert lab_commands["operating_mode"]["commissioned"] is True
+    assert lab_commands["operating_mode"]["physical_command_verified"] is False
+    assert lab_commands["operating_mode"]["commissioning_evidence"] == []
     # Explicit empty list overrides profile defaults even for ARI firmware.
     assert ari_empty_caps["available_commands"] == []
     assert ari_empty_caps["firmware_profile"]["explicit_commissioned_commands"] == []
+    # Omitted commissioning configuration fails closed for every device.
+    unset = _device(None, control_commissioned_commands=None)
+    assert resolve_control_capabilities(unset)["available_commands"] == []
+
+
+def test_labor_firmware_profile_supports_operator_commissioning_without_ari_evidence():
+    lab = _device(
+        None, device_id="inverter_lab", name="Labor",
+        firmware="V112351", protocol_version="01.08",
+        transport="remote_rtu", gateway_channel="inverter_2",
+        control_enabled=True,
+        control_commissioned_commands=(
+            "operating_mode", "passive_schedule", "remote_power_block",
+            "feed_in_limit", "remote_on_off"))
+    # Gateway rules matching the Labor identity make the optional review
+    # scopes available too. They contain no physical commissioning evidence.
+    gateway_rules = {
+        "feed_in_limit": {
+            "available": True, "status": "verified_supported", "reason": None,
+            "observed_at": None,
+            "gateway_rule": {
+                "register_address": 0x1023, "width": 2,
+                "function_code": 16, "kind": "feed_in_limit"}},
+        "remote_on_off": {
+            "available": True, "status": "verified_supported", "reason": None,
+            "observed_at": None,
+            "gateway_rule": {
+                "register_address": 0x1104, "width": 1,
+                "function_code": 16, "allowed_values": [0, 1]}},
+    }
+    caps = resolve_control_capabilities(
+        lab, current_operating_mode=0, gateway_commands=gateway_rules)
+    assert caps["control_allowed"] is True
+    assert caps["transport"]["available"] is True
+    assert set(caps["available_commands"]) == {
+        "operating_mode", "passive_schedule", "remote_power_block",
+        "feed_in_limit", "remote_on_off"}
+    profile = caps["firmware_profile"]
+    assert profile["id"] == "hyd_g3_v112351_0108"
+    assert profile["command_profile_supported"] is True
+    assert profile["firmware_write_verified"] is False
+    assert profile["effective_commissioned_commands"] == [
+        "operating_mode", "passive_schedule", "remote_power_block",
+        "feed_in_limit", "remote_on_off"]
+    assert profile["physically_verified_commands"] == []
+    assert profile["restored_verified_commands"] == []
+    assert profile["physically_verified_functions"] == []
+    assert profile["commissioning_evidence"] == []
+    commands = {item["id"]: item for item in caps["commands"]}
+    for command_id in ("operating_mode", "passive_schedule",
+                       "remote_power_block", "feed_in_limit",
+                       "remote_on_off"):
+        command = commands[command_id]
+        assert command["commissioned"] is True
+        assert command["available"] is True
+        assert command["firmware_supported"] is True
+        assert command["physical_command_verified"] is False
+        assert command["restoration_verified"] is False
+        assert command["commissioning_evidence"] == []
+    assert commands["unbalanced_support"]["commissioned"] is False
+    assert commands["passive_schedule_extended"]["commissioned"] is False
+    # An unsupported/unknown firmware/protocol pair fails closed even with a
+    # commissioning list configured.
+    unknown = _device(
+        None, device_id="inverter_other", name="Other",
+        firmware="V112351", protocol_version="9.99",
+        control_commissioned_commands=(
+            "operating_mode", "passive_schedule", "remote_power_block"))
+    unknown_caps = resolve_control_capabilities(unknown)
+    assert unknown_caps["firmware_profile"]["command_profile_supported"] is False
+    assert unknown_caps["available_commands"] == []
+    assert all(item["status"] == "unsupported"
+               for item in unknown_caps["commands"])
+
+
+def test_gateway_status_identity_checks_protocol_version():
+    lab = _device(
+        None, device_id="inverter_lab", name="Labor",
+        firmware="V112351", protocol_version="01.08",
+        transport="remote_rtu", gateway_channel="inverter_2")
+    rule = {
+        "register_address": 0x1104, "width": 1, "function_code": 16,
+        "allowed_values": [0, 1]}
+    matching = {
+        "request_status": "success",
+        "command": {
+            "configured": True, "device_id": "inverter_lab",
+            "firmware": "V112351", "protocol_version": "01.08",
+            "channel": "inverter_2", "rules": [rule]}}
+    ok = gateway_status_command_capability(
+        matching, "remote_on_off", device=lab)
+    assert ok["available"] is True
+    mismatch = {
+        "request_status": "success",
+        "command": {
+            **matching["command"], "protocol_version": "01.36"}}
+    rejected = gateway_status_command_capability(
+        mismatch, "remote_on_off", device=lab)
+    assert rejected["available"] is False
+    assert rejected["status"] == "identity_mismatch"
+    assert rejected["reason"] == "deployed_gateway_protocol_version_mismatch"
 
 
 def test_capabilities_disabled_status_and_capability_mask_unsupported():
@@ -241,7 +369,9 @@ def _service(tmp_path):
         tmp_path, device_id="inverter_lab", name="Labor synthetic",
         firmware="V112351", protocol_version="01.08",
         transport="remote_rtu", gateway_channel="inverter_2",
-        port=18082, control_commissioned_commands=("operating_mode",))
+        port=18082, control_commissioned_commands=(
+            "operating_mode", "passive_schedule", "remote_power_block",
+            "feed_in_limit", "remote_on_off"))
     production = tmp_path / "production.sqlite"
     now = datetime.now(timezone.utc) - timedelta(seconds=2)
     build_production_db(production, [home, lab], offsets=(0, 1), start=now)
@@ -299,7 +429,12 @@ def test_switching_inverters_uses_device_specific_sessions_and_authorizations(tm
             assert lab_state["device_id"] == "inverter_lab"
             assert lab_state["control_allowed"] is True
             assert lab_state["control_capabilities"]["transport"]["available"] is True
-            assert lab_state["control_capabilities"]["available_commands"] == ["operating_mode"]
+            assert set(lab_state["control_capabilities"]["available_commands"]) == {
+                "operating_mode", "passive_schedule", "remote_power_block"}
+            assert lab_state["control_capabilities"]["firmware_profile"][
+                "command_profile_supported"] is True
+            assert lab_state["control_capabilities"]["firmware_profile"][
+                "physically_verified_commands"] == []
             assert home_state["control_capabilities"]["available_commands"]
             # ARI authorization creation writes only the ARI path and cannot
             # authorize Labor; Labor has its own explicit scope set.
@@ -322,7 +457,8 @@ def test_switching_inverters_uses_device_specific_sessions_and_authorizations(tm
             assert lab_auth["request_status"] == "success", lab_auth
             assert {scope["kind"] for scope in
                     lab_auth["authorization"]["allowed_commands"]} == {
-                "operating_mode"}
+                "operating_mode", "passive_schedule", "remote_power_block"}
+            assert lab_auth["state"]["physical_transmission"] is False
             assert lab_auth["authorization"]["device_id"] == "inverter_lab"
             assert lab_auth["authorization"]["firmware"] == "V112351"
             assert lab_auth["authorization"]["protocol_version"] == "01.08"
@@ -361,6 +497,90 @@ def test_switching_inverters_uses_device_specific_sessions_and_authorizations(tm
                     f"/api/v1/ems/devices/{device_id}/control/session/end",
                     json={})).json()
                 assert ended["request_status"] == "success", ended
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_labor_authorization_supports_explicit_review_scopes_without_writes(tmp_path):
+    from test_unbalanced_support_physical import _gateway_status_rules
+
+    app, home, lab, production = _service(tmp_path)
+    manager = app[RUNTIME].interactive_control
+    token = tmp_path / "labor-command.token"
+    token.write_text("synthetic-labor-command-token\n")
+    token.chmod(0o600)
+    template = tmp_path / "physical-authorization-template-inverter_lab.json"
+    template.write_text(json.dumps({
+        "device_id": lab.id, "firmware": "V112351",
+        "protocol_version": "01.08",
+        "gateway_channel": "inverter_2",
+        "gateway_address": "127.0.0.1", "gateway_port": 18082,
+        "expected_serial_path": "/dev/serial/by-id/usb-LAB-if00-port0",
+        "command_token_file": str(token)}))
+    template.chmod(0o600)
+    manager.gateway_command_capability_probe = (
+        lambda device: _gateway_status_rules(
+            device, feed_in=True, remote_on_off=True))
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{lab.id}/control")).json()
+            caps = state["control_capabilities"]
+            assert set(caps["available_commands"]) == {
+                "operating_mode", "passive_schedule", "remote_power_block",
+                "feed_in_limit", "remote_on_off"}
+            assert state["remote_on_off_control"]["available"] is False
+            assert state["remote_on_off_control"][
+                "physical_commissioning_completed"] is True
+            assert state["remote_on_off_control"][
+                "physical_command_verified"] is False
+            assert "without inherited ari physical evidence" in (
+                state["remote_on_off_control"]["note"].lower())
+            assert state["feed_in_limit_control"][
+                "physical_command_verified"] is False
+            setup = state["manual_research"]["authorization_setup"]
+            assert setup["configured"] is True
+            assert setup["feed_in_limit"]["available"] is True
+            assert setup["remote_on_off"]["available"] is True
+            created = await (await client.post(
+                f"/api/v1/ems/devices/{lab.id}/control/authorization",
+                json={"operator": "op", "feed_in_limit": True,
+                      "remote_on_off": True, "operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert created["request_status"] == "success", created
+            scopes = {scope["kind"] for scope in
+                      created["authorization"]["allowed_commands"]}
+            assert scopes == {
+                "operating_mode", "passive_schedule", "remote_power_block",
+                "feed_in_limit", "remote_on_off"}
+            assert created["state"]["physical_transmission"] is False
+            assert created["authorization"]["device_id"] == "inverter_lab"
+            assert created["authorization"]["firmware"] == "V112351"
+            assert created["authorization"]["protocol_version"] == "01.08"
+            assert (tmp_path /
+                    "physical-command-authorization-inverter_lab.json").exists()
+            assert not (tmp_path / "physical-command-authorization.json").exists()
+            lab_auth, error = manager._physical_authorization_for(lab)
+            assert error is None and lab_auth.device_id == "inverter_lab"
+            home_auth, home_error = manager._physical_authorization_for(home)
+            assert home_auth is None and home_error is None
+            # No physical write endpoint is invoked by authorization creation.
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{lab.id}/control/session",
+                json={"operator": "op", "experiment_id": "labor-review"})).json()
+            assert ended["request_status"] == "success", ended
+            assert ended["session"]["device_id"] == "inverter_lab"
+            end = await (await client.post(
+                f"/api/v1/ems/devices/{lab.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert end["request_status"] == "success", end
+            assert not (tmp_path /
+                        "physical-command-authorization-inverter_lab.json").exists()
         finally:
             await client.close()
     asyncio.run(run())

@@ -71,8 +71,10 @@ Fresh ARI (`inverter_home`) evidence acquired through the production worker:
   `gateway_capability_status = verified_supported`. The authorization setup
   exposes `remote_on_off.available = true`, `offered = true`,
   `gateway_rule_verified = true`, and `remote_on_off` in `request_fields`.
-  No active authorization or session exists; Labor remains online/read-only
-  with candidate8 and no `remote_on_off` plan.
+  No active authorization or session exists; at that increment Labor remained
+  online/read-only with candidate8 and no `remote_on_off` plan (superseded by
+  the 2026-12-21 equal-access correction, which provides independent Labor
+  commissioning/gateway rules without transmitting writes).
 * **Boundary:** no physical Modbus write was performed. This `[1]` is fresh
   read-only evidence; the operator procedure still requires fresh preflight
   acquisition and exact immediate pre-write readback before any command.

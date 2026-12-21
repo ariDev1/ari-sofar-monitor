@@ -68,7 +68,7 @@ width/grouping are **not** prerequisites.
 | Timeout / fallback | `timeout=0` disables the Passive watchdog; there is **no automatic standby or previous-mode fallback** on communication loss. Action `0` is inert while timeout is disabled. Preflight returns this explicitly in `timeout_fallback_restoration` and warns on entry. |
 | Restoration | Restoration is the exact inverse FC16 `0x1110 -> 0` under the same short-lived authorization/gateway path, immediately followed by readback `[0]`. It is manual because the timeout is disabled and is **not** an independent electrical shutdown. |
 | BMS / electrical protections | Preflight requires fresh PCC/load/battery/PV/DC-bus/state measurements, operating state `2` on-grid, complete supported fault words with no active/unknown bits, and BMS protection words `[0,0]` with no set protection bits. Unresolved BMS alarm bit 28 is preserved as a warning, not treated as an unconditional charging prohibition; zero stored Passive bounds are not validated BMS charge/discharge permission. `0x1038=1` is left unchanged. |
-| Safety boundaries | Delta capacitors remain permanently connected. Labor is forbidden from control and untouched. No unrestricted write endpoint, selector write, protection override, or automatic retry exists. |
+| Safety boundaries | Delta capacitors remain permanently connected. At that earlier ARI commissioning increment Labor was forbidden and untouched; the 2026-12-21 equal-access correction supersedes that permanent restriction with independent Labor commissioning/gateway preparation. No unrestricted write endpoint, selector write, protection override, or automatic retry exists. |
 
 ## 3. Read-only preflight result
 

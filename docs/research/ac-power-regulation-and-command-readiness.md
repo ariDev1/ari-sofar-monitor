@@ -231,8 +231,10 @@ with V1.41/V1.43 descriptions. Low confidence for the primary objective.
 3. **Complete independent Emonio P3 PCC sign/phase/CT validation** and establish
    measured experimental load/DC input boundary; define the ARI-only power
    envelope, trip limits and independent electrical shutdown procedure.
-4. **Grant a short-lived ARI-only operator authorization/grant** for the first
-   bounded experiment; keep Labor forbidden and delta capacitors connected.
+4. **Grant a short-lived device-bound operator authorization/grant** for the
+   first bounded experiment; each inverter requires its own explicit
+   commissioning/authorization under the 2026-12-21 equal-access contract (the
+   earlier Labor prohibition is superseded); keep delta capacitors connected.
 5. **Deploy and independently review the guarded single-owner physical command
    path** (write-capable gateway endpoint/credential and coordinator handover;
    no second Modbus master). Enable command categories incrementally; retain
@@ -368,7 +370,10 @@ permission, selector write or mode write is proposed.
 4. Decode only with cited V1.22/2021/V1.41/V1.43 definitions, preserving
    `documented_unverified` and unresolved direction/selector/active-write
    semantics rather than promoting values to validated controls.
-5. Apply the same mask-first rule to Labor over its existing read-only path if
-   that path can issue bounded FC03 blocks without a new interface or serial
-   port; otherwise record `not_acquired`/unverified and leave Labor autonomous.
-   No Labor control or configuration change is permitted.
+5. Apply the same mask-first rule to Labor over its existing read path if that
+   path can issue bounded FC03 blocks without a new interface or serial port;
+   otherwise record `not_acquired`/unverified. In the 2026-12-21 equal-access
+   correction Labor control is independently operator-configurable with
+   firmware-specific supported command profiles and its own guarded remote-RTU
+   gateway/authorization; this earlier research-only restriction is superseded.
+   No physical command is transmitted without the existing full protections.

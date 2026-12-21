@@ -622,7 +622,7 @@ def test_system_log_runtime_communication_transitions_aggregation_and_errors(tmp
                 by_type.setdefault(event["event_type"], []).append(event)
             timeout = by_type["communication_timeout"][0]
             assert timeout["severity"] == "WARNING"
-            assert timeout["source"] == "Solarman"
+            assert timeout["source"] == "Gateway"
             assert timeout["register_hex"] == "0x0480"
             assert timeout["occurrence_count"] == 2
             assert "repeated 2 times" in timeout["message"]

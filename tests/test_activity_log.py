@@ -18,7 +18,7 @@ from test_interactive_control import _add_aux, _service
 
 LATEST_SESSION = "session-latest-restoration"
 FAILED_SESSION = "session-with-failures"
-LAB_SESSION = "session-labor-read-only"
+LAB_SESSION = "session-labor-preparation"
 REGISTERS = [
     ("prepare_operating_mode_transition", 0x1110, "0x1110", 1,
      {"energy_storage_mode": 0}, {"energy_storage_mode": 3}),
@@ -375,10 +375,10 @@ def _create_audit(audit_path):
         })
         store.finish_session(FAILED_SESSION, status="ended_after_physical_restoration")
 
-        # Labor has only a software audit session; no physical commands exist.
+        # Labor preparation fixture contains software audit events only; no physical commands exist.
         lab_session = store.begin_session(
             device_id="inverter_lab", firmware="V112351", operator="owner-on-site",
-            authorization={"experiment_id": "labor-readonly"},
+            authorization={"experiment_id": "labor-preparation"},
             started_at=_iso(now - timedelta(hours=2)),
             execution_classification="physical_inverter_preparation")
         with store.db:
@@ -392,19 +392,19 @@ def _create_audit(audit_path):
                              (LAB_SESSION, lab_session))
         store.record_event(LAB_SESSION, "interactive_control_session_requested", {
             "display_label": "Session requested",
-            "summary": "Labor read-only preparation session requested",
+            "summary": "Labor preparation session requested",
             "status": "requested",
         })
         for index in range(6):
             store.record_event(LAB_SESSION, "interactive_control_proposal_updated", {
                 "display_label": "Proposal updated",
-                "summary": f"Labor read-only proposal update {index + 1}",
+                "summary": f"Labor preparation proposal update {index + 1}",
                 "proposed_values": {"gdes_w": 0},
                 "changed_values": {},
             })
         store.record_event(LAB_SESSION, "interactive_control_session_ended", {
             "display_label": "Session ended",
-            "summary": "Labor read-only session ended without physical transmission",
+            "summary": "Labor preparation session ended without physical transmission",
             "status": "ended",
         })
         store.finish_session(LAB_SESSION, status="ended_preparation_only")

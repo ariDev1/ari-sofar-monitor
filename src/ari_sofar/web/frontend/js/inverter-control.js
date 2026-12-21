@@ -678,7 +678,7 @@ function controlCapabilityNote(payload) {
     const profile = capabilities.firmware_profile || {};
     return `Physical writes unavailable: no command is commissioned for ` +
       `${capabilities.firmware || "unknown firmware"}/${capabilities.protocol_version || "unknown protocol"}` +
-      (profile.firmware_write_verified === false ? " (write compatibility unverified)." : ".");
+      (profile.command_profile_supported === false ? " (firmware command profile unverified)." : ".");
   }
   return "";
 }

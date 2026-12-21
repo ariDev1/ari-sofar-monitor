@@ -206,7 +206,7 @@ def test_activity_log_drawer_filters_details_exports_and_history_link(tmp_path):
                       document.getElementById('activity-page-info')?.textContent || '')""",
                     timeout=15000)
 
-                # Combined Labor session shows only software events, read-only.
+                # Combined Labor preparation session shows only software events.
                 page.locator("#activity-session").select_option(LAB_SESSION)
                 page.wait_for_function(
                     """() => document.querySelectorAll(
@@ -366,7 +366,7 @@ def test_activity_log_combined_themes_and_responsive_layout(tmp_path):
                         dark_styles = styles
                     else:
                         assert styles["drawerBg"] != dark_styles["drawerBg"] or theme == "instrument"
-                # Combined device filter and Labor read-only presentation.
+                # Combined device filter and Labor preparation presentation.
                 page.locator("#activity-device").select_option("all")
                 page.wait_for_function(
                     """() => [...document.querySelectorAll(

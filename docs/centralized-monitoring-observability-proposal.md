@@ -9,7 +9,9 @@ through the existing lifecycle update process as revision
 `20261221T144631Z-f205c2dd015f-82ade8c3152e-2070dd`. The previous deployment
 and original gateway configuration are preserved for rollback. No register
 write, firmware change, electrical/capacitor change or inverter setting change
-was performed; Labor remains strictly read-only and autonomous in Self-use mode.
+was performed at that increment; Labor remained read-only at that time, which
+is superseded by the 2026-12-21 equal-access correction enabling independent
+Labor operator control without transmitting physical commands.
 
 ## 1. Reviewed ARI gateway read-allowlist correction
 
@@ -113,7 +115,9 @@ No change is active yet. Proposed controlled sequence:
    `system`, `pcc_source`, `bms_version`, `battery_configured_limits` and
    `passive_*`, BMS gap reduction, unchanged 1 s core cadence/retention 6 h,
    Viewer/API functional and ARI guarded control intact, Labor read-only
-   Self-use with zero command rules/writes.
+   Self-use with zero command rules/writes at that increment (later equal-access
+   correction enables independent Labor commissioning/gateway preparation with
+   no transmitted writes).
 5. **Rollback:** restore the backed-up gateway config and restart the gateway
    service; roll back the monitor deployment via the existing lifecycle
    rollback mechanism (or stop monitor and restore prior snapshot). No
@@ -149,11 +153,13 @@ No change is active yet. Proposed controlled sequence:
   `.ari-sofar-runtime/backups/config.toml.before-phaseA-20261221T144541Z`).
 - **Lifecycle/restarts:** only the ARI gateway and ARI monitor service were
   restarted. Labor gateway, both SSH tunnels and Labor workstation monitor/tunnel
-  states were untouched; Labor remains read-only, autonomous Self-use, with
-  zero command rules.
+  states were untouched; Labor remained read-only, autonomous Self-use, with
+  zero command rules at that increment (superseded by the 2026-12-21
+  equal-access correction).
 - **Retention/Viewer:** 6-hour retention remains active; Viewer index and read
   APIs returned 200; ARI guarded control capability remains available; Labor
-  control remains disabled/uncommissioned.
+  control remained disabled/uncommissioned at that increment, later superseded
+  by the independent Labor operator-control and gateway-rule preparation.
 
 ### 5.2 Coverage verification results
 
@@ -204,10 +210,11 @@ auxiliary snapshots).
   import; fault words; system/temperature/runtime/clock; remote on/off;
   ARI TOU/timed/Peak Shaving read-only blocks (3 snapshots).
 - **Control/gateway/Viewer/retention:** ARI gateway reachable with 69
-  intervals and 6 unchanged command rules; Labor gateway 0 command rules;
-  both no quarantine/recovery, session inactive. ARI control
+  intervals and 6 unchanged command rules; Labor gateway 0 command rules at
+  that observation; both no quarantine/recovery, session inactive. ARI control
   enabled/allowed/locked with no physical write authorized/transmitted;
-  Labor control disabled/uncommissioned/locked. Viewer index HTTP 200 and all
+  Labor control disabled/uncommissioned/locked at that increment (superseded
+  by equal operator access 2026-12-21). Viewer index HTTP 200 and all
   34 Viewer API smoke endpoints HTTP 200; all final-capture API endpoints
   `ok=true`. Six-hour retention policy active with healthy cleanup (cutoff
   2026-12-21T09:17:04Z, no backlog/errors).

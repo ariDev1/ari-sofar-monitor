@@ -94,8 +94,12 @@ preserving the existing 2-command behavior for older sessions/captures without
 remote original values. The standalone recovery tool restores the remote block
 first from audit-derived verified state and remains compatible with old
 captures without remote fields. Existing safety protections, mandatory
-electrical limits and delta capacitors remain untouched; Labor is read-only and
-forbids control.
+electrical limits and delta capacitors remain untouched; at that earlier
+commissioning increment Labor was read-only and forbidden from control. The
+2026-12-21 equal-access correction supersedes that permanent restriction:
+Labor is independently operator-configurable with its own firmware-specific
+command profile, commissioning and guarded gateway rules, without inherited
+ARI evidence or transmitted writes.
 
 ## 3. Implemented viewer and gateway surfaces
 

@@ -116,7 +116,10 @@ stops for operator reconciliation.
   write; a repeated supervised restore only writes remaining steps under the
   same valid authorization. Communication loss/unconfirmed restoration uses the
   pre-approved independent electrical shutdown.
-* Delta capacitors remain connected. Labor remains forbidden and untouched.
+* Delta capacitors remain connected. At that 2026-12-18 ARI commissioning
+  increment Labor was forbidden and untouched; the 2026-12-21 equal-access
+  correction supersedes the permanent Labor prohibition with independent
+  operator commissioning/gateway preparation and no transmitted writes.
 
 ## 4. Prepared gateway deployment configuration
 

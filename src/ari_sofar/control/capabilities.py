@@ -44,13 +44,10 @@ class FirmwareProfile:
     firmware: str
     protocol_version: str
     implemented_commands: tuple[str, ...]
-    default_commissioned_commands: tuple[str, ...]
+    command_profile_supported: bool
     firmware_write_verified: bool
     passive_schedule_width: int = 6
     extended_passive_width: int = 10
-    # Optional per-profile default commissioning is bound to explicit device
-    # identities; an empty tuple means the profile default is not device-bound.
-    default_commissioned_device_ids: tuple[str, ...] = ()
     note: str = ""
 
 
@@ -102,8 +99,11 @@ class PhysicalCommissioningEvidence:
         }
 
 
-# ARI's existing reviewed physical profile.  This remains firmware/protocol
-# specific rather than a fallback for every device with the same model.
+# Firmware/protocol-specific supported command profiles.  These entries define
+# which reviewed command families are implemented for each exact firmware
+# identity; they do not grant operator commissioning or inherit physical
+# commissioning evidence.  Operator enablement and commissioned commands are
+# configured independently per inverter in device configuration.
 ARI_FIRMWARE_PROFILE = FirmwareProfile(
     id="hyd_g3_v120005_0136",
     firmware="V120005",
@@ -113,25 +113,22 @@ ARI_FIRMWARE_PROFILE = FirmwareProfile(
         "remote_power_block", "passive_schedule_extended", "feed_in_limit",
         "remote_on_off",
     ),
-    default_commissioned_commands=(
-        "operating_mode", "passive_schedule", "remote_power_block",
-        "feed_in_limit", "remote_on_off",
-    ),
+    command_profile_supported=True,
     firmware_write_verified=True,
     passive_schedule_width=6,
     extended_passive_width=10,
-    default_commissioned_device_ids=("inverter_home",),
-    note=("Existing reviewed ARI remote-RTU commissioning profile; firmware and "
-          "protocol matched explicitly, not inherited by other installations. "
-          "Per-device physical verification/restoration evidence is recorded in "
-          "CONTROL_COMMISSIONING_EVIDENCE separately from configuration; "
-          "feed-in limitation and Self-use remote on/off are commissioned but "
-          "remain explicit-authorization opt-ins. Extended Passive and Unbalanced "
-          "Support remain uncommissioned."),
+    note=("Reviewed V120005/01.36 firmware command profile. Availability "
+          "requires explicit per-device operator commissioning and a verified "
+          "write transport; physical commissioning evidence remains bound to "
+          "the exact device identity in CONTROL_COMMISSIONING_EVIDENCE. "
+          "Feed-in limitation and Self-use remote on/off are explicit-"
+          "authorization opt-ins. Extended Passive and Unbalanced Support "
+          "remain uncommissioned/blocked by their documented unresolved issues."),
 )
 
-# Labor's read-verified firmware/protocol.  Readbacks and masks establish
-# register readability, not write compatibility or commissioning.
+# V112351/01.08 firmware-specific command support.  It implements the reviewed
+# command families for this firmware/protocol profile, but does not inherit
+# ARI physical commissioning evidence or assume identical register behaviour.
 LABOR_FIRMWARE_PROFILE = FirmwareProfile(
     id="hyd_g3_v112351_0108",
     firmware="V112351",
@@ -141,27 +138,30 @@ LABOR_FIRMWARE_PROFILE = FirmwareProfile(
         "remote_power_block", "passive_schedule_extended", "feed_in_limit",
         "remote_on_off",
     ),
-    default_commissioned_commands=(),
+    command_profile_supported=True,
     firmware_write_verified=False,
     passive_schedule_width=6,
     extended_passive_width=10,
-    note=("Read-verified V112351/01.08 control registers; write compatibility "
-          "is not inherited from V120005/01.36 and requires explicit per-device "
-          "commissioning plus a verified write transport."),
+    note=("V112351/01.08 firmware command profile supports the reviewed FC16 "
+          "command families. Availability requires explicit per-device "
+          "operator commissioning and a verified write transport. No ARI "
+          "physical commissioning evidence is inherited; register behavior "
+          "remains firmware-specific and every first physical use is subject "
+          "to the existing authorization, preflight, readback, restoration and "
+          "electrical protections. Extended Passive and Unbalanced Support "
+          "remain blocked by their documented unresolved issues."),
 )
 
 GENERIC_FIRMWARE_PROFILE = FirmwareProfile(
     id="unverified",
     firmware="",
     protocol_version="",
-    implemented_commands=(
-        "operating_mode", "passive_schedule", "unbalanced_support",
-        "remote_power_block", "feed_in_limit", "remote_on_off",
-    ),
-    default_commissioned_commands=(),
+    implemented_commands=(),
+    command_profile_supported=False,
     firmware_write_verified=False,
-    note=("No firmware/protocol-specific write profile is verified for this "
-          "configured firmware/protocol."),
+    note=("No firmware/protocol-specific command profile is verified for this "
+          "configured firmware/protocol; commands remain unsupported and "
+          "fail-closed regardless of per-device configuration."),
 )
 
 FIRMWARE_PROFILES = {
@@ -331,10 +331,12 @@ COMMAND_DEFINITIONS = (
         implemented=True,
         note=("Exact two-word FC16 0x1023/2 block implemented behind explicit "
               "feed_in_limit authorization and verified deployed gateway rule; "
-              "not physically commissioned. Only reviewed modes 0 disabled and "
-              "1 default feed-in/anti-backflow are available; unresolved modes "
-              "2/3 are not offered. Non-negative multiples of 100 W within "
-              "signed-safe raw 0..32767.")),
+              "physically command/readback verified on ARI V120005/01.36 "
+              "without inheriting that evidence to other devices/firmware. Only "
+              "reviewed modes 0 disabled and 1 default feed-in/anti-backflow "
+              "are available; unresolved modes 2/3 are not offered. "
+              "Non-negative multiples of 100 W within signed-safe raw "
+              "0..32767.")),
     CommandDefinition(
         id="remote_on_off",
         label="Remote on/off control (0x1104/1)",
@@ -345,13 +347,14 @@ COMMAND_DEFINITIONS = (
         implemented=True,
         note=("Single-word FC16 0x1104 {0 power off, 1 power on} implemented "
               "behind explicit remote_on_off opt-in and exact gateway rule. "
-              "Physically commissioned on ARI V120005/01.36 in Self-use on "
-              "2026-12-19 (1→0→1 with acknowledged writes, immediate readbacks, "
-              "expected fault 162 RemoteShutdown while stopped, clear after "
-              "restore and return to grid-connected state 2); other modes and "
-              "devices remain fail-closed. V1.22 write note address 0x10A5 is "
-              "an apparent typo. This is an operational stop/start control, "
-              "never electrical isolation.")),
+              "Physically command/readback verified on ARI V120005/01.36 in "
+              "Self-use on 2026-12-19 (1→0→1, immediate readbacks, expected "
+              "fault 162 RemoteShutdown while stopped, clear after restore and "
+              "return to grid-connected state 2); that physical evidence is "
+              "not inherited by other devices/firmware, and unsupported modes "
+              "and protections remain fail-closed. V1.22 write note address "
+              "0x10A5 is an apparent typo. This is an operational stop/start "
+              "control, never electrical isolation.")),
 )
 
 COMMAND_BY_ID = {item.id: item for item in COMMAND_DEFINITIONS}
@@ -393,7 +396,7 @@ def resolve_firmware_profile(device) -> FirmwareProfile:
         firmware=firmware,
         protocol_version=protocol,
         implemented_commands=GENERIC_FIRMWARE_PROFILE.implemented_commands,
-        default_commissioned_commands=(),
+        command_profile_supported=False,
         firmware_write_verified=False,
         note=GENERIC_FIRMWARE_PROFILE.note,
     )
@@ -429,25 +432,6 @@ def _mask_support(evidence: Mapping[str, Any] | None, definition: CommandDefinit
 def _transport_capability(device, profile: FirmwareProfile | None = None) -> dict[str, Any]:
     transport = str(getattr(device, "transport", "") or "")
     gateway_channel = str(getattr(device, "gateway_channel", "") or "")
-    # Preserve the existing commissioned ARI remote-RS485 gateway path even
-    # when the active read-only acquisition transport is SOLARMAN V5.  This is
-    # tied to the explicitly matched firmware/protocol commissioning profile,
-    # never inherited by another installation with a different firmware.
-    if (transport == "solarman_v5" and profile is not None and
-            profile.firmware_write_verified and
-            profile.default_commissioned_commands):
-        return {
-            "available": True,
-            "transport": "remote_rtu_gateway_via_authorization_template",
-            "read_transport": transport,
-            "gateway_channel": gateway_channel or None,
-            "status": "verified_separate_remote_rtu_control_path",
-            "reason": None,
-            "requirements": [],
-            "note": ("Existing separate remote RS485 command gateway path is "
-                     "preserved for this matched firmware profile; read-only "
-                     "SOLARMAN transport itself is not treated as write-capable."),
-        }
     if transport == "remote_rtu":
         if not gateway_channel:
             return {
@@ -559,15 +543,10 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
     control_enabled = bool(getattr(device, "control_enabled", True))
     raw_explicit = getattr(device, "control_commissioned_commands", None)
     explicit = None if raw_explicit is None else tuple(raw_explicit)
-    device_id = getattr(device, "id", None)
-    default_commissioning_bound = bool(
-        profile.default_commissioned_commands and
-        (not profile.default_commissioned_device_ids or
-         str(device_id or "") in profile.default_commissioned_device_ids))
-    commissioned_ids = (
-        profile.default_commissioned_commands
-        if explicit is None and default_commissioning_bound else
-        (tuple(explicit) if explicit is not None else ()))
+    # Commissioning is independently operator-configured per device.  No
+    # firmware profile or installation identity implicitly commissions a
+    # device; an explicit empty list disables all physical command scopes.
+    commissioned_ids = tuple(explicit) if explicit is not None else ()
     disabled_reason = str(getattr(device, "control_disabled_reason", "") or "").strip()
     device_evidence = _device_commissioning_evidence(device, profile)
     firmware_semantics = firmware_semantics_summary(device)
@@ -578,17 +557,12 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
     for definition in COMMAND_DEFINITIONS:
         registered = definition.id in profile.implemented_commands
         mask = _mask_support(evidence, definition)
-        firmware_supported = bool(registered and (
-            profile.firmware_write_verified or (
-                explicit is not None and definition.id in explicit)))
+        firmware_supported = bool(registered and profile.command_profile_supported)
         commissioned = bool(control_enabled and registered and
                             definition.id in commissioned_ids)
         if definition.id == "passive_schedule_extended":
             if extended_available is False:
                 commissioned = False
-            elif extended_available is True and profile.firmware_write_verified and \
-                    explicit is None:
-                commissioned = bool(control_enabled and registered)
             elif extended_available is True and explicit is not None:
                 commissioned = bool(control_enabled and registered and
                                     definition.id in explicit)
@@ -641,6 +615,9 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
         elif not registered:
             status = "unsupported"
             reasons.append("firmware_profile_does_not_define_command")
+        elif not firmware_supported:
+            status = "unsupported"
+            reasons.append("firmware_command_support_unverified")
         elif not control_enabled:
             status = "unavailable"
             reasons.append(disabled_reason or "control_disabled_for_device")
@@ -662,8 +639,6 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
         elif not commissioned:
             status = "unavailable"
             reasons.append("device_not_physically_commissioned")
-            if not profile.firmware_write_verified:
-                reasons.append("firmware_write_compatibility_unverified")
         else:
             status = "physically_commissioned"
         if definition.id == "unbalanced_support" and status == "unavailable":
@@ -887,13 +862,10 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "protocol_version": profile.protocol_version,
             "firmware_write_verified": profile.firmware_write_verified,
             "implemented_commands": list(profile.implemented_commands),
-            "default_commissioned_commands": list(
-                profile.default_commissioned_commands),
+            "command_profile_supported": bool(profile.command_profile_supported),
             "effective_commissioned_commands": list(commissioned_ids),
             "explicit_commissioned_commands": (None if explicit is None
                                                else list(explicit)),
-            "default_commissioned_device_ids": list(
-                profile.default_commissioned_device_ids),
             "passive_schedule_width": profile.passive_schedule_width,
             "extended_passive_width": profile.extended_passive_width,
             "physically_verified_commands": sorted({

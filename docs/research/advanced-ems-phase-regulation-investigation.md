@@ -980,8 +980,11 @@ state and exact restoration.
   autonomous mode 0/passive 0/0/0; ARI state-dependent history documented in
   §6.1; Labor not controlled.
 * **Supported firmware:** ARI V120005/01.36 physically verified for
-  mode3/six-word/restore; Labor V112351/01.08 read-only only; do not assume
-  ARI semantics transfer to Labor.
+  mode3/six-word/restore. Labor V112351/01.08 is now a supported command
+  profile under the 2026-12-21 equal-access correction with independent
+  operator commissioning and its own gateway rules; it was read-only during
+  this earlier investigation and never inherits ARI physical evidence. Do not
+  assume ARI semantics transfer to Labor.
 * **Dependencies:** separate explicit owner authorization, on-site operator
   and independent electrical shutdown, fresh pre-write readback/audit,
   R1/R3 independent meters during windows, one change at a time, no retry,

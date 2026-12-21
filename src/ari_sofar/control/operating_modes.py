@@ -317,6 +317,7 @@ def resolve_operating_mode_status(
             reasons.append("physical_commissioning_required")
         if any(reason in reasons for reason in (
                 "device_not_physically_commissioned",
+                "firmware_command_support_unverified",
                 "firmware_write_compatibility_unverified",
                 "extended_passive_semantics_or_gateway_rule_unverified",
                 "function_not_physically_commissioned")) or \

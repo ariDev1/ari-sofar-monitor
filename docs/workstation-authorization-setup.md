@@ -1,11 +1,15 @@
 # Workstation-local physical authorization templates
 
-Status: 2026-12-18. This document defines where workstation-local authorization
-templates live, how they are matched to the selected inverter, why the Labor
-workstation shows "Physical authorization template is not configured on this
-workstation" while ARI is selected, and a reusable provisioning procedure.
-It does **not** create an active authorization, transmit physical writes, grant
-gateway permissions or bypass on-site confirmations.
+Status: 2026-12-18, updated 2026-12-21 for independent ARI/Labor templates.
+This document defines where workstation-local authorization templates live, how
+they are matched to the selected inverter, why a selected inverter without its
+own template shows "Physical authorization template is not configured on this
+workstation", and a reusable provisioning procedure. Both `inverter_home` (ARI
+`V120005`/`01.36`) and `inverter_lab` (Labor `V112351`/`01.08`) use the same
+device-specific template, commissioning and guarded authorization contract;
+neither is implicitly authorized by the other. It does **not** create an active
+authorization, transmit physical writes, grant gateway permissions or bypass
+on-site confirmations.
 
 ## 1. Three distinct identities
 
@@ -91,7 +95,7 @@ The gateway read token and command write token remain separate; this procedure
 does not change gateway permission rules, allowlists, token files or the
 gateway service.
 
-## 4. Why it is unavailable on the Labor workstation with ARI selected
+## 4. Why a selected inverter needs its own workstation template
 
 The dialog reads the workstation-local template directory of the monitor
 service running on that workstation.  A template provisioned on the ARI
@@ -164,7 +168,13 @@ prints token contents.
    check it and authorize; then sessions/restoration apply all existing safety,
    preflight, readback and restoration controls unchanged.
 
-To provision another configured inverter on the same workstation, repeat with
-its own `--device`, `--gateway-channel`, endpoint and token path; it gets a
-separate device-specific template file.  Do not copy an active authorization
-from one workstation to another.
+To provision another configured inverter on the same workstation (for example
+`inverter_lab` Labor with its `V112351`/`01.08` identity, `--gateway-channel
+inverter_1`, endpoint `127.0.0.1:18081`, its own gateway serial path and its own
+owner-only command token file), repeat with its own `--device`, endpoint,
+serial path and token path; it gets a separate device-specific template file
+(`physical-authorization-template-inverter_lab.json`). Both ARI and Labor
+still require their own explicit per-device commissioning, authorization
+session, gateway command rules and operator confirmations, and neither
+inherits ARI physical commissioning evidence. Do not copy an active
+authorization from one workstation or inverter to another.

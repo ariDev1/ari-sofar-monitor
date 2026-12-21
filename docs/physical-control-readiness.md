@@ -36,7 +36,7 @@ Inspection was read-only and did not interrupt production acquisition:
 | Monitoring service | `ari-sofar-monitor.service` active/running; one Python process with both acquisition workers and one EMS shadow runner (`--ems-config config.ems.toml`) |
 | Tunnel service | `ari-sofar-tunnel.service` active/running; not restarted and PID unchanged |
 | ARI | `inverter_home`, `remote_rtu` through existing authenticated SSH tunnel/gateway; ARI preferred for first future physical experiment |
-| Labor | `inverter_lab`, `solarman_v5`; remains autonomous comparison installation; no SOLARMAN write support implemented |
+| Labor | `inverter_lab`, autonomous Self-use; current production active interface is its reviewed `remote_rtu` gateway (`V112351`/`01.08`), with SOLARMAN V5 retained as inactive read fallback; equal operator control is independently configurable per device (no SOLARMAN write support implemented) |
 | EMS live runner | Enabled shadow mode, `shadow_only=true`, `physical_control=false`, `runner_running=true`, `runner_error=null` |
 | Gateway authorization | Existing production gateway remains FC03 read-only with private owner-only Bearer token; no write endpoint, no allowlist change, no write credential |
 | Logs/evidence | No service error/traceback; private config/token/database/evidence remained outside Git |

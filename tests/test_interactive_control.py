@@ -170,10 +170,19 @@ def _seed_control_evidence(database, device, at):
 
 
 def _service(tmp_path):
-    home = synthetic_device("inverter_home", "ARI synthetic")
+    home = replace(
+        synthetic_device("inverter_home", "ARI synthetic"),
+        protocol_version="01.36", transport="remote_rtu",
+        control_enabled=True,
+        control_commissioned_commands=(
+            "operating_mode", "passive_schedule", "remote_power_block",
+            "feed_in_limit", "remote_on_off"),
+        gateway_channel="inverter_1")
     lab = replace(synthetic_device("inverter_lab", "Labor synthetic"),
                   firmware="V112351", protocol_version="01.08",
-                  control_commissioned_commands=())
+                  transport="remote_rtu", control_enabled=True,
+                  control_commissioned_commands=(),
+                  gateway_channel="inverter_2")
     production = tmp_path / "production.sqlite"
     now = datetime.now(timezone.utc) - timedelta(seconds=2)
     build_production_db(production, [home, lab], offsets=(0, 1),
@@ -237,17 +246,24 @@ def _scenario(tmp_path):
             assert "unconditional charging prohibition" in alarm_detail
             assert "delta" in json.dumps(state["confirmations"]).lower()
 
-            # Labor is independently selectable but has no inherited ARI
-            # commissioning or verified physical write transport.
+            # Labor is independently selectable and its V112351/01.08 command
+            # profile and remote-RTU transport are supported. This fixture
+            # leaves its operator commissioning list empty, so no commands are
+            # available and no ARI physical evidence is inherited.
             lab_state = await (await client.get(
                 f"/api/v1/ems/devices/{lab.id}/control")).json()
             assert lab_state["control_allowed"] is True
             assert lab_state["control_forbidden_reason"] is None
             assert lab_state["physical_write_authorized"] is False
             assert lab_state["control_capabilities"]["device_id"] == lab.id
-            assert lab_state["control_capabilities"]["transport"]["available"] is False
-            assert "solarman_v5" in lab_state["control_capabilities"]["transport"]["reason"]
+            assert lab_state["control_capabilities"]["transport"]["available"] is True
             assert lab_state["control_capabilities"]["available_commands"] == []
+            assert lab_state["control_capabilities"]["firmware_profile"][
+                "command_profile_supported"] is True
+            assert lab_state["control_capabilities"]["firmware_profile"][
+                "physically_verified_commands"] == []
+            assert lab_state["control_capabilities"]["firmware_profile"][
+                "commissioning_evidence"] == []
             lab_session = await (await client.post(
                 f"/api/v1/ems/devices/{lab.id}/control/session", json={})).json()
             assert lab_session["request_status"] == "success"

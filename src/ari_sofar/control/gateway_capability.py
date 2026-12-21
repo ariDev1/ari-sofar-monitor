@@ -125,6 +125,7 @@ def gateway_status_command_capability(
         expected_identity = {
             "device_id": getattr(device, "id", None),
             "firmware": getattr(device, "firmware", None),
+            "protocol_version": getattr(device, "protocol_version", None),
             "channel": getattr(device, "gateway_channel", None),
         }
         for key, expected in expected_identity.items():

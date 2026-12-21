@@ -451,12 +451,17 @@ CONTROL_QUESTION_RESOLUTIONS = {
 
 EXACT_OUTSTANDING_BLOCKERS = {
     "operating_mode_self_use_passive": (
-        "Eligible and commissioned on ARI V120005/01.36 for modes 0 and 3 only; "
-        "other modes remain unavailable pending separate authorised commissioning."),
+        "Supported on V120005/01.36 and V112351/01.08 command profiles for "
+        "modes 0 and 3 only; requires explicit per-device operator commissioning, "
+        "authorised scope and fresh protections/preflight. ARI physical evidence "
+        "is not inherited; other modes remain unavailable pending separate "
+        "authorised commissioning."),
     "passive_schedule_gdes_blo_bup": (
-        "Eligible and commissioned on ARI V120005/01.36 only in verified Passive "
-        "mode; requires authorised schedule scope, passive prerequisite, stored "
-        "watchdog 0/0 and fresh preflight/readback/restoration."),
+        "Supported on V120005/01.36 and V112351/01.08 command profiles in "
+        "verified Passive mode; requires explicit per-device operator "
+        "commissioning, authorised schedule scope, Passive prerequisite, stored "
+        "watchdog 0/0 and fresh preflight/readback/restoration. ARI physical "
+        "evidence is not inherited."),
     "passive_schedule_extended": (
         "Not eligible for physical write: 0x118D/0x118F sign/scope conflict "
         "between V1.41/V1.43 and 2021 Gdzup/Gdzlo usage, ten-word FC16 grouping/"
@@ -469,18 +474,23 @@ EXACT_OUTSTANDING_BLOCKERS = {
         "undocumented, and the reviewed scheduling policy requires stored "
         "timeout/action 0/0; no write scope/rule exists."),
     "remote_power_reactive_q": (
-        "Eligible and commissioned on ARI V120005/01.36 Self-use via the atomic "
-        "0x1105/5 block; requires authorised scope, Self-use prerequisite, fresh "
-        "preflight/readback and exact restoration."),
+        "Supported on V120005/01.36 and V112351/01.08 command profiles in "
+        "Self-use via the atomic 0x1105/5 block; requires explicit per-device "
+        "operator commissioning, authorised scope, Self-use prerequisite, fresh "
+        "preflight/readback and exact restoration. ARI physical evidence is not "
+        "inherited."),
     "remote_power_factor": (
-        "Eligible and commissioned on ARI V120005/01.36 Self-use via 0x1105/5; "
+        "Supported on V120005/01.36 and V112351/01.08 command profiles in "
+        "Self-use via 0x1105/5 with explicit per-device operator commissioning; "
         "Passive precedence and sign/model-limit relationships remain research-only."),
     "active_output_limit": (
-        "Eligible and commissioned on ARI V120005/01.36 Self-use via 0x1105/5; "
+        "Supported on V120005/01.36 and V112351/01.08 command profiles in "
+        "Self-use via 0x1105/5 with explicit per-device operator commissioning; "
         "V1.43 0..110% range difference is documentary only for the reviewed "
         "0..100% scope."),
     "active_input_limit": (
-        "Eligible and commissioned on ARI V120005/01.36 Self-use via 0x1105/5; "
+        "Supported on V120005/01.36 and V112351/01.08 command profiles in "
+        "Self-use via 0x1105/5 with explicit per-device operator commissioning; "
         "same explicit scope/preflight/readback/restoration requirements apply."),
     "remote_power_ramp_response": (
         "Not eligible for physical write: 0x110A units conflict (V1.22 percent "
@@ -488,14 +498,18 @@ EXACT_OUTSTANDING_BLOCKERS = {
         "response interaction are unverified, current persisted 0x110A/0x110B "
         "readback is missing, and no write path is implemented."),
     "feed_in_limitation": (
-        "Modes 0/1 are eligible and commissioned on ARI V120005/01.36 Self-use "
-        "with explicit feed_in_limit opt-in; modes 2/3 conflict across revisions "
-        "(average vs total power) and negative/signed power is blocked, so only "
-        "non-negative 100 W multiples and modes 0/1 are offered."),
+        "Modes 0/1 are supported on V120005/01.36 and V112351/01.08 command "
+        "profiles in Self-use with explicit per-device operator commissioning "
+        "and explicit feed_in_limit opt-in (ARI physical evidence not inherited); "
+        "modes 2/3 conflict across revisions (average vs total power) and "
+        "negative/signed power is blocked, so only non-negative 100 W multiples "
+        "and modes 0/1 are offered."),
     "remote_on_off": (
-        "Eligible and commissioned on ARI V120005/01.36 Self-use with explicit "
-        "remote_on_off opt-in; operational stop/start only, never electrical "
-        "isolation; requires fresh preflight, readback and exact 0/1 restoration."),
+        "Supported on V120005/01.36 and V112351/01.08 command profiles in "
+        "Self-use with explicit per-device operator commissioning and explicit "
+        "remote_on_off opt-in (ARI physical evidence not inherited); operational "
+        "stop/start only, never electrical isolation; requires fresh preflight, "
+        "readback and exact 0/1 restoration."),
     "unbalanced_support": (
         "Not eligible for physical write: one supervised ARI FC16 1->0 write was "
         "rejected with Modbus exception 0x04 (request framing/address/width/value "
@@ -558,6 +572,7 @@ def control_function_inventory(*, device=None,
             command_status[item["id"]] = {
                 "status": item.get("status"),
                 "available": item.get("available"),
+                "commissioned": item.get("commissioned"),
                 "implemented": item.get("software_implemented"),
                 "gateway_capability_available": item.get(
                     "gateway_capability_available"),
@@ -577,6 +592,8 @@ def control_function_inventory(*, device=None,
         command_id = item.get("command_id")
         if command_id:
             item["device_capability"] = command_status.get(command_id)
+            item["device_commissioned"] = bool(
+                command_status.get(command_id, {}).get("commissioned"))
             if command_status.get(command_id, {}).get("available") is False:
                 item["device_physical_execution_available"] = False
             elif command_status.get(command_id, {}).get("available") is True:
@@ -584,6 +601,7 @@ def control_function_inventory(*, device=None,
             else:
                 item["device_physical_execution_available"] = False
         else:
+            item["device_commissioned"] = False
             item["device_physical_execution_available"] = False
         keys_for_notes = []
         if item["id"] in caveats:

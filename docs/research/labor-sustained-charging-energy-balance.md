@@ -771,7 +771,10 @@ imbalance time series.
    coverage had an 11-minute gap. Review diagnostic plan fairness/cadence under
    a separate authorized change before relying on continuous control-readiness
    freshness; no configuration or source change was made here.
-6. **Preserve read-only boundary:** continue Labor autonomous Self-use, keep
+6. **Preserve measurement boundaries at that investigation:** keep Labor
+   autonomous Self-use at that time (the 2026-12-21 equal-access correction now
+   permits independent operator control configuration under existing full
+   protections), keep
    the 0x1060 correction intact (unpopulated response on V112351 is not
    evidence of a disabled meter), keep capacitors/settings/firmware unchanged,
    and obtain independent PCC/CHINT and DC measurements during a matched

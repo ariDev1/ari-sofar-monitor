@@ -76,7 +76,9 @@ def _token(path: Path, value: str) -> Path:
 
 def _gateway_config_files(tmp_path, *, register_address=0x1038,
                           allowed_values=(0, 1), function_code=16,
-                          same_token=False, rules=None):
+                          same_token=False, rules=None,
+                          device_id="inverter_home", firmware="V120005",
+                          protocol_version="01.36", channel="inverter_1"):
     read_token = _token(tmp_path / "read.token", "read-token")
     command_token = read_token if same_token else _token(
         tmp_path / "command.token", "write-token")
@@ -130,11 +132,11 @@ quantity = 1
 
 [command]
 token_file = "{command_token}"
-channel = "inverter_1"
+channel = "{channel}"
 slave_id = 1
-device_id = "inverter_home"
-firmware = "V120005"
-protocol_version = "01.36"
+device_id = "{device_id}"
+firmware = "{firmware}"
+protocol_version = "{protocol_version}"
 expected_serial_path = "{serial_path}"
 {rule_lines}
 ''')
@@ -279,6 +281,46 @@ def _http(port, method, path, *, token, body=None):
         return response.status, json.loads(raw.decode())
     finally:
         connection.close()
+
+
+def test_gateway_command_config_supports_labor_identity_and_reviewed_rules(tmp_path):
+    rules = [
+        {"register_address": 0x1038, "allowed_values": [0, 1]},
+        {"register_address": 0x1104, "allowed_values": [0, 1]},
+        {"register_address": 0x1110, "allowed_values": [0, 3]},
+        {"register_address": 0x1187, "width": 6, "gdes_min_w": -500,
+         "gdes_max_w": 400, "blo_min_w": -200, "blo_max_w": 400,
+         "bup_min_w": 0, "bup_max_w": 400, "require_blo_le_bup": True},
+        {"register_address": 0x1105, "width": 5, "field_bounds": {
+            "power_control_flags": [0, 7],
+            "active_export_limit_raw": [0, 1000],
+            "active_import_limit_raw": [0, 1000],
+            "reactive_power_setpoint_raw": [-1000, 1000],
+            "power_factor_setpoint_raw": [-100, 100]}},
+        {"register_address": 0x1023, "width": 2, "field_bounds": {
+            "feed_in_limitation_mode": [0, 1],
+            "feed_in_power_limit_w": [0, 500]}},
+    ]
+    config_path, read_token, command_token, serial_path = \
+        _gateway_config_files(
+            tmp_path, rules=rules, device_id="inverter_lab",
+            firmware="V112351", protocol_version="01.08")
+    config = load_gateway_config(config_path)
+    assert config.command is not None
+    assert config.command.device_id == "inverter_lab"
+    assert config.command.firmware == "V112351"
+    assert config.command.protocol_version == "01.08"
+    assert config.command.channel == "inverter_1"
+    assert config.command.expected_serial_path == serial_path
+    assert Path(config.command.token_file) == command_token
+    assert Path(config.server.token_file) == read_token
+    assert config.command.token_file != config.server.token_file
+    assert [rule.register_address for rule in config.command.rules] == [
+        0x1023, 0x1038, 0x1104, 0x1105, 0x1110, 0x1187]
+    assert config.command.rule_for(0x1104, 1).allowed_values == (0, 1)
+    assert config.command.rule_for(0x1023, 2).feed_in_bounds == (
+        ("feed_in_limitation_mode", (0, 1)),
+        ("feed_in_power_limit_w", (0, 500)))
 
 
 def test_gateway_command_endpoints_enforce_token_allowlist_replay_and_readback(tmp_path):
@@ -508,19 +550,29 @@ def _make_physical_service(tmp_path):
     home = get_device(load_settings(ROOT / "config.example.toml"), "inverter_home")
     home = replace(home, id="inverter_home", name="ARI synthetic",
                    model="HYD 10KTL-3PH", firmware="V120005",
+                   protocol_version="01.36", transport="remote_rtu",
+                   control_enabled=True,
+                   control_commissioned_commands=(
+                       "operating_mode", "passive_schedule",
+                       "remote_power_block", "feed_in_limit",
+                       "remote_on_off"),
                    address="127.0.0.1", port=18080, use_tls=False,
                    gateway_channel="inverter_1", slave_id=1,
                    token_file=str(tmp_path / "read.token"),
                    catalogue="sofar_hyd_g3_v06",
+                   poll_interval=5.0,
                    state_policy="adaptive", dc_bus_policy="adaptive",
                    diagnostics_policy="disabled")
+    # This fixture intentionally keeps the second inverter on its read-only
+    # SOLARMAN path and uncommissioned to verify per-device isolation.
     lab = replace(home, id="inverter_lab", name="Labor synthetic",
-                  firmware="V112351", address="192.0.2.10", port=8899,
-                  token_file=None)
+                  firmware="V112351", protocol_version="01.08",
+                  transport="solarman_v5", address="192.0.2.10", port=8899,
+                  gateway_channel="", token_file=None,
+                  control_commissioned_commands=())
     _token(tmp_path / "read.token", "read-token")
     _token(tmp_path / "command.token", "write-token")
     production = tmp_path / "production.sqlite"
-    now = datetime.now(timezone.utc)
     store = Store(production)
     try:
         # ess ARI/lab cycles with signed LOAD measurements for ARI.
@@ -530,20 +582,23 @@ def _make_physical_service(tmp_path):
         cycle_id = store.db.execute(
             "SELECT cycle_id FROM cycles WHERE device_id=? ORDER BY started_at DESC LIMIT 1",
             (home.id,)).fetchone()[0]
+        # A synthetic lab cycle (not controllable).
+        acquire_cycle(lab, SyntheticBlockTransport(), V06, store)
+        # Timestamp all synthetic evidence after setup so load cannot make the
+        # deliberately short-lived control freshness windows expire at start.
+        now = datetime.now(timezone.utc)
         with store.db:
-            at = (now - timedelta(seconds=2)).isoformat()
+            at = now.isoformat()
             store.db.execute("UPDATE cycles SET started_at=?,completed_at=? WHERE cycle_id=?",
                              (at, at, cycle_id))
             store.db.execute("UPDATE blocks SET request_started_at=?,response_received_at=? "
                              "WHERE cycle_id=?", (at, at, cycle_id))
             store.db.execute("UPDATE measurements SET request_started_at=?,"
                              "response_received_at=? WHERE cycle_id=?", (at, at, cycle_id))
-        # A synthetic lab cycle (not controllable).
-        acquire_cycle(lab, SyntheticBlockTransport(), V06, store)
-        _seed_control_evidence(production, home, now - timedelta(seconds=1))
+        _seed_control_evidence(production, home, now)
         _seed_control_evidence(production, lab,
-                               now - timedelta(seconds=1, milliseconds=1))
-        _add_aux(store, home.id, now - timedelta(seconds=1),
+                               now - timedelta(milliseconds=1))
+        _add_aux(store, home.id, now,
                  "diagnostics_fault_status", [
                      ("fault_words_1_18_0405", 0x0405, 12, (0,) * 12,
                       {"faults": {"active": [], "unknown_active": [],
@@ -552,7 +607,7 @@ def _make_physical_service(tmp_path):
                       {"faults": {"active": [], "unknown_active": [],
                                   "read_word_count": 12}}, "success"),
                  ])
-        _add_aux(store, home.id, now - timedelta(seconds=1),
+        _add_aux(store, home.id, now,
                  "diagnostics_bms", [
                      ("bms_realtime", 0x900E, 8, (0,) * 8,
                       {"fields": {
@@ -564,7 +619,7 @@ def _make_physical_service(tmp_path):
                                                   "value": 268435456}}},
                       "success"),
                  ])
-        _add_aux(store, home.id, now - timedelta(seconds=1),
+        _add_aux(store, home.id, now,
                  "diagnostics_battery_limits", [
                      ("battery_current_limits", 0x0644, 2, (1000, 1333), {
                          "fields": {
@@ -573,7 +628,7 @@ def _make_physical_service(tmp_path):
                              "battery_discharge_current_limit": {
                                  "value": 13.33, "unit": "A", "raw_words": [1333]}}},
                       "success")])
-        _add_aux(store, home.id, now - timedelta(seconds=1),
+        _add_aux(store, home.id, now,
                  "diagnostics_battery_configured_limits", [
                      ("battery_configured_limits", 0x104B, 2, (3500, 3500), {
                          "fields": {
@@ -2899,8 +2954,8 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
             assert "independent_shutdown_ready" in refused["error_message"]
             assert not auth_path.exists()
 
-            # Labor cannot inherit ARI authorization; its read-only SOLARMAN
-            # transport has no verified physical write path.
+            # Labor cannot inherit ARI authorization; this fixture keeps Labor on
+            # the read-only SOLARMAN transport with no commissioned commands.
             lab_refused = await (await client.post(
                 f"/api/v1/ems/devices/{lab.id}/control/authorization",
                 json={"operator_on_site": True,
@@ -5713,6 +5768,7 @@ def _gateway_status_rules(device=None, *, feed_in=True, remote_on_off=False,
             "configured": True,
             "device_id": getattr(device, "id", None),
             "firmware": getattr(device, "firmware", None),
+            "protocol_version": getattr(device, "protocol_version", None),
             "channel": getattr(device, "gateway_channel", None),
             "rules": rules}},
     }

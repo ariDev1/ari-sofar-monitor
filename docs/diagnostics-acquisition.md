@@ -195,7 +195,9 @@ to the gateway read allowlist (read intervals `34 → 35`; later the exact
 `0x1104/1 {0,1}` write rule was separately deployed, making six command rules
 with the prior five preserved) and production ARI candidate10 acquisition
 verified fresh raw `[1]` (`power_on`) at `18:16:51Z` and post-write-rule at
-`18:23:28Z`; Labor remains candidate8/read-only.
+`18:23:28Z`; Labor remained candidate8 on the earlier read-only configuration
+at that increment (later equal-access correction prepares independent Labor
+remote-RTU control/gateway rules without transmitting writes).
 
 Auxiliary/block errors distinguish `modbus_exception`, `communication_error`
 and transport/configuration rejections (`transport_error`, for example a

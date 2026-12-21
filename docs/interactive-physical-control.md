@@ -1,10 +1,13 @@
 # Interactive physical inverter control (restricted preparation/review)
 
-Status: 2026-12-17. Branch `research/external-energy-management`. The
-interactive panel is integrated into the existing EMS workspace and deployed
-in the running monitor service in its restricted preparation/review state. No
-physical Modbus write, physical Passive activation or Labor control was
-performed or enabled.
+Status: 2026-12-17 (historical introduction), updated 2026-12-21 for equal
+operator access. Branch `research/external-energy-management`. The interactive
+panel is integrated into the existing EMS workspace. ARI (`V120005`/`01.36`)
+and Labor (`V112351`/`01.08`) are both independently operator-configurable from
+the 2026-12-21 correction: each requires explicit per-device enablement,
+commissioned command list, active verified `remote_rtu` transport and
+device-specific authorization/gateway rules. No physical command was
+transmitted by the software implementation or deployment.
 
 ## Viewer command progress and timing (v0.9.2.2, 2026-12-20)
 
@@ -182,17 +185,17 @@ required.
 
 ## 4. Physical communication and safety boundary
 
-The physical architecture remains single-owner:
+The physical architecture remains single-owner per inverter:
 
-`viewer → EMS control controller → authenticated SSH tunnel → existing Omarchy
-read-only gateway → FTDI RS485 → ARI`.
+`viewer → EMS control controller → authenticated SSH tunnel → gateway →
+FTDI RS485 → selected ARI or Labor`.
 
-No second Modbus master, serial port open, write credential or gateway write
-endpoint was introduced. The production read-only acquisition remains active;
-during preparation review it continues normally. `inverter_lab` (Labor) is
-explicitly forbidden from interactive control (`control_allowed=false`,
-`control_forbidden_reason` explains autonomous reference status). Delta
-capacitors remain permanently connected; no configuration is offered to
+No second Modbus master, serial port open, shared write credential or
+unrestricted gateway write endpoint is introduced. Each inverter has its own
+device-bound authorization, gateway channel, owner-only command token and
+exact command rules. ARI and Labor production acquisition both use their own
+reviewed `remote_rtu` interfaces; SOLARMAN V5 is never a write transport.
+Delta capacitors remain permanently connected; no configuration is offered to
 disconnect them.
 
 ## 5. Exact unresolved restrictions and physical executability
@@ -295,8 +298,9 @@ workflow screenshot from tests).
 Automated coverage added:
 * `tests/test_interactive_control.py`: session/snapshot/audit, proposal
   validation and read-only rejection, exact six/ten-word review candidates,
-  firmware-unverified labels, structured apply/restore refusal, Labor
-  forbidden, event markers, audit-chain/physical-transmission invariants.
+  firmware-unverified labels, structured apply/restore refusal, independent
+  per-device Labor capability state, event markers, audit-chain/physical-
+  transmission invariants.
 * `tests/test_interactive_control_browser.py`: real browser session request,
   proposed edit without transmission, review, refused apply, restoration
   preview, end session and history command markers.
@@ -785,7 +789,7 @@ snapshot is invalid.
   tables are built from real DOM `<tr>`/`<td>` rows (never row-object strings)
   with normal cell wrapping and horizontal containment. Existing electrical
   protections, BMS/freshness preflight, exact reviewed scopes, gateway
-  restrictions, no-retry behavior and Labor prohibition are unchanged.
+  restrictions, no-retry behavior and per-device capability gating are unchanged.
 - Verified with synthetic/simulated hardware in backend and browser tests,
   including operator authorization, Passive mode apply, Bup apply, refused
   unrestored termination, ordered restore verification, session end and
@@ -1174,16 +1178,24 @@ active communication transport and per-device commissioning:
   inherited commissioning even for ARI firmware.
 * `control_capabilities` / `capabilities` in `/control` state and
   `manual_research.authorization_setup` reports each command and function as
-  implemented, firmware-registered, transport-supported, commissioned,
-  available, unavailable or unsupported, with reasons. ARI's reviewed
-  V120005/01.36 profile keeps its existing remote-RTU gateway path;
-  V112351/01.08 has read-verified registers but no inherited commissioning.
-* Labor's current SOLARMAN V5 transport is read-only for control. Physical
-  writes require dedicated RS485 hardware (inverter RS485 or isolated bus tap),
-  a persistent `/dev/serial/by-id/...` adapter on a gateway host, an
-  authenticated `remote_rtu` channel, a separate owner-only command token,
-  per-device authorization template, firmware write verification and explicit
-  commissioning. No write is attempted over SOLARMAN V5.
+  implemented, firmware-registered, firmware-supported, transport-supported,
+  commissioned, available, unavailable or unsupported, with reasons. Both
+  `V120005`/`01.36` and `V112351`/`01.08` are firmware-specific command-support
+  profiles for the reviewed FC16 command families; neither profile implicitly
+  commissions a device. `firmware_write_verified` remains historical ARI
+  physical-evidence metadata and does not block operator commissioning.
+* Commissioning is explicit per device: an omitted or empty
+  `control_commissioned_commands` list makes no command available. ARI and
+  Labor production configuration enable control independently and list their
+  supported commissioned commands; physical commissioning evidence remains
+  bound to the exact inverter/firmware/protocol identity and is never copied
+  from ARI to Labor.
+* Physical writes require an active verified `remote_rtu` transport (each
+  inverter's own reviewed gateway channel), a separate owner-only command token,
+  per-device authorization template and exact deployed command rules; SOLARMAN
+  V5 is never a write path for any inverter. Deployed gateway status also
+  binds `protocol_version` so a firmware/protocol identity mismatch fails
+  closed.
 * Authorizations use per-device paths (`...-<device_id>.json`; ARI keeps the
   legacy default path), and templates may pin `device_id`/`firmware`/
   `protocol_version`. Workstation-local templates use
@@ -1196,9 +1208,12 @@ active communication transport and per-device commissioning:
   sessions, command plans, preflight checks and restoration all bind the
   selected inverter/identity/channel. Cross-device authorization reuse is
   refused.
-* The gateway `[command]` identity fields are configurable instead of fixed to
-  ARI, while retaining exact FC16 allowlists, channel/serial binding and
-  separate read/write tokens.
+* The gateway `[command]` identity fields (`device_id`, `firmware`,
+  `protocol_version`, `channel`, slave/serial path) are configurable per
+  gateway instead of fixed to ARI, while retaining exact FC16 allowlists,
+  channel/serial binding and separate read/write tokens. The prepared Labor
+  gateway uses `device_id = "inverter_lab"`, `firmware = "V112351"`,
+  `protocol_version = "01.08"` and the same reviewed exact rule set.
 * The UI navigation label and control-panel subtitle show the selected
   inverter; unavailable physical controls display a concise reason (for
   example SOLARMAN V5 read-only / dedicated RS485 required) while actual
@@ -1209,12 +1224,13 @@ active communication transport and per-device commissioning:
 
 The existing AC Power Regulation section now integrates an explicit opt-in
 **Feed-in limitation** control in the same compact panel (no new workspace or
-overlay). It is visible only when the active authorization includes the
-`feed_in_limit` scope and the selected device has a firmware-verified command
-profile/transport; Labor's read-only SOLARMAN V5 path cannot request it.
-Authorization remains default-off (`feed_in_limit: false`) and legacy payloads
-keep the unchanged scopes `{operating_mode, passive_schedule,
-remote_power_block}`.
+overlay). It is visible when the selected device has the supported command
+profile, active verified `remote_rtu` transport, explicit operator commissioning
+for `feed_in_limit`, a verified deployed gateway rule and an authorization
+including the `feed_in_limit` scope. ARI and Labor each require their own
+commissioning/authorization; no ARI evidence is inherited. Authorization
+remains default-off (`feed_in_limit: false`) and legacy payloads keep the
+unchanged scopes `{operating_mode, passive_schedule, remote_power_block}`.
 
 The scope is exact atomic two-word FC16 `0x1023/2`: reviewed modes `0`
 (disabled) and `1` (default feed-in/anti-backflow) only, and power limit in
@@ -1397,8 +1413,10 @@ mandatory. Viewer commissioning controls expose PF/active-output/active-input
 under the existing Commissioning section and feed-in limitation with explicit
 authorization opt-in, exact proposed/verified readback, timing, result
 classification, hash-chained physical audit verification records and persistent
-immediate feed-in/remote readback evidence. Labor remains read-only SOLARMAN
-V5 autonomous operation.
+immediate feed-in/remote readback evidence. At that 2026-12-18 increment
+Labor remained on its earlier read-only SOLARMAN configuration; the
+2026-12-21 equal-access correction supersedes that restriction with explicit
+per-device operator commissioning and its own remote-RTU gateway.
 
 
 ## 27. Physical commissioning completed and normal-interface integration (2026-12-18)
@@ -1769,5 +1787,6 @@ evaluation, blockers and prepared proposal body; no apply control). The main
 Viewer has no live Emonio panel, provenance drawer, Emonio chart source or
 localhost Viewer dependency; the compact SOFAR AC/DC/internal dashboard layout
 is restored. Existing authorization, preflight, gateway, readback, restoration
-and Labor read-only boundaries are unchanged; see
+and electrical/protection boundaries are unchanged; the 2026-12-21
+equal-access correction supersedes the former Labor read-only restriction; see
 [control capability completion](control-capabilities-completion.md) §9.

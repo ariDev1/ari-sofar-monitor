@@ -258,7 +258,7 @@ function renderInventory() {
     if ((entry.firmware_notes || []).length) badges.append(badge("Firmware-restricted/finding", "firmware_restricted"));
     classify.append(badges);
     const commissioning = el("td");
-    commissioning.append(el("div", {}, `Commissioned: ${(entry.commissioned_devices || []).join(", ") || "none"} · modes ${(entry.commissioned_modes || []).join("/") || "none"}`));
+    commissioning.append(el("div", {}, `Physical evidence (historical): ${(entry.commissioned_devices || []).join(", ") || "none"} · modes ${(entry.commissioned_modes || []).join("/") || "none"} · device commissioned: ${entry.device_commissioned ? "yes" : "no"}`));
     const capability = entry.device_capability;
     if (capability) {
       commissioning.append(el("div", {className: "control-extension-meta"}, `Device command: ${capability.status || (capability.available ? "available" : "unavailable")} · gateway ${capability.gateway_capability_available ?? "—"} · physical verified ${capability.physical_command_verified ?? "—"}`));

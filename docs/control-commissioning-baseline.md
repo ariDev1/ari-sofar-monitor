@@ -1,9 +1,13 @@
 # Inverter control software commissioning baseline
 
 Status: 2026-12-19, branch `research/external-energy-management`, revised
-after ARI supervised Remote on/off `0x1104/1` physical commissioning. This is
-the authoritative software/physical-commissioning baseline for systematic
-electrical research at ARI and Labor. It is **not** a write allowlist. All
+after ARI supervised Remote on/off `0x1104/1` physical commissioning; updated
+2026-12-21 for equal ARI/Labor operator control. This is the authoritative
+software/physical-commissioning baseline for systematic electrical research at
+ARI and Labor. It is **not** a write allowlist. Both `V120005`/`01.36` (ARI)
+and `V112351`/`01.08` (Labor) are supported firmware-specific command profiles
+with independent explicit per-device operator commissioning; physical evidence
+remains bound to the exact inverter identity and is never copied between them. All
 five existing gateway command rules were preserved; the reviewed `0x1104/1`
 read interval and exact `0x1104/1 {0,1}` FC16 rule plus matching source patch
 were deployed earlier and remain unchanged. On 2026-12-19 the supervised ARI
@@ -188,9 +192,11 @@ items are evidenced; electrical regulation remains a separate research record.
 - [x] Fresh ARI `0x1104/1` persisted readback `[1]` (`power_on`) observed
       `2026-12-18T18:23:28Z` via candidate10 `remote_on_off` plan (raw `[1]`,
       FC03 success, `remote_control_mask 0x000FFFFFFFFF0FFF` supports offset 4;
-      `/control` actual `1`, `physical_readback_complete=true`). Labor remains
-      candidate8/read-only with no `0x1104` plan; 2026-12-16 research `[1]` on
-      Labor is historical only.
+      `/control` actual `1`, `physical_readback_complete=true`). At that
+      2026-12-18 increment Labor remained candidate8 on the earlier read-only
+      configuration with no `0x1104` plan; 2026-12-16 research `[1]` on Labor
+      is historical only and the 2026-12-21 equal-access correction supersedes
+      the permanent Labor restriction.
 - [x] Supervised ARI physical write/readback/observation/restoration —
       **physically commissioned 2026-12-19** in verified Self-use
       (`inverter_home`, `V120005`/`01.36`, session
@@ -525,7 +531,8 @@ read-only path was deployed: gateway read intervals `34 → 35` with exact
 `0x1104/1` FC03 interval, ARI diagnostics candidate9 → candidate10, and
 production monitor revision `4a05da8bafe4754e837f45681430988293caf513`; fresh
 persisted ARI acquisition returned `[1]` (`power_on`) with `remote1_mask
-0x000FFFFFFFFF0FFF`; Labor remained candidate8/read-only/unchanged. On
+0x000FFFFFFFFF0FFF`; Labor remained candidate8/read-only/unchanged in that
+earlier increment (superseded by equal operator access 2026-12-21). On
 2026-12-18T18:22:24Z the exact `0x1104/1 {0,1}` FC16 rule and matching gateway
 source patch were deployed after explicit owner approval. Read-only
 authenticated status verified exactly 6 command rules (all five prior rules
@@ -572,6 +579,9 @@ command was commissioned or enabled. Exact outstanding
 blockers remain visible for unresolved manufacturer-supported functions
 (watchdog, ramp/response, PCC bias/purchase/source, Peak Shaving/TOU/timed,
 SVG, per-phase, Self-use deadband), and Extended Passive/Unbalanced Support
-remain blocked. Labor remains read-only. See
+remain blocked. Operator control is independently configurable for both ARI
+and Labor (`V120005`/`01.36` and `V112351`/`01.08` command profiles); Labor is
+no longer restricted to read-only by installation identity, and no ARI physical
+commissioning evidence is inherited. See
 [control capability completion](control-capabilities-completion.md) §9 and
 [EMS](ems.md) §18.

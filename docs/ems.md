@@ -373,8 +373,10 @@ continuous and records research manually only:
   relaxation).
 * Viewer research recording default remains 60 minutes; manual recordings never
   automatically resume after a service restart. Existing physical control
-  capabilities/authorization and Labor autonomous/physically read-only behavior
-  remain unchanged.
+  capabilities/authorization remain unchanged; the 2026-12-21 equal-access
+  correction supersedes the former Labor read-only restriction so both ARI and
+  Labor are independently operator-configurable under the same authorization,
+  preflight, readback and restoration protections.
 
 This preparation is documentation only: production configuration/service was
 not modified by this phase, and applying it requires separate owner

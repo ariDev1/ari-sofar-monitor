@@ -132,13 +132,6 @@ def _device_firmware(device) -> str:
     return resolve_firmware_profile(device).firmware or ""
 
 
-def _firmware_write_label(device, *, verified: bool | None = None) -> str:
-    profile = resolve_firmware_profile(device)
-    version = f"{_device_firmware(device) or 'unknown'}/{_device_protocol_version(device) or 'unknown'}"
-    if verified is None:
-        verified = bool(profile.firmware_write_verified)
-    return (f"reviewed for {version}" if verified
-            else f"unverified for {version}")
 EXECUTION_CLASSIFICATION = "physical_inverter_preparation"
 PHYSICAL_COMMAND_POLICIES = (
     {
@@ -2869,6 +2862,10 @@ def _public_feed_in_limit_control(
             "current_mode_applicability"),
         "physical_commissioning_completed": bool(capability_command.get(
             "physical_commissioning_completed")),
+        "physical_command_verified": bool(capability_command.get(
+            "physical_command_verified")),
+        "restoration_verified": bool(capability_command.get(
+            "restoration_verified")),
         "physical_commissioning_status": capability_command.get(
             "physical_commissioning_status"),
         "active_authorization_available": available,
@@ -2911,9 +2908,19 @@ def _public_feed_in_limit_control(
             "of 100 W with raw 0..32767 so U16 x100 W and I16 x0.1 kW are "
             "identical. Grid-code profile/protections are never modified."),
         "physical_executable": False,
-        "note": ("Not physically commissioned. Requires deployed gateway "
-                 "support, explicit feed_in_limit authorization scope, verified "
-                 "Self-use operating mode and exact original two-word restoration."),
+        "note": (
+            "Physically command/readback verified and restored on ARI "
+            "V120005/01.36 Self-use; this evidence is not inherited by other "
+            "devices or firmware versions. Requires deployed gateway support, "
+            "explicit feed_in_limit authorization scope, verified Self-use "
+            "operating mode and exact original two-word restoration."
+            if feed_in_capability_dimensions.get(
+                "physical_command_verified") else
+            "Supervised control ready; no ARI-specific physical commissioning "
+            "evidence is inherited. Requires deployed gateway support, "
+            "commissioned feed_in_limit function, explicit authorization scope, "
+            "verified Self-use operating mode and exact original two-word "
+            "restoration."),
     }
 
 
@@ -2960,6 +2967,8 @@ def _public_remote_on_off_control(
          if item.get("id") == "remote_on_off"), None) or {}
     commissioned = bool(capability_command.get(
         "physical_commissioning_completed"))
+    physical_verified = bool(capability_command.get(
+        "physical_command_verified"))
     return {
         "register_address": REMOTE_ON_OFF_ADDRESS,
         "register_hex": "0x1104",
@@ -3000,10 +3009,15 @@ def _public_remote_on_off_control(
         "operating_mode_applicability": capability_function.get(
             "current_mode_applicability"),
         "physical_commissioning_completed": commissioned,
+        "physical_command_verified": physical_verified,
+        "restoration_verified": bool(capability_command.get(
+            "restoration_verified")),
         "physical_commissioning_status": capability_command.get(
             "physical_commissioning_status"),
         "active_authorization_available": available,
         "status": ("physically_commissioned"
+                   if available and physical_verified else
+                   "implemented_ready_for_supervised_commissioning"
                    if available and commissioned else
                    "implemented_ready_for_supervised_commissioning"
                    if available else
@@ -3022,18 +3036,26 @@ def _public_remote_on_off_control(
             "active/unmapped faults continue to block, and Passive/other modes "
             "remain unverified."),
         "physical_executable": False,
-        "note": ("Physically commissioned on ARI V120005/01.36 in Self-use "
-                 "(session 90fd69d8-8db6-4225-b5bb-5f31e8318bfa); expected "
-                 "fault 162 RemoteShutdown cleared after exact 0→1 restore. "
-                 "Still requires exact deployed gateway rule, explicit "
-                 "remote_on_off opt-in scope, verified Self-use mode, full "
-                 "protections and exact original value restoration; never "
+        "note": ("Physically command/readback verified and restored on ARI "
+                 "V120005/01.36 Self-use (session "
+                 "90fd69d8-8db6-4225-b5bb-5f31e8318bfa); expected fault 162 "
+                 "RemoteShutdown cleared after exact 0→1 restore. This ARI "
+                 "evidence is not inherited by other devices or firmware "
+                 "versions. Still requires exact deployed gateway rule, "
+                 "explicit remote_on_off opt-in scope, verified Self-use mode, "
+                 "full protections and exact original value restoration; never "
                  "electrical isolation."
+                 if physical_verified else
+                 "Commissioned for supervised control on this device without "
+                 "inherited ARI physical evidence. Requires exact deployed "
+                 "gateway rule, explicit remote_on_off opt-in scope, verified "
+                 "Self-use mode, full protections, immediate readback and exact "
+                 "original value restoration; never electrical isolation."
                  if commissioned else
-                 "Not physically commissioned; kept in the collapsed "
-                 "Commissioning section. Requires exact deployed gateway rule, "
-                 "explicit remote_on_off opt-in scope, verified Self-use mode "
-                 "and exact original value restoration."),
+                 "Not commissioned; kept in the collapsed Commissioning "
+                 "section. Requires exact deployed gateway rule, explicit "
+                 "remote_on_off opt-in scope, verified Self-use mode and exact "
+                 "original value restoration."),
     }
 
 
@@ -3404,13 +3426,12 @@ def _scope_capability_available(capabilities: Mapping[str, Any],
     if kind in ("feed_in_limit", "remote_on_off"):
         if command.get("gateway_capability_available") is not True:
             return False
-        profile = capabilities.get("firmware_profile") or {}
         return bool(
             command.get("implemented") and
             command.get("firmware_registered") and
+            command.get("firmware_supported") and
             command.get("transport_supported") and
-            command.get("capability_mask") != "declared_unsupported" and
-            profile.get("firmware_write_verified"))
+            command.get("capability_mask") != "declared_unsupported")
     return False
 
 
@@ -4998,7 +5019,6 @@ class InteractiveControlManager:
                         if item.get("id") == "feed_in_limit"), None) or {}
         function = next((item for item in capabilities.get("functions") or ()
                          if item.get("id") == "feed_in_limit"), None) or {}
-        profile = capabilities.get("firmware_profile") or {}
         gateway_available = command.get("gateway_capability_available")
         gateway_status = command.get("gateway_capability_status")
         gateway_reason = command.get("gateway_capability_reason")
@@ -5007,8 +5027,8 @@ class InteractiveControlManager:
             reasons.append("device_required")
         elif not bool(getattr(device, "control_enabled", True)):
             reasons.append("control_disabled_for_device")
-        elif not profile.get("firmware_write_verified"):
-            reasons.append("firmware_write_compatibility_unverified")
+        elif not command.get("firmware_supported"):
+            reasons.append("firmware_command_support_unverified")
         elif not command.get("implemented"):
             reasons.append("command_not_implemented")
         elif not command.get("firmware_registered"):
@@ -5017,6 +5037,8 @@ class InteractiveControlManager:
             reasons.append("physical_write_transport_unavailable")
         elif command.get("capability_mask") == "declared_unsupported":
             reasons.append("capability_mask_declares_register_unsupported")
+        elif not command.get("commissioned"):
+            reasons.append("device_not_physically_commissioned")
         elif gateway_available is not True:
             reasons.append("Gateway support unavailable: " + str(
                 gateway_reason or gateway_status or "deployed_gateway_command_rule_not_verified"))
@@ -5036,6 +5058,10 @@ class InteractiveControlManager:
                 function.get("operating_mode_applicability_verified")),
             "physical_commissioning_completed": bool(
                 command.get("physical_commissioning_completed")),
+            "physical_command_verified": bool(
+                command.get("physical_command_verified")),
+            "restoration_verified": bool(
+                command.get("restoration_verified")),
             "active_authorization_available": bool(
                 command.get("active_authorization_available")),
             "available": available,
@@ -5044,7 +5070,8 @@ class InteractiveControlManager:
             "gateway_message": ("Gateway support available" if available
                                 else "Gateway support unavailable"),
             "reason": "; ".join(reasons) if reasons else None,
-            "physical_commissioning_status": "not_physically_commissioned",
+            "physical_commissioning_status": command.get(
+                "physical_commissioning_status"),
             "semantics_note": (
                 "Exact atomic 0x1023/2 block; power restricted to non-negative "
                 "multiples of 100 W with raw 0..32767. Only reviewed modes 0 "
@@ -5065,7 +5092,6 @@ class InteractiveControlManager:
                         if item.get("id") == "remote_on_off"), None) or {}
         function = next((item for item in capabilities.get("functions") or ()
                          if item.get("id") == "remote_on_off"), None) or {}
-        profile = capabilities.get("firmware_profile") or {}
         gateway_available = command.get("gateway_capability_available")
         gateway_status = command.get("gateway_capability_status")
         gateway_reason = command.get("gateway_capability_reason")
@@ -5074,8 +5100,8 @@ class InteractiveControlManager:
             reasons.append("device_required")
         elif not bool(getattr(device, "control_enabled", True)):
             reasons.append("control_disabled_for_device")
-        elif not profile.get("firmware_write_verified"):
-            reasons.append("firmware_write_compatibility_unverified")
+        elif not command.get("firmware_supported"):
+            reasons.append("firmware_command_support_unverified")
         elif not command.get("implemented"):
             reasons.append("command_not_implemented")
         elif not command.get("firmware_registered"):
@@ -5084,6 +5110,8 @@ class InteractiveControlManager:
             reasons.append("physical_write_transport_unavailable")
         elif command.get("capability_mask") == "declared_unsupported":
             reasons.append("capability_mask_declares_register_unsupported")
+        elif not command.get("commissioned"):
+            reasons.append("device_not_physically_commissioned")
         elif gateway_available is not True:
             reasons.append("Gateway support unavailable: " + str(
                 gateway_reason or gateway_status or
@@ -7725,8 +7753,10 @@ class InteractiveControlManager:
             extended_unverified_other_device = bool(
                 scope.kind == "passive_schedule_extended" and
                 not command.get("commissioned") if command else False)
-            firmware_verified = bool(
-                capabilities["firmware_profile"].get("firmware_write_verified"))
+            firmware_supported = bool(
+                command is not None and command.get("firmware_supported"))
+            allowed_explicit_scope = bool(allowed_explicit_scope and
+                                          firmware_supported)
             gateway_required_ok = bool(
                 command is not None and
                 command.get("gateway_capability_available") is not False and
@@ -7735,7 +7765,7 @@ class InteractiveControlManager:
             explicit_uncommissioned_allowed = bool(
                 scope.kind in ("passive_schedule_extended", "feed_in_limit",
                                "unbalanced_support", "remote_on_off") and
-                firmware_verified and command is not None and
+                firmware_supported and command is not None and
                 command.get("implemented") and
                 command.get("firmware_registered") and
                 command.get("transport_supported") and
@@ -7760,10 +7790,11 @@ class InteractiveControlManager:
                     effective_blocking & {
                     "device_not_physically_commissioned",
                     "firmware_profile_does_not_define_command",
+                    "firmware_command_support_unverified",
                     "command_not_implemented_for_physical_execution",
                     "capability_mask_declares_register_unsupported",
                     "control_disabled_for_device"} or
-                    (extended_unverified_other_device and not firmware_verified)):
+                    (extended_unverified_other_device and not firmware_supported)):
                 reason = "; ".join((command or {}).get("reasons") or []) or \
                     "command_not_commissioned_for_device"
                 if not gateway_required_ok:

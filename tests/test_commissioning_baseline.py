@@ -187,8 +187,10 @@ def test_capabilities_expose_physical_command_and_restoration_dimensions():
     assert "RemoteShutdown" in remote_evidence["note"]
     assert "not electrical isolation" in remote_evidence["note"]
 
-    # Different inverter identity with matching firmware never inherits evidence.
-    other = _device(None, device_id="inverter_other", name="Other")
+    # Different inverter identity with matching firmware never inherits
+    # commissioning configuration or physical evidence.
+    other = _device(None, device_id="inverter_other", name="Other",
+                    control_commissioned_commands=())
     other_caps = resolve_control_capabilities(other, current_operating_mode=0)
     assert all(item["physical_command_verified"] is False
                for item in other_caps["functions"])

@@ -122,8 +122,9 @@ line.
   stored sample when available.
 * CSV and JSONL export buttons call the GET export contract with the current
   filters.
-* Labor is displayed with its persisted read-only software/observed history;
-  no physical-command controls or write endpoints are added.
+* Labor is displayed with its persisted device-scoped software/observed and
+  physical-command history; the Activity Log remains a read-only query/export
+  view and adds no physical-command controls or write endpoints.
 
 Opening, filtering, auto-refreshing and exporting perform GET/read-only SQLite
 queries only (`mode=ro`, `PRAGMA query_only=ON` for the audit database). They
@@ -137,5 +138,5 @@ all eight verified physical commands and final Mode 3 -> 0 restoration
 identification, verified/failed/rejected/unverified differentiation, folded
 physical evidence with original hashes, observed-state/fault evidence, filters,
 pagination, local/UTC details, CSV/JSONL export, measurement-history linking,
-auto-refresh, combined ARI + Labor view, Labor read-only behavior, all three
+auto-refresh, combined ARI + Labor view, Labor preparation/software event presentation, all three
 themes, responsive layout and no writes/POSTs on read paths.

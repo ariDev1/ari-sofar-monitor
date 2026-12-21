@@ -4,11 +4,15 @@ Status: 2026-12-21, software/offline development on the branch based on deployed
 revision `f205c2dd015f22550459bfde964f108f1e48c5cf`. No physical inverter
 experiment, register write, firmware migration, electrical/capacitor change,
 inverter setting change, gateway change or production service restart was
-performed by this increment. Labor remains strictly read-only and autonomous in
-Self-use mode. All new write-adjacent paths are disabled by default and every
-physical execution still requires the existing explicit authorization, fresh
-preflight, deployed gateway rule, immediate readback verification and exact
-ordered restoration path.
+performed by this increment. The subsequent 2026-12-21 equal-access correction
+removes the former Labor read-only installation restriction: both ARI
+(`V120005`/`01.36`) and Labor (`V112351`/`01.08`) now use independent explicit
+per-device control enablement/commissioned command lists, firmware-specific
+command profiles and device-bound remote-RTU gateway rules/authorizations. No
+physical command was transmitted during that implementation/deployment, and
+no ARI physical commissioning evidence is copied to Labor. Every physical
+execution still requires explicit authorization, fresh preflight, deployed
+gateway rule, immediate readback verification and exact ordered restoration.
 
 ## 1. Exhaustive control function audit
 
@@ -240,7 +244,8 @@ Viewer; the already-commissioned ARI paths (mode, six-word Passive schedule,
 Q/PF/output/input, feed-in modes 0/1, remote on/off) remain gated by the
 existing authorization/preflight/gateway/readback/restoration workflow.
 Extended Passive and Unbalanced Support remain implemented but physically
-blocked; Labor remains read-only.
+blocked. Operator commissioning is independently configurable for every
+inverter including Labor; ARI physical evidence is not inherited.
 
 ### 9.3 Configuration profiles and EMS advisory inspection
 
