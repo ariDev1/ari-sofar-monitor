@@ -56,7 +56,7 @@ does not imply correctness.
 | `0x9040` pack mask, `0x9044` served pack, `0x9072–0x9074` | Read-verified; one pack, ARI Ah consistent | Read-verified; one pack, remaining > full (unresolved) |
 | `0x1048–0x1052` battery configuration | Read-verified; 200 Ah / 450 V profile contradicts installation | Read-verified; same profile, different max currents |
 | `0x0696`/`0x069A` lifetime counters | Read-verified 3.0 / 0.6 kWh | Read-verified 1326.2 / 360.8 kWh |
-| `0x1060` PCC sample mode / `0x1062` CT ratio | Read-verified: mode 1 (power meter), ratio 40; mask bit for `0x1060` clear (reviewed exception) | Read-verified: mode 0 (not used), ratio 40; mode is not proof of meter absence (CHINT DTSU666 installed on both) |
+| `0x1060` PCC sample mode / `0x1062` CT ratio | Read-verified: mode 1 (power meter), ratio 40; mask bit for `0x1060` clear (reviewed exception) | Raw `[0]`: `V112351` leaves the `0x1060` response word unpopulated; raw zero does not establish meter disabled/unselected. Ratio 40. CHINT DTSU666 installed on both. |
 | `0x04B0–0x04BC` grid/CT words | Mask-unsupported; `0x0000` in every stored sample | Mask-unsupported; `0x0000` in every stored sample |
 | `0x06C0` internal mask, `0x06CC` DC bus | Mask read; DC bus read-verified | Mask read-verified; `0x06ED` is mask-declared unsupported (no request) |
 | `0x0680` energy mask, `0x068C–0x0698` daily counters | Read-verified | Read-verified |

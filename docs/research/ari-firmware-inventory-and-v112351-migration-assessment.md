@@ -99,7 +99,7 @@ binaries and full private manifests stay outside Git.
 | Automatic SOC calibration | No register acquired; V120005 note adds automatic calibration every 30 days default on | No register acquired; no V112351 release note | Present in V120005 release note; V112351 support unknown |
 | EPS recovery discharge buffer `0x1052` | `[5]` = 5% (off-grid recovery buffer) | `[5]` = 5% | Same value; V120005 adds LCD setting; V112351 behavior unconfirmed |
 | EPS control `0x1029` | `[0]` disabled | `[1]` enabled no cold start | Confirmed raw difference; operator reports EPS enabled on both; unresolved conflict; do not write |
-| PCC sample mode `0x1060` / CT ratio `0x1062` | `[1]` meter / `[40]` (bounded mask-exception read) | `[0]` not used / `[40]` | Source-mode difference confirmed; same CT ratio. PCC bias/purchase group `0x1069/3` raw `[0,0,0]` both under bounded exception; mask declares unsupported |
+| PCC sample mode `0x1060` / CT ratio `0x1062` | `[1]` meter / `[40]` (bounded mask-exception read) | `[0]` unpopulated response word on `V112351` / `[40]` | Correction: Labor raw zero does **not** establish meter disabled/unselected; same CT ratio. PCC bias/purchase group `0x1069/3` raw `[0,0,0]` both under bounded exception; mask declares unsupported |
 | Self-use / Passive / regulation raw settings | `0x1110=[0]`, `0x1038=[1]`, `0x1035=[0]`, `0x1023=[0]`, `0x1024=[0]`, `0x1105=[0]`, active limits `[1000]`/`[1000]`, reactive `[0]`, PF `[100]`, timeout/action `[0,0]`, `0x1187/6=[0]*6`, `0x1187/10=[0]*10` | same except `0x1187/10` not acquired | Key stored settings mostly identical; PCC source and EPS raw differ; effective algorithm/Unbalanced Support behavior not proven by register values |
 
 ## 4. Compatibility assessment and missing confirmations

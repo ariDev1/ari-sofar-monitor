@@ -44,7 +44,7 @@ established:
 | Area | ARI | Labor | Status / limitation |
 |---|---|---|---|
 | Firmware / protocol | `V120005` / `01.36` | `V112351` / `01.08` | Read-verified; firmware-specific control behavior not proven |
-| PCC sample mode `0x1060` | `1` power meter | `0` not used | Confirmed setting difference; mode-0 nonzero PCC provenance unresolved |
+| PCC sample mode `0x1060` | `1` power meter | `0` unpopulated response word on `V112351` | Correction: Labor raw zero does not establish meter disabled/unselected; Labor PCC source/provenance unresolved |
 | CT ratio `0x1062` | `40` | `40` | Identical setting; physical CT scaling unverified |
 | EPS `0x1029` | disabled `0` | enabled `1` | Confirmed difference; no off-grid state or proven regulation effect observed |
 | Unbalanced Support `0x1038` | enabled `1` | enabled `1` | Identical setting; effective behavior/app FAIL unresolved |

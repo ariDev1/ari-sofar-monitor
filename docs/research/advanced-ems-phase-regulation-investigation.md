@@ -1,5 +1,18 @@
 # Advanced EMS, phase regulation and external implementation investigation
 
+> **Reconciliation note (2026-12-21):** The Labor handover correction is
+> applied here without deleting the historical record: `V112351` leaves the
+> `0x1060` response word unpopulated, so raw zero on Labor does **not**
+> establish that the PCC meter is disabled, unselected or absent. Earlier
+> statements below decoding Labor `0x1060=[0]` as “not used” or as a confirmed
+> configuration difference are superseded by that correction. The ARI-side
+> static analysis in [ARI/Labor internal power regulation, DC-bus diagnostics
+> and patent-guided firmware review](ari-labor-internal-power-regulation-dc-bus.md)
+> (§9.12–§9.13) is preserved alongside this document's §9.13
+> standalone-regulation trace; both remain static firmware evidence, not
+> physical operating-behavior validation. No register, firmware, electrical,
+> capacitor or service change is authorized by either analysis.
+
 Status: 2026-12-19, branch `research/external-energy-management`. This is a
 **read-only investigation** using existing persisted/preserved evidence,
 manufacturer documents and fetched public source references. No physical
@@ -47,6 +60,7 @@ Key conclusions:
 | Natural ~44 W load steps | 93 selected episodes (49 ≥60 s, 26 ≥300 s; 5.12 h combined; 239 raw candidates) reduce battery charging while raising inverter L2/AC output and leaving PCC near zero. In 16 clean long episodes, system load 1.0→43.3→1.5 W, battery +21.0→−10.4→+42.6 W, inverter −10.0→+42.5→−12.3 W, DC bus 685.3→683.1→685.5 V; reported LOAD/EPS L2 rises while L1/L3 are nearly unchanged. | Event-aligned observational evidence |
 | Emonio/reference discrepancy | The 29-record 2026-12-14 Emonio overlap reports total P +102.6 W, Q −6244.5 var, S 6251.1 VA; ARI SOFAR reports PCC P −14.1 W, estimated phase-sum S 5180.9 VA; current ratios 1.153/1.146/1.316 and S ratio 1.207. Equivalent phase-angle size: 1.07° total, 0.16°/1.29°/4.15° by phase; at 6.24 kvar, 25–45 W corresponds to 0.23–0.41°. Different measurement boundaries/CT/phase-angle remain possible. | Independent instrument evidence, non-simultaneous; hypothesis scale |
 | Firmware | Official archives show distinct ESHV_ARM hashes and embedded feature strings: V112351 contains `Threephase limit`, `CT Calibration`, `Get CT Calibration Result`, `PCC Limit Scheme Config`; V120005 contains `Feed-in Priority`, `PCC Meter Control`, `Threephase Sum Limit`, `30 days SOC Calibration` (and `Start CT Calibration?`, not standalone `CT Calibration`). V120005 release notes list Feed-in priority mode and 30-day SOC calibration. Strings are not semantic proof; no migration or downgrade is recommended. | Firmware archive evidence with applicability limits |
+| Standalone regulation static trace (§9.13) | `0x1035=0` reaches DM as a valid three-word standalone config (`active=0`, config-valid=1); the 10-node CAN loop is config-valid-gated, but the shared parallel correction block is explicitly zeroed while the parallel-active flag is 0 (`0x8cf31`/`0x8d45f`), so standalone does not consume stale CAN corrections. Phase-reference headroom differs at the instruction level: V112 `0x8aac5` uses `min(limits)-|P_total|`, V120 `0x89952` uses `min(limits)-P_total` on a 0.059-filtered total without `abs()`. P2 is a DM-local measured-power total; P1 is a model/config power ceiling, not a sensor. At low power with non-binding headroom the difference is algebraically present but does not change the output references; it can diverge materially only when phase demand exceeds the headroom cap or when `|P2|` approaches/exceeds the ceiling. | Static offline firmware disassembly; not operating-behavior validation |
 | Passive implementation | Local implementation and external evidence agree on mode 3 prerequisite + six-word block, write-endurance caution, timeout 0/0 = no watchdog, and no automatic timeout fallback. ARI physical experiments show state/history-dependent tracking of `Blo` (identical `0/50/400` gave 97.94 W then 82.50 W in one session; ~10.8 W in an earlier session), no observed `Bup` ceiling reach, fast settling (~0.8–6.2 s), `Blo=100` exact clamping, and reported LOAD/EPS L2 redistribution without a command. | Local physical experiment + external corroboration |
 | Decisive missing measurement | A synchronized independent calibrated 3-phase AC meter at the PCC/CHINT boundary **and** an independent DC battery current/voltage measurement during existing sustained zero-PV Labor charging and matched ARI states. Existing Emonio P3 can supply the AC reference with minimal preparation; a DC clamp/shunt (and optional isolated CHINT tap) is still needed to separate physical battery energy from an offset/artefact. | Unresolved blocker |
 
@@ -658,6 +672,190 @@ pending manufacturer confirmation of exact hardware/Austria safety package,
 battery/BMS/PCU/BDU compatibility, downgrade/rollback and logger/meter
 support. No firmware action is recommended here.
 
+### 9.13 Standalone inverter regulation static trace (`0x1035` → ARM → DM → control)
+
+**Continuation assumption:** the checked-in report had no earlier `§9.13`
+text, and no such section was found in the local tree. This subsection records
+the continuation from the standalone/parallel investigation using only the
+official V112351 and V120005 firmware packages listed above (hashes for
+`ESHV_ARM.bin` in §9; `ESHV_DM.bin` `4fb592ba…351aa` / `0dc709d1…50e0b` and
+`ESHV_DS.bin` `edc9b261…bccb3` / `470987de…817a5` for V112351 / V120005
+respectively). All results below are **static firmware inspection**: no
+firmware was executed, no device/config/service was changed, and no operating
+behavior is promoted from code reading.
+
+#### 9.13.1 `0x1035` configuration path and standalone state
+
+The manual V13.2 §5.10.9 Link Port and §7.4.3 item 7 ("Parallel Setting")
+describe up to 10 inverters on the CAN Link port in Master/Slave mode
+(Parallel Control, Primary-Replica, independent Parallel Address). In the
+firmware the Modbus register `0x1035` is a **three-register block**, not a
+single register:
+
+| Layer | V112351 | V120005 | Static finding |
+|---|---|---|---|
+| ARM Modbus setter | `0x21ea0` | `0x23430` | Accepts exactly 3 words; checks `p0<=1`, `p1<=1`, `p2<=10` (V112) / `p2<=9` (V120); stores `0x4002f18` / `0x40018e8` and NVM offsets `0x948` / `0x2948`; returns Modbus errors for wrong address/length/value |
+| ARM→DM frame | helper `0x37818` called from `0xda24`; ARM channel index `1` via `0x2e248` | helper `0x377cc` called from `0xd880`; channel index `1` via `0x2f44c` | Raw frame `55 AA 02 06 <byte4> 81 00 p0 p1 p2 crc_lo crc_hi`; `<byte4>` is derived from BCD decode of ARM byte `0x4000609` (V112) / `0x40003cd` (V120) |
+| DM frame parser | `0x8d436` → `0x93146` → `0x91c45` | `0x8db93` → `0x939b1` → `0x91a6b` | Strips `55 AA 02` into `0xfd40` / `0xfe00`; dispatches inner header `0x81`, subcode `0`; reads payload words `p0,p1,p2` |
+| DM validation/storage | `0x91c45`: `p0<3`, `p1 in {0,1}`, `p2<10`; state at dp `0x35f` base `0xD7C0` | `0x91a6b`: same bounds; state at dp `0x25a` base `0x9680` | Stores active flag (`@0x18` / `@0x00`), mode-2 flag (`@0x19` / `@0x01`), address (`@0x1a` / `@0x02`), replica flag `p1` (`@0x1b` / `@0x03`), init/default (`@0x1c` / `@0x04`), config-valid (`@0x0a` / `@0x05`) |
+| Standalone (`p0=0`) | `active=0`, `mode2=0`, `address=p2`, `replica=1` (forced), `init=1`, `config-valid=1` | `active=0`, `mode2=0`, `address=p2`, `replica=1` (forced), `init=1`, `config-valid=1`, plus `dp0x259@0x04=0` | A standalone write is **not dropped**; it writes explicit standalone state and validates the config |
+
+Static validation mismatches worth preserving: ARM V112 accepts `p2=10` while
+DM V112 rejects address 10 (`p2<10`); ARM accepts `p0<=1` while both DM
+handlers accept `p0<3` (value 2 exists in later protocol/doc tables). The
+manual's LCD menu only documents Parallel Control enable/disable and does not
+authorize a write from this investigation.
+
+Standalone CAN/correction behavior:
+
+* The 10-node CAN receive loop V112 `0x8a023` (called from task `0x918eb` at
+  `0x91915`) / V120 `0x893e1` is gated by the DM **config-valid** field
+  (`dp0x35f@0x0a` / `dp0x25a@0x05`), which is 1 even standalone. It therefore
+  runs its 10-node scan, but with no received peer nodes it contributes no
+  node powers; any residual averaging is then irrelevant to the shared
+  correction block.
+* The shared parallel correction block dp `0x8` (`0x200..0x214`) is gated by
+  the **parallel-active** flag, not config-valid. V112 `0x8cf31` calls
+  `0x938b9` (`dp0x35f@0x18 != 0`); V120 `0x8d45f` calls `0x9418e`
+  (`dp0x25a@0x00 != 0`). When the flag is 0 (standalone), both functions jump
+  to the explicit zero path (`0x8cfe9` / `0x8d517`) clearing
+  `dp0x8@0x04,0x06,0x0c,0x0e,0x10` every pass. Thus standalone regulation does
+  not consume stale/unknown CAN correction terms.
+* The local phase-reference path below is **not** gated by `0x1035=0`; it runs
+  in both standalone and parallel configurations.
+
+#### 9.13.2 Measurement sources, P1/P2 boundaries and unresolved physical attribution
+
+The corrected-power headroom uses two quantities that must not be conflated
+with the Modbus/telemetry measurement definitions:
+
+| Term | V112351 | V120005 | Boundary/interpretation |
+|---|---|---|---|
+| P1 (ceiling) | `min(dp0x1b@0x0c, dp0x1c@0x12)` | `min(dp0x1b@0x0e, dp0x1c@0x10)` | **Not a sensor measurement.** Initialized in `0x8ddef` / `0x8e533` (default ceilings 20 000 W and 40 000 W and derived terms) and overwritten by model-dependent branches in `0x886xx` using constants 1 000/2 000/5 000/6 000/8 000/10 000/15 000/20 000 W. It is a configured/model/derived total active-power ceiling in W. |
+| P2 (measured total) | `dp0x17@0x20 = P1ph+P2ph+P3ph`, raw (unfiltered total) | `dp0x18@0x08 = LPF_0.059(dp0x17@0x22)`, where raw total is the sum of `dp0x17@0x16/0x18/0x1a` | **DM-local measured-power total**, signed, derived from the DM raw snapshot, not from P1. In V112 phase powers come from the raw block at `0xa0c0` (normalized by `1/max(dp0x286@0x08,1)` in `0x89b93`); in V120 from the raw block at `0xa1c0` (normalized by `1/max(dp0x28a@0x0e,1)` in `0x89121`). |
+
+Measurement-path separation established statically:
+
+* The raw snapshot blocks `0xa0c0` (V112) and `0xa1c0` (V120) are cleared in
+  DM initialization (`0x89f…` / `0x8a4…`) and consumed by the local
+  `0x89b93` / `0x89121` phase-power preprocessor. No writer to these blocks is
+  visible in the DM application disassembly; the producer is therefore
+  **outside the visible app code** (likely DMA/analog front-end/shared memory,
+  but that remains an inference, not proven here). The block must not be
+  labelled as "the CHINT meter" from this code alone.
+* A separate internal DM↔DS packet exchange exists: DM builds `0x4d03` at
+  `0x10140`/`0x102c0` (`0x8e950` / `0x8e782`), the DSP-slave image
+  `ESHV_DS` parses `0x4d03` and replies with `0x5303` at
+  `0x11600`/`0x11640` (three phase values at response words `0x0c..0x0e`),
+  and DM parsers `0x8b06e` / `0x8b57c` read fields `0x0c..0x11`, scale by
+  `10.0`, and call `0x8fefa`/`0x8aac5` or `0x90663`/`0x89952`. This is a
+  DSP master/slave internal path, not a Modbus/CHINT serial frame, and its
+  exact physical measurement point is not proven by this trace.
+* The LOAD/EPS telemetry source map in §5.1 (`0x0504`, `0x050C/0514/051C`)
+  is a Modbus/display path; this trace did not prove that either P2 source is
+  the LOAD/EPS current or the dedicated direct-CT System A interface. The
+  external CHINT meter/CT System B/C path (RS485, `0x1060` source selector)
+  also was not shown by this disassembly to feed the P1/P2 headroom directly;
+  `0x1060` remains the stored site configuration difference, not a proven
+  selector for this internal term. Consequently the exact System A/B/C,
+  internal-grid-current vs LOAD/EPS attribution of P2 is **unresolved** and
+  must be resolved with hardware/passive-capture evidence, not guessed from
+  the register map.
+* The manual sign convention for the smart meter/PCC is positive feed-in /
+  negative purchase (§5.10.3). The internal sign of P2 was not independently
+  measured in this task; all equations below use the code's signed value.
+
+#### 9.13.3 Exact corrected-power equations and V112/V120 difference
+
+V112 `0x8aac5` (called from `0x89b93`, `0x8b06e`, and other paths) computes a
+per-phase correction/headroom limit in W before converting the balanced phase
+residuals into current-reference amplitudes at `dp0x3e3@0x00/0x04/0x08`:
+
+```
+L112 = min(dp0x1b@0x0c, dp0x1c@0x12)
+P2_112 = dp0x17@0x20                       // raw signed total
+H112 = max((L112 - |P2_112|) / 3, 10.0)    // 0x8ab18 ABSF32; 0x8ab24 MIN; 0x8ab26 SUB; 0x8ab2d ×1/3; 0x8ab31 MAX 10 W
+```
+
+V120 `0x89952` computes the analogous top-level headroom without the absolute
+value and on the filtered total:
+
+```
+L120 = min(dp0x1b@0x0e, dp0x1c@0x10)
+P2_120 = dp0x18@0x08                       // 0.059 one-pole filtered total of dp0x17@0x22
+H120 = max((L120 - P2_120) / 3, 10.0)      // 0x89b35..0x89b56; no ABSF32 before subtract
+```
+
+V120 additionally applies extra lower-bound/phase-range clamp scalars in
+`0x89952` (including a `-(dp0x1c@0x10 + P2)/3` term and phase-range limit);
+V112 uses the two headroom ratios `H/max|residual|` and `H/range(residual)`.
+In both versions the headroom is an **upper bound/scaling cap**, not an added
+power command: if the balanced phase residual magnitude/range is below `H`,
+the scaling factor remains 1 and `H` drops out of the output. The result is
+mixed into phase modulation/current references in control task `0x9633`
+(V112) / `0x126dc` (V120), which is gated to on-grid state 2
+(`dp0x40c@0x0f == 2` / `dp0x18@0x11 == 2`) and enable/timer conditions, then
+drives the sin/cos phase references at `dp0x3e3@0x0c..0x16` and the active
+current controller. It is not a direct battery-charge command.
+
+**Negative-P2 effect (algebraic, before the 10 W floor):**
+
+* For `P2 >= 0`: `H112 = H120` for the same ceiling/total numerically.
+* For `P2 < 0`: `H112 = (L - |P2|)/3`, while
+  `H120 = (L + |P2|)/3`; therefore
+  `H120 - H112 = 2|P2|/3` per phase (up to any floor/ceiling differences).
+  Examples with `L=20 000 W`: `P2=-100 W` → `H112=6633 W`, `H120=6700 W`
+  (difference 67 W/phase); `P2=-1 000 W` → `6333` vs `7000 W` (difference
+  667 W/phase); `P2=-5 000 W` → `5000` vs `8333 W` (difference 3333 W/phase);
+  `P2=-20 000 W` → `H112` floor 10 W vs `H120=13 333 W`.
+* If `L-|P2| < 30 W`, V112 clamps `H112` to 10 W while V120 can continue
+  increasing as negative P2 grows in magnitude. At positive P2 above the
+  ceiling both floor at 10 W; at negative P2 beyond the V112 ceiling the
+  versions diverge the most.
+
+**Operating/low-power qualification:**
+
+* With **current limits inactive** and low power (`|P2|` small relative to
+  `L`, typical phase corrections tens to hundreds of W), `H` is thousands of
+  W per phase and is not binding in either firmware. The algebraic sign
+  difference therefore **does not change** the `dp0x3e3` output references,
+  PCC regulation, or battery charging in that regime; any observed ARI/Labor
+  behavior difference in this regime is not explained by this term.
+* Negative P2 can affect the references only when the balanced phase residual
+  magnitude/range exceeds the headroom cap, or when `L` is derated/low or
+  `|P2|` approaches/exceeds it: V112 attenuates the phase corrections more
+  (and at large negative P2 clamps to 10 W), whereas V120 permits up to
+  `2|P2|/3` more per-phase headroom. This is a static conditional finding; no
+  operating claim is made that either firmware reaches this regime on the
+  installations. It also does not directly command battery charge; any
+  battery effect would only be an indirect AC-power-balance consequence, not
+  established here.
+* P1/P2 depend on the DM local measurement path; the 10-node CAN/parallel
+  correction block is zeroed for `0x1035=0`, so standalone operation relies on
+  this local formula rather than on peer-node corrections. This is consistent
+  with the manual Link-port description (parallel CAN serves master/slave
+  aggregate control), but does not prove which physical AC boundary feeds P2.
+
+#### 9.13.4 Classification, decision and minimum additional evidence
+
+| Finding | Classification | Decision relevance |
+|---|---|---|
+| `0x1035` three-word ARM→DM path, standalone state, validation mismatch, CAN-loop gate and explicit zeroing of dp0x8 corrections when standalone | **Static firmware evidence** (official binaries; instruction-level) | Confirms standalone is a valid explicit configuration and does not rely on stale CAN corrections; no register/device change required or recommended |
+| V112 `P1-|P2|` vs V120 `P1-P2` headroom sign difference, 0.059-filtered V120 total, 10 W floor, extra V120 clamps | **Static firmware evidence** | Firmware-version-specific mathematical divergence, not demonstrated operating behavior; only potentially active under non-binding-vs-binding headroom conditions |
+| P1 is a configured/model/derived power ceiling; P2 is DM-local signed measured total; internal DS `0x5303` path is separate from CHINT Modbus frames | **Static firmware evidence + unresolved physical producer** | Do not assign P2 to System A/B/C or LOAD/EPS without independent capture; do not infer CHINT meter identity from this code |
+| Low-power, current-limits-inactive effect on current references/PCC/battery charging | **Conditional static conclusion** | No effect while headroom is non-binding; cannot be promoted to measured operating behavior; needs synchronized read-only AC/DC evidence |
+| Manufacturer-supported setting changing this sign behavior | **Not found** | No documented `0x1035`/`0x1038`/`0x1060`/`0x1023` setting was shown to switch the `abs` operation; firmware migration/rollback remains separate NO-GO |
+
+Minimum additional evidence (all read-only, separately authorized): synchronize
+an independent three-phase AC meter at the PCC/CHINT boundary and a calibrated
+DC battery current/voltage measurement during existing sustained low-power
+charging/discharging windows; preserve raw phase P/Q/current/voltage and state
+timestamps; if possible, passive receive-only capture of CHINT RS485 frames to
+identify the actual metering boundary; and ask the manufacturer for V112351 vs
+V120005 algorithm/limit semantics (P1/P2 definition, sign convention, phase
+correction headroom, and whether `0x1060` selects the P2 source). Do not write
+`0x1035`, `0x1038`, `0x1023`, `0x1060` or other settings to test this.
+
 ## 10. Ranked recommendations
 
 Ranked by information gain toward the two objectives per unit of risk; none
@@ -914,6 +1112,13 @@ state and exact restoration.
 10. **Firmware migration:** V112351 Austria archive safety header 1051 vs
     installed ARI 1008; Labor 608 package absent; compatibility/migration
     NO-GO remains.
+11. **Standalone phase-reference firmware semantics:** the static V112351 vs
+    V120005 `P1-|P2|` vs `P1-P2` headroom difference, the physical boundary of
+    the DM-local P2 source (System A/B/C, internal grid current vs LOAD/EPS),
+    and whether the difference becomes active on either installation remain
+    unresolved without synchronized read-only AC/DC measurement and
+    manufacturer confirmation. No operating behavior is inferred from the
+    static equations alone.
 
 ## 12. References and provenance
 

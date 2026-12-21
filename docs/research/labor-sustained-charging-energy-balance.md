@@ -1,13 +1,15 @@
 # Labor sustained zero-PV battery charging and energy balance
 
 Status: 2026-12-19, read-only historical analysis on branch
-`research/external-energy-management`. No Modbus write, new physical request,
-service restart, firmware/configuration change, capacitor change or new
-equipment access was performed. Labor remains autonomous and read-only; the permanently
-connected delta capacitors were untouched. Source databases/snapshots were read
-with SQLite read-only/query-only mode or from already preserved exports; private
-raw extraction artifacts remain outside Git and this document excludes serials,
-private network addresses, credentials and raw captures.
+`research/external-energy-management`; **addendum 2026-12-21** adds the
+30-minute read-only RS485 production observation in section 8. No Modbus write,
+new physical request, service restart, firmware/configuration change, capacitor
+change or new equipment access was performed. Labor remains autonomous and
+read-only; the permanently connected delta capacitors were untouched. Source
+databases/snapshots were read with SQLite read-only/query-only mode or from
+already preserved exports; private raw extraction artifacts remain outside Git
+and this document excludes serials, private network addresses, credentials and
+raw captures.
 
 This document answers the historical Labor questions in five parts: inventory
 and sustained intervals (Phase 1), battery verification (Phase 2), AC energy
@@ -32,7 +34,7 @@ and the [ARI/Labor regulation comparison](ari-labor-regulation-comparison.md).
 | Is net grid import established? | **No.** Stored PCC active power is near zero: −1.83 Wh over the 47 windows (≈ −0.07 W average). With 10 W per-sample quantization, an unvalidated offset and no independent Labor meter/Emonio, this neither proves zero true import nor excludes ~25–45 W import if charging is physical. The grid purchase/feed-in counters also advance nearly identically in 10 Wh steps and cannot resolve the question. | Measured ~0; true net import unproven |
 | Does negative LOAD correlate with charging? | **No negative LOAD value exists** in all 103,108 canonical cycles (0 negative total/phase samples of `load_active_power_total` or phases). `0x0504` LOAD/EPS is always positive (mean 195.9 W in the 13 windows where acquired), while `0x04AF` system load is ~0–2 W during sustained charging. Periodic ~44 W system-load steps **reduce** battery charging (+38.3 W baseline → −9.0 W during steps) and increase inverter AC output (+43.2 W, mostly L2), with no persistent negative LOAD. | Measured; calculated association |
 | Operator-described capacitor transition (~6.8 A/+47.6 W connected vs ~0.3 A/−56.6 W disconnected, 104.2 W difference, PCC ≈ 0)? | **Not located in retained Labor data.** The only low-PCC-current cycles are 115 cycles during the 2026-12-16 14:44–14:47 UTC state-3/fault event with PCC currents exactly 0.0 A; minimum nonzero phase currents are 6.03–6.83 A depending on source/phase. No capacitor state/current is stored, no ~0.3 A state exists, and battery power is stored in 10 W steps so +47.6/−56.6 W could only be external or averaged values. The closest recorded transitions are the EPS/off-grid event, its grid-recovery AC charging ramp, periodic load steps and a Dec 13 PCC-current level shift across a data gap (~7.9/8.0/8.2 A → ~6.9/6.7/6.8 A). | Absent from retained evidence |
-| Conditions to reproduce at ARI? | Labor's measured regime is Self-use (`0x1110=0`), grid-connected operating state 2, PV reported 0, `0x1060=0` PCC source, `0x1029=1` EPS enabled/no cold start, `0x1038=1` Unbalanced Support, safety profile 608, firmware V112351/protocol 01.08, BMS 10012, battery ~406 V, grid ~228/230/230 V 50 Hz, PCC currents ~6.8–8.2 A, inverter currents ~0.6–0.7 A on-grid, ~190–200 W reported LOAD/EPS, ~0–2 W system load, delta capacitors connected. ARI differs in firmware V120005/01.36, safety profile 1008, `0x1060=1`, BMS 10033, and has PV generation; its observed near-zero-PCC charging (~100 W with PCC ~0) was supported by PV1 ~183–186 W, while zero-PV Passive charging drew ~377 W normalized PCC import. Causal attribution and reproduction without extra grid energy remain unproven; no setting change is justified. | Measured configuration + inferred requirement |
+| Conditions to reproduce at ARI? | Labor's measured regime is Self-use (`0x1110=0`), grid-connected operating state 2, PV reported 0, `0x1060` response unpopulated zero (not evidence of meter disabled), `0x1029=1` EPS enabled/no cold start, `0x1038=1` Unbalanced Support, safety profile 608, firmware V112351/protocol 01.08, BMS 10012, battery ~406 V, grid ~228/230/230 V 50 Hz, PCC currents ~6.8–8.2 A, inverter currents ~0.6–0.7 A on-grid, ~190–200 W reported LOAD/EPS, ~0–2 W system load, delta capacitors connected. ARI differs in firmware V120005/01.36, safety profile 1008, `0x1060=1`, BMS 10033, and has PV generation; its observed near-zero-PCC charging (~100 W with PCC ~0) was supported by PV1 ~183–186 W, while zero-PV Passive charging drew ~377 W normalized PCC import. Causal attribution and reproduction without extra grid energy remain unproven; no setting change is justified. | Measured configuration + inferred requirement |
 
 ---
 
@@ -472,7 +474,7 @@ and prior reviews; no new reads/writes were performed here):
 |---|---|---|---|
 | Firmware / protocol | V112351 / 01.08 | V120005 / 01.36 | Unmatched firmware axis; feature/UI differences proven, register behavior effect unproven |
 | Safety profile / country | `0x2005=608`, country `0x2004=0x0D00` | `0x2005=1008`, same country | Different safety package/grid-support profile axis |
-| PCC sample source `0x1060` / CT ratio `0x1062` | `[0]` not used / `[40]` | `[1]` electricity meter / `[40]` | Strongest confirmed PCC acquisition difference; fallback/control consequence unproven |
+| PCC sample source `0x1060` / CT ratio `0x1062` | `[0]` unpopulated response word on `V112351` / `[40]` | `[1]` electricity meter / `[40]` | Correction: Labor raw zero does not establish meter disabled/unselected; Labor PCC source/fallback consequence unresolved |
 | EPS `0x1029` | `[1]` enabled no cold start | Stored `[0]` stale (2026-12-14); LCD 2026-12-19 shows Enable; no fresh read | Unresolved stale snapshot; do not treat as current mismatch; no write |
 | Unbalanced Support `0x1038` | `[1]` | `[1]` (write rejected earlier with exception 0x04) | Stored same; effective grid-tied behavior unproven |
 | Mode / state | `0x1110=0` Self-use; operating state 2 grid-connected | Same mode 0 Self-use; state 2 | Matched mode; Labor autonomous |
@@ -549,3 +551,228 @@ document): unified extraction (`labor_cycles.jsonl.gz`, `labor_aux.jsonl.gz`,
 `regimes_threshold10.csv`, `intervals_detailed.json`, `battery_counters.json`,
 `ac_balance.json`, `transitions.json`). No raw capture, serial, credential or
 private network detail is reproduced here.
+
+## 8. 2026-12-21 30-minute RS485 production observation (read-only addendum)
+
+Scope: one continuous 30-minute observation of Labor using the already-running
+production worker over the commissioned authenticated RS485 gateway/tunnel. The
+observation read only existing production data; no competing acquisition
+process was started, no register write or command was issued, and no
+configuration, firmware, inverter parameter, capacitor, service restart or
+production database modification was made. Raw rows were exported read-only
+before retention expiry to a private ignored artifact directory
+(`.private-evidence/labor-30min-20261221T115830Z-20261221T122830Z/`):
+1,791 cycles, 16,017 raw blocks, 96,612 raw measurement rows, 218 auxiliary
+snapshots and 342 auxiliary blocks/values, with per-file SHA-256 manifest and
+`analysis-summary.json` / `supplementary-analysis.json`. The exported files
+contain original raw words, timestamps, decoder/catalogue provenance and missing
+outcomes; no serials, credentials or network details are included here.
+
+Observation window: **2026-12-21 11:58:30–12:28:30 UTC**. All 1,791 cycles
+completed successfully; 7 overruns; no communication failures; cadence median
+1.000 s, p95 1.0003 s, max 2.0002 s, no gap > 6 s. Inverter/PCC/battery/LOAD
+blocks were 1,791/1,791 successful; state was acquired in 1,451 cycles and
+`0x06CC` DC bus in 238 cycles (adaptive/deferred acquisition; see limitations).
+
+### 8.1 Sustained zero-PV battery charging
+
+* PV1 and PV2 power were **0 W in all 1,791 cycles** (PV currents 0.00 A;
+  PV1/PV2 voltages ~41.3 V / ~100.0 V).
+* **1,110/1,791 cycles (62.0 %)** had positive battery charging power at zero PV;
+  there were 116 charging runs, longest 80 cycles / **81.3 s**.
+* During charging cycles: battery power **mean 33.3 W** (median 30 W, range
+  10–210 W), current mean 0.089 A (range 0.02–0.53 A), voltage mean 406.5 V
+  (396.9–418.7 V), SOC constant 79 %, SOH 100 %, temperature mostly 23 °C
+  (one 26 °C cycle), AC frequency 50.00 Hz median (49.96–50.03 Hz).
+* The window contained a natural **early higher-load regime** (11:58:30–12:07:07,
+  515 cycles): battery power mean **−20.4 W** (range −260…+130 W), inverter AC
+  mean +36.8 W, system load `0x04AF` mean 37.6 W, LOAD/EPS total mean 251.5 W.
+* After the load transition at 12:07:07–12:07:16, the steady baseline regime
+  (12:07:16–12:28:30, 1,267 cycles) had battery power mean **+28.6 W**,
+  current mean **+0.077 A**, voltage mean 406.2 V, system load mean 0.18 W and
+  LOAD/EPS total mean 196.4 W. This is the longest naturally sustained
+  zero-PV charging segment in the observation (~21.2 min).
+
+### 8.2 Integrated energy and independent-balance requirement
+
+Trapezoidal integration used each measurement's actual response timestamp and
+the 15 s maximum-gap rule; no gaps exceeded 6 s, so 6 s and 15 s results are
+identical.
+
+| Signal | Whole 30 min (Wh) | Whole mean (W) | Steady 12:07:16–12:28:30 (Wh) | Late mean (W) |
+|---|---:|---:|---:|---:|
+| Battery power `0x0606` (net) | **+7.173** | +14.35 | **+10.114** | +28.60 |
+| Battery V×I derived | **+8.107** | +16.21 | **+11.112** | +31.42 |
+| Battery positive-only P | **+10.329** | +20.66 | — | — |
+| PCC active total `0x0488` raw | **−0.072** | −0.14 | **−0.146** | −0.41 |
+| Inverter AC total `0x0485` | **+1.163** | +2.33 | **−4.135** | −11.71 |
+| LOAD/EPS `0x0504` total | **+106.019** | +212.04 | **+69.482** | +196.43 |
+| System load `0x04AF` reported | **+5.454** | +10.91 | **+0.064** | +0.18 |
+
+The whole-window inverter net is positive because of the early load-supply
+regime; during the steady zero-PV charging baseline inverter AC is negative
+(~−11.7 W mean) and battery charging is positive (~+28.6 W mean), reproducing
+the historical residual. Steady-baseline `E_battery + E_inverter` is
+**+5.98 Wh** (+16.9 W average) using P (+6.98 Wh using V×I), while reported PCC
+raw energy is −0.146 Wh. Strikingly, the early loaded/discharging regime
+(`E_battery` −2.94 Wh + `E_inverter` +5.26 Wh = **+2.32 Wh over 515.2 s**) has
+an average residual of **+16.2 W**, statistically comparable to the
+steady-charging **+16.9 W**; the whole-window average is **+16.7 W**
+(+8.34 Wh / 1,798.6 s). Thus an approximately **16.5 W residual persists
+across both charging and discharging/load regimes** with opposite signs of
+battery and inverter power, consistent with a persistent measurement/boundary
+offset or unmeasured path rather than a charging-only artifact; it is not
+proof of a specific source. The AC-bus residual
+`−E_PCC + E_inverter − E_system_load` is −4.05 Wh (~−11.5 W average), larger
+than one 10 W sample LSB; LOAD/EPS remains a separate internal boundary and is
+**not** substituted for grid exchange. These numbers do **not** establish the
+charging-energy source or net grid import. The independent energy-balance
+requirement remains mandatory: a calibrated independent 3-phase AC/PCC meter
+(native CHINT or equivalent) and independent DC battery current/voltage
+measurement synchronized to a sustained zero-PV charging window are still
+required.
+
+### 8.3 Cumulative charging-energy counters vs integrated battery power
+
+The only production counter observations around the window were
+`battery_charge_total_lifetime` raw `[0, 13337]` = **1333.7 kWh** at
+11:37:21, 11:47:17 and 11:53:31 UTC (and discharge lifetime 362.2 kWh at
+11:37:22/11:47:18/11:53:32), all unchanged. Integrated battery net power over
+11:37:21→11:47:17 was +4.05 Wh (589 cycles, 99.9 % coverage) and over
+11:47:17→11:53:31 was +1.26 Wh (193 s covered, three long gaps, maximum 62.6 s),
+against a **0.0 kWh counter delta**.
+
+The lifetime counter quantum is **0.1 kWh = 100 Wh**, far above the 30-minute
+net battery energy (~7–10 Wh). No counter snapshot occurred inside the 30-minute
+window (metadata interval 3,600 s; the `energy_statistics` diagnostic plan did
+not run), and daily counters (`0x0694`/`0x0698`) were not part of the production
+diagnostics observed. Counter agreement therefore remains **order/direction
+corroboration only**, not validation of short-window energy; observing a
+0.1 kWh lifetime increment at ~14–30 W would require a multi-hour window (and
+daily 0.01 kWh counters would still need explicit acquisition). No counter
+mismatch is claimed from this observation.
+
+### 8.4 Inverter battery current vs BMS raw current
+
+47 successful `bms_realtime` (`0x900E/8`) snapshots were captured in the window
+(median spacing 15.5 s; one scheduler gap of 673.8 s from 12:11:50 to 12:23:03).
+Raw word 2 (signed) ranged **−240…+70 raw** (15 negative, 17 zero, 15 positive;
+mean −16.6 raw; median 0). Under the catalogue ×0.1 A candidate that is
+−24.0…+7.0 A (mean −1.66 A), while the nearest same-time inverter
+`battery1_current` samples ranged **−0.21…+0.11 A** (mean +0.01 A, median
++0.02 A; pairing offset median ~0.46 s). Pearson correlation of raw BMS word 2
+with inverter current was **0.56**, but the candidate scale/sign disagrees in
+magnitude and sign during charging; BMS voltage was ~51.9–52.1 V vs inverter
+battery ~396–419 V, BMS SOC 86 % vs inverter 79 %, SOH 100 %, protections
+`[0,0]`, alarms `[0,0]`.
+
+This confirms the previous firmware-investigation caveat: BMS real-time current
+scale/sign/scope is unresolved and cannot corroborate the ~0.08 A inverter
+charging current. BMS raw words are preserved separately; they are not merged
+with inverter telemetry and no zero is treated as a calibrated zero.
+
+### 8.5 Per-phase active/reactive distribution and DC-bus imbalance
+
+| Quantity (W unless noted) | Whole window mean | Early loaded mean | Steady baseline mean |
+|---|---:|---:|---:|
+| Inverter AC total | +2.35 | +36.80 | −11.71 |
+| Inverter L1 / L2 / L3 | −10.78 / +9.55 / +5.22 | −14.31 / +45.34 / +6.58 | −9.40 / −4.93 / +4.59 |
+| PCC active total | −0.15 | +0.14 | −0.41 |
+| PCC L1 / L2 / L3 | −0.23 / −0.02 / +0.11 | −1.30 / +0.54 / +0.89 | +0.14 / −0.26 / −0.28 |
+| LOAD/EPS total | 212.24 | 251.52 | 196.43 |
+| LOAD/EPS L1 / L2 / L3 | 59.65 / 86.44 / 66.16 | 59.79 / 127.11 / 64.72 | 59.59 / 70.02 / 66.80 |
+
+PCC phase currents were ~6.8 / 6.5 / 6.7 A mean; inverter currents ~0.65 /
+0.63 / 0.65 A; PCC active power remained near zero within 10 W quantization
+despite large phase currents. All inverter and PCC reactive-power registers
+returned **raw zero and are mask-declared unsupported**; they are not evidence
+of zero reactive power or unity PF. Reported total PF was constant −0.999.
+Phase changes during load transitions concentrated on **L2** (LOAD/EPS L2 and
+inverter L2), while L1/L3 were comparatively stable; no per-phase Q/S/PF angle
+is measured.
+
+DC bus: live `0x06CC` was acquired in 238 cycles (mean **682.06 V**, range
+676.6–687.3 V; early 680.3 V, baseline 683.1 V). The 30-minute production
+window did **not** reach the reviewed `internal_a`/`internal_b` diagnostic
+plans, so split-bus imbalance was not continuously sampled. The fresh
+pre-window Phase 0 single-owner snapshot at 11:51:22 UTC recorded positive bus
+342.8 V and negative bus 342.6 V (**+0.2 V half-bus difference**, sum 685.4 V,
+matching nearby live 684–687 V), LLC 0.0 V, buck-boost 0.0 A, leakage 1 mA,
+bus-balance 0.0 A, DC currents −15/−21/−20 mA and DC voltages 83/104/128 mV
+(all `documented_unverified`). This is provisional context, not a 30-minute
+imbalance time series.
+
+### 8.6 Naturally occurring load transitions
+
+* **Early sustained load regime** 11:58:30–12:07:07: LOAD/EPS total ~250 W
+  (L2 ~127 W), system load `0x04AF` mean 37.6 W with 24 runs ≥20 W lasting
+  ≥5 cycles (up to ~44 s and brief peaks up to 180 W); battery was often
+  discharging (mean −20.4 W), inverter supplied +36.8 W (L2 +45.3 W), PCC
+  remained near zero. Extreme one-cycle transients included battery −260 W /
+  PCC +160 W at 12:00:11 and system load 180 W / inverter 190 W / PCC −150 W
+  at 12:03:16–17.
+* **Sustained load drop at 12:07:07–12:07:08**: LOAD/EPS total fell 240–250 →
+  200→190 W; LOAD L2 120→70 W; system load 60→0 W within one cycle. Battery
+  charging then established over the next ~10–12 s (0→10→80→120 W at
+  12:07:16–19), inverter shifted +10→−40→−100 W, and PCC showed a brief
+  −90 W transient at 12:07:18–19 before settling near zero.
+* **Steady baseline** 12:07:16–12:28:30: LOAD/EPS 190–200 W (mostly 190/200
+  quantization), system load ~0, battery +28.6 W mean, inverter −11.7 W mean,
+  PCC ~−0.4 W. Smaller natural quantization/intermittent steps continued
+  (104 LOAD/EPS total changes ≥10 W; one 190→210 W two-cycle step at 12:12:52),
+  with no sustained return to the early load level.
+
+### 8.7 Resolution, timestamp alignment and sampling limitations
+
+* **Resolution:** power values 10 W LSB (battery/PCC/inverter/LOAD); battery
+  current 0.01 A; voltage/DC bus 0.1 V; SOC 1 % (constant 79 % throughout);
+  temperature 1 °C (mostly 23 °C); frequency 0.01 Hz. A single sample cannot
+  resolve sub-LSB physical changes; means and integrated energies remain
+  quantization-limited.
+* **Cadence/timing:** 1 s nominal serialized cycle; median 1.000 s, p95
+  1.0003 s, max 2.0002 s; all 1,791 cycles successful; 7 overruns. Block
+  median latencies: AC 174 ms (p95 185 ms, max 1,103 ms), battery/PV/LOAD
+  ~63–64 ms, state 46 ms, DC bus 60 ms. Within-cycle timestamp offsets relative
+  to battery: PCC/inverter/LOAD/system-load median 0.127 s (p95 0.143 s, max
+  0.351 s), state median 0.385 s (p95 0.481 s), DC bus median 0.447 s; values
+  are sequential same-cycle observations, not simultaneous samples.
+* **Diagnostics availability:** in-window snapshots were mainly fault status
+  (51), BMS (47), battery limits (57), energy-storage mode (38), remote on/off
+  (11) and passive configuration (3). The reviewed `internal`, `energy`,
+  `system`, `passive_scheduling`, `bms_version`, `battery_configured_limits`
+  and `pcc_source` plans did not complete in this production window (scheduler
+  ordering/deferral behavior); BMS snapshots had a 673.8 s gap. Counter
+  snapshots are 3,600 s cadence. These are sampling/coverage limitations, not
+  device communication failures.
+* **Raw evidence preservation:** exported rows retain original timestamps, raw
+  words, block outcomes, decoder/catalogue identity and missingness; the
+  production database was opened read-only/query-only. The 24 h retention
+  policy was not changed.
+
+### 8.8 Conclusions and recommended next steps
+
+1. **Observed:** sustained zero-PV battery charging is clearly present in the
+   steady baseline (~21 min, ~+28.6 W mean) with reported PCC active power near
+   zero and LOAD/EPS ~190–200 W; early naturally occurring load caused battery
+   discharge/inverter supply; a sustained load drop at 12:07 preceded charging.
+2. **Not established:** charging-energy source and true net grid import remain
+   unresolved. Independent calibrated AC/PCC and DC battery measurements remain
+   required; do not use software/register synchronization as independent proof.
+3. **BMS current remains unusable for corroboration** at current
+   scale/scope/sign confidence; obtain manufacturer/PCU pinout/scale
+   confirmation and independent DC clamp/shunt before interpreting BMS current.
+4. **Counter comparison is resolution-limited:** 0.1 kWh lifetime counter
+   cannot validate 30-minute ~7–10 Wh energy; plan a multi-hour observation and
+   explicit read-only acquisition of daily/lifetime energy snapshots, preserving
+   the independent-balance requirement.
+5. **Continuous diagnostic coverage needs operational review:** in this window
+   the production scheduler did not execute several reviewed plans (notably
+   `internal`/split DC-bus, `energy`, `system`, `pcc_source`), and BMS snapshot
+   coverage had an 11-minute gap. Review diagnostic plan fairness/cadence under
+   a separate authorized change before relying on continuous control-readiness
+   freshness; no configuration or source change was made here.
+6. **Preserve read-only boundary:** continue Labor autonomous Self-use, keep
+   the 0x1060 correction intact (unpopulated response on V112351 is not
+   evidence of a disabled meter), keep capacitors/settings/firmware unchanged,
+   and obtain independent PCC/CHINT and DC measurements during a matched
+   naturally occurring zero-PV charging window.

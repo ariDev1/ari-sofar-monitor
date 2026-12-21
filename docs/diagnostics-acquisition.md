@@ -118,6 +118,21 @@ first, caches it for the worker session, skips unsupported blocks and defers
 when the remaining time to the next essential start is below the conservative
 latency estimate. It never opens a second connection or overlaps requests.
 
+### Fair, bounded plan scheduling
+
+Normal adaptive diagnostic selection uses earliest-deadline-first (EDF) over
+the fixed reviewed plan tuple. Each plan's `next_due` is an absolute deadline
+computed from its last completed snapshot (`completion + reviewed interval *
+diagnostics_interval_scale`); while a plan is overdue its deadline stays
+unchanged. When several plans are due, the earliest deadline is served first
+(ties retain catalogue order). Because completion advances only that plan's
+deadline into the future, frequent 5/10 s plans at the head of the catalogue
+cannot starve 60/300/3600/21600 s plans at the tail. Each selected plan still
+completes only its fixed reviewed block list one block per cycle, and
+electrical-priority deferral still prevents diagnostics from delaying the
+one-second core cycle. Priority-refresh and control-hold paths retain their
+existing deadline-aware selection.
+
 ## Snapshot integrity and freshness
 
 A started or in-progress snapshot never replaces the last completed

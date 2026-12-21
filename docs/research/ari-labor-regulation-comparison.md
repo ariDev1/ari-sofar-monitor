@@ -1,5 +1,12 @@
 # ARI / Labor comparative inverter-regulation investigation
 
+> **Correction (2026-12-21):** prior firmware analysis established that
+> `V112351` leaves the `0x1060` response word unpopulated. Raw zero on Labor
+> does **not** establish that the PCC meter is disabled, unselected or absent.
+> Earlier statements in this historical record decoding Labor `0x1060=[0]` as
+> “not used” or as a confirmed configuration difference are superseded; the
+> raw word remains an unpopulated response observation only.
+
 Research date: 2026-12-14 (read-only investigation; baseline v0.8.3.1, schema v8,
 retention 6 h). No device was contacted, no register was written, no selector
 was changed, no acquisition worker was started or stopped, and no operational

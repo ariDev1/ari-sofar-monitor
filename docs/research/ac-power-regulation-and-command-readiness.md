@@ -68,14 +68,15 @@ overridden.
 | Peak Shaving grid charge control enable | `0x1134/1` | V1.41/V1.43 U16 0 disabled / 1 enabled; absent in 2021 | **unsupported both** | mask never allowed request; no actual readback | not acquired | not acquired |
 | Peak Shaving backup SOC limit | `0x1135/1` | V1.41/V1.43 U16 [20,100] %; absent in 2021 | **unsupported both** | mask never allowed request; no actual readback | not acquired | not acquired |
 | Self-use power-difference deadband | no documented register | firmware behavior ΔP < 100 W | n/a | manual V13.2 §7.3.1 only; no 2021/V1.22/V1.41/V1.43 register | not readable / not configurable | not readable / not configurable |
-| PCC sample source / CT ratio (context) | `0x1060/1`, `0x1062/1` | 0 not used, 1 power meter, 2 CT, 3 ARPC, 4 collector; CT ratio 40 both | masks declare `0x1060` unsupported; `0x1062` supported | `0x1060` research read 2026-12-14; `0x1062` read 2026-12-17 | `0x1060=[1]` meter, CT ratio 40 | `0x1060=[0]` not used, CT ratio 40 |
+| PCC sample source / CT ratio (context) | `0x1060/1`, `0x1062/1` | 0 not used, 1 power meter, 2 CT, 3 ARPC, 4 collector; CT ratio 40 both | masks declare `0x1060` unsupported; `0x1062` supported | `0x1060` research read 2026-12-14; `0x1062` read 2026-12-17; correction: `V112351` leaves `0x1060` response word unpopulated | `0x1060=[1]` meter, CT ratio 40 | `0x1060=[0]` unpopulated response word, CT ratio 40; raw zero does **not** establish meter disabled/unselected |
 
 ARI and Labor therefore share `0x1023=0`, `0x1024=0`, `0x1038=1`,
-`0x1035=0`, `0x1069–0x106B=0` and current mode `0x1110=0`; the confirmed
-configuration difference remains PCC sample source (`0x1060`: ARI meter,
-Labor not used), firmware/protocol and battery/BMS state. A future refresh of
-`0x1130–0x1135` would require explicit allowlist/mask-exception authorization
-(and `0x1134/0x1135` remain mask-unsupported on both).
+`0x1035=0`, `0x1069–0x106B=0` and current mode `0x1110=0`; firmware/protocol
+and battery/BMS state differ. ARI reads `0x1060=[1]` (meter mode); Labor's
+`0x1060` response word is unpopulated on `V112351`, so raw zero is not a
+confirmed configuration difference. A future refresh of `0x1130–0x1135` would
+require explicit allowlist/mask-exception authorization (and
+`0x1134/0x1135` remain mask-unsupported on both).
 
 ## 3. Interactive panel extension
 

@@ -40,7 +40,7 @@ viewer interface, virtual-bench extension or Labor control was performed.
 | DC input mode | `0x1010` | `PV_InputMode_Config`, 0 parallel / 1 independent | mask unsupported; not read | mask unsupported; not read |
 | DC input channel types | `0x1011–0x1014` | 0 unused, 1–127 PV, 128–255 battery, 256–271 fan | `[128, 0, 1, 2]` (battery, unused, PV, PV) | ch0 `128`, ch1 mask unsupported/not read, ch2 `1`, ch3 `2` |
 | Mode | `0x1110/1` | 0 self-use, 3 Passive, 4 Peak Shaving; V1.41/V1.43 add 5 off-grid, 6 generator, 7 feed-in priority | `0` self-use | `0` self-use |
-| PCC sample source | `0x1060/1` | 0 not used, 1 power meter, 2 CT, 3 ARPC, 4 collector | `[1]` meter (research read; mask unsupported) | `[0]` not used (research read; mask unsupported) |
+| PCC sample source | `0x1060/1` | 0 not used, 1 power meter, 2 CT, 3 ARPC, 4 collector | `[1]` meter (research read; mask unsupported) | `[0]` unpopulated response word on `V112351` (research read; mask unsupported); raw zero does not establish meter disabled/unselected |
 | CT ratio | `0x1062/1` | configured current ratio | `40` | `40` |
 | EPS control | `0x1029/1` | 0 off, 1 on/prohibit cold start, 2 on/allow cold start | `0` | `1` |
 | External generation power | `0x04AE/1` | U16 ×0.01 kW = 10 W/LSB, RO, `PV-Ext Power` external power generation | `0` in every retained cycle | `0` in every retained cycle |

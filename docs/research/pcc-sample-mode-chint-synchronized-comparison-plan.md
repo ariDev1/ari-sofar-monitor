@@ -7,6 +7,13 @@ physical CHINT tap was performed. Labor remains autonomous and read-only; the
 delta capacitors remain connected at both sites. Private serials, network
 addresses and raw captures are excluded from this document.
 
+**Correction (2026-12-21):** prior firmware analysis established that `V112351`
+leaves the `0x1060` response word unpopulated. Raw zero on Labor does **not**
+establish that the PCC meter is disabled or unselected. Statements in this
+document interpreting Labor `0x1060=[0]` as `0 not used` or a confirmed
+configuration difference are superseded; the raw word remains evidence of an
+unpopulated response only.
+
 This document extends the [ARI/Labor regulation comparison](ari-labor-regulation-comparison.md),
 [independent firmware semantics review](ari-labor-firmware-semantics-independent-review.md)
 and [CHINT physical integration procedure](../chint-physical-integration.md). It
@@ -17,9 +24,10 @@ and unresolved questions separate.
 
 ### 1.1 Confirmed observations
 
-* `0x1060` `PCCSampleMode` is a real stored configuration difference: ARI
-  raw `[1]` (electricity meter) and Labor raw `[0]` (not used), read on
-  2026-12-12 and 2026-12-14. `0x1062` CT ratio is raw `[40]` on both. Both
+* `0x1060` raw response differs: ARI `[1]` (electricity meter selected) and
+  Labor `[0]`, read on 2026-12-12 and 2026-12-14. `V112351` leaves the Labor
+  response word unpopulated; raw zero does **not** establish that the PCC meter
+  is disabled or unselected. `0x1062` CT ratio is raw `[40]` on both. Both
   answer despite `config_battery_mask = 0x0000000407FFFFFF` declaring
   `0x1060` unsupported; the mask contradiction is preserved.
 * ARI latest successful `0x1029` `EPS_Control` read is stale: raw `[0]` at
@@ -65,13 +73,12 @@ and unresolved questions separate.
 
 ### 1.2 Plausible but unproven
 
-* `0x1060=1` on ARI versus `0` on Labor plausibly changes the PCC acquisition
-  source or filtering used for telemetry and/or control, and is the strongest
-  confirmed site-configuration axis for phase/PCC regulation. It is not proven
-  to be the sole cause: no document shows that `0x1060=0` disables every
-  regulation loop, that the Modbus PCC telemetry word used for display equals
-  the control-loop feedback word, or what fallback source feeds Labor's nonzero
-  PCC currents/P.
+* `0x1060=1` on ARI selects meter mode. On Labor `V112351`, `0x1060` leaves
+  the response word unpopulated; raw zero does not establish that the PCC
+  acquisition source is disabled, unselected or different. The actual Labor
+  PCC source/filtering/control-loop feedback remains unresolved; no document
+  shows that raw zero disables any regulation loop or what fallback source
+  feeds Labor's nonzero PCC currents/P.
 * Firmware `V120005` versus `V112351` and safety profile `1008` versus `608`
   are independent background axes. V120005 contains `PCC Meter Control` and
   other feature strings absent from V112351, but no local firmware-specific
@@ -101,7 +108,7 @@ and unresolved questions separate.
 
 | Item | Inspected evidence | Assessment and limit |
 |---|---|---|
-| `0x1060` semantics | 2021 protocol PDF, V1.22 workbook row 560, V1.39 §5.3.3 | Documented as **PCC power acquisition device configuration** (configurable source selector), not an acquired measurement. Enumerations vary: 0 not used, 1 meter, 2 CT, 3 ARPC, 4 collector/logger. No firmware-specific (`01.08`/`01.36`) revision table exists locally. Raw 1/0 values decode consistently; the difference is real, not a proven decoding error. |
+| `0x1060` semantics | 2021 protocol PDF, V1.22 workbook row 560, V1.39 §5.3.3; follow-up firmware analysis | Documented as **PCC power acquisition device configuration** (configurable source selector), not an acquired measurement. Enumerations vary: 0 not used, 1 meter, 2 CT, 3 ARPC, 4 collector/logger. No firmware-specific (`01.08`/`01.36`) revision table exists locally. **Correction:** `V112351` leaves the Labor response word unpopulated, so raw zero is not a decoded `0` setting and does not establish meter disabled/unselected. ARI `[1]` is a valid meter-mode readback. |
 | Functions documented to need a meter/PCC source | HYD 5–20KTL-3PH manual V13.2 §5.10.3, §5.11, §7.4.3 item 11 | Unbalanced Support (`0x1038`) explicitly requires the supplied three-phase smart meter and correct phase correlation for independent per-phase response; feed-in limitation (`0x1023`) also needs meter/CT; self-use/grid balance needs grid information. The documents do **not** state that `0x1060` is the single switch consumed by every loop, nor that mode 0 disables all per-phase functions or telemetry. |
 | Local configuration interface | Manual V13.2/V8.1/V10.0/2026 menus | No local HYD 5–20KTL-3PH LCD menu for `0x1060` was found. Other model families have PCC meter/CT menus; they are not evidence for this model/firmware. The verified local method is the bounded read-only research probe with explicit mask exception. |
 | `0x1069` / `0x106A/B` | V1.22 rows 569–571; manual V13.2 §7.4.3 items 12–13; 2026-12-14 bounded read and 2026-12-11 LCD photographs | Documented as total PCC deviation calibration (±300 W), purchase-limit enable and purchase-limit value. Raw `[0,0,0]` was read on both under mask-unsupported exception; LCD showed `PCC Buy Power Control 0003.0kW` on ARI. The raw zero for `0x106B` conflicts with the LCD and is **not** treated as a confirmed 0 W setting. No writes. |
@@ -109,12 +116,14 @@ and unresolved questions separate.
 | Safety/grid profile | `0x2005=[1008]` ARI, `[608]` Labor; `0x2004=[3328]` both; package headers | ARI `1008` matches embedded V120005 Austria safety headers `13,00,1008` (TOR-A cos phi and TOR-A Q-U). V112351 Austria archive carries `13,00,1051`; Labor `608` exact package is absent. Safety profile is an actual independent profile/package difference that could affect grid-support/reactive behavior; no evidence proves it altered the observed active/phase loop. Keep it separate from `0x1060` and firmware version. |
 | `0x1029` EPS control | Documented enum 0 off, 1 on/no cold start, 2 on/cold start; latest stored ARI `[0]` 2026-12-14 vs LCD Enable 2026-12-19 | Stale snapshot candidate, not current mismatch; see section 5. |
 
-**Conclusion on `0x1060`:** the strongest evidence supports a real PCC
-acquisition-source configuration difference. It is not a direct measurement and
-does not by itself prove a control-loop behavior; all causal statements remain
-conditional on native meter/passive evidence and, if ever separately authorized,
-a controlled A/B comparison. Per the current constraints, do not write `0x1060`
-or any safety/battery/firmware setting.
+**Conclusion on `0x1060` (corrected 2026-12-21):** ARI `[1]` is consistent
+with meter mode selected. `V112351` leaves the Labor response word
+unpopulated; raw zero does **not** establish that the PCC meter is disabled,
+unselected or absent. It is not a direct measurement and does not by itself
+prove a control-loop behavior; all causal statements remain conditional on
+native meter/passive evidence and, if ever separately authorized, a controlled
+A/B comparison. Per the current constraints, do not write `0x1060` or any
+safety/battery/firmware setting.
 
 ## 3. Native CHINT registers versus SOFAR PCC registers
 

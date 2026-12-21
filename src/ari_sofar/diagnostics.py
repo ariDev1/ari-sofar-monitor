@@ -1129,8 +1129,22 @@ class DiagnosticsJob:
             return None
         if self.control_hold_plans:
             return self._deadline_candidates(now, self.control_hold_plans)
-        due = [plan for plan in self.plans if now >= self.next_due[plan.name]]
-        return due[0] if due else None
+        # Earliest-deadline-first (EDF) over the bounded reviewed plan set.
+        # next_due is an absolute deadline computed from the last completed
+        # snapshot, not a tuple-order position.  Choosing the earliest overdue
+        # deadline prevents frequent 5/10 s plans at the head of the catalogue
+        # from starving 60/300/3600/21600 s plans at the tail.  A plan keeps
+        # its old deadline while overdue, and each completion moves only that
+        # plan's deadline into the future, so every due plan is served within
+        # a bounded number of plan/block slots (each plan has a fixed reviewed
+        # block list).  Ties retain tuple order for deterministic behaviour.
+        due = [(self.next_due[plan.name], index, plan)
+               for index, plan in enumerate(self.plans)
+               if now >= self.next_due[plan.name]]
+        if not due:
+            return None
+        due.sort(key=lambda item: (item[0], item[1]))
+        return due[0][2]
 
     def is_due(self):
         now = self.clock()

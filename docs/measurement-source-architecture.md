@@ -34,23 +34,24 @@ The V1.22 workbook documents `0x1060` `PCCSampleMode` (0 not used, 1 power
 meter, 2 CT, 3 ARPC, 4 collector) and `0x1062` `CT_rate`. Both were read on
 2026-12-12 with operator authorization:
 
-| Device | `0x1060` | Inverter sample-mode interpretation | `0x1062` CT ratio |
+| Device | `0x1060` raw response | Inverter sample-mode interpretation | `0x1062` CT ratio |
 |---|---|---|---|
 | ARI | `1` | power meter selected | 40 |
-| Labor | `0` | not used | 40 |
+| Labor | `0` | response word unpopulated on `V112351`; raw zero does **not** establish meter disabled/unselected | 40 |
 
 `0x1060` answered although the acquired battery-configuration mask declares its
 bit clear: a third confirmed mask/behaviour contradiction. `0x1062` is
-mask-supported. Both are **inverter configuration values**, not meter identity,
-physical presence, wiring or communication status.
+mask-supported. Both are **inverter response/configuration words**, not meter
+identity, physical presence, wiring or communication status.
 
 The operator has separately confirmed that **both installations use identical
 CHINT DTSU666 three-phase smart meters supplied by SOFAR**. That is installation
 reference information, not locally acquired metadata. It means:
 
-* Labor's `0x1060 = 0` must **not** be read as "no physical meter". It says the
-  inverter is not currently configured to use the meter as its PCC sample
-  source. A zero does not prove physical absence.
+* Prior firmware analysis established that `V112351` leaves the Labor `0x1060`
+  response word unpopulated. Raw zero must **not** be interpreted as "not used",
+  "meter disabled", "meter unselected", or "no physical meter". Labor's actual
+  PCC source configuration/fallback remains unresolved.
 * ARI's `0x1060 = 1` does not prove that the meter is communicating or that the
   PCC values are meter-derived; it only says the power-meter mode is selected.
 * Meter communication status, firmware, model and address are not exposed in the
@@ -92,10 +93,11 @@ ownership and operator authorization; no second active master is added. See
 
 ## Consequences
 
-* ARI's PCC registers are configured to be fed by a power meter; Labor's
-  inverter is configured with mode 0, although the CHINT meter is physically
-  installed. Labor's PCC registers are therefore **not established** as
-  meter-derived measurements; their provenance is unresolved, not "no meter".
+* ARI's PCC registers are configured to be fed by a power meter. Labor's
+  `0x1060` response word is unpopulated on `V112351`; raw zero does not
+  establish that the CHINT meter is disabled or unselected. Labor's PCC
+  registers are **not established** as meter-derived measurements; their
+  provenance and source configuration remain unresolved, not "no meter".
   See the [PCC sample-mode, native CHINT and synchronized comparison plan](research/pcc-sample-mode-chint-synchronized-comparison-plan.md)
   for the 2026-12-19 correlation review, register mapping and capture design.
 * The documented grid/CT voltage and CT-current words are zero on both devices.
