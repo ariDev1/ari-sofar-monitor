@@ -8,6 +8,7 @@ while the execution prerequisites remain unresolved.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 import time
 from collections.abc import Mapping
 
@@ -22,6 +23,9 @@ from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
 from ari_sofar.control.readiness import evaluate_control_readiness
 from ari_sofar.control.interactive import control_events as _control_events
 from ari_sofar.control.interactive import activity_log as _activity_log
+from ari_sofar.control.profiles import (
+    ControlProfileRepository, build_control_profile,
+    build_reproduction_plan, compare_profiles)
 from ari_sofar.control import system_log as _system_log
 from ari_sofar.control.progress import Operation
 
@@ -143,6 +147,160 @@ async def control_state(request):
     device = _device(request)
     return web.json_response(await asyncio.to_thread(
         _manager(request).state, device.id))
+
+
+def _profile_repository(runtime) -> ControlProfileRepository:
+    path = Path(runtime.queries.path).with_name("ari-sofar-control-profiles")
+    return ControlProfileRepository(path)
+
+
+def _profile_device(runtime, device_id):
+    device = next((item for item in runtime.settings.devices
+                   if item.id == device_id), None)
+    if device is None:
+        raise web.HTTPNotFound(text="Unknown device")
+    return device
+
+
+async def control_profiles_list(request):
+    runtime = _runtime(request)
+    profiles = await asyncio.to_thread(
+        _profile_repository(runtime).list)
+    return web.json_response({
+        "contract": "control_configuration_profile_list_v1",
+        "research_only": True,
+        "physical_transmission": False,
+        "profiles": profiles,
+    })
+
+
+async def control_profile_save(request):
+    runtime = _runtime(request)
+    body = await _json_object(request)
+    name = body.get("name")
+    device_id = body.get("device_id") or request.query.get("device_id")
+    if not isinstance(device_id, str) or not device_id:
+        raise web.HTTPBadRequest(text="device_id is required")
+    _profile_device(runtime, device_id)
+    state = await asyncio.to_thread(
+        _manager(request).state, device_id)
+    try:
+        profile = await asyncio.to_thread(
+            build_control_profile, state, name=name,
+            label=body.get("label"), notes=body.get("notes"),
+            tags=body.get("tags") or (),
+            use_active_session_verified=bool(
+                body.get("use_active_session_verified", False)))
+        saved = await asyncio.to_thread(
+            _profile_repository(runtime).save, profile,
+            overwrite=bool(body.get("overwrite", False)))
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    return web.json_response({
+        "contract": "control_configuration_profile_save_v1",
+        "device_id": device_id,
+        "profile": profile,
+        "saved": saved,
+        "physical_transmission": False,
+        "physical_write_capability": False,
+    })
+
+
+async def control_profile_get(request):
+    runtime = _runtime(request)
+    name = request.match_info.get("profile_name")
+    try:
+        profile = await asyncio.to_thread(
+            _profile_repository(runtime).load, name)
+    except FileNotFoundError as exc:
+        raise web.HTTPNotFound(text=str(exc)) from exc
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    return web.json_response({
+        "contract": "control_configuration_profile_get_v1",
+        "profile": profile,
+        "physical_transmission": False,
+    })
+
+
+async def control_profile_compare(request):
+    runtime = _runtime(request)
+    body = await _json_object(request)
+    left_name = body.get("left")
+    right_name = body.get("right")
+    device_id = body.get("device_id")
+    repo = _profile_repository(runtime)
+    try:
+        left = await asyncio.to_thread(repo.load, left_name)
+        if right_name:
+            right = await asyncio.to_thread(repo.load, right_name)
+        elif isinstance(device_id, str) and device_id:
+            _profile_device(runtime, device_id)
+            state = await asyncio.to_thread(
+                _manager(request).state, device_id)
+            right = await asyncio.to_thread(
+                build_control_profile, state, name="current",
+                label="Current persisted/verified state")
+        else:
+            raise web.HTTPBadRequest(
+                text="right profile name or device_id is required")
+        comparison = await asyncio.to_thread(
+            compare_profiles, left, right)
+    except FileNotFoundError as exc:
+        raise web.HTTPNotFound(text=str(exc)) from exc
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    return web.json_response({
+        "contract": "control_configuration_profile_compare_v1",
+        "comparison": comparison,
+        "physical_transmission": False,
+        "physical_write_capability": False,
+    })
+
+
+async def control_profile_reproduce(request):
+    runtime = _runtime(request)
+    body = await _json_object(request)
+    device_id = body.get("device_id") or request.query.get("device_id")
+    if not isinstance(device_id, str) or not device_id:
+        raise web.HTTPBadRequest(text="device_id is required")
+    _profile_device(runtime, device_id)
+    name = request.match_info.get("profile_name")
+    try:
+        target = await asyncio.to_thread(
+            _profile_repository(runtime).load, name)
+        state = await asyncio.to_thread(
+            _manager(request).state, device_id)
+        current = await asyncio.to_thread(
+            build_control_profile, state, name="current",
+            label="Current persisted/verified state")
+        plan = await asyncio.to_thread(
+            build_reproduction_plan, target, current)
+    except FileNotFoundError as exc:
+        raise web.HTTPNotFound(text=str(exc)) from exc
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    return web.json_response({
+        "contract": "control_configuration_profile_reproduce_v1",
+        "device_id": device_id,
+        "target_profile": target.get("name"),
+        "plan": plan,
+        "physical_transmission": False,
+        "physical_write_capability": False,
+    })
+
+
+async def control_inventory(request):
+    """Read-only audit inventory of reviewed control functions and blockers."""
+    device = _device(request)
+    state = await asyncio.to_thread(_manager(request).state, device.id)
+    return web.json_response({
+        "contract": "control_function_inventory_response_v1",
+        "device_id": device.id,
+        "inventory": state.get("control_function_inventory"),
+        "firmware_semantics": state.get("firmware_semantics"),
+        "physical_transmission": False,
+    })
 
 
 async def _control_response(request, method, *, body=True, authorization=None,
@@ -553,6 +711,19 @@ def register_control_routes(app):
                        control_readiness)
     app.router.add_get("/api/v1/ems/devices/{device_id}/control",
                        control_state)
+    app.router.add_get("/api/v1/control/inventory/{device_id}",
+                       control_inventory)
+    app.router.add_get("/api/v1/ems/devices/{device_id}/control-inventory",
+                       control_inventory)
+    app.router.add_get("/api/v1/control/profiles", control_profiles_list)
+    app.router.add_post("/api/v1/control/profiles", control_profile_save)
+    app.router.add_post("/api/v1/control/profiles/compare",
+                        control_profile_compare)
+    app.router.add_get("/api/v1/control/profiles/{profile_name}",
+                       control_profile_get)
+    app.router.add_post(
+        "/api/v1/control/profiles/{profile_name}/reproduce",
+        control_profile_reproduce)
     app.router.add_post("/api/v1/ems/devices/{device_id}/control/session",
                         control_session_start)
     app.router.add_post("/api/v1/ems/devices/{device_id}/control/propose",

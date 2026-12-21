@@ -1,0 +1,204 @@
+# Control capability completion, firmware semantics, live Emonio and profiles
+
+Status: 2026-12-21, software/offline development on the branch based on deployed
+revision `f205c2dd015f22550459bfde964f108f1e48c5cf`. No physical inverter
+experiment, register write, firmware migration, electrical/capacitor change,
+inverter setting change, gateway change or production service restart was
+performed by this increment. Labor remains strictly read-only and autonomous in
+Self-use mode. All new write-adjacent paths are disabled by default and every
+physical execution still requires the existing explicit authorization, fresh
+preflight, deployed gateway rule, immediate readback verification and exact
+ordered restoration path.
+
+## 1. Exhaustive control function audit
+
+`src/ari_sofar/control/inventory.py` defines `control_function_inventory_v1`
+and exposes it through:
+
+* `GET /api/v1/control/inventory/{device_id}`
+* `GET /api/v1/ems/devices/{device_id}/control-inventory`
+* the `control_function_inventory` field of the existing control state payload.
+
+Every reviewed function is listed with registers, command/function identity,
+manufacturer evidence, software implementation status, commissioned devices and
+modes, static physical-execution status and exact blockers. The audit covers:
+
+| Function | Software | Commissioned evidence | Current physical status |
+|---|---|---|---|
+| Self-use / Passive `0x1110/1 {0,3}` | Implemented | ARI `0↔3` verified/restored | Available only through existing authorized control workflow |
+| Passive Gdes/Blo/Bup `0x1187/6` | Implemented | ARI six-word apply/readback/ordered restore | Available only in verified Passive with authorization |
+| Reactive Q / PF / output limit / input limit in `0x1105/5` | Implemented | ARI Self-use Q/PF/output/input verified/restored | Available only in verified Self-use with authorization |
+| Feed-in limitation `0x1023/2` | Implemented | ARI Self-use mode 1 / 100 W verified/restored | Available with explicit `feed_in_limit` opt-in; modes 2/3 blocked |
+| Remote on/off `0x1104/1 {0,1}` | Implemented | ARI Self-use `1→0→1` verified/restored | Available with explicit `remote_on_off` opt-in; never isolation |
+| Extended Passive `0x1187/10` | Codec/gateway/review/restore implemented | None | **Blocked** — sign/scope/grouping unresolved, rule not offered |
+| Unbalanced Support `0x1038/1` | Implemented | One ARI write rejected exception `0x04`, unchanged | **Blocked** — cause unresolved, no blind retry |
+| Passive watchdog `0x1184/2` | Read-only/preflight only | None | **Blocked** — action-1 conflict/cadence unverified |
+| Ramp/response `0x110A/0x110B` | Read-only/out of scope | None | **Blocked** — unit/grouping conflict, no fresh rows |
+| PCC Power Bias `0x1069/1` | Read-only interpretation | None | **Blocked read-only calibration** — mask unsupported, must not falsify PCC |
+| PCC Purchase Control `0x106A/0x106B` | Read-only interpretation | None | **Blocked** — mask unsupported and `0x106B` LCD/raw conflict |
+| PCC Meter Control/source `0x1060`, CT `0x1062` | Read-only interpretation | Read-verified | **Blocked** — no proven selector/watch procedure |
+| Peak Shaving `0x1110=4`, `0x1130–0x1135` | Read-only inventory | None | **Blocked** — parameters/conflicts/mask |
+| Time-of-use / Timed `0x1110=1/2`, `0x1111`, `0x1113–0x112F` | Read-only diagnostics/display | None | **Blocked** — rule/selector semantics unverified |
+| SVG `0x110C/1` | None | None | **Blocked** — mask unsupported |
+| Per-phase active/reactive setpoint | None | None | **Unavailable** — no verified manufacturer API |
+| Self-use ΔP deadband | Informational | None | Not configurable/no register |
+
+The existing control APIs and UI remain unchanged in their authorization,
+preflight, readback, audit and restoration behavior.
+
+## 2. V120005 / V112351 firmware findings integration
+
+`src/ari_sofar/control/firmware_semantics.py` encodes the static read-only
+findings from `docs/research/ari-labor-internal-power-regulation-dc-bus.md`
+(§9.9–§9.13) as interpretation and validity metadata. It never changes stored
+values, signs or write authority.
+
+* **Register interpretation:**
+  * `0x1060`: V120005 is a persisted boolean `PCC Meter Control` field
+    (readback only 0/1; default repair 1; no ARM consumer found in meter
+    communication or active-power feedback). V112351 never populates the word;
+    raw zero is a cleared response **placeholder**, not “meter disabled” or a
+    configured mode 0. A DM/DS consumer remains unproven.
+  * `0x06C5` balance current is copied from a DS telemetry word; raw zero in
+    observations does not prove physical zero balancing current.
+  * `0x06CF` LLC voltage and `0x06D0` buck/boost current are unpopulated zero
+    fields in both builds (not measured 0 V/0 A).
+  * `0x1069` PCC bias, `0x106A` purchase enable and `0x106B` purchase limit are
+    populated by both ARM builders and consumed internally, but the capability
+    mask declares them unsupported; `0x106B` raw zero conflicts with the ARI
+    LCD 3.0 kW value.
+  * `0x1023` feed-in modes 2/3 conflict across protocol revisions; only common
+    modes 0/1 are offered. `0x1024` scaling is identical only over the reviewed
+    non-negative 100 W range.
+  * `0x118D`/`0x118F` allowed feed-in/import labels conflict with 2021
+    `Gdzup`/`Gdzlo` upper/lower-bound usage.
+* **Measurement validity:** V112351 applies `absf32` to the window-averaged
+  internal second active-power acquisition `P2_i` before scaling, whereas
+  V120005 preserves its sign. This is **not** the P1 inverter telemetry
+  (`inverter_active_power_total`/phase P), which remains signed on both builds.
+  `P2_i` is not exposed as a Modbus measurement and must not be reconstructed
+  from PCC phase words. V120005 CAN-A repair terms enter its corrected-power
+  equations; V112351 differs, but no verified direct static path to battery
+  DC/DC charging or DC-bus command was found. PCC telemetry derives from DS
+  `page0x45A` via `0x0488/0x0493/0x049E/0x04A9`; its upstream origin is not
+  proven CHINT on either build. Firmware findings are attached as
+  `frame.metadata["firmware_semantics"]`, capabilities metadata and measurement
+  provenance in the EMS production adapter.
+* **Control applicability:** `control_capabilities` and control state now carry
+  `firmware_semantics`, `firmware_control_applicability` and per-command/
+  per-function `firmware_notes`, while existing commissioning/mode/authorization
+  gates remain authoritative. Static findings establish code differences, not
+  runtime causality or new physical write permission.
+
+## 3. Resolution of the five outstanding questions
+
+`control_function_inventory()` returns a `question_resolutions` block:
+
+| Question | Resolution in software |
+|---|---|
+| PCC Power Bias `0x1069` | Firmware-aware read-only calibration interpretation; physical execution remains blocked and must never falsify PCC measurements/limits. |
+| PCC Purchase Control `0x106A/0x106B` | Read-only evidence/interpretation only; blocked by mask unsupported and unresolved `0x106B` readback conflict/effective limit. |
+| Feed-in regulation `0x1023/2` | Modes 0/1 atomic implementation remains explicit opt-in and commissioned on ARI Self-use; mode 2/3 readback interpretations are exposed with conflict status and remain physically blocked. |
+| Extended Passive `0x1187/10` | Ten-word codec/gateway rule validation/restoration implementation retained behind a separate scope; withheld/blocked by unresolved sign/scope and grouping-order questions and undeployed/not-offered gateway rule. |
+| Unbalanced Support `0x1038` | Implementation retained with explicit `0x04` rejection/refusal cause recorded; remains blocked with no automatic retry until new evidence and separate authorization. |
+
+## 4. Live Emonio measurement integration (disabled by default)
+
+`src/ari_sofar/ems/emonio.py` adds a read-only file feed over the newest
+`measurements.csv` produced by the **existing Emonio Viewer recording**. It does
+not open a socket, start a Modbus/TCP master, create a competing acquisition
+process or write to the Viewer recording; Emonio Viewer remains the sole owner
+of the meter connection.
+
+Configuration `[ems.emonio]` is disabled by default (`enabled = false`). When
+explicitly enabled with `recordings_dir` or `file_path`, each EMS frame receives
+independent normalized channels (`emonio_l1/l2/l3/total_*`, frequency, energy)
+with preserved record timestamp, quality, phase mapping, sign convention and
+synchronization uncertainty. Emonio values remain separate from SOFAR values
+and are never merged into SOFAR PCC measurements. Missing, stale, invalid or
+empty recordings remain explicit missing/stale/invalid evidence. In the current
+operator topology Emonio is upstream of both the transformer-fed DC branch and
+CHINT, so its boundary metadata is preserved and not assumed equal to SOFAR PCC.
+
+## 5. Supervised regulation proposals (disabled by default)
+
+`src/ari_sofar/ems/regulation.py` adds `ems_supervised_regulation_v1` and
+`[ems.regulation]` (`enabled = false` by default; modes `proposal_only` or
+`simulation_only` only). It evaluates bounded advisory aggregate Passive
+Gdes/Blo/Bup proposals with:
+
+* disabled-by-default config; explicit failure when no independent Emonio source
+  is available/stale/invalid when required;
+* Passive-mode prerequisite (`required_operating_mode = 3`) and frame validation
+  blockers;
+* optional independent Emonio discrepancy bound (never silently merged);
+* deadband and per-update max-step/rate limiting using configured research
+  limits, Blo/Bup within limits, aggregate-only (never per-phase);
+* mandatory existing control authorization path marker and
+  `physical_transmission=false` / `physical_write_capability=false`.
+
+When ready, the result includes an advisory `control_proposal_body` suitable
+for the existing authorized interactive control propose/review/apply/readback/
+restore workflow, but EMS itself never sends a command. Unsupported or blocked
+conditions return explicit blocker codes and no proposal. The research frame
+stores the evaluation under `metadata["supervised_regulation"]`.
+
+## 6. Reproducible configuration profiles
+
+`src/ari_sofar/control/profiles.py` implements
+`control_configuration_profile_v1`:
+
+* `POST /api/v1/control/profiles` captures observed/verified settings from the
+  existing control state (optionally active-session `current_verified` values)
+  with raw words, timestamps, semantic status, device/firmware identity and
+  firmware-semantics profile; stores owner-only JSON with `integrity_sha256`.
+* `GET /api/v1/control/profiles` and `GET /api/v1/control/profiles/{name}` list
+  and load profiles.
+* `POST /api/v1/control/profiles/compare` compares two profiles or a profile
+  against current device state, field-by-field with identity/firmware warnings.
+* `POST /api/v1/control/profiles/{name}/reproduce` returns an advisory ordered
+  plan mapping differences to existing exact scopes/encoded words (mode,
+  six-word schedule, feed-in, remote-power block, remote on/off). Unresolved,
+  uncommissioned or read-only changes remain explicitly blocked.
+
+No profile operation transmits a write or creates an authorization file.
+Reproduction steps still pass through the existing authorization/preflight/
+gateway/readback/restoration gates.
+
+## 7. Offline validation
+
+Added focused tests:
+
+* `tests/test_firmware_semantics.py`: V120/V112 register interpretation,
+  placeholder/unpopulated distinctions, feed-in conflict semantics, measurement
+  validity attachment without changing values, capability/inventory firmware
+  notes and blocked unresolved functions.
+* `tests/test_control_profiles.py`: profile build/save/load/integrity/list,
+  compare, reproduction plan encoding and blockers, API routes, and virtual
+  Modbus serial bench apply/readback/exact restore using plan words.
+* `tests/test_ems_live_emonio_regulation.py`: disabled-by-default config,
+  live file feed available/stale/invalid/missing behavior and read-only source,
+  regulation blockers/deadband/step/rate/deadband behavior, ShadowRunner
+  integration and persisted frame metadata.
+
+Existing control/EMS/command/browser contracts were preserved; the full
+regression suite is run before publication/deployment as requested.
+
+## 8. Remaining limitations and deliberate blocks
+
+* Physical execution of every new profile/reproduction or regulation proposal
+  still requires the existing explicit short-lived authorization, deployed
+  gateway rule, fresh electrical/fault/BMS/mask preflight, immediate readback
+  and exact restoration; no new physical write path was added.
+* `0x118D/0x118F` extended Passive sign/scope and ten-word FC16 grouping/order
+  remain unverified; the extended scope stays blocked/withheld.
+* `0x1038` Unbalanced Support exception `0x04` cause is unresolved; no retry is
+  authorized. `0x1069/0x106A/0x106B` remain read-only/blocked;
+  `0x110A/0x110B`, watchdog, TOU/timed/Peak Shaving and SVG remain blocked.
+* Emonio integration intentionally depends on the existing Viewer recording
+  file being written; it performs no direct Emonio Modbus polling. The Emonio
+  measurement boundary (upstream of transformer branch and CHINT) is preserved,
+  not equated to SOFAR PCC.
+* V112/V120 static firmware findings are code/interpretation evidence; causal
+  effects on observed energy-balance residuals and control loops remain
+  unproven and require future authorized measurement/external experiments.

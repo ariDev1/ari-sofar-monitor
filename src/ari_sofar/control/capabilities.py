@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from ari_sofar.control.registers import parse_mask_evidence, mask_self_bits_set
+from ari_sofar.control.firmware_semantics import (
+    firmware_semantics_summary, control_applicability_notes)
 from ari_sofar.control.operating_modes import (
     APPLICABLE, COMMAND_MODE_APPLICABILITY, EVIDENCE_NOTES,
     FUNCTION_MODE_APPLICABILITY, OPERATING_MODES, STATUS_LABELS,
@@ -568,6 +570,9 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
         (tuple(explicit) if explicit is not None else ()))
     disabled_reason = str(getattr(device, "control_disabled_reason", "") or "").strip()
     device_evidence = _device_commissioning_evidence(device, profile)
+    firmware_semantics = firmware_semantics_summary(device)
+    firmware_control_notes = (
+        firmware_semantics.get("control_applicability", {}).get("notes") or {})
 
     commands = []
     for definition in COMMAND_DEFINITIONS:
@@ -715,6 +720,10 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "not_physically_commissioned_functions": [
                 function_id for function_id in command_functions
                 if function_id not in verified_functions_for_command],
+            "firmware_notes": {
+                key: firmware_control_notes[key]
+                for key in dict.fromkeys([definition.id, *command_functions])
+                if key in firmware_control_notes},
         })
 
     for command in commands:
@@ -792,6 +801,10 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
                 for mode in record.operating_modes}),
             "commissioning_mechanisms": sorted({
                 record.mechanism for record in function_evidence}),
+            "firmware_notes": {
+                key: firmware_control_notes[key]
+                for key in dict.fromkeys([item["id"], item["command_id"]])
+                if key in firmware_control_notes},
         })
     mode_functions = [
         {
@@ -920,6 +933,10 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
                                    for item in device_evidence],
         "commissioning_evidence_current_mode": _evidence_summary(
             device_evidence, current_mode),
+        "firmware_semantics": firmware_semantics,
+        "firmware_control_applicability": control_applicability_notes(
+            getattr(device, "firmware", None),
+            getattr(device, "protocol_version", None)),
     }
 
 

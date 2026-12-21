@@ -565,3 +565,27 @@ Backend compact payloads/incremental queries/index plans are covered by
 preparation and simulation are covered by `tests/test_control_phase4.py` (no
 physical transmissions); core/runtime regressions remain in
 `tests/test_ems_core.py`, `tests/test_ems_runtime.py`.
+
+## 17. Live Emonio feed, supervised proposals and configuration profiles (2026-12-21)
+
+The EMS now includes two additional disabled-by-default modules; see
+[control capabilities completion](control-capabilities-completion.md) for the
+full contract and audit:
+
+* `[ems.emonio]` (`emonio.py`) tails the newest `measurements.csv` from an
+  existing Emonio Viewer recording as a read-only independent-source feed. It
+  creates no socket/Modbus master or competing acquisition process and never
+  merges Emonio values into SOFAR PCC measurements.
+* `[ems.regulation]` (`regulation.py`) produces bounded advisory aggregate
+  Passive Gdes/Blo/Bup proposals with Emonio freshness/discrepancy and mode
+  blockers, deadband/rate limiting, and no physical write capability. Physical
+  execution remains exclusively through the existing explicit authorization,
+  preflight, gateway, readback and restoration control workflow.
+* Control-configuration profiles (`control/profiles.py`, API routes
+  `/api/v1/control/profiles`) capture observed/verified settings with integrity,
+  compare profiles and emit advisory reproduction plans while unresolved or
+  uncommissioned changes remain blocked.
+
+Firmware-aware V120005/V112351 register and measurement interpretation is
+attached to capabilities, control state and EMS measurement frames without
+changing stored values, signs or write authority.

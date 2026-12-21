@@ -546,3 +546,13 @@ in the owner-only `remote-on-off-write-deploy-20261218T182224Z` directory. See
 [commissioning readiness and deployment plan](research/remote-on-off-0x1104-commissioning-plan.md)
 and `docs/research/control-coverage-and-latency.md` for full evidence and
 remaining other-mode/device restrictions.
+
+## 9. Software capability completion update (2026-12-21, offline only)
+
+See [control capability completion](control-capabilities-completion.md). The
+exhaustive audit inventory, firmware-semantic interpretation, five outstanding
+question resolutions, live read-only Emonio Viewer file feed, disabled-by-default
+supervised regulation proposals and reproducible configuration profiles are
+implemented and offline/bench tested. No new physical execution authority was
+granted, no production service/gateway/config was changed, and all previously
+blocked functions remain blocked with explicit reasons.

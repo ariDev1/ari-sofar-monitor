@@ -127,6 +127,21 @@ def _status_payload(runtime) -> dict:
         "startup_recording_mode": (
             getattr(config, "recording_mode", "automatic")
             if config is not None else None),
+        "emonio": (runner_status.get("emonio") if runner_status else {
+            "enabled": bool(getattr(getattr(config, "emonio", None),
+                                    "enabled", False)),
+            "source": "emonio_viewer_live_recording",
+            "read_only_file_feed": True,
+            "competing_transport_created": False,
+        }),
+        "regulation": (runner_status.get("regulation") if runner_status else {
+            "contract": "ems_supervised_regulation_v1",
+            "physical_control": False,
+            "physical_write_capability": False,
+            "requires_existing_control_authorization": True,
+            "config": (config.regulation.to_dict()
+                       if getattr(config, "regulation", None) else None),
+        }),
         "note": ("Read-only/hypothetical EMS research. Shadow mode has no "
                  "physical control or Modbus write capability."),
     }

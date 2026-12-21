@@ -1743,3 +1743,14 @@ normal conditions with natural wrapping on smaller screens. Focused synthetic
 screenshots are retained outside Git under
 `/tmp/opencode/control-header-v0925/`; no physical command, safety check,
 permission, restoration protection, gateway configuration or limit is changed.
+
+## 34. Capability completion, firmware semantics, live Emonio and profiles (2026-12-21, offline)
+
+The existing control workflow is unchanged. The new exhaustive control-function
+inventory, V120005/V112351 firmware-semantic interpretation, live read-only
+Emonio Viewer recording feed, disabled-by-default supervised regulation
+proposals and reproducible configuration profiles are documented in
+[control capability completion](control-capabilities-completion.md). New API
+routes are read-only/additive (`/api/v1/control/inventory/{device_id}`,
+`/api/v1/control/profiles`); no new physical write endpoint, authorization
+broadening, gateway rule or production service restart was performed.

@@ -12,7 +12,9 @@ from typing import Any, Mapping
 
 from .adapter import MeasurementSourceAdapter, ProductionMeasurementAdapter
 from .config import EmsConfig, validate_ems_database_separation, validate_ems_devices
+from .emonio import EmonioViewerLiveSource, EMONIO_LIVE_SOURCE
 from .models import iso_now
+from .regulation import SupervisedRegulationEngine
 from .reporting import frame_metrics
 from .simulator import SimulatedPassiveController
 from .store import (EmsResearchStore, store_maintenance_lock,
@@ -45,6 +47,22 @@ class ShadowRunner:
                 raise ValueError("EMS research database path is required")
             self.store = EmsResearchStore(self.store_path)
         self.engine = StrategyEngine()
+        self.emonio_source = None
+        self.last_emonio_status: dict[str, Any] | None = None
+        emonio_config = getattr(config, "emonio", None)
+        if emonio_config is not None and emonio_config.enabled:
+            self.emonio_source = EmonioViewerLiveSource(
+                recordings_dir=emonio_config.recordings_dir,
+                file_path=emonio_config.file_path,
+                max_age_s=emonio_config.max_age_s,
+                measurement_location=emonio_config.measurement_location,
+                phase_mapping=dict(emonio_config.phase_mapping),
+                sign_conventions=dict(emonio_config.sign_conventions),
+                synchronization_uncertainty_s=(
+                    emonio_config.synchronization_uncertainty_s))
+        from .regulation import SupervisedRegulationConfig
+        self.regulation_engine = SupervisedRegulationEngine(
+            getattr(config, "regulation", None) or SupervisedRegulationConfig())
         self.simulators = {
             device_id: SimulatedPassiveController(passive_mode_supported=True)
             for device_id in self.active_device_ids}
@@ -96,6 +114,12 @@ class ShadowRunner:
                 "additional_acquisition": False,
                 "recording_mode": getattr(
                     self.config, "recording_mode", "automatic"),
+                "emonio_live_source": {
+                    "enabled": self.emonio_source is not None,
+                    "source": EMONIO_LIVE_SOURCE if self.emonio_source else None,
+                    "independent_measurement_source": True,
+                },
+                "supervised_regulation": self.regulation_engine.config.to_dict(),
             }
             if session_metadata:
                 for key, value in dict(session_metadata).items():
@@ -133,9 +157,30 @@ class ShadowRunner:
         device = self.device_by_id[device_id]
         started = time.perf_counter()
         started_clock = clock()
+        reference_now = now or iso_now()
+        frame_extras = dict(extras or {})
+        emonio_metadata = None
+        if self.emonio_source is not None:
+            live_emonio = self.emonio_source.read(now=reference_now)
+            for key, value in (live_emonio.get("channels") or {}).items():
+                frame_extras.setdefault(key, dict(value))
+            emonio_metadata = dict(live_emonio.get("metadata") or {})
+            self.last_emonio_status = emonio_metadata
         frame = self.adapter.frame_for_device(
-            device, now=now, extras=extras,
+            device, now=reference_now,
+            extras=frame_extras if frame_extras else None,
             validation_options=self.config.validation.validation_options())
+        if emonio_metadata is not None:
+            frame.metadata["independent_emonio"] = emonio_metadata
+            frame.capabilities["independent_emonio"] = {
+                "available": emonio_metadata.get("status") == "available",
+                "fresh": bool(emonio_metadata.get("fresh")),
+                "status": emonio_metadata.get("status"),
+                "source": EMONIO_LIVE_SOURCE,
+                "not_sofare_measurement": True,
+                "record_timestamp": emonio_metadata.get("record_timestamp"),
+                "age_s": emonio_metadata.get("age_s"),
+            }
         check_time = clock()
         with self._lock:
             if self._closed or self._stop_event.is_set():
@@ -164,6 +209,12 @@ class ShadowRunner:
                 timestamp=frame.reference_time, measure_timing=True)
             self.previous_states[device_id] = {
                 **self.previous_states.get(device_id, {}), **next_states}
+            regulation_result = None
+            if self.regulation_engine.config.enabled:
+                regulation_result = self.regulation_engine.evaluate(
+                    frame, limits=self.config.limits.to_dict(),
+                    now_monotonic=clock(), timestamp=frame.reference_time)
+                frame.metadata["supervised_regulation"] = regulation_result
             computational_ms = (time.perf_counter() - started) * 1000.0
             frame_id = self.store.add_frame(
                 self.session_id, frame, computational_ms=round(computational_ms, 4))
@@ -211,6 +262,7 @@ class ShadowRunner:
                 "metrics": frame_metrics(frame),
                 "decisions": stored_decisions,
                 "decision_ids": decision_ids,
+                "supervised_regulation": regulation_result,
             }
 
     def prune(self, *, now=None) -> dict[str, int]:
@@ -280,4 +332,15 @@ class ShadowRunner:
                           self.summary["frames"], 4)
                     if self.summary["frames"] else None),
                 "limits": self.config.limits_for_output(),
+                "emonio": {
+                    "enabled": self.emonio_source is not None,
+                    "source": (EMONIO_LIVE_SOURCE if self.emonio_source
+                               else None),
+                    "independent_measurement_source": True,
+                    "read_only_file_feed": True,
+                    "competing_transport_created": False,
+                    "last_status": dict(self.last_emonio_status)
+                    if self.last_emonio_status else None,
+                },
+                "regulation": self.regulation_engine.status_payload(),
             }

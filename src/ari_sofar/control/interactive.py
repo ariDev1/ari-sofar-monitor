@@ -82,6 +82,10 @@ from ari_sofar.control.gateway_capability import (
 from ari_sofar.control.commands import prepare_command_plan
 from ari_sofar.control.evidence import read_persisted_control_evidence
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
+from ari_sofar.control.firmware_semantics import (
+    control_applicability_notes, feed_in_mode_interpretation,
+    firmware_semantics_summary, interpret_register)
+from ari_sofar.control.inventory import control_function_inventory
 from ari_sofar.control.models import CommandType
 from ari_sofar.control.readiness import evaluate_control_readiness
 from ari_sofar.control.registers import (mask_self_bits_set,
@@ -3816,6 +3820,34 @@ class InteractiveControlManager:
         ]
         command_readiness = _command_readiness(
             restrictions, session, records, ac_records)
+        # Firmware-aware interpretation metadata is additive only; raw values
+        # and existing command gates are unchanged.
+        firmware_semantics = firmware_semantics_summary(device)
+        for entry in ac_power_regulation:
+            address = entry.get("address")
+            if address is None:
+                continue
+            entry["firmware_interpretation"] = {
+                "selected_device": interpret_register(
+                    device_firmware, device_protocol, address,
+                    entry.get("actual_raw_words")),
+                "ari": interpret_register(
+                    "V120005", "01.36", address,
+                    entry.get("ari_actual_raw_words")),
+                "labor": interpret_register(
+                    "V112351", "01.08", address,
+                    entry.get("labor_actual_raw_words")),
+            }
+            if entry.get("key") == "feed_in_limitation_mode":
+                entry["mode_interpretations"] = {
+                    "ari": feed_in_mode_interpretation(
+                        entry.get("ari_actual_physical_value") or 0),
+                    "labor": feed_in_mode_interpretation(
+                        entry.get("labor_actual_physical_value") or 0),
+                }
+        inventory = control_function_inventory(
+            device=device, capabilities=capabilities,
+            firmware_semantics=firmware_semantics)
         summary_metrics = {key: live["computed"].get(key) for key in LIVE_METRIC_NAMES}
         for key in ("battery_voltage_v", "battery_current_a",
                     "pv1_power_w", "pv2_power_w", "load_power_w",
@@ -3960,6 +3992,10 @@ class InteractiveControlManager:
             "control_enabled": bool(getattr(device, "control_enabled", True)),
             "control_capabilities": capabilities,
             "capabilities": capabilities,
+            "firmware_semantics": firmware_semantics,
+            "firmware_control_applicability": control_applicability_notes(
+                device_firmware, device_protocol),
+            "control_function_inventory": inventory,
             "parameters": parameters,
             "ac_power_regulation": ac_power_regulation,
             "remote_power_control": _public_remote_power_control(

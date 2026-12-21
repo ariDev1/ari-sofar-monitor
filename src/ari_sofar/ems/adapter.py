@@ -17,6 +17,7 @@ from ..web.queries import EvidenceQueries
 from .analysis import build_frame, validate_frame
 from .models import MeasurementFrame, iso_now, parse_timestamp
 from .normalize import compute_pv_total
+from ..control.firmware_semantics import attach_firmware_semantics
 
 
 class MeasurementSourceAdapter:
@@ -153,7 +154,7 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                           "catalogue": getattr(device, "catalogue", "")},
                 capabilities={},
                 validation_options=validation_options or {})
-            return frame
+            return attach_firmware_semantics(frame, device)
         for measurement in snapshot.get("measurements") or []:
             name = measurement.get("name")
             if not name:
@@ -540,7 +541,7 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
             "device_model": getattr(device, "model", ""),
             "device_firmware": getattr(device, "firmware", ""),
         }
-        return build_frame(
+        frame = build_frame(
             device_id=device.id, device_name=device.name, source=self.name,
             channels=channels, cycle_id=cycle.get("cycle_id"),
             cycle_started_at=cycle.get("started_at"),
@@ -548,6 +549,7 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
             reference_time=stamp, generated_at=stamp,
             metadata=metadata, capabilities=capabilities,
             validation_options=validation_options or {})
+        return attach_firmware_semantics(frame, device)
 
 
 class SyntheticMeasurementAdapter(MeasurementSourceAdapter):
