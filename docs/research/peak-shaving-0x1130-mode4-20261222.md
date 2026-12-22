@@ -704,3 +704,31 @@ this correction.
   manual-control workflows and browser suites revalidated.
 - Browser checks verify disabled Mode Apply + `Apply threshold settings first.`
   and one-shot acquisition-status synchronization without extra polling.
+
+### 11.5 Passive Mode refusal-message and hidden-proposal regression (2026-12-22)
+
+A post-deployment Passive Mode attempt at approximately 22:53 UTC produced a
+prepared-only review refusal while the Viewer displayed the generic
+`prerequisites not met`. Audit reconstruction showed the session proposal still
+carried an earlier Peak Shaving threshold proposal (`peak_shaving_threshold_1_w
+100 W` vs captured `200 W`). Requesting Passive Mode `3` then produced two
+changed command categories, so the backend correctly refused the mixed
+proposal with `non_executable_reasons` / `status_reason` stating that proposals
+must contain one reviewed command. The Viewer read the nonexistent
+`review.blockers[0].code` field instead of those backend fields. A fresh
+standard Passive session then applied Passive `0->3` and the schedule normally;
+no backend electrical or authorization safeguard failed, and persistent
+`200/200 W` thresholds were untouched.
+
+Correction: the Viewer now displays `non_executable_reasons`, `status_reason`
+and `applicable_blockers` (with precise reason text) for review refusals, and
+Mode Apply resets any hidden stale Peak Shaving threshold proposal to its
+current verified value before submitting the single mode command (proposal
+update only; no physical threshold write). Explicit threshold changes remain
+explicit Apply persistent settings actions. Regression coverage reproduces the
+standard Passive `[0,3]` authorization without Peak Shaving opt-in, accepted
+device decision/gateway `[0,3,4]` capability, persistent `200/200 W`
+thresholds, stale Peak Shaving proposal residue, Self-use -> Passive ->
+schedule -> restoration, and the exact non-executable review reason. Active
+production sessions were inspected read-only and preserved without restart or
+physical commands.
