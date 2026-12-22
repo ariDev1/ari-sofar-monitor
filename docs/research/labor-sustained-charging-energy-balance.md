@@ -779,3 +779,217 @@ imbalance time series.
    evidence of a disabled meter), keep capacitors/settings/firmware unchanged,
    and obtain independent PCC/CHINT and DC measurements during a matched
    naturally occurring zero-PV charging window.
+
+## 9. 2026-12-21 Passive-mode experiment, evidence preservation and ARI comparison
+
+### 9.1 Preservation bundle (private, outside Git)
+
+Preserved before retention expiry in
+`.private-evidence/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z/`
+(owner-only, SHA-256 manifest and per-file `SHA256SUMS`):
+
+| Artifact | Rows / size | Contents |
+|---|---:|---|
+| `control-audit-snapshot.sqlite` + JSONL exports | 3 sessions, 15 physical commands, 52 control-audit events, 52 physical-audit events | Exact session/command rows, original/verified applied values, raw words/readbacks, blockers, timestamps and audit chains |
+| `cycles.jsonl.gz` | 4,720 | Cycle identity, start/complete timestamps and communication outcomes for 20:10–20:46 UTC |
+| `blocks.jsonl.gz` | 41,310 | Request/response raw block words, latency, outcome and decode provenance |
+| `measurements.jsonl.gz` | 253,514 | Raw/decoded measurement rows with exact raw words and response timestamps |
+| `auxiliary_snapshots/blocks/values` | 2,132 / 3,705 / 3,705 | Battery/BMS/config/diagnostic snapshots, raw words and decoded values |
+
+Sessions preserved: Labor Passive `ac5fcfdc-ad78-4a74-b34c-5a522692c0c8`
+(20:16:45–20:26:23 UTC), ARI Passive
+`70aa7bcd-add4-4af8-989e-1bd5d4467cbf` (20:27:13–20:44:59 UTC), and the failed
+Labor preflight incident `78ad54ca-9833-4e87-bb11-792147933f0a` (20:16:45
+session start is the successful one; incident started 19:50:20 UTC). All
+physical writes are in the control-audit snapshot; the preservation script
+performed no device communication.
+
+### 9.2 Verified Labor Passive response on 2026-12-21
+
+Commands (all `write_acknowledged_readback_verified`, exact readback):
+
+| UTC | Register | Original → applied | Raw words |
+|---|---|---|---|
+| 20:16:50.912 | `0x1110/1` | mode 0 → 3 | `[3]` |
+| 20:17:27.702 | `0x1187/6` | 0/0/0 → Gdes 0, Blo 100, Bup 400 | `[0,0,0,100,0,400]` |
+| 20:17:57.132 | `0x1187/6` | 0/100/400 → 0/50/400 | `[0,0,0,50,0,400]` |
+| 20:21:43.755 | `0x1187/6` | 0/50/400 → 0/60/400 | `[0,0,0,60,0,400]` |
+| 20:22:49.491 | `0x1187/6` | 0/60/400 → 0/50/400 | `[0,0,0,50,0,400]` |
+| 20:26:22.036 | `0x1187/6` | 0/50/400 → 0/0/0 | `[0,0,0,0,0,0]` |
+| 20:26:23.379 | `0x1110/1` | restore mode 0 | `[0]` |
+
+Stable-window statistics (raw persisted rows; active-power LSB 10 W; battery
+power is the inverter-derived register, not an independent shunt):
+
+| Stable window UTC | G/Blo/Bup | n / span | Battery W mean [min,max] | Batt V / A / SOC / °C | Inverter AC W | PCC raw W | LOAD/EPS W | System load W | PV W | DC bus V |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|
+| 20:17:57–20:21:43 | 0/50/400 | 288 / ~225 s | +44.55 [40,100] | 405.26 / 0.12 / 79% / 23 | −35.62 | −10.14 | 199.79 | 0.00 | 0.00 | 688.47 (n=73) |
+| 20:22:49–20:26:22 | 0/50/400 | 270 / ~213 s | +44.33 [40,60] | 405.30 / 0.12 / 79% / 23 | −34.59 | −12.04 | 196.89 | 0.00 | 0.00 | 687.48 (n=70) |
+
+Phase means in the two windows were stable: inverter L1/L2/L3
+−21.15/−15.45/+0.90 W and −20.30/−18.78/+1.93 W; PCC L1/L2/L3
+−7.60/−2.50/−0.03 W and −5.26/−6.78/0.00 W; LOAD/EPS L1/L2/L3
+60/70/~70 W and 60/70/~67 W; PCC currents ~6.8/6.8/6.8 A and inverter currents
+~0.66/0.61/0.66 A. The 0/100/400 ramp reached battery 100 W during its short
+20:17:27–20:17:57 interval; after restoration at 20:26:23 the subsequent
+Self-use window included a natural load step (~20:34, LOAD/EPS L2 rising to
+~490 W) that drove battery discharge, so it is not a controlled baseline.
+
+Integrated energy over the two 0/50/400 windows (trapezoidal, rows with gaps
+<15 s):
+
+| Window | Battery Wh | Inverter AC Wh | PCC raw Wh | PV Wh |
+|---|---:|---:|---:|---:|
+| 20:17:57–20:21:43 | +2.794 | −2.242 | −0.640 | 0.00 |
+| 20:22:49–20:26:22 | +2.593 | −2.022 | −0.704 | 0.00 |
+
+The reported battery charging is therefore reproduced in Passive mode at
+~+44–45 W with reported PV = 0 and raw PCC near the 10 W quantization floor.
+The stored channels still do not close independently: the LOAD/EPS block is
+~197–200 W while `active_power_load_system_reported` is 0 W, and no
+independent calibrated AC or DC meter was recorded. `E_battery + E_inverter`
+is only ~+0.55/+0.57 Wh in these windows (+~9 W average), which differs from
+the historical Self-use residual (+24–27 W) because the inverter AC term was
+much more negative here; neither arithmetic is an independent energy source or
+proof of true grid exchange.
+
+### 9.3 Comparison with preserved ARI experiments (explicit differences)
+
+| Experiment | Control / mode | PV W | Load context | Battery W | PCC raw W | Inverter AC W | Batt V / SOC / °C | DC bus V |
+|---|---|---:|---|---:|---:|---:|---|---:|
+| Labor 2026-12-21 20:22–20:26 | Passive 0/50/400 | 0 | LOAD/EPS 197 W, system load 0 | +44.33 | −12.04 | −34.59 | 405.3 / 79 / 23 | 687.5 |
+| ARI 2026-12-19 08:52 S1 | Passive 0/50/400 | 0 | LOAD/EPS 172 W, system load ~62 W (corrected; see §9.6) | +10.82 | −55.16 | +7.45 | 396.5 / 59 / 7 | 674.1 |
+| ARI 2026-12-19 10:14 L12 | Passive 0/50/400 after trigger | 0 | LOAD/EPS 172 W, system load 71.9 W (corrected; see §9.6) | +50.00 | −106.81 | −34.90 | 398.5 / 58 / 7 | 677.7 |
+| ARI 2026-12-19 10:12 L09 | Passive 0/320/400 (trigger state) | 0 | LOAD/EPS 177 W | +320.00 | −377.45 | −306.38 | 400.0 / 58 / 7 | 678.9 |
+| ARI 2026-12-21 20:29–20:44 | Passive 0/120–170/400 | 190.8 | LOAD/EPS 168 W, system load 67 W | +120.08 | −4.29 | +63.07 | 403.3 / 71 / 9 | 677.7 |
+
+Key conclusions:
+
+1. The 2026-12-21 ARI Passive session is **not** a comparable operating
+   point: PV1 averaged ~191 W, system load ~67 W, SOC 71%, temperature 9 °C and
+   DC bus ~677.7 V vs Labor's PV 0 W, system load 0 W, SOC 79%, 23 °C and
+   DC bus ~687.5 V. Its +120 W charging was largely PV-supported and must not
+   be used to judge the zero-PV Labor behavior.
+2. ARI has not produced one static response to `0/50/400`: two preserved
+   zero-PV sessions gave +10.82 W and +50.00 W charging at the identical
+   setpoint, with a state/order difference (the latter followed the
+   `Blo=320` trigger command 180 at 10:12:39 UTC; pre-trigger Blo ≤136 W gave
+   ~8–11 W battery despite the request). Labor instead tracked Blo=50/100
+   directly in the new Passive session.
+3. Reported grid behavior at the same zero-PV setpoint still differs: ARI L12
+   reported normalized PCC import ~106.8 W (raw −106.8 W; battery 50 W,
+   inverter −34.9 W), while Labor 2026-12-21 reported raw PCC −12.0 W mean
+   (normalized +12 W by prior convention) with battery +44.3 W and inverter
+   −34.6 W. These are reported-register comparisons, not independent meter
+   energy balances; the raw PCC sign convention remains unvalidated and the
+   LOAD/EPS/system-load boundary is inconsistent.
+4. The observed Labor behavior is reproduced in both Self-use and Passive,
+   with two different PV=0 charging levels (~40–50 W now at SOC 79%/23 °C vs
+   historical ~30–50 W at SOC 82–88%/22–23 °C). The remaining decisive unknown
+   is still the physical source and magnitude of charging energy; no setting
+   write or firmware change is justified by this data alone.
+
+See
+[ARI/Labor internal power regulation, DC-bus and Passive-chain trace](ari-labor-internal-power-regulation-dc-bus.md#914-passive-mode-command-path-arm-interpretation-armds-frame-and-ds-battery-regulation-divergence-2026-12-21)
+for the newly traced firmware difference that makes the DS battery-regulation
+path the primary firmware focus.
+
+**DS state-machine follow-up (2026-12-21).** The static handler/regulation
+replay for the preserved 2026-12-19 command sequence and the full state map
+are in
+[§9.14.6–§9.14.12 of the firmware report](ari-labor-internal-power-regulation-dc-bus.md#9146-complete-ds-state-map-initialreset-values-and-cross-references).
+Under constant synthetic inputs/flags each model converges to a
+history-independent steady state and both variants track the same schedule
+targets (Gdes/U/L), though V120/V112 internal states and factor outputs still
+differ because their regulation equations differ. Therefore the preserved
+ARI S1 vs L12 difference at the same `0/50/400` setpoint is not explained by
+slow ramp/filter memory alone and requires a differing packet/flag/feedback
+input or latched branch/physical condition. The independent AC/DC energy
+boundary remains the decisive missing measurement; no device or production
+change was made.
+
+### 9.4 2026-12-21 DM/DS feedback and simulation addendum
+
+The follow-up mailbox/CHINT/`3BD` trace is in
+[§9.15 of the firmware report](ari-labor-internal-power-regulation-dc-bus.md#915-dm-mailbox-modes-chint-derived-pcc-feedback-3b726-and-3bd-channel-sums-2026-12-21).
+Key points for interpreting the table above without overclaiming:
+
+* Reported DS `p45A@34/36/38` (mode-2 `0x4D03`) are 10 W-quantised values
+  derived from 500-sample averages of DM `p3B7@2A/2C/2E`, which mix
+  CHINT DTSU666 phase-power readings with an internal clamped `pf@06/3`
+  term. The DM firmware, not ARM, is the CHINT Modbus master. Thus the
+  reported PCC/phase values are a mixed, averaged feedback channel, not an
+  independent calibrated grid meter and not pure internal corrected power.
+* V112 `3B7@26 = 3BD@16 − H` (×1.065 if negative, `F15A` clamp, post-code
+  override, sentinel/scale propagation through `0x5303` to DM `p1C@26`);
+  `3BD@16` is a positive-summed subset of hidden per-channel DS
+  `0xEF46` values selected by state/substate. V120 lacks this residual path
+  at `3B7@26` and emits packet word `0x14 = 0`.
+* The extended offline simulation (`simulate_ds_passive.py --extended`)
+  shows both variants clamp `0/Blo/400` to the same bounded final command
+  under zero feedback, while hidden feedback/flag/state variations move
+  output and V112 residual without any schedule change. The observed
+  Labor ~+44–45 W at `Blo=50` is consistent with the model's lower-bound
+  behavior, but the ARI +10.8 W at the identical schedule shows the
+  schedule alone does not determine the result. The independent calibrated
+  AC/DC boundary measurement remains the decisive next evidence.
+
+### 9.5 2026-12-22 corrected V112 chain and A/B/C target replay
+
+The periodic bias and corrected V112 CHINT mapping are resolved in
+[§9.16 of the firmware report](ari-labor-internal-power-regulation-dc-bus.md#916-completion-addendum-arm-0x20-protocol-routes-corrected-v112-pcc-mapping-p1c26-low-power-branches-and-preserved-target-replay-2026-12-22).
+The 2026-12-21 p45A V112 field-offset generalization in §9.4 above is
+superseded: V112 uses `p3B7@1E/20/22` (from `p3B6@14/16/18` of
+`p17@24/26/28`), while V120 uses `p3B7@2A/2C/2E`; both feed DS
+`p45A@34/36/38` through mode-2 words `0x1D..0x1F`. DM `pf@06/0C` is the
+clamped `0x1069` PCC power bias, not an internal sensor. The updated offline
+script replays the preserved A/B/C reported targets (ARI S1 +10.82 W,
+ARI L12 +50.00 W, Labor 20:22–20:26 +44.33 W) with synthetic feedback only;
+it shows zero-feedback bounds alone do not separate A from B/C and records
+the residual/p1C@26 sentinel and 10 W quantisation. These remain
+reported-register comparisons; the independent calibrated AC/DC boundary
+measurement is still required.
+
+
+### 9.6 2026-12-22 active-power feedback, 94.77 W PCC reconstruction and DS timing addendum
+
+The follow-up signal-flow, limit-law, 94.77 W PCC, timing and external-control
+analysis is in
+[§9.17 of the firmware report](ari-labor-internal-power-regulation-dc-bus.md#917-active-power-feedback-provenance-limit-law-comparison-9477-w-pcc-reconstruction-ds-timing-and-external-control-feasibility-2026-12-22).
+
+Corrections and newly verified findings relevant to this document:
+
+* **Reported system-load correction.** In the preserved ARI L12 window
+  (2026-12-19 10:14:02–10:25:13 UTC, n=841 cycles), `0x04AF`
+  `active_power_load_system_reported` is **71.879 W** mean (range 60–90 W),
+  not 0–2 W; the 0–2 W figure belonged to Labor. ARI S1 over 08:52–09:00 is
+  ~62.5 W. The table rows above are corrected accordingly.
+* **94.83 W raw-window decomposition.** Recomputing the exact preserved
+  windows gives ARI L12 `+50.024 W` battery / PCC raw `−106.861 W` /
+  inverter `−34.958 W` / LOAD/EPS `171.795 W` / system load `71.879 W` /
+  V×I `52.52 W` and Labor C `+44.333 W` / `−12.030 W` / `−34.576 W` /
+  `196.889 W` / `0 W` / `48.68 W`; the rounded 94.77 W (`−106.81 − −12.04`)
+  becomes **94.831 W**. Battery differs only 5.69 W, inverter AC total
+  0.383 W and LOAD/EPS changes in the opposite direction (−25.1 W). ARI
+  raw PCC obeys `pcc_raw ≈ inverter_raw - 0x04AF` within 10 W quantisation
+  in 94.9 % of L12 cycles; Labor's unclamped `inverter_raw - pcc_raw =
+  −22.55 W` is hidden by `0x04AF = 0` on every cycle. Thus the reported PCC
+  gap is concentrated in the PCC/system-load reporting partition
+  (CHINT+`p45A` and `0x04AF`), not in battery or inverter AC total.
+  Phase-angle estimates from reported P/(V·I) differ by ~1° (~30 W/phase on
+  1.6–1.8 kVA/phase reactive-like current); CHINT raw/ratio/wiring vs
+  physical phase-angle/plant cause remains unresolved without synchronized
+  independent metering.
+* **Active-power feedback and timing.** Mode-0 DM→DS feedback fields
+  (`3B7@00/02/06/08`) are 10 W-truncated copies of DM `p17` fields; V112
+  hardcodes `0x0E`/`3B7@08=0` and differs in `p17` offsets/packet scale.
+  `3B7/3BD/3C4` runtime state remains unobservable in Modbus telemetry. DS
+  regulation is called from one free-running background loop per variant
+  with no software delay; thresholds are pass counts (not seconds). Preserved
+  command-to-reported-battery steps take ~2.8–4.9 s including ~0.77 s
+  telemetry cadence and plant response.
+* **Updated simulation.** Sibling bundle
+  `.private-evidence/offline-simulation-20261222-active-power-feedback/`
+  adds `--active-feedback` (DM `p17`→packet→DS `3B7` quantisation, hidden
+  `3BD` channel-state effects and separation of CHINT/`p45A` reporting from
+  regulation); the original preserved simulation bundle is unchanged.

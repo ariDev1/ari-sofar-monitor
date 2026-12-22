@@ -1145,3 +1145,75 @@ sections 3, 4 and 9. Private analysis scripts/outputs are under
 `.private-evidence/advanced-ems-20261219/analysis/` and `.private-evidence/`
 only; raw captures/serials/credentials/private network details are not
 published in this document.
+
+## 13. Addendum (2026-12-21) — Passive setpoint path goes ARM → DS directly
+
+Newly traced ARM/DS code corrects the scope of the earlier DM-only Passive
+interpretation recorded in §9.13:
+
+* The Passive schedule write path (`0x1110=3` then `0x1187/6`
+  Gdes/Blo/Bup) is identical in both ARM builds in register layout and lack of
+  firmware range validation. The ARM sends a `B2/00` frame with 20-byte
+  payload `[Bup,Blo,Gdes,0,0]` (signed big-endian I32) over the DSP channel to
+  **DS** (the battery-side C28x controller); the DS parser receives it at
+  `0x8b2e2`/`0x8b2a9` and dispatches to `0x8dae5`/`0x8d716`.
+* The V120005 and V112351 DS Passive handlers and downstream battery-power
+  regulation functions differ materially (`0x8c5e8`/`0x87ba5` vs
+  `0x8dc73`/`0x88507`), including schedule storage addresses, branch gating
+  and a two-state vs single-integrator regulation structure. Detail and
+  evidence classification are in
+  [§9.14 of the firmware DC-bus report](ari-labor-internal-power-regulation-dc-bus.md#914-passive-mode-command-path-arm-interpretation-armds-frame-and-ds-battery-regulation-divergence-2026-12-21).
+* The DM `P2` `absf32`/headroom difference remains a verified static
+  difference, but it is **not** the direct destination of the Passive
+  Gdes/Blo/Bup setpoints and is algebraically non-binding at 40–50 W when
+  their headroom is thousands of W per phase unless a hidden low limit or
+  negative-P2 excursion is active. It cannot by itself explain the new
+  Labor Passive observation.
+* No documented Modbus setting was found that switches the DS V120005 law to
+  a V112351-equivalent path. Further setting sweeps are therefore lower value
+  than synchronized independent AC/DC metering and passive bus/meter capture;
+  the new evidence bundle and operating-point comparison are in
+  [§9 of the Labor sustained-charging report](labor-sustained-charging-energy-balance.md#9-2026-12-21-passive-mode-experiment-evidence-preservation-and-ari-comparison).
+
+**Deepened 2026-12-21 DS follow-up.** The full DS state map, reset values,
+handler branch differences, V120/V112 regulation equations, state diagrams,
+mailbox/feedback tracing and December 19 command-sequence replay are now in
+[§9.14.6–§9.14.12 of the firmware report](ari-labor-internal-power-regulation-dc-bus.md#9146-complete-ds-state-map-initialreset-values-and-cross-references).
+The key replay result is negative and useful: with constant synthetic
+feedback, different command histories reaching the same final `0/50/400`
+command converge to the same steady state within each model (V120 and V112
+still differ from each other because their regulation laws differ). Thus the
+observed +10.8 W versus +50 W non-repeatability at identical `0/50/400`
+requires a persistent difference in internal packet/status flags,
+`3B7/3BD` feedback or physical plant state (or a latched branch not varied
+in the replay), not just exponential ramp/filter memory. No documented
+Modbus setting selects between the V120 and V112 DS laws; no production
+change was made in this investigation.
+
+**2026-12-21 mailbox/CHINT follow-up.** The DS `0x4D03` input modes, DM
+CHINT DTSU666 master/decoder and `3BD` per-channel helper sums are now
+documented in
+[§9.15 of the firmware report](ari-labor-internal-power-regulation-dc-bus.md#915-dm-mailbox-modes-chint-derived-pcc-feedback-3b726-and-3bd-channel-sums-2026-12-21).
+Mode 2 feeds DS `p45A@34/36/38` from 500-sample averages of DM `p3B7`, which
+mix CHINT-decoded phase powers with an internal clamped `pf@06/3` term and
+are packet-quantised to 10 W. It is therefore neither a raw CHINT forward nor
+pure internal corrected power. V112 `3B7@26` is verified as `3BD@16 − H` with
+scale/clamp/sentinel propagation, while `3BD@16/@18` are discontinuous
+per-channel state/substate sums with no documented Modbus selector. The
+extended offline simulation confirms that schedule/`Blo` alone gives the same
+bounded final command in both variants; hidden DS state/flags/feedback remain
+required to explain the historical ARI/Labor difference.
+
+**2026-12-22 completion addendum.** The open `0x20` frame-builder ambiguity
+and the corrected V112 PCC field map are resolved in
+[§9.16 of the firmware report](ari-labor-internal-power-regulation-dc-bus.md#916-completion-addendum-arm-0x20-protocol-routes-corrected-v112-pcc-mapping-p1c26-low-power-branches-and-preserved-target-replay-2026-12-22).
+`55 AA 02 ... 20` is the periodic ARM→DM path for `0x1069` PCC bias
+(V120 `0x2966C`→DM `0x88174`→clamped `pf@06`; V112 `0x28C10`→DM
+`0x87804`→clamped `pf@0C`), while `55 AA 01 ... 20` (V120 `0x2A96C`, V112
+`0x29F18`) goes to DS and does not update DM `pf`. V112 CHINT phase powers
+use `p17@24/26/28`→`p3B6@14/16/18`→`p3B7@1E/20/22`→mode-2 words
+`0x1D..0x1F`→DS `p45A@34/36/38` (not the V120 `p17@26/28/2A`→`p3B6@1A/1C/1E`
+→`p3B7@2A/2C/2E` offsets previously generalized). DS `p45A` is a reporting
+path, not a `88507`/`87BA5` regulation input; V112 `3B7@26` reaches DM
+`p1C@26` through the `0x5303` −10 W sentinel and only affects DM min/max
+limits. No production or device change was made.

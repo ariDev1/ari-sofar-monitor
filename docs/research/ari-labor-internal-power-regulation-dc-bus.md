@@ -3321,3 +3321,1693 @@ inspection used Capstone against the extracted official ARM and C28x/CLA
 binaries read-only; no binary was executed, flashed or copied into Git. No
 operational database, service, firmware, script, configuration or Viewer file
 was modified.
+
+### 9.14 Passive-mode command path: ARM interpretation, ARM→DS frame and DS battery-regulation divergence (2026-12-21)
+
+Method: read-only static disassembly of the same official `V120005`
+(ARM `71a34724…`, DM `0dc709d1…`, DS `470987de…`) and `V112351`
+(ARM `b35c119b…`, DM `4fb592ba…`, DS `edc9b261…`) binaries, using the prior
+Capstone ARM/C28x/CLA toolchain plus new C28x analysis of the DS image.
+No device, gateway, production database or configuration was modified; no
+frame was transmitted. All addresses below are file offsets for ARM and
+16-bit C28x word addresses for DS. The analysis continues §9.10–§9.13.
+
+#### 9.14.1 Modbus receive, scheduling state and ARM mode interpretation
+
+* **Register read/write storage (both versions).** The `0x1180–0x11BF`
+  response builder is V120 `0x28cec` / V112 `0x2828e`. Passive Gdes/Blo/Bup
+  live in a 20-byte RAM record (Gdes at +8, Blo at +4, Bup at +0):
+  V120 `0x4000c88` (readback) and `0x4000c74` (runtime copy); V112
+  `0x2000bcbc` and `0x2000bca8`. Timeout/action live separately at V120
+  `0x4001938` / V112 `0x20017000` (+8 seconds, +0xA action, +0xC reserved).
+* **Passive schedule write handler.** The shared handler at V120 `0x23540`
+  and V112 `0x21fb0` accepts:
+  * `0x1184/2` (timeout/action): requires action ≤1, stores timeout/action,
+    persists 4 bytes to NVM/flash offsets `0xB64` and `0x2B64` via `0xB680`.
+  * `0x1187/6` (Gdes/Blo/Bup): only when the stored mode byte equals 3
+    (otherwise returns exception 1). It reconstructs three signed 32-bit values
+    high-word-first (`w0<<16|w1` etc.) with **no firmware range check and no
+    Blo ≤ Bup check**, stores Gdes+8/Blo+4/Bup+0, zeros flags +0xC/+0x10 and
+    copies the record to the runtime copy. No NVM write is made for the
+    schedule; it is RAM-resident/volatile (consistent with the V1.22
+    “volatile” note). It then builds a 20-byte big-endian payload
+    `[Bup, Blo, Gdes, 0, 0]` and sends it over the DSP channel (`0xD910` V120
+    → `0x37A54` → `0x2F44C`; `0xDAB4` V112 → `0x37A90` → `0x2E248`).
+  * `0x1189/4` (Blo/Bup): accepted as a 4-word write starting at `0x1189`;
+    it sets Gdes=0 and updates Blo/Bup from the two big-endian I32 words.
+    `0x118B` is not a separate accepted start address in this handler.
+* **Mode write `0x1110/1`.** Handler V120 `0x22A98` / V112 `0x21570` accepts
+  one word ≤8 (V120) / ≤6 (V112), calls `0xE7F8` / `0xE9A0`, which writes the
+  mode byte (V120 `0x2000105F`, V112 `0x400006A`), persists it at flash offset
+  `0xB04` and runs the mode dispatcher (`0x35760` V120 / `0x3580C` V112).
+  Mode 3 dispatches to `0x2730C` / `0x26968`: this Passive handler checks the
+  timeout, handles timeout action, copies the Modbus schedule record into the
+  runtime record (`0x4000C88 → 0x4000C74` / `0x2000BCBC → 0x2000BCA8`) and
+  sets a dirty flag so the dispatcher emits the same `B2/00` schedule frame.
+  Other modes run their own handlers which derive a schedule before the same
+  frame is sent. Thus Passive mode is implemented by the ARM selecting the
+  user schedule as the active power/battery window; the DS receives schedule
+  values, not a separate “Passive mode” opcode in this frame.
+
+#### 9.14.2 ARM→DSP frame and DS reception
+
+The outgoing frame builder is `0x37A54` (V120) / `0x37A90` (V112). Its raw
+header is `55 AA 01 17 <node/address> B2 00` (`0x17` = payload length 20 + 3),
+followed by the 20-byte payload above and a CRC; `0x2F44C`/`0x2E248` sends it
+on channel index 1. The frame is received by the **DS** parser (not the DM
+parser `0x8DB93`/`0x8D436`, whose command switch has no `0xB2`): DS dispatch
+at V120 `0x8B2E2` / V112 `0x8B2A9` compares command byte `0xB2`, then
+sub-command byte `[4]`; sub-command 0 calls V120 `0x8DAE5` / V112 `0x8D716`.
+That routine reconstructs five signed big-endian I32 values:
+`r0h = Bup`, `r1h = Blo`, `r2h = Gdes`, `r3h = payload[4] = 0`,
+`r4h = payload[5] = 0`, converts to float and calls the DS handler at V120
+`0x8C5E8` / V112 `0x8DC73`.
+
+#### 9.14.3 Verified DS algorithm divergence
+
+Both DS handlers clamp Bup and Blo to approximately ±88,000 W (float constants
+`0xC7ABE000`/`0x47ABE000`), but the control structure and storage differ:
+
+| Step | V120005 DS | V112351 DS |
+|---|---|---|
+| Schedule handler | `0x8C5E8` | `0x8DC73` |
+| Gdes store | Conditional on `0x3C4@0x20` flag: flag 1 writes Gdes to `0x3C6@0x00`; flag 0 writes 0 there; other values skip schedule stores | Always writes Gdes to `0x3C6@0x00` immediately, before the enable-flag branch |
+| Bup/Blo target stores | flag 1: Bup → `0x3C2@0x36`, Blo → `0x3C2@0x18`; flag 0: merges with prior `0x3C2@0x1C/@0x16` values and stores | flag 1: Bup → `0x3C2@0x32`, Blo → `0x3C2@0x2E`; flag 0: also stores when the `0xF15A` fallback condition permits |
+| Unused payload fields | 4th/5th stored at `0x3C6@0x06/@0x08` (4th clamped ≥0) | same logical fields `0x3C6@0x06/@0x08` |
+| Regulation function | `0x87BA5` (called each enabled DS control pass from main loop `0x8F167`) | `0x88507` (called each enabled DS control pass from main loop `0x8EE67`) |
+| Ramp targets | `0x3C6@0x02` tracks Bup and `0x3C6@0x04` tracks Blo with coefficient 0.7, plus two auxiliary feedback/integrator states `0x3C2@0x30` and `0x3C2@0x32` updated from `0x3B7@0x00/0x02/0x08`, `0x3BD@0x18`, and `0x3C4@0x2A` | Upper/lower ramps also use coefficient 0.7; a single filtered state `0x3C2@0x2C` is updated with 0.05 × (`0x3B7@0x02 − 0x3BD@0x18 − state`) |
+| Target/limit calculation | Uses deadband/threshold branches plus Gdes and state `0x3C2@0x30`, then combines with `0x3B7@0x02` into `0x3C2@0x3C`; subsequent calls include `0x8C6FE`, `0x876AA` | Uses threshold/counter branches plus Gdes and state `0x3C2@0x30`/`0x2C` to form `0x3C2@0x26`; calls `0x8AF50`, `0x8C3DC`, `0x87BEB` |
+| Mode/fallback gating | Flag in `0x3C4@0x20`; packet-derived state also includes `0x3C4@0x21/@0x22` | Same flag at relocated `0x3C4@0x18` (and `@0x19/@0x1A`); packet consumer at `0x8B0B` |
+
+The DS enable/mode flags are themselves populated from the DM→DS `0x4D03`
+packet: DM builds it at `0x8E782` (V120) / `0x8E958` (V112), and the DS parser
+at `0x88B02`/`0x88B0B` calls `0x8F7AB`/`0x8F152` to write bit 0/bit 1 and a
+count into `0x3C4@0x20..0x22` / `0x3C4@0x18..0x1A`. This is an internal
+processor exchange, not a documented Modbus menu path. The new static result
+therefore establishes a real **fixed firmware-version divergence in the DS
+battery-power regulation path**; it is not the DM `P2` `absf32` path.
+
+**Relationship to DM grid/phase regulation and DC bus.** Passive Gdes/Blo/Bup
+go directly to DS; no static route was found from the B2 handler into the DM
+`P2`/headroom equations of §9.12–§9.13. The DM still runs its grid-side current
+and phase control and may exchange measurements/commands with DS through
+`0x4D03`/`0x5303` and shared state. The DS functions above produce/adjust the
+battery-side target and internal states and feed the DS control chain; the DS
+image owns interleaved ePWM1–5/7 and the bus-half telemetry source
+`page0x3BC[0x10/0x12/0x2C]`. The exact map from `0x3C2@0x28`/`0x3B7@0x26` to
+individual battery-converter PWM compare values and DC-bus/midpoint setpoints
+was not fully resolved symbolically; no verified path from Passive schedule to
+the DC-bus voltage reference or `0x06C5` balance-current source was found.
+The observed DC-bus levels (~677 V ARI, ~688 V Labor) and half-bus balance
+remain hardware/model/control-loop observations, not a Passive-schedule
+configuration difference.
+
+#### 9.14.4 Configurable influences
+
+| Input / difference | Verified consumer or static status | Configurable path to change regulation? |
+|---|---|---|
+| `0x1110/1` mode | ARM mode byte, NVM `0xB04`, mode dispatcher; mode 3 selects user schedule and timeout manager; V120 accepts values ≤8, V112 ≤6 | Only selects mode/handler; no DS algorithm-selector flag found. Passive 3 is the relevant mode |
+| `0x1187/6` Gdes/Blo/Bup | Direct payload values; no range or Blo≤Bup enforcement in firmware; RAM copy + `B2/00` frame; no schedule NVM persistence | The values themselves are user control inputs, not a selector for V112-style algorithm |
+| `0x1184/2` timeout/action | ARM timeout manager; persisted at `0xB64`/`0x2B64`; action branch changes runtime schedule/previous-mode handling | Watchdog behavior only; not a regulation-law switch; physically unverified |
+| `0x1038` Unbalanced Support, `0x1060` PCC Meter Control, `0x1023/0x1024` feed-in, `0x1029` EPS, `0x1035` parallel | No verified static connection from these ARM fields to the DS B2 handler or its `0x3C4@0x20` flag; `0x1035=0` explicitly zeroes parallel correction terms and leaves local paths running; `0x1060` readback difference has no found consumer | No configurable equivalent to Labor’s DS regulation found in reviewed code |
+| Model/rated power, grid-code/safety profile, calibration | DM branch descriptor table identical in both builds, but runtime mode byte/source not available; BMS limits/temperature/SOC and BMS firmware (V010033 vs older 10012) differ; DS packet carries operating limits/state | Hardware/model/operating-state confounds; not shown to switch the DS law. BMS current limits (ARI 2.66 A dynamic charge, Labor 13.33 A) are far above 40–50 W and not demonstrated to be active |
+| CAN-A parallel terms | Canonical standalone `0x1035=0` no peers; historical static review found V120 direct CAN terms into corrected power vs V112 downstream only, but no node values exist standalone | Not an active user setting; passive CAN capture would confirm absence of peers |
+| Fixed firmware constants | 0.7 ramps, 0.05 state gain, thresholds/counters, two-state vs one-state DS structure, schedule storage addresses | No documented register or menu field switches these; firmware migration remains separate NO-GO |
+
+#### 9.14.5 Actionable next steps for Rene (ranked)
+
+1. **Measure the energy boundary independently before further control
+   experiments.** On Labor during an already-occurring zero-PV charging window,
+   record a synchronized calibrated DC clamp/shunt on the battery string and
+   an independent 3-phase AC/PCC meter (Emonio or calibrated CHINT boundary
+   capture; use isolated receive-only RS485 with no bus transmission). Compare
+   physical DC charge and AC import against the inverter’s +44–45 W battery
+   word, −35 W inverter term, near-zero PCC and ~200 W LOAD/EPS. This
+   distinguishes physical charging/import, a battery-current offset, and a
+   PCC/CT/capacitor-boundary measurement error. Existing software-only channels
+   do not close.
+2. **Treat the DS battery-regulation difference as the leading firmware
+   target, not the DM `absf32` headroom.** The verified function pair is
+   `0x8C5E8`/`0x87BA5` (V120) vs `0x8DC73`/`0x88507` (V112), with the
+   ARM→DS `B2/00` frame at `0x37A54`/`0x37A90` → `0x8B2E2`/`0x8B2A9`.
+   The difference is fixed code, not a documented Modbus setting. Ask SOFAR for
+   the DS regulation equations/state flags (especially `0x3C4@0x20/@0x18`,
+   `0x3C6@0x02/@0x04`, `0x3C2@0x12/@0x28/@0x2E/@0x30/@0x32` V120 and
+   `0x3C2@0x0E/@0x26/@0x2C/@0x30` V112) and whether any menu/grid-code
+   parameter selects them.
+3. **Do not repeat unmeasured Passive setting sweeps.** The preserved ARI
+   2026-12-19 data already show state dependence for the identical `0/50/400`
+   setpoint (+10.8 W in S1 vs +50.0 W after the `Blo=320` trigger command 180)
+   and the preserved 2026-12-21 Labor data reproduce +44–45 W with PV=0.
+   If a further controlled run is separately authorized, compare **matched
+   zero-PV, matched load/system-load and matched SOC/temperature** states with
+   independent meters attached, not another setting matrix.
+4. **Low priority — DM/P2 path:** the verified V112 `|P2|`/V120 signed-P2 and
+   headroom-equation difference remains real but is not the direct Passive
+   setpoint consumer; its algebraic effect on `H` is zero while phase demands
+   are far below the ~kW-class headroom and it cannot explain +40–50 W
+   charging by itself. Passive CAN-A capture (receive-only) or manufacturer
+   confirmation would only be needed if the DS/idle measurement work leaves a
+   residual in the DM grid loop.
+5. **No configuration or firmware writes are justified by the current
+   evidence.** Keep `0x1038`, `0x1060`, `0x1023/0x1024`, `0x1029`, battery
+   limits, calibrations and firmware unchanged; `0x1060` Labor zero is not a
+   disabled-meter setting, and `0x106B`/BMS decoded realtime fields remain
+   unresolved/not literal physical truth.
+
+**Evidence classification for §9.14.** *Verified static:* ARM register
+read/write handlers, no firmware range/Blo≤Bup validation, volatile schedule
+storage and timeout/mode NVM persistence; `B2/00` frame layout and payload
+order; DS dispatch and parser addresses; candidate/verified DS handler and
+control-function code differences and state addresses; internal `0x4D03`
+flush path setting DS enable flags; absence of reviewed static path from
+`0x1038/0x1060/0x1023/0x1029` to the DS B2 regulation law. *Probable
+inference:* `0x3C2@0x30`/`0x32` and `0x3C2@0x2C` are intermediate power
+allocation/integrator states and `0x3C2@0x28`/`0x3B7@0x26` are battery/grid
+target intermediates; DS ePWM1–5/7 implements the battery/DC-DC stage.
+*Unproven:* exact physical converter/winding mapping, exact runtime enable
+flags and values in standalone Passive, causal contribution of each DS branch
+to the 40–50 W Labor/ARI difference, existence of any non-reviewed menu/EEPROM
+setting selecting the V112 algorithm, and any direct Passive-to-midpoint or
+DC-bus setpoint path.
+
+#### 9.14.6 Complete DS state map, initial/reset values and cross-references
+
+This subsection supersedes the abbreviated summary table in §9.14.3. It is
+strictly static; "R/W" means direct DP-addressed read/write in the decoded DS
+image and does not assign a physical converter net or signal name.
+
+**Core Passive state variables and all direct writers/readers**
+
+| State (V120 / V112) | Written by (DS word address) | Read by (DS word address) | Reset / initialization |
+|---|---|---|---|
+| `Gdes` `3C6@00` | handler `8C5E8` (flag 1: `Gdes`; flag 0: 0; other: no change) / `8DC73` (always `Gdes`); alt handler `8D0B2` / `8E842`; startup `89DA9` / `89CB7` | `87C6F/87C9E/87CB6/87CCE/87D5C`; `8C642/8C652`; helper/consumer reads `8AA6E` | reset to `0` in `89CB3` / `89BC8` |
+| Upper/lower schedule targets (V120 `3C2@36`, `3C2@18`; V112 `3C2@32`, `3C2@2E`) | handler `8C632-8C658` / `8DCB2-8DCB6`; alt handler `8D0EC-8D114` / `8E84F-8E875`; `8F7AB` / `8F152` can write prior/fallback targets on packet mode 0 | regulation `87BB8/87C3F`; `8F780`/`8F183` getter snapshot | reset to `0` in `89CB3` / `89BC8` (targets), while U/L ramps initialize at ±88000 |
+| Schedule ramps U/L (`3C6@02`/`@04` both versions) | regulation `87BE0/87C0A` / `88530/8854C`; reset `89DC4/89DD3` / `89CD4/89CD8` | regulation; helper `8AF8C`/`8AF50`; packet/getter readers; `884AF`/`87390` | `3C6@02=+88000`, `3C6@04=-88000` (`89CB3`/`89BC8`) |
+| Unused B2 fields `P4=3C6@06`, `P5=3C6@08` | handler `8C612/8C618` / `8DCA0/8DCA6`; reset `89DB8/89DC2` / `89CD0/89CD2` | regulation `87C12/87C19/87C25/87C3E/87C81/87CCC`; `8854E/8855D/88588/88593/885B8/886FD` | reset to `0` |
+| `F26` flag `3C6@26` | regulation `87C4F/87C5C` (set 0/1) / `88574/88581`; reset `89DDA` / `89CE7` | regulation `8AFA3/8F790`; `8AF67/8F198`; helper `8AF8C`/`8AF50` | reset `0` |
+| Direction/status bytes `3C6@24/@25` | `884AF` writes `3C6@24` (`pl` state 0/1/2); `8F0E8`/`8EDE8` update `@25` bits; `884AF`/`87390` also test `@25 bit1`; reset zeros both | `884AF`/`87390`, `888F9`/`88731`, `8A3E6`/`8A737`, `8AA36`/`8AA1B`, `8FAD9`/`8FAC2`, `8D897` etc. | reset `0` (`89DD5/89DD6`, `89CDB/89CE3`) |
+| V120 extra filters `3C2@30` (F30), `3C2@32` (F32) | regulation `87C02/87C04` only | regulation `87BD2/87BFA/87BE4/87BE6`; `87C63/87C6F/87CB6/87CD2` etc | RAM zero at startup; no explicit reset write; 0.05 filter state converges |
+| V112 single filter `3C2@2C` | regulation `8853A/88548` only | regulation `88526/88538/885E7` | RAM zero at startup; no explicit reset write |
+| Hysteresis counters `3C2@07` (A, sets `F26=1`) / `@0D` (B, clears `F26=0`) V120; `@05` (A)/`@06` (B) V112 | regulation `87C44-87C5C` / `88569-88581`; reset does not clear explicitly | regulation only; used to set/clear `3C6@26` only when the incremented counter exceeds 500 | RAM zero at startup |
+| Dwell counters `3C2@08/@0A/@0C` (V120), `3C2@09/@0C` (V112) | regulation `87C67-87CD8` / `8859B-885D1`; updated only after the incremented counter exceeds 600 (`600` clamped); reset does not clear explicitly | regulation only | RAM zero at startup |
+| Update divider `3C2@09` (V120), `3C2@0B` (V112) | regulation `87CDA-87CFC` / `885D3-885F8`; period=50 when `3C5@22 bit6` set, else 5; resets the divider counter after update | regulation only | RAM zero at startup |
+| Base target `Z` (V120 `3C2@28`; V112 `3C2@26`) | regulation `87C79/87CB1/87CBF/87CD8` / `885AC/885C4/885D1` | regulation `87CE8/87CF2/87D32/87D42/87D7D/87D8B/87D8D`; `885E7/8862B` | RAM zero at startup; reset does not explicitly write it |
+| Sum target (V120 `3C2@34`; V112 `3C2@28`) | regulation `87CFD` / `885F6`, both updated only when their 5/50 divider expires (V120 counter `3C2@09`, V112 counter `3C2@0B`) | regulation `87CFF/87D01/87D18/87D32/87D8B/87D8D/87D93` etc.; V112 `885FA/88600/88624/8867B/88683/886A0` | RAM zero at startup |
+| Slew-limited output (V120 `3C2@24`; V112 `3C2@20`) | regulation `87D19/87D24/87D30` / `88612/8861D/88629` | regulation `87D07/87D1D/87D29/87D31/87D75/87D8F/87D99/87DA7`; V112 `88600/88616/88622/8866C/8868C/8868E/88696/886A0` | RAM zero at startup |
+| Clamped current reference (V120 `3C2@3C`; V112 `3C2@24`) | regulation `87D42/87D8B` / `8863B/88688` (plus V112 packet-feedback path writes `3C4@1C`) | regulation `87D40/87D7D/87D8D` / `88639/88670/88688/8868A` | RAM zero at startup |
+| Offset/filter state (V120 `3C2@1E`; V112 `3C2@14`) | regulation `87DA1` / `8869C` | regulation `87D42/87D79/87D95/87DA3/87D99/87DA7`; V112 `88692/8869E/886A0` | RAM zero at startup |
+| Helper bound filters (V120 `3C2@12` upper, `3C2@2C` lower; V112 `3C2@0E`, `3C2@12`) | helpers `8AF8C` / `8AF50` only | helpers `8AF8C`/`8AF50`; regulation consumes their return | RAM zero at startup; ramps `0.7` each pass |
+| Derating factor (V120 `3C2@20`; V112 `3C2@16`) | factor helpers `8C6FE` / `8C3DC` only | factor helpers; final allocation consumers | RAM zero; first helper call with `flag38=0` forces `1.0` |
+| Packet feedback `3C4@20..@2A` (V120) / `3C4@18..@22` (V112) | DM→DS `4D03` parser `88B02`→`8F7AB` / `88B0B`→`8F152` (and branches); reset `89DA1..` / `89CAF..`; `3C4@24` V120 also filter-written in regulation; `3C4@1C` V112 written in regulation; `3C5@1A/1B` (`F15A`) is the handler fallback byte, while `3C5@1E/1F` (`F15E`) selects the helper per-channel array path | handler, regulation, helpers, packet getters, mode logic | reset enable=1, count=1; other fields 0/RAM |
+| Shared status/mode bytes `3C5@16/@17/@22/@23` and arrays `3C5@06..@15`, `3C5@1A/@1E` | `8A3E6`/`8A737` (mode/state machine), `88B02`/`88B0B` (packet parser), `884AF`/`87390` (some set/clear), `8C0CA`/`8C234`, `8B5D2`/`8B4F2`, etc.; reset zeroes key bytes (`89DE7..` / `89D07..`) and initializes 4-channel arrays | Very broad: regulation, helpers, `888F9`/`88731`, `89CB3` part, telemetry builder, mode logic | reset zeros core flags; per-channel arrays reset to defaults (`89CB3`/`89BC8` loop) |
+| Per-channel arrays/records accessed through XAR pointers (e.g. page `3C5` offsets `06..15`, page `3C6` offsets `14/1C`, pages `3CA/3CB/3CC/3CE/3CF`, etc.) | initialization `89CB3`/`89BC8`, `888F9`/`88731`, `876AA`/`87BEB`, `8C43E`/`8C234`, other channel regulators | helper loops, final allocation, telemetry/frame builders | initialized in 4-channel loops in reset; other RAM zeroed at startup |
+
+Direct callers of the schedule handler are not limited to the `B2/00`
+parser. V120 calls `8C5E8` from `8DB37` (`B2/00`), `88F0F/88F1B/88FD4/8903B`
+(automatic schedule computation function around `88E50`), and
+`8BA17/8BA36` (another automatic schedule/dispatch function); V112 has
+relocated callers `8D768`, `88CFC/88D08/88DC1/88E28`, and `8B949/8B968`.
+A second store routine `8D0B2`/`8E842` (`868E5` call site) stores Gdes and
+merged targets with the same 3C4@20 / 3C4@18 flag convention and must be
+counted among writers. These automatic callers can overwrite the same Passive
+state record; they are not additional documented Modbus menus.
+
+**Initialization/reset and persistence.** `89CB3` (V120) and `89BC8` (V112)
+run from the DS initialization sequence (`8F09E` / `8ED9E`). They set, among
+other defaults: Gdes 0; U/+88000 and L/-88000 (`3C6@02/@04`); `P4=P5=0`;
+`3C6@24/25/26=0`; V120 targets `3C2@36/@18=0` and V112 targets
+`3C2@32/@2E=0`; packet enable `3C4@20=1`/`3C4@18=1`, count `3C4@22=1`/
+`3C4@1A=1`; V120 `3C4@24/@26/@28=0`; V112 `3C4@1E/@1C/@20=0`; and clear
+shared status flags. The resettable schema does **not** clear the schedule
+handler/regulation state on each 0x1187 write or mode transition: only the
+DS startup path explicitly resets these words. Consequently any internal
+filter, counter, latch (`F26`), bound filter (`3C2@12/@2C` or
+`3C2@0E/@12`) or derating factor survives schedule changes and mode
+round-trips until its own branch updates it. No NVM persistence exists for
+the Passive schedule or these DS states; only ARM timeout/mode fields persist
+per §9.14.1.
+
+#### 9.14.7 Exact schedule-handler semantics
+
+Both parsers (`8DAE5`/`8D716`) decode five big-endian signed 32-bit fields
+from the 20-byte payload into float registers `r0=Bup`, `r1=Blo`, `r2=Gdes`,
+`r3=payload[4]`, `r4=payload[5]` and call the handler. The handlers differ:
+
+* **V120 `8C5E8`**
+  * Always clamps `Bup` and `Blo` to `[-88000,+88000]`; always stores
+    `3C6@06 = clamp(payload[4], 0, 88000)` and `3C6@08 = payload[5]` (bit
+    pattern as float). There is no clamp on `Gdes`.
+  * If enable byte `3C4@20 == 1`: writes `3C6@00 = Gdes`, then stores
+    `3C2@36 = clamp(Bup)` and `3C2@18 = clamp(Blo)`; computes
+    `abs(Gdes + 3C2@14) > 9.0` and updates bit 3 of `3DF@38` accordingly
+    (`>9` sets bit 3, `<=9` clears it).
+  * If `3C4@20 == 0`: writes `3C6@00 = 0`; reconstructs `3DF@38` preserving
+    its other bits while setting bit 3 from `3DF@39` bit 2; if the two bytes
+    `3C5@1A/1B` (`F15A/F15B`) are both zero it
+    restores `3C2@18 = previous 3C2@1C` and `3C2@36 = previous 3C2@16`.
+    Otherwise it executes `maxf32` merges. Because the code zeroes `r0` at
+    `8C61E` and then executes `mov32 r0h,r1h` at `8C63B`, the static result is
+    `3C2@18 = max(Blo, previous 3C2@1C)` and
+    `3C2@36 = max(Blo, previous 3C2@16)` — both merges use the clamped
+    **Blo** input, not Bup. This is a verified instruction-level asymmetry
+    and should not be silently replaced by assumed intent.
+  * If `3C4@20 > 1`: `P4/P5` are stored but Gdes and both targets are left
+    unchanged (branch at `8C61D` jumps to end).
+* **V112 `8DC73`**
+  * Always stores `3C6@00 = Gdes` first, before any enable check; clamps
+    `Bup`/`Blo` to `[-88000,+88000]`; stores `P4=clamp(payload[4],0,88000)`
+    and `P5=payload[5]`.
+  * If enable `3C4@18 == 1`: stores `3C2@32 = clamp(Bup)`,
+    `3C2@2E = clamp(Blo)`.
+  * If `3C4@18 == 0`: stores the two targets only when `3C5@1A` or
+    `3C5@1B` is nonzero; if both are zero it leaves the previous targets
+    untouched. It does **not** force `Gdes=0`, does **not** update a
+    `3DF@38` bit, and does **not** contain the V120 previous-value copy path.
+  * For enable values other than 0 or 1, the code branches to return after
+    storing Gdes/P4/P5; targets are not updated. Only enable 0 enters the
+    `F15A` fallback check/stores.
+* The V120 `3DF@38` bit 3 status and the different flag-0 merge/Gdes
+  semantics are the only handler-level divergences in the normal enable=1
+  path; in the commonly observed Passive enable=1 state both handlers store
+  the same three values (`Gdes`, clamped Bup, clamped Blo) into relocated
+  addresses. The large behavioral divergence is in the regulation functions.
+
+#### 9.14.8 Exact regulation equations (V120 `87BA5`, V112 `88507`)
+
+Constants verified from the FPU encodings: ramp gain `0.7` (`3F333333`),
+filter gain `0.05` (`3D4CCCCD`), derating step `0.002` (`3B03126F`), bounds
+`±88000` (`C7ABE000`/`47ABE000`), slew limit `445` (`43DE8000`), small
+threshold `9 W` (`41100000`), deadband `±200 W` (`4348`/`C348`), counters
+`500` and `600`, update divider `5/50` (50 when `3C5@22 bit6` set, else 5), packet LPF `0.059` (`3D71A9FC`),
+state-difference gains `0.340168` (`3EAE2A80`) and `0.329598` (`3EA8C112`),
+and V112 scaling `1.065`/lower clamp `-200` (`F15A` path).
+
+Let `g=Gdes`, `P4=3C6@06=0`, `P5=3C6@08=0` in the Passive `B2/00` frame,
+`U/L` be the schedule ramps, and use the DS feedback inputs
+`x=3B7@00`, `y=3B7@02`, `z=3B7@06`, `w=3B7@08`, `b=3BD@16`, `c=3BD@18`,
+`d=3C4@2A` (V120), `e=3C4@28` (V120) / `3C4@20` (V112),
+`H=3C2@14` (V120) or `3C2@30` (V112).
+
+**V120 `87BA5` per control pass:**
+
+1. Ramps:
+   `U ← U + 0.7(Tup − U)`; `L ← L + 0.7(Tlo − L)` (targets from §9.14.7).
+2. Two filters:
+   `F30 ← F30 + 0.05((y − d − c) − F30)`;
+   `F32 ← F32 + 0.05((w − max(0, z + x − y)) − F32)`.
+3. `r0 = P4`, or `max(P4, F32)` if bit2 of `3CD@3C` is set; `r1 = F30`.
+4. If `3C4@20 == 1`, hysteresis/deadband logic (exact branch order
+   `87c20-87c5c`):
+   * If `r1 < 0`: A if `r1 > P5+200`; otherwise continue to L2e.
+     If `r1 >= 0`: continue directly to L2e.
+   * L2e: if `r1 < r0−200` and `r1 > 0` → A; otherwise L38.
+   * L38: if `r1 > r0` → B; else if `r1 >= P5` → no change; else B.
+   * A: `@07++`, `@0D←0`; **only when the incremented `@07 > 500`** clamp
+     `@07←500` and write `3C6@26←1`.
+   * B: `@0D++`, `@07←0`; only when the incremented `@0D > 500` clamp
+     `@0D←500` and write `3C6@26←0`.
+   * Thus F26 is not updated on a single branch hit; it changes on the 501st
+     consecutive pass in that branch (and stays clamped/updated thereafter
+     while the same branch continues).
+   * If enable ≠1 the block is skipped (counters/flag retain state).
+5. Base target `Z=3C2@28`:
+   * if `r1 > 0` and `r0 > 100`: `@0C++`, `@08=@0A=0`; only when the
+     incremented `@0C > 600` clamp `@0C←600` and set `Z = min(g, −r0)`.
+   * else if `r1 < 0` and `P5 < −100`: `@0A++`, `@08=@0C=0`; only when the
+     incremented `@0A > 600` clamp `@0A←600` and set `Z = max(g, −P5)`.
+   * else: `@08++`, `@0A=@0C=0`; only when the incremented `@08 > 600` clamp
+     `@08←600` and set `Z = g + H`, or if `3C4@22 > 1` and `3DF@36 bit4`
+     is set, `Z = max(g + H, H + 3B7@04)`.
+   * Before the >600 threshold `Z` retains its previous value.
+6. Divider `@09`: `period = 50` if `3C5@22 bit6` set else `5`. Each pass
+   `@09++`; if `@09 < period` skip the sum update, otherwise reset `@09=0`
+   and update `Q = Z + (y − x) + b + e` (`3C2@34`). The slew-limited
+   `3C2@24` follows `Q` with maximum step `±445` **every pass**
+   (`<Q−445` adds 445, `>Q+445` subtracts 445, otherwise sets to `Q`).
+7. Clamp/scale and offset:
+   * `scale =` if `3C4@20=1` and `3C4@22>1`: (`g` if `3DF@37 bit15` set,
+     else `3C4@22 × 3E6@08`); otherwise `0.1 × 3E6@08`.
+   * `A3C = clamp(Z + y, −scale, +scale)` (`3C2@3C`, old value saved).
+   * `base = R24 + x − b − e` (`R24=3C2@24`, `e=3C4@28`).
+   * `R1E = clamp(R1E_old + 0.340168×A3C − 0.329598×A3C_old,
+     base−scale, base+scale)` (`3C2@1E`).
+   * `3C4@24 ← 3C4@24 + 0.059((R24 + R1E) − 3C4@24)` (one-pole LPF).
+   * Helper argument: if `3C4@22 > 1` or `3C4@20 == 0` use `3C4@26`;
+     otherwise use `R24 + R1E`.
+8. Helper `8AF8C` bounds:
+   * Select upper/lower sources: if `3C5@22 bit9` set → both `+88000`;
+     else if `bit7` set or `3C5@1E/1F` (`F15E`) nonzero → per-channel
+     loop/array sum (upper `+88000`, lower capped sum); else if
+     `3C6@26 != 0` → both `0`; else if `3C2@38 ==0` or
+     `3E9@38 !=0` or `L > 0.9` → upper `U`, lower `L`; else
+     upper `+3E6@08`, lower `−3E6@08`.
+   * Ramp internal bounds `B_up ← B_up + 0.7(source_up−B_up)`,
+     `B_lo ← B_lo + 0.7(source_lo−B_lo)` (`3C2@12/@2C`), and output
+     `H = clamp(arg, B_lo, B_up)`.
+9. Factor helper `8C6FE`: input is `−H`. It may force `factor
+   (3C2@20)=1` and pass the input through when `3C2@38==0` or
+   `3C5@22 bit7/bit9` or `3E9@38` set. Otherwise:
+   * if `b <= |y−x|` and `L <= 0.9`, replace the value with
+     `−b` when `b<=100` else `−100`; otherwise keep the input;
+   * increment factor by `+0.002` if `b>=300` or `L>=0.9` or
+     `x>=-0.01` or `x<=-100`; decrement by `−0.002` only when
+     `b<300`, `L<0.9`, and `−100<x<−0.01`; clamp factor `[0,1]`;
+   * output `factor × value`.
+10. Final allocation routine `876AA` receives that output and writes
+    `3CF@26/@28` plus per-channel records (full converter/PWM mapping not
+    symbolically proven). The caller then updates `3B7@2E/@2F`: if
+    `3C2@38 != 0`, bits7/9 of `3C5@22` are clear and `3E9@38 == 0` it sets
+    both bytes to `1`; otherwise it tests H (`r4` saved before the calls):
+    H<0 → `(0,1)`, else `b>H` → `(1,1)`, else `(1,0)`.
+
+**V112 `88507` per control pass (relocated state names):**
+
+1. Ramps `U` (`3C6@02`) from `3C2@32` and `L` (`3C6@04`) from `3C2@2E`
+   with gain `0.7`.
+2. One filter only: `F2C ← F2C + 0.05((y − c) − F2C)` (`3C2@2C`); no
+   `3C4@2A`, `z`, `w` or second filter term.
+3. `r1=F2C`; hysteresis/deadband block using `P4/P5` (exact branch
+   order `8854e-88581`):
+   * A if `r1 < P4` and `r1 > P5+200`; B if `r1 > P4` or `r1 < P5`;
+     otherwise no change.
+   * A: `@05++`, `@06=0`; when incremented `@05 > 500` clamp `@05←500`
+     and set `3C6@26←1`.
+   * B: `@06++`, `@05=0`; when incremented `@06 > 500` clamp `@06←500`
+     and clear `3C6@26←0`.
+   * With Passive `P4=P5=0`, A is unreachable; B increments @06 and after
+     >500 passes clears `F26` (already zero after reset), so `F26` remains
+     0 while these values persist.
+4. Base target `Z=3C2@26` (exact `88583-885d1`):
+   * if `r1 > 0` and `P4 > 100`: `Z = min(g, −P4)` immediately every pass
+     (no dwell counter);
+   * else if `r1 < 0` and `P5 < −100`: `@0C++`, `@09=0`; only when
+     incremented `@0C > 600` clamp `@0C←600` and set `Z = max(g, −P5)`;
+   * else: `@09++`, `@0C=0`; only when incremented `@09 > 600` clamp
+     `@09←600` and set `Z = g + H` (`H=3C2@30`).
+   * In Passive (`P4=P5=0`) the first two branches are inactive; both signs
+     of `r1` use the `@09` middle branch and `Z = g + 3C2@30` after >600
+     passes. There is no V120 `3B7@04`/`3DF@36 bit4` term here.
+5. Divider `@0B`: `period = 50` if `3C5@22 bit6` set else `5`. Each pass
+   `@0B++`; if `@0B < period` skip the sum update, otherwise reset `@0B=0`
+   and update `3C2@28 = Z + (y−x) + b + 3C4@20`. Slew-limited `3C2@20`
+   follows `3C2@28` by `±445` every pass.
+6. Scale: if `3C4@18==1` and count `3C4@1A > 1`: `g` if `3DE@38 bit15`
+   else `count × 3E5@08`; otherwise `0.1 × 3E5@08`.
+   `A24 = clamp(Z + y, ±scale)` (`3C2@24`; old value is saved before
+   overwrite).
+7. `base = 3C2@20 − b`; `F14 = clamp(F14_old + 0.340168×A24 −
+   0.329598×A24_old, base−scale, base+scale)` (`3C2@14`). The caller then
+   writes packet-accounting `3C4@1C` as: if enable==1 and count>1 →
+   `(3C2@20+F14) / count`; else if enable!=0 → `3C2@20+F14`; else
+   `3C4@1E`. There is no V120-style `3C4@24` 0.059 LPF state and helper
+   argument is always `3C2@20 + F14`.
+8. Helper `8AF50` uses the same bound-filter logic with relocated states
+   (`3C2@0E` upper, `3C2@12` lower) and sources: `3C5@22 bit9` →
+   both `+88000`; else `bit7` or `3C5@1E/1F` (`F15E`) → per-channel
+   array/loop sum; else `3C6@26 != 0` → both `0`; else `3C2@2A==0` or
+   `3E8@38 != 0` or `L > 0.9` → `U/L`; else `±3E5@08`. It ramps the two
+   bound states by 0.7 toward those sources and returns `H =
+   clamp(arg, B_lo, B_up)`.
+9. V112 then computes `3B7@26 = −(H − b) = b − H`; if negative multiply
+   by `1.065`; if `3C5@1A/1B` (`F15A`) nonzero clamp `min(3B7@26, −200)`.
+   Then it calls factor helper `8C3DC` with `−H` using the same factor
+   gate/±0.002 step/`[0,1]` clamp but state `3C2@16`, flag `3C2@2A`, and
+   `3E8@38` (value replacement gate uses `L<=0.9`; increment gate uses
+   `L>=0.9`; increment if `b>=300`, `x>=-0.01` or `x<=-100`, else decrement
+   when `-100<x<-0.01`).
+10. Final allocation routine `87BEB` receives that result and writes
+    `3CE@26/@28`, per-channel records, and updates `3B7@28/@29`. Its caller
+    then executes post-code `886eb-88727`: if `3C2@2A != 0`, bits7/9 of
+    `3C5@22` are clear and `3E8@38 == 0`, it sets `3B7@28=1,@29=1` (and,
+    only when `L<0.9`, also overwrites `3B7@26 = -1.0`); otherwise it
+    compares H: H<0 → `(0,1)`, else `b>H` → `(1,1)`, else `(1,0)`. Full converter/PWM
+    mapping is not symbolically proven.
+
+**Verified structural differences that can change low-power behavior:**
+V120 has two feedback filters (`F30=0.05(y−d−c)`, `F32=0.05(w−max(0,z+x−y))`)
+plus an extra `3C4@24` 0.059 LPF; V112 has only one `F2C=0.05(y−c)`
+filter and writes a `3C4@1C` accounting word. Both update their sum target
+on a 5/50 divider (50 if `3C5@22 bit6` set else 5; counter `3C2@09` V120,
+`3C2@0B` V112), with slew (`±445`) applied every pass afterward. V120 uses
+a different offset recurrence (`R24+x−b−e` versus V112 `R20−b`) and
+conditional helper argument (`3C4@26` when count>1 or enable=0; otherwise
+`R24+R1e`) versus V112 always `R20+F14`. V120 `Z` can take immediate
+`min(g,−P4)` after the >600 dwell and an `H+3B7@04` packet branch
+(count>1 and `3DF@36 bit4`); V112 has an immediate `P4>100` branch and
+otherwise in Passive reduces to `Z=g+3C2@30` after the >600 dwell. V120's
+hysteresis branch includes `r0=max(P4,F32)` when `3CD@3C bit2` is set and
+an extra `0<r1<r0−200` A path; V112 uses the simpler `r1<P4 &&
+r1>P5+200` / `r1>P4 || r1<P5` branches. V112 has the extra `3B7@26`
+error/scale/clamp and post-allocation override state. Both use count `>1`
+for the count-scaled/bit15 scale branch (count 0/1 uses `0.1×` source), the
+same `±445` slew, `±88000` bound ramps, `0.05` feedback filters, `0.002`
+derating step, 500/600 counters with > threshold update semantics, but at
+different addresses and with different gating terms.
+
+#### 9.14.9 PCC/DM feedback processing and source attribution
+
+The DS does not read Modbus PCC/telemetry registers. Its regulation inputs
+come from two internal paths:
+
+1. **DM→DS `0x4D03` mailbox parser** (`88B02` V120 / `88B0B` V112). The DM
+   builder `8E782` / `8E958` writes a packet starting at `102C0` / `?`
+   containing flags and signed/unsigned fields; the DS parser checks the
+   checksum/tag and dispatches on mailbox byte `0x16` (V120) / `0x16`
+   (V112) into modes 0–3. In mode 0 it writes:
+   * `3B7@0A/@0C/@0E` = `0.1 × int16(...)`; `3B7@10` = `int16(...)`;
+     `3B7@08` = `10 × int16(offset 0x0E)`; `3B7@00` = `10 × int16(offset
+     0x11)`; `3B7@02` = `10 × int16(offset 0x12)`; `3B7@06` = `10 ×
+     int16(offset 0x13)`; `3B7@12` = `uint16(offset 0x14)`; `3B6@03/@02`
+     flags and `3DF@32/36/37/39` bytes; then calls `8F7AB` (V112 `8F152`)
+     which stores bit0/bit1/count into `3C4@20/@21/@22` (V112
+     `3C4@18/@19/@1A`) and four limits/state words into `3C4@26/@28/@2A`
+     and (when enable=0) `3C2@16/@1C` (V112 `3C4@1E/@20/@22` and
+     `3C2@32/@2E`). Modes 1/2/3 write other scaled `3E5/3E6` and
+     `3B7@04`/`3B7@12`/`3B7@0A...` fields; they are additional state
+     writers, not merely read-only telemetry. The DM mailbox itself is
+     built from DM internal measurements/control states; its exact
+     physical boundary (grid vs LOAD/EPS vs internal P2) is not proven by
+     the static trace (§9.13.2).
+2. **DS internal phase/feedback loops.** `888F9`/`88731` (called by
+   `876AA`/`87BEB` and other paths) computes 4-channel values from local
+   tables and feedback, writing `3B7@00/@02/@04/@06/@08/@0A.../@12` and
+   related `3C6@0C`/per-channel records in several branches. `8A3E6`/
+   `8A737` updates `3C5`/`3C6@24/@25` mode/state flags; `884AF`/`87390`
+   runs the mode/charge-direction state machine writing `3C6@24` and
+   `3C5@00/@02/@04` etc. `8F780`/`8F183` exposes `3C6@02/@04` and status to
+   consumers. Helper 8AF8C/8AF50 sums per-channel arrays at `3C5@06..15`
+   and tests `3C5@1A/@1B/@1E` flags; these flags are written by `8A3E6`/
+   `8A737`/`88B02`/`884AF` paths.
+
+*Consequence:* "PCC feedback" in the battery controller cannot be equated
+to the Modbus PCC words `0x0488`/`0x0493...` or to the DM P2 value without
+further evidence. The DS uses mailbox fields and local feedback (`3B7`,
+`3BD`, `3C4`), whose physical sign/scale and mapping to grid, LOAD/EPS or
+internal sensing are unresolved. Any causal statement about the 10–50 W
+difference must remain at the level of verified equations plus explicitly
+labeled input assumptions. **Refinement (2026-12-21, §9.15):** the DS
+mode-2 `0x4D03` path does reach `p45A@34/36/38`, but the DM builder for that
+path reads `p3b7@2A/2C/2E`; those are 500-sample averages accumulated from
+DM `p17@26/@28/@2A`, which combine **CHINT DTSU666 phase-power readings**
+with an internal clamped `pf@06/3` term. They are therefore neither raw
+forwarded CHINT registers nor purely internal corrected power; see §9.15 for
+the exact decoder, slot sum, averaging and 10 W packet quantisation chain.
+
+#### 9.14.10 State-transition diagrams (static, verified branches)
+
+**V120 handler + regulation**
+
+```
+DS reset 89CB3: Gdes=0; U=+88000; L=-88000; P4=P5=0; targets=0;
+                 enable 3C4@20=1; count 3C4@22=1; F26=0
+B2/00 parse 8DAE5 -> handler 8C5E8:
+  always: P4=clamp(field4,0,88000), P5=field5; clamp Bup/Blo ±88000
+  enable==1 --> Gdes=r2; Tup=r0; Tlo=r1; status38.bit3 = |Gdes+3C2@14|>9
+  enable==0 --> Gdes=0; if F15A==00: Tlo=old@1C,Tup=old@16
+                 else: Tlo=max(Blo,old@1C), Tup=max(Blo,old@16)
+  enable>1  --> P4/P5 only (no Gdes/target update)
+
+regulation 87BA5 (each pass):
+  [U,L ramp 0.7] -> [F30,F32 filters 0.05] -> [enable=1? deadband counters -> F26]
+       -> [Z=3C2@28 dwell 600 selects min(g,-r0)/max(g,-P5)/g+H(+max packet)]
+       -> (5/50 divider @09; 50 if bit6 else 5) Q=Z+(y-x)+b+e -> R24 slew ±445 every pass
+       -> A3C=clamp(Z+y,±scale) -> R1e=clamp(old + 0.340168*A3C - 0.329598*A3C_old,
+                                                base±scale) -> 3C4@24 LPF 0.059
+       -> arg = (f>1 or en==0) ? 3C4@26 : R24+R1e
+       -> helper 8AF8C: bounds ramp 0.7 toward U/L (or alternate flag branches)
+          return clamp(arg,Blo,Bup)
+       -> 8C6FE: factor 3C2@20 ±0.002/pass, gate B<300,L<0.9,-100<x<-0.01;
+          multiply/replace bound, return
+       -> 876AA: 4-channel allocation and output flags (3B7@2E/2F, 3CF@26/28)
+```
+
+**V112 handler + regulation**
+
+```
+DS reset 89BC8: Gdes=0; U=+88000; L=-88000; P4=P5=0; targets 3C2@32/@2E=0;
+                 enable 3C4@18=1; count 3C4@1A=1; F26=0
+B2/00 parse 8D716 -> handler 8DC73:
+  always: Gdes=r2; P4=clamp(field4), P5=field5; clamp Bup/Blo
+  enable==1 --> Tur=r0->3C2@32; Tlr=r1->3C2@2E
+  enable==0 --> if F15A!=0 store targets; else retain previous targets
+  (no forced Gdes=0, no V120 previous-value copy)
+
+regulation 88507 (each pass):
+  [U,L ramp 0.7] -> [F2c filter 0.05 on y-c] -> [P4/P5 hysteresis; Passive
+  P4=P5=0 keeps F26=0] -> [Z=3C2@26 dwell 600 -> g+3C2@30 in Passive]
+  -> (5/50 divider @0B; 50 if bit6 else 5) 3C2@28 = Z+(y-x)+b+3C4@20 -> R20 slew ±445 every pass
+  -> A24=clamp(Z+y,±scale; count>1 rule)
+  -> F14=clamp(old+0.340168*A24-0.329598*A24_old, (R20-b)±scale)
+  -> arg=R20+F14
+  -> helper 8AF50: bounds ramp 0.7 (state 3C2@0E/@12) -> H=clamp(arg)
+  -> 3B7@26 = -(H-b), ×1.065 if negative, cap -200 if F15A; post-code may set -1.0 if flag2A/L<0.9
+  -> factor 8C3DC (state 3C2@16; same ±0.002 gate) -> 87BEB allocation
+     (3CE@26/28, 3B7@28/29)
+```
+
+#### 9.14.11 2026-12-19 command-sequence replay and offline simulation
+
+The preserved control-audit snapshot for session
+`bc71b485-ba6f-49b8-9e59-b0819d16f0a2` (2026-12-19 10:03:59–10:57:49 UTC)
+contains 14 verified schedule/mode writes in this order: mode 3 with stored
+`0/0/0`; schedules `0/50/200`, `0/15/200`, `10/15/200`, `10/30/200`,
+`100/30/200`, `−53/30/200`, `400/30/200`, `0/100/200`, `0/320/400`,
+`0/240/400`, `0/66/400`, `0/50/400`; then restore schedule `0/0/0` and
+mode 0. The earlier 08:52 session wrote `0/50/400`, `0/60/400`,
+`0/60/400` (Gdes 32), `0/60/400`, `0/136/400`, `0/100/400`, then restored;
+the 14:49 session (PV ~190 W) replayed `0/50/400`, `0/50/200`, `0/100/200`,
+`0/100/400`, `0/50/400`, restore.
+
+Offline replay was executed only against the transcribed static models
+(`/tmp/opencode/simulate_ds_passive.py`, not repository code) with:
+enable=1, P4=P5=0, reset initial state, and either (a) all feedback inputs
+zero or (b) an explicitly synthetic nonzero feedback tuple (`x=-10, y=5,
+b=50`, other terms 0) to exercise state branches. Because the DS control-pass
+rate is not statically established, replay was performed in control passes
+(1000 per command phase in the included sequence) rather than claiming
+seconds.
+
+Verified replay observations:
+
+* For every schedule command in the list, both handler models store the same
+  effective schedule values (`g`, `Tup`, `Tlo`) at their respective
+  addresses; U/L ramps converge to the written bounds in both variants.
+  The 0/320/400 trigger and later 0/50/400 write leave U/L and Gdes at the
+  same final values in both models.
+* With zero feedback, both variants return `final_arg=0`; the internal
+  filters differ (`V120 F30=0,F32=0` vs `V112 F2c=0`) and the two
+  relocated 5/50 update counters run independently. With the synthetic
+  nonzero feedback, the two models reach different internal states and
+  outputs (V120 `final_arg=-70`, V112 `-80` at the tested parameters),
+  demonstrating that the remapped state and packet gating equations
+  are not behaviorally equivalent even in a simple same-input check.
+* Replay of the same final command `0/50/400` reached directly from reset
+  versus through `0/320/400` produced identical steady-state values after
+  3000 passes under the tested constant synthetic nonzero input. Thus each model's
+  exponential ramps, filters and counters settle when inputs/flags are held
+  constant; the preserved experimental difference between ARI S1 (+10.8 W)
+  and L12 (+50 W) at identical `0/50/400` cannot be explained solely by
+  these slow linear states with constant inputs. It requires a persistent
+  difference in at least one gating/feedback input (e.g. `3C4` packet
+  mode/fields, `3C5@22` flag bits, `3C6@26`/`3C2@38`/`3C2@2A` branch flags,
+  `3B7`/`3BD` feedback, or the physical plant) or a latched branch that the
+  replay did not switch off. Any explanation naming a specific latch without
+  measuring those internal inputs would be speculation.
+* Handler-only replay also verifies a concrete reporting/state difference:
+  with flag=0 and `F15A` nonzero, V120 overwrites both targets with
+  `max(Blo, previous)` (the zeroed-r0 asymmetry) while V112 stores
+  `Bup`/`Blo` directly and always stores Gdes regardless of flag; with
+  `F15A=0`, V112 leaves targets untouched and still updates Gdes, whereas
+  V120 restores previous targets and forces Gdes=0.
+
+How to make the remaining replay decisive: capture or infer the runtime
+values of `3C4@20/@22`, `3C4@26/@28/@2A`, `3C5@22` bits, `3C6@26`,
+`3DF`/`3E8`/`3E9` status flags and `3B7/3BD` feedback, or perform a read-only
+passive capture
+of the internal DSP serial/mailbox path if physically accessible; otherwise
+use independently measured AC/DC boundary data as in the existing
+energy-balance plan and do not claim a unique firmware cause.
+
+#### 9.14.12 Documented influences and no configurable algorithm selector
+
+The extended trace confirms the §9.14.4 conclusion: no reviewed documented
+Modbus register or menu field selects the V120 vs V112 DS regulation law.
+Newly confirmed influences are internal rather than Modbus settings:
+
+* `3C4@20`/`3C4@18` enable flag, `3C4@22`/`3C4@1A` count, and the
+  `3C4@26/@28/@2A` (V120) / `3C4@1E/@20/@22` (V112) mailbox fields are
+  written by the DM→DS mode-0 packet and switch handler/regulation branches
+  (Gdes zeroing/force, scale source, target bounds, helper argument and
+  previous-target merge). No reviewed Modbus write path reaches these fields
+  directly; they can change under DM internal modes or updates.
+* `3C5@22` bits 4–15 (bit6 divider period; bits7/9 alternate helper/scale
+  branches), `3C5@1A/@1B` (`F15A` handler fallback / V112 `3B7@26` clamp),
+  `3C5@1E/@1F` (`F15E` helper per-channel array path), `3C6@24/@25`,
+  `3C2@38`/`3C2@2A`,
+  `3DF@36/@38`, `3DE@38`, `3CD@3C bit2`, `3E8/3E9@38` select alternate
+  helper/scale/error paths and are written by DS state/mode functions, not
+  a documented user register.
+* `3B7` feedback terms are written by the DM mailbox parser and DS channel
+  loops. `3BD@16`/`3BD@18` are written in DS `8A502` (V120) / `8A40F`
+  (V112) from per-channel DS state structs (`0xF440`/`0xF400` state,
+  `0xEF46[i]` values) through helpers `8EBF7`/`8F9F0` (V120) or
+  `8E8BA`/`8F704` (V112); `3BD@16` is the `b` term in V112 `3B7@26` and
+  both enter regulation branches. Their physical mapping and runtime values
+  remain unproven; exact structural derivation is in §9.15.
+* The only user-facing influences remain Passive mode `0x1110=3`, schedule
+  `0x1187/6` (Gdes/Blo/Bup), timeout `0x1184/2` and the unrelated ARM
+  control registers already classified in §9.14.1/4; none changes the DS
+  code path.
+* Firmware constants (`0.7`, `0.05`, `0.002`, 500/600 counters, 445 slew,
+  `±88000`, etc.) are fixed in code; no non-reviewed menu/EEPROM selector
+  was found. A firmware migration or manufacturer-provided DS equation/state
+  definition remains the only documented route to the V112 behavior.
+
+**Updated evidence classification for §9.14.6–§9.14.12.** *Verified static:*
+complete core state address map and direct writers/readers listed above;
+handler exact flag-0/1 semantics including V120 asymmetric `max(Blo,..)`
+merge and V112 unconditional Gdes; reset values and absence of per-command
+reset; exact V120/V112 ramp, filter, counter, slew, clamp, offset, helper
+bound and derate-factor equations and thresholds; mode-0 mailbox parser
+branch fields and additional handler call sites; offline replay under the
+stated assumptions and the fact that each model converges to a
+history-independent steady state for constant inputs/flags (while V120 and
+V112 internal states and factor outputs still differ from each other). *Probable inference:* internal state/filter roles and
+packet fields are power/current-control intermediates; the 0x340168/0x329598
+rounding constants are filter corrections; the final routines allocate
+battery/phase commands. *Unproven:* physical identity/sign/scale of each
+`3B7/3BD/3C4` feedback field, exact DS pass rate/timing, exact runtime flag
+values in historical Passive windows, causal attribution of any specific
+branch to the observed 10–50 W non-repeatability or Labor/ARI difference,
+and physical converter/PWM mapping.
+
+### 9.15 DM mailbox modes, CHINT-derived PCC feedback, `3B7@26` and `3BD` channel sums (2026-12-21)
+
+This section records the follow-up static trace of the DM→DS mailbox, the
+DM CHINT meter master/decoder and the DS `3BD` helpers. All addresses are
+C28x disassembly word addresses as in §9.10–§9.14; no device was contacted
+and all feedback examples below are synthetic.
+
+#### 9.15.1 DM→DS `0x4D03` packet modes and buffers
+
+* **Builders / parsers / dispatch.** V120 DM builder `8E782` and V112 DM
+  builder `8E958` build the `0x4D03` packet read by DS `88B02` (V120) and
+  `88B0B` (V112). Word `0x16` is the mode byte; DM cycles it `0→1→2→3`
+  from `p262@0D` (V120) / `p409@33` (V112). The DS input/output mailbox
+  buffers are swapped between builds: V120 input `0x11600`, output
+  `0x11640`; V112 input `0x11640`, output `0x11600`. Both parsers validate
+  the checksum/tag (checksum word `0x27`, tag `0x4D03`) before dispatch.
+* **Mode 0.** Writes the feedback/control field group `3B7@06/@08/@0A/@0C/
+  @16/@00/@02/@04/@0E`, `3CC@3E`, `3DF@32/36/37/39` and calls `8F7AB`
+  (V112 `8F152`), which writes `3C4@20/@21/@22` (V112 `3C4@18/@19/@1A`) and
+  `3C4@26/@28/@2A` (V112 `3C4@1E/@20/@22`); when enable is 0 it also writes
+  `3C2@16/@1C` (V112 `3C2@32/@2E`). The numerous mode-0 prefix differences
+  between V120 and V112 were listed in §9.14.7–§9.14.8 and were not all
+  re-classified physically.
+* **Mode 1.** Copies the mode words into the DS `3E5`/`3E4` pages: V120
+  words `0x17..0x21` → `3E5@24..2E`; V112 words `0x17..0x20` →
+  `3E4@1A..23`.
+* **Mode 2 (PCC/telemetry feedback).** DM words are:
+  `0x17..0x19 = uint16(1000 × pf@2E/30/32)`;
+  `0x1A..0x1C = i16(p17@16/18/1A)`;
+  `0x1D..0x1F = i16(0.1 × p3B7@2A/2C/2E)`;
+  V120 additionally packs two 32-bit values at words `0x20/0x21` and
+  `0x22/0x23` (high word then low word, from `94277`/`9428B`). DS writes the
+  scaled unsigned fields to `3B8@20/22/24`; it writes `3B7@14/16/18` (V112
+  `3B7@10/12/14`) from words `0x1A..0x1C`; and it writes
+  **`p45A@34/36/38 = 10 × i16(word 0x1D/0x1E/0x1F)`** (V120 `88C82..88C99`,
+  V112 `88C70..88C87`). V120 also unpacks the 32-bit words into
+  `3B7@1A/@1C`; V112 mode 2 has no such 32-bit write. Thus the `p45A` phase
+  values are 10 W-quantised (`i16(0.1 × p3B7)` then ×10), not a direct raw
+  register forward.
+* **Mode 3.** Writes a raw uint16 (`0x17`) to `3C2@14` (V120) / `3C2@30`
+  (V112), three `i16 × 0.01` fields (`0x18..0x1A`) to
+  `p45B@10/@12/@14`, and V120 additionally word `0x1B` to `3B7@04`; V112 has
+  no word `0x1B` write.
+
+*Consequence:* mode 2 is not a read-only telemetry mirror. It writes DS
+feedback (`3B7`, `3B8`, `p45A`) and must be included in any state/flag
+comparison of V120/V112, but its exact mapping to grid vs LOAD/EPS vs
+internal metering remains physically unproven.
+
+#### 9.15.2 DM is the CHINT DTSU666 master; decoder and PCC accumulation
+
+The Modbus RTU master for the CHINT meter lives in the **DM** firmware
+(`ESHV_DM.bin`), not in ARM:
+
+* **Transport setup.** V120 DM `9237C` initializes channel 1 TX buffer
+  `0x1001E`, RX buffer `0x100C0`, callback `0x9429F`, length `0x80`;
+  `93C61` initializes channel 0 DSP frame buffers `0xFD40`/`0xFEC0`.
+  Request builder `930FF` emits FC03/FC04 frames: byte 0 slave address
+  `@p1F@0D+1`, byte 1 function `3/4`, bytes 2–3 register address `AH`
+  big-endian, bytes 4–5 count `XAR4` big-endian, bytes 6–7 CRC16 from table
+  `939F3`/`9B71C`/`9B81C`; queues channel 1 via `9306D`. Response reader
+  `901F7` checks response length/address/CRC, copies payload bytes, and has
+  an `AA AA BB BB` special branch when `@p262@11==1`.
+* **Scheduler.** V120 `8D570` queues `0x0006` count 2 (identifier/ratios),
+  then `0x200C` count `0x16` (22 registers = 11 big-endian F32 values);
+  state 2/4 use `0x000C` count `0x18` (`8E5FC`) and `0x080C` count `0x16`
+  (`8F775`); retry counter `0x1000F` caps at 3. V112 has the equivalent
+  request family in its scheduler around `8D716`; V120 is the fully
+  instruction-verified decode below, and V112 auxiliary parser addresses
+  remain a follow-up item.
+* **Identity/ratio read `0x0006` count 2.** Parser `8D998` reads two I16
+  words: `IrAt` (CT ratio) is stored as float at `0x10040[slot]`;
+  `UrAt` (PT ratio) is stored as `0.1 × UrAt` at `0x7E0[slot]`.
+* **Full read `0x200C` count 22 (`0x16`) — 11 big-endian F32 fields in
+  order `Ia, Ib, Ic, Pt, Pa, Pb, Pc, Qt, Qa, Qb, Qc`.** Parser `8D998`
+  decodes four values with scale `0.001 × IrAt` (`Ia, Ib, Ic, Pt`) and seven
+  values with scale `0.1 × IrAt × (0.1 × UrAt) = 0.01 × IrAt × UrAt`
+  (`Pa, Pb, Pc, Qt, Qa, Qb, Qc`). `Pt` and `Qt` are decoded but not consumed
+  by the downstream `91726`/`90663`/`89952` calls. The two meter slots are
+  selected by `p1F@15` (`0`/`1`); each per-field array has two slots and the
+  `p16`/`p17` fields are sums over both slots.
+* **Current/rational path `91726`.** Takes `al = p1F@15`, `r0=Ia`,
+  `r1=Ib`, `r2=Ic`; writes per-slot arrays `3D8`/`3DC`/`3D0`; if
+  `p18@11` is mode 3 or 7 it zeroes `p16@36/38/3A` instead; otherwise
+  `p16@36 = sum(slot 3D8)`, `p16@38 = sum(slot 3DC)`, and
+  `p16@3A = sum(slot 3D0)`.
+* **Active-power path `90663`.** Takes `al = p1F@15`, `r0=Pa`, `r1=Pb`,
+  `r2=Pc`; writes per-slot arrays `3D4`/`3E4`/`3E0`. It also reads internal
+  DM `pf@06` (`0x3C6`, written by the clamped routine ending at `940E8`;
+  clamp constants are approximately ±300) and computes:
+  * `p17@26 = sum(slot 3D4) + (1/3) × pf@06`
+  * `p17@28 = sum(slot 3E4) + (1/3) × pf@06`
+  * `p17@2A = sum(slot 3E0) + (1/3) × pf@06`
+  * `p17@2C = sum(all six slots) + pf@06`
+  Mode `p18@11 == 3` or `7` zeroes `p17@26/28/2A/2C`.
+* **Additional phase calculation `89952`.** Consumes `Pa,Pb,Pc,Qa,Qb,Qc`
+  plus the internal arrays and writes `p3E3@00/04/08` (and related internal
+  quantities); it is not on the `p45A` derivation below. Its exact physical
+  role was not needed for this conclusion and remains unproven.
+* **Accumulation/average to `p45A`.** V120 accumulator `8BABC` adds
+  `p17@26 → p3B6@1A`, `p17@28 → p3B6@1C`, `p17@2A → p3B6@1E` and
+  `p16`/other terms to other `p3B6`/`p3B7` fields, increments the 500-sample
+  count (`p3B8@20`), and calls average routine `8D0DE` at ≥500; `8D0DE`
+  scales `p3B6` by `1/count`, so V120 `p3B7@2A/2C/2E` are the 500-sample
+  averages of `p3B6@1A/1C/1E`, and V120 mode 2 (`8BE7A`) sends
+  `i16(0.1 × p3B7@2A/2C/2E)` to packet words `0x1D..0x1F`.
+  **Correction (2026-12-22, verified by §9.16.2):** V112 uses different
+  field addresses. V112 accumulator `8BA63` adds `p17@24/26/28` to
+  `p3B6@14/16/18`; average `8CBF7` writes `p3B7@1E/20/22`; mode-2 helper
+  `8C5A8` (branch `8C5EF`) sends `i16(0.1 × p3B7@1E/20/22)` to packet words
+  `0x1D..0x1F`. DS `88B02`/`88B0B` mode 2 then writes
+  `p45A@34/36/38 = 10 × i16(word)` in both builds (×10 → 10 W steps).
+  V112 also accumulates `CALL(0x93804)` into `p3B6@1A` (separate total path
+  `p35F@2E`, gated by `p35F@1B`), not into the phase `p45A` fields.
+
+*Consequence:* the reported DM/DS phase power path is **mixed**: it contains
+both CHINT-decoded phase-power samples and the internal clamped `pf@06/0C`
+term, averaged over a 500-sample window and quantised to 10 W at the packet
+boundary. It is not a pure internal corrected-power value and not a raw
+CHINT register forward. **Update (2026-12-22):** §9.16.1 proves
+`pf@06/0C` is the ARM-configured PCC power bias (`0x1069`), and §9.16.2
+shows `p45A@34/36/38` is consumed by the DS reporting path, not by the
+`87BA5`/`88507` battery-regulation input equations.
+
+#### 9.15.3 Verified `3B7@26` and `0x5303` residual path
+
+* **V120.** `3B7@26` is reset/written to `25.0` at `8A179` and used in a
+  threshold/filter at `896BA`; it is not the V112 residual. V120 DS `0x5303`
+  builder `8B7EB` writes packet word `0x14 = 0` explicitly, and the V120 DM
+  parser ignores it. `p1C@26` exists in V120 DM too but is a local DM
+  limit-control variable unrelated to DS.
+* **V112.** DS reset clears `3B7@26` at `8A074`. Regulation `88507` computes
+  it at `886C1..886C9` as **`3B7@26 = b − H`**, where `b = 3BD@16` (read at
+  `886C1`) and `H` is the helper-bound result from `8AF50`. Negative values
+  are multiplied by `1.065` (`3F8851EC`, `886CE..886D7`); if `F15A` is
+  nonzero the value is clamped to at most `−200` (`886D9..`). The post-code
+  at `886EB..88727` sets `3B7@28/@29` and may force `3B7@26 = −1.0` when
+  `3C2@2A != 0`, `3C5@22` bits 7/9 are clear, `3E8@38 == 0`, and
+  `L < 0.9`.
+* **V112 `0x5303` builder `8B026` / DM parser `8B06E`.** Builder word
+  `0x14` is `0` if `p3DE@36` bit 3 is set; else `0xFFFF` if
+  `−10 < 3B7@26 < 0`; else `i16(0.1 × 3B7@26)`. DM parser at
+  `8B153..8B15A` does `p1C@26 = 10 × i16(word 0x14)` (so sentinel `0xFFFF`
+  → `−10.0`), and `898E0` uses `p1C@26` in a min/max limit clamp with
+  `±0.02` thresholds that propagates into `p1C@14/@16`. Thus V112 has a
+  verified DS→DM residual/limit channel with a sentinel encoding that V120
+  lacks at this location.
+
+#### 9.15.4 Structural origin of `3BD@16/@18` (per-channel helper sums)
+
+* **Builder functions.** V120 DS `8A502` and V112 DS `8A40F` normalize and
+  combine three product terms into `3BD@10/@12/@14`:
+  * V120: `(1/count) × (p3C1@10 × p3E9@2C)`,
+    `(1/count) × (p3C1@12 × p3E9@2E)`,
+    `(1/count) × (p3C1@14 × p3E9@30)`;
+  * V112: same forms with `p3E8@2C/@2E/@30`.
+  `3BD@0E` is `0` when `3BD@14 == 0`, otherwise `3BD@10 + 3BD@12 + 3BD@14`.
+  The builder then writes `3BD@16 = helper_A()` and `3BD@18 = helper_B()`.
+* **Helper `3BD@16`** (`8EBF7` V120 / `8E8BA` V112): loops four 64-word
+  channel structs at `0xF440` (V120) or `0xF400` (V112), state byte at
+  `+0x3F`, substate at `+0x3E`, value `0xEF46[i]`. It includes a channel only
+  when state is `1` or `2`, or state is `5` with substate `1`, **and**
+  `0xEF46[i] > 0`; it returns the sum of included values.
+* **Helper `3BD@18`** (`8F9F0` V120 / `8F704` V112): same four structs,
+  includes state `3` or `4`, or state `5` with substate `2`, and sums
+  `0xEF46[i]` **without** a sign filter.
+* **Regulation consumers.** Both values are read in the DS regulation
+  functions: V120 `87BA5` uses `3BD@18` in the filtered/ramp path and
+  `3BD@16` in the `3C2@34` sum, the `3C2@3C`/factor branch and the
+  `3B7@2E/@2F` post-allocation flag decision; V112 `88507` uses `3BD@18`
+  in the filter `3C2@2C` and `3BD@16` in the `3C2@28` sum, the factor/scale
+  branch, the residual `3B7@26`, and the `3B7@28/@29` post-allocation flag
+  decision.
+* **Physical identity.** `0xEF46[i]` and the per-channel state/substate
+  values are DS internal channel/allocator state, not documented Modbus
+  registers; their physical sign/scale and the meaning of the four state
+  values remain unproven. What is verified is that they can discontinuously
+  toggle `3BD@16` (including by sign/state filtering) without any Modbus
+  schedule change.
+
+#### 9.15.5 Extended offline simulation (hypothesis falsification, not calibration)
+
+`/tmp/opencode/simulate_ds_passive.py --extended` now adds CHINT decoding,
+slot-summed `p16`/`p17` → 500-sample average → `0x4D03` mode-2 `p45A`
+modelling, the `3BD@16/@18` helper state rules, and parameter sweeps; the
+reproducible CLI output is
+`/tmp/opencode/simulate_ds_passive_extended_output.txt`. All simulation
+inputs are synthetic and no result is a measurement of ARI or Labor. Key
+results:
+
+1. **Schedule/`Blo` alone does not separate the variants' final bounded
+   command.** With zero feedback, both V120 and V112 produce the same
+   `final_arg = −Blo` for every tested `Blo` (0…400) at `0/Blo/400`; V112
+   additionally reports `3B7@26 = −1.065 × Blo` (e.g. `−53.25` at
+   `Blo=50`). With synthetic nonzero feedback (`x=−10,y=5,c=0`), `Blo=0`
+   gives V120 `−20` vs V112 `−30`, and `Blo=50` clamps both to `−50`.
+2. **Feedback and branch flags change the result while bounded parameters
+   stay fixed.** At `0/50/400`, sweeping synthetic `b = 3BD@16` from −50 to
+   100 leaves both bounded outputs at `−50` for `b < 50`, then shifts V120
+   to `−70` and V112 to `−80` at `b=50`, with V112 `3B7@26=−31.95` instead
+   of `−53.25` at `b=0`; `count=2` gives V120 `−50` vs V112 `−80`;
+   `bit3C5_9` switches both to `−88000`; `F15A` forces V112 residual
+   `−200`. `c = 3BD@18` changes the pre-filter states (`f30`/`f2c`) even
+   when the bounded steady output is clamped.
+3. **`3BD` channel-state toggles are discontinuous.** A single synthetic
+   `0xEF46=50` channel contributes 50 to `3BD@16` in states 1, 2, or
+   5/sub1, and 0 in states 3, 4, or 5/sub2; negative values contribute 0 to
+   `3BD@16` but do propagate in `3BD@18`. V112's residual then moves
+   directly with that hidden channel state.
+4. **CHINT mixing/quantisation is concrete.** With `IrAt=100`,
+   `UrAt=100`, raw `Pa=1` decodes to 100 W and a 500-sample run yields
+   `p45A@34=100`; `Pa=100` plus internal `A=60` yields `p17@26=120` and
+   `p45A@34=120`; internal `A=60` alone yields `p17@26=20` and
+   `p45A@34=20`. A 250-sample run at 100 W CHINT-derived plus 250 at 0
+   yields `p3B7@2A=50`. `p45A` examples show 10 W steps (95→90, 99.9→90,
+   100→100, 109.9→100; tabulated model uses truncating `i16`).
+5. **Negative replay result sharpened.** The earlier constant-input replay
+   already showed each model converges to a history-independent steady
+   state; the new sweeps show that plausible hidden variations
+   (`3BD` channel state, `3C5`/`F15A` flags, count/scale branches) are
+   sufficient to move residual/output without any user schedule change.
+   Therefore the observed ARI +10.8 W vs +50 W at identical `0/50/400`
+   cannot be attributed to the schedule value alone; it requires a
+   persistent internal state/flag/feedback or plant difference.
+
+#### 9.15.6 Prioritized settings/influences and remaining unknowns
+
+Ranked by static causal proximity to the observed low-power behavior:
+
+1. **Firmware/DS regulation law (unconfigurable via reviewed Modbus).**
+   V120 and V112 differ in state addresses, filters, residual/limit path and
+   `3B7@26`; this remains the primary structural difference. No documented
+   Modbus selector switches the V112 law to the V120 law.
+2. **Hidden DS per-channel state/substate and `0xEF46` (`3BD@16/18`).**
+   Highest-leverage internal input because `3BD@16` directly enters V112
+   `3B7@26 = b − H` and both regulation branches; no reviewed register
+   writes these fields. Exact physical meaning is unproven.
+3. **Other internal flags/feedback (`3C4` enable/count/fields, `3C5@22`,
+   `3C6@24/25`, `3DF`, `3DE`, `3E8/3E9`, `F15A`, `F15E`) and mailbox
+   mode-0/2/3 fields.** Verified to switch branches or scale paths; runtime
+   values in historical sessions are not captured in Modbus telemetry.
+4. **Passive schedule `0x1110/0x1187/6` (Gdes/Blo/Bup).** Documented user
+   control and verified to bound/clamp both variants; in the offline model
+   `Blo=50` creates a 50 W lower bound and `Blo=320` changes the bound while
+   the slow linear states alone do not retain history under constant
+   feedback. It is a real influence on the command envelope, but not
+   sufficient by itself to explain ARI 10.8 W vs Labor ~44–50 W.
+5. **CHINT DTSU666 population/ratios/readings.** Verified to enter DM
+   `p16`/`p17` → `p3B7@2A/2C/2E` → `0x4D03` mode-2 `p45A`/reported PCC
+   path and to mix with internal `pf@06`; ratios/values therefore affect
+   reported PCC with 10 W packet quantisation. Whether this path feeds the
+   DS Passive regulation law itself (beyond reporting) was not established,
+   and no configuration write was tested.
+
+**Evidence classification for §9.15.** *Verified static:* `0x4D03` mode
+dispatch/buffer swap and mode-2 field→DS destination mapping, including
+`p45A@34/36/38 = 10 × i16(0.1 × p3B7)`; DM CHINT master request/response
+functions and scheduler on V120; `8D998` ratio/11-field decoder scales and
+slot sums; `91726`/`90663` formulas including `pf@06/3` contribution and
+mode 3/7 zeroing; `8BABC` accumulation and `8D0DE` average mapping to
+`p3B7@2A/2C/2E`; V112 `3B7@26 = b − H` computation, ×1.065/clamp/post-
+override and `0x5303`/DM-parser `8B06E` word-`0x14` sentinel handling; `8A502`/
+`8A40F` `3BD@0E/@16/@18` builders and helper state/sign filters; offline
+extension outputs listed above. *Probable inference:* `p45A` is a
+reported PCC-like phase-power feedback; `3BD@16/18` represent per-channel
+power quantities; `0xEF46` is a channel power accumulator. *Unproven:*
+physical identity/sign/phase label of CHINT-derived vs internal terms and
+`pf@06`, why `p45A` and DS regulation inputs differ, runtime values of
+channel state/`0xEF46`/flags in historical ARI/Labor windows, V112
+auxiliary CHINT parser address mapping, and any causal uniqueness of a
+specific firmware branch for the 10–50 W observation.
+
+### 9.16 Completion addendum: ARM `0x20` protocol routes, corrected V112 PCC mapping, `p1C@26`, low-power branches and preserved-target replay (2026-12-22)
+
+Method: read-only static disassembly of the same official `V120005` and
+`V112351` ARM/DM/DS binaries, including repaired C28x decoders and the
+offline model in `/tmp/opencode/simulate_ds_passive.py` (copied outside Git
+to `.private-evidence/offline-simulation-20261222/`). No device, gateway,
+production database, service or configuration was contacted or modified; no
+firmware was migrated. This section corrects and extends §9.15.2/§9.15.5;
+the earlier uncommitted research text is preserved and superseded only where
+explicitly marked here.
+
+#### 9.16.1 ARM→DM command `0x20` vs ARM→DS command `0x20` resolved
+
+The earlier open question about two header-`0x20` builders is resolved by the
+third frame byte, which selects the target DSP protocol:
+
+* `55 AA 02 … 20 00 …` (protocol 2) is received/dispatched by **DM**.
+  V120 receiver `0x910A3` synchronises on bytes `55 AA 02` and stores the
+  incoming post-sync bytes starting at `FE00[1]`, so `FE00[3]` is frame byte 5
+  (command `0x20`); the command dispatch at `0x8DB93` routes `0x20` to
+  `0x88174`. V112 uses the swapped receive buffer `FD40`; its command-`0x20`
+  handler is `0x87804` (same index relationship for the received frame).
+* `55 AA 01 … 20 00 …` (protocol 1) is received by **DS**. V120 DS receiver
+  `0x8DB45` explicitly checks `55 AA 01` (`0x8DB56..0x8DB5C`), so the second
+  builder cannot write DM `pf`; V112 has the corresponding DS protocol path
+  (`0x29F18`, called at init `0x16A2` and periodically at `0x5017E`).
+
+**V120 complete periodic `0x1069 → pf@06` path (verified static):**
+
+1. Config storage base is `0x04001900`; `+0x2A` = `0x0400192A` corresponds to
+   documented register `0x1069` (PCC power bias). `+0x2E` (`0x106A`,
+   PCC Purchase Control enable byte) and `+0x30` (`0x106B`, purchase power
+   limit word) are adjacent fields.
+2. ARM builder `0x2966C` (called at startup from `0x16A2`, and periodically
+   from `0x43D6E` when a 16-bit counter at state `+0x20` reaches 300
+   scheduler counts, compare `#0x12C`) builds a protocol-2 frame in buffer
+   `0x0400118E`: `length=0x18`, source byte from `0x040003C9+4`, command
+   `0x20`, sub-byte `0`. It reads `ldrh [0x0400192A]` and writes the high/low
+   bytes to **frame bytes 0x17/0x18** (`0x297B4..0x297BC`); byte `0x19` is
+   `0x106A`, and word `0x1A/0x1B` is `0x106B`. It computes CRC at
+   `0x297D0` and sends the 30-byte frame through `0x2D894`.
+3. DM handler `0x88174` reads `FE00[21]/[22]` (= frame bytes `0x17/0x18`),
+   combines big-endian signed 16-bit, converts `i32tof32`, and calls
+   `0x940E2`. That routine applies `maxf32 #0xC396` / `minf32 #0x4396`
+   (decoded IEEE immediate values **±300.224121 W**, approx. the manual
+   ±300 W limit) and stores **`pf@06`** at `0x3C6` (`0x940E8`). The next
+   handler reads frame byte `0x19` into `0x94196`, coercing anything equal to
+   1 to boolean `p19@0F` (purchase enable), and reads frame bytes
+   `0x1A/0x1B` through `0x940D9` (×100, clamp ≥0) into `p19@2A`
+   (purchase limit, ×100 W scaling).
+4. The second V120 builder `0x2A96C` (startup `0x16D6`, periodic/state
+   `0x5450E`) writes protocol 1 (`55 AA 01`), same command `0x20`, variable
+   length, sourced mainly from `0x04000C74` status/config and channel state.
+   It is a DS-destined status/config frame, not the `0x1069 → pf` frame.
+
+**V112 complete counterpart (verified static):**
+
+* Config base `0x04002F28`; `+0x2A` = `0x04002F52` (`0x1069`), `+0x2E` =
+  `0x106A`, `+0x30` = `0x106B`. ARM builder `0x28C10` (startup `0x166E`,
+  periodic `0x42634` under the same 300-count compare `#0x12C`) builds the
+  protocol-2 frame in `0x200120B0`, length `0x18`, command `0x20`, and reads
+  `ldrh [0x04002F28+0x2A]` into frame bytes `0x17/0x18`
+  (`0x28D4E..0x28D58`), plus byte `0x19` from `+0x2E` and word `0x1A/0x1B`
+  from `+0x30`. DM command-`0x20` handler `0x87804` (receive buffer `FD40`)
+  performs the same signed-BE parse and calls `0x9381F`, which clamps with the
+  same ±300.224 W immediates and stores **`pf@0C`** at `0x3CC` (`0x93825`).
+  It stores `0x106A` boolean at `p19@0D` (`0x938C1`) and `0x106B` ×100 at
+  `p19@24` (`0x93816`).
+* V112 DS-protocol builder `0x29F18` is the proto-1 status/config counterpart
+  and does not write DM `pf`.
+
+Thus `pf@06`/`pf@0C` is **not a power factor and not an internal sensor**;
+it is the ARM-forwarded, clamped PCC power bias register `0x1069`. The two
+observed raw zeros (and lack of stored nonzero evidence) therefore imply a
+zero bias term under the observed configurations, but cannot prove the
+runtime config value after all possible paths without internal capture.
+
+#### 9.16.2 Corrected V120/V112 CHINT-to-p45A chain and its separation from DS regulation
+
+All field addresses below are C28x word addresses/page-offsets; V112 addresses
+were verified independently and differ from the V120 offsets.
+
+* **CHINT transport and decode (both variants).** DM is the Modbus RTU master
+  on CHINT DTSU666. V120 scheduler `0x8D570` issues `0x0006` count 2 and
+  `0x200C` count `0x16` (22 registers = 11 big-endian F32:
+  `Ia, Ib, Ic, Pt, Pa, Pb, Pc, Qt, Qa, Qb, Qc`); state 2/4 uses `0x000C`
+  count `0x18` and `0x080C` count `0x16`, retry counter capped at 3. V112
+  scheduler `0x8D716` issues the same request families
+  (`0x200C`/`0x80C`/`0x30`) into its own state page `p35D`.
+  `0x0006` stores meter `IrAt` at `0x10040` and `UrAt×0.1` (V120 `0x7E0`,
+  V112 `0xD754`). Full parser V120 `0x8D998` / V112 `0x8D141` (V112 checks
+  answer length `0x2C`, loops four current/`Pt` fields and seven power/Q
+  fields) uses scales `0.001 × IrAt` for currents/`Pt` and
+  `0.1 × IrAt × (0.1 × UrAt)` for power/Q fields; each array has two slots
+  selected by V120 `p1F@15` / V112 `p35D@0B`.
+* **Current sums.** V120 `0x91726` stores `Ia/Ib/Ic` in arrays
+  `3D8/3DC/3D0` and writes `p16@36/38/3A = sum(Ia/Ib/Ic)` (V120 mode
+  `p18@11==3/7` zeroes them). V112 `0x90EF5` stores them in arrays
+  `3E4/3D0/3DC` and writes **`p16@34/36/38 = sum(Ia/Ib/Ic)`** (V112 mode
+  `p40C@0F==3/7` zeroes them).
+* **Active-power mixing with PCC bias.** Let `K = pf@06` (V120) or `pf@0C`
+  (V112), clamped ±300.224. V120 `0x90663` writes `r0=Pa,r1=Pb,r2=Pc` into
+  arrays `3D4/3E4/3E0` and computes:
+  * `p17@26 = sum(Pa) + K/3`
+  * `p17@28 = sum(Pb) + K/3`
+  * `p17@2A = sum(Pc) + K/3`
+  * `p17@2C = sum(Pa+Pb+Pc) + K`
+  * mode 3/7 zeroes `p17@26/28/2A/2C`.
+  V112 `0x8FEFA` writes `r0=Pa,r1=Pb,r2=Pc` into arrays `3E0/3D4/3D8` and
+  computes:
+  * **`p17@24 = sum(Pa) + K/3`**
+  * **`p17@26 = sum(Pb) + K/3`**
+  * **`p17@28 = sum(Pc) + K/3`**
+  * **`p17@2A = sum(Pa+Pb+Pc) + K`**
+  * mode 3/7 zeroes `p17@24/26/28/2A`.
+  The current code's V112 field rename therefore shifts both the phase field
+  offsets and the total offset by two 16-bit words relative to V120.
+* **500-sample accumulation/average and packet mode 2.**
+  * V120 accumulator `0x8BABC` adds `p17@26/28/2A` to
+    `p3B6@1A/1C/1E`, increments `p3B8@20`, and invokes average `0x8D0DE` at
+    count ≥500; average scales by `1/count` and writes **`p3B7@2A/2C/2E`**.
+    Mode-2 helper around `0x8BE7A` packs `i16(0.1 × p3B7@2A/2C/2E)` into
+    packet words `0x1D/1E/1F` (the same helper also packs internal `p17@16/18/1A`
+    into words `0x1A/1B/1C` and PF-page fields into `0x17..0x19`).
+  * V112 accumulator entry `0x8BA63` adds `p17@24/26/28` to
+    `p3B6@14/16/18`, increments `p3B8@14`, and invokes average `0x8CBF7` at
+    count ≥500; average writes **`p3B7@1E/20/22`**. The mode-2 branch of
+    helper `0x8C5A8` (entry around `0x8C5EF`) packs
+    `i16(0.1 × p3B7@1E/20/22)` into packet words `0x1D/1E/1F`, and packs
+    internal `p17@14/16/18` into words `0x1A..0x1C` (plus `pF` fields into
+    `0x17..0x19`).
+  * `0x4D03` mode-2 DS parser `0x88B02` (V120) / `0x88B0B` (V112) writes
+    `p45A@34/36/38 = 10 × i16(packet word 0x1D/1E/1F)` (10 W quantisation);
+    the same parser writes internal feedback `3B7@14/16/18` (V120) or
+    `3B7@10/12/14` (V112) from words `0x1A..0x1C`, not from the CHINT-derived
+    `p45A` phase average.
+* **Separation of reporting/threshold paths from battery regulation.**
+  * `p45A@34/36/38` is read by DS reporting builders V120 `0x86C62` /
+    V112 `0x86C5C` (scaled to DS→DM report fields); DS also separately
+    accumulates `p45A@1E/20/22/2A` at V120 `0x890CB..` / V112 `0x89AC4..`
+    and forwards `×0.001` into `p45B@0A/0C/0E/16` (`0x89209..` / `0x89B93..`).
+  * The DS battery regulation functions V120 `0x87BA5` / V112 `0x88507`
+    do **not** read `p45A` or `p3B7@1E/20/22/2A/2C/2E`; their inputs are
+    `3B7@00/02/04/06/08`, `3BD@16/18`, handler state regs (`3C2/3C4/3C5/
+    3C6`) and fixed limits. Thus the CHINT+`K` reported PCC chain is a
+    reporting/limit path, not directly the Passive regulation error term.
+  * The DM phase forces do enter two DM limit routines: V120 `0x8AE3D` /
+    `0x8C572` and V112 `0x8B40B` / `0x8C184` read `p17` phase values. V112
+    `0x8B40B` (and the V120 counterpart) normalises phase powers by phase
+    voltages and applies a fixed 0.9 factor in limit calculation, storing a
+    DM limit (`p1C@1A` etc.). Consequently `0x1069` can change DM
+    reporting and DM-derived limits, while no direct path to DS `88507`
+    battery command is established.
+
+#### 9.16.3 V112 residual `3B7@26 → 0x5303 → p1C@26` and V120 difference
+
+* V112 DS `0x88507` computes `3B7@26 = b − H` with `b = 3BD@16`, multiplies
+  negative results by `1.065` (0x3F8851EC), clamps to ≤−200 only when `F15A`
+  is nonzero, and post-code may force exactly `−1.0` when the flag/state
+  conditions at `0x886EB..0x88727` hold (including `L < 0.9`).
+* DS `0x5303` builder `0x8B026` encodes word `0x14` as: `0` if
+  `p3DE@36` bit3 set; `0xFFFF` if `−10 < 3B7@26 < 0`; otherwise
+  `i16(0.1 × 3B7@26)`. DM parser `0x8B06E` (at `0x8B153..0x8B15A`) writes
+  `p1C@26 = 10 × i16(word 0x14)`. Therefore the sentinel maps **every**
+  negative residual strictly between −10 W and 0 W to `p1C@26 = −10 W`;
+  non-sentinel negative/positive values quantise to 10 W steps via truncating
+  `i16`; values in `(−0.1,0)` also hit the sentinel, while small positives
+  truncate to `0`.
+* **Only consumer of `p1C@26` in audited V112 DM code** is the min/max limit
+  reduction in `0x898E0` (`0x89845..0x89927`): values below `−0.02` are
+  candidates for the lower bound accumulators `r5`/`p1C@16`, values above
+  `+0.02` for the upper-bound accumulator `r4`/`p1C@14` (with threshold
+  comparisons using ±0.02 constants, and optional `0x90B56` transform when
+  `p40C@2D` bit15 is clear); results are written to `p1C@14/@16`.
+  `0x8DAAD` consumes `p1C@14/@16` (multiplies by ~0.471 and divides by the
+  average of the three phase voltages, floored at 50 V) to produce clamps in
+  `p7@2C/@2E`. This is a DM limit/voltage-current bound path, not a direct
+  DS battery target; whether the sentinel affects actual limits depends on
+  the other runtime bounds and is not proven.
+* **V120 comparison.** V120 `3B7@26` is reset/written `25.0` (`0x8A179`) and
+  used in a threshold/filter at `0x896BA`, not as the V112 residual. V120
+  DS `0x5303` builder `0x8B7EB` writes word `0x14 = 0`; the DM parser ignores
+  it. V120 `p1C@26` is instead a locally computed positive limit
+  (`0x8A296`, product of `p1B@0A` and related factors) inside the same
+  min/max bound routine (`0x8A2EF..0x8A2FA`). Thus the DS→DM negative
+  residual channel with the −10 W sentinel is a V112-specific structural
+  addition.
+
+#### 9.16.4 Low-power / low-PF branches relevant to the observed 6–8 A PCC / capacitive-Q regime
+
+Verified branches (static; numeric constants in C28x IEEE/hex form):
+
+* **Reported PCC/CHINT quantisation and zeroing.** Both builds average phase
+  power over 500 samples, multiply by 0.1 and truncate to signed 16-bit in
+  the `0x4D03` builder, then DS multiplies by 10; the Python model reproduces
+  10 W step boundaries (e.g. 95→90, 99.9→90, 100→100, 104.9→100, 109.9→100
+  in the truncating model). V120/V112 modes 3 and 7 zero current/power
+  outputs (`p16`/`p17`) and thus produce zero PCC feedback in those modes;
+  CHINT slot scaling depends on meter `IrAt/UrAt`, not merely `0x1062`.
+  `0x1069` bias range is clamped ±300.224 W and split `/3` per phase; it is
+  added to **reported** phase/total PCC powers and to DM limit calculations,
+  not directly to the DS regulation variables.
+* **DS state thresholds/deadbands (both versions).** Handler sets status bit
+  `3C2@38 bit3` when `|Gdes + 3C2@14| > 9` (V120) and analogous V112
+  status when `Gdes`/target difference exceeds 9 W. Regulation helpers use
+  hysteresis/deadband counters of 500 passes, target dwell counters of 600
+  passes, update divider 5 passes (or 50 when `3C5@22 bit6` set), and
+  `±0.02`-class limit thresholds in the DM bound reduction. These are loop
+  counts, not measured seconds (DS pass rate is unproven).
+* **V112 residual/sign/hysteresis specifics.** In addition to the −10 W
+  sentinel and negative ×1.065 scaling above, V112 post-code forces
+  `3B7@26 = −1.0` when its flag conditions hold (including `L < 0.9`);
+  V112 helper/factor gates use `L < 0.9`, `b < 300` and
+  `−100 < x < −0.01` conditions (same fixed factor `±0.002` per pass in
+  `0x8C3DC`, V120 `0x8C6FE`). V112 regulation uses the simpler
+  `r1<P4 && r1>P5+200` / `r1>P4 || r1<P5` branch pair and immediate
+  `P4>100`/`P5<−100` thresholds, whereas V120 uses the different
+  `r1<0`, `r1>P5+200`, `r1≥r0−200`, `r1>0` branch tree. The V112
+  limit routine `0x8B40B` also applies a fixed 0.9 factor when converting
+  phase powers/voltages to limits.
+* **No verified capacitive reactive-current or PF-sign compensation law.**
+  The DS regulation equations consume active-power feedback variables
+  (`3B7`, `3BD`) and fixed constants; no equation was found that reads a
+  measured PF/Q term or applies a phase-specific capacitive reactive-current
+  compensation. `0x1060` (PCC meter control) has no verified DS/DM path;
+  `0x1038` Unbalanced Support is documented as per-phase current response
+  but has no verified consumer in these audited DS routines. The observed
+  6–8 A PCC current with near-zero active power and reactive Q cannot be
+  attributed to a located firmware PF branch from static code alone; it
+  remains a boundary/plant or untraced-DSP-path hypothesis.
+* **Implication for ARI vs Labor tens-of-W behavior.** The static chain
+  establishes multiple mechanisms that can create 10–50 W-scale differences
+  at low power (10 W truncation/quantisation, V112 −10 W sentinel, V112
+  forced −1 W residual, different regulation branch laws/state fields,
+  CHINT+bias mixing in reporting/limit paths), but none is shown to
+  deterministically produce the observed ARI +10.8 W vs Labor ~44 W at
+  `0/50/400`. Since `p45A` is not a `88507`/`87BA5` input and observed
+  `0x1069`/`0x106A/B` raw values are zero/unsupported, the persistent
+  ARI/Labor difference remains attributable to unmeasured internal
+  `3B7`/`3BD`/flag/channel state, DS pass timing, or plant/control-law
+  differences, not to a demonstrated configured bias or CHINT difference.
+
+#### 9.16.5 Documented/configurable influences: storage-to-algorithm status
+
+| Setting / documented control | Verified storage → algorithm path | Verified effect / limits | Evidence status |
+|---|---|---|---|
+| PCC power bias `0x1069` | ARM periodic proto-2 command `0x20`: `0x2966C`/`0x28C10` → frame bytes `0x17/0x18` → DM handler `0x88174`/`0x87804` → clamp ±300.224 W → `pf@06`/`0x0C` → DM `p17` phase/total mixing (`0x90663`/`0x8FEFA`) → `p3B6`/`p3B7` → mode-2 `p45A@34/36/38` + DM limit routines reading `p17` | `±300 W` manual; firmware clamp ±300.224; per-phase `K/3`, total `K`; affects reported PCC and DM limits; no direct DS `88507`/`87BA5` input; raw reads 0 both (mask unsupported), no stored nonzero | **Static verified route; runtime bias value unverified** |
+| Passive schedule `0x1187/6` (Gdes/Blo/Bup) | ARM handler `0x23540`/`0x21FB0` → runtime record → proto-1 `B2/00` frame → DS handler `0x8C5E8`/`0x8DC73` → regulation bounds/ramp/helper/factor | Documented user control; bounds/clamps active; V120/V112 handler merge/reset differences; `Blo` bounds command in both; no algorithm selector | **Static + physical command verified in earlier evidence** |
+| Passive mode `0x1110=3` | ARM mode handler/dispatcher `0x22A98`/`0x21570` → Passive schedule frame (no DS mode opcode) | Selects ARM Passive schedule path; DS has no separate Passive-mode branch selector | **Verified static/previous physical store** |
+| PCC Purchase Control `0x106A` | Same command-`0x20` frame byte `0x19` → DM `0x94196`/`0x938C1` boolean `p19@0F`/`0x0D`; consumed in DM purchase/limit routine `0x8C525`/`0x8C184` | Boolean (1→true, else false); DM limit/PCC arithmetic only; raw 0 both; not DS battery law | **Static verified; runtime disabled both** |
+| PCC Purchase Power Control `0x106B` | Same frame word `0x1A/0x1B` → DM `0x940D9`/`0x93816` ×100, clamp ≥0 → `p19@2A`/`0x24`; same limit routine | ×100 W scaling; raw 0 both (mask unsupported) vs ARI LCD 3.0 kW conflict; runtime effective limit unverified | **Static verified; runtime ambiguous** |
+| PCC Meter Control `0x1060` | V120 ARM persisted boolean field/UI response; no ARM/DM/DS consumer found; V112 response word unwritten/zero, no field/string | Cannot establish source-mode/fallback effect; V112 raw 0 is placeholder; no DM/DS path | **Static negative result; no algorithm link** |
+| CT/PT ratio `0x1062` and meter ratios | `0x1062` read 40 both in telemetry; DM CHINT master separately reads meter `IrAt` (`0x0006`) and `UrAt` and scales currents/power by them | Direct firmware link from `0x1062` to CHINT decoder not found; physical CT/phase assignment/calibration unverified; ratios affect p45A scaling/quantisation | **No verified storage→decoder link; physical uncertainty** |
+| Feed-in limits (`0x1105`/mode/firmware settings) | ARM mode/feed-in handlers derive schedules/limits before proto-1 frames in earlier trace; not re-traced end-to-end here; DS receives schedule values | No reviewed setting changes V120/V112 DS regulation equations; remote power control absent/0 in observations | **Partially traced / no selector** |
+| Unbalanced Support `0x1038` | Storage read 1 both; no direct consumer found in audited DM `0x898`/`0x8D` or DS `88507`/`87BA5`; manual documents per-phase current response | May act in untraced ARM/other DSP path; not shown to alter DS active-power law; no write | **Unverified consumer** |
+| Reactive/PF/feed-in reactive commands | No user PF/Q command path into DS equations found; DS uses active `3B7/3BD`; Q registers raw unsupported; fixed 0.9/±0.02 etc constants | No verified configurable reactive compensation selector; cannot rule out untraced DSP path | **Static negative result** |
+| EPS/rating/BMS/calibration/grid-code | BMS/static limits and safety/mode state enter frames elsewhere; BMS charge limits differ (ARI 2.66 A vs Labor 13.33 A) and are far above 40–50 W; DS packet carries operating limits/state | Not shown to switch V120/V112 DS law; calibration/phase-map and grid-code runtime unavailable | **Unproven; hardware/state confounds** |
+| DS fixed constants / hidden flags (`3C4`, `3C5`, `3C6`, `3C7?`, `3DF`, `3DE`, `3E8/3E9`, `0xEF46` channel states) | Not documented Modbus settings; written by DS state/mode functions and DM→DS mode packets | Verified to switch branches/filters/scales/3BD helpers; runtime values in historical windows unavailable | **Verified code branches; runtime values unknown** |
+
+No reviewed manual/menu/EEPROM/Modbus selector was found that switches V112
+DS regulation to V120 DS regulation. A firmware migration or manufacturer
+definition remains the only documented route to changing that law; all
+settings above are bounded influences/confounds, not confirmed remedies.
+
+#### 9.16.6 Extended offline simulation and preserved A/B/C replay
+
+The updated script `/tmp/opencode/simulate_ds_passive.py` (copied to the
+private evidence directory with its assumptions/README and SHA-256) adds:
+
+1. Variant-aware CHINT/`p17`/`p3B6`/`p3B7`/`p45A` modelling for V120 and
+   V112, including the corrected V112 offsets and the exact ±300.224 W bias
+   clamp; all synthetic examples reproduce the same phase semantics and
+   10 W packet quantisation in both variants.
+2. V112 `3B7@26 → 0x5303 → p1C@26` sentinel/quantisation model and the
+   `L<0.9` post-code `−1.0` branch check.
+3. Three preserved validation targets (A/B/C) from the raw Dec 2026
+   evidence, explicitly reported-register targets rather than independent
+   metering:
+   * **A** = ARI 2026-12-19 08:52 S1: Passive `0/50/400`, battery `+10.82 W`,
+     PCC raw `−55.16 W`, inverter `+7.45 W`, PV 0, SOC 59%, 7 °C, bus
+     674.1 V.
+   * **B** = ARI 2026-12-19 10:14 L12 after the `Blo=320` trigger: battery
+     `+50.00 W`, PCC raw `−106.81 W`, inverter `−34.90 W`, SOC 58%, 7 °C,
+     bus 677.7 V.
+   * **C** = Labor 2026-12-21 20:22–20:26: Passive `0/50/400`, battery
+     `+44.33 W`, PCC raw `−12.04 W`, inverter `−34.59 W`, PV 0, SOC 79%,
+     23 °C, bus 687.48 V.
+
+Model result (no fitted constants; `b` sweep and bias values are defined
+synthetic sensitivity inputs): with zero synthetic feedback both variants
+return `final_arg = −50` at `0/50/400` (V112 also reports
+`3B7@26 = −53.25`), so the static bounded model matches the magnitude of
+B/C only coarsely and cannot predict A's `+10.8 W` without additional state
+or different branch inputs. Synthetic `b` in `{0…100}` shifts V120/V112
+outputs by tens of watts and changes V112 residual; this demonstrates
+non-identifiability from schedule alone, not a physical parameter value.
+The bias sensitivity shows `K = ±100…300 W` changing phase `p45A` by roughly
+`±30…100 W` per phase in the synthetic test, confirming `0x1069` is not
+negligible for low-power reporting/limits if it were nonzero, but observed
+raw/storage evidence gives `0` for both devices. Full numeric outputs are
+preserved in the private evidence bundle; no arbitrary fitted constant is
+claimed.
+
+**Evidence classification for §9.16.** *Verified static:* file/buffer/protocol
+routing of proto-2 DM vs proto-1 DS command-`0x20` builders; periodic
+cadence compare and all V120/V112 bias/purchase frame bytes and DM store
+addresses; corrected V120/V112 CHINT decode/current/power field maps and
+accumulation/average/mode-2 packet offsets; separation of `p45A` reporting
+and DS regulation inputs; V112 `3B7@26` sentinel/DM `p1C@26` path, ±0.02
+bounds consumer and V120 differences; low-power thresholds/counters/factors
+and fixed constants; settings table code paths; offline model outputs.
+*Probable inference:* `p45A` is reported PCC-like feedback to DS/EMS and
+`p17` limit consumers use phase powers; `p1C@26` sentinel can affect DM
+limits only when not dominated by other bounds. *Unproven:* DS pass rate
+and runtime timing; actual internal `3B7`/`3BD`/channel-state/flag values in
+historical ARI/Labor windows; physical boundary/sign/phase of CHINT vs
+internal P2; whether any untraced ARM/DSP path consumes `0x1060`/`0x1038`/
+feed-in/reactive settings into regulation; causal uniqueness of the
+observed tens-of-watts difference.
+
+### 9.17 Active-power feedback provenance, limit-law comparison, 94.77 W PCC reconstruction, DS timing and external-control feasibility (2026-12-22)
+
+Read-only follow-up to §9.16. All static statements below are from the same
+official `V120005`/`V112351` DM/DS listings; all numeric evidence is from
+preserved private experiments only. No device, gateway, production database,
+service or configuration was contacted; no setting, firmware or electrical
+change was made. Reproducible scripts, extracted ranges, JSON/CSV outputs and
+the updated offline simulation live in
+`.private-evidence/active-power-feedback-20261222/` and
+`.private-evidence/offline-simulation-20261222-active-power-feedback/`; the
+original `.private-evidence/offline-simulation-20261222/` bundle is unchanged
+(SHA-256 `615352fa…b671` script, `d3945a61…e1bb` output).
+
+**Evidence classification used below.** *Verified static:* exact instruction
+addresses, packet field offsets, builder/parser arithmetic and branch
+thresholds listed in the equations/tables. *Verified measured arithmetic:*
+relations computed from preserved raw rows (explicitly distinguished from
+physical truth). *Inferred semantics:* physical identities compatible with the
+code/data but not proven by a dedicated sensor or internal capture. *Unproven:* runtime
+internal DS states, physical channel labels, meter calibration/phase-angle
+truth, DS pass rate in seconds and causal uniqueness.
+
+#### 9.17.1 Active-power feedback signal flow and physical-variable interpretation
+
+The DM/DS feedback is a **mixed internal-plus-CAN-plus-meter pipeline**, not
+one measured grid power. The verified flow is:
+
+```
+V120 (V120005; 0x4D03 mode 0 + p45A reporting branch)
+=========================================================================
+DSP/CLA phase products P1_i, P2_i (P1 = inverter AC phase active power;
+  P2 = internal second AC power product; V120 sign-preserving path)
+CAN-A corrections (type 30/31/33 terms from page 0x25A)        CHINT DTSU666
+        |                                                              |
+        +--> X_Li = P1_i - P2_i + CAN31_i - CAN33_i                   |
+        |      (main path 0x8930D..0x89359)                            |
+        +--> p17@22 = P1 total + CAN correction                       |
+        +--> p17@2C = total corrected P1-P2+CAN31-CAN33+K             |
+        |            (K = pf@06 = clamped 0x1069 bias +/-300.224 W)   |
+        |                                                  DM CHINT master
+        |                                                  0x8D998 decode
+        |                                                  Pa/Pb/Pc slots
+        |                                                       |
+        |                                       p17@26/28/2A/2C = sum(slot)+K/3
+        |                                                       |
+        |                                       500-sample average -> p3B7@2A/2C/2E
+        |                                                       |
+        |                                       0x4D03 mode 2 -> DS p45A@34/36/38
+        |                                                       |
+        |                                       DS type-1 frame -> ARM
+        |                                       Modbus 0x0493/049E/04A9/0488
+        |                                       (reported PCC; NOT 88507 input)
+        |
+        +--> p17@2E/30 (0x92A8E: three table values at 0x3F4..0x3F8;
+        |              @30 = gated pF@38 when p19@0B bit2=1 else 0)
+        |
+        v
+DM 0x4D03 mode-0 builder 0x8E782:
+  word 0x0E = i16(0.1 * p17@30)        -> DS 3B7@08 = 10*i16(word 0x0E)
+  word 0x11 = i16(0.1 * (p17@22 + p25A@18)) -> DS 3B7@00
+  word 0x12 = i16(0.1 * p17@2C)        -> DS 3B7@02
+  word 0x13 = i16(0.1 * p17@2E)        -> DS 3B7@06
+  (other mode-0 fields: 3C4@20/@21/@22 enable/count, 3C4@26/@28/@2A =
+   10*word 0x1E, 10*word 0x21, 10*i16(word 0x23);
+   3C5@22 bit6 = (word 0x19 != 0); fallback 3C2@16/@1C = 10*word 0x1F/0x20)
+        |
+        +--> DS 3B7@00/@02/@06/@08 + hidden 3BD@16/@18 +
+             3C4/3C5/3C6/3DF/3DE/3E8/3E9 state
+        |
+        v
+DS 0x87BA5 Passive regulation -> 0x8AF8C helper bounds -> 0x8C6FE factor ->
+0x876AA channel allocation / 3B7@2E/@2F flags
+```
+
+```
+V112 (V112351; corresponding relocated addresses)
+=========================================================================
+DSP/CLA phase products P1_i, P2_i (P2 uses absf32 per phase -> sign loss;
+  §9.12) ; CAN-A corrections from page 0x35F ; CHINT path same role
+        |
+        +--> X_Li path 0x89D5D..0x89DBB (relocated)
+        +--> p17@20 = P1 total + CAN correction
+        +--> p17@2A = total corrected P1-P2+CAN31-CAN33+K
+        |            (K = pf@0C clamped 0x1069 +/-300.224 W)
+        +--> CHINT p17@24/26/28/2A = sum(slot)+K/3
+        |       -> 500-sample average p3B7@1E/20/22
+        |       -> 0x4D03 mode 2 -> DS p45A -> ARM 0x0493/049E/04A9/0488
+        |       (NOT 88507 input)
+        +--> p17@2C (0x92945 equivalent sum of 0x3F4-based table values)
+        |
+        v
+DM 0x4D03 mode-0 builder 0x8E958:
+  word 0x0E = 0 hardcoded               -> DS 3B7@08 = 0 always
+  word 0x11 = i16(0.1 * (p17@20 + p35F@34)) -> DS 3B7@00
+  word 0x12 = i16(0.1 * p17@2A)         -> DS 3B7@02
+  word 0x13 = i16(0.1 * p17@2C)         -> DS 3B7@06
+  (3C4@18/@19/@1A enable/count, 3C4@1E/@20/@22 = 10*word 0x1E,
+   10*word 0x21, p=10*word 0x23; 3C5@22 bit6 = (word 0x19 != 0);
+   fallback 3C2@32/@2E = 10*word 0x1F/0x20 only if F15A bytes are zero)
+        |
+        v
+DS 0x88507 Passive regulation -> 0x8AF50 helper -> 0x8C3DC factor ->
+0x87BEB channel allocation / 3B7@26 residual (b-H; *1.065 if negative;
+F15A clamp; post-code -1.0) / 3B7@28/@29 flags
+```
+
+**Verified field provenance and physical interpretation.** All addresses
+below are C28x word addresses; `p17@22` etc are DM page-17 float fields.
+
+| DS/feedback quantity | Verified static source / equation | Inferred physical interpretation | Evidence status / limits |
+|---|---|---|---|
+| `3B7@00` (DS `x`) | Mode-0 parser `88B02`/`88B0B`: `10*i16(packet word 0x11)`; V120 word = `i16(0.1*(p17@22+p25A@18))`, V112 = `i16(0.1*(p17@20+p35F@34))` | Total internal inverter AC active power (P1 total) plus CAN type-30 correction; quantised to 10 W steps with truncation | **Verified static**; total P1/CAN30 labels from main-path trace; physical sign/phase boundary inferred |
+| `3B7@02` (DS `y`) | `10*i16(packet word 0x12)`; V120 `p17@2C`, V112 `p17@2A`: total corrected `P1-P2+CAN31-CAN33+K` (`K` = `pf@06/0C` = clamped `0x1069`, ±300.224 W) | Net internal inverter/grid-side corrected active power; includes internal second power product and CAN corrections | **Verified static** arithmetic; exact physical meaning of `P2`/CAN corrections and runtime values unproven; V112 `absf32` sign loss verified |
+| `3B7@06` (DS `z`) | `10*i16(packet word 0x13)`; V120 `p17@2E`, V112 `p17@2C`; produced by `0x92A8E`/`0x92945` from a three-entry table based at `0x3F4..0x3F8` (one entry updated with `abs(r0+r1+r2)` per call) | Auxiliary/internal three-channel power feedback; likely channel or phase aggregate but not mapped to physical DC/PV/battery | **Verified static** table/sum arithmetic; physical labels and caller input origin unproven |
+| `3B7@08` (DS `w`) | V120 `10*i16(0.1*p17@30)`, `p17@30 = pF@38` only when `p19@0B bit2=1`, else 0; V112 word `0x0E` hardcoded 0 | Gated internal feedback term; absent in V112 feedback | **Verified static**; physical identity of `pF@38` and gate semantics unproven |
+| `3BD@16` (`b`) | `8A502`/`8A40F` calls helpers `8EBF7`/`8E8BA`: sum of `0xEF46[i] > 0` over four `0xF440`/`0xF400` channel structs whose state is 1/2 or state 5 substate 1 | Positive subset of per-channel internal DC/power-channel contributions | **Verified static** helper/filter; `0xEF46`/state labels inferred/unproven |
+| `3BD@18` (`c`) | Helpers `8F9F0`/`8F704`: sum of `0xEF46[i]` over state 3/4 or state 5 substate 2, no sign filter | Second channel-state subset; fed to filter `3C2@2C` (V112) / `3C2@30` path (V120) | **Verified static**; physical channel assignment unproven |
+| `p17@26/28/2A/2C` V120, `p17@24/26/28/2A` V112 (CHINT) | DM CHINT master decodes `Pa/Pb/Pc` with `0.1*IrAt*(0.1*UrAt)`; `90663`/`8FEFA` sum two slots and add `K/3` per phase, `K` total; 500-sample average -> `p3B7@2A/2C/2E` (V120) / `@1E/20/22` (V112) | Reported/mixed PCC-like phase power from CHINT + PCC bias; materially separate from DS `88507`/`87BA5` inputs | **Verified static + measured separation**; CHINT raw values/ratios/slot selection and physical CT boundary not captured |
+| `p45A@34/36/38` | Mode-2 parser `88C82..`/`88C70..`: `10*i16(0.1*p3B7)` in 10 W steps; DS type-1 -> ARM `0x0493/049E/04A9/0488` | Modbus-reported PCC active powers, not a direct DS regulation input | **Verified static and measured**; not a calibrated meter |
+| `3C4@20/@21/@22` (V120), `@18/@19/@1A` (V112) | Mode-0 parser `8F7AB`/`8F152`: enable=`word 0x1C & 1`, flag=`(word 0x1C>>1)&1`, count=`word 0x1D` with 0 coerced to 1; `3C4@26/@28` (V120) or `@1E/@20` (V112) = `10*word 0x1E/0x21`; `3C4@2A`/`@22` = `p` = `10*i16(packet word 0x23)` passed identically by both callers (`88BD3..88BD9`/`88BCA..88BD0`) | Packet-driven mode/state descriptor and hidden branch flags; changes schedule semantics, scale, fallback targets and branch gates | **Verified static**; physical meaning and source scaling of packet `0x23`/getter unproven |
+| `3C5@22 bit6` | Mode-0 caller sets bit6 = `(packet word 0x19 != 0)` (`88BC4..88BC5`); divides update period 5↔50 passes | Hidden update-period selector | **Verified static**; not documented user control |
+
+**Quantisation consequence.** Both DM mode-0 builders convert physical floats
+by `i16(0.1 * value)` (truncation toward zero), and both DS parsers multiply
+the signed 16-bit word by 10. Therefore `3B7@00/@02/@06/@08` have **10 W
+resolution and up to 9.9 W truncation loss**; e.g. `79.9 W → 70 W`,
+`80.0 W → 80 W`, `-79.9 W → -70 W` (updated simulation section L/M). V112
+additionally drops the `3B7@08` term entirely (hardcoded zero). This is a
+verified firmware mechanism for tens-of-watt-scale feedback error independent
+of the physical plant.
+
+**`p17@2E/30` provenance (limited conclusion).** `0x92A8E` (V120) and the
+V112 counterpart `0x92945` take three supplied phase-like floats, accumulate
+`abs(r0+r1+r2)` into one slot of a table indexed by an argument (`0..2`,
+based at `0x3F4`), and set `p17@2E` to the sum of the three table floats;
+V120 sets `p17@30 = pF@38` only when `p19@0B bit2` is set, else 0. V120 call
+sites are `8D618`, `8DA91`, `8E6BB`, `8F80A`; the inputs are internal/CAN/
+measurement-derived and their physical labels were not uniquely mapped.
+Thus `3B7@06` (and V120 `3B7@08`) are real regulation inputs whose physical
+meaning is **not proven** from the present evidence; classifying them as
+“battery”, “load”, or “grid” would be speculation. No runtime capture of
+`3B7`/`3BD`/`3C4` exists in Modbus telemetry.
+
+#### 9.17.2 Mathematical algorithm and DM limit comparison
+
+**Regulation equations (unchanged core from §9.14; now with explicit feedback
+provenance and new limit-law checks).** Both variants are bounded stateful
+controllers driven by `3B7`/`3BD`/hidden flags, not by `p45A`:
+
+| Stage | V120 (`0x87BA5`) | V112 (`0x88507`) |
+|---|---|---|
+| Feedback filtering | `f30 ← f30 + 0.05*((y - packet2a - c) - f30)`; `f32 ← f32 + 0.05*((w - max(0, z+x-y)) - f32)` | `f2c ← f2c + 0.05*((y - c) - f2c)`; no separate `w` filter (and `w=0` from builder) |
+| Hysteresis/deadband | `r1=f30` branches against `P5+200`, `r0-200`, `0`, `r0`, `P5`; counters 500 passes set/clear `3C6@26` | `r1=f2c`; `r1<P4 && r1>P5+200` → set, `r1>P4 || r1<P5` → clear; 500 passes set/clear `F26` |
+| Target `Z` | Dwell 600 passes selects `min(Gdes,-r0)`, `max(Gdes,-P5)` or `Gdes+H` (`H`=`3C2@14`; alternate count/3DF branch) | Dwell 600 passes selects `min(Gdes,-P4)`, `max(Gdes,-P5)` or `Gdes+H` (`H`=`3C2@30`) |
+| Update divider / Q | `3C2@2C` update every 5 passes (50 if `3C5@22 bit6`): `Q=Z+(y-x)+b+3C4@28`; slew `R24` toward Q by ±445/pass | `3C2@0B` divider: `Q=Z+(y-x)+b+3C4@20`; slew `3C2@20` by ±445/pass |
+| Scale / integrator | `A3C ← clamp(Z+y, ±scale)`; `R1e ← clamp(R1e + 0.340168*A3C - 0.329598*A3C_old, (R24+x-b-3C4@28)±scale)` | `A24 ← clamp(Z+y, ±scale)`; `F14 ← clamp(F14 + 0.340168*A24 - 0.329598*A24_old, (R20-b)±scale)` |
+| Helper bound / output | `arg` = `3C4@26` if `count>1` or `en=0`, else `R24+R1e`; `0x8AF8C` bounds ramp 0.7/pass from target bounds; return clamp; factor `0x8C6FE` ±0.002/pass; allocator `0x876AA` | `arg=R20+F14`; `0x8AF50` bounds ramp 0.7/pass; return clamp; V112 residual `3B7@26 = b - H`, ×1.065 if negative, F15A clamp −200, post-force −1.0 branch; factor `0x8C3DC`; allocator `0x87BEB` |
+| Residual/sentinel | `3B7@26` is local/other (reset 25.0); `0x5303` word `0x14=0`; DM ignores | `0x5303` word `0x14 = 0` if `3DE@36 bit3`, `0xFFFF` if `-10 < residual < 0`, else `i16(0.1*residual)`; DM `p1C@26 = 10*i16(word)` (sentinel → −10 W) |
+
+Thus both variants share the same nominal schedule targets and most
+coefficients, but they are **not algebraically equivalent**: V112 drops the
+`3B7@08` feedback path, uses a single `f2c` filter, has different hysteresis
+targets/state fields, and adds the `3B7@26` residual/limit channel. In the
+updated simulation, synthetic `3B7` truncation (e.g. `w=19.9` vs quantised
+`10.0` W at `0/10/400`) changes V120 final output from `−19.9` to `−10.0`,
+while V112 remains at `−10.0` because its `w` is always zero; hidden
+`3BD@16=50` changes V112 residual from `−53.25` to `0.0` with no schedule
+change.
+
+**DM min/max limit-law comparison (`0x8A2EF..0x8A33B` V120 vs
+`0x898E0..0x89927` V112).** `r4` accumulates an upper bound by `min`, `r5` a
+lower bound by `max`; after reduction the classification byte `3C2@2C` is set
+to 1/2/0. The exact per-field branch table (threshold constants
+`+0.02 = 0x3CA3D70A`, `−0.02 = 0xBCA3D70A`) is:
+
+| Variant/field | Branch in firmware | Meaning |
+|---|---|---|
+| V120 `p1C@20` | `>= -0.02` → upper `min(r4,v)`; `< -0.02` → lower `max(r5,v)` | signed field; negative values below −0.02 lower bound |
+| V120 `p1C@22` | `> +0.02` → upper `min`; `<= +0.02` → lower `max` | positive values > 0.02 upper |
+| V120 `p1C@04` | `>= -0.02` → upper `min`; `< -0.02` → lower `max` | signed |
+| V120 `p1C@06` | `> +0.02` → upper `min`; `<= +0.02` → lower `max` | positive > 0.02 upper |
+| V120 `p1C@1E` | unconditional lower `max(r5,v)` | no threshold |
+| V120 `p1C@24` | `>= -0.02` → upper `min`; `< -0.02` → lower `max` | local low-power product `p1B@0C × sp8` |
+| V120 `p1C@26` | `> +0.02` → upper `min`; `<= +0.02` → lower `max` | local low-power product `p1B@0A × sp6` (not DS residual) |
+| V112 `p1C@1E` | `>= -0.02` → upper `min`; `< -0.02` → lower `max` | signed |
+| V112 `p1C@20` | `> +0.02` → upper `min`; `<= +0.02` → lower `max` | positive > 0.02 upper |
+| V112 `p1C@04` | `>= -0.02` → upper `min`; `< -0.02` → lower `max` | signed |
+| V112 `p1C@06` | `> +0.02` → upper `min`; `<= +0.02` → lower `max` | positive > 0.02 upper |
+| V112 `p1C@1C` | unconditional lower `max(r5,v)` | no threshold |
+| V112 `p1C@22` | `>= -0.02` → upper `min`; `< -0.02` → lower `max` | signed |
+| V112 `p1C@24` | `> +0.02` → upper `min`; `<= +0.02` → lower `max` | local low-power product |
+| V112 `p1C@26` | **only** if `< -0.02` → lower `max`; otherwise ignored (no upper candidate) | DS `3B7@26` residual sentinel/negative channel |
+
+Classification: V120 sets `3C2@2C=1` if `p1C@22>+0.02` or `p1C@06>+0.02`;
+`=2` if `p1C@20<-0.02` or `p1C@04<-0.02`; else `0`. V112 sets `1` if
+`p1C@20>+0.02` or `p1C@06>+0.02`; `2` if `p1C@1E<-0.02` or
+`p1C@04<-0.02`; else `0`. Limits are then converted to current clamps by
+`0x8E11D` (V120) / `0x8DAAD` (V112):
+`I = 0.4714045 * P / V_phase`, where `V_phase` is the maximum of the three
+phase voltages if `p18@39 bit8` (V120) / `p40C@2D bit8` (V112) is set,
+otherwise their average (`×1/3`), floored at `50 V` (`0x4248`); bypassed when
+`p1D@30==0 && pB@04<50` (V120) or the V112 equivalent; state/DC-bus clamps
+and optional bit15 scaling follow; V120 writes `p7@2A` (upper) and `p7@2C`
+(lower), V112 `p7@2C`/`p7@2E`.
+
+**Low-power products (`sp6`/`sp8`) remain a bounded gap.** V120 builds
+`p1C@04/@06/@24/@26` and V112 builds `p1C@04/@06/@22/@24` as products of
+`p1B@0A/@0C` with values returned by DM helpers `0x86153`/`0x867C0` (V120)
+or `0x866C0`/`0x867D7` (V112). These helper outputs are DM voltage/frequency/
+limit-curve intermediate values, not CHINT measurements; their exact physical
+definition and whether they bind `p7` current limits at 10–100 W are not
+proven. What is proven is that V112 `p1C@26` is **not** that local product:
+it is the DS residual channel with the `-10 W` sentinel, and the limit
+reduction ignores it when `>= -0.02`; V120 `p1C@26` never receives the DS
+residual. Whether either path binds actual current limits in the observed
+low-power windows cannot be inferred without runtime DM/RAM capture.
+
+#### 9.17.3 The 94.77 W reported-PCC difference reconstructed from preserved raw evidence
+
+The earlier comparison quoted ARI L12 PCC raw `-106.81 W` versus Labor
+`-12.04 W` at identical Passive `0/50/400`, a rounded difference of 94.77 W.
+Recomputing the exact preserved windows defined below gives `-106.861 W` vs
+`-12.030 W`, a difference of **94.831 W** (window-edge/rounding, not a
+qualitative change). Scripts/output:
+`analysis/compare_pcc_windows.py`, `analysis/analyze_pcc_balance.py`,
+`output/pcc_window_summary.json`, `output/pcc_balance_analysis.json` and the
+per-cycle CSVs. Windows: ARI 2026-12-19 10:14:02–10:25:13 UTC (B, 841
+cycles) and Labor 2026-12-21 20:22:49.5–20:26:22 UTC (C, 271 cycles).
+
+| Quantity (raw persisted rows; cycle means) | ARI B (V120) | Labor C (V112) | B − C |
+|---|---:|---:|---:|
+| Battery power `battery1_power` W | +50.024 | +44.333 | +5.690 |
+| Battery V / A / V×I | 398.48 / 0.132 / 52.52 W | 405.30 / 0.120 / 48.68 W | +3.84 W (V×I) |
+| Inverter AC total W (raw output-positive) | −34.958 | −34.576 | −0.383 |
+| Reported PCC total W (raw export-positive) | −106.861 | −12.030 | **−94.831** |
+| Reported system load `0x04AF` W | **71.879** | **0.000** | **+71.879** |
+| LOAD/EPS total `0x0504` W | 171.795 | 196.889 | −25.093 |
+| PV1/PV2 W | 0 / 0 | 0 / 0 | 0 |
+| DC bus V | 677.748 (n=226) | 687.481 (n=70) | −9.73 |
+| PCC currents L1/L2/L3 A | 7.58 / 7.81 / 7.80 | 6.95 / 6.76 / 6.81 | +0.63 / +1.05 / +0.99 |
+| AC voltages L1/L2/L3 V | 226.3 / 224.0 / 228.0 | 229.7 / 231.0 / 231.1 | −3.4 / −6.9 / −3.1 |
+| PCC apparent `V×I` L1/L2/L3 kVA | 1.715 / 1.750 / 1.778 | 1.595 / 1.562 / 1.573 | +0.12 / +0.19 / +0.21 |
+| PCC phase P L1/L2/L3 W | −38.3 / −33.1 / −35.4 | −5.3 / −6.8 / 0.0 | −33.1 / −26.3 / −35.4 |
+| PCC current angle from reported P/(V·I) L1/L2/L3 (°) | 91.28 / 91.08 / 91.14 | 90.19 / 90.25 / 90.00 | +1.09 / +0.84 / +1.14 |
+
+Two verified data relations sharply constrain interpretation:
+
+1. **ARI reported PCC obeys an exact balance with inverter and `0x04AF`.**
+   Across ARI B, `pcc_raw - (inverter_raw - system_load)` has mean residual
+   `-0.024 W` and 94.9 % of cycles within ±10 W quantisation (ARI 2026-12-19
+   S1: 99.5 %; ARI 2026-12-21 Passive: 98.9 %). In other words, the reported
+   PCC channel behaves as `inverter_output - system_load` (or equivalently
+   `system_load = inverter_output - PCC_raw`): the reported system load is
+   not independent of the reported PCC/inverter partition. On Labor C,
+   `inverter_raw - pcc_raw = -34.576 - (-12.030) = -22.546 W` but `0x04AF`
+   reads **0.000 W in 271/271 cycles**; the same algebraic quantity is
+   negative on every cycle and is either clamped/unsigned or represents a
+   different internal boundary. This is a verified arithmetic pattern, not
+   yet a proven firmware equation; the mapping of Modbus `0x04AF` to an
+   internal DS/DM variable was not traced in this pass.
+2. **The 94.8 W difference decomposes almost entirely into the `0x04AF`/PCC
+   partition, not into battery or inverter AC total.** With raw sign
+   convention, `inverter_raw` differs by only `−0.383 W`; the reported
+   `0x04AF` difference is `+71.879 W`; using each unit's unclamped
+   `inverter − PCC` value, the system-load-like difference is `+94.449 W`
+   (`71.879 − (−22.546)`), and `94.449 − 0.383 = 94.831 W`. Battery power
+   differs by `+5.69 W` (reported) / `+3.84 W` (V×I). LOAD/EPS differs in
+   the **opposite** direction (`−25.1 W` on ARI). Thus the 94.77–94.83 W
+   reported PCC difference is **not** explained by battery charging
+   difference, inverter AC total, PV, or LOAD/EPS; it is concentrated in
+   the reporting/partition between PCC and `0x04AF` (with a Labor
+   negative-unclamped residual hidden by zero reading).
+
+**Phase-level interpretation.** Both units show large PCC currents (6.8–7.8 A)
+and phase apparent powers ~1.5–1.8 kVA per phase while reported active power
+is only a few tens of watts (angle ≈90–91°), consistent with the known
+capacitive/reactive current regime. The ARI/Labor active-power difference
+(~30 W per phase; 94.8 W total) is only ~2 % of apparent power / ~1° of
+phase angle. ARI also has ~13 % higher PCC current and ~3–7 V lower phase
+voltages than Labor, so the `V×I` and phase-angle estimates differ physically
+as well. Since the reported PCC active values pass through the DM
+CHINT+`K`→`p45A`→DS→ARM chain (§9.17.1) and the raw CHINT registers,
+`IrAt/UrAt`, slot selection and phase wiring were not captured, the evidence
+cannot separate: (a) CHINT decode/ratio/slot/calibration or internal
+`p45A` averaging differences from (b) actual phase-angle/capacitive-current
+or load-boundary differences. The fact that `0x1069` bias was observed
+zero/unsupported on both units argues against a configured nonzero `K`
+explaining the gap, but raw mask unsupported prevents absolute proof.
+**Correction to earlier wording:** the preserved ARI L12 `0x04AF`
+(`active_power_load_system_reported`) mean is **71.88 W**, not 0–2 W (the
+earlier Labor comparison table's “0–2 W” belonged to Labor's system load);
+the corrected figures are in `output/pcc_balance_analysis.json` and are
+reflected in the cross-document note below.
+
+**Ranked explanations for the 94.77 W PCC difference (no causal uniqueness):**
+1. **Reported PCC/system-load partition and CHINT/`p45A` path differences**
+   — strongly supported by the exact ARI identity, the Labor zero clamp and
+   the 10 W/500-sample mixing/quantisation chain; mechanism inside `0x04AF`
+   not yet statically traced.
+2. **Phase-angle/current/CT/meter-ratio boundary difference in a large
+   reactive-current regime** — supported by ~1° phase-angle and ~13 %
+   current differences; requires synchronized CHINT/native/independent meter
+   data to separate from (1).
+3. **Actual load/plant configuration boundary difference** — ARI reports
+   ~72 W system load vs Labor 0 W and Labor reports +25 W LOAD/EPS; direction
+   is inconsistent with LOAD/EPS being the sole cause.
+4. **Battery/inverter power/regulation difference** — only 5.7 W battery and
+   0.38 W inverter total difference; cannot explain 94.8 W, though phase mix
+   differs markedly (ARI inverter L1/L2/L3 −1/−65/+28 W vs Labor
+   −20/−19/+2 W).
+5. **Nonzero `0x1069` bias** — statically capable of shifting phase-reported
+   PCC by `K/3`, but observed raw values zero both; unsupported unless an
+   unobserved runtime value exists.
+
+**Minimal targeted experiment for this hypothesis (proposal only; not
+executed):** a single steady read-only capture (no writes, no mode change) at
+each site under its current Passive/zero-PV condition, recording SOFAR
+Modbus cycles, native CHINT DTSU666 raw registers (`IrAt`, `UrAt`, phase
+`P/Q/I`, slot/phase mapping), and an independent calibrated AC meter/clamp
+on the same PCC phases with explicit CT orientation and clock alignment;
+include `0x04AF`, `0x0488/0493/049E/04A9`, `0x0504`, `0x04AF` and CHINT raw
+frames. Compare `PCC` vs CHINT vs external meter and test the
+`PCC = inverter - 0x04AF` identity across phases. This separates metering
+path/ratio/angle from physical boundary without any configuration change.
+
+#### 9.17.4 DS execution timing and observed transition delays
+
+**Verified static timing structure.** Each variant calls its regulation
+function from a single background-loop call site:
+- V120 loop entry `0x8F154`; gate call `0x8803E` at `0x8F15F`; if gate returns
+  zero, calls `0x8A2C8`, `0x8ADDC`, `0x9037C`, **`0x87BA5` at `0x8F167`**,
+  `0x8D30D`; then common background functions and loop-back `0x8F188`.
+- V112 loop entry `0x8EE54`; gate `0x88096` equivalent at `0x8EE5F`; if zero,
+  **`0x88507` at `0x8EE67`**; loop-back `0x8EE88`.
+- The gate routine (`0x8803E` V120) returns 0 only on its early path when
+  `3C1@2C bit0 = 0` (it clears channel state); otherwise returns 1 and the
+  regulation call is skipped. No `IDLE`, delay loop or software timer was
+  found in the background loop; it calls ~17 functions per pass. Therefore
+  the counter thresholds are **pass counts, not seconds** (500-pass
+  hysteresis, 600-pass dwell, 5/50-pass divider, 0.7/pass ramp, 0.05/pass
+  filter, ±445/pass slew, 0.002/pass factor, 500-sample CHINT average).
+  Exact wall-clock pass rate depends on CPU clock, interrupt load and
+  blocking peripheral calls and is **not statically calibrated**; no seconds
+  per DS pass are claimed.
+
+**Observed preserved timing (reported telemetry only; includes polling and
+plant lag).** Preserved Modbus cycle intervals are ~0.77 s median (ARI L12
+p10/p90 0.705/0.913 s, n=841; Labor C 0.716/0.846 s, n=271). Selected
+command-to-reported-battery transitions in preserved raw rows:
+
+| Experiment / command | Command UTC | Next sample | First target sample | Observed delay |
+|---|---|---|---|---:|
+| ARI 2026-12-19 `0/320/400` (Blo 320, Bup 400) | 10:12:39.283 | 10:12:40.117: 0 W | 10:12:42.882: 320 W | 3.60 s to target (2.91 s to first nonzero 70 W) |
+| ARI 2026-12-19 `0/50/400` (Blo 50) | 10:14:01.706 | 10:14:02.483: 70 W | 10:14:04.689: 50 W | 2.98 s |
+| Labor 2026-12-21 `0/100/400` (Blo 100) | 20:17:27.702 | 20:17:28.491: 0 W | 20:17:32.564: 100 W | 4.86 s (with transient 280 W at 2.79 s) |
+| Labor 2026-12-21 `0/50/400` (Blo 50) | 20:17:57.132 | 20:17:57.918: 100 W | 20:17:59.929: 50 W | 2.80 s |
+| Labor 2026-12-21 `0/50/400` repeat | 20:22:49.491 | 20:22:50.261: 60 W | 20:22:52.339: 50 W | 2.85 s |
+
+The ARI pre-trigger window 10:04:18–10:12:39 (earlier schedule writes
+including Blo 50/15/30/100 and Gdes 10/100/−53/400) had battery power
+min/max/mean **0/20/7.48 W** (n=622), far below the written Blo values; the
+10:12:39 trigger was followed by the 3.6 s transition to 320 W. This
+confirms the DS response is stateful/branch-gated beyond simple schedule
+tracking, but cannot distinguish DS pass rate from plant/current-loop and
+telemetry delay. **Minimal timing experiment (proposal only):** with owner
+authorization and read-only external fast logging, one already-planned
+Passive `Blo` step at one site while capturing native SOFAR telemetry at its
+fastest cadence and synchronized external AC/DC meters; to measure internal
+pass rate specifically would require a non-invasive debug/JTAG trace or
+manufacturer instrumentation (not authorized here).
+
+#### 9.17.5 External-control feasibility and observability limits
+
+The audited firmware provides **no direct external battery power/current
+setpoint** beyond the documented Passive schedule path; everything else is
+either reporting/limit-only or unobservable/internal.
+
+| External-control route | Verified authority / effect | Feasibility for controlling charging demand | Remaining limits |
+|---|---|---|---|
+| Passive mode `0x1110=3` + schedule `0x1187/6` (Gdes/Blo/Bup) | Documented + physically written in preserved experiments; ARM→DS proto-1 frame → handler `3C4` targets/bounds; both variants clamp final command to bounds; `Blo` floor tracking observed | **Highest-authority documented route** (requires explicit write authorization; no write performed here) | Stateful/hidden-branch response (ARI pre-trigger 7.5 W vs 320 W after same/other schedules), variant-specific law, V120/V112 differences, 10 W feedback quantisation, no direct selection of V112 residual/3BD/channel state |
+| External AC-side load/PV/DC-bus manipulation (no register writes) | Alters physical plant and indirectly internal P1/P2/3BD/feedback; DS closed loop then responds | **Indirect/unproven** as a demand setpoint; may shift charging but cannot guarantee magnitude or sign | DS feedback `3B7`/`3BD` states not visible; hidden channel/state hysteresis; measurement boundary/PCC mixing; plant/regulatory variant differences |
+| PCC power bias `0x1069` (write) | ARM proto-2 `0x20` → DM clamp ±300.224 W → `pf@06/0C` → CHINT/p45A reporting + DM limits | **Not a DS battery law input**; would distort reported PCC/limits rather than directly set charge demand | Requires write; observed 0/unsupported; no verified `87BA5`/`88507` path |
+| PCC Purchase Control `0x106A/B` (write) | Boolean/limit into DM purchase/limit routine; DM limits only | **Not a verified battery-demand controller** | Requires write; observed disabled/ambiguous; no direct DS law path |
+| Unbalanced Support `0x1038` / reactive/PF settings | No audited DS `87BA5`/`88507` active-power consumer found; documented per-phase current response may live in untraced path | **No verified authority** over active charging law | Requires write; consumer unlocated; cannot exclude untraced DSP/ARM path |
+| CHINT DTSU666 ratio/slot/readings / external meter | Affects reported `p45A`/Modbus PCC and DM limits; independent meter/CT/phase mapping can alter reported values | **Reporting/limit only; no proven direct DS charging authority** | DM master owns meter bus; ratios/wiring not exposed in SOFAR telemetry; changing ratio would be a write/configuration change not authorized |
+| Firmware migration V120 ↔ V112 | Changes state map/equations/residual path | **Only documented route to change firmware law**; not external control and not authorized | Firmware/service change and revalidation required; production ARI/Labor not to be modified |
+
+In short, an external controller can use the documented Passive schedule
+(if writes are explicitly authorized) to set a charge-power envelope
+`Gdes/Blo/Bup`, but cannot rely on an exact steady battery power because the
+DS law is stateful and variant-specific, the internal feedback `3B7`/
+`3BD`/`3C4`/flags are not observable in Modbus telemetry, and the reported
+PCC path is a 10 W-quantised CHINT+internal/`0x04AF` partition rather than an
+independent calibrated meter. A read-only external AC-side controller has no
+proven deterministic authority over the internal DS target and must tolerate
+unknown state/quantisation.
+
+#### 9.17.6 Updated offline simulation and reproducible artifacts
+
+The sibling bundle
+`.private-evidence/offline-simulation-20261222-active-power-feedback/` adds
+`--active-feedback` to a copy of the preserved simulator while leaving the
+original bundle byte-identical. New output `active_feedback_output.txt`
+demonstrates:
+- exact V120/V112 mode-0 packet field equations and V112 hardcoded zero
+  `word 0x0E`/`3B7@08`;
+- 10 W truncation boundaries (e.g. `79.9→70`, `80.0→80`, `-79.9→-70 W`);
+- synthetic feedback before/after quantisation at `0/10/400` changing V120
+  output (`−19.9→−10.0 W` in the near-boundary case) while V112 `w=0` and
+  residual response remains controlled by `b=3BD@16`;
+- hidden channel-state `3BD@16/@18` effects and separation of CHINT/`p45A`
+  reported PCC from DS regulation inputs.
+The preserved raw-window reconstruction scripts and outputs are in
+`.private-evidence/active-power-feedback-20261222/`:
+`pcc_balance_analysis.json`, `*_cycles.csv`, `pcc_window_summary.json` and
+`timing_summary.json`, with per-script SHA-256 lists. All simulation inputs
+remain synthetic except the explicitly labelled raw-window statistics; no
+fitted physical constants are claimed.
+
+**Evidence classification for §9.17.** *Verified static:* V120/V112
+active-power feedback sender/receiver fields and packet word equations,
+10 W truncation, V112 `word 0x0E=0`, `3C4` parser count/enable/scale fields and packet `0x23`
+mapping, DM limit reduction
+threshold branch tables, V112 residual-only `p1C@26` handling, conversion
+constant/voltage floor and DS call-site/gate/loop structure. *Verified
+measured arithmetic:* ARI PCC/inverter/`0x04AF` identity in steady windows,
+Labor `0x04AF=0` with negative unclamped residual, 94.83 W decomposition,
+phase current/voltage/apparent/angle estimates and preserved command-to-
+reported-battery delays. *Probable inference:* `3B7@00`/`@02` represent
+internal inverter/grid-side active power; `3BD`/channel states are internal
+channel power/state subsets; `0x04AF` is derived/clamped rather than an
+independent whole-house load. *Unproven:* physical identity of `3B7@06/@08`,
+`p17@2E/30`, `0xEF46` channel labels, runtime hidden flags/feedback, exact
+`0x04AF` firmware equation, CHINT raw/ratio/phase boundary, DS pass rate in
+seconds, and causal uniqueness of the ARI/Labor PCC difference. No
+production ARI behavior, setting, firmware or service was changed; no
+monitoring was started.

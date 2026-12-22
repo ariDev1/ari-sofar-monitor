@@ -226,3 +226,54 @@ Available local evidence does establish firmware/package-dependent differences:
    review, native CHINT register mapping, Viewer decision and synchronized
    capture/comparison design are in
    [PCC sample mode, native CHINT evidence and synchronized ARI/Labor measurement plan](pcc-sample-mode-chint-synchronized-comparison-plan.md).
+
+## 8. Addendum 2026-12-21 — Passive setpoints target the DS controller
+
+The newly traced ARM Passive mode and schedule path refines the KISS review:
+`0x1110=3` selects the ARM Passive mode handler, and `0x1187/6` is encoded as
+a `B2/00` ARM→DSP frame carrying 20 bytes `[Bup,Blo,Gdes,0,0]` directly to the
+**DS** battery-side controller (`0x8b2e2`/`0x8b2a9` parser;
+`0x8dae5`/`0x8d716` handler). It does not enter the DM `P2` `absf32` headroom
+calculation directly. The V120005 and V112351 DS regulation functions
+(`0x8c5e8`/`0x87ba5` vs `0x8dc73`/`0x88507`) differ in schedule branch
+gating, ramp/integrator state structure and target calculation; details and
+limits are in
+[§9.14 of the firmware DC-bus report](ari-labor-internal-power-regulation-dc-bus.md#914-passive-mode-command-path-arm-interpretation-armds-frame-and-ds-battery-regulation-divergence-2026-12-21).
+This strengthens the DS battery-controller focus while preserving the
+independent energy-balance requirement and all earlier measurement caveats
+(`0x1060`, BMS scale, safety profile, source boundaries).
+
+**Updated 2026-12-21 replay limitation.** The extended trace in
+[§9.14.6–§9.14.12 of the firmware DC-bus report](ari-labor-internal-power-regulation-dc-bus.md#9146-complete-ds-state-map-initialreset-values-and-cross-references)
+adds exact V120/V112 state maps, initialization/reset values, handler flag
+semantics, regulation equations, threshold/hysteresis/ramp details, DM→DS
+feedback paths and offline December 19 command replay. Each model converges
+to a history-independent steady state under constant synthetic inputs/flags
+(the two variants still differ internally), so the non-repeatable ARI
+setpoint response cannot be attributed solely to exponential state memory;
+identifying which internal packet/status flag or feedback input differed
+remains unproven and must not be replaced by a Modbus setting hypothesis.
+
+**2026-12-21 CHINT/`3BD`/`3B7@26` follow-up.** The DM CHINT master, `0x4D03`
+mode map, DS `3BD` helper sums and V112 residual path are documented in
+[§9.15 of the firmware DC-bus report](ari-labor-internal-power-regulation-dc-bus.md#915-dm-mailbox-modes-chint-derived-pcc-feedback-3b726-and-3bd-channel-sums-2026-12-21).
+The reported DS `p45A@34/36/38` values are derived from DM `p3B7@2A/2C/2E`
+averages that mix CHINT phase-power readings with DM `pf@06/3`, not raw CHINT
+registers or pure internal power. V112 `3B7@26` is `3BD@16 − H` (negative
+values ×1.065, `F15A` clamp, post-override, `0x5303` sentinel to DM
+`p1C@26`), where `3BD@16` is a positive-filtered sum over hidden per-channel
+state/substates; V120 writes `0x5303` word `0x14 = 0` and uses a different
+`3B7@26`. The extended offline simulation and updated evidence classification
+are recorded in §9.15; the independent AC/DC balance remains required.
+
+**2026-12-22 completion correction.** The corrected V112 CHINT/accumulation
+mapping and protocol-`0x20` builder resolution are in
+[§9.16 of the firmware DC-bus report](ari-labor-internal-power-regulation-dc-bus.md#916-completion-addendum-arm-0x20-protocol-routes-corrected-v112-pcc-mapping-p1c26-low-power-branches-and-preserved-target-replay-2026-12-22).
+V112 mode-2 `p45A@34/36/38` uses `p3B7@1E/20/22` averages of
+`p3B6@14/16/18` from `p17@24/26/28` (V120 uses `p3B7@2A/2C/2E` from
+`p3B6@1A/1C/1E` from `p17@26/28/2A`). DM `pf@06/0C` is the periodically
+forwarded, clamped `0x1069` PCC power bias, not a power factor or measured
+internal quantity. The DS residual `3B7@26` is V112-specific, maps through
+the `0x5303` sentinel to DM `p1C@26`, and only feeds a DM bound reduction;
+`p45A` does not feed DS `88507`/`87BA5`. The independent AC/DC balance and
+all earlier measurement caveats remain required.

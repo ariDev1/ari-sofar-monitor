@@ -892,3 +892,82 @@ reproduced the energy-balance residual over a longer, independent window
   cadence with 2 isolated single-block timeout partial cycles and zero
   decode/storage errors. These are recorded as follow-ups; no production
   changes were made during observation.
+
+## 10. Addendum (2026-12-21) — finalized Passive comparison and preserved bundle
+
+The 2026-12-21 Labor Passive experiment (session
+`ac5fcfdc-ad78-4a74-b34c-5a522692c0c8`) and ARI PV-supported Passive session
+(`70aa7bcd-add4-4af8-989e-1bd5d4467cbf`) are preserved with raw words,
+timestamps, control audit and SHA-256 manifest under
+`.private-evidence/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z/`.
+It must not be compared directly with the earlier zero-PV ARI runs without
+accounting for the ~190.8 W ARI PV input, ~67 W system load, SOC 71%/9 °C and
+DC bus ~677.7 V versus Labor PV 0 W, system load 0 W, SOC 79%/23 °C and
+DC bus ~687.5 V. Full stable-window statistics and the ARI 2026-12-19
+zero-PV comparison are in
+[§9 of the Labor sustained-charging report](labor-sustained-charging-energy-balance.md#9-2026-12-21-passive-mode-experiment-evidence-preservation-and-ari-comparison).
+
+For the independent balance, the two Labor 0/50/400 windows integrate to
+battery +2.79/+2.59 Wh, inverter AC −2.24/−2.02 Wh and raw PCC
+−0.64/−0.70 Wh with PV = 0. Thus `E_battery + E_inverter` is only ~+0.55/
++0.57 Wh in these Passive windows, while the boundary inconsistency remains
+large (LOAD/EPS ~197–200 W vs system load 0 W). The result confirms reported
+charging at ~+44–45 W and near-zero-reported PCC, not independent grid-energy
+closure; the same independent calibrated AC/DC measurement remains decisive.
+
+The accompanying firmware trace also revises the regulation priority: the
+Passive schedule enters the DS battery controller directly, and the V120005/
+V112351 DS regulation functions differ (see
+[§9.14 of the firmware report](ari-labor-internal-power-regulation-dc-bus.md#914-passive-mode-command-path-arm-interpretation-armds-frame-and-ds-battery-regulation-divergence-2026-12-21)).
+The earlier DM `P2` `absf32`/headroom difference remains verified static but
+is not on the direct Passive setpoint path and is unlikely to bind near
+40–50 W.
+
+**2026-12-21 follow-up.** The DS state-machine cross-reference/equations and
+offline December 19 command replay are detailed in
+[§9.14.6–§9.14.12 of the firmware report](ari-labor-internal-power-regulation-dc-bus.md#9146-complete-ds-state-map-initialreset-values-and-cross-references).
+The replay shows each model converges to a history-independent steady state
+under constant synthetic inputs/flags (with V120/V112 still differing
+internally), so the observed ARI setpoint non-repeatability still requires a
+differing internal packet/flag/feedback or physical state (or a latched
+branch); the independent AC/DC energy-balance requirement remains unchanged.
+
+**2026-12-21 DM/CHINT/`3BD` addendum.** The latest static trace is in
+[§9.15 of the firmware report](ari-labor-internal-power-regulation-dc-bus.md#915-dm-mailbox-modes-chint-derived-pcc-feedback-3b726-and-3bd-channel-sums-2026-12-21).
+It verifies that reported DS `p45A` phase feedback comes from averaged DM
+`p3B7` values that mix CHINT DTSU666 phase-power measurements with internal
+DM `pf@06/3`, then quantises to 10 W in the `0x4D03` mode-2 packet. It also
+verifies V112 `3B7@26 = 3BD@16 − H` and the hidden per-channel state/substate
+dependence of `3BD@16`; V120's `3B7@26` and word `0x14` path differ. The
+extended offline simulation confirms that schedule/`Blo` alone produces the
+same final bounded command in both variants, so the historical ARI/Labor
+difference requires internal flag/feedback/plant differences. None of this
+closes the independent energy balance: the mixed/inverter-derived PCC values
+and near-10 W resolution cannot replace a calibrated AC/DC boundary meter.
+
+**2026-12-22 completion addendum.** The corrected V112 CHINT offset chain,
+periodic `0x1069→pf@06/0C` bias route and V112-specific `3B7@26→0x5303→DM
+p1C@26` sentinel path are documented in
+[§9.16 of the firmware report](ari-labor-internal-power-regulation-dc-bus.md#916-completion-addendum-arm-0x20-protocol-routes-corrected-v112-pcc-mapping-p1c26-low-power-branches-and-preserved-target-replay-2026-12-22).
+DS `p45A@34/36/38` is a reporting/threshold path and does not enter DS
+`88507`/`87BA5`; `0x1069` bias (clamped ±300.224 W, raw zero observed on both)
+feeds reported PCC and DM phase-limit arithmetic, not the DS battery command
+directly. The updated simulation now includes the corrected V112 mapping and
+preserved A/B/C targets; it does not fit feedback constants and does not
+replace the independent AC/DC energy balance, which remains the decisive
+constraint.
+
+**2026-12-22 active-power feedback / 94.77 W PCC reconstruction.** The
+signal-flow provenance, DM limit comparison, preserved-window decomposition,
+DS timing and external-control feasibility are in
+[§9.17 of the firmware report](ari-labor-internal-power-regulation-dc-bus.md#917-active-power-feedback-provenance-limit-law-comparison-9477-w-pcc-reconstruction-ds-timing-and-external-control-feasibility-2026-12-22).
+The preserved ARI L12 vs Labor C raw windows give a **94.831 W** reported-PCC
+difference (rounded 94.77 W) that is not explained by battery (+5.69 W
+reported), inverter AC total (−0.38 W) or LOAD/EPS (opposite sign −25.1 W).
+In ARI L12 the reported channels satisfy
+`pcc_raw ≈ inverter_raw − 0x04AF` within 10 W quantisation (94.9 % cycles;
+`0x04AF` system load **71.9 W**, correcting the earlier 0–2 W entry), while
+Labor's unclamped equivalent (−22.55 W) is hidden by `0x04AF = 0` on every
+cycle. The gap therefore sits in the PCC/system-load reporting partition and
+phase-angle/CHINT boundary; independent synchronized metering remains
+required to separate them.
