@@ -299,3 +299,106 @@ alongside the unchanged default six-word `0x1187/6` path; the 0x118D/0x118F
 sign/scope conflict remains explicitly unresolved and warned. See
 [ac-regulation-ui-and-extended-passive-controls](ac-regulation-ui-and-extended-passive-controls.md).
 No physical write was performed by that implementation.
+
+## §9.27 static firmware verification — V120005 and V112351 (2026-12-22)
+
+Read-only static analysis of the official V120005 (2025-04-14; the 2026-05-07
+BDU package has identical ARM/DM/DS hashes) and V112351 Austria binaries
+(`ARM 71a34724…/b35c119b…`, `DM 0dc709d1…/4fb592ba…`,
+`DS 470987de…/edc9b261…`) resolves several previously masked/documentation-only
+questions. Addresses below are ARM raw file offsets (`runtime = offset +
+0x8000`) or C28x word addresses (base `0x86000`). Evidence labels:
+**STAT-READ/WRITE/CONS** = static path/consumer found; **ABSENT** = no handler
+or consumer found in the inspected write dispatcher/control paths; **UNRES** =
+physical effect/complete downstream consumption unproven; **no physical
+commissioning is claimed**.
+
+### Passive block `0x1180–0x11BF`
+
+| Item | V120005 (2025-04-14) | V112351 | Classification |
+|---|---|---|---|
+| Readback builder | `0x28cec`; 0x80-byte buffer zeroed, fills only `0x1180–0x118C` (13 words) | `0x2828e`; same 13-word fill with different RAM bases | **STAT-READ**; `0x118D–0x11BF` are **ABSENT** stored fields and return zero-buffer residue |
+| `0x1184/2` timeout/action | Handler `0x234e4`/body `0x23540`; action ≤1; persists NVM `0xB64/0x2B64`; timeout/action RAM `0x4001938+8/+A` | Handler `0x21fb0`; same validation/persistence; RAM `0x20017000+8/+A` | **STAT-WRITE**; mode 3/previous-mode restoration logic **STAT-CONS**, physical timeout semantics **UNRES** |
+| `0x1187/6` Gdes/Blo/Bup | Same handler; requires stored mode byte `0x2000105F == 3` (else exception 1); parses high-word-first I32; no range or `Blo≤Bup` check; writes RAM record `0x4000C88` fields `+8/+4/+0`, zeros `+0xC/+0x10`, runtime copy `0x4000C74`; sends B2/00 frame | Handler `0x21fb0`; same starts/mode-3 gate; RAM record `0x2000BCBC`, runtime `0x2000BCA8` | **STAT-WRITE**; **RAM-only/volatile** (no NVM write observed for Gdes/Blo/Bup); forwarded to DS. **No firmware validation** |
+| `0x1189/4` Blo/Bup | Same handler accepts overlapping start `0x1189/4`; sets Gdes=0 and updates Blo/Bup; `0x118B` is not a separate start | Same | **STAT-WRITE**; distinct accepted path, forwards same B2/00 schedule |
+| `0x118D`, `0x118F`, `0x1191–0x11A9` | No readback fill, no write handler, no dispatcher target | Same | **ABSENT** in both images. Remote3 mask declaring `0x1180–0x11A9` is a bitmask capability, **not** proof of implemented handlers; generic V1.41/V1.43 ten-word definitions do not establish V120005/V112351 implementation. `0x11A9` has no runtime consumer |
+| Mode 3 timeout handler | `0x2730C`; timeout/action checked; action 1 restores previous mode from `0x20001054+0x24`; action 0 clears record; watchdog manager `0x27710` arms only mode 3 + nonzero expired timeout | `0x26968`; same role | **STAT-CONS**; exact seconds/tick and full physical fallback **UNRES**; stored timeout 0/0 in reviewed experiments is disabled |
+| Mode write `0x1110/1` | `0x22A98` accepts ≤8, helper `0xE7F8` 0–7; persists mode `0xB04/0x2B04` | `0x21570` rejects >6 (stricter) | **STAT-WRITE**; differs between builds |
+
+**P4/P5, peak-shaving and ARM→DS paths:** V120 B2/00 builder `0x37A54`
+(V112 `0x37A90`) serialises five 32-bit fields `[Bup, Blo, Gdes, P4, P5]`
+from runtime record `0x4000C74`/`0x2000BCA8`. DS parser `0x8C5E8`/`0x8DC73`
+stores P4/P5 at `0x3C6@06/@08`; DS regulation `0x87BA5`/`0x88507` reads them
+in hysteresis/target branches (**STAT-CONS**). They are **not** `0x118D/F`
+Gdzup/Gdzlo; no `"Gdz"` strings exist in either ARM image, and Passive
+`0x1187/6` writes zeros into P4/P5. Other ARM control handlers populate the
+same runtime frame/P4/P5 paths, including peak-shaving `0x1130/4`
+(`0x23744`/`0x221C4`), `0x113A/2` (`0x4E81C`, V120 only), `0x1144/3`
+(`0x4EA7C`/`0x4ACD4`) and `0x1146/1` (`0x1FB28`/`0x1E724`). These are static
+write/frame paths; their exact hardware effect is **UNRES** and none is
+connected to `0x118D/F`.
+
+**Scheduler/TOU distinction:** the 2021 Passive scheduler `0x1191–0x11A9`
+(including `0x11A9` management mode) is **ABSENT** on both builds. The ARM
+images do implement and consume separate TOU/timed rule handlers `0x1111`
+(width 1 or 15; four-slot table, NVM `0xD00/0x2D00`; V120 `0x24298` / V112
+`0x22C54`) and `0x1120` (width 1 or 16; separate table; V120 `0x23FC8` / V112
+`0x22A2C`); mode 1/2 handlers evaluate those tables and write the runtime
+B2 target record (**STAT-WRITE/CONS**). V120's `"Scheduled"` string at
+`0x6BA18` belongs to the EV Charger menu context, not a Passive scheduler;
+V112 has no `"Scheduled"` string. No DM/DS strings or consumers for
+`Scheduled`, `Time-of-use`, `Passive`, `TOU`, `Gdz` or `Peak Shaving` were
+found.
+
+### Remote block `0x1105–0x110B` and SVG flags
+
+* **Write/read path:** V120 ARM `0x238FC` / V112 `0x22370` accepts contiguous
+  starts in `0x1105…0x110B`, width 1…7, snapshots the seven-word record
+  `0x20017B58+0xA…+0x16` (`0x04002FD0+0xA…+0x16` V112), forwards it to DM via
+  proto-2 `0x80/sub2`, and on handshake failure restores the prior words and
+  returns exception 4. No ARM bitmask/range validation and no NVM write were
+  found. **STAT-WRITE**, physical effects **UNRES**.
+* **DM consumption:** V120 DM handler `0x8FF66` / V112 `0x8F571` parses the
+  seven words (flags, export %, import %, reactive, PF, active rate, reactive
+  response; scales `0.001/0.001/0.001/0.01/0.1/0.001`) and consumes **flag
+  bits 0, 1 and 2 only** through helpers `0x92463`/`0x87770` (V112
+  `0x91CF4`/`0x87793`), writing RAM page `0x253@00/02/3C` and `0x24E@17`
+  (V112 `0x35B@00/02/3C`, `0x356@17`) plus shadow fields. **Bits 3, 4, 5
+  and 8 are not referenced in this inspected DM path**: they are accepted and
+  forwarded by ARM but are not consumed there. Complete hidden-consumer search
+  beyond the inspected handlers is not exhaustive, and downstream physical
+  effect is **UNRES**.
+* **SVG bits:** V1.22 documents `0x1105` bits 3/4/5 and 8 as SVG enable/SVG
+  reactive mode/SVG PF compensation/night operation; however the inspected
+  V120005/V112351 implementation has **no SVG handler/consumer for bits
+  3/4/5/8** in this path, and `0x110C` SVG fixed reactive power is
+  mask-declared unsupported on both devices (Remote1 mask supports only
+  `0x1100–0x110B` and selected other offsets). Therefore SVG modes are
+  **excluded from supported control**: no accepted/consumed SVG bit path was
+  found in inspected firmware, generic G3 documentation does not prove HYD
+  V120005/V112351 support, zero-PV/battery/grid interaction and grid-code
+  restrictions are unproven, and bits 3+ must **never** be physically written.
+  Writing/reading those bits is not evidence of support; use bits 0–2 only in
+  the existing reviewed `0x1105/5` command.
+* **Other static handlers/negative findings:** `0x1104/1` handler
+  V120 `0x23D1C`/V112 `0x22778` writes `0xAA`/`0x55` into the shared remote
+  record and persists it; exact downstream status consumer **UNRES**.
+  `0x1038` physical exception 4 is statically consistent with a downstream
+  `0x82` frame/handshake retry failure (`0x24534 → 0x43DC0 → 0xD184 →
+  0x37BC4`, up to 3 retries; V112 `0x22EF8`), not a missing handler.
+  `0x1023/2` handler V120 `0x21C44`/V112 `0x207BC` requires width 2 and first
+  word ≤2 and persists two words; direct DS physical role **UNRES**.
+  `0x1069` bias and `0x106A/2` purchase handlers exist; ARM periodic proto-2
+  `0x20` builder `0x2966C` sends bias/purchase/meter fields to DM.
+
+### Summary classification for Passive/SVG questions
+
+| Question | Answer |
+|---|---|
+| Are P4/P5 Gdzup/Gdzlo? | **No evidence**; P4/P5 are DS regulation payload fields populated by other ARM control handlers (e.g. peak-shaving) and consumed by DS `87BA5/88507`; `0x118D/F` have no handler and no `Gdz` strings exist. |
+| Which Passive writes are manufacturer-supported in these builds? | Only `0x1184/2`, `0x1187/6`, `0x1189/4` (mode 3 required for schedule writes). No handler for `0x118D/F`, scheduler `0x1191–0x11A9` or any other extended register. |
+| Is scheduler `0x1191–0x11A9` implemented/consumed? | **Absent** in both V120/V112 ARM/DM/DS inspected paths; no readback fill beyond `0x118C`, no runtime consumer for `0x11A9`; `Scheduled` string is EV-charger menu context. |
+| Is `0x1189/4` distinct from `0x1187/6`? | Yes: accepted overlapping Blo/Bup write that forces Gdes=0; `0x1187/6` writes all three and is the reviewed block. |
+| Are Passive schedule writes persistent? | Gdes/Blo/Bup are **RAM-only** in static handlers (no NVM write observed); timeout/action and mode are persisted. Public write-endurance cautions still favor change-only writes. |
+| Does `0x11A9` have runtime authority? | No consumer found; **absent** scheduler mode authority in these builds. |
+| SVG bits 3–4 (and 5/8)? | ARM accepts/forwards flags without validation; inspected DM path consumes only bits 0–2; bits 3/4/5/8 not consumed; `0x110C` mask-unsupported; **not supported/confirmed**, never write. |

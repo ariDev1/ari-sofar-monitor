@@ -1224,3 +1224,12 @@ use `p17@24/26/28`→`p3B6@14/16/18`→`p3B7@1E/20/22`→mode-2 words
 path, not a `88507`/`87BA5` regulation input; V112 `3B7@26` reaches DM
 `p1C@26` through the `0x5303` −10 W sentinel and only affects DM min/max
 limits. No production or device change was made.
+
+> **§9.27 update (2026-12-22):** Public professional EMS architecture review
+> and the offline adaptive controller design/replay model are in
+> [professional-ems-adaptive-controller-20261222](professional-ems-adaptive-controller-20261222.md).
+> Post-trigger zero-PV ARI Gdes sensitivity is now measured as effectively
+> null (battery Blo-locked; within-group PCC slope +0.0044 ± 0.0096 W/W), and
+> the supported zero-PV authority remains scalar/coupled. No automatic
+> physical control, Viewer integration or control-authority expansion is
+> claimed.

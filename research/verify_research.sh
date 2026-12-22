@@ -24,11 +24,13 @@ cmp "$TMP/selfuse.txt" research/models/expected/selfuse_output.txt
 echo "[3/8] Verified helper/array/allocator and Self-use invariant tests"
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_ds_passive_invariants.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_selfuse_invariants.py
+PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_adaptive_ems_controller.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_authority.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_state_specific_authority.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_live_operating_point.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_charging_preset.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_historical_replay.py
+PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_manual_dec22.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/firmware/test_migration_assessment.py
 
 echo "[4/8] Measurement analyzers (only if preserved private evidence exists)"
@@ -463,6 +465,50 @@ print('  ARI historical chronology analysis checks passed')
 PY7D
 else
   echo "  skipped ARI historical chronology smoke check: bundles not present"
+fi
+
+MANUAL_B1="$EVIDENCE_ROOT/latest-manual-experiments-20261222T20261222T175123Z"
+MANUAL_B2="$EVIDENCE_ROOT/latest-manual-experiments-20261222T20261222T182332Z-post-edad858"
+if [ -d "$MANUAL_B1" ] && [ -d "$MANUAL_B2" ]; then
+  echo "[7e/8] Optional private-evidence: latest Dec22 manual experiments + adaptive EMS shadow replay"
+  python3 research/measurement/analyze_ari_manual_dec22.py \
+    --bundle "$MANUAL_B1" --bundle "$MANUAL_B2" \
+    --output "$TMP/manual-dec22.json" >/dev/null
+  python3 - "$TMP/manual-dec22.json" <<'PY8'
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j["contract"] == "ari_manual_dec22_analysis_v1"
+assert j["data_window"]["ari_cycles"] == 15366
+assert j["data_window"]["labor_cycles"] == 13189
+slope = j["post_trigger_gdes"]["within_group_slope_span_ge_100w"]
+assert slope["battery_power_w"]["slope"] == 0.0
+assert abs(slope["pcc_active_power_total_raw_w"]["slope"]) < 0.02
+ss = j["tracking_model"]["duration_ge_12s"]["battery_vs_blo"]
+assert abs(ss["slope"] - 1.0) < 0.005
+assert j["audit_inventory"]["restoration"]["active_in_progress_sessions"][0][
+    "session_id"].startswith("3e9180ff")
+latest = {s["session_id"][:8]: s for s in j["latest_post_edaf858_sessions"]}
+assert set(latest) == {"e1a69fb2", "586fe4c4", "3e9180ff"}
+assert latest["e1a69fb2"]["status"] == "ended_after_physical_restoration"
+assert latest["586fe4c4"]["status"] == "ended_after_physical_restoration"
+assert latest["3e9180ff"]["status"] == "in_progress"
+lab = j["labor_passive_50w"]
+assert len(lab) == 2 and abs(lab[1]["pcc_import_w"]["mean"]) <= 0.01
+print("  latest manual experiment analysis checks passed")
+PY8
+  python3 research/models/adaptive_ems_controller.py --replay-evidence \
+    "$MANUAL_B1" "$MANUAL_B2" --output "$TMP/shadow-replay.json" >/dev/null
+  python3 - "$TMP/shadow-replay.json" <<'PY8B'
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j["read_only"] is True and j["physical_control"] is False
+assert j["passive_intervals_ari"] > 0
+assert j["observer_agreements_passive"] > 100
+assert j["contract"] == "adaptive_ems_shadow_replay_v1"
+print("  adaptive EMS shadow replay sweep passed")
+PY8B
+else
+  echo "  skipped latest manual experiment/adaptive EMS checks: bundles not present"
 fi
 
 echo "[8/8] Research script path hygiene check"

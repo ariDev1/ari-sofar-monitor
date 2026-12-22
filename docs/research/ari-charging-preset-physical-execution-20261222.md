@@ -1,5 +1,11 @@
 # ARI physical execution of the supervised 100 W charging preset — 2026-12-22
 
+> **Status note (2026-12-22 / §9.27):** This is a preserved historical
+> physical-execution research report. Both experimental charging presets were
+> removed from the runtime/UI/API in §9.27; the manual Inverter Control
+> workflow, readback/restoration, audit history and this offline analysis/report
+> remain. Raw evidence stays outside Git.
+
 **Device:** `inverter_home` (ARI, SOFAR HYD 10KTL-3PH, V120005 / protocol
 01.36)
 **Preset:** `activate_100w_charging` — **Activate 100 W charging** (backend

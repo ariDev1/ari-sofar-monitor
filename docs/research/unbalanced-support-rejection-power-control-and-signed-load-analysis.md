@@ -400,3 +400,19 @@ sequential sampling, occasional 32 s gaps and ~0.01 A current resolution.
 * Retained production `ari-sofar.sqlite` (read-only) and
   `ari-sofar-control-audit.sqlite`/auxiliary fault snapshots for the frozen
   analysis window and single supervised attempt.
+
+## §9.27 addendum — static rejection/handshake and SVG findings (2026-12-22)
+
+The `0x1038` exception `0x04` is statically consistent with a downstream
+`0x82` frame/handshake retry failure, not an absent handler: V120 `0x24534 →
+0x43DC0 → 0xD184 → 0x37BC4` retries an exchange up to three times and maps
+failure to exception 4; V112 `0x22EF8` similarly maps failure from `0x42660`
+to exception 4. Exact physical cause on a specific device remains unproven.
+For `0x1105–0x110B`, the ARM handler accepts contiguous width 1–7 and
+forwards all seven words, but the inspected DM consumer processes only flag
+bits 0–2; bits 3/4/5/8 (version-dependent SVG/night definitions) are not
+referenced there and `0x110C` is mask-unsupported on both devices. SVG modes
+are therefore excluded from supported/commissioned control and bits 3+ must
+never be physically written. See
+[passive-mode-registers](passive-mode-registers.md) §9.27 for addresses and
+negative findings.

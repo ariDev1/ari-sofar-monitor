@@ -325,3 +325,31 @@ feed-in limitation and Unbalanced Support; volatility/persistence across
 inverter restarts; version-dependent flags 3+ and read-only `0x110A/0x110B`
 definitions. No additional physical write is authorized or transmitted by this
 update.
+
+## §9.27 static firmware/SVG addendum (2026-12-22)
+
+Static V120005 (2025-04-14/2026-05-07 BDU identical) and V112351 analysis
+confirmed the ARM `0x1105` handler (V120 `0x238FC` / V112 `0x22370`) accepts
+contiguous starts in `0x1105…0x110B`, width 1…7, snapshots/forwards the seven
+words to DM via proto-2 `0x80/sub2`, restores old values and returns exception
+4 on handshake failure, with **no ARM bitmask/range validation and no NVM write
+observed**. The inspected DM handler (V120 `0x8FF66` / V112 `0x8F571`) scales
+the seven fields but consumes **only flags bits 0 (active), 1 (reactive) and 2
+(reactive mode)** via `0x92463`/`0x87770` (V112 `0x91CF4`/`0x87793`), writing
+RAM page `0x253@00/02/3C`, `0x24E@17` and shadows (V112 `0x35B`/`0x356`).
+**Bits 3, 4, 5 and 8 are not referenced in this inspected DM path**; complete
+hidden-consumer search is not exhaustive and downstream physical effect remains
+unresolved. `0x110C` SVG fixed reactive setting is mask-unsupported on both
+devices. Generic V1.22/V1.41/V1.43 SVG/night definitions therefore do **not**
+establish V120005/V112351 SVG support: no accepted/consumed SVG path was found,
+zero-PV/battery/grid/grid-code behavior is unproven, and bits 3+ must never be
+written. The existing reviewed five-word command (flags bits 0–2) remains the
+only allowed path; no physical commissioning of SVG bits is authorized.
+
+Manual 2026-12-22 experiments additionally observed (SOFAR-reported, not
+independent): zero-PV Self-use PF/Q raw writes (`flags 6/7`) produced reported
+reactive/PF shifts without a clean active-grid control axis; active limit raw
+`0/10` with flags 7 did not zero ~60–70 W inverter output in that state
+(semantics/priority unresolved); `feed-in [1,0]` changed self-use dispatch with
+PV 0 but mode-1/limit-0 semantics remain unresolved. See §9.27 latest
+experiments report.

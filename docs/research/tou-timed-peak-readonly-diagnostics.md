@@ -168,3 +168,17 @@ Peak Shaving direction/range conflict, mode transitions and physical
 commissioning remain unresolved. Peak Shaving grid-charge/backup SOC remain
 mask-unsupported on both devices. Read-only diagnostics, candidate decoding and
 LCD/app verification are the only implemented/justified next steps.
+
+## §9.27 static firmware addendum (2026-12-22)
+
+The ARM images implement and consume the **real TOU/timed rule handlers**
+separately from the absent Passive scheduler: `0x1111` (start exact, width 1
+or 15; four-slot table, NVM `0xD00/0x2D00`; V120 `0x24298`/V112 `0x22C54`)
+and `0x1120` (width 1 or 16; separate table; V120 `0x23FC8`/V112 `0x22A2C`),
+evaluated by mode 1/2 handlers into the runtime B2 target record. Peak-shaving
+`0x1130/4` (V120 `0x23744`/V112 `0x221C4`) and related `0x113A`/`0x1144`/
+`0x1146` handlers also statically build/send control frames; physical effect
+is unproven. In contrast, the 2021 Passive scheduler addresses
+`0x1191–0x11A9` (and `0x11A9` management mode) have **no handler, readback
+field or runtime consumer** on V120005 or V112351. No physical writes or
+commissioning are authorized by this note.

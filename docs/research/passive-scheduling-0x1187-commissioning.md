@@ -199,3 +199,17 @@ with original snapshot preserved and `current_verified` tracking; schedule
 write failure followed by safe Self-use restoration with unchanged schedule;
 bounded recovery wait retrying only freshness blockers and refusing
 non-freshness fault blockers without transmission.
+
+## §9.27 static firmware addendum (2026-12-22)
+
+V120005 and V112351 static firmware verification confirms exactly the three
+accepted Passive write starts `0x1184/2`, `0x1187/6` and `0x1189/4` with the
+mode-3 prerequisite for schedule writes; Gdes/Blo/Bup are RAM-only (no NVM
+write observed) with no firmware range/`Blo≤Bup` check. Readback only fills
+`0x1180–0x118C`; the V1.41/V1.43 ten-word fields `0x118D/0x118F` and the 2021
+scheduler `0x1191–0x11A9` have no handler/readback field/consumer in either
+build. `0x11A9` has no runtime consumer. The existing reviewed six-word
+`0x1187/6` path and its physical evidence remain valid; the extended ten-word
+path is implemented but not offered/commissioned and must not be treated as
+firmware-supported. See [passive-mode-registers](passive-mode-registers.md)
+§9.27.

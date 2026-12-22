@@ -6937,3 +6937,106 @@ addresses, reset scope and identical-schedule rewrite non-reset. Unproven:
 DS wall-clock pass rate, runtime internal state values, identical-schedule
 rewrite physical convergence, independent physical energy balance, and any
 causal firmware explanation beyond observed reported timing/state tracking.
+
+### 9.27 Preset removal, latest manual experiments, extended Passive/SVG firmware authority and offline adaptive EMS (2026-12-22)
+
+Full report: [preset-removal-latest-experiments-and-adaptive-ems-20261222](preset-removal-latest-experiments-and-adaptive-ems-20261222.md);
+public EMS review/controller design:
+[professional-ems-adaptive-controller-20261222](professional-ems-adaptive-controller-20261222.md);
+register/firmware addenda:
+[passive-mode-registers](passive-mode-registers.md) §9.27 and
+[remote-power-block-0x1105-commissioning](remote-power-block-0x1105-commissioning.md)
+§9.27. Reusable tools: `research/measurement/analyze_ari_manual_dec22.py`,
+`test_ari_manual_dec22.py`, `research/models/adaptive_ems_controller.py`,
+`test_adaptive_ems_controller.py`. No physical command, automatic experiment,
+deployment/restart, firmware/configuration change or Emonio use occurred.
+
+**Preset removal.** Both experimental charging presets
+(`activate_100w_charging`, `historical_100w_charging`) were removed from
+runtime modules/state/API/UI/orchestration/tests (4,463 net application lines
+plus 2,154 preset-test lines deleted: `control/presets.py`, `control/research_record.py`, preset hooks in
+`control/interactive.py`, five `control/api.py` routes, JS/CSS/API exports and
+preset tests), with `control-research-records/` moved to private evidence.
+Manual mode/Passive six-word Gdes/Blo/Bup, extended opt-in scope (hidden/not
+offered), AC regulation, feed-in, remote on/off, snapshots, authorization/
+readback/restoration, audit chains, charts/logs/history and general EMS
+recording remain; historical `interactive_control_preset_*` audit mapping is
+retained.
+
+**Evidence and latest experiments.** Two SHA-256-verified bundles cover
+14:34–18:23 UTC on 2026-12-22 (ARI 15,366 cycles, Labor 13,189). Audit has 20
+sessions/225 commands on 2026-12-22, all 225 readback matches; 19 ended after
+physical restoration and ongoing session `3e9180ff…` (mode3 / −100/50/400
+persisted through 18:23; restoration outstanding) was left untouched.
+Post-edad858 sessions: `e1a69fb2` four-stage preset reached final Blo100 (held
+192 s: battery 100 W, inverter −75.3 W, raw PCC −152.2 W, LOAD 248 W, residual
++24.8 W; earlier 350/150 stages only ~5 s transitional) and restored;
+`586fe4c4` historical preset reproduced low-branch Gdes sweep, Blo350 trigger
+(battery 350 W, inverter −317 W, PCC −400 W), 150 W held 288 s (battery 150 W,
+inverter −128 W, PCC −203 W), was cancelled before the final 100 W stage and
+restored; `3e9180ff` reproduced low-branch sweeps then Blo300 trigger and
+tracked Blo100/50 (Blo50 held 510 s: battery 50 W, inverter −29.7 W, raw PCC
+−104.5 W import, residual +20.4 W). Pre-edad858 sessions 15:37–17:49 provided
+repeated trigger/tracking confirmation and nine matched post-trigger Gdes
+groups: battery slope **0.0000**; within-group inverter slope +0.0069±0.0091
+and raw PCC slope +0.0044±0.0096 W/W (no practical effect; Gdes −500…+154 W
+and ±150 W sweeps; Bup constant 400), resolving the prior unresolved
+post-trigger Gdes question as null within reported telemetry resolution. Labor
+Passive `0/50/400` gave ~46–50 W reported charging with raw PCC −6.1 W mean
+(median 0) for Gdes 0 and 0.0 W for Gdes −100 (LOAD ~206–209 W, PV 0,
+residual ~14–16 W). Negative Blo −151 gave only a transient discharge/export;
+remote on/off 0 stopped operation (median 0 W, operational stop only); feed-in
+[1,0] changed dispatch at PV 0 but mode/limit semantics remain unresolved;
+zero-PV small-value Q/PF tests changed reported reactive/PF without a clean
+active axis, and active limit raw 0/10 did not zero output.
+
+**Firmware authority (static; no physical commissioning).** V120005
+2025-04-14 (2026-05-07 BDU ARM/DM/DS identical hashes) and V112351:
+readback fills only `0x1180–0x118C`; `0x118D–0x11BF` return zero residue and
+have no handlers. Accepted Passive writes are only `0x1184/2` (persisted
+timeout/action, action≤1; mode3 handler checks timeout/action; action1 restores
+previous mode, action0 clears; watchdog `0x27710` arms only mode3+nonzero
+expired timeout), `0x1187/6` (mode3 required; no range/`Blo≤Bup` check; RAM-only
+no NVM write) and `0x1189/4` (Blo/Bup with Gdes=0). `0x118D/F` and scheduler
+`0x1191–0x11A9` (including `0x11A9`) are absent in both builds and have no
+runtime consumer; V120 `Scheduled` is EV-charger menu text, TOU/timed rules
+use separate handlers `0x1111/15` and `0x1120/16` consumed by mode1/2.
+B2/00 `[Bup,Blo,Gdes,P4,P5]` from ARM runtime record reaches DS parser
+`0x8C5E8`/`0x8DC73`; P4/P5 (`0x3C6@06/@08`) are consumed by DS regulation
+`0x87BA5`/`0x88507` and populated by other ARM handlers (e.g. peak-shaving
+`0x1130`), not by `0x118D/F`, so Gdzup/Gdzlo naming is unsupported. Remote
+`0x1105–0x110B` ARM handler accepts contiguous width 1–7, forwards seven words
+to DM without bitmask validation and with no NVM write; inspected DM handler
+`0x8FF66`/`0x8F571` consumes flag bits 0–2 only; bits 3/4/5/8 (SVG/night) are
+not referenced there and `0x110C` is mask-unsupported, so SVG is excluded from
+supported control (generic G3 docs are not HYD V120005 proof; never write
+bits 3+). `0x1038` exception 4 is consistent with downstream `0x82` handshake
+retry failure; `0x1023/2`, `0x1069`, `0x106A/2`, `0x1104/1` handlers exist
+with physical/downstream effects partly unresolved. Passive schedule writes
+being RAM-only reduces NVM wear concern, but change-only/deadband/dwell
+discipline remains required given unproven hardware behavior.
+
+**Updated controllability / adaptive controller.** Zero-PV Passive authority is
+scalar/coupled (Blo rank 1; Gdes null post-trigger; Bup post-trigger and
+independent physical energy balance still unmeasured). Offline adaptive EMS
+model (not integrated into Viewer) combines safety/interlock/manual override,
+observer branch classification, budget-constrained Pareto policy, deadband/
+hysteresis/slew/dwell/write budget and explicit safe fallback/commissioning
+probe gating. Synthetic scenarios: ARI-like budget 180 W converges in 2 writes
+to Blo100/sustained 97.7 W/import 147.7 W with 0 over-budget cycles; Labor-like
+anchored profile budget 60 W 2 writes → Blo90/87.7 W/mean import 38.2 W (Pareto
+Blo50 point 50 W charge/0 W synthetic import); budget 0 explicitly infeasible
+(no writes); low branch refuses repeated automatic probes (mode-only write);
+noise test 3 writes/3,600 s; fault/comm-loss/manual override yield safe
+fallback/yield. Read-only shadow replay classifies 175 preserved ARI intervals
+with no action applied.
+
+**Classification.** Verified measured/audit: bundle windows/counts, 225/225
+Dec22 readbacks, session outcomes/active cutoff state, layered operating point
+statistics, post-trigger Gdes matched slopes (battery exact 0; PCC/inverter
+nonsignificant), Labor/US/A manual special interventions. Verified static:
+all addresses/negative handler/consumer findings above. Unproven: physical
+effect of every static path, timeout seconds/restoration physics, hidden DS
+state, Bup post-trigger zero-PV, zero-PV Q/PF active decoupling, independent
+calibrated AC/PCC/DC energy balance, exact SVG/grid-code behavior. No
+production change, physical write, deployment or service restart.

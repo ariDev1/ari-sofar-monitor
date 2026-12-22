@@ -5,6 +5,61 @@ addresses and evidence classifications remain in `docs/research/`.
 
 ## Verified measured / arithmetic conclusions
 
+- **§9.27 latest manual experiments and post-trigger Gdes resolution
+  (2026-12-22):** two SHA-256-verified private bundles preserve 14:34–18:23 UTC
+  for ARI/Labor (ARI 15,366 cycles, Labor 13,189; 2026-12-22 audit 20 sessions,
+  225/225 commands readback-verified, 19 restored, one `3e9180ff…` session still
+  `in_progress` with restoration outstanding at cutoff; untouched). Repeated
+  Passive sessions confirm state-dependent trigger/low-branch behavior and
+  post-trigger 1:1 Blo tracking (battery slope 0.9996 over 67 intervals ≥12 s;
+  battery exactly Blo-locked to 10 W quantisation). **Post-trigger zero-PV
+  Gdes is now measured null:** 10 matched groups/25 intervals with Gdes span
+  ≥100 W give battery slope exactly 0, within-group inverter +0.0069±0.0091
+  and raw PCC +0.0044±0.0096 W/W (Gdes −500…+154 W; Bup fixed 400). Gdes does
+  not lift output toward Bup in tested zero-PV states; Bup post-trigger remains
+  unmeasured. Labor Passive `0/50/400` gave ~46–50 W SOFAR-reported charging
+  at raw PCC −6.1 W mean (median 0; Gdes −100 gave raw PCC 0.0 W exactly),
+  contrasting ARI triggered Blo50 (50 W charge, raw PCC −104.5 W import).
+  `e1a69fb2` preset reached 100 W (192 s hold) and restored; `586fe4c4`
+  historical preset reached 350/150 W (150 W held 288 s) then was cancelled
+  before the 100 W stage and restored; `3e9180ff` triggered at Blo300 and
+  tracked Blo100/50 (Blo50 held 510 s) with no restoration in preserved
+  evidence. Negative Blo −151 was transient; remote on/off 0 stopped operation
+  (operational only); zero-PV small Q/PF writes altered reactive/PF without a
+  clean active-grid axis; active limit raw 0/10 did not zero ~60–70 W output;
+  feed-in [1,0] changed dispatch but semantics unresolved. Report:
+  `docs/research/preset-removal-latest-experiments-and-adaptive-ems-20261222.md`;
+  analyzer `research/measurement/analyze_ari_manual_dec22.py`.
+
+- **§9.27 static extended Passive/SVG authority and adaptive EMS model:**
+  V120005 (2025-04-14; 2026-05-07 BDU ARM/DM/DS hashes identical) and V112351
+  readback only `0x1180–0x118C` and accept Passive writes only for
+  `0x1184/2` (persisted timeout/action), `0x1187/6` (mode3; Gdes/Blo/Bup
+  RAM-only, no range/order check) and `0x1189/4` (Blo/Bup, Gdes=0);
+  `0x118D/F` and scheduler `0x1191–0x11A9` (incl. `0x11A9`) have no handler,
+  readback field or runtime consumer despite mask/generic V1.41/V1.43 text;
+  separate TOU/timed `0x1111`/`0x1120` handlers are consumed by mode1/2.
+  P4/P5 are DS-consumed B2 payload fields populated by other ARM handlers
+  (e.g. peak-shaving `0x1130`), not Gdzup/Gdzlo. Remote `0x1105–0x110B`
+  forwards seven words to DM without bitmask validation; inspected DM path
+  consumes flag bits 0–2 only; bits 3/4/5/8 (SVG/night) are not consumed and
+  `0x110C` is mask-unsupported → **SVG excluded**, never write bits 3+.
+  Offline adaptive EMS model (`research/models/adaptive_ems_controller.py`,
+  not integrated in Viewer) shows budget-constrained Pareto control: ARI-like
+  budget 180 W → 2 writes/100 W/147.7 W mean import; Labor-like anchored
+  profile budget 60 W → 2 writes/90 W/38.2 W import (Pareto Blo50: 50 W/0 W
+  synthetic); budget 0 explicitly infeasible; low-branch automatic probes
+  refused; noise/fault/comm-loss/manual scenarios bounded/safe. Public EMS
+  architecture and design: `docs/research/professional-ems-adaptive-controller-20261222.md`.
+
+- **§9.27 preset cleanup:** both experimental charging presets
+  (`activate_100w_charging`, `historical_100w_charging`) removed from runtime
+  code/state/API/UI/orchestration/tests (4,463 net application lines plus
+  2,154 preset-test lines removed); manual Inverter
+  Control, historical audit mapping, offline tools and private evidence
+  preserved; no deployment/restart/physical command.
+
+
 - **Labor sustained zero-PV charging reproduced:** Passive `0/50/400` gave
   +44.55 W and +44.33 W battery means in two preserved Labor windows, PV = 0,
   raw PCC near the 10 W floor, LOAD/EPS ~197–200 W and system load `0x04AF` =
@@ -217,6 +272,17 @@ addresses and evidence classifications remain in `docs/research/`.
   unproven; bias/purchase controls affect reporting and DM limits, not the DS
   battery law directly.
 
+- **§9.27 extended register/SVG corrections:** `0x118D/F` and Passive scheduler
+  `0x1191–0x11A9` (including `0x11A9`) are absent from V120005/V112351
+  readback/write handlers and consumers; accepted Passive starts are only
+  `0x1184/2`, `0x1187/6`, `0x1189/4`; Gdes/Blo/Bup RAM-only. P4/P5 are
+  consumed by DS regulation but populated by non-Passive ARM handlers (e.g.
+  peak-shaving `0x1130`), not Gdzup/Gdzlo. Remote `0x1105–0x110B` DM path
+  consumes only flag bits 0–2; SVG bits 3–5/8 are not consumed and `0x110C`
+  is mask-unsupported; TOU/timed handlers `0x1111`/`0x1120` are separate from
+  the absent Passive scheduler. See `docs/research/passive-mode-registers.md`
+  §9.27.
+
 ## Open questions / next decisive evidence
 
 1. `0x04AF` internal firmware source: confirm whether it is derived/clamped
@@ -232,14 +298,16 @@ addresses and evidence classifications remain in `docs/research/`.
 5. Independent calibrated energy balance remains the decisive physical
    constraint; no setting, firmware or capacitor change is justified by
    current evidence alone.
-6. Do not repeat Q/PF/passive setting sweeps without independent metering:
-   zero-PV post-trigger Gdes/Bup/Q cells and their rank remain unmeasured
-   (state-specific classification B), and no zero-PV positive-charge/
-   near-zero-PCC point is demonstrated; the smallest informative isolated
-   zero-PV post-trigger Gdes/Bup/Q experiment is designed in §9.22.5 but not
-   authorized/performed. A synchronized calibrated AC/PCC (+ native CHINT) and
-   DC battery capture is required to resolve physical active vs meter
-   phase-angle/CT effects.
+6. Post-trigger zero-PV Gdes is now measured null (§9.27: battery Blo-locked,
+   within-group PCC/inverter slopes consistent with zero); Bup post-trigger at
+   zero PV remains unmeasured, Q/PF active decoupling is unresolved, and
+   independent calibrated AC/PCC (+ native CHINT) + DC battery metering is
+   still required to resolve physical active energy balance/phase-angle effects.
+   The most promising next experiment (separate authorization, not performed)
+   is synchronized independent metering during an authorized zero-PV ARI
+   Passive charging hold (optional nested Bup=Blo vs 400 comparison). Do not
+   repeat setting sweeps without independent metering; SVG bits 3+ are
+   unsupported/never to be written.
 7. Written SOFAR confirmation is required before any V112351 migration:
    exact HYD 10KTL-3PH hardware/serial applicability and downgrade approval,
    safety 1008/608/1051 mapping and approval, installed BDU/BMS/PCU

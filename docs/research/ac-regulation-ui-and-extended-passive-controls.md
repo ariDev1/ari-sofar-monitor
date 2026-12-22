@@ -110,3 +110,19 @@ Focused synthetic/offline coverage added:
   acceptance and rejection.
 * Existing six-word schedule, remote-power, gateway, recovery, interactive and
   browser assertions were preserved.
+
+## §9.27 firmware-status addendum (2026-12-22)
+
+Static V120005/V112351 verification found no readback fill or write handler for
+`0x118D/0x118F` or `0x1191–0x11A9`; readback returns zero-buffer residue beyond
+`0x118C`. Only `0x1184/2`, `0x1187/6` and `0x1189/4` are accepted Passive
+write starts; Passive Gdes/Blo/Bup are RAM-only, with no firmware range/order
+validation. The ten-word `passive_schedule_extended` UI/scope remains
+implemented but **not offered in production, not physically commissioned and
+unsupported by the inspected target firmware**; it must not be broadened or
+treated as an available production capability. The firmware's real TOU/timed
+handlers `0x1111`/`0x1120` are separate from the absent Passive scheduler.
+SVG bits 3–5/8 are not consumed in the inspected DM `0x1105` path; see
+[passive-mode-registers](passive-mode-registers.md) §9.27 and
+[remote-power-block-0x1105-commissioning](remote-power-block-0x1105-commissioning.md)
+§9.27. No physical writes were authorized or performed by this addendum.

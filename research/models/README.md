@@ -1,9 +1,24 @@
-# Offline DS Passive / active-power-feedback model
+# Offline DS Passive / active-power-feedback / adaptive EMS models
 
-`simulate_ds_passive.py` is a standalone Python 3 standard-library model of
-the audited V120005/V112351 DS Passive regulator, CHINT-to-`p45A` reporting
-chain and DM→DS mode-0 feedback quantisation. It is an offline research model,
-not a control implementation and not a device simulator. The 2026-12-22
+Two offline models live here:
+
+* `simulate_ds_passive.py` is a standalone Python 3 standard-library model of
+  the audited V120005/V112351 DS Passive regulator, CHINT-to-`p45A` reporting
+  chain and DM→DS mode-0 feedback quantisation. It is an offline research model,
+  not a control implementation and not a device simulator.
+* `adaptive_ems_controller.py` is a standalone, deterministic **research-only**
+  adaptive EMS supervisory controller, observer and replay simulator. It
+  consumes only SOFAR-reported measurements and reviewed manual commands and
+  emits proposals/safe fallback decisions without any transport or runtime
+  integration. Plant profiles are explicitly labelled synthetic surrogates
+  parameterised from SOFAR-reported observations (ARI triggered zero-PV
+  tracking and the Labor Passive Blo=50 point); no Emonio or independent meter
+  data is used. The model documents the coupled charge-vs-grid-import Pareto
+  frontier, state-dependent Passive authority (pre-trigger low branch versus
+  post-trigger Blo tracking), deadband/hysteresis/dwell/write-endurance
+  controls, fault/BMS/manual-override precedence, communication-loss and
+  explicit one-shot commissioning-probe gating. It is not integrated into the
+  Viewer or production control path. The 2026-12-22
 revision corrects the reset U/L values to ±22,000 W, replaces the synthetic
 helper array-sum path with the verified `F146/F14E` loop/gating and
 `3C6@08`/`3E5@08` sources, separates handler `3DF@38` from helper gate
@@ -57,6 +72,10 @@ python3 research/models/simulate_ds_passive.py --passive-minimum
 python3 research/models/simulate_ds_passive.py --self-use
 python3 research/models/test_ds_passive_invariants.py
 python3 research/models/test_selfuse_invariants.py
+python3 research/models/adaptive_ems_controller.py --scenarios
+python3 research/models/adaptive_ems_controller.py --pareto
+python3 research/models/adaptive_ems_controller.py --replay-evidence .private-evidence/latest-manual-experiments-20261222T20261222T175123Z .private-evidence/latest-manual-experiments-20261222T20261222T182332Z-post-edad858
+python3 research/models/test_adaptive_ems_controller.py
 ```
 
 Deterministic expected outputs are checked into `expected/` and compared by
@@ -72,3 +91,7 @@ Deterministic expected outputs are checked into `expected/` and compared by
   `3B7@06/@08`, `p17@2E/30` and channel labels remain unproven.
 - Do not use this model as a production controller; writes/settings changes
   require separate authorization and physical safety review.
+- The adaptive EMS plant profiles are synthetic surrogates anchored only to
+  SOFAR-reported data points; they do not close an independent physical energy
+  balance, do not establish hidden DS state, and do not authorize automatic
+  experiments or automatic Viewer control.

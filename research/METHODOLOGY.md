@@ -40,6 +40,18 @@ labeled using these layers:
 - **Unresolved / unproven:** runtime internal state, hidden flags, channel
   labels, pass timing in seconds, calibration/phase mapping and causal
   uniqueness. State these plainly rather than promoting hypotheses.
+- **Static-negative rule:** a capability-mask bit, register name, generic
+  revision document or readback word is not proof of support; report
+  `ABSENT`/`UNSUPPORTED` when no handler/consumer exists in the inspected
+  firmware paths, and distinguish static write/read/consumer paths from
+  physical commissioning. Never write uncommissioned registers merely because
+  a mask or generic manual declares them.
+- **Offline controller model rule:** label synthetic plant profiles, fitted
+  SOFAR-reported relations and counterfactual proposals explicitly; never use
+  Emonio/external-meter data as an input to this project's SOFAR-only model,
+  never present model results as physical energy-balance or zero-grid proof,
+  and keep research models disconnected from Viewer/runtime/device I/O unless
+  separately authorized and engineered.
 
 ## Analysis workflow
 

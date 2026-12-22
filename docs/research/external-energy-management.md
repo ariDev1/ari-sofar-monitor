@@ -345,3 +345,22 @@ write is permitted:
   3PH workbook; SOFAR HYD-3PH/SOFAR-G3 Modbus Protocol PDF 2021-10-14.
 * Community corroboration only: evcc `sofarsolar-g3.yaml`; ha-solarman
   `sofar_g3hyd.yaml`; mimikm/HA-Sofar-Modbus; vbartusevicius/sofarsolar-mqtt.
+
+## §9.27 status update (2026-12-22)
+
+This 2026-12-16 document is preserved as the initial EMS/Passive research
+baseline. Subsequent increments established supervised manual control and
+physical commissioning evidence; §9.27 removed the two experimental charging
+presets and restored the lean manual Inverter Control workflow. Static
+V120005/V112351 verification shows the documented 2021 scheduler
+`0x1191–0x11A9` and V1.41/V1.43 extended fields `0x118D/0x118F` are absent
+from firmware readback/write handlers/consumers, P4/P5 are DS fields from
+other ARM control paths (not Gdzup/Gdzlo), and SVG bits 3–5/8 are not consumed
+in the inspected DM `0x1105` path (`0x110C` mask-unsupported) and must not be
+written. Post-trigger zero-PV ARI Gdes is measured null and zero-PV supported
+authority remains scalar/coupled; see
+[preset-removal-latest-experiments-and-adaptive-ems-20261222](preset-removal-latest-experiments-and-adaptive-ems-20261222.md),
+[professional-ems-adaptive-controller-20261222](professional-ems-adaptive-controller-20261222.md),
+[passive-mode-registers](passive-mode-registers.md) §9.27 and
+[ari-labor-internal-power-regulation-dc-bus](ari-labor-internal-power-regulation-dc-bus.md)
+§9.27. No automatic physical control, deployment or firmware change is implied.

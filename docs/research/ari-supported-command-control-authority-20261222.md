@@ -14,6 +14,29 @@ Authoritative derivation and evidence-classification details are in §9.21 of
 Reusable offline analyzer: `research/measurement/analyze_control_authority.py`;
 synthetic tests: `research/measurement/test_control_authority.py`.
 
+> **§9.27 addendum (2026-12-22):** The missing zero-PV post-trigger Gdes
+> sensitivity is now measured by the preserved manual sessions (latest manual
+> evidence bundle, 14:34–18:23 UTC; 10 session/Blo/load-matched post-trigger
+> groups, 25 intervals with Gdes span ≥100 W). At fixed Blo/Bup=400, battery
+> power remained exactly Blo-locked (slope **0.0000 W/W**) across Gdes
+> −500…+154 W; within-group inverter slope was +0.0069±0.0091 W/W and raw PCC
+> slope +0.0044±0.0096 W/W (both consistent with zero/no practical effect;
+> Gdes ±150 W produced ≤~4 W PCC scatter, large negative −412/−500 W at Blo=50
+> gave ~−7…−10 W scatter within the 10 W register quantisation/residual
+> scatter). Gdes did not lift output off the Blo floor toward Bup; Bup itself
+> was not varied post-trigger in this evidence. A zero-PV Gdes sweep at
+> Blo=150/100/180/90/50 reproduces the coupled scalar law (battery ≈ Blo, raw
+> PCC ≈ −(~52–60 + ~1.0·Blo)); post-trigger Gdes is therefore not an
+> independent grid/charge axis at reported-telemetry level in tested local
+> states. Q/PF tests in 17:41–17:46 UTC were on a zero-PV reported Self-use
+> state and reproduced reported reactive/PF shifts without a clean active-grid
+> axis; active output-limit raw 0/10 also did not zero inverter output in that
+> state. The earlier §9.22 classification B (missing post-trigger Gdes
+> experiment) is superseded for Gdes by these measurements; **Bup post-trigger
+> zero-PV and synchronized independent calibrated AC/PCC + DC metering remain
+> unmeasured**, so the physical energy-balance limitation remains. See
+> [preset removal, latest experiments and adaptive EMS §9.27](preset-removal-latest-experiments-and-adaptive-ems-20261222.md).
+
 ## Result: **C — demonstrably insufficient**
 
 ARI's existing supported/documented commands do **not** provide independent
