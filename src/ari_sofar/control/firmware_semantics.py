@@ -338,6 +338,14 @@ _CONTROL_CAVEATS = {
         "0x1104 read-verified on both; ARI V120005 Self-use operational "
         "stop/start and exact restore are physically verified; never electrical "
         "isolation."),
+    "peak_shaving_thresholds": (
+        "V120005/V112351 ARM implement exact 0x1130/4 handler and mode-4 "
+        "runtime builder. Immediate P5=+threshold1 with fixed +/-10/15/20 kW "
+        "limits conflicts with runtime P5=-threshold1 and model-scaled Pmax. "
+        "Thresholds persist in NVM; observed [0,0,0,0] is not restorable via "
+        "V120005 (<100 W rejected). 0x1134/0x1135 mask-unsupported. Direction/"
+        "sign names conflict between 2021 and V1.41/V1.43; no physical write "
+        "or mode activation is offered."),
 }
 
 

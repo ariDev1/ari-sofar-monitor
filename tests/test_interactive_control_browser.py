@@ -397,7 +397,7 @@ def test_integrated_control_panel_keeps_main_instrument_and_removes_duplicates(t
                 assert page.locator("#control-settings-card").is_visible()
                 assert page.locator("#control-mode-actual").inner_text().strip() == "Self-use (0)"
                 assert [item.get_attribute("value") for item in
-                        page.locator("#control-mode-select option").all()] == ["0", "3"]
+                        page.locator("#control-mode-select option").all()] == ["0", "3", "4"]
                 assert "Reactive power target" in page.locator("#control-remote-block").inner_text()
                 assert [item.get_attribute("value") for item in
                         page.locator("#control-remote-mode option").all()] == [
@@ -1700,7 +1700,7 @@ def test_operating_mode_dependent_controls_and_restoration_availability(tmp_path
                 assert card_ids[0] == "control-settings-card", card_ids
                 assert page.locator("#control-mode-actual").inner_text().strip() == "Self-use (0)"
                 assert [item.get_attribute("value") for item in
-                        page.locator("#control-mode-select option").all()] == ["0", "3"]
+                        page.locator("#control-mode-select option").all()] == ["0", "3", "4"]
                 assert page.locator("#control-schedule-block").is_hidden()
                 assert page.locator("#control-remote-block").is_visible()
                 assert [item.get_attribute("value") for item in
@@ -1708,7 +1708,7 @@ def test_operating_mode_dependent_controls_and_restoration_availability(tmp_path
                             "reactive_q", "power_factor", "export_limit", "import_limit"]
                 assert not page.locator("#control-commissioning").evaluate("e => e.open")
                 assert page.locator("#control-commissioning-functions .control-commissioning-row"
-                                    ).count() == 3
+                                    ).count() == 4
                 page.locator("#control-commissioning > summary").click()
                 assert "Awaiting physical commissioning" in page.locator(
                     "#control-commissioning-functions").inner_text()

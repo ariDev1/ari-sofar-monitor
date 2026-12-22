@@ -99,22 +99,29 @@ OPERATING_MODES = (
         "value": 4,
         "key": "peak_shaving",
         "label": "Peak Shaving",
-        "offered": False,
+        "offered": True,
         "commissioned": False,
         "status": APPLICABILITY_NOT_VERIFIED,
         "manual_reference": "HYD manual V13.2 section 7.3.5",
         "manual_behavior": (
             "Caps grid import power and starts battery discharge when system "
             "import exceeds the configured maximum; intended for demand/weak-"
-            "grid peak shaving."),
+            "grid peak shaving. Manual V13.2 documents only a maximum purchase "
+            "power setting; V1.41/V1.43 add max import/export, grid-charge "
+            "enable and backup SOC while 2021 names/directions conflict."),
         "evidence_gaps": (
-            "Parameters 0x1130/2 and 0x1132/2 are mask-supported but have no "
-            "persisted readback and conflict with 2021 names/semantics; "
-            "0x1134/0x1135 are mask-unsupported on both devices."),
+            "0x1130/4 threshold block is mask-supported and persisted readbacks "
+            "show [0,0,0,0] on both sites; 0x1134/0x1135 remain mask-"
+            "unsupported on both. Static V120005/V112351 handlers exist, but "
+            "exact restoration of observed [0,0,0,0] is not established "
+            "(V120005 rejects <100 W; mode 0 does not clear NVM thresholds), "
+            "2021/V1.41 direction/sign names conflict, and physical threshold "
+            "writes remain unavailable pending a documented operator decision."),
         "documentation": (
-            "Manual documents the mode, but Peak Shaving parameters/transition "
-            "semantics are not persisted or physically verified; no reviewed "
-            "command scope is offered."),
+            "Mode 4 is offered in the Viewer with a compact neutral threshold "
+            "area, but physical Peak Shaving activation and persistent "
+            "threshold writes remain blocked/uncommissioned; no physical mode "
+            "or threshold command is authorized."),
     },
 )
 
@@ -200,6 +207,15 @@ FUNCTION_MODE_APPLICABILITY: dict[str, dict[int, str]] = {
         1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
         4: APPLICABILITY_NOT_VERIFIED,
     },
+    # Peak Shaving thresholds are configured in verified Self-use (mode 0)
+    # before entering Peak Shaving (mode 4). Writing 0x1130/4 while mode 4 is
+    # active sends an immediate frame with a different P5 sign and fixed
+    # +/-10/15/20 kW limits; it is not applicable while mode 4 is active.
+    "peak_shaving_thresholds": {
+        0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: NOT_APPLICABLE,
+    },
 }
 
 COMMAND_MODE_APPLICABILITY: dict[str, dict[int, str]] = {
@@ -237,6 +253,11 @@ COMMAND_MODE_APPLICABILITY: dict[str, dict[int, str]] = {
         0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
         1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
         4: APPLICABILITY_NOT_VERIFIED,
+    },
+    "peak_shaving_thresholds": {
+        0: APPLICABLE, 3: APPLICABILITY_NOT_VERIFIED,
+        1: APPLICABILITY_NOT_VERIFIED, 2: APPLICABILITY_NOT_VERIFIED,
+        4: NOT_APPLICABLE,
     },
 }
 

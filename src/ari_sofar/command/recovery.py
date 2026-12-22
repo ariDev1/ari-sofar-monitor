@@ -31,6 +31,11 @@ from ari_sofar.command.unbalanced_support import (
     REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH, REMOTE_ON_OFF_FIELD,
     REMOTE_ON_OFF_ALLOWED_VALUES, validate_remote_on_off_value,
     evaluate_remote_on_off_preflight,
+    PEAK_SHAVING_ADDRESS, PEAK_SHAVING_WIDTH, PEAK_SHAVING_FIELDS,
+    decode_peak_shaving_block, encode_peak_shaving_block,
+    evaluate_peak_shaving_thresholds_preflight,
+    peak_shaving_values_in_manufacturer_range,
+    validate_peak_shaving_values,
 )
 from ari_sofar.command.physical import verify_physical_snapshot
 from ari_sofar.control.audit import ControlAuditStore
@@ -132,6 +137,26 @@ def _captured_remote_on_off_original(capture) -> dict[str, int] | None:
     return {REMOTE_ON_OFF_FIELD: int(value)}
 
 
+def _captured_peak_shaving_original(capture) -> dict[str, int] | None:
+    """Return captured 0x1130/4 thresholds only when the session used them."""
+    if not capture.get("peak_shaving_thresholds_used"):
+        return None
+    original = capture.get("original_values") or {}
+    if not all(field in original and original.get(field) is not None
+               for field in PEAK_SHAVING_FIELDS):
+        return None
+    values = {field: original.get(field) for field in PEAK_SHAVING_FIELDS}
+    if not peak_shaving_values_in_manufacturer_range(values):
+        raise RecoveryRefused(
+            "Captured Peak Shaving thresholds are outside manufacturer-safe "
+            "100..65535 W; exact restoration is not established (classification C)")
+    ok, reason = validate_peak_shaving_values(values)
+    if not ok:
+        raise RecoveryRefused(
+            f"Captured Peak Shaving threshold block is invalid: {reason}")
+    return values
+
+
 def _capture_schedule_fields(capture) -> tuple[str, ...]:
     return (PASSIVE_EXTENDED_FIELDS if capture.get("extended_schedule_used")
             else ("gdes_w", "blo_w", "bup_w"))
@@ -152,6 +177,9 @@ def _capture_exact_original(capture) -> dict[str, int]:
     feed_in = _captured_feed_in_original(capture)
     if feed_in is not None:
         exact.update(feed_in)
+    peak = _captured_peak_shaving_original(capture)
+    if peak is not None:
+        exact.update(peak)
     remote_on_off = _captured_remote_on_off_original(capture)
     if remote_on_off is not None:
         exact.update(remote_on_off)
@@ -182,6 +210,7 @@ def load_capture(path):
             raise RecoveryRefused("Captured identity/original incomplete")
         _captured_remote_original(capture)
         _captured_feed_in_original(capture)
+        _captured_peak_shaving_original(capture)
         _captured_remote_on_off_original(capture)
         if capture.get("extended_schedule_used"):
             original = capture.get("original_values") or {}
@@ -260,6 +289,19 @@ def derive_verified_from_audit(capture, store):
                     value = decoded.get(field)
                     if isinstance(value, int) and not isinstance(value, bool):
                         verified[field] = value
+        elif register == PEAK_SHAVING_ADDRESS:
+            decoded = readback.get("decoded") or readback.get("value")
+            if not isinstance(decoded, Mapping):
+                raw_words = readback.get("raw_words")
+                try:
+                    decoded = decode_peak_shaving_block(raw_words)
+                except Exception:
+                    decoded = None
+            if isinstance(decoded, Mapping):
+                for field in PEAK_SHAVING_FIELDS:
+                    value = decoded.get(field)
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        verified[field] = value
         elif register == REMOTE_ON_OFF_ADDRESS:
             value = readback.get("value")
             if not isinstance(value, int) or isinstance(value, bool):
@@ -304,6 +346,9 @@ def prepare_authorization(capture, *, template_path, authorization_path,
     feed_in = _captured_feed_in_original(capture)
     if feed_in is not None:
         exact.update(feed_in)
+    peak = _captured_peak_shaving_original(capture)
+    if peak is not None:
+        exact.update(peak)
     remote_on_off = _captured_remote_on_off_original(capture)
     if remote_on_off is not None:
         exact.update(remote_on_off)
@@ -340,6 +385,14 @@ def prepare_authorization(capture, *, template_path, authorization_path,
             "field_bounds": {
                 field: [feed_in[field], feed_in[field]]
                 for field in FEED_IN_LIMIT_FIELDS}})
+    if peak is not None:
+        allowed_commands.append({
+            "kind": "peak_shaving_thresholds",
+            "register_address": PEAK_SHAVING_ADDRESS,
+            "width": PEAK_SHAVING_WIDTH, "function_code": 16,
+            "field_bounds": {
+                field: [peak[field], peak[field]]
+                for field in PEAK_SHAVING_FIELDS}})
     if remote_on_off is not None:
         allowed_commands.append({
             "kind": "remote_on_off",
@@ -377,6 +430,7 @@ def prepare_authorization(capture, *, template_path, authorization_path,
         "max_commands": (RESTORATION_MAX_COMMANDS +
                          (1 if remote is not None else 0) +
                          (1 if feed_in is not None else 0) +
+                         (1 if peak is not None else 0) +
                          (1 if remote_on_off is not None else 0)),
         "max_session_duration_s": 600,
         "operator_on_site": True, "independent_shutdown_ready": True,
@@ -486,6 +540,25 @@ def production_preflight(base, *, config_path, ems_config_path,
                                  "proposed": feed_original[field]}
                          for field in FEED_IN_LIMIT_FIELDS
                          if feed_current[field] != feed_original[field]},
+                action="restore")
+        elif address == PEAK_SHAVING_ADDRESS:
+            peak_original = {field: original[field]
+                             for field in PEAK_SHAVING_FIELDS}
+            peak_current = {field: verified[field]
+                            for field in PEAK_SHAVING_FIELDS}
+            result = evaluate_peak_shaving_thresholds_preflight(
+                frame=frame, evidence=evidence, device_id=device.id,
+                firmware=getattr(device, "firmware", "") or "",
+                protocol_version=getattr(device, "protocol_version", "") or None,
+                gateway_channel=getattr(device, "gateway_channel", "") or None,
+                authorization=auth,
+                original_value=peak_original,
+                proposed_value=peak_original,
+                current_value=peak_current,
+                changes={field: {"original": peak_current[field],
+                                 "proposed": peak_original[field]}
+                         for field in PEAK_SHAVING_FIELDS
+                         if peak_current[field] != peak_original[field]},
                 action="restore")
         elif address == REMOTE_ON_OFF_ADDRESS:
             remote_on_off_original = original[REMOTE_ON_OFF_FIELD]
@@ -626,6 +699,24 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
                     f"Feed-in limit block cannot be encoded for restoration: {exc}") from exc
             steps.append((FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH,
                           expected_before_feed, target_feed))
+    peak = _captured_peak_shaving_original(capture)
+    peak_step = None
+    if peak is not None:
+        verified_peak = {field: verified.get(field)
+                         for field in PEAK_SHAVING_FIELDS}
+        if not peak_shaving_values_in_manufacturer_range(verified_peak):
+            raise RecoveryRefused(
+                "Verified Peak Shaving threshold state is incomplete or "
+                "outside manufacturer-safe range; cannot reconcile")
+        if verified_peak != peak:
+            try:
+                expected_before_peak = encode_peak_shaving_block(verified_peak)
+                target_peak = encode_peak_shaving_block(peak)
+            except Exception as exc:
+                raise RecoveryRefused(
+                    f"Peak Shaving thresholds cannot be encoded for restoration: {exc}") from exc
+            peak_step = (PEAK_SHAVING_ADDRESS, PEAK_SHAVING_WIDTH,
+                         expected_before_peak, target_peak)
     remote_on_off = _captured_remote_on_off_original(capture)
     restoring_from_remote_stop = False
     if remote_on_off is not None:
@@ -662,6 +753,9 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
             steps.append(mode_step)
     else:
         steps.extend([schedule_step, mode_step])
+    if peak_step is not None:
+        # Ordered after mode restoration by design.
+        steps.append(peak_step)
     _atomic_new(journal_path, {
         "contract": "ari_restoration_recovery_attempt_v1",
         "session_id": capture["session_id"],

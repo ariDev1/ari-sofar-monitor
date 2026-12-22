@@ -88,6 +88,28 @@ def _rule_matches(rule: Mapping[str, Any], command_id: str) -> bool:
             power_low <= power_high and power_low >= 0 and
             power_high <= 0x7FFF * 100 and
             power_low % 100 == 0 and power_high % 100 == 0)
+    if command_id == "peak_shaving_thresholds":
+        if not (address == 0x1130 and width == 4 and
+                rule.get("kind") == "peak_shaving_thresholds"):
+            return False
+        bounds = rule.get("field_bounds")
+        if not isinstance(bounds, Mapping):
+            return False
+        fields = ("peak_shaving_threshold_1_w",
+                  "peak_shaving_threshold_2_w")
+        if set(bounds) != set(fields):
+            return False
+        for field in fields:
+            item = bounds.get(field)
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                return False
+            low, high = item
+            if isinstance(low, bool) or isinstance(high, bool) or \
+                    not isinstance(low, int) or not isinstance(high, int):
+                return False
+            if low > high or low < 100 or high > 65535:
+                return False
+        return True
     return False
 
 

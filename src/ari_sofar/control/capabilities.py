@@ -111,7 +111,7 @@ ARI_FIRMWARE_PROFILE = FirmwareProfile(
     implemented_commands=(
         "operating_mode", "passive_schedule", "unbalanced_support",
         "remote_power_block", "passive_schedule_extended", "feed_in_limit",
-        "remote_on_off",
+        "remote_on_off", "peak_shaving_thresholds",
     ),
     command_profile_supported=True,
     firmware_write_verified=True,
@@ -136,7 +136,7 @@ LABOR_FIRMWARE_PROFILE = FirmwareProfile(
     implemented_commands=(
         "operating_mode", "passive_schedule", "unbalanced_support",
         "remote_power_block", "passive_schedule_extended", "feed_in_limit",
-        "remote_on_off",
+        "remote_on_off", "peak_shaving_thresholds",
     ),
     command_profile_supported=True,
     firmware_write_verified=False,
@@ -355,6 +355,24 @@ COMMAND_DEFINITIONS = (
               "and protections remain fail-closed. V1.22 write note address "
               "0x10A5 is an apparent typo. This is an operational stop/start "
               "control, never electrical isolation.")),
+    CommandDefinition(
+        id="peak_shaving_thresholds",
+        label="Peak Shaving thresholds (0x1130/4)",
+        kind="peak_shaving_thresholds",
+        register_address=0x1130, width=4,
+        category="ac_power_regulation",
+        mask_name="remote1_mask", mask_address=0x1100,
+        implemented=True,
+        note=("Declarative Peak Shaving group: one atomic four-word FC16 "
+              "0x1130/4 block of two high-word-first U32 threshold fields in W. "
+              "Manufacturer-safe range 100..65535 W (not the firmware internal "
+              "655000 bound). 2021 names/directions conflict with V1.41/V1.43, "
+              "thresholds persist in NVM, and mode 0 does not clear them; "
+              "observed ARI/Labor [0,0,0,0] is not restorable under the "
+              "documented handler. Configure thresholds in verified Self-use "
+              "before activating mode 4. Physical threshold writes remain "
+              "unavailable pending a documented operator decision; no gateway "
+              "rule/deployment change is made by this software.")),
 )
 
 COMMAND_BY_ID = {item.id: item for item in COMMAND_DEFINITIONS}
@@ -373,6 +391,7 @@ FUNCTION_COMMANDS = (
     {"id": "unbalanced_support", "label": "Unbalanced Support", "command_id": "unbalanced_support"},
     {"id": "feed_in_limit", "label": "Feed-in limitation", "command_id": "feed_in_limit"},
     {"id": "remote_on_off", "label": "Remote on/off control", "command_id": "remote_on_off"},
+    {"id": "peak_shaving_thresholds", "label": "Peak Shaving thresholds", "command_id": "peak_shaving_thresholds"},
 )
 
 
@@ -605,7 +624,8 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             gateway_reason = "deployed_gateway_command_rule_not_verified"
             gateway_observed_at = None
             gateway_rule = None
-        if definition.id in ("feed_in_limit", "remote_on_off") and \
+        if definition.id in ("feed_in_limit", "remote_on_off",
+                             "peak_shaving_thresholds") and \
                 gateway_available is not True:
             gateway_available = False
         reasons: list[str] = []
@@ -632,7 +652,8 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             status = "unavailable"
             reasons.append("extended_passive_semantics_or_gateway_rule_unverified")
         elif gateway_available is False or (
-                definition.id in ("feed_in_limit", "remote_on_off") and
+                definition.id in ("feed_in_limit", "remote_on_off",
+                                  "peak_shaving_thresholds") and
                 gateway_available is not True):
             status = "unavailable"
             reasons.append(gateway_reason or "gateway_capability_unavailable")
@@ -921,6 +942,7 @@ def capability_for_scope(capabilities: Mapping[str, Any], kind: str) -> dict[str
         "remote_power_block": "remote_power_block",
         "feed_in_limit": "feed_in_limit",
         "remote_on_off": "remote_on_off",
+        "peak_shaving_thresholds": "peak_shaving_thresholds",
         "single_u16": "unbalanced_support",
     }.get(kind, kind)
     for item in capabilities.get("commands") or ():

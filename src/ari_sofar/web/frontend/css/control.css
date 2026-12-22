@@ -1354,3 +1354,82 @@
   .activity-detail-list { grid-template-columns: minmax(0, 1fr); }
   .activity-detail-list dt { margin-top: 3px; }
 }
+
+/* Compact Peak Shaving threshold area inside the operating-mode card. */
+.control-peak-shaving-block {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--control-border, #d8dee6);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.control-peak-shaving-block > * {
+  min-width: 0;
+  max-width: 100%;
+}
+.control-peak-shaving-block .control-setting-heading > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.control-peak-shaving-block[hidden] {
+  display: none;
+}
+.control-peak-shaving-block .control-setting-heading {
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.control-peak-fields {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.control-peak-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.4fr) minmax(140px, 1.2fr) minmax(80px, 0.7fr) auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.control-peak-row input[type="number"] {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  font-size: 0.82rem;
+}
+.control-peak-row .control-schedule-stats {
+  display: grid;
+  gap: 1px;
+  font-size: 0.72rem;
+  min-width: 0;
+}
+.control-peak-row .control-schedule-title {
+  min-width: 0;
+  font-size: 0.76rem;
+}
+.control-peak-row .control-schedule-title span {
+  font-size: 0.68rem;
+  opacity: 0.78;
+}
+.control-peak-shaving-block .control-note {
+  margin: 0;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.control-peak-shaving-block .control-schedule-actions {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+@media (max-width: 760px) {
+  .control-peak-row {
+    grid-template-columns: minmax(0, 1fr) minmax(80px, 0.8fr);
+  }
+  .control-peak-row .control-schedule-stats {
+    grid-column: 1 / -1;
+  }
+}

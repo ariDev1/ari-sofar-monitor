@@ -52,21 +52,30 @@ from ari_sofar.command.unbalanced_support import (
     FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH, FEED_IN_LIMIT_FIELDS,
     FEED_IN_LIMIT_MAX_BOUNDS, FEED_IN_LIMIT_MAX_POWER_RAW,
     FEED_IN_LIMIT_REVIEWED_MODES,
+    PEAK_SHAVING_ADDRESS, PEAK_SHAVING_WIDTH, PEAK_SHAVING_FIELDS,
+    PEAK_SHAVING_MAX_BOUNDS, PEAK_SHAVING_MIN_W, PEAK_SHAVING_MAX_W,
+    PEAK_SHAVING_COMMAND_ID, PEAK_SHAVING_COMMAND_TYPE,
     PhysicalCommandClient, PhysicalCommandError,
     PhysicalCommandTransportError, authorization_path, authorization_path_for,
     build_physical_command_plan, build_remote_power_block_plan,
     build_feed_in_limit_plan, build_remote_on_off_plan,
+    build_peak_shaving_thresholds_plan,
     decode_remote_power_block, decode_feed_in_limit_block,
+    decode_peak_shaving_block,
     encode_remote_power_block, encode_feed_in_limit_block,
+    encode_peak_shaving_block,
     evaluate_operating_mode_preflight,
     evaluate_passive_schedule_preflight,
     evaluate_remote_power_block_preflight, evaluate_feed_in_limit_preflight,
     evaluate_remote_on_off_preflight,
+    evaluate_peak_shaving_thresholds_preflight,
     evaluate_unbalanced_support_preflight, exact_changes_summary,
     load_physical_command_authorization, remote_power_values_from_config,
     feed_in_limit_values_from_config, remote_on_off_value_from_config,
+    peak_shaving_values_from_config, peak_shaving_values_in_manufacturer_range,
     validate_command_token_file, validate_remote_power_values,
     validate_feed_in_limit_values, validate_remote_on_off_value,
+    validate_peak_shaving_values,
 )
 from ari_sofar.command.authorization_template import (
     authorization_template_candidates,
@@ -104,8 +113,9 @@ AUTHORIZATION_REQUEST_CONTRACT = "interactive_authorization_v2"
 AUTHORIZATION_REQUEST_FIELDS = (
     "operator", "experiment_id", "max_commands", "max_session_duration_s",
     "validity_s", "experimental_policy", "extended_passive_schedule",
-    "feed_in_limit", "remote_on_off", "operator_on_site",
-    "independent_shutdown_ready", "explicit_write_authorization",
+    "feed_in_limit", "remote_on_off", "peak_shaving_thresholds",
+    "operator_on_site", "independent_shutdown_ready",
+    "explicit_write_authorization",
 )
 # The V1.41/V1.43 0x118D/0x118F physical semantics remain unresolved. The
 # authorization UI must not offer the ten-word scope until both this flag is
@@ -115,6 +125,7 @@ EXTENDED_PASSIVE_SEMANTICS_RESOLVED = False
 REMOTE_POWER_KEYS = tuple(REMOTE_POWER_FIELDS)
 EXTENDED_SCHEDULE_KEYS = ("allowed_feed_in_w", "allowed_grid_import_w")
 FEED_IN_LIMIT_KEYS = tuple(FEED_IN_LIMIT_FIELDS)
+PEAK_SHAVING_KEYS = tuple(PEAK_SHAVING_FIELDS)
 LABOR_DEVICE_ID = "inverter_lab"
 
 
@@ -196,6 +207,17 @@ PHYSICAL_COMMAND_POLICIES = (
         "allowed_values": list(REMOTE_ON_OFF_ALLOWED_VALUES),
         "command_category": "ac_power_regulation",
     },
+    {
+        "command_type": PEAK_SHAVING_COMMAND_TYPE,
+        "parameter": "peak_shaving_thresholds",
+        "register_address": PEAK_SHAVING_ADDRESS,
+        "register_hex": "0x1130",
+        "width": PEAK_SHAVING_WIDTH,
+        "function_code": COMMAND_FUNCTION_CODE,
+        "allowed_values": [],
+        "fields": list(PEAK_SHAVING_KEYS),
+        "command_category": "ac_power_regulation",
+    },
 )
 MAX_RECOVERY_WAIT_S = 120.0
 RESTORATION_TIME_RESERVE_S = 60.0
@@ -258,6 +280,10 @@ COMMAND_PREFLIGHT_ACQUISITION = {
     REMOTE_ON_OFF_ADDRESS: {
         "diagnostics_plans": ("fault_status", "bms", "energy_storage_mode",
                               "remote_on_off"),
+        "diagnostic_blocks": {},
+    },
+    PEAK_SHAVING_ADDRESS: {
+        "diagnostics_plans": ("fault_status", "bms", "energy_storage_mode"),
         "diagnostic_blocks": {},
     },
 }
@@ -1793,6 +1819,7 @@ RESEARCH_RESTORATION_TRACKED_KEYS = (
     "allowed_grid_import_w", "unbalanced_support",
     "feed_in_limitation_mode", "feed_in_power_limit_w",
     REMOTE_ON_OFF_FIELD,
+    *PEAK_SHAVING_KEYS,
     *REMOTE_POWER_KEYS,
 )
 
@@ -2545,12 +2572,29 @@ def _restriction_entries(readiness: Mapping[str, Any]) -> list[dict[str, Any]]:
         {
             "code": "peak_shaving_parameters_unverified",
             "category": "missing_firmware_documentation",
-            "detail": ("Peak Shaving parameters are not fully established: "
-                       "0x1130/2 and 0x1132/2 are mask-supported but have no "
-                       "persisted physical readback and 2021 names conflict with "
-                       "V1.41/V1.43 max grid import/export descriptions; "
-                       "0x1134/1 and 0x1135/1 are mask-unsupported on both devices "
-                       "and never requested."),
+            "detail": ("Peak Shaving 0x1130/4 thresholds are mask-supported and "
+                       "static V120005/V112351 ARM handlers exist, but 2021 names "
+                       "conflict with V1.41/V1.43 max grid import/export "
+                       "descriptions, immediate P5 sign/fixed limits differ from "
+                       "the mode-4 runtime builder, and 0x1134/1 and 0x1135/1 "
+                       "are mask-unsupported on both devices and never requested."),
+        },
+        {
+            "code": "peak_shaving_threshold_writes_unavailable_pending_operator_decision",
+            "category": "unverified_command_semantics",
+            "detail": ("Physical Peak Shaving threshold writes remain "
+                       "unavailable pending a separate documented operator "
+                       "decision: thresholds persist in redundant NVM and mode 0 "
+                       "restoration does not clear them."),
+        },
+        {
+            "code": "peak_shaving_threshold_restoration_not_established",
+            "category": "unverified_command_semantics",
+            "detail": ("Both sites last showed original 0x1130/4 thresholds "
+                       "[0,0,0,0] W, below the documented active range "
+                       "[100,65535] W; V120005 rejects either threshold <100 W "
+                       "and no documented zero/disable restore operation exists, "
+                       "so exact restoration classification is C (not established)."),
         },
         {
             "code": "mode_peak_shaving_behavior_unverified",
@@ -2708,6 +2752,34 @@ def _session_original_feed_in_limit(
     return values if ok else None
 
 
+def _session_uses_peak_shaving_thresholds(
+        session: Mapping[str, Any]) -> bool:
+    if session.get("peak_shaving_thresholds_used"):
+        return True
+    original = session.get("original") or {}
+    current = session.get("current_verified") or original
+    if any(original.get(field) != current.get(field)
+           for field in PEAK_SHAVING_KEYS):
+        return True
+    return any(
+        isinstance(item, Mapping) and
+        item.get("register_address") == PEAK_SHAVING_ADDRESS and
+        item.get("register_width") == PEAK_SHAVING_WIDTH
+        for item in session.get("uncertain_physical_writes") or ())
+
+
+def _session_original_peak_shaving_thresholds(
+        session: Mapping[str, Any] | None) -> dict[str, int] | None:
+    if not isinstance(session, Mapping) or \
+            not _session_uses_peak_shaving_thresholds(session):
+        return None
+    original = session.get("original") or {}
+    values = {field: original.get(field) for field in PEAK_SHAVING_KEYS}
+    if not peak_shaving_values_in_manufacturer_range(values):
+        return None
+    return values
+
+
 def _session_uses_remote_on_off(session: Mapping[str, Any]) -> bool:
     if session.get("remote_on_off_used"):
         return True
@@ -2757,6 +2829,9 @@ def _session_restoration_exact(session: Mapping[str, Any]) -> dict[str, int]:
     feed_in = _session_original_feed_in_limit(session)
     if feed_in is not None:
         exact.update(feed_in)
+    peak = _session_original_peak_shaving_thresholds(session)
+    if peak is not None:
+        exact.update(peak)
     remote_on_off = _session_original_remote_on_off(session)
     if remote_on_off is not None:
         exact.update(remote_on_off)
@@ -2804,6 +2879,10 @@ def _restoration_step_kinds(original: Mapping[str, Any],
                 kinds.append("operating_mode")
     elif mode_changed:
         kinds.append("operating_mode")
+    if any(original.get(field) != current.get(field)
+           for field in PEAK_SHAVING_KEYS):
+        # Threshold restoration is ordered after any mode restoration.
+        kinds.append("peak_shaving_thresholds")
     if original.get("unbalanced_support") != current.get("unbalanced_support"):
         kinds.append("unbalanced_support")
     return kinds
@@ -2921,6 +3000,219 @@ def _public_feed_in_limit_control(
             "commissioned feed_in_limit function, explicit authorization scope, "
             "verified Self-use operating mode and exact original two-word "
             "restoration."),
+    }
+
+
+def _peak_shaving_scope_bounds(authorization
+                                ) -> tuple[dict[str, list[int]], str]:
+    if authorization is not None:
+        scope = authorization.scope_for(PEAK_SHAVING_ADDRESS,
+                                        PEAK_SHAVING_WIDTH)
+        if scope is not None and scope.kind == "peak_shaving_thresholds":
+            return ({field: list(bounds)
+                     for field, bounds in scope.bounds_dict.items()},
+                    "active_authorization_scope")
+    return ({field: list(bounds)
+             for field, bounds in PEAK_SHAVING_MAX_BOUNDS.items()},
+            "reviewed_manufacturer_safe_bounds")
+
+
+def _public_peak_shaving_control(
+        evidence: Mapping[str, Any], session: Mapping[str, Any] | None,
+        authorization, proposed_values: Mapping[str, Any] | None = None,
+        capabilities: Mapping[str, Any] | None = None,
+        *, physical_writes_enabled: bool = False,
+        current_mode: int | None = None,
+) -> dict[str, Any]:
+    config = evidence.get("configuration_readback") or {}
+    actual = peak_shaving_values_from_config(config)
+    original = (dict(session.get("original") or {}) if session else
+                dict(actual))
+    current = ((session.get("current_verified") or original)
+               if session else original)
+    proposed = (dict(proposed_values or {}) if proposed_values is not None
+                else dict(original if session else actual))
+    bounds, bounds_source = _peak_shaving_scope_bounds(authorization)
+    scope = (authorization.scope_for(PEAK_SHAVING_ADDRESS,
+                                     PEAK_SHAVING_WIDTH)
+             if authorization is not None else None)
+    available = bool(
+        scope is not None and scope.kind == "peak_shaving_thresholds")
+    capability_command = next(
+        (item for item in (capabilities or {}).get("commands") or ()
+         if item.get("id") == PEAK_SHAVING_COMMAND_ID), None) or {}
+    capability_function = next(
+        (item for item in (capabilities or {}).get("functions") or ()
+         if item.get("id") == "peak_shaving_thresholds"), None) or {}
+    gateway_available = capability_command.get("gateway_capability_available")
+    gateway_status = capability_command.get("gateway_capability_status")
+    gateway_reason = capability_command.get("gateway_capability_reason")
+    software_implemented = bool(capability_command.get(
+        "software_implemented", capability_command.get("implemented", False)))
+    commissioned = bool(capability_command.get(
+        "physical_commissioning_completed"))
+    fields = []
+    for index, field in enumerate(PEAK_SHAVING_KEYS):
+        record = config.get(field)
+        record = record if isinstance(record, Mapping) else {}
+        fields.append({
+            "key": field,
+            "label": f"Threshold {index + 1} (0x{PEAK_SHAVING_ADDRESS + index * 2:04X}/2)",
+            "register": f"0x{PEAK_SHAVING_ADDRESS + index * 2:04X}/2",
+            "address": PEAK_SHAVING_ADDRESS + index * 2,
+            "width": 2,
+            "data_type": "U32",
+            "unit": "W",
+            "word_order": "high_word_first",
+            "actual": actual.get(field),
+            "actual_raw_words": record.get("raw_words"),
+            "actual_observed_at": record.get("observed_at"),
+            "original": original.get(field),
+            "current_verified": current.get(field),
+            "proposed": proposed.get(field),
+            "bounds": bounds.get(field, list(PEAK_SHAVING_MAX_BOUNDS[field])),
+        })
+    complete = all(isinstance(actual.get(field), int)
+                   for field in PEAK_SHAVING_KEYS)
+    original_complete = all(isinstance(original.get(field), int)
+                            for field in PEAK_SHAVING_KEYS)
+    original_valid = bool(
+        original_complete and
+        peak_shaving_values_in_manufacturer_range(original))
+    if original_valid:
+        restoration_classification = (
+            "A_exact_mode_and_thresholds_restorable_if_mode_also_restored")
+        exact_restoration_possible = True
+        restoration_note = (
+            "Captured original thresholds are within the documented writable "
+            "range; exact restoration also requires restoring the original "
+            "operating mode and mode/threshold ordering, with physical "
+            "threshold writes still gated by a documented operator decision.")
+    elif not original_complete:
+        restoration_classification = "C_original_threshold_readback_missing"
+        exact_restoration_possible = False
+        restoration_note = (
+            "Original thresholds were not captured from persisted readback; "
+            "no restoration value is fabricated.")
+    else:
+        restoration_classification = (
+            "C_not_established_observed_original_outside_writable_range")
+        exact_restoration_possible = False
+        restoration_note = (
+            "Observed original thresholds "
+            + ", ".join(f"{field}={original.get(field)}" for field in PEAK_SHAVING_KEYS)
+            + " W are outside the documented manufacturer-safe writable range "
+            f"[{PEAK_SHAVING_MIN_W}, {PEAK_SHAVING_MAX_W}] W. V120005 rejects "
+            "values <100 W; mode 0 restoration clears only runtime P4/P5 and "
+            "does not clear NVM thresholds, so exact restoration is not "
+            "established.")
+    physical_available = bool(
+        physical_writes_enabled and available and software_implemented and
+        commissioned and gateway_available is True)
+    if not physical_writes_enabled:
+        unavailable_reason = (
+            "Physical Peak Shaving threshold writes are unavailable pending a "
+            "separate documented operator decision (persistent NVM config; "
+            "exact restoration of observed original 0/0 is not established).")
+    elif not software_implemented:
+        unavailable_reason = "Peak Shaving threshold command is not implemented."
+    elif not commissioned:
+        unavailable_reason = "Peak Shaving threshold command is not physically commissioned for this device."
+    elif gateway_available is not True:
+        unavailable_reason = (
+            "Gateway support unavailable: " +
+            str(gateway_reason or gateway_status or
+                "deployed gateway lacks exact 0x1130/4 rule"))
+    elif not available:
+        unavailable_reason = (
+            "No active explicit peak_shaving_thresholds 0x1130/4 authorization scope.")
+    else:
+        unavailable_reason = None
+    return {
+        "register_address": PEAK_SHAVING_ADDRESS,
+        "register_hex": "0x1130",
+        "width": PEAK_SHAVING_WIDTH,
+        "registers": "0x1130-0x1133",
+        "fields": fields,
+        "field_keys": list(PEAK_SHAVING_KEYS),
+        "actual": actual,
+        "original": {field: original.get(field) for field in PEAK_SHAVING_KEYS},
+        "current_verified": {field: current.get(field)
+                             for field in PEAK_SHAVING_KEYS},
+        "proposed": {field: proposed.get(field)
+                     for field in PEAK_SHAVING_KEYS},
+        "bounds": bounds,
+        "bounds_source": bounds_source,
+        "authorized_bounds": ({field: list(bounds)
+                               for field, bounds in scope.bounds_dict.items()}
+                              if available else None),
+        "visible_min_w": PEAK_SHAVING_MIN_W,
+        "visible_max_w": PEAK_SHAVING_MAX_W,
+        "manufacturer_safe_range_note": (
+            "Validated range 100..65535 W per threshold from V1.41/V1.43. "
+            "Internal firmware comparison accepts up to 655000 W, which is not "
+            "a manufacturer-safe UI/write bound."),
+        "direction_sign_note": (
+            "Direction/sign semantics are intentionally neutral: 2021 protocol "
+            "names Threshold 1/2 as Peak_Shaving_Discharge_Threshold / "
+            "Charge_Threshold while V1.41/V1.43 describe max grid import / max "
+            "grid export; no import/export mapping is asserted until physically "
+            "confirmed."),
+        "persistence_note": (
+            "Thresholds persist in redundant NVM (0xB30 and 0x2B30). Mode 0 "
+            "restoration clears runtime P4/P5 only and does not clear stored "
+            "thresholds. Immediate handler frame uses P5=+threshold1 and fixed "
+            "+/-10/15/20 kW limits; runtime mode 4 uses P5=-threshold1 and "
+            "model-scaled Pmax."),
+        "mode_threshold_ordering_note": (
+            "Configure thresholds in verified Self-use (mode 0) before "
+            "entering Peak Shaving (mode 4). Do not write 0x1130/4 while mode 4 "
+            "is active. Restore original mode before restoring thresholds."),
+        "current_mode": current_mode,
+        "physical_readback_complete": complete,
+        "original_snapshot_complete": original_complete,
+        "software_implemented": software_implemented,
+        "gateway_capability_available": gateway_available,
+        "gateway_capability_status": gateway_status,
+        "gateway_capability_reason": gateway_reason,
+        "gateway_capability_observed_at": capability_command.get(
+            "gateway_capability_observed_at"),
+        "operating_mode_applicability_verified": bool(
+            capability_function.get("operating_mode_applicability_verified")),
+        "operating_mode_applicability": capability_function.get(
+            "current_mode_applicability"),
+        "physical_commissioning_completed": commissioned,
+        "physical_command_verified": bool(capability_command.get(
+            "physical_command_verified")),
+        "restoration_verified": bool(capability_command.get(
+            "restoration_verified")),
+        "available": available,
+        "active_authorization_available": available,
+        "physical_threshold_writes_available": physical_available,
+        "physical_threshold_writes_enabled_by_operator_decision": bool(
+            physical_writes_enabled),
+        "threshold_write_unavailable_reason": unavailable_reason,
+        "restoration": {
+            "classification": restoration_classification,
+            "exact_restoration_possible": exact_restoration_possible,
+            "note": restoration_note,
+            "original": {field: original.get(field)
+                         for field in PEAK_SHAVING_KEYS},
+            "mode_restore_does_not_clear_thresholds": True,
+            "ordered_after_mode_restore": True,
+        },
+        "physical_executable": False,
+        "status": (
+            "implemented_ready_for_supervised_commissioning"
+            if physical_available else
+            ("unavailable_pending_operator_decision"
+             if not physical_writes_enabled else "unavailable")),
+        "note": (
+            "Peak Shaving mode 4 and exact atomic 0x1130/4 threshold group "
+            "implemented; physical threshold writes remain unavailable unless "
+            "a separate documented operator decision enables the persistent "
+            "configuration path. 0x1134/0x1135 remain mask-unsupported and "
+            "are never exposed."),
     }
 
 
@@ -3252,6 +3544,8 @@ def _command_readiness(restrictions: list[dict[str, Any]],
                 "mode_write_function_code_and_transition_semantics_unverified",
                 "passive_retains_phase_regulation_unverified",
                 "mode_peak_shaving_behavior_unverified",
+                "peak_shaving_threshold_restoration_not_established",
+                "peak_shaving_threshold_writes_unavailable_pending_operator_decision",
                 "restoration_order_physically_unverified",
                 "independent_emoni_validation_pending",
             ],
@@ -3314,6 +3608,8 @@ def _command_readiness(restrictions: list[dict[str, Any]],
                 "pcc_purchase_control_capability_mask_unsupported",
                 "pcc_power_bias_read_only_calibration",
                 "peak_shaving_parameters_unverified",
+                "peak_shaving_threshold_restoration_not_established",
+                "peak_shaving_threshold_writes_unavailable_pending_operator_decision",
                 "mode_peak_shaving_behavior_unverified",
                 "restoration_order_physically_unverified",
                 "independent_emoni_validation_pending",
@@ -3355,6 +3651,8 @@ def _command_readiness(restrictions: list[dict[str, Any]],
                 "unbalanced_support_effectiveness_unverified",
                 "mode_write_function_code_and_transition_semantics_unverified",
                 "passive_retains_phase_regulation_unverified",
+                "peak_shaving_threshold_restoration_not_established",
+                "peak_shaving_threshold_writes_unavailable_pending_operator_decision",
                 "watchdog_not_verified",
                 "restoration_order_physically_unverified",
             ],
@@ -3423,7 +3721,8 @@ def _scope_capability_available(capabilities: Mapping[str, Any],
     if kind == "passive_schedule_extended":
         extended = capabilities.get("extended_passive_schedule") or {}
         return bool(extended.get("available"))
-    if kind in ("feed_in_limit", "remote_on_off"):
+    if kind in ("feed_in_limit", "remote_on_off",
+                "peak_shaving_thresholds"):
         if command.get("gateway_capability_available") is not True:
             return False
         return bool(
@@ -3455,6 +3754,10 @@ class InteractiveControlManager:
         self.physical_authorization_template_path = None
         self.extended_schedule_semantics_resolved = (
             EXTENDED_PASSIVE_SEMANTICS_RESOLVED)
+        # Separate documented operator decision gate for persistent Peak
+        # Shaving threshold writes. Default False keeps them unavailable even
+        # if every other authorization/capability condition were satisfied.
+        self.allow_peak_shaving_threshold_writes = False
         self.gateway_command_capability_probe = None
         self.physical_client_factory = physical_client_factory
         self.physical_post_write_wait_s = max(
@@ -3614,7 +3917,8 @@ class InteractiveControlManager:
     def _gateway_capability_for_command(self, device, command_id: str):
         probe_result = self._probe_gateway_capability_result(device)
         if probe_result is None:
-            if command_id in ("feed_in_limit", "remote_on_off"):
+            if command_id in ("feed_in_limit", "remote_on_off",
+                              "peak_shaving_thresholds"):
                 return {
                     "available": False,
                     "status": "not_verified",
@@ -3896,6 +4200,7 @@ class InteractiveControlManager:
                 REMOTE_POWER_BLOCK_ADDRESS: "ac_power_regulation",
                 FEED_IN_LIMIT_ADDRESS: "ac_power_regulation",
                 REMOTE_ON_OFF_ADDRESS: "ac_power_regulation",
+                PEAK_SHAVING_ADDRESS: "ac_power_regulation",
             }[active_address]
             active_width = active_scope.register_width
             active_scope_public = active_scope.to_public_dict()
@@ -3918,6 +4223,7 @@ class InteractiveControlManager:
                      REMOTE_POWER_BLOCK_ADDRESS: REMOTE_POWER_BLOCK_COMMAND_TYPE,
                      FEED_IN_LIMIT_ADDRESS: "prepare_ac_feed_in_limit_block",
                      REMOTE_ON_OFF_ADDRESS: "prepare_remote_on_off_control",
+                     PEAK_SHAVING_ADDRESS: PEAK_SHAVING_COMMAND_TYPE,
                  }[scope.register_address],
                  "command_category": {
                      COMMAND_REGISTER_ADDRESS: "ac_power_regulation",
@@ -3926,6 +4232,7 @@ class InteractiveControlManager:
                      REMOTE_POWER_BLOCK_ADDRESS: "ac_power_regulation",
                      FEED_IN_LIMIT_ADDRESS: "ac_power_regulation",
                      REMOTE_ON_OFF_ADDRESS: "ac_power_regulation",
+                     PEAK_SHAVING_ADDRESS: "ac_power_regulation",
                  }[scope.register_address]}
                 for scope in physical_authorization.command_scopes]
         else:
@@ -3952,6 +4259,7 @@ class InteractiveControlManager:
                                              REMOTE_POWER_BLOCK_ADDRESS: "remote_power_block",
                                              FEED_IN_LIMIT_ADDRESS: "feed_in_limit",
                                              REMOTE_ON_OFF_ADDRESS: "remote_on_off",
+                                             PEAK_SHAVING_ADDRESS: PEAK_SHAVING_COMMAND_ID,
                                          }.get(policy["register_address"])), {}).get("available", False))}
                 for policy in PHYSICAL_COMMAND_POLICIES]
         return {
@@ -4029,6 +4337,11 @@ class InteractiveControlManager:
             "remote_on_off_control": _public_remote_on_off_control(
                 evidence, session, physical_authorization, proposed_values,
                 capabilities),
+            "peak_shaving_control": _public_peak_shaving_control(
+                evidence, session, physical_authorization, proposed_values,
+                capabilities,
+                physical_writes_enabled=self.allow_peak_shaving_threshold_writes,
+                current_mode=verified_mode_for_capabilities),
             "ac_power_regulation_note": (
                 "AC Power Regulation settings from manual V13.2 and protocol "
                 "revisions. ARI and Labor actual readbacks are shown separately. "
@@ -4154,7 +4467,7 @@ class InteractiveControlManager:
             if isinstance(count, bool) or not isinstance(count, int) or count != 0:
                 return False
         for flag in ("remote_on_off_used", "feed_in_limit_used",
-                     "extended_schedule_used"):
+                     "extended_schedule_used", "peak_shaving_thresholds_used"):
             if bool(session.get(flag)):
                 return False
         audit_session_id = session.get("audit_session_id")
@@ -4458,6 +4771,7 @@ class InteractiveControlManager:
                 "remote_power_block": "Inverter AC regulation block",
                 "feed_in_limit": "Feed-in limitation",
                 "remote_on_off": "Remote on/off",
+                "peak_shaving_thresholds": "Peak Shaving thresholds",
             }
             for scope in authorization.command_scopes:
                 scopes.append({
@@ -5155,6 +5469,79 @@ class InteractiveControlManager:
                 "control only, never electrical isolation."),
         }
 
+    def _peak_shaving_authorization_capability(
+            self, device=None, *, capabilities=None, authorization=None
+            ) -> dict[str, Any]:
+        available = False
+        reasons: list[str] = []
+        capabilities = (capabilities if isinstance(capabilities, Mapping)
+                        else (self._capabilities_for(
+                            device, authorization=authorization)
+                              if device is not None else {}))
+        command = next((item for item in capabilities.get("commands") or ()
+                        if item.get("id") == PEAK_SHAVING_COMMAND_ID), None) or {}
+        function = next((item for item in capabilities.get("functions") or ()
+                         if item.get("id") == "peak_shaving_thresholds"), None) or {}
+        gateway_available = command.get("gateway_capability_available")
+        gateway_status = command.get("gateway_capability_status")
+        gateway_reason = command.get("gateway_capability_reason")
+        gateway_observed_at = command.get("gateway_capability_observed_at")
+        if not self.allow_peak_shaving_threshold_writes:
+            reasons.append(
+                "physical_peak_shaving_threshold_writes_unavailable_pending_operator_decision")
+        elif device is None:
+            reasons.append("device_required")
+        elif not bool(getattr(device, "control_enabled", True)):
+            reasons.append("control_disabled_for_device")
+        elif not command.get("firmware_supported"):
+            reasons.append("firmware_command_support_unverified")
+        elif not command.get("implemented"):
+            reasons.append("command_not_implemented")
+        elif not command.get("firmware_registered"):
+            reasons.append("firmware_profile_does_not_define_command")
+        elif not command.get("transport_supported"):
+            reasons.append("physical_write_transport_unavailable")
+        elif command.get("capability_mask") == "declared_unsupported":
+            reasons.append("capability_mask_declares_register_unsupported")
+        elif not command.get("commissioned"):
+            reasons.append("device_not_physically_commissioned")
+        elif gateway_available is not True:
+            reasons.append("Gateway support unavailable: " + str(
+                gateway_reason or gateway_status or
+                "deployed_gateway_command_rule_not_verified"))
+        else:
+            available = True
+        commissioned = bool(command.get("physical_commissioning_completed"))
+        return {
+            "field_supported": True,
+            "explicit_opt_in": True,
+            "default_enabled": False,
+            "software_implemented": bool(command.get("software_implemented")),
+            "gateway_capability_available": bool(gateway_available),
+            "gateway_capability_status": gateway_status,
+            "gateway_capability_reason": gateway_reason,
+            "gateway_capability_observed_at": gateway_observed_at,
+            "gateway_rule_verified": gateway_available is True,
+            "operating_mode_applicability_verified": bool(
+                function.get("operating_mode_applicability_verified")),
+            "physical_commissioning_completed": commissioned,
+            "active_authorization_available": bool(
+                command.get("active_authorization_available")),
+            "available": available,
+            "offered": available,
+            "status": "available" if available else "unavailable",
+            "gateway_message": ("Gateway support available" if available
+                                else "Gateway support unavailable"),
+            "reason": "; ".join(reasons) if reasons else None,
+            "physical_commissioning_status": command.get(
+                "physical_commissioning_status"),
+            "semantics_note": (
+                "One atomic four-word 0x1130/4 block; manufacturer-safe range "
+                "100..65535 W per threshold. Physical threshold writes remain "
+                "unavailable pending a separate documented operator decision; "
+                "observed original [0,0,0,0] is not restorable via V120005."),
+        }
+
     def _authorization_setup_status(self, device=None, *,
                                     authorization=None,
                                     capabilities: Mapping[str, Any] | None = None
@@ -5189,6 +5576,12 @@ class InteractiveControlManager:
              "fields": list(REMOTE_POWER_KEYS),
              "field_bounds": {field: list(REMOTE_POWER_MAX_BOUNDS[field])
                               for field in REMOTE_POWER_KEYS}},
+            {"kind": "peak_shaving_thresholds", "register_hex": "0x1130",
+             "register_address": PEAK_SHAVING_ADDRESS,
+             "width": PEAK_SHAVING_WIDTH,
+             "fields": list(PEAK_SHAVING_KEYS),
+             "field_bounds": {field: list(PEAK_SHAVING_MAX_BOUNDS[field])
+                              for field in PEAK_SHAVING_KEYS}},
         ]
         template_candidates = [
             str(path) for path in self._authorization_template_candidates(device)]
@@ -5243,6 +5636,9 @@ class InteractiveControlManager:
             "remote_on_off": capabilities.get("remote_on_off") or (
                 self._remote_on_off_authorization_capability(
                     device, capabilities=capabilities)),
+            "peak_shaving_thresholds": capabilities.get("peak_shaving_thresholds") or (
+                self._peak_shaving_authorization_capability(
+                    device, capabilities=capabilities)),
             "default_experimental_policy": DEFAULT_EXPERIMENTAL_POLICY,
             "experimental_policies": _public_experimental_policies(),
             "restoration_allowance_s": RESTORATION_VALIDITY_ALLOWANCE_S,
@@ -5293,6 +5689,7 @@ class InteractiveControlManager:
                    "max_session_duration_s", "validity_s",
                    "experimental_policy", "extended_passive_schedule",
                    "feed_in_limit", "remote_on_off",
+                   "peak_shaving_thresholds",
                    "operator_on_site", "independent_shutdown_ready",
                    "explicit_write_authorization"}
         unknown = sorted(set(body) - allowed)
@@ -5369,6 +5766,32 @@ class InteractiveControlManager:
                             "Remote on/off control is not available for "
                             "authorization: " + reason),
                         "remote_on_off": remote_on_off_capability,
+                        "state": self.state(device_id)}
+        include_peak_shaving = body.get("peak_shaving_thresholds", False)
+        if not isinstance(include_peak_shaving, bool):
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error_message": "peak_shaving_thresholds must be boolean",
+                    "state": self.state(device_id)}
+        if restore_only and include_peak_shaving:
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error_message": ("Restoration authorization is derived "
+                                      "from the captured session; "
+                                      "peak_shaving_thresholds cannot be set "
+                                      "on a restoration-only request"),
+                    "state": self.state(device_id)}
+        peak_shaving_capability = None
+        if include_peak_shaving and not restore_only:
+            peak_shaving_capability = (
+                self._peak_shaving_authorization_capability(device))
+            if not peak_shaving_capability["available"]:
+                reason = peak_shaving_capability.get("reason") or (
+                    "Peak Shaving thresholds are not available for this device")
+                return {"request_status": "failure",
+                        "error_category": "peak_shaving_thresholds_unavailable",
+                        "error_message": (
+                            "Peak Shaving thresholds are not available for "
+                            "authorization: " + reason),
+                        "peak_shaving_thresholds": peak_shaving_capability,
                         "state": self.state(device_id)}
         extended_capability = None
         if include_extended_schedule and not restore_only:
@@ -5461,6 +5884,9 @@ class InteractiveControlManager:
                 captured_remote_on_off = _session_original_remote_on_off(session)
                 if captured_remote_on_off is not None:
                     original_restore.update(captured_remote_on_off)
+                captured_peak = _session_original_peak_shaving_thresholds(session)
+                if captured_peak is not None:
+                    original_restore.update(captured_peak)
                 if (original_restore["energy_storage_mode"] not in (0, 3) or
                         any(isinstance(v, bool) or not isinstance(v, int)
                             for v in original_restore.values())):
@@ -5484,6 +5910,7 @@ class InteractiveControlManager:
                     (1 if captured_remote is not None else 0) +
                     (1 if captured_feed_in is not None else 0) +
                     (1 if captured_remote_on_off is not None else 0) +
+                    (1 if captured_peak is not None else 0) +
                     (1 if _session_uses_unbalanced(session) else 0) +
                     temporary_passive_step)
                 max_session_duration_s = RESTORATION_MAX_SESSION_DURATION_S
@@ -5586,6 +6013,18 @@ class InteractiveControlManager:
                     "function_code": COMMAND_FUNCTION_CODE,
                     "allowed_values": list(REMOTE_ON_OFF_ALLOWED_VALUES),
                 })
+            if (include_peak_shaving and not restore_only and
+                    peak_shaving_capability is not None and
+                    peak_shaving_capability["available"]):
+                experiment_allowed_commands.append({
+                    "kind": "peak_shaving_thresholds",
+                    "register_address": PEAK_SHAVING_ADDRESS,
+                    "width": PEAK_SHAVING_WIDTH,
+                    "function_code": COMMAND_FUNCTION_CODE,
+                    "field_bounds": {
+                        field: list(PEAK_SHAVING_MAX_BOUNDS[field])
+                        for field in PEAK_SHAVING_KEYS},
+                })
             experiment_allowed_commands = [
                 scope for scope in experiment_allowed_commands
                 if _scope_capability_available(capabilities, scope)
@@ -5673,6 +6112,15 @@ class InteractiveControlManager:
                         "width": REMOTE_ON_OFF_WIDTH,
                         "function_code": COMMAND_FUNCTION_CODE,
                         "allowed_values": list(REMOTE_ON_OFF_ALLOWED_VALUES)})
+                if captured_peak is not None:
+                    restore_scopes.append({
+                        "kind": "peak_shaving_thresholds",
+                        "register_address": PEAK_SHAVING_ADDRESS,
+                        "width": PEAK_SHAVING_WIDTH,
+                        "function_code": COMMAND_FUNCTION_CODE,
+                        "field_bounds": {
+                            field: [captured_peak[field], captured_peak[field]]
+                            for field in PEAK_SHAVING_KEYS}})
                 if _session_uses_unbalanced(session):
                     restore_unbalanced = original_restore.get("unbalanced_support")
                     if restore_unbalanced not in COMMAND_ALLOWED_VALUES:
@@ -6110,7 +6558,8 @@ class InteractiveControlManager:
             },
             "mode_control": {
                 "options": [{"value": 0, "label": "Self-use"},
-                            {"value": 3, "label": "Passive"}],
+                            {"value": 3, "label": "Passive"},
+                            {"value": 4, "label": "Peak Shaving"}],
                 "current_verified_mode": (
                     ((session or {}).get("current_verified") or {}).get(
                         "energy_storage_mode") if session else None),
@@ -6194,6 +6643,8 @@ class InteractiveControlManager:
                 "remote_power_snapshot_sha256"),
             "feed_in_limit_used": bool(session.get("feed_in_limit_used")),
             "remote_on_off_used": bool(session.get("remote_on_off_used")),
+            "peak_shaving_thresholds_used": bool(
+                session.get("peak_shaving_thresholds_used")),
             "extended_schedule_used": bool(session.get("extended_schedule_used")),
             "snapshot_complete": bool(session.get("snapshot_complete")),
             "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
@@ -6340,6 +6791,24 @@ class InteractiveControlManager:
             original_observed[REMOTE_ON_OFF_FIELD] = (
                 remote_on_off_record.get("observed_at")
                 if isinstance(remote_on_off_record, Mapping) else None)
+            peak_original = peak_shaving_values_from_config(config_readback)
+            for field in PEAK_SHAVING_KEYS:
+                original[field] = peak_original.get(field)
+                record = config_readback.get(field)
+                if peak_original.get(field) is not None:
+                    raw_words = (record.get("raw_words")
+                                 if isinstance(record, Mapping) else None)
+                    if isinstance(raw_words, (list, tuple)) and len(raw_words) == 2:
+                        original_raw[field] = list(raw_words)
+                    else:
+                        value = int(peak_original[field])
+                        original_raw[field] = [
+                            (value >> 16) & 0xFFFF, value & 0xFFFF]
+                else:
+                    original_raw[field] = None
+                original_observed[field] = (
+                    record.get("observed_at")
+                    if isinstance(record, Mapping) else None)
             original_remote = {field: original.get(field)
                                for field in REMOTE_POWER_KEYS}
             original_ac = {key: original.get(key) for key in AC_PROPOSAL_KEYS}
@@ -6461,6 +6930,50 @@ class InteractiveControlManager:
                             "executable": False, "physical_transmission": False,
                             "order_physically_unverified": True,
                         })
+                    peak_original_values = {
+                        field: original.get(field) for field in PEAK_SHAVING_KEYS}
+                    if peak_shaving_values_in_manufacturer_range(
+                            peak_original_values):
+                        peak_words = encode_peak_shaving_block(
+                            peak_original_values)
+                        restoration_plan.setdefault("expected_readback", {}).update(
+                            peak_original_values)
+                        ac_restore["candidates"].append({
+                            "action": "restore_peak_shaving_thresholds_0x1130",
+                            "register_address": PEAK_SHAVING_ADDRESS,
+                            "register_width": PEAK_SHAVING_WIDTH,
+                            "register_hex": "0x1130",
+                            "raw_encoded_words": peak_words,
+                            "expected_readback": dict(peak_original_values),
+                            "ordered_after_mode_restore": True,
+                            "physical_threshold_writes_enabled_by_operator_decision": bool(
+                                self.allow_peak_shaving_threshold_writes),
+                            "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
+                            "executable": False, "physical_transmission": False,
+                            "order_physically_unverified": True,
+                        })
+                    else:
+                        restoration_plan["peak_shaving_thresholds_restoration"] = {
+                            "register_address": PEAK_SHAVING_ADDRESS,
+                            "register_width": PEAK_SHAVING_WIDTH,
+                            "register_hex": "0x1130",
+                            "original": dict(peak_original_values),
+                            "exact_restoration_possible": False,
+                            "classification": (
+                                "C_not_established_original_outside_writable_range"
+                                if all(isinstance(peak_original_values.get(f), int)
+                                       for f in PEAK_SHAVING_KEYS)
+                                else "C_original_readback_missing"),
+                            "note": ("Observed/original 0x1130/4 thresholds are "
+                                     "outside the documented manufacturer-safe "
+                                     "writable range [100,65535] W or were not "
+                                     "captured; exact restoration is not "
+                                     "established and this configuration is "
+                                     "preserved read-only."),
+                            "executable": False,
+                            "physical_transmission": False,
+                            "supervised_recovery_required": True,
+                        }
                     restoration_plan["ac_power_regulation_restoration"] = ac_restore
                     if isinstance(original.get(REMOTE_ON_OFF_FIELD), int):
                         restoration_plan.setdefault("expected_readback", {})[
@@ -6587,6 +7100,7 @@ class InteractiveControlManager:
                     **{key: original.get(key) for key in AC_PROPOSAL_KEYS},
                     **{key: original.get(key) for key in REMOTE_POWER_KEYS},
                     REMOTE_ON_OFF_FIELD: original.get(REMOTE_ON_OFF_FIELD),
+                    **{key: original.get(key) for key in PEAK_SHAVING_KEYS},
                 },
                 "baseline": {
                     "captured_at": live["timestamp"],
@@ -6633,6 +7147,7 @@ class InteractiveControlManager:
                     "extended_schedule_used": False,
                     "feed_in_limit_used": False,
                     "remote_on_off_used": False,
+                    "peak_shaving_thresholds_used": False,
                     "original_values": dict(original),
                     "original_raw_words": dict(original_raw),
                     "original_observed_at": dict(original_observed),
@@ -6711,14 +7226,31 @@ class InteractiveControlManager:
                 spec = PARAMETER_BY_KEY.get(key)
                 remote_key = key in REMOTE_POWER_KEYS
                 remote_on_off_key = key == REMOTE_ON_OFF_FIELD
-                ac_spec = (None if (remote_key or remote_on_off_key) else
+                peak_key = key in PEAK_SHAVING_KEYS
+                ac_spec = (None if (remote_key or remote_on_off_key or peak_key) else
                            AC_REGULATION_BY_KEY.get(key) if spec is None else None)
                 if spec is None and ac_spec is None and not remote_key and \
-                        not remote_on_off_key:
+                        not remote_on_off_key and not peak_key:
                     errors.append(f"unknown parameter {key!r}")
                     continue
                 if isinstance(raw_value, bool) or not isinstance(raw_value, int):
                     errors.append(f"{key} must be an integer")
+                    continue
+                if peak_key:
+                    if original_snapshot.get(key) is None and not all(
+                            original_snapshot.get(field) is not None
+                            for field in PEAK_SHAVING_KEYS):
+                        errors.append(
+                            f"{key} has no verified original threshold readback; "
+                            "cannot prepare a proposal or restoration value")
+                        continue
+                    low, high = PEAK_SHAVING_MAX_BOUNDS[key]
+                    if not low <= raw_value <= high:
+                        errors.append(
+                            f"{key}={raw_value} outside manufacturer-safe range "
+                            f"[{low}, {high}] W (atomic 0x1130/4 block)")
+                        continue
+                    proposed[key] = raw_value
                     continue
                 if remote_on_off_key:
                     if original_snapshot.get(key) is None:
@@ -6800,6 +7332,15 @@ class InteractiveControlManager:
                 proposed[key] = raw_value
             if proposed.get("blo_w", 0) > proposed.get("bup_w", 0):
                 errors.append("Blo must be <= Bup")
+            if any(key in PEAK_SHAVING_KEYS for key in values):
+                peak_proposal = {field: proposed.get(field)
+                                 for field in PEAK_SHAVING_KEYS}
+                ok_peak, reason_peak = validate_peak_shaving_values(
+                    peak_proposal)
+                if not ok_peak:
+                    errors.append(
+                        "0x1130/4 Peak Shaving thresholds proposal invalid "
+                        f"(atomic four-word block requires both thresholds): {reason_peak}")
             if any(key in REMOTE_POWER_KEYS for key in values):
                 remote_values = {field: proposed.get(field)
                                  for field in REMOTE_POWER_KEYS}
@@ -6843,7 +7384,8 @@ class InteractiveControlManager:
             "slave_id": getattr(device, "slave_id", None),
         }
         editable_keys = (tuple(PARAMETER_BY_KEY) + tuple(AC_PROPOSAL_KEYS)
-                         + tuple(REMOTE_POWER_KEYS) + (REMOTE_ON_OFF_FIELD,))
+                         + tuple(REMOTE_POWER_KEYS) + (REMOTE_ON_OFF_FIELD,)
+                         + PEAK_SHAVING_KEYS)
         changes = {key: {"original": current_verified.get(key),
                          "proposed": proposed.get(key),
                          "captured_original": original.get(key)}
@@ -7127,6 +7669,45 @@ class InteractiveControlManager:
                         "exact_remote_on_off_scope",
                         "remote_on_off_not_electrical_isolation",
                         "remote_on_off_expected_fault_162_only_while_stopped"])
+        peak_changed = any(
+            proposed.get(field) != current_verified.get(field)
+            for field in PEAK_SHAVING_KEYS)
+        peak_gateway_capability = None
+        if peak_changed:
+            peak_current = {field: current_verified.get(field)
+                            for field in PEAK_SHAVING_KEYS}
+            peak_proposed = {field: proposed.get(field)
+                             for field in PEAK_SHAVING_KEYS}
+            try:
+                plan = build_peak_shaving_thresholds_plan(
+                    device.id, firmware, proposed=peak_proposed,
+                    current=peak_current, **identity_kwargs)
+            except PhysicalCommandError as exc:
+                commands.append({
+                    "command_id": str(uuid.uuid4()),
+                    "command_type": PEAK_SHAVING_COMMAND_TYPE,
+                    "command_category": "ac_power_regulation",
+                    "category": "ac_power_regulation",
+                    "device_id": device.id, "firmware": firmware,
+                    "register_address": PEAK_SHAVING_ADDRESS,
+                    "register_width": PEAK_SHAVING_WIDTH,
+                    "prepared_only": True, "physical_transmission": False,
+                    "executable": False,
+                    "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
+                    "width_candidate": "four_word_peak_shaving_thresholds_block_fc16",
+                    "status": "invalid_peak_shaving_thresholds_block",
+                    "restrictions": [str(exc)],
+                })
+            else:
+                add_plan(
+                    plan,
+                    width_candidate="four_word_peak_shaving_thresholds_block_fc16",
+                    command_category="ac_power_regulation",
+                    extra_restrictions=[
+                        "exact_four_word_peak_shaving_thresholds_scope",
+                        "peak_shaving_threshold_writes_unavailable_pending_operator_decision",
+                        "peak_shaving_threshold_restoration_not_established_for_observed_zero",
+                        "peak_shaving_mode_threshold_ordering_self_use_before_mode4"])
         if proposed.get("unbalanced_support") != current_verified.get("unbalanced_support"):
             value = proposed.get("unbalanced_support")
             command = {
@@ -7197,6 +7778,7 @@ class InteractiveControlManager:
             set(FEED_IN_LIMIT_KEYS))
         only_remote_on_off = bool(changes) and set(changes) == {
             REMOTE_ON_OFF_FIELD}
+        only_peak_shaving = bool(changes) and set(changes) == set(PEAK_SHAVING_KEYS)
         exact_unbalanced = bool(
             physical_authorization is not None and only_unbalanced and
             physical_authorization.has_scope(
@@ -7340,9 +7922,50 @@ class InteractiveControlManager:
             remote_on_off_scope.kind == "remote_on_off" and
             remote_on_off_bounds_ok and len(remote_on_off_commands) == 1 and
             remote_on_off_commands[0].get("function_code") == COMMAND_FUNCTION_CODE)
+        peak_scope = (physical_authorization.scope_for(
+            PEAK_SHAVING_ADDRESS, PEAK_SHAVING_WIDTH)
+            if physical_authorization is not None else None)
+        peak_commands = [
+            item for item in commands
+            if item.get("command_type") == PEAK_SHAVING_COMMAND_TYPE
+            and item.get("register_address") == PEAK_SHAVING_ADDRESS
+            and item.get("register_width") == PEAK_SHAVING_WIDTH]
+        proposed_peak = {field: proposed.get(field)
+                         for field in PEAK_SHAVING_KEYS}
+        peak_bounds_ok = bool(
+            peak_scope is not None and
+            peak_scope.kind == "peak_shaving_thresholds")
+        peak_bounds_reason = None
+        if peak_scope is not None and peak_scope.kind == "peak_shaving_thresholds":
+            peak_bounds_ok, peak_bounds_reason = \
+                peak_scope.validate_peak_shaving_scope_values(proposed_peak)
+        peak_values_ok = validate_peak_shaving_values(proposed_peak)[0]
+        peak_original_valid = peak_shaving_values_in_manufacturer_range({
+            field: current_verified.get(field) for field in PEAK_SHAVING_KEYS})
+        peak_profile = resolve_firmware_profile(device)
+        peak_firmware_supported = bool(
+            peak_profile.command_profile_supported and
+            PEAK_SHAVING_COMMAND_ID in peak_profile.implemented_commands)
+        peak_gateway_capability = (
+            self._gateway_capability_for_command(
+                device, PEAK_SHAVING_COMMAND_ID)
+            if only_peak_shaving else None)
+        peak_gateway_available = bool(
+            peak_gateway_capability is not None and
+            peak_gateway_capability.get("available") is True)
+        exact_peak_shaving = bool(
+            physical_authorization is not None and only_peak_shaving and
+            self.allow_peak_shaving_threshold_writes and
+            peak_firmware_supported and peak_gateway_available and
+            peak_scope is not None and
+            peak_scope.kind == "peak_shaving_thresholds" and
+            peak_bounds_ok and peak_values_ok and peak_original_valid and
+            len(peak_commands) == 1 and
+            peak_commands[0].get("function_code") == COMMAND_FUNCTION_CODE)
         physical_executable = bool(
             exact_unbalanced or exact_mode or exact_schedule or
-            exact_remote_power or exact_feed_in_limit or exact_remote_on_off)
+            exact_remote_power or exact_feed_in_limit or exact_remote_on_off or
+            exact_peak_shaving)
         non_executable_reasons = []
         if not physical_executable:
             if physical_authorization is None:
@@ -7405,6 +8028,46 @@ class InteractiveControlManager:
                 else:
                     non_executable_reasons.append(
                         "Remote on/off command is not in the exact reviewed scope.")
+            elif only_peak_shaving:
+                if not self.allow_peak_shaving_threshold_writes:
+                    non_executable_reasons.append(
+                        "Peak Shaving physical threshold writes are unavailable "
+                        "pending a separate documented operator decision; "
+                        "thresholds persist in NVM and exact restoration of "
+                        "observed original 0/0 is not established.")
+                elif not peak_firmware_supported:
+                    non_executable_reasons.append(
+                        "Firmware profile does not define the exact 0x1130/4 "
+                        "Peak Shaving thresholds command.")
+                elif not peak_gateway_available:
+                    non_executable_reasons.append(
+                        "Gateway support unavailable: " + str(
+                            (peak_gateway_capability or {}).get("reason") or
+                            "deployed gateway does not advertise the exact "
+                            "0x1130/4 Peak Shaving thresholds command rule."))
+                elif peak_scope is None or \
+                        peak_scope.kind != "peak_shaving_thresholds":
+                    non_executable_reasons.append(
+                        "Active authorization lacks the exact 0x1130/4 Peak "
+                        "Shaving thresholds block scope.")
+                elif not peak_bounds_ok:
+                    non_executable_reasons.append(
+                        "Proposed 0x1130/4 values are outside the active "
+                        f"authorization bounds ({peak_bounds_reason}).")
+                elif not peak_original_valid:
+                    non_executable_reasons.append(
+                        "Observed/captured original 0x1130/4 thresholds are "
+                        "outside manufacturer-safe 100..65535 W; exact "
+                        "restoration is not established, so threshold writes "
+                        "are refused.")
+                elif len(peak_commands) != 1:
+                    non_executable_reasons.append(
+                        "Proposal did not resolve to one exact four-word "
+                        "0x1130/4 command (both thresholds are required).")
+                else:
+                    non_executable_reasons.append(
+                        "Peak Shaving threshold command is not in the exact "
+                        "reviewed executable scope.")
             elif only_schedule:
                 scope_label = (f"0x1187/{schedule_width}")
                 if schedule_scope is None or schedule_scope.kind != schedule_kind:
@@ -7436,7 +8099,8 @@ class InteractiveControlManager:
             target_command = (
                 schedule_commands[0] if exact_schedule else
                 feed_in_commands[0] if exact_feed_in_limit else
-                remote_on_off_commands[0] if exact_remote_on_off else commands[0])
+                remote_on_off_commands[0] if exact_remote_on_off else
+                peak_commands[0] if exact_peak_shaving else commands[0])
             target_command["executable"] = True
             target_command["physical_transmission"] = False
             target_command["physical_execution_available"] = True
@@ -7513,6 +8177,34 @@ class InteractiveControlManager:
                     "and immediate readback verification required; grid-code "
                     "profile and mandatory protections unchanged; restore exact "
                     "original two-word block.")
+            elif exact_peak_shaving:
+                target_command["firmware_write_applicability"] = (
+                    "reviewed atomic four-word 0x1130/4 Peak Shaving thresholds "
+                    f"block selected for supervised {_device_firmware(device)}/{_device_protocol_version(device)} "
+                    "commissioning; exact four-word acceptance is confirmed "
+                    "only by the supervised command/readback")
+                target_command["write_width_verified"] = False
+                target_command["restrictions"] = [
+                    code for code in target_command.get("restrictions", [])
+                    if code not in (
+                        "feed_in_limitation_mode_semantics_conflict",
+                        "feed_in_power_limit_type_range_conflict",
+                        "unbalanced_support_effectiveness_unverified",
+                        "pcc_purchase_control_capability_mask_unsupported",
+                        "pcc_power_bias_read_only_calibration",
+                        "peak_shaving_parameters_unverified",
+                        "mode_peak_shaving_behavior_unverified",
+                    )
+                ]
+                target_command["command_specific_note"] = (
+                    "Exact authorized physical command candidate: FC16 0x1130/4 "
+                    "atomic two-high-word-first-U32 threshold block within "
+                    "manufacturer-safe 100..65535 W; must be written in verified "
+                    "Self-use mode 0 before entering Peak Shaving mode 4; fresh "
+                    "0x1130/4 readback and immediate readback verification "
+                    "required; restore original mode before thresholds. Separate "
+                    "documented operator decision remains required before real "
+                    "physical enablement.")
             elif exact_remote_on_off:
                 ari_remote_verified = bool(
                     str(getattr(device, "id", "") or "") == ARI_DEVICE_ID and
@@ -7613,6 +8305,7 @@ class InteractiveControlManager:
             "status": status,
             "feed_in_limit_gateway_capability": feed_in_gateway_capability,
             "remote_on_off_gateway_capability": remote_on_off_gateway_capability,
+            "peak_shaving_gateway_capability": peak_gateway_capability,
             "changes": changes,
             "changed_categories": active_categories,
             "commands": commands,
@@ -7637,8 +8330,9 @@ class InteractiveControlManager:
                      "authorized ten-word 0x1187/10 extended block, contiguous "
                      "five-word 0x1105/5 remote-power block, explicitly authorized "
                      "two-word 0x1023/2 feed-in limitation block or explicitly "
-                     "authorized single-word 0x1104 remote on/off control can be "
-                     "executable; 0x110A/0x110B and other AC-regulation writes remain "
+                     "authorized single-word 0x1104 remote on/off control or "
+                     "explicitly enabled atomic 0x1130/4 Peak Shaving thresholds "
+                     "block can be executable; 0x110A/0x110B and other AC-regulation writes remain "
                      "prepared-only/refused. Apply one "
                      "reviewed command at a time; restoration preserves captured "
                      "original words and ordering."),
@@ -7931,6 +8625,11 @@ class InteractiveControlManager:
             self, session: Mapping[str, Any]) -> None:
         """Record that the captured session uses the 0x1104 remote on/off path."""
         self._mark_recovery_capture(session, "remote_on_off_used")
+
+    def _mark_recovery_capture_peak_shaving(
+            self, session: Mapping[str, Any]) -> None:
+        """Record that the captured session uses the 0x1130/4 threshold path."""
+        self._mark_recovery_capture(session, "peak_shaving_thresholds_used")
 
     @progress.measured("audit")
     def _physical_audit_event(self, session, event_type: str,
@@ -8232,6 +8931,19 @@ class InteractiveControlManager:
                 current_value=current_value,
                 current_verified_at=session.get("current_verified_at"),
                 action=action)
+        elif register == PEAK_SHAVING_ADDRESS:
+            preflight = evaluate_peak_shaving_thresholds_preflight(
+                frame=frame, evidence=evidence, device_id=device.id,
+                firmware=_device_firmware(device),
+                protocol_version=_device_protocol_version(device) or None,
+                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
+                authorization=authorization, original_value=original_value,
+                proposed_value=proposed_value, changes=changes,
+                current_value=current_value,
+                current_verified_at=session.get("current_verified_at"),
+                action=action,
+                physical_threshold_writes_enabled=bool(
+                    self.allow_peak_shaving_threshold_writes))
         else:
             preflight = evaluate_unbalanced_support_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
@@ -8262,6 +8974,8 @@ class InteractiveControlManager:
                 fields = PASSIVE_SCHEDULE_FIELDS
             elif any(key in value for key in FEED_IN_LIMIT_KEYS):
                 fields = FEED_IN_LIMIT_FIELDS
+            elif any(key in value for key in PEAK_SHAVING_KEYS):
+                fields = PEAK_SHAVING_KEYS
             else:
                 fields = REMOTE_POWER_KEYS
             return ",".join(f"{key}={value.get(key)}"
@@ -8481,6 +9195,94 @@ class InteractiveControlManager:
         finally:
             store.close()
 
+    def _persist_verified_peak_shaving_readback(
+            self, device, readback_words: Sequence[int]) -> dict[str, Any]:
+        """Persist immediate gateway FC03 readback of 0x1130/4 as evidence.
+
+        Raw words are stored before decoded values using the existing additive
+        auxiliary-evidence tables so later preflight/session capture reflects
+        the verified physical state. No production write permission is implied
+        by this helper; the caller path remains gated.
+        """
+        words = [int(word) for word in readback_words]
+        if len(words) != PEAK_SHAVING_WIDTH:
+            return {"persisted": False,
+                    "error": "peak_shaving_readback_requires_four_words"}
+        decoded = decode_peak_shaving_block(words)
+        observed = datetime.now(timezone.utc)
+        snapshot_id = str(uuid.uuid4())
+        key = "peak_shaving_thresholds"
+        field_names = (
+            ("peak_shaving_max_import_power_w", 0,
+             decoded[PEAK_SHAVING_KEYS[0]], words[0:2]),
+            ("peak_shaving_max_export_power_w", 2,
+             decoded[PEAK_SHAVING_KEYS[1]], words[2:4]),
+        )
+        try:
+            from ari_sofar.measurements import BlockResult
+            from ari_sofar.storage import Store
+        except Exception as exc:  # pragma: no cover - import safety
+            return {"persisted": False, "error": f"{type(exc).__name__}: {exc}"}
+        store = Store(self.runtime.queries.path)
+        try:
+            store.begin_auxiliary(
+                snapshot_id, device.id, "physical_command_verified_readback",
+                observed.isoformat(), "sofar_g3_aux_122_research",
+                "physical-command-readback-v1",
+                "ari-sofar-physical-command-readback/1.0.0",
+                compatibility_status="documented_unverified", status="in_progress")
+            fields_payload = {}
+            for field_id, offset, value, pair in field_names:
+                fields_payload[field_id] = {
+                    "parameter_id": field_id,
+                    "address": PEAK_SHAVING_ADDRESS + offset,
+                    "word_offset": offset, "word_count": 2,
+                    "raw_words": list(pair),
+                    "decoded_candidate": value, "value": value,
+                    "unit": "W", "scale": 1, "data_type": "U32",
+                    "word_order": "high_first",
+                    "access": "R",
+                    "definition_source": (
+                        "Immediate gateway FC03 readback after verified "
+                        "0x1130/4 physical command"),
+                    "firmware_applicability": (
+                        f"{_device_firmware(device)}/"
+                        f"{_device_protocol_version(device)}"),
+                    "semantic_status": "documented_unverified",
+                    "sign_status": "direction_sign_unconfirmed",
+                }
+            block = BlockResult(
+                name=key, address=PEAK_SHAVING_ADDRESS,
+                count=PEAK_SHAVING_WIDTH,
+                request_started_at=observed, response_received_at=observed,
+                latency_ms=None, raw=tuple(words), outcome="success")
+            block_id = store.add_auxiliary_block(snapshot_id, key, block)
+            payload = {
+                "block": key, "device_id": device.id,
+                "address": PEAK_SHAVING_ADDRESS,
+                "count": PEAK_SHAVING_WIDTH, "function_code": 3,
+                "raw_words": words,
+                "fields": fields_payload,
+            }
+            store.add_auxiliary_value(
+                block_id, payload, "mixed", "physical_command_readback",
+                "documented_unverified",
+                "gateway immediate FC03 readback after FC16 verified write",
+                "ari-sofar-physical-command-readback/1.0.0")
+            store.finish_auxiliary(snapshot_id, observed.isoformat(), status="completed")
+            return {"persisted": True, "snapshot_id": snapshot_id,
+                    "observed_at": observed.isoformat(), "raw_words": words,
+                    "decoded": decoded}
+        except Exception as exc:
+            try:
+                store.finish_auxiliary(snapshot_id, iso_now(), status="failed")
+            except Exception:
+                pass
+            return {"persisted": False,
+                    "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            store.close()
+
     def _persist_verified_remote_on_off_readback(
             self, device, readback_words: Sequence[int]) -> dict[str, Any]:
         """Persist immediate gateway FC03 readback of 0x1104 as evidence."""
@@ -8571,6 +9373,7 @@ class InteractiveControlManager:
         is_remote_power = register == REMOTE_POWER_BLOCK_ADDRESS
         is_feed_in_limit = register == FEED_IN_LIMIT_ADDRESS
         is_remote_on_off = register == REMOTE_ON_OFF_ADDRESS
+        is_peak_shaving = register == PEAK_SHAVING_ADDRESS
         if is_schedule and register_width is None and authorization is not None:
             schedule_scope_for_width = authorization.scope_for(
                 register, PASSIVE_EXTENDED_REGISTER_WIDTH)
@@ -8601,7 +9404,8 @@ class InteractiveControlManager:
             schedule_fields = PASSIVE_EXTENDED_FIELDS
             policy = PASSIVE_EXTENDED_POLICY
             parameter = policy["parameter"]
-        is_block = is_schedule or is_remote_power or is_feed_in_limit
+        is_block = (is_schedule or is_remote_power or is_feed_in_limit or
+                    is_peak_shaving)
         command_type = {
             COMMAND_REGISTER_ADDRESS: "prepare_unbalanced_support_mode",
             OPERATING_MODE_REGISTER_ADDRESS: "prepare_operating_mode_transition",
@@ -8611,6 +9415,7 @@ class InteractiveControlManager:
             REMOTE_POWER_BLOCK_ADDRESS: REMOTE_POWER_BLOCK_COMMAND_TYPE,
             FEED_IN_LIMIT_ADDRESS: "prepare_ac_feed_in_limit_block",
             REMOTE_ON_OFF_ADDRESS: "prepare_remote_on_off_control",
+            PEAK_SHAVING_ADDRESS: PEAK_SHAVING_COMMAND_TYPE,
         }[register]
         apply_category = {
             COMMAND_REGISTER_ADDRESS: "ac_power_regulation",
@@ -8619,6 +9424,7 @@ class InteractiveControlManager:
             REMOTE_POWER_BLOCK_ADDRESS: "ac_power_regulation",
             FEED_IN_LIMIT_ADDRESS: "ac_power_regulation",
             REMOTE_ON_OFF_ADDRESS: "ac_power_regulation",
+            PEAK_SHAVING_ADDRESS: "ac_power_regulation",
         }[register]
         outcome_category = apply_category if action == "apply" else "configuration_restoration"
         if timing is not None:
@@ -8634,7 +9440,8 @@ class InteractiveControlManager:
             original_snapshot = dict(session["original"])
         block_fields = (schedule_fields if is_schedule else
                         REMOTE_POWER_KEYS if is_remote_power else
-                        FEED_IN_LIMIT_FIELDS if is_feed_in_limit else ())
+                        FEED_IN_LIMIT_FIELDS if is_feed_in_limit else
+                        PEAK_SHAVING_KEYS if is_peak_shaving else ())
         if is_block:
             current_value = {field: current_verified.get(field)
                              for field in block_fields}
@@ -8681,6 +9488,11 @@ class InteractiveControlManager:
             elif is_feed_in_limit and isinstance(proposed_value, Mapping):
                 try:
                     fallback_words = encode_feed_in_limit_block(proposed_value)
+                except Exception:
+                    fallback_words = []
+            elif is_peak_shaving and isinstance(proposed_value, Mapping):
+                try:
+                    fallback_words = encode_peak_shaving_block(proposed_value)
                 except Exception:
                     fallback_words = []
             plan = {
@@ -8829,6 +9641,10 @@ class InteractiveControlManager:
                 expected = {
                     field: authorization.recovery_original.get(field)
                     for field in FEED_IN_LIMIT_FIELDS}
+            elif is_peak_shaving:
+                expected = {
+                    field: authorization.recovery_original.get(field)
+                    for field in PEAK_SHAVING_KEYS}
             elif is_remote_on_off:
                 expected = authorization.recovery_original.get(
                     REMOTE_ON_OFF_FIELD)
@@ -8864,6 +9680,12 @@ class InteractiveControlManager:
             scope_ok = bool(
                 scope is not None and scope.kind == "feed_in_limit" and
                 scope.validate_feed_in_limit_values(proposed_value)[0])
+        elif is_peak_shaving:
+            scope_ok = bool(
+                scope is not None and
+                scope.kind == "peak_shaving_thresholds" and
+                scope.validate_peak_shaving_scope_values(proposed_value)[0] and
+                peak_shaving_values_in_manufacturer_range(proposed_value))
         elif is_remote_on_off:
             remote_on_off_scope = authorization.scope_for(
                 REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH)
@@ -8887,6 +9709,7 @@ class InteractiveControlManager:
             "passive_schedule_extended"
             if is_schedule and extended_schedule else
             "passive_schedule" if is_schedule else
+            PEAK_SHAVING_COMMAND_ID if is_peak_shaving else
             "feed_in_limit" if is_feed_in_limit else
             "remote_on_off" if is_remote_on_off else
             "remote_power_block" if is_remote_power else
@@ -8898,7 +9721,8 @@ class InteractiveControlManager:
                 device, gateway_command_id)
             gateway_unavailable = bool(
                 gateway_capability.get("available") is False or
-                (gateway_command_id in ("feed_in_limit", "remote_on_off") and
+                (gateway_command_id in ("feed_in_limit", "remote_on_off",
+                                        PEAK_SHAVING_COMMAND_ID) and
                  gateway_capability.get("available") is not True))
             if gateway_unavailable:
                 detail = ("Gateway support unavailable: " + str(
@@ -9328,6 +10152,15 @@ class InteractiveControlManager:
                     valid_words = False
             except (PhysicalCommandError, ValueError):
                 valid_words = False
+        elif valid_words and is_peak_shaving:
+            try:
+                current_block = decode_peak_shaving_block(current_words)
+                current_block_ok, _reason = validate_peak_shaving_values(
+                    current_block)
+                if not current_block_ok:
+                    valid_words = False
+            except (PhysicalCommandError, ValueError):
+                valid_words = False
         elif valid_words:
             current_scalar = current_words[0]
         if not valid_words or (
@@ -9395,7 +10228,9 @@ class InteractiveControlManager:
                            "recovery_wait": recovery_wait_info})
         else:
             block_label = ("remote power" if is_remote_power else
-                           "feed-in limit" if is_feed_in_limit else "schedule")
+                           "feed-in limit" if is_feed_in_limit else
+                           "Peak Shaving thresholds" if is_peak_shaving
+                           else "schedule")
             if action == "apply" and current_block != current_value:
                 release_gate()
                 return refused(
@@ -9459,7 +10294,9 @@ class InteractiveControlManager:
             encode_remote_power_block(proposed_value)
             if is_remote_power else
             encode_feed_in_limit_block(proposed_value)
-            if is_feed_in_limit else [proposed_value])
+            if is_feed_in_limit else
+            encode_peak_shaving_block(proposed_value)
+            if is_peak_shaving else [proposed_value])
         nonce = str(uuid.uuid4())
         request_id = str(uuid.uuid4())
         progress.stage("Capturing pre-write telemetry")
@@ -9637,6 +10474,16 @@ class InteractiveControlManager:
             readback_match = bool(envelope.get("readback_match")) and \
                 readback_words == desired_words and readback_decoded == proposed_value
             readback_value = readback_decoded
+        elif is_peak_shaving:
+            try:
+                readback_decoded = (decode_peak_shaving_block(readback_words)
+                                    if readback_valid else None)
+            except PhysicalCommandError:
+                readback_decoded = None
+            readback_match = bool(envelope.get("readback_match")) and \
+                readback_words == desired_words and \
+                readback_decoded == proposed_value
+            readback_value = readback_decoded
         else:
             readback_scalar = (readback_words[0]
                                if readback_valid and len(readback_words) == 1
@@ -9734,6 +10581,10 @@ class InteractiveControlManager:
             persisted_readback = \
                 self._persist_verified_remote_on_off_readback(
                     device, readback_words)
+        elif is_peak_shaving:
+            persisted_readback = \
+                self._persist_verified_peak_shaving_readback(
+                    device, readback_words)
         # Update current verified state only after readback matches.
         updated_verified = dict(current_verified)
         if is_block:
@@ -9762,6 +10613,9 @@ class InteractiveControlManager:
             if is_remote_on_off:
                 session["remote_on_off_used"] = True
                 self._mark_recovery_capture_remote_on_off(session)
+            if is_peak_shaving:
+                session["peak_shaving_thresholds_used"] = True
+                self._mark_recovery_capture_peak_shaving(session)
             session["research_window_started_at"] = iso_now()
             session["research_window_samples"] = []
             session["research_breach_tracking"] = {}
@@ -9843,6 +10697,17 @@ class InteractiveControlManager:
                     f"Feed-in power {parameter_changes['feed_in_power_limit_w']['from']} → "
                     f"{proposed_value['feed_in_power_limit_w']} W")
             change_text = ", ".join(label_parts)
+        elif is_peak_shaving:
+            parameter_changes = {
+                field: {"from": (current_block or {}).get(field),
+                        "to": proposed_value[field]}
+                for field in PEAK_SHAVING_KEYS
+                if (current_block or {}).get(field) != proposed_value[field]}
+            change_text = ", ".join(
+                f"Threshold {index + 1} "
+                f"{(current_block or {}).get(field)} → {proposed_value[field]} W"
+                for index, field in enumerate(PEAK_SHAVING_KEYS)
+                if field in parameter_changes)
         else:
             parameter_changes = {
                 parameter: {"from": current_scalar, "to": proposed_value}}
@@ -10052,6 +10917,12 @@ class InteractiveControlManager:
                             changed_keys & set(FEED_IN_LIMIT_KEYS):
                         register = FEED_IN_LIMIT_ADDRESS
                         register_width = FEED_IN_LIMIT_WIDTH
+                    elif authorization.scope_for(
+                            PEAK_SHAVING_ADDRESS,
+                            PEAK_SHAVING_WIDTH) is not None and \
+                            changed_keys & set(PEAK_SHAVING_KEYS):
+                        register = PEAK_SHAVING_ADDRESS
+                        register_width = PEAK_SHAVING_WIDTH
                     elif authorization.has_scope(
                             REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH,
                             REMOTE_ON_OFF_ALLOWED_VALUES) and \
@@ -10086,6 +10957,10 @@ class InteractiveControlManager:
                         proposed_payload = {
                             field: proposed_snapshot.get(field)
                             for field in FEED_IN_LIMIT_FIELDS}
+                    elif register == PEAK_SHAVING_ADDRESS:
+                        proposed_payload = {
+                            field: proposed_snapshot.get(field)
+                            for field in PEAK_SHAVING_KEYS}
                     elif register == REMOTE_ON_OFF_ADDRESS:
                         proposed_payload = proposed_snapshot.get(
                             REMOTE_ON_OFF_FIELD)
@@ -10267,6 +11142,13 @@ class InteractiveControlManager:
             if not ok:
                 raise PhysicalCommandError(
                     f"Fresh feed-in limit readback is invalid: {reason}")
+            return decoded
+        if register == PEAK_SHAVING_ADDRESS and width == PEAK_SHAVING_WIDTH:
+            decoded = decode_peak_shaving_block(words)
+            if not peak_shaving_values_in_manufacturer_range(decoded):
+                raise PhysicalCommandError(
+                    "Fresh 0x1130/4 readback is outside manufacturer-safe "
+                    "100..65535 W and cannot confirm a writable threshold block")
             return decoded
         if width == 1 and register == REMOTE_ON_OFF_ADDRESS:
             ok, reason = validate_remote_on_off_value(words[0])
@@ -10800,6 +11682,45 @@ class InteractiveControlManager:
                         "proposed_value": original_unbalanced,
                         "current_value": current_verified.get("unbalanced_support"),
                     })
+                peak_changed = any(
+                    current_verified.get(field) != original.get(field)
+                    for field in PEAK_SHAVING_KEYS)
+                if peak_changed:
+                    peak_scope_for_restore = authorization.scope_for(
+                        PEAK_SHAVING_ADDRESS, PEAK_SHAVING_WIDTH)
+                    original_peak = {
+                        field: original.get(field)
+                        for field in PEAK_SHAVING_KEYS}
+                    if peak_scope_for_restore is None or \
+                            peak_scope_for_restore.kind != "peak_shaving_thresholds":
+                        missing_scopes.append(
+                            "0x1130/4 Peak Shaving thresholds scope")
+                    elif not peak_shaving_values_in_manufacturer_range(
+                            original_peak):
+                        invalid_original.append(
+                            "captured original Peak Shaving thresholds are "
+                            "outside manufacturer-safe 100..65535 W; exact "
+                            "restoration is not established (classification C)")
+                    else:
+                        ok, reason = \
+                            peak_scope_for_restore.validate_peak_shaving_scope_values(
+                                original_peak)
+                        if not ok:
+                            invalid_original.append(
+                                "captured original Peak Shaving thresholds "
+                                f"outside authorized bounds: {reason}")
+                    # Ordered after any mode restoration step above.
+                    steps_plan.append({
+                        "kind": "peak_shaving_thresholds",
+                        "register_address": PEAK_SHAVING_ADDRESS,
+                        "register_width": PEAK_SHAVING_WIDTH,
+                        "parameter": "peak_shaving_thresholds",
+                        "proposed_value": original_peak,
+                        "current_value": {
+                            field: current_verified.get(field)
+                            for field in PEAK_SHAVING_KEYS},
+                        "ordered_after_mode_restore": True,
+                    })
                 remote_changed = any(
                     current_verified.get(field) != original.get(field)
                     for field in REMOTE_POWER_KEYS)
@@ -11004,6 +11925,14 @@ class InteractiveControlManager:
                         changes = {REMOTE_ON_OFF_FIELD: {
                             "original": current_value,
                             "proposed": proposed_value}}
+                    elif step["kind"] == "peak_shaving_thresholds":
+                        proposed_value = dict(step["proposed_value"])
+                        current_value = dict(step["current_value"])
+                        changes = {field: {
+                            "original": current_value.get(field),
+                            "proposed": proposed_value.get(field)}
+                            for field in PEAK_SHAVING_KEYS
+                            if current_value.get(field) != proposed_value.get(field)}
                     else:
                         proposed_value = step["proposed_value"]
                         current_value = step["current_value"]
@@ -11137,6 +12066,9 @@ class InteractiveControlManager:
                         elif step["kind"] == "remote_on_off":
                             updated[REMOTE_ON_OFF_FIELD] = \
                                 step["proposed_value"]
+                        elif step["kind"] == "peak_shaving_thresholds":
+                            for field in PEAK_SHAVING_KEYS:
+                                updated[field] = step["proposed_value"][field]
                         else:
                             updated[step["parameter"]] = step["proposed_value"]
                         _archive_breach_tracking(

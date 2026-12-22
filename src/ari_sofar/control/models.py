@@ -43,6 +43,7 @@ class CommandType(str, Enum):
     PREPARE_WATCHDOG_CONFIGURATION = "prepare_watchdog_configuration"
     PREPARE_FALLBACK_CONFIGURATION = "prepare_fallback_configuration"
     PREPARE_OPERATING_MODE_TRANSITION = "prepare_operating_mode_transition"
+    PREPARE_PEAK_SHAVING_THRESHOLDS_BLOCK = "prepare_peak_shaving_thresholds_block"
     PREPARE_RESTORE_ORIGINAL_CONFIGURATION = "prepare_restore_original_configuration"
 
 

@@ -63,16 +63,16 @@ _UNRESOLVED_FIELD_BLOCKERS = {
         "timed_mode2_selector_rule_encoding_push_semantics_unverified_no_write_path"),
     "peak_shaving_max_import_power_w": (
         "operating_mode",
-        "peak_shaving_mode4_not_offered_0x1130_name_direction_conflict_no_write_path"),
+        "peak_shaving_mode4_write_gated_0x1130_restoration_conflict_no_write_path"),
     "peak_shaving_max_export_power_w": (
         "operating_mode",
-        "peak_shaving_mode4_not_offered_0x1132_name_direction_conflict_no_write_path"),
+        "peak_shaving_mode4_write_gated_0x1132_restoration_conflict_no_write_path"),
     "peak_shaving_grid_charge_enable": (
         "operating_mode",
-        "peak_shaving_mode4_not_offered_0x1134_mask_unsupported_no_write_path"),
+        "peak_shaving_mode4_write_gated_0x1134_mask_unsupported_no_write_path"),
     "peak_shaving_backup_soc_limit_pct": (
         "operating_mode",
-        "peak_shaving_mode4_not_offered_0x1135_mask_unsupported_no_write_path"),
+        "peak_shaving_mode4_write_gated_0x1135_mask_unsupported_no_write_path"),
     "self_use_deadband_w": (
         "firmware_behavior",
         "no_documented_modbus_register_not_configurable"),

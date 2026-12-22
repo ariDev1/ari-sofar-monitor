@@ -132,6 +132,8 @@ def prepare_command_plan(command_type, *, device_id: str,
                          gdes_w: Any = None, blo_w: Any = None, bup_w: Any = None,
                          timeout_s: Any = None, timeout_action: Any = None,
                          mode: Any = None,
+                         peak_shaving_threshold_1_w: Any = None,
+                         peak_shaving_threshold_2_w: Any = None,
                          allow_unverified_peak_shaving: bool = False,
                          original_configuration: Mapping[str, Any] | None = None,
                          current_configuration: Mapping[str, Any] | None = None,
@@ -380,6 +382,58 @@ def prepare_command_plan(command_type, *, device_id: str,
             "requires_verified_readback": True,
             "requires_independent_operating_state_confirmation": True,
         })
+        return plan
+
+    if ctype == CommandType.PREPARE_PEAK_SHAVING_THRESHOLDS_BLOCK:
+        t1 = _int_value(
+            peak_shaving_threshold_1_w if peak_shaving_threshold_1_w is not None
+            else value, "peak_shaving_threshold_1_w", minimum=100, maximum=65535)
+        t2 = _int_value(
+            peak_shaving_threshold_2_w, "peak_shaving_threshold_2_w",
+            minimum=100, maximum=65535)
+        words = [
+            (t1 >> 16) & 0xFFFF, t1 & 0xFFFF,
+            (t2 >> 16) & 0xFFFF, t2 & 0xFFFF,
+        ]
+        returned = {
+            "peak_shaving_threshold_1_w": ((words[0] << 16) | words[1]),
+            "peak_shaving_threshold_2_w": ((words[2] << 16) | words[3]),
+        }
+        if returned != {
+                "peak_shaving_threshold_1_w": t1,
+                "peak_shaving_threshold_2_w": t2}:
+            raise ValueError("Peak Shaving threshold block round-trip failed")
+        plan = _write_plan(
+            ctype, {"parameter_id": "peak_shaving_thresholds"},
+            address=0x1130, width=4,
+            proposed_value={
+                "peak_shaving_threshold_1_w": t1,
+                "peak_shaving_threshold_2_w": t2},
+            raw_words=words, unit="W",
+            expected_readback={"decoded": returned, "raw_words": list(words)},
+            write_group={
+                "documented_grouping": (
+                    "one atomic four-word 0x1130/4 block: two high-word-first "
+                    "U32 thresholds in W"),
+                "register_order": [
+                    "0x1130/2 threshold 1", "0x1132/2 threshold 2"],
+                "requires_atomic_group_write": True,
+                "manufacturer_safe_range_w": [100, 65535],
+                "required_order": (
+                    "configure thresholds in verified Self-use mode 0 before "
+                    "entering Peak Shaving mode 4"),
+                "restore_order": (
+                    "restore original mode before restoring thresholds"),
+                "sign_direction": "neutral/unconfirmed; 2021 and V1.41/V1.43 names conflict",
+            },
+            extra_disallowed=[
+                "peak_shaving_threshold_writes_unavailable_pending_operator_decision",
+                "peak_shaving_threshold_restoration_not_established_for_observed_zero",
+                "mode_4_peak_shaving_requires_verified_thresholds_and_commissioning",
+            ],
+            device_id=device_id, firmware=firmware, transport=transport, **{
+                k: v for k, v in common.items()
+                if k not in ("device_id", "firmware", "transport")})
         return plan
 
     if ctype == CommandType.PREPARE_RESTORE_ORIGINAL_CONFIGURATION:

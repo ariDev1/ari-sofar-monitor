@@ -171,6 +171,12 @@ _FIELD_SPECS = (
     ("peak_shaving_max_export_power", "peak_shaving_max_export_power",
      ("peak_shaving_max_export_power", "peak_shaving_charge_threshold",
       "peak_shaving_parameters")),
+    ("peak_shaving_threshold_1_w", "peak_shaving_max_import_power_w",
+     ("peak_shaving_thresholds", "peak_shaving_max_import_power_w",
+      "peak_shaving_parameters")),
+    ("peak_shaving_threshold_2_w", "peak_shaving_max_export_power_w",
+     ("peak_shaving_thresholds", "peak_shaving_max_export_power_w",
+      "peak_shaving_parameters")),
     ("peak_shaving_grid_charge_enable", "peak_shaving_grid_charge_enable",
      ("peak_shaving_grid_charge_enable", "peak_shaving_parameters")),
     ("peak_shaving_backup_soc_limit", "peak_shaving_backup_soc_limit",
@@ -310,6 +316,54 @@ def read_persisted_control_evidence(database: str | Path, device_id: str
                 except sqlite3.Error:
                     record = None
             fields[key] = record
+        # Older candidate11/raw snapshots store only the four-word
+        # peak_shaving_thresholds/_1130 block without decoded field dicts.
+        if fields.get("peak_shaving_threshold_1_w") is None or \
+                fields.get("peak_shaving_threshold_2_w") is None:
+            try:
+                raw_row = db.execute(
+                    """SELECT b.raw_words_json, b.response_received_at, s.kind,
+                              b.start_address, s.snapshot_id, b.parameter_id
+                       FROM auxiliary_snapshots s
+                       JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
+                       WHERE s.device_id=? AND b.parameter_id IN
+                         ('peak_shaving_thresholds','peak_shaving_thresholds_1130')
+                         AND b.outcome='success' AND b.raw_words_json IS NOT NULL
+                       ORDER BY b.response_received_at DESC, b.block_id DESC LIMIT 1""",
+                    (device_id,)).fetchone()
+            except sqlite3.Error:
+                raw_row = None
+            if raw_row is not None:
+                try:
+                    raw_words = json.loads(raw_row[0])
+                except (TypeError, ValueError):
+                    raw_words = None
+                if isinstance(raw_words, list) and len(raw_words) == 4 and \
+                        all(isinstance(w, int) and not isinstance(w, bool) and
+                            0 <= w <= 0xFFFF for w in raw_words):
+                    for index, (key, field_id) in enumerate((
+                            ("peak_shaving_threshold_1_w",
+                             "peak_shaving_max_import_power_w"),
+                            ("peak_shaving_threshold_2_w",
+                             "peak_shaving_max_export_power_w"))):
+                        pair = raw_words[index * 2:index * 2 + 2]
+                        fields[key] = {
+                            "value": (pair[0] << 16) | pair[1],
+                            "observed_at": raw_row[1],
+                            "kind": raw_row[2],
+                            "raw_address": raw_row[3],
+                            "snapshot_id": raw_row[4],
+                            "block": raw_row[5],
+                            "raw_words": pair,
+                            "unit": "W",
+                            "scale": 1,
+                            "data_type": "U32",
+                            "word_order": "high_first",
+                            "semantic_status": "documented_unverified",
+                            "sign_status": "unresolved",
+                            "access": "R",
+                            "parameter_id": field_id,
+                        }
     except sqlite3.Error as exc:
         return {"capability_evidence": {}, "configuration_readback": {},
                 "provenance": {"database_available": True,

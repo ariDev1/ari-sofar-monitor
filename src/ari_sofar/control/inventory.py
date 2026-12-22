@@ -277,23 +277,25 @@ CONTROL_FUNCTION_INVENTORY: tuple[dict[str, Any], ...] = (
         "id": "peak_shaving",
         "label": "Peak Shaving mode/parameters (0x1110=4, 0x1130-0x1135)",
         "registers": ["0x1110/1", "0x1130/2", "0x1132/2", "0x1134/1", "0x1135/1"],
-        "command_id": None,
-        "function_ids": [],
+        "command_id": "peak_shaving_thresholds",
+        "function_ids": ["peak_shaving_thresholds"],
         "category": "operating_mode",
         "manufacturer_support": "manual/V1.41/V1.43 describe mode and fields; 2021 names conflict",
-        "software_implemented": False,
+        "software_implemented": True,
         "commissioned_devices": [],
         "commissioned_modes": [],
         "physical_execution": "blocked",
         "blockers": [
-            "mode_4_not_offered",
+            "physical_threshold_writes_unavailable_pending_operator_decision",
+            "observed_original_0_0_not_restorable_on_V120005",
             "0x1130_0x1132_names_direction_conflict_2021_vs_V1.41",
             "0x1134_0x1135_mask_unsupported",
-            "write_trigger_and_push_semantics_unverified",
-            "write_not_implemented"],
-        "notes": ("Read-only inventory; ARI TOU/timed/Peak Shaving diagnostics acquired "
-                  "the 0x1130/4 threshold block on supported masks, but no control "
-                  "path or write trigger is implemented."),
+            "mode4_and_threshold_write_trigger_not_physically_commissioned"],
+        "notes": ("Peak Shaving mode 4 is selectable in the Viewer and the exact "
+                  "atomic 0x1130/4 block codec/preflight/restoration path is "
+                  "implemented, but physical threshold writes/mode activation "
+                  "remain blocked/uncommissioned; ARI/Labor persisted thresholds "
+                  "are [0,0,0,0]."),
     },
     {
         "id": "time_of_use",
@@ -531,10 +533,11 @@ EXACT_OUTSTANDING_BLOCKERS = {
         "an unpopulated response placeholder (not 'disabled' or mode 0), and no "
         "selectable meter-source write procedure is proven."),
     "peak_shaving": (
-        "Not eligible for physical write: mode 4 is not offered; 0x1130/0x1132 "
-        "names/direction conflict between 2021 and V1.41/V1.43; 0x1134/0x1135 "
-        "are mask-unsupported; and write/trigger/push semantics are unproven "
-        "despite read-only ARI threshold acquisitions."),
+        "Physical threshold writes unavailable pending documented operator "
+        "decision: 0x1130/4 persists to NVM, mode 0 does not clear thresholds, "
+        "observed ARI/Labor original [0,0,0,0] is not writable/restorable via "
+        "the V120005 handler, 2021/V1.41 names/directions conflict, 0x1134/"
+        "0x1135 are mask-unsupported, and mode-4 activation is uncommissioned."),
     "time_of_use": (
         "Not eligible for physical write: 0x1111 selector and 0x1113-0x112F "
         "rule-word encoding/push semantics are unverified, mode 1 is not offered, "

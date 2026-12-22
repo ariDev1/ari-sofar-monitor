@@ -125,6 +125,12 @@ const EXTENDED_SCHEDULE_FIELDS = [
   {key: "allowed_grid_import_w", short: "allowed-grid-import", title: "Allowed grid import power",
    semantics: "sign conflict unresolved"},
 ];
+const PEAK_SHAVING_FIELDS = [
+  {key: "peak_shaving_threshold_1_w", short: "peak-threshold-1",
+   title: "Threshold 1", register: "0x1130/2"},
+  {key: "peak_shaving_threshold_2_w", short: "peak-threshold-2",
+   title: "Threshold 2", register: "0x1132/2"},
+];
 const CRITERIA_SPECS = [
   ["total_margin_w", "Total margin", "W", "0.1"],
   ["phase_margin_w", "Phase margin", "W", "0.1"],
@@ -152,6 +158,8 @@ const state = {
   message: "",
   scheduleDrafts: {gdes_w: null, blo_w: null, bup_w: null},
   extendedDrafts: {allowed_feed_in_w: null, allowed_grid_import_w: null},
+  peakShavingDrafts: {peak_shaving_threshold_1_w: null,
+                      peak_shaving_threshold_2_w: null},
   modeDraft: null,
   remoteDraftMode: "reactive_q",
   remoteDraftValue: null,
@@ -301,6 +309,10 @@ function describeReadbackValue(value) {
   if (Object.prototype.hasOwnProperty.call(value, "gdes_w")) {
     return `Gdes ${value.gdes_w} W, Blo ${value.blo_w} W, Bup ${value.bup_w} W`;
   }
+  if (Object.prototype.hasOwnProperty.call(value, "peak_shaving_threshold_1_w")) {
+    return `Threshold 1 ${value.peak_shaving_threshold_1_w} W, ` +
+      `Threshold 2 ${value.peak_shaving_threshold_2_w} W`;
+  }
   if (Object.prototype.hasOwnProperty.call(value, "reactive_power_setpoint_raw")) {
     const flags = value.power_control_flags;
     const parts = [`flags ${flags} (0x${(Number(flags) & 0xFFFF).toString(16).toUpperCase().padStart(4, "0")})`];
@@ -350,6 +362,7 @@ function modeLabel(value) {
   if (value === null || value === undefined || !Number.isFinite(Number(value))) return "Unverified";
   const number = Number(value);
   if (number === 3) return "Passive";
+  if (number === 4) return "Peak Shaving";
   if (number === 0) return "Self-use";
   return `Unknown (${number})`;
 }
@@ -1164,16 +1177,75 @@ function mountSkeleton() {
   const modeRow = el("div", {className: "control-setting-row"});
   const modeSelect = el("select", {id: "control-mode-select", "aria-label": "Inverter operating mode"});
   modeSelect.append(el("option", {value: "0"}, "Self-use"),
-                     el("option", {value: "3"}, "Passive"));
+                     el("option", {value: "3"}, "Passive"),
+                     el("option", {value: "4"}, "Peak Shaving"));
   const modeApply = el("button", {type: "button", className: "control-apply", id: "control-mode-apply"}, "Apply mode");
   const modeVerified = el("span", {className: "control-verified", id: "control-mode-verified"}, "Verified: —");
   const modeDescription = el("p", {className: "control-target-desc control-mode-desc",
     id: "control-mode-description"},
-    "Selects the overall energy management strategy; Passive enables the atomic Gdes/Blo/Bup schedule.");
+    "Selects the overall energy management strategy; Passive enables the atomic Gdes/Blo/Bup schedule; " +
+    "Peak Shaving shows the compact threshold settings area.");
   modeRow.append(modeSelect, modeApply);
   const scheduleHint = el("span", {className: "control-inline-hint", id: "control-schedule-hint", hidden: true}, "");
   const modeNote = el("p", {className: "control-note control-note-compact", id: "control-mode-availability", hidden: true}, "");
-  settingsCard.append(modeHeading, modeRow, modeVerified, modeDescription, modeNote);
+  // Compact Peak Shaving area: reused mode selector, neutral raw threshold
+  // labels/sign explanation, explicit bounds and capability/restoration notes.
+  const peakShavingBlock = el("section", {className: "control-peak-shaving-block",
+    id: "control-peak-shaving-block", hidden: true,
+    title: "Peak Shaving thresholds · atomic four-word block 0x1130/4"});
+  const peakHeading = el("div", {className: "control-setting-heading"});
+  const peakTag = el("span", {className: "control-commission-tag",
+    id: "control-peak-tag"}, "Not commissioned");
+  peakHeading.append(el("strong", {}, "Peak Shaving thresholds"),
+    peakTag,
+    el("span", {className: "control-verified", id: "control-peak-current-mode"}, "Current mode: —"));
+  const peakNeutralNote = el("p", {className: "control-note control-note-compact",
+    id: "control-peak-direction-note"},
+    "Neutral labels: 2021 protocol names conflict with V1.41/V1.43 import/export wording; " +
+    "no direction/sign is asserted until physically confirmed. Values are raw U32 high-word-first W.");
+  const peakFields = el("div", {className: "control-peak-fields"});
+  const peakRows = {};
+  for (const spec of PEAK_SHAVING_FIELDS) {
+    const actual = el("span", {className: "control-schedule-actual",
+      id: `control-${spec.short}-actual`}, "Current: —");
+    const proposed = el("span", {className: "control-schedule-proposed",
+      id: `control-${spec.short}-proposed`}, "Proposed: —");
+    const verified = el("span", {className: "control-schedule-verified",
+      id: `control-${spec.short}-verified`}, "Verified: —");
+    const stats = el("div", {className: "control-schedule-stats"});
+    stats.append(actual, proposed, verified);
+    const title = el("div", {className: "control-schedule-title"});
+    title.append(el("strong", {}, `${spec.title} (${spec.register})`),
+      el("span", {}, "neutral direction/sign"));
+    const input = el("input", {type: "number", id: `control-${spec.short}-value`,
+      step: "1", min: "100", max: "65535", value: "",
+      "aria-label": `${spec.title} in watts (manufacturer-safe 100..65535 W)`});
+    const row = el("div", {className: "control-peak-row",
+      dataset: {threshold: spec.key}});
+    row.append(title, stats, input, el("span", {className: "control-unit"}, "W"));
+    peakFields.append(row);
+    peakRows[spec.key] = {actual, proposed, verified, input, row};
+  }
+  const peakRangeNote = el("p", {className: "control-note control-note-compact",
+    id: "control-peak-range-note"},
+    "Validated range: 100..65535 W per threshold. Atomic four-register block 0x1130/4; " +
+    "single-threshold writes are not accepted.");
+  const peakCapabilityNote = el("p", {className: "control-note control-note-compact",
+    id: "control-peak-capability-note"}, "Persistence/restoration capability: —");
+  const peakOrderingNote = el("p", {className: "control-note control-note-compact",
+    id: "control-peak-ordering-note"},
+    "Ordering: configure thresholds in verified Self-use (0) before entering Peak Shaving (4); " +
+    "restore original mode before restoring thresholds.");
+  const peakActions = el("div", {className: "control-schedule-actions"});
+  const peakApply = el("button", {type: "button", className: "control-apply",
+    id: "control-peak-apply"}, "Apply settings");
+  const peakReadback = el("span", {className: "control-verified control-schedule-readback",
+    id: "control-peak-readback"}, "Latest readback: —");
+  peakActions.append(peakApply, peakReadback);
+  peakShavingBlock.append(peakHeading, peakNeutralNote, peakFields,
+    peakRangeNote, peakCapabilityNote, peakOrderingNote, peakActions);
+  settingsCard.append(modeHeading, modeRow, modeVerified, modeDescription, modeNote,
+    peakShavingBlock);
 
   // Grid (PCC) — Gdes Passive target and feed-in limitation share the grid
   // connection point, but remain separate commands and authorization scopes.
@@ -1566,6 +1638,9 @@ function mountSkeleton() {
     authTechnical, authTechnicalBody, authValidityDetail,
     settingsStatus, modeHeading, modeActual: document.getElementById("control-mode-actual"),
     modeSelect, modeApply, modeVerified, modeNote, modeDescription,
+    peakShavingBlock, peakRows, peakApply, peakReadback, peakTag,
+    peakCurrentMode: document.getElementById("control-peak-current-mode"),
+    peakCapabilityNote, peakOrderingNote, peakRangeNote,
     gridBlock, gridDescription, gdesGroup, feedInDescription,
     batteryDescription, scheduleAtomicNote,
     commissioningRemoteHeading, acLoadScopeNote,
@@ -1627,9 +1702,22 @@ function mountSkeleton() {
     });
   }
   modeSelect.addEventListener("change", () => {
+    // Selection only; never transmits. Passive/Peak Shaving UI follows the
+    // draft selection; verified mode remains distinct until readback.
     state.modeDraft = Number(modeSelect.value);
     queueRender();
   });
+  for (const spec of PEAK_SHAVING_FIELDS) {
+    const row = peakRows[spec.key];
+    row.input.addEventListener("input", () => {
+      const raw = row.input.value;
+      const value = raw === "" ? null : Number(raw);
+      state.peakShavingDrafts[spec.key] =
+        value !== null && Number.isFinite(value) ? value : null;
+      queueRender();
+    });
+  }
+  peakApply.addEventListener("click", () => applyPeakShaving());
   remoteModeSelect.addEventListener("change", () => {
     state.remoteDraftMode = validRemoteMode(remoteModeSelect.value);
     state.remoteDraftValue = null;
@@ -1751,6 +1839,8 @@ function resetWorkspaceForDevice(deviceId) {
   state.feedInDraftPower = null;
   state.remoteOnOffDraft = null;
   state.modeDraft = null;
+  state.peakShavingDrafts = {peak_shaving_threshold_1_w: null,
+                             peak_shaving_threshold_2_w: null};
   state.criteriaDirty = false;
   state.lastBreach = null;
   state.authFormInitialized = false;
@@ -2150,7 +2240,8 @@ function collectAlerts(payload, session) {
       });
     } else if (apply.request_status === "failure") {
       const commandType = String(apply.command?.command_type || "");
-      const label = commandType.includes("feed_in_limit") ? "Feed-in limit"
+      const label = commandType.includes("peak_shaving") ? "Peak Shaving thresholds"
+        : commandType.includes("feed_in_limit") ? "Feed-in limit"
         : commandType.includes("remote_on_off") ? "Remote on/off"
         : commandType.includes("operating_mode") ? "Operating mode"
         : commandType.includes("passive") ? "Passive schedule"
@@ -3072,7 +3163,7 @@ function renderSettings(payload, manual, session) {
   const displayedActualMode = actualPhysicalMode ?? liveMode;
   const verifiedMode = verifiedActualMode(payload, manual);
   const modeDraft = state.modeDraft !== null ? state.modeDraft : verifiedMode;
-  const selectedMode = [0, 3].includes(Number(modeDraft)) ? Number(modeDraft) : 0;
+  const selectedMode = [0, 3, 4].includes(Number(modeDraft)) ? Number(modeDraft) : 0;
   e.modeSelect.value = String(selectedMode);
   e.modeSelect.disabled = !canControl;
   e.modeApply.disabled = !canControl;
@@ -3094,11 +3185,106 @@ function renderSettings(payload, manual, session) {
     e.scheduleHint.hidden = true;
   }
 
-  const passiveActive = Number(verifiedMode) === 3 &&
+  // Peak Shaving compact area (reused mode selector, neutral labels).
+  const peak = payload.peak_shaving_control || {};
+  const peakVisible = Boolean(selectedMode === 4 || Number(verifiedMode) === 4);
+  const peakCapability = capabilityFunction(payload, "peak_shaving_thresholds") || {};
+  const peakGatewayOk = (peak.gateway_capability_available ??
+    peakCapability.gateway_capability_available) === true;
+  const peakWritesAvailable = peak.physical_threshold_writes_available === true;
+  if (e.peakShavingBlock) e.peakShavingBlock.hidden = !peakVisible;
+  if (peakVisible) {
+    const peakSessionSource = session?.current_verified_values ||
+      peak.current_verified || peak.actual || {};
+    const peakProposedSource = session?.proposed_values || peak.proposed || {};
+    const peakFieldList = peak.fields || [];
+    for (const spec of PEAK_SHAVING_FIELDS) {
+      const row = e.peakRows?.[spec.key];
+      if (!row) continue;
+      const fieldObj = peakFieldList.find(item => item.key === spec.key) || {};
+      const bounds = Array.isArray(fieldObj.bounds) ? fieldObj.bounds
+        : (peak.authorized_bounds?.[spec.key] || peak.bounds?.[spec.key] || [100, 65535]);
+      const minValue = Number(bounds[0] ?? 100);
+      const maxValue = Number(bounds[1] ?? 65535);
+      const actual = fieldObj.actual ?? peak.actual?.[spec.key];
+      const verified = peakSessionSource?.[spec.key] ?? fieldObj.current_verified;
+      const draft = state.peakShavingDrafts[spec.key];
+      const proposed = draft !== null && draft !== undefined ? draft
+        : (peakProposedSource?.[spec.key] ?? verified ?? actual);
+      row.input.min = String(minValue);
+      row.input.max = String(maxValue);
+      row.input.step = "1";
+      if (document.activeElement !== row.input || draft !== null) {
+        row.input.value = proposed === null || proposed === undefined ? "" : String(proposed);
+      }
+      row.input.disabled = !canControl || !peakVisible;
+      sameText(row.actual, `Current ${actual === null || actual === undefined ? "—" : `${actual} W`}`);
+      sameText(row.proposed, `Proposed ${proposed === null || proposed === undefined ? "—" : `${proposed} W`}`);
+      sameText(row.verified,
+        `Verified ${verified === null || verified === undefined ? "—" : `${verified} W`}`);
+      row.row.dataset.proposed = proposed === null || proposed === undefined ? "" : String(proposed);
+      row.row.dataset.verified = verified === null || verified === undefined ? "" : String(verified);
+    }
+    const restoration = peak.restoration || {};
+    sameText(e.peakCurrentMode,
+      `Current mode: ${verifiedMode === null ? "unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`}` +
+      `${selectedMode === 4 ? " · selected Peak Shaving (4)" : ""}`);
+    if (e.peakTag) {
+      sameText(e.peakTag, !peak.software_implemented ? "Not implemented"
+        : peakWritesAvailable ? "Ready for supervised commissioning"
+        : "Write unavailable · not commissioned");
+      e.peakTag.dataset.status = peakWritesAvailable ? "ready" : "unavailable";
+    }
+    if (e.peakRangeNote) {
+      sameText(e.peakRangeNote,
+        `Validated range: ${peak.visible_min_w ?? 100}..${peak.visible_max_w ?? 65535} W per threshold. ` +
+        "Atomic four-register block 0x1130/4; single-threshold writes are not accepted.");
+    }
+    if (e.peakCapabilityNote) {
+      sameText(e.peakCapabilityNote,
+        `${peak.persistence_note || "Thresholds persist in NVM; mode restore does not clear thresholds."} ` +
+        `Exact restoration: ${restoration.classification || "not established"} — ` +
+        `${restoration.note || ""} ` +
+        `Physical threshold writes: ${peakWritesAvailable ? "available under explicit authorization" : (peak.threshold_write_unavailable_reason || "unavailable")}`);
+    }
+    if (e.peakOrderingNote) {
+      sameText(e.peakOrderingNote, peak.mode_threshold_ordering_note ||
+        "Ordering: configure thresholds in verified Self-use (0) before entering Peak Shaving (4); restore original mode before restoring thresholds.");
+    }
+    let peakReason = "";
+    if (!canControl) {
+      peakReason = !session ? "Session required"
+        : !authorized ? "Authorization required"
+          : applyBlockReason || "Control unavailable";
+    } else if (!peak.software_implemented) {
+      peakReason = "Peak Shaving thresholds are not implemented.";
+    } else if (!peakWritesAvailable) {
+      peakReason = peak.threshold_write_unavailable_reason ||
+        (peakGatewayOk ? "Physical Peak Shaving threshold writes unavailable pending separate documented operator decision."
+          : "Gateway support unavailable for exact 0x1130/4 rule.");
+    } else if (Number(verifiedMode) !== 0) {
+      peakReason = "Thresholds must be applied in verified Self-use (mode 0) before entering Peak Shaving.";
+    }
+    e.peakApply.disabled = Boolean(peakReason);
+    e.peakApply.title = peakReason ||
+      "Apply both Peak Shaving thresholds in one atomic 0x1130/4 block";
+    const lastApply = session?.last_apply || {};
+    const peakApplyReadback = lastApply?.readback?.register_address === 0x1130
+      ? lastApply : null;
+    sameText(e.peakReadback, peakApplyReadback
+      ? `Latest readback: ${describeReadbackValue(peakApplyReadback.readback.decoded ?? peakApplyReadback.readback.value)} · ` +
+        `${peakApplyReadback.readback.match === true ? "verified" : "not verified"}`
+      : `Latest readback: ${PEAK_SHAVING_FIELDS.map(spec => {
+          const row = e.peakRows?.[spec.key];
+          return row ? row.verified.textContent.replace(/^Verified /, `${spec.title} `) : "";
+        }).join(" · ")}`);
+  }
+
+  const passiveActive = Number(verifiedMode) === 3 && selectedMode !== 4 &&
     functionOperatingStatus(payload, "gdes") === "applicable";
   e.scheduleBlock.dataset.applicable = String(passiveActive);
   // Passive scheduling (Grid PCC Gdes + Battery Blo/Bup) is hidden completely
-  // outside verified Passive mode, while the grid card can still show feed-in.
+  // outside verified Passive mode and while Peak Shaving is selected.
   e.scheduleBlock.hidden = !passiveActive;
   if (e.scheduleBody) e.scheduleBody.hidden = !passiveActive;
   if (e.gdesGroup) e.gdesGroup.hidden = !passiveActive;
@@ -4676,6 +4862,8 @@ async function authorizeAndStart() {
     state.feedInDraftPower = null;
     state.remoteOnOffDraft = null;
     state.modeDraft = null;
+    state.peakShavingDrafts = {peak_shaving_threshold_1_w: null,
+                               peak_shaving_threshold_2_w: null};
     state.authDialogOpen = false;
     state.authDialogDismissed = false;
     e.authorizeAck.checked = false;
@@ -4779,6 +4967,11 @@ async function runPhysicalSequence(values, label) {
       if (values && Object.prototype.hasOwnProperty.call(values, "remote_on_off")) {
         state.remoteOnOffDraft = null;
       }
+      if (values && (Object.prototype.hasOwnProperty.call(values, "peak_shaving_threshold_1_w") ||
+          Object.prototype.hasOwnProperty.call(values, "peak_shaving_threshold_2_w"))) {
+        state.peakShavingDrafts = {peak_shaving_threshold_1_w: null,
+                                   peak_shaving_threshold_2_w: null};
+      }
       const readback = applied.readback || {};
       const value = readback.decoded !== undefined ? readback.decoded : readback.value;
       state.message = `${label} applied and verified · verified readback ` +
@@ -4804,16 +4997,47 @@ async function runPhysicalSequence(values, label) {
   }
 }
 
-async function applyMode() {
-  const e = state.elements;
-  const value = state.modeDraft !== null ? state.modeDraft : Number(e.modeSelect.value);
-  if (![0, 3].includes(Number(value))) {
-    state.message = "Mode rejected: select Self-use (0) or Passive (3).";
+async function applyPeakShaving() {
+  const payload = currentPayload();
+  if (!payload) return;
+  const peak = payload.peak_shaving_control || {};
+  if (!peak.physical_threshold_writes_available) {
+    state.message = peak.threshold_write_unavailable_reason ||
+      "Peak Shaving thresholds not applied — physical threshold writes " +
+      "unavailable pending a separate documented operator decision. No write sent.";
     render();
     return;
   }
-  await runPhysicalSequence({energy_storage_mode: Number(value)},
-    Number(value) === 3 ? "Mode 3 · Passive" : "Mode 0 · Self-use");
+  const values = {};
+  for (const spec of PEAK_SHAVING_FIELDS) {
+    const row = state.elements.peakRows?.[spec.key];
+    const raw = row?.input?.value;
+    const value = raw === "" || raw === null || raw === undefined ? NaN : Number(raw);
+    if (!Number.isInteger(value) || value < 100 || value > 65535) {
+      state.message = `${spec.title} must be an integer within 100..65535 W ` +
+        "(atomic 0x1130/4 block requires both thresholds).";
+      render();
+      return;
+    }
+    values[spec.key] = value;
+    state.peakShavingDrafts[spec.key] = value;
+  }
+  await runPhysicalSequence(values,
+    `Peak Shaving thresholds ${values.peak_shaving_threshold_1_w} W / ` +
+    `${values.peak_shaving_threshold_2_w} W`);
+}
+
+async function applyMode() {
+  const e = state.elements;
+  const value = state.modeDraft !== null ? state.modeDraft : Number(e.modeSelect.value);
+  if (![0, 3, 4].includes(Number(value))) {
+    state.message = "Mode rejected: select Self-use (0), Passive (3) or Peak Shaving (4).";
+    render();
+    return;
+  }
+  const label = Number(value) === 3 ? "Mode 3 · Passive"
+    : Number(value) === 4 ? "Mode 4 · Peak Shaving" : "Mode 0 · Self-use";
+  await runPhysicalSequence({energy_storage_mode: Number(value)}, label);
 }
 
 function remoteBounds(payload, mode = state.remoteDraftMode) {
@@ -5136,6 +5360,8 @@ async function restoreAndFinish() {
     state.feedInDraftPower = null;
     state.remoteOnOffDraft = null;
     state.modeDraft = null;
+    state.peakShavingDrafts = {peak_shaving_threshold_1_w: null,
+                               peak_shaving_threshold_2_w: null};
     state.remoteDraftMode = "reactive_q";
     state.remoteDraftValue = null;
     state.remoteInputsInitialized = false;

@@ -24,6 +24,7 @@ class SimulatedRegisterBank:
     delay_readback_writes: int = 0
     clamp_overrides: dict[str, Any] = field(default_factory=dict)
     unexpected_mode_after_write: int | None = None
+    peak_shaving_profile: str = "V120005"
     apply_physical_effect: bool = True
     physical_state: dict[str, Any] = field(default_factory=dict)
     exchanges: list[dict[str, Any]] = field(default_factory=list)
@@ -46,6 +47,8 @@ class SimulatedRegisterBank:
         self.set_i32(0x118B, int(self.registers.get(0x118B, 0)))
         self.set_i32(0x118D, int(self.registers.get(0x118D, 0)))
         self.set_i32(0x118F, int(self.registers.get(0x118F, 0)))
+        self.set_peak_shaving(0x1130, int(self.registers.get(0x1130, 0)),
+                              int(self.registers.get(0x1132, 0)))
         self.physical_state.setdefault("energy_storage_mode", self.registers.get(0x1110, 0))
         self.physical_state.setdefault("operating_state", 2)
         self.physical_state.setdefault("battery_power_w", 0.0)
@@ -66,6 +69,23 @@ class SimulatedRegisterBank:
         high, low = encode_i32(int(value))
         self.registers[address] = high
         self.registers[address + 1] = low
+
+    def get_peak_shaving_thresholds(self) -> tuple[int, int]:
+        first = ((self.get_u16(0x1130) << 16) | self.get_u16(0x1131))
+        second = ((self.get_u16(0x1132) << 16) | self.get_u16(0x1133))
+        return first, second
+
+    def set_peak_shaving(self, address: int, first: int, second: int) -> None:
+        if address != 0x1130:
+            raise ValueError("Peak Shaving block must start at 0x1130")
+        for value in (first, second):
+            if isinstance(value, bool) or not isinstance(value, int) or \
+                    not 0 <= value <= 0xFFFFFFFF:
+                raise ValueError("Peak Shaving values must be U32")
+        self.registers[0x1130] = (first >> 16) & 0xFFFF
+        self.registers[0x1131] = first & 0xFFFF
+        self.registers[0x1132] = (second >> 16) & 0xFFFF
+        self.registers[0x1133] = second & 0xFFFF
 
     def read_words(self, address: int, count: int) -> list[int]:
         if self.fault_mode in ("communication_lost", "read_timeout"):
@@ -91,6 +111,8 @@ class SimulatedRegisterBank:
             "active_export_limit_pct": self.get_u16(0x1106) / 10.0,
             "active_import_limit_pct": self.get_u16(0x1107) / 10.0,
             "remote_on_off": self.get_u16(0x1104),
+            "peak_shaving_threshold_1_w": self.get_peak_shaving_thresholds()[0],
+            "peak_shaving_threshold_2_w": self.get_peak_shaving_thresholds()[1],
             "inverter_operating_state": self.physical_state.get("operating_state"),
             "raw_words": dict(sorted(self.registers.items())),
         }
@@ -131,6 +153,20 @@ class SimulatedRegisterBank:
             # synthetic emulation; not a physical write authorization.
             for offset, word in enumerate(words):
                 put_u16(0x1187 + offset, word)
+        elif address == 0x1130 and len(words) == 4:
+            # Static firmware handler 0x1130/4: exact four words only, two
+            # high-word-first U32 thresholds. Individual 0x1130/2 or 0x1132/2
+            # writes are rejected by the handler.
+            first = (int(words[0]) << 16) | int(words[1])
+            second = (int(words[2]) << 16) | int(words[3])
+            profile = str(self.peak_shaving_profile or "V120005")
+            minimum = 0 if profile == "V112351" else 100
+            maximum = 0x9FE98  # firmware internal comparison (655000 W)
+            if first < minimum or second < minimum or \
+                    first > maximum or second > maximum:
+                raise ValueError("simulated Peak Shaving handler range rejection")
+            for offset, word in enumerate(words):
+                put_u16(0x1130 + offset, word)
         else:
             raise ValueError("Simulated register bank rejected unreviewed write target")
 

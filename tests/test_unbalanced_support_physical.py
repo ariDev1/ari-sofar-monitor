@@ -555,7 +555,7 @@ def _make_physical_service(tmp_path):
                    control_commissioned_commands=(
                        "operating_mode", "passive_schedule",
                        "remote_power_block", "feed_in_limit",
-                       "remote_on_off"),
+                       "remote_on_off", "peak_shaving_thresholds"),
                    address="127.0.0.1", port=18080, use_tls=False,
                    gateway_channel="inverter_1", slave_id=1,
                    token_file=str(tmp_path / "read.token"),
@@ -2643,7 +2643,7 @@ def test_manual_research_control_state_envelope_energy_and_change_markers(tmp_pa
             assert manual["continuous_acquisition"]["active"] is True
             assert manual["bup_control"]["min_w"] == 0
             assert manual["bup_control"]["max_w"] == 400
-            assert [item["value"] for item in manual["mode_control"]["options"]] == [0, 3]
+            assert [item["value"] for item in manual["mode_control"]["options"]] == [0, 3, 4]
             assert manual["restoration"]["required"] is False
             assert manual["restoration"]["verified_original"] is True
             assert manual["integrated_energy"]["session"]["energy_wh"]
