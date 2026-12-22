@@ -1,0 +1,45 @@
+# Measurement and preserved-evidence analysis scripts
+
+All scripts here are read-only over preserved private evidence; none contacts
+a device, gateway, service, production database or network. Raw evidence stays
+under `.private-evidence/` (ignored by Git).
+
+## Scripts
+
+| Script | Purpose | Expected evidence inputs |
+|---|---|---|
+| `compare_pcc_windows.py` | Summarize preserved ARI L12/Labor C raw windows (PCC, inverter, LOAD/EPS, `0x04AF`, phases, battery, PV, DC bus) | `experiment-20261219T102453Z-production-snapshot/ari_decoded.csv.gz`, `labor_decoded.csv.gz`; `experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z/measurements.jsonl.gz` |
+| `analyze_pcc_balance.py` | Cycle-aligned balance identity, phase apparent/reactive/angle estimates and 94.831 W PCC decomposition | Same as above |
+| `analyze_timing.py` | Telemetry cadence and selected command-to-reported-battery transitions | Same as above plus preserved `physical_commands.jsonl.gz` |
+| `analyze_pcc_correlations.py` | Same-cycle PCC/LOAD/inverter/DC/PV/battery correlations and ARI/Labor phase-window comparison | A preserved experiment snapshot directory containing `ari_decoded.csv.gz` and `labor_decoded.csv.gz` |
+
+Every script accepts explicit paths:
+
+```bash
+python3 research/measurement/compare_pcc_windows.py \
+  --evidence-root .private-evidence --output-dir /tmp/research-output
+python3 research/measurement/analyze_pcc_balance.py \
+  --evidence-root .private-evidence --output-dir /tmp/research-output
+python3 research/measurement/analyze_timing.py \
+  --evidence-root .private-evidence --output-dir /tmp/research-output
+python3 research/measurement/analyze_pcc_correlations.py \
+  --data-dir .private-evidence/experiment-20261219T144857Z-state-dependent-passive \
+  --output-dir /tmp/research-output
+```
+
+Defaults point to repository-relative `.private-evidence/` locations and write
+under `<evidence-root>/research-analysis-output` (ignored). Do not commit raw
+evidence or unsanitized outputs; commit only sanitized summaries/docs or
+small synthetic expected outputs.
+
+## Interpretation rules
+
+- Active power registers have 10 W quantisation; battery power is typically
+  inverter-derived and not an independent shunt.
+- Sign conventions must be preserved and stated; raw PCC negative is treated
+  as import by the preserved normalizer, but this is provisional.
+- Same-cycle association is not simultaneous measurement or causality.
+- Preserve raw words, timestamps, missingness and provenance; never fabricate
+  or impute absent values.
+- An independent calibrated AC/PCC and DC battery measurement is required to
+  close the physical energy balance.

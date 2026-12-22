@@ -1,0 +1,80 @@
+# Consolidated research conclusions (as of 2026-12-22)
+
+This is a concise index of current conclusions; authoritative derivations,
+addresses and evidence classifications remain in `docs/research/`.
+
+## Verified measured / arithmetic conclusions
+
+- **Labor sustained zero-PV charging reproduced:** Passive `0/50/400` gave
+  +44.55 W and +44.33 W battery means in two preserved Labor windows, PV = 0,
+  raw PCC near the 10 W floor, LOAD/EPS ~197–200 W and system load `0x04AF` =
+  0 W. Historical Labor zero-PV charging was ~30–50 W. No independent
+  calibrated AC/DC energy balance exists yet; `E_battery + E_inverter` does
+  not close independently.
+- **ARI setpoint non-repeatability:** identical Passive `0/50/400` produced
+  +10.82 W in one preserved ARI window and +50.00 W after a `Blo=320` trigger
+  in another, while pre-trigger schedule writes including `Blo=50/15/30/100`
+  kept battery near 0–20 W. Schedule alone does not determine the result.
+- **94.77 W PCC difference reconstructed:** the rounded difference
+  (`−106.81 − −12.04 W`) becomes **94.831 W** in the defined raw windows.
+  Battery differs only 5.69 W, inverter AC total 0.38 W, and LOAD/EPS differs
+  in the opposite direction (−25.1 W). In ARI L12, `pcc_raw ≈ inverter_raw −
+  0x04AF` within 10 W quantisation in 94.9% of cycles, with `0x04AF` =
+  **71.88 W** (correcting an earlier 0–2 W table entry). On Labor, the
+  unclamped equivalent is −22.55 W while `0x04AF` reads 0. The gap is therefore
+  concentrated in the PCC/system-load reporting partition and a ~1° phase/
+  current boundary in a large reactive-current regime, not battery or inverter
+  AC total.
+- **Timing:** preserved Modbus cadence is ~0.77 s median. Command-to-reported
+  battery changes take ~2.8–4.9 s including polling/plant response. DS
+  regulation is called from one free-running background loop per variant with
+  no located software delay; 500/600 counters are passes, not proven seconds.
+
+## Verified static firmware conclusions
+
+- **Passive schedule path:** `0x1110=3` + `0x1187/6` (Gdes/Blo/Bup) is sent
+  ARM→DS as a `B2/00` frame; it directly drives the DS battery-side controller,
+  not the DM `P2` headroom path alone.
+- **V120/V112 DS law divergence:** different state maps, filter structures,
+  hysteresis branches, target/dwell logic, helper bounds and allocator paths.
+  V112 computes `3B7@26 = 3BD@16 − H` (negative ×1.065, `F15A` clamp,
+  post-force −1.0), sends a `0x5303` word-`0x14` sentinel (`0xFFFF` for
+  −10 < residual < 0) to DM `p1C@26` = −10 W, and that field only lowers a DM
+  min/max bound; V120 emits word `0x14 = 0` and uses a different local
+  `p1C@26` product.
+- **Active-power feedback:** DS mode-0 `3B7@00/02/06/08` comes from DM `p17`
+  fields through `i16(0.1*value)` → `×10 W` truncation (up to 9.9 W loss).
+  V112 hardcodes packet word `0x0E = 0`, so `3B7@08 = 0`. `3B7@06` and
+  `3B7@08` physical identities remain unproven. `3BD@16/@18` are hidden
+  per-channel `0xEF46`/state/filter sums. `3C4/3C5/3C6/3DF/3DE/3E8/3E9`
+  remain unobserved runtime inputs.
+- **Reported PCC/CHINT chain:** DM is the CHINT DTSU666 Modbus master; decoded
+  phase powers mix with clamped `0x1069` bias (`pf@06/0C`, ±300.224 W) in
+  `p17`, average over 500 samples, pack into `0x4D03` mode-2 words and DS
+  `p45A@34/36/38`, then reach ARM Modbus PCC registers in 10 W steps.
+  `p45A` is a reporting/limit path, **not** an input to DS `87BA5`/`88507`.
+- **No documented selector** was found that switches V112 DS regulation to
+  V120 law. `0x1060` is an unpopulated V112 response word, not proof of a
+  disabled meter; `0x1038`/reactive/feed-in settings have no verified active
+  DS-law consumer in these routines.
+- **External-control feasibility:** only the documented Passive schedule has
+  direct verified authority over the charge envelope (and requires explicit
+  write authorization). Read-only external AC-side control is indirect/
+  unproven; bias/purchase controls affect reporting and DM limits, not the DS
+  battery law directly.
+
+## Open questions / next decisive evidence
+
+1. `0x04AF` internal firmware source: confirm whether it is derived/clamped
+   from inverter/PCC powers or an independent boundary measurement.
+2. Runtime internal `3B7/3BD/3C4/3C5/3C6/3DF/3DE/3E8/3E9` states and channel
+   labels are not in Modbus telemetry; runtime capture or manufacturer
+   definition is required for causal uniqueness.
+3. Exact physical boundary/sign/phase of CHINT-decoded power vs internal `P2`
+   and capacitor current; need synchronized native CHINT + independent
+   calibrated AC/PCC + DC battery metering under matched zero-PV conditions.
+4. DS pass rate in seconds and internal mailbox cadence; need instrumentation
+   or an authorized controlled step with fast synchronized logging.
+5. Independent calibrated energy balance remains the decisive physical
+   constraint; no setting, firmware or capacitor change is justified by
+   current evidence alone.

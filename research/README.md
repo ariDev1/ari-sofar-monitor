@@ -1,0 +1,65 @@
+# Version-controlled research directory
+
+This directory is the reusable, GitHub-shareable research layer of
+`ari-sofar-monitor`. It contains methodology, offline mathematical models,
+firmware-analysis helpers, measurement-analysis scripts, consolidated
+conclusions and workstation-sync instructions. Private evidence, production
+configuration, credentials, raw captures, manufacturer firmware binaries and
+disassembly dumps stay outside Git (see `.gitignore`, especially
+`.private-evidence/`).
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| [`METHODOLOGY.md`](METHODOLOGY.md) | Evidence classes, read-only rules, validation and publication workflow |
+| [`CONCLUSIONS.md`](CONCLUSIONS.md) | Current consolidated experimental/static conclusions and open questions |
+| [`WORKSTATION_SYNC.md`](WORKSTATION_SYNC.md) | Short ARI ↔ Labor synchronization procedure |
+| [`models/`](models/README.md) | Offline DS/Passive regulation and CHINT/packet model; deterministic expected output |
+| [`firmware/`](firmware/README.md) | Portable ARM/C28x analysis helpers; firmware inputs remain private |
+| [`measurement/`](measurement/README.md) | Preserved-evidence measurement, PCC, balance and timing analyzers |
+| [`handovers/`](handovers/2026-12-22-ari-labor.md) | Sanitized research handover/status record |
+| [`verify_research.sh`](verify_research.sh) | Focused offline validation for research-only changes |
+
+Detailed topic conclusions, source maps and unresolved questions remain in
+[`docs/research/`](../docs/README.md) (topic map in `docs/README.md`), especially:
+
+- [ARI/Labor internal power regulation, DC-bus and Passive chain](../docs/research/ari-labor-internal-power-regulation-dc-bus.md)
+- [Energy-balance residual and regulation investigation](../docs/research/energy-balance-residual-and-regulation-investigation.md)
+- [Labor sustained charging energy balance](../docs/research/labor-sustained-charging-energy-balance.md)
+- [Advanced EMS phase regulation investigation](../docs/research/advanced-ems-phase-regulation-investigation.md)
+- [ARI/Labor firmware semantics independent review](../docs/research/ari-labor-firmware-semantics-independent-review.md)
+
+## Reproduce offline checks
+
+Run from the repository root with Python 3.12:
+
+```bash
+bash research/verify_research.sh
+```
+
+Or run individual tools:
+
+```bash
+python3 research/models/simulate_ds_passive.py --extended
+python3 research/models/simulate_ds_passive.py --active-feedback
+python3 research/measurement/analyze_pcc_balance.py --help
+python3 research/firmware/disasm_range.py --help
+```
+
+The model scripts are pure standard library and require no device, gateway,
+database or network. Measurement analyzers read preserved private evidence
+only; their default output directory is
+`<evidence-root>/research-analysis-output`, which is ignored by Git when
+inside `.private-evidence/`.
+
+## Publication rule
+
+Completed research findings and reusable research tools belong in Git on the
+active research branch as part of normal task completion. Committing and
+pushing research documentation/tools is **research publication**, not
+production deployment: it does not authorize service restarts, firmware or
+inverter changes, gateway reconfiguration or deployment. Research-only
+changes use focused validation (see `verify_research.sh`, documentation checks
+and `git diff --check`), not necessarily the full application regression
+suite.

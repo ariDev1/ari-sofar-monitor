@@ -1,0 +1,63 @@
+== ACTIVE-POWER FEEDBACK SIGNAL-FLOW / QUANTISATION MODEL ==
+All p17/p25A/p35F/count/flags inputs below are synthetic. Only field
+provenance, builder/parser arithmetic and equation structure are modelled.
+
+-- K. Synthetic p17 -> 0x4D03 mode0 packet -> DS 3B7 feedback fields --
+  v120: p17 inputs={'p17_22': 73.2, 'corr_25A_18': 4.0, 'p17_2c': -79.4, 'p17_2e': 16.6, 'p17_30': -19.8}
+    packet words (i16): {'word_0e': -1, 'word_11': 7, 'word_12': -7, 'word_13': 1}
+    DS 3B7@00/02/06/08 (W): 70.0/-70.0/10.0/-10.0
+    (note V112 0x0E is hardcoded 0, so 3B7@08=0)
+  v112: p17 inputs={'p17_20': 73.2, 'corr_35F_34': 4.0, 'p17_2a': -79.4, 'p17_2c': 16.6}
+    packet words (i16): {'word_0e': 0, 'word_11': 7, 'word_12': -7, 'word_13': 1}
+    DS 3B7@00/02/06/08 (W): 70.0/-70.0/10.0/0.0
+    (note V112 0x0E is hardcoded 0, so 3B7@08=0)
+
+-- L. 10 W packet truncation boundaries (raw value -> DS 3B7) --
+  raw=  +79.9 W -> word=  +7 -> 3B7=    +70.0 W (loss=-9.9 W)
+  raw=  +80.0 W -> word=  +8 -> 3B7=    +80.0 W (loss=+0.0 W)
+  raw=  +89.9 W -> word=  +8 -> 3B7=    +80.0 W (loss=-9.9 W)
+  raw=  +90.0 W -> word=  +9 -> 3B7=    +90.0 W (loss=+0.0 W)
+  raw=  -79.9 W -> word=  -7 -> 3B7=    -70.0 W (loss=+9.9 W)
+  raw=  -80.0 W -> word=  -8 -> 3B7=    -80.0 W (loss=+0.0 W)
+  raw=  -89.9 W -> word=  -8 -> 3B7=    -80.0 W (loss=+9.9 W)
+  raw=  -90.0 W -> word=  -9 -> 3B7=    -90.0 W (loss=+0.0 W)
+  raw=   +0.9 W -> word=  +0 -> 3B7=     +0.0 W (loss=-0.9 W)
+  raw=   +1.0 W -> word=  +0 -> 3B7=     +0.0 W (loss=-1.0 W)
+
+-- M. Same schedule 0/10/400 with synthetic feedback before/after 10 W quantisation --
+  (Blo=10 keeps V120 output inside the bound so truncation is visible;
+   at Blo=50 the lower bound hides the difference for these cases.)
+  zero-feedback proxy       v120: raw 3B7=(x=   0.0,y=   0.0,z=  0.0,w=  0.0) Final= -10.00
+      quantised 3B7=(x=   0.0,y=   0.0,z=  0.0,w=  0.0) Final= -10.00 residual=   0.00
+  zero-feedback proxy       v112: raw 3B7=(x=   0.0,y=   0.0,z=  0.0,w=  0.0) Final= -10.00
+      quantised 3B7=(x=   0.0,y=   0.0,z=  0.0,w=  0.0) Final= -10.00 residual= -10.65
+  synthetic modest          v120: raw 3B7=(x=  77.2,y= -79.4,z= 16.6,w=-19.8) Final= -10.00
+      quantised 3B7=(x=  70.0,y= -70.0,z= 10.0,w=-10.0) Final= -10.00 residual=   0.00
+  synthetic modest          v112: raw 3B7=(x=  77.2,y= -79.4,z= 16.6,w=  0.0) Final= -10.00
+      quantised 3B7=(x=  70.0,y= -70.0,z= 10.0,w=  0.0) Final= -10.00 residual= -10.65
+  synthetic near-boundary   v120: raw 3B7=(x=  99.9,y=  59.9,z= 19.9,w= 19.9) Final= -19.90
+      quantised 3B7=(x=  90.0,y=  50.0,z= 10.0,w= 10.0) Final= -10.00 residual=   0.00
+  synthetic near-boundary   v112: raw 3B7=(x=  99.9,y=  59.9,z= 19.9,w=  0.0) Final= -10.00
+      quantised 3B7=(x=  90.0,y=  50.0,z= 10.0,w=  0.0) Final= -10.00 residual= -10.65
+
+-- N. Hidden channel-state / 3BD@16 effect at 0/50/400 with zero 3B7 --
+  state=1/sub=0 ef46= +25 -> b=3BD@16= 25.0, c=3BD@18=  0.0 | V120 final= -50.00 | V112 final= -50.00 3B7@26=  -26.62
+  state=1/sub=0 ef46= +50 -> b=3BD@16= 50.0, c=3BD@18=  0.0 | V120 final= -50.00 | V112 final= -50.00 3B7@26=   -0.00
+  state=3/sub=0 ef46= +50 -> b=3BD@16=  0.0, c=3BD@18= 50.0 | V120 final= -50.00 | V112 final= -50.00 3B7@26=  -53.25
+  state=5/sub=1 ef46= +25 -> b=3BD@16= 25.0, c=3BD@18=  0.0 | V120 final= -50.00 | V112 final= -50.00 3B7@26=  -26.62
+  state=5/sub=2 ef46= +50 -> b=3BD@16=  0.0, c=3BD@18= 50.0 | V120 final= -50.00 | V112 final= -50.00 3B7@26=  -53.25
+  state=1/sub=0 ef46= -50 -> b=3BD@16=  0.0, c=3BD@18=  0.0 | V120 final= -50.00 | V112 final= -50.00 3B7@26=  -53.25
+
+-- O. Separation of CHINT+p45A reported PCC path from DS regulation inputs --
+  synthetic CHINT Pa=100 W, K=0 -> p17@26=100.0 W -> p3b7@2a=100.0 -> p45A@34=100.0 W
+  DS feedback b= 0.0 W while p45A unchanged: V120 final= -50.00; V112 final= -50.00 3B7@26=  -53.25
+  DS feedback b=50.0 W while p45A unchanged: V120 final= -50.00; V112 final= -50.00 3B7@26=   -0.00
+
+-- P. Active-feedback model assumptions/limits --
+  * 3B7 builder words and parser scale are static; p17 field formulas are
+    reconstructed from verified disassembly and remain subject to hidden
+    runtime CAN/CLA/CHINT/flags inputs not captured by Modbus telemetry.
+  * 10 W truncation assumes C28x f32toi16 truncation; no fitted constants.
+  * Both callers pass 10*i16(packet[0x23]) as p into the parser
+    (V120 0x88BD3..88BD9, V112 0x88BCA..88BD0); stored as 3C4@2A
+    (V120) / 3C4@22 (V112); physical meaning of the getter remains open.

@@ -1,0 +1,154 @@
+== EXTENDED HYPOTHESIS / SENSITIVITY MODEL ==
+All feedback values below are synthetic; no inferred physical calibration.
+
+-- A. Schedule/Blo sweep, zero feedback (V120 final vs V112 final/residual) --
+Blo=  0 | V120 final_arg=   -0.00 helper=   0.00 factor=1.000 | V112 final_arg=   -0.00 helper=   0.00 3B7@26=   -0.00 factor=1.000
+Blo= 10 | V120 final_arg=  -10.00 helper=  10.00 factor=1.000 | V112 final_arg=  -10.00 helper=  10.00 3B7@26=  -10.65 factor=1.000
+Blo= 15 | V120 final_arg=  -15.00 helper=  15.00 factor=1.000 | V112 final_arg=  -15.00 helper=  15.00 3B7@26=  -15.97 factor=1.000
+Blo= 30 | V120 final_arg=  -30.00 helper=  30.00 factor=1.000 | V112 final_arg=  -30.00 helper=  30.00 3B7@26=  -31.95 factor=1.000
+Blo= 50 | V120 final_arg=  -50.00 helper=  50.00 factor=1.000 | V112 final_arg=  -50.00 helper=  50.00 3B7@26=  -53.25 factor=1.000
+Blo= 66 | V120 final_arg=  -66.00 helper=  66.00 factor=1.000 | V112 final_arg=  -66.00 helper=  66.00 3B7@26=  -70.29 factor=1.000
+Blo=100 | V120 final_arg= -100.00 helper= 100.00 factor=1.000 | V112 final_arg= -100.00 helper= 100.00 3B7@26= -106.50 factor=1.000
+Blo=240 | V120 final_arg= -240.00 helper= 240.00 factor=1.000 | V112 final_arg= -240.00 helper= 240.00 3B7@26= -255.60 factor=1.000
+Blo=320 | V120 final_arg= -320.00 helper= 320.00 factor=1.000 | V112 final_arg= -320.00 helper= 320.00 3B7@26= -340.80 factor=1.000
+Blo=400 | V120 final_arg= -400.00 helper= 400.00 factor=1.000 | V112 final_arg= -400.00 helper= 400.00 3B7@26= -426.00 factor=1.000
+
+-- B. Same schedule with synthetic nonzero feedback (x=-10,y=5,c=0) --
+Blo=  0 | V120 final=  -20.00 H=  20.00 | V112 final=  -30.00 H=  30.00 3B7@26=  -31.95
+Blo= 15 | V120 final=  -20.00 H=  20.00 | V112 final=  -30.00 H=  30.00 3B7@26=  -31.95
+Blo= 50 | V120 final=  -50.00 H=  50.00 | V112 final=  -50.00 H=  50.00 3B7@26=  -53.25
+Blo=100 | V120 final= -100.00 H= 100.00 | V112 final= -100.00 H= 100.00 3B7@26= -106.50
+Blo=320 | V120 final= -320.00 H= 320.00 | V112 final= -320.00 H= 320.00 3B7@26= -340.80
+
+-- C. Feedback b (3BD@16) sweep, 0/50/400, x=-10,y=5,c=0 --
+b= -50 | V120 final=  -50.00 | V112 final=  -50.00 3B7@26= -106.50
+b=   0 | V120 final=  -50.00 | V112 final=  -50.00 3B7@26=  -53.25
+b=  10 | V120 final=  -50.00 | V112 final=  -50.00 3B7@26=  -42.60
+b=  25 | V120 final=  -50.00 | V112 final=  -55.00 3B7@26=  -31.95
+b=  50 | V120 final=  -70.00 | V112 final=  -80.00 3B7@26=  -31.95
+b= 100 | V120 final= -120.00 | V112 final= -130.00 3B7@26=  -31.95
+
+-- D. Feedback c (3BD@18) sweep, 0/50/400, x=-10,y=5,b=50 --
+c= -50 | V120 final=  -70.00 f30=  55.00 | V112 final=  -80.00 f2c=  55.00 3B7@26=  -31.95
+c=   0 | V120 final=  -70.00 f30=   5.00 | V112 final=  -80.00 f2c=   5.00 3B7@26=  -31.95
+c=  50 | V120 final=  -70.00 f30= -45.00 | V112 final=  -80.00 f2c= -45.00 3B7@26=  -31.95
+c= 100 | V120 final=  -70.00 f30= -95.00 | V112 final=  -80.00 f2c= -95.00 3B7@26=  -31.95
+
+-- E. Flag-branch sweep, 0/50/400, x=-10,y=5,b=50,c=0 --
+base                   | V120 final=  -70.00 | V112 final=  -80.00 3B7@26=  -31.95
+bit3c5_6 (50-pass)     | V120 final=  -70.00 | V112 final=  -80.00 3B7@26=  -31.95
+bit3c5_7 helper-alt    | V120 final=  -70.00 | V112 final=  -80.00 3B7@26=  -31.95
+bit3c5_9 scale-alt     | V120 final=-88000.00 | V112 final=-88000.00 3B7@26=-93666.75
+3df/3e8 status=1       | V120 final=  -70.00 | V112 final=  -80.00 3B7@26=  -31.95
+F15A nonzero           | V120 final=  -70.00 | V112 final=  -80.00 3B7@26= -200.00
+count=2                | V120 final=  -50.00 | V112 final=  -80.00 3B7@26=  -31.95
+
+-- F. DS per-channel helper sums (3BD@16/3BD@18) --
+state=0 sub=0 ef46=  50 -> 3BD@16=    0.0 3BD@18=    0.0
+state=1 sub=0 ef46=  50 -> 3BD@16=   50.0 3BD@18=    0.0
+state=2 sub=0 ef46=  50 -> 3BD@16=   50.0 3BD@18=    0.0
+state=3 sub=0 ef46=  50 -> 3BD@16=    0.0 3BD@18=   50.0
+state=4 sub=0 ef46=  50 -> 3BD@16=    0.0 3BD@18=   50.0
+state=5 sub=1 ef46=  50 -> 3BD@16=   50.0 3BD@18=    0.0
+state=5 sub=2 ef46=  50 -> 3BD@16=    0.0 3BD@18=   50.0
+state=1 sub=0 ef46= -50 -> 3BD@16=    0.0 3BD@18=    0.0
+state=3 sub=0 ef46= -50 -> 3BD@16=    0.0 3BD@18=  -50.0
+V112 with b=3BD@16=  0, H=  50.0: 3B7@26=  -53.25
+V112 with b=3BD@16= 25, H=  50.0: 3B7@26=  -26.62
+V112 with b=3BD@16= 50, H=  50.0: 3B7@26=   -0.00
+V112 with b=3BD@16=100, H= 100.0: 3B7@26=   -0.00
+
+-- G. CHINT decode -> p16/p17 -> accumulator -> 0x4D03 mode2 p45A --
+  variant=v120
+    CHINT only (Pa raw 1 -> 100 W, A=0)    p17@26= 100.00 -> p3b7@2a= 100.00 -> p45A@34=  100.0
+    internal A=60 only, CHINT zero         p17@26=  20.00 -> p3b7@2a=  20.00 -> p45A@34=   20.0
+    CHINT Pa=100 W + internal A=60         p17@26= 120.00 -> p3b7@2a= 120.00 -> p45A@34=  120.0
+    CHINT Pa=100 W + internal A=300        p17@26= 200.00 -> p3b7@2a= 200.00 -> p45A@34=  200.0
+  variant=v112
+    CHINT only (Pa raw 1 -> 100 W, A=0)    p17@24= 100.00 -> p3b7@1e= 100.00 -> p45A@34=  100.0
+    internal A=60 only, CHINT zero         p17@24=  20.00 -> p3b7@1e=  20.00 -> p45A@34=   20.0
+    CHINT Pa=100 W + internal A=60         p17@24= 120.00 -> p3b7@1e= 120.00 -> p45A@34=  120.0
+    CHINT Pa=100 W + internal A=300        p17@24= 200.00 -> p3b7@1e= 200.00 -> p45A@34=  200.0
+Decoded sample (IrAt=100,UrAt=100,raw Ia=10,Pa=1): {'slot': 0, 'ia': 1.0, 'ib': 0.0, 'ic': 0.0, 'pt': 0.0, 'pa': 100.0, 'pb': 0.0, 'pc': 0.0, 'qt': 0.0, 'qa': 0.0, 'qb': 0.0, 'qc': 0.0}
+10 W quantisation examples phase Pa -> p45A@34 (truncating i16 model):
+    95.0 -> V120 p45A@34=  90.0 | V112 p45A@34=  90.0
+    99.9 -> V120 p45A@34=  90.0 | V112 p45A@34=  90.0
+   100.0 -> V120 p45A@34= 100.0 | V112 p45A@34= 100.0
+   104.9 -> V120 p45A@34= 100.0 | V112 p45A@34= 100.0
+   105.0 -> V120 p45A@34= 100.0 | V112 p45A@34= 100.0
+   109.9 -> V120 p45A@34= 100.0 | V112 p45A@34= 100.0
+250 samples at 100 W CHINT-derived + 250 at 0: V120 p3b7@2a=50.0 p45A@34=50.0 | V112 p3b7@1e=50.0 p45A@34=50.0
+
+-- H. V112 residual/limit channel 3B7@26 -> 0x5303 -> DM p1C@26 --
+  3B7@26= -250.0 W -> 0x5303 word0x14=  -25 -> p1C@26=-250.0 W
+  3B7@26= -200.0 W -> 0x5303 word0x14=  -20 -> p1C@26=-200.0 W
+  3B7@26=  -50.0 W -> 0x5303 word0x14=   -5 -> p1C@26= -50.0 W
+  3B7@26=  -10.0 W -> 0x5303 word0x14=   -1 -> p1C@26= -10.0 W
+  3B7@26=   -9.9 W -> 0x5303 word0x14=   -1 -> p1C@26= -10.0 W
+  3B7@26=   -1.0 W -> 0x5303 word0x14=   -1 -> p1C@26= -10.0 W
+  3B7@26=   -0.1 W -> 0x5303 word0x14=   -1 -> p1C@26= -10.0 W
+  3B7@26=    0.0 W -> 0x5303 word0x14=    0 -> p1C@26=   0.0 W
+  3B7@26=    0.1 W -> 0x5303 word0x14=    0 -> p1C@26=   0.0 W
+  3B7@26=    9.9 W -> 0x5303 word0x14=    0 -> p1C@26=   0.0 W
+  3B7@26=   50.0 W -> 0x5303 word0x14=    5 -> p1C@26=  50.0 W
+  If p3DE@36 bit3 is set: word=0 -> p1C@26=0.0 W for every residual
+  L=0.5: pre-post residual= -31.95 W -> post-code=  -1.00 W
+  L=0.9: pre-post residual= -31.95 W -> post-code= -31.95 W
+  L=1.0: pre-post residual= -31.95 W -> post-code= -31.95 W
+
+-- I. Task 6 preserved A/B/C validation targets (synthetic feedback only) --
+  Reported targets (battery/PCC-raw/inverter AC W); schedule G/Blo/Bup=0/50/400:
+  A: ARI S1 2026-12-19 08:52 | battery=+10.82 PCC_raw=-55.16 inverter=+7.45 (native v120)
+  B: ARI L12 2026-12-19 10:14 after Blo=320 trigger | battery=+50.00 PCC_raw=-106.81 inverter=-34.90 (native v120)
+  C: Labor 2026-12-21 20:22-20:26 | battery=+44.33 PCC_raw=-12.04 inverter=-34.59 (native v112)
+  -- Target A evaluation under zero synthetic feedback --
+     v120: final_arg= -50.00 helper=  50.00 3B7@26=    0.00 factor=1.000
+     v112: final_arg= -50.00 helper=  50.00 3B7@26=  -53.25 factor=1.000
+     synthetic b sensitivity (x=-10,y=5,c=0; NOT a physical fit):
+       b=  0: V120 final= -50.00 | V112 final= -50.00 residual=  -53.25
+       b= 10: V120 final= -50.00 | V112 final= -50.00 residual=  -42.60
+       b= 25: V120 final= -50.00 | V112 final= -55.00 residual=  -31.95
+       b= 50: V120 final= -70.00 | V112 final= -80.00 residual=  -31.95
+       b=100: V120 final=-120.00 | V112 final=-130.00 residual=  -31.95
+     pf bias/quantisation sensitivity (phase Pa synthetic = |PCC raw|/3):
+       K=-300.0 W -> phase p17= -81.61 W -> p45A@34 V120= -80.0 V112= -80.0
+       K=-100.0 W -> phase p17= -14.95 W -> p45A@34 V120= -10.0 V112= -10.0
+       K=  +0.0 W -> phase p17=  18.39 W -> p45A@34 V120=  10.0 V112=  10.0
+       K=+100.0 W -> phase p17=  51.72 W -> p45A@34 V120=  50.0 V112=  50.0
+       K=+300.0 W -> phase p17= 118.39 W -> p45A@34 V120= 110.0 V112= 110.0
+  -- Target B evaluation under zero synthetic feedback --
+     v120: final_arg= -50.00 helper=  50.00 3B7@26=    0.00 factor=1.000
+     v112: final_arg= -50.00 helper=  50.00 3B7@26=  -53.25 factor=1.000
+     synthetic b sensitivity (x=-10,y=5,c=0; NOT a physical fit):
+       b=  0: V120 final= -50.00 | V112 final= -50.00 residual=  -53.25
+       b= 10: V120 final= -50.00 | V112 final= -50.00 residual=  -42.60
+       b= 25: V120 final= -50.00 | V112 final= -55.00 residual=  -31.95
+       b= 50: V120 final= -70.00 | V112 final= -80.00 residual=  -31.95
+       b=100: V120 final=-120.00 | V112 final=-130.00 residual=  -31.95
+     pf bias/quantisation sensitivity (phase Pa synthetic = |PCC raw|/3):
+       K=-300.0 W -> phase p17= -64.40 W -> p45A@34 V120= -60.0 V112= -60.0
+       K=-100.0 W -> phase p17=   2.27 W -> p45A@34 V120=   0.0 V112=   0.0
+       K=  +0.0 W -> phase p17=  35.60 W -> p45A@34 V120=  30.0 V112=  30.0
+       K=+100.0 W -> phase p17=  68.94 W -> p45A@34 V120=  60.0 V112=  60.0
+       K=+300.0 W -> phase p17= 135.60 W -> p45A@34 V120= 130.0 V112= 130.0
+  -- Target C evaluation under zero synthetic feedback --
+     v120: final_arg= -50.00 helper=  50.00 3B7@26=    0.00 factor=1.000
+     v112: final_arg= -50.00 helper=  50.00 3B7@26=  -53.25 factor=1.000
+     synthetic b sensitivity (x=-10,y=5,c=0; NOT a physical fit):
+       b=  0: V120 final= -50.00 | V112 final= -50.00 residual=  -53.25
+       b= 10: V120 final= -50.00 | V112 final= -50.00 residual=  -42.60
+       b= 25: V120 final= -50.00 | V112 final= -55.00 residual=  -31.95
+       b= 50: V120 final= -70.00 | V112 final= -80.00 residual=  -31.95
+       b=100: V120 final=-120.00 | V112 final=-130.00 residual=  -31.95
+     pf bias/quantisation sensitivity (phase Pa synthetic = |PCC raw|/3):
+       K=-300.0 W -> phase p17= -95.99 W -> p45A@34 V120= -90.0 V112= -90.0
+       K=-100.0 W -> phase p17= -29.32 W -> p45A@34 V120= -20.0 V112= -20.0
+       K=  +0.0 W -> phase p17=   4.01 W -> p45A@34 V120=   0.0 V112=   0.0
+       K=+100.0 W -> phase p17=  37.35 W -> p45A@34 V120=  30.0 V112=  30.0
+       K=+300.0 W -> phase p17= 104.01 W -> p45A@34 V120= 100.0 V112= 100.0
+
+-- J. Validation limits/assumptions --
+  * DS pass rate/timing, runtime flags, channel states and 3B7/3BD feedback are not measured.
+  * A/B/C targets are reported register values, not independent metered boundary data.
+  * p45A is a reported feedback path (DM->DS mode2 -> DS reporting), not DS 88507/87BA5 input.
+  * No fitted constants: b sweep and bias values are defined scenario inputs (0..100 W / manual +/-300 W).

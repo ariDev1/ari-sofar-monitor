@@ -1,0 +1,95 @@
+# Research methodology
+
+## Scope and safety invariants
+
+1. **Measurement first.** Preserve raw register words, decoded values, signs,
+   units, timestamps, timing, repeats, unusual values and missingness without
+   adjustment or fabrication. Keep raw, decoded and calculated/estimated layers
+   distinct with catalogue/decoder provenance.
+2. **Read-only investigation unless separately authorized.** Static firmware
+   analysis, offline simulation and preserved-evidence analysis perform no
+   device I/O, no register writes, no gateway changes, no firmware migration,
+   no service restart and no electrical modification.
+3. **No production-data mutation.** Never point analysis scripts at a live
+   production database for writes, never modify production configuration or
+   credentials, and never interrupt or compete with production monitoring.
+4. **Communication validity, freshness and qualification are distinct.**
+   Failures never fabricate values; one device/session failure is not evidence
+   about another.
+5. **No uncontrolled physical assumptions.** Delta-capacitor topology,
+   LOAD/EPS, system load `0x04AF`, reported PCC and internal powers are
+   distinct boundaries. A reported register equality or correlation is not an
+   independent calibrated measurement or proof of causality.
+
+## Evidence classification
+
+Every finding in `docs/research/` and `research/CONCLUSIONS.md` should be
+labeled using these layers:
+
+- **Verified static:** exact code/instruction/file-offset evidence from
+  reviewed firmware; includes branch conditions, constants, message fields and
+  routing. A static path proves capability, not that it was active in a
+  historical window.
+- **Verified measured / measured arithmetic:** raw persisted rows and direct
+  arithmetic over them (counts, means, quantisation, integrations, identities),
+  with the exact preserved window and script identified. Displayed telemetry is
+  not automatically an independent physical sensor.
+- **Probable inference:** a physical interpretation supported by code and data
+  but not uniquely proven by a calibration, internal capture or independent
+  meter.
+- **Unresolved / unproven:** runtime internal state, hidden flags, channel
+  labels, pass timing in seconds, calibration/phase mapping and causal
+  uniqueness. State these plainly rather than promoting hypotheses.
+
+## Analysis workflow
+
+1. Preserve and verify the evidence bundle (timestamps, SHA-256 manifest,
+   private location outside Git); never edit or splice raw rows.
+2. Separate questions: what is observed, what is statically implemented, what
+   is inferred, and what experiment distinguishes remaining hypotheses.
+3. Trace the smallest complete causal chain: physical boundary → measurement
+   layer → mailbox/packet → controller state/equation → output/reporting.
+4. Build deterministic offline models from transcribed equations. Use
+   synthetic/sensitivity inputs only where labelled; do not fit arbitrary
+   constants to reported targets.
+5. Test falsification scenarios (zero feedback, schedule sweeps, quantisation
+   boundaries, hidden-state toggles, flags). Record negative results as well as
+   positive ones.
+6. Prefer one decisive physical validation plan over broad setting sweeps.
+   Use calibrated, synchronized independent AC/DC/PCC metering when the
+   question is physical energy balance.
+7. Update the authoritative topic document in `docs/research/` and reusable
+   code/tests in `research/`, with reproducible commands and outputs where
+   outputs are small, synthetic or sanitized.
+
+## Reproducibility and validation
+
+- Scripts must be deterministic, standard-library where practical, and accept
+  explicit evidence paths so they are not tied to one workstation path.
+- Keep generated outputs out of Git unless they are small deterministic model
+  outputs or sanitized summaries; never commit raw captures.
+- Run focused checks appropriate to the change: Python compile checks, model
+  reproduction (`research/verify_research.sh`), documentation links,
+  `git diff --check`, and targeted unit/integration/browser tests only when
+  application source changed.
+- Do not weaken tests, suppress failures or modify acceptance criteria to
+  reduce runtime.
+- Record selected tests, rationale and results in the completion report.
+
+## Privacy, exclusions and publication
+
+Keep the following outside Git (and verify `.gitignore` and staged content):
+
+- credentials, authorization files, tokens, keys, `.env*`;
+- production configurations (`config*.toml`, workstation/device/gateway setup);
+- private measurement databases and backups (`.sqlite*`, runtime state);
+- raw experimental evidence and private analysis outputs;
+- manufacturer firmware binaries, extracted images and disassembly dumps;
+- personal/device-identifying details (serials, private IPs, usernames,
+  absolute workstation paths where practical);
+- third-party binaries and dependencies (e.g. capstone, decoder executables).
+
+Research publication and production deployment are independent operations.
+Completed research findings and reusable tools are committed and pushed to the
+active research branch as part of normal task completion; they do not authorize
+deployment, restarts, firmware changes or inverter configuration changes.
