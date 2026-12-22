@@ -31,6 +31,7 @@ Detailed topic conclusions, source maps and unresolved questions remain in
 - [Labor Self-use phase control and matched ARI zero-PV comparison 2026-12-22](../docs/research/labor-selfuse-phase-control-and-ari-comparison-20261222.md)
 - [ARI supported-command control authority 2026-12-22](../docs/research/ari-supported-command-control-authority-20261222.md)
 - [State-specific authority correction and V112351 migration reassessment (§9.22)](../docs/research/ari-labor-internal-power-regulation-dc-bus.md)
+- [ARI physical execution of the supervised 100 W charging preset 2026-12-22](../docs/research/ari-charging-preset-physical-execution-20261222.md) (also §9.24 in the internal-regulation report)
 - [V112351 migration compatibility matrix](../docs/research/assets/ari-migration-20261222/firmware_migration_compatibility_matrix.csv) and [draft SOFAR inquiry](../docs/research/sofar-v112351-support-inquiry-20261222.md)
 - [Advanced EMS phase regulation investigation](../docs/research/advanced-ems-phase-regulation-investigation.md)
 - [ARI/Labor firmware semantics independent review](../docs/research/ari-labor-firmware-semantics-independent-review.md)
@@ -60,6 +61,8 @@ python3 research/measurement/analyze_control_authority.py --help
 python3 research/measurement/analyze_state_specific_authority.py --help
 python3 research/measurement/analyze_ari_live_operating_point.py --help
 python3 research/measurement/test_ari_live_operating_point.py
+python3 research/measurement/analyze_ari_charging_preset.py --help
+python3 research/measurement/test_ari_charging_preset.py
 python3 research/firmware/assess_v112351_migration.py --help
 python3 research/measurement/analyze_pcc_balance.py --help
 python3 research/firmware/disasm_range.py --help

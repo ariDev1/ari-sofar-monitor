@@ -27,6 +27,7 @@ PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_selfuse_invarian
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_authority.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_state_specific_authority.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_live_operating_point.py
+PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_charging_preset.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/firmware/test_migration_assessment.py
 
 echo "[4/8] Measurement analyzers (only if preserved private evidence exists)"
@@ -389,6 +390,51 @@ PY7
   fi
 else
   echo "  skipped ARI live operating-point smoke check: bundle not present"
+fi
+
+PRESET_BUNDLE="$EVIDENCE_ROOT/ari-preset-physical-execution-20261222T153458Z"
+SUPP_BUNDLE="$EVIDENCE_ROOT/ari-supplemental-window-20261222T150000Z-151600Z-20261222T153631Z"
+if [ -f "$PRESET_BUNDLE/telemetry/cycles.jsonl.gz" ] && \
+   [ -f "$PRESET_BUNDLE/audit/control-audit.sqlite" ] && \
+   [ -f "$SUPP_BUNDLE/telemetry/cycles.jsonl.gz" ] && \
+   [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ]; then
+  echo "[7c/8] Optional private-evidence: ARI charging-preset physical execution"
+  python3 research/measurement/analyze_ari_charging_preset.py \
+    --evidence-root "$EVIDENCE_ROOT" --output-dir "$TMP/ari-preset" >/dev/null
+  python3 - "$TMP/ari-preset/summary.json" <<'PY7C'
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j['contract'] == 'ari_charging_preset_physical_execution_analysis_v1'
+pe = j['preset_execution']
+assert pe['outcome'] == 'succeeded'
+assert pe['stages_planned'] == 4 and pe['stages_completed'] == 4
+assert pe['skipped_or_failed_stages'] == []
+assert pe['current_at_snapshot_state']['restoration_obligation_at_snapshot'] is False
+assert pe['current_at_snapshot_state']['mode'] == 0
+assert pe['current_at_snapshot_state']['gdes_w'] == 0
+for st in pe['stages']:
+    assert st['raw_words_match_expected'] is True
+    assert st['command_readback_match'] is True
+assert pe['stages'][3]['response_stable_cycles'] == 5
+new100 = j['new_preset_operating_points']['100']['metrics']
+orig100 = j['original_manual_operating_points']['100']['metrics']
+assert abs(new100['battery1_power']['mean'] - 100.0) < 1e-6
+assert abs(new100['inverter_active_power_total']['mean'] - (-83.8554)) < 0.01
+assert abs(new100['pcc_active_power_total']['mean'] - (-155.7831)) < 0.01
+assert abs(new100['residual_p_w']['mean'] - 16.1446) < 0.01
+assert abs(orig100['inverter_active_power_total']['mean'] - (-82.5659)) < 0.01
+assert abs(orig100['pcc_active_power_total']['mean'] - (-153.2337)) < 0.01
+assert abs(orig100['residual_p_w']['mean'] - 17.4296) < 0.01
+assert pe['stages'][2]['settled_tail_to_next_command_s'] < 1.0
+assert pe['stages'][3]['command_to_next_command_s'] > 120.0
+assert j['classification']['A_register_settings_reproduced']['result'] is True
+assert j['classification']['F_desired_independent_physical_energy_balance']['achieved'] is False
+assert j['diagnostics']['preset_window']['fault_words_all_zero'] is True
+assert j['diagnostics']['preset_window']['battery_current_limits_distinct'][0]['decoded']['battery_charge_current_limit'] == 1.33
+print('  ARI charging-preset physical execution checks passed')
+PY7C
+else
+  echo "  skipped ARI charging-preset smoke check: bundle not present"
 fi
 
 echo "[8/8] Research script path hygiene check"

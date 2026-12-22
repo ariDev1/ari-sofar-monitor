@@ -6580,3 +6580,137 @@ tail—still far from near-zero PCC. The session was still active with an
 outstanding restoration obligation at the cutoff and was intentionally left
 untouched; this supplemental snapshot is supplementary to the primary sealed
 window and does not alter §9.23's findings.
+
+### 9.24 ARI physical execution of the supervised 100 W charging preset (2026-12-22): historical SOFAR-reported point reproduced, independent grid import remains, path history not required
+
+Read-only investigation of the operator's manual execution of the deployed
+supervised preset (`activate_100w_charging`, commit `5c27368`) in session
+`aa28b882-726b-46e9-96d9-94e112ffef35` (2026-12-22 15:31:08.443–15:34:06.072
+UTC). Detailed report:
+[`ari-charging-preset-physical-execution-20261222.md`](ari-charging-preset-physical-execution-20261222.md);
+reusable analyzer `research/measurement/analyze_ari_charging_preset.py` and
+synthetic test `research/measurement/test_ari_charging_preset.py`. No
+physical write, service restart, configuration change, automatic experiment
+or preset modification was performed by the investigation.
+
+**Evidence preservation.** Three SHA-256-verified private bundles were made:
+the main preset bundle
+(`ari-preset-physical-execution-20261222T153458Z`: 2026-12-22 15:15:00–
+15:34:58 UTC, 16 min 21.6 s before activation through 52 s after restoration;
+1,234 cycles, 66,406 measurements, 11,038 raw blocks, 2,448 auxiliary
+snapshots, full control-audit/System Log snapshots, recovery/API state), a
+supplemental window bundle preserving `054ff3bb…` and `6bc55b5a…`
+(15:00–15:16 UTC), and read-only Activity/System Log exports for the preset
+window. Raw private evidence remains outside Git.
+
+**Actual execution.** The session started from restored mode 0 / schedule
+0/0/0 with the same remote-power/feed-in/timeout/unbalanced configuration,
+SOC 83–84 %, 8 °C, PV 0 W and identical original snapshot as §9.23. All four
+stages ran in order with exact raw words and immediate FC16/FC03 readback
+match: mode 3 (`0x1110=[3]` 15:31:22.072), then `0x1187` `[65535,65436,0,350,0,400]`
+(15:31:23.703), `[-100/150/400]` (15:31:30.069), `[-100/100/400]`
+(15:31:35.235); preset completed 15:31:42.016 (20.429 s). No stage was
+skipped or already at target. Command-to-all-metric settling was 5.80 s
+(350 W), 4.43 s (150 W) and 3.82 s (100 W), matching §9.23's 5.14/4.44/3.81 s.
+However, the preset response check uses battery/PV telemetry only and the
+intermediate 150 W stage held only 5.17 s command-to-command (0.732 s after
+all-metric settling; historical 434.3 s): it passed through the historical
+point but was not genuinely sustained (its short tail also had transitional
+`0x04AF`=116.7 W vs 72.8 W historical). The 100 W stage was sustained for
+122.1 s settled (126.4 s until the operator's manual mode-0 command at
+15:33:41.664). The existing Restore & finish sequence then restored the
+original schedule/mode (0x0→0x3→schedule 0/0/0→0x0, restore verified
+15:34:05.978; session ended `ended_after_physical_restoration`). State at the
+snapshot was mode 0, schedule 0/0/0, no restoration obligation.
+
+**Reconstruction and comparison (SOFAR-reported telemetry).** At 100 W the new
+preset matches §9.23 closely: battery +100.0 W (V×I +104.09 W, 0.26 A,
+400.3 V), inverter AC total −83.86 W (−7.17/−80.48/+3.73 W phases), PCC raw
+total −155.78 W (−48.49/−50.96/−56.33 W), PCC mean current 7.764 A, calculated
+S/PF 5249.7 VA/−0.0297, LOAD 171.7 W, `0x04AF` 72.05 W, DC bus 675.4 V,
+residual `P_bat+P_inv−P_PV` +16.14 W (vs original −82.57/−153.23 W, residual
++17.43 W; new−original differences ≤2.6 W totals, ≤6.6 W per phase, −1.2 %
+calculated S). At 350 W the settled tail (3 cycles, 1.83 s) gave +350 W,
+−323.3 W inverter (−100/−160/−53.3), −400 W PCC, residual +25.0 W vs original
++350/−327.5/−399.4 W, residual +22.7 W. At 150 W the 3-cycle tail (1.98 s)
+gave +150/−133.3/−210 W, residual +16.7 W vs original +150/−129.2/−201.8 W,
+residual +20.8 W. Dec19 high-Blo zero-PV triggers Blo=320/330 settled at
++320/+330 W battery, −306/−305 W inverter, −377/−380 W PCC, residual
++13.6/+24.7 W; Dec19 Blo=66/50 tracked +69.3/+50.0 W with residual
++13.0/+15.1 W; Dec19 PV-supported Blo=350/100 had PV ~186 W and positive
+inverter AC output/near-zero PCC only with that PV support. Labor Phase C
+capacitor Self-use reference: +77.67 W battery, −59.64 W inverter, PCC raw
++0.56 W, calculated S 5175.15 VA, LOAD 161.08 W, DC bus 692.21 V, residual
++18.03 W. Supplemental sessions before the preset confirmed: `054ff3bb`
+low-branch Blo=100/Gdes=0 ~+9.0 W, high-Blo=338 triggered +340 W, then
+Blo=100 after trigger +100 W / −80 W inverter / −153 W PCC; `6bc55b5a`
+after restoration at Blo=50 stayed low-branch ~+4.6 W (no persistent trigger
+state across restoration).
+
+**Independent operator-supplied Emonio evidence and energy balance.** The
+operator reports independent Emonio ~100 W active grid import while the
+battery charged ~100 W during this execution, versus an earlier favorable
+~37.69 W import during ~150 W battery charging. No raw Emonio timestamps/
+phase/CT/boundary record is available for this execution; these observations
+are explicit operator-supplied external evidence. The 100 W Emonio import is
+nonzero and consistent with AC-side grid supply of ~100 W battery charging;
+the earlier ~37.69 W at 150 W cannot alone supply 150 W battery charging with
+PV=0 (reported inverter AC draw ~129 W + residual), so it requires an
+unmeasured path, timing/boundary/phase-angle error or battery-measurement
+artifact and cannot establish near-zero-grid charging. Installation topology
+places Emonio upstream of the transformer-fed DC branch and CHINT on the
+inverter GRID branch; SOFAR PCC is a processed/mixed reporting chain with
+mask-unsupported Q, and historical Emonio/SOFAR phase discrepancies at
+~−6.2 kvar show a few degrees phase error can shift tens–hundreds of W per
+phase. The reported AC partition `PCC_raw ≈ inverter_raw − 0x04AF` is exact
+within ~0.1 W in both new and original 100 W states, and the positive
+~+16–22 W DC residual persists across new/original/Dec19/Labor states; no
+independent energy balance exists.
+
+**Path dependence / firmware interpretation.** The omitted historical
+pre-trigger commands (`0/166`, `+103/166`, `−63/166`, `−100/166`,
+`−100/200`) were **not required** in this run: direct mode3→`−100/350/400`
+still triggered the historical 350 W response from a clean restored
+configuration. The high-Blo=350 trigger itself was retained. Starting
+configuration was identical (minor SOC/voltage differences); Gdes stayed
+−100 W post-trigger in both new and historical runs, so zero-PV post-trigger
+Gdes sensitivity remains **unresolved**. The long 150 W dwell was **not
+required** for the final 100 W reported state, but the intermediate stage was
+not genuinely stabilized. Verified DS clamp/helper equations
+(`Z=Gdes+H`; `clamp(arg,B_lo,B_up)`) and the existing offline model
+(`simulate_ds_passive.py`, direct vs via-320 replay converging under tested
+constant synthetic feedback) are consistent with the observed Blo-bound
+1:1 tracking; hidden internal flags/channel states remain unobservable. No
+measured evidence supports omitted commands/Gdes history/intermediate dwell
+as the cause of the independent grid-import discrepancy.
+
+**Classification A–F.** A historical register settings: **yes, exactly**.
+B historical battery charging response: **yes at SOFAR-reported telemetry**
+(350/150/100 W plateaus; 150 W only brief, not sustained; no independent DC
+meter). C historical inverter AC operating point: **yes at reported totals/
+phases within quantisation** (≤1–4 W total differences; no independent AC
+terminal meter). D historical PCC operating point: **SOFAR-reported registers
+yes; independent physical/favorable point not reproduced/verified** (new
+−155.8 W reported vs operator Emonio ~100 W at 100 W; earlier favorable
+~37.69 W at 150 W not reproduced; zero-grid not achieved). E historical
+phase-specific distribution: **yes at reported phase/current/PF estimates**
+(≤6.6 W per 100 W inverter phase; Q mask-unsupported; no independent phase
+meter). F desired independent physical energy balance: **no / not
+demonstrated** (Emonio ~100 W grid import at ~100 W battery charging; positive
+DC residual persists; no synchronized independent AC/DC balance).
+
+**Evidence classification and smallest next step.** Verified measured/audit:
+three sealed bundles, 4/4 stage writes/readbacks/response events, complete
+timing/operating-point/diagnostics/System Log mappings and exact restoration.
+Verified calculated: V×I apparent/PF/nonactive, residuals, AC reporting
+partition and settling/differences. Unproven/unavailable: raw synchronized
+Emonio/CHINT/DC battery metering, physical phase-angle/CT boundary truth,
+hidden DS flags/channel states, post-trigger zero-PV Gdes/Bup/Q sensitivity
+and unique causal path dependence. The smallest scientifically justified
+next investigation is read-only synchronized independent metering during the
+existing authorized workflow: repeat the supervised preset and leave the
+already-persistent final 100 W state in place ≥5 min (and optionally hold
+manual 150 W ≥60 s), while recording Emonio P3 per-phase, receive-only native
+CHINT GRID-branch and independent calibrated DC battery clamp/shunt data with
+UTC offsets and raw SOFAR words. No setting, firmware, capacitor, preset or
+service change is justified before that measurement.

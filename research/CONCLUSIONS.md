@@ -68,6 +68,46 @@ addresses and evidence classifications remain in `docs/research/`.
   settings only, not the required trigger sequence/hidden state. Report:
   `docs/research/ari-labor-internal-power-regulation-dc-bus.md` §9.23; tool
   `research/measurement/analyze_ari_live_operating_point.py`.
+- **ARI physical execution of the supervised 100 W charging preset (2026-12-22,
+  §9.24):** three SHA-256-verified private bundles preserve the execution
+  (15:15–15:34:58 UTC, 16.4 min pre-activation baseline; 1,234 cycles) and
+  supplemental sessions. All 4 stages ran in order with exact FC16 raw words
+  and immediate FC03 readback match: mode 3, Gdes −100/Blo 350/Bup 400,
+  Blo 150, Blo 100; preset succeeded at 15:31:42 (20.43 s). Command-to-
+  all-metric settling matched §9.23 (5.80/4.43/3.82 s vs 5.14/4.44/3.81 s),
+  but intermediate 150 W held only 5.17 s (0.73 s after settling; historical
+  434.3 s) and response checks cover battery/PV only; final 100 W held 122 s
+  before operator mode-0 and verified restoration to mode 0/0/0. At 100 W
+  new vs historical SOFAR telemetry: battery +100 W (V×I 104.09 vs 104.53 W),
+  inverter −83.86 vs −82.57 W (phases within 6.6 W), PCC raw −155.78 vs
+  −153.23 W, calculated S/PF 5249.7 VA/−0.0297 vs 5311.4/−0.0289, residual
+  +16.14 vs +17.43 W; 350 W and 150 W totals match within ~8 W using only
+  3-cycle tails. Supplemental `054ff3bb` confirmed clean low branch
+  (Blo100/Gdes0 ~+9 W), high-Blo=338 trigger (~340 W), then Blo100/Gdes
+  −100 → +100/−89/−155 W; `6bc55b5a` at Blo=50 stayed low-branch +4.6 W
+  (no trigger persistence across restoration). Dec19 zero-PV Blo=320/330
+  triggered +320/+330 W with PCC −377/−380 W and residual +14/+25 W;
+  Dec19 PV-supported near-zero PCC of −1.9 W at Blo100 depended on PV
+  ~186 W. Labor Phase C reference +77.67 W battery/−59.64 W inverter/PCC
+  +0.56 W/residual +18.03 W. Operator-supplied Emonio reports ~100 W grid
+  import during ~100 W battery charging (vs earlier favorable ~37.69 W at
+  150 W); raw timing/phase/boundary data unavailable, and 37.69 W cannot
+  alone source 150 W charging at PV=0 without unmeasured path or
+  timing/boundary/artifact. Classification A–F: A yes exact; B yes at
+  reported telemetry (150 W brief, no DC meter); C yes reported totals/
+  phases within quantisation; D reported registers yes, independent
+  favorable/physical PCC point not reproduced/verified and zero-grid not
+  achieved; E yes reported phase/current/PF pattern (Q mask-unsupported);
+  F no/not demonstrated. Omitted pre-trigger Gdes/low-branch commands were
+  not required in this run (high-Blo trigger retained); long 150 W dwell
+  not required for final reported state; zero-PV post-trigger Gdes
+  sensitivity remains unresolved; hidden DS flags/channel states
+  unobservable. Smallest next step: read-only synchronized Emonio/native
+  CHINT/DC-shunt metering during an authorized preset run with final 100 W
+  state held ≥5 min (manual 150 W ≥60 s optionally). Report:
+  `docs/research/ari-charging-preset-physical-execution-20261222.md` and
+  §9.24; tools `research/measurement/analyze_ari_charging_preset.py`,
+  `research/measurement/test_ari_charging_preset.py`.
 - **ARI setpoint non-repeatability / Blo=50 discrepancy:** identical Passive
   `0/50/400` produced +10.82 W in one preserved ARI window (settled 0/10/20 W
   quantised state, 444.7 s) and +50.00 W after a `Blo=320` trigger in another;

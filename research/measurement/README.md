@@ -19,6 +19,7 @@ under `.private-evidence/` (ignored by Git).
 | `analyze_state_specific_authority.py` | §9.22 correction: separate state-specific sensitivity matrices (Self-use, Passive pre-trigger zero-PV, Passive post-trigger zero-PV, PV-supported Passive) with unmeasured cells explicitly unknown, independent Gdes-change history search, verified DS firmware counterfactuals/symbolic Bup/Q assessment, minimal experiment design and deterministic matrix SVG; classifies missing measurements (B) | Same preserved audit/Dec19/Dec21 bundles as `analyze_control_authority.py`, plus private firmware-analysis artifacts for counterfactuals |
 | `analyze_control_authority.py` | Read-only inventory/state replay over preserved SQLite audit, guarded command windows for Dec19 ARI and Dec21 ARI/Labor, zero-PV Self-use/Passive operating points, Gdes/Blo/Bup/Q sensitivity matrix with rank/conditioning/uncertainty, Q/PF reactive-current and active-confounding analysis, limits/feed-in/remote-off evidence, Labor Phase C reference, reachable-region model and deterministic SVG plots; classifies supported-command authority A/B/C | Control-audit snapshot, preserved Dec19 ARI decoded snapshots, Dec21 preserved measurement bundle, Dec22 Labor bundle (all under `--evidence-root`); raw evidence never committed |
 | `analyze_ari_live_operating_point.py` | §9.23 live ARI analyzer over one or more private live-operating-point bundles: replays verified control-audit commands, reconstructs chronological state intervals, detects strict/relaxed sustained zero-PV positive-charge negative-inverter near-zero-PCC candidates (and retains non-candidates/transient matches), computes command-transition deltas/settling times and pre/post-trigger Gdes sensitivity, compares against the Labor Phase C reference and writes sanitized `summary.json`/CSV | `ari-live-operating-point-*` bundles containing `telemetry/*.jsonl.gz`, `audit/control-audit.sqlite`, `recovery-snapshots/`, `api/control-ari.json`; synthetic test `test_ari_live_operating_point.py` |
+| `analyze_ari_charging_preset.py` | §9.24 read-only physical preset-execution reconstruction: stage timing/readback/response samples, initial/restored configuration, settled 350/150/100 W operating points, full phase/current/PF/residual/DC/BMS diagnostics, supplemental/Dec19/Labor comparisons, path-dependence evidence, classification A–F and sanitized `summary.json`/CSV outputs | Private preset bundle `ari-preset-physical-execution-20261222T153458Z` with audit snapshot; supplemental `ari-supplemental-window-20261222T150000Z-151600Z-*` bundle; `ari-live-operating-point-20261222T*` original manual bundles; Dec19 snapshots; synthetic test `test_ari_charging_preset.py` |
 
 Every script accepts explicit paths:
 
@@ -41,6 +42,10 @@ python3 research/measurement/analyze_control_authority.py --help
 python3 research/measurement/analyze_state_specific_authority.py --help
 python3 research/measurement/analyze_ari_live_operating_point.py --help
 python3 research/measurement/test_ari_live_operating_point.py
+python3 research/measurement/analyze_ari_charging_preset.py --help
+python3 research/measurement/test_ari_charging_preset.py
+python3 research/measurement/analyze_ari_charging_preset.py \
+  --evidence-root .private-evidence --output-dir /tmp/research-output/ari-preset
 python3 research/measurement/analyze_selfuse_phase_asymmetry.py \
   --evidence-dir .private-evidence/experiment-20261222T112700Z-labor-selfuse-rc-load \
   --output-dir /tmp/research-output --ari-snapshot .private-evidence/experiment-20261219T102453Z-production-snapshot
