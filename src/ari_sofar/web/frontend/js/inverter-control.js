@@ -515,6 +515,23 @@ function blockerReasonText(blockers) {
   return "";
 }
 
+function reviewRefusalReason(result) {
+  const review = result?.review || {};
+  const reasons = Array.isArray(review.non_executable_reasons)
+    ? review.non_executable_reasons
+      .map(item => String(item || "").trim()).filter(Boolean) : [];
+  if (reasons.length) return reasons.join(" ");
+  const statusReason = typeof review.status_reason === "string"
+    ? review.status_reason.trim() : "";
+  if (statusReason) return statusReason;
+  const applicable = Array.isArray(review.applicable_blockers)
+    ? review.applicable_blockers : [];
+  const first = applicable.find(item => item && (item.detail || item.code));
+  if (first) return String(first.detail || first.code).trim();
+  return String(result?.error_message || result?.error_category ||
+    review.status || "prerequisites not met");
+}
+
 function conciseRefusal(label, result) {
   const status = String(result?.status || result?.error_category || "");
   const blockerCodes = new Set((result?.blockers || [])
@@ -1788,6 +1805,10 @@ function mountSkeleton() {
     // Selection only; never transmits. Passive/Peak Shaving UI follows the
     // draft selection; verified mode remains distinct until readback.
     state.modeDraft = Number(modeSelect.value);
+    if (state.modeDraft !== 4) {
+      state.peakShavingDrafts = {peak_shaving_threshold_1_w: null,
+                                 peak_shaving_threshold_2_w: null};
+    }
     queueRender();
   });
   for (const spec of PEAK_SHAVING_FIELDS) {
@@ -5179,7 +5200,8 @@ async function runPhysicalSequence(values, label) {
     if (deviceId !== state.deviceId) return;
     applyControlResult(reviewed);
     if (reviewed.review?.executable !== true) {
-      const reason = reviewed.error_category || reviewed.review?.blockers?.[0]?.code || "prerequisites not met";
+      const reason = reviewRefusalReason(reviewed)
+        .replace(/[.\s]+$/, "");
       state.message = `Command refused — ${label} not applied — ${reason}. No write sent.`;
       return;
     }
@@ -5280,11 +5302,12 @@ async function applyMode() {
     render();
     return;
   }
+  const payload = currentPayload();
+  const peak = payload?.peak_shaving_control || {};
+  const session = payload?.session || {};
+  const current = session.current_verified_values ||
+    peak.current_verified || peak.actual || {};
   if (Number(value) === 4) {
-    const payload = currentPayload();
-    const peak = payload?.peak_shaving_control || {};
-    const current = payload?.session?.current_verified_values ||
-      peak.current_verified || peak.actual || {};
     const configured = ["peak_shaving_threshold_1_w",
       "peak_shaving_threshold_2_w"].every(key => {
         const threshold = Number(current?.[key]);
@@ -5297,9 +5320,25 @@ async function applyMode() {
       return;
     }
   }
+  const values = {energy_storage_mode: Number(value)};
+  // Mode Apply is an explicit single mode command. Hidden Peak Shaving
+  // threshold edits from an earlier draft must not contaminate it; reset any
+  // pending threshold proposal to its verified current value (proposal update
+  // only, no threshold write). Explicit threshold changes use Apply persistent
+  // settings first.
+  const proposed = session.proposed_values || {};
+  for (const key of ["peak_shaving_threshold_1_w",
+    "peak_shaving_threshold_2_w"]) {
+    const verifiedValue = Number(current?.[key]);
+    const proposedValue = Number(proposed?.[key]);
+    if (Number.isInteger(verifiedValue) && Number.isInteger(proposedValue) &&
+        proposedValue !== verifiedValue) {
+      values[key] = verifiedValue;
+    }
+  }
   const label = Number(value) === 3 ? "Mode 3 · Passive"
     : Number(value) === 4 ? "Mode 4 · Peak Shaving" : "Mode 0 · Self-use";
-  await runPhysicalSequence({energy_storage_mode: Number(value)}, label);
+  await runPhysicalSequence(values, label);
 }
 
 function remoteBounds(payload, mode = state.remoteDraftMode) {

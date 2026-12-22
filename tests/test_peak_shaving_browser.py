@@ -420,3 +420,73 @@ def test_peak_shaving_mode4_requires_thresholds_and_acquisition_sync_browser(
     finally:
         service["runtime"].workers.pop(service["home"].id, None)
         service["stop"]()
+
+
+def test_passive_mode_precise_review_refusal_and_stale_peak_proposal_browser(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    _seed_energy_storage_mode(service["production"], service["home"].id, 0)
+    _seed_peak_thresholds(service["production"], service["home"].id, 200, 200)
+    _enable_peak_class_b(service["manager"], "ARI-DEC-PEAK-20261222")
+    service["manager"].gateway_command_capability_probe = (
+        _gateway_probe_with_peak())
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1024, "height": 900})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            _open_control_workspace(page, service)
+            _authorize_ui(page)
+            page.wait_for_timeout(300)
+            # Reproduce the earlier session: a stale Peak Shaving threshold
+            # proposal remains in the session under standard Passive auth
+            # without a Peak Shaving opt-in scope.
+            page.evaluate("""async () => {
+              await fetch('/api/v1/ems/devices/inverter_home/control/propose', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({values: {peak_shaving_threshold_1_w: 100}}),
+              });
+              window.dispatchEvent(new CustomEvent('ari:measurement-cycle', {
+                detail: {device_id: 'inverter_home'},
+              }));
+            }""")
+            page.wait_for_timeout(400)
+
+            # Switching to Passive and applying Mode must ignore/reset the
+            # hidden threshold proposal and succeed as a single mode command.
+            page.locator("#control-mode-select").select_option("3")
+            page.locator("#control-mode-apply").click()
+            page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
+                document.getElementById('control-message')?.textContent || '')""",
+                timeout=20000)
+            assert service["fake_client"].writes == [(0x1110, [3])]
+            state = page.evaluate("""async () => await (await fetch(
+                '/api/v1/ems/devices/inverter_home/control')).json()""")
+            assert state["session"]["current_verified_values"][
+                "energy_storage_mode"] == 3
+            assert state["session"]["proposed_values"][
+                "peak_shaving_threshold_1_w"] == 200
+            assert state["session"]["proposed_values"][
+                "peak_shaving_threshold_2_w"] == 200
+            assert state["session"]["last_review"]["executable"] is True
+
+            # A genuine backend review refusal now displays the precise
+            # non_executable_reasons text instead of the generic fallback.
+            page.locator("#control-mode-select").select_option("4")
+            page.locator("#control-mode-apply").click()
+            page.wait_for_function("""() => /Command refused.*Mode 4/.test(
+                document.getElementById('control-message')?.textContent || '')""",
+                timeout=15000)
+            message = page.locator("#control-message").inner_text()
+            assert "mode 4 requires explicit allowed_values [0,3,4]" in message
+            assert "prerequisites not met" not in message.lower()
+            assert service["fake_client"].writes == [(0x1110, [3])]
+            assert errors == []
+            page.close()
+            browser.close()
+    finally:
+        service["stop"]()

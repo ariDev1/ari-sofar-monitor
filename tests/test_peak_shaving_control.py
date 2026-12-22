@@ -241,16 +241,18 @@ class FakePeakModeClient(FakePeakClient):
     def __init__(self, first=0, second=0, *, mode_fault=None):
         super().__init__(first=first, second=second)
         self.registers[0x1110] = [0]
+        self.registers[0x1187] = [0] * 6
         self.mode_fault = mode_fault
 
     def readback(self, *, register_address=None, register_width=None,
                  request_id=None, **kwargs):
-        if (register_address, register_width) == (0x1110, 1):
+        if (register_address, register_width) in ((0x1110, 1), (0x1187, 6)):
             self.readbacks += 1
             return {
                 "request_status": "success", "operation": "readback",
-                "register_address": 0x1110, "quantity": 1,
-                "raw_words": list(self.registers[0x1110]),
+                "register_address": register_address,
+                "quantity": register_width,
+                "raw_words": list(self.registers[register_address]),
                 "physical_transmission": False,
             }
         return super().readback(
@@ -259,6 +261,24 @@ class FakePeakModeClient(FakePeakClient):
 
     def write_words(self, words, *, register_address=None, register_width=None,
                     nonce=None, request_id=None):
+        if (register_address, register_width) == (0x1187, 6):
+            words = list(words)
+            self.writes.append((0x1187, words))
+            self.registers[0x1187] = words
+            return {
+                "request_status": "success", "operation": "write",
+                "request_id": request_id, "gateway_session_id": "fake",
+                "device_id": "inverter_home", "firmware": "V120005",
+                "protocol_version": "01.36", "channel": "inverter_1",
+                "slave_id": 1, "register_address": 0x1187, "quantity": 6,
+                "function_code": 16, "words": words,
+                "write_acknowledged": True, "applied": True,
+                "physical_transmission": True, "serial_transmission": True,
+                "readback_address": 0x1187, "readback_quantity": 6,
+                "readback_raw_words": words, "readback_match": True,
+                "outcome": "write_acknowledged_readback_verified",
+                "outcome_unknown": False,
+            }
         if (register_address, register_width) == (0x1110, 1):
             words = list(words)
             self.writes.append((0x1110, words))
@@ -1937,6 +1957,184 @@ def test_peak_shaving_class_b_restart_recovery_preserves_policy(tmp_path):
                 "restoration_classification"].startswith("B_")
             assert state["peak_shaving_control"]["restoration"][
                 "mode_only_restore"] is True
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_standard_passive_authorization_with_persistent_thresholds_and_stale_peak_proposal(
+        tmp_path):
+    auth_path = _write_authorization(
+        tmp_path,
+        authorization_id="standard-passive-no-peak-optin",
+        allowed_commands=[
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+            {"kind": "passive_schedule", "register_address": 0x1187,
+             "width": 6, "function_code": 16,
+             "gdes_min_w": -500, "gdes_max_w": 400,
+             "blo_min_w": -200, "blo_max_w": 400,
+             "bup_min_w": 0, "bup_max_w": 400,
+             "require_blo_le_bup": True},
+        ])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 20
+    data["max_session_duration_s"] = 3600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    fake = FakePeakModeClient(200, 200)
+    app, home, production, manager, _, _ = _service(
+        tmp_path, first=200, second=200, gate=False,
+        auth=auth_path, fake=fake)
+    _enable_peak_class_b(manager, "ARI-DEC-PEAK-20261222")
+    _seed_energy_storage_mode(production, home.id, 0)
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["peak_shaving_control"]["actual"] == {
+                "peak_shaving_threshold_1_w": 200,
+                "peak_shaving_threshold_2_w": 200}
+            assert state["control_capabilities"]
+            compat = state["control_capabilities"].get(
+                "operating_mode_compatibility") or {}
+            # Gateway/device advertise [0,3,4], authorization remains legacy
+            # standard Passive [0,3] with no Peak Shaving opt-in scope.
+            assert compat.get("peak_shaving_mode_4_supported") is True
+            setup_target = next(
+                item for item in state["manual_research"][
+                    "authorization_setup"]["scopes"]
+                if item["kind"] == "operating_mode")
+            assert setup_target["allowed_values"] == [0, 3, 4]
+            assert state["manual_research"]["authorization_setup"][
+                "peak_shaving_mode"]["gateway_rule"]["allowed_values"] == [
+                    0, 3, 4]
+            raw_auth = json.loads(auth_path.read_text())
+            mode_scope = next(
+                item for item in raw_auth["allowed_commands"]
+                if item["kind"] == "operating_mode")
+            assert mode_scope["allowed_values"] == [0, 3]
+            assert all(item["kind"] != "peak_shaving_thresholds"
+                       for item in raw_auth["allowed_commands"])
+
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "operator",
+                      "experiment_id": "passive-regression"})).json()
+            assert session["request_status"] == "success", session
+            assert session["session"]["peak_restoration_classification"].startswith("A_")
+            assert session["session"][
+                "peak_shaving_persistent_retention_selected"] is False
+            assert session["session"]["original_values"][
+                "peak_shaving_threshold_1_w"] == 200
+            assert session["session"]["original_values"][
+                "peak_shaving_threshold_2_w"] == 200
+
+            # Reproduce the 22:53 session: a Peak Shaving threshold edit was
+            # proposed while standard Passive authorization lacked that scope.
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"peak_shaving_threshold_1_w": 100}})).json()
+            assert proposed["request_status"] == "success", proposed
+            peak_review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert peak_review["review"]["executable"] is False
+            assert peak_review["review"]["non_executable_reasons"] == [
+                "Proposal must contain exactly one reviewed command: "
+                "Passive schedule, operating mode, or Unbalanced Support."]
+            assert peak_review["review"]["status_reason"] == (
+                peak_review["review"]["non_executable_reasons"][0])
+
+            # Requesting Passive 3 while that hidden threshold change remained
+            # produced a mixed-proposal refusal. The backend reports the exact
+            # reason in non_executable_reasons/status_reason, not blockers.
+            mixed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})).json()
+            assert mixed["request_status"] == "success", mixed
+            mixed_review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            review = mixed_review["review"]
+            assert review["executable"] is False
+            assert review["status"] == "prepared_review_only"
+            assert "blockers" not in review
+            assert review["non_executable_reasons"] == [
+                "Proposal must contain exactly one reviewed command: "
+                "Passive schedule, operating mode, or Unbalanced Support."]
+            assert review["status_reason"] == review["non_executable_reasons"][0]
+            assert isinstance(review["applicable_blockers"], list)
+            assert all(blocker["code"] != "peak_shaving_thresholds_unavailable"
+                       for blocker in review["applicable_blockers"])
+
+            # Viewer mode Apply now resets hidden Peak Shaving proposal residue
+            # to its verified current value before proposing the single mode
+            # command. No threshold write is requested.
+            reset = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {
+                    "energy_storage_mode": 3,
+                    "peak_shaving_threshold_1_w": 200,
+                    "peak_shaving_threshold_2_w": 200,
+                }})).json()
+            assert reset["request_status"] == "success", reset
+            assert reset["changed_values"].get("energy_storage_mode") == 3
+            assert "peak_shaving_threshold_1_w" not in reset["changed_values"]
+            mode_review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert mode_review["review"]["executable"] is True, mode_review
+            assert mode_review["review"]["non_executable_reasons"] == []
+            assert mode_review["review"]["changed_categories"] == [
+                "operating_mode_selection"]
+            assert [item["command_type"] for item in
+                    mode_review["review"]["commands"]] == [
+                "prepare_operating_mode_transition"]
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert applied["request_status"] == "success", applied
+            assert fake.writes[-1] == (0x1110, [3])
+
+            # Schedule application uses the verified mode and leaves persistent
+            # 200/200 W thresholds untouched.
+            proposed_schedule = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"gdes_w": -150, "blo_w": 50,
+                                 "bup_w": 400}})).json()
+            assert proposed_schedule["request_status"] == "success", (
+                proposed_schedule)
+            schedule_review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert schedule_review["review"]["executable"] is True, (
+                schedule_review)
+            schedule_applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert schedule_applied["request_status"] == "success", (
+                schedule_applied)
+            assert fake.registers[0x1110] == [3]
+            assert fake.registers[0x1130] == [0, 200, 0, 200]
+
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert [step["kind"] for step in restored["restoration_steps"]] == [
+                "passive_schedule", "operating_mode"]
+            assert fake.registers[0x1110] == [0]
+            assert fake.registers[0x1187] == [0] * 6
+            assert fake.registers[0x1130] == [0, 200, 0, 200]
+            assert all(address != 0x1130 for address, _ in fake.writes)
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})
         finally:
             await client.close()
     asyncio.run(run())
