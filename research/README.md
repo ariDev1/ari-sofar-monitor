@@ -58,6 +58,8 @@ python3 research/measurement/analyze_labor_rc_experiment.py --help
 python3 research/measurement/analyze_selfuse_phase_asymmetry.py --help
 python3 research/measurement/analyze_control_authority.py --help
 python3 research/measurement/analyze_state_specific_authority.py --help
+python3 research/measurement/analyze_ari_live_operating_point.py --help
+python3 research/measurement/test_ari_live_operating_point.py
 python3 research/firmware/assess_v112351_migration.py --help
 python3 research/measurement/analyze_pcc_balance.py --help
 python3 research/firmware/disasm_range.py --help

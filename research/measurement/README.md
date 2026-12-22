@@ -18,6 +18,7 @@ under `.private-evidence/` (ignored by Git).
 | `analyze_selfuse_phase_asymmetry.py` | Per-phase controlled-condition stats/raw words, reconnect transition detail, capability-mask qualification, P1/P2/headroom conditional analysis, LOAD/EPS provenance, zero-PV ARI Self-use/Passive window search, ARI–Labor comparison and deterministic SVG plots | Labor bundle above; optional preserved ARI snapshot directories containing `ari_decoded.csv(.gz)` and `ari_auxiliary.jsonl(.gz)` (e.g. `experiment-20261219T102453Z-production-snapshot`) |
 | `analyze_state_specific_authority.py` | §9.22 correction: separate state-specific sensitivity matrices (Self-use, Passive pre-trigger zero-PV, Passive post-trigger zero-PV, PV-supported Passive) with unmeasured cells explicitly unknown, independent Gdes-change history search, verified DS firmware counterfactuals/symbolic Bup/Q assessment, minimal experiment design and deterministic matrix SVG; classifies missing measurements (B) | Same preserved audit/Dec19/Dec21 bundles as `analyze_control_authority.py`, plus private firmware-analysis artifacts for counterfactuals |
 | `analyze_control_authority.py` | Read-only inventory/state replay over preserved SQLite audit, guarded command windows for Dec19 ARI and Dec21 ARI/Labor, zero-PV Self-use/Passive operating points, Gdes/Blo/Bup/Q sensitivity matrix with rank/conditioning/uncertainty, Q/PF reactive-current and active-confounding analysis, limits/feed-in/remote-off evidence, Labor Phase C reference, reachable-region model and deterministic SVG plots; classifies supported-command authority A/B/C | Control-audit snapshot, preserved Dec19 ARI decoded snapshots, Dec21 preserved measurement bundle, Dec22 Labor bundle (all under `--evidence-root`); raw evidence never committed |
+| `analyze_ari_live_operating_point.py` | §9.23 live ARI analyzer over one or more private live-operating-point bundles: replays verified control-audit commands, reconstructs chronological state intervals, detects strict/relaxed sustained zero-PV positive-charge negative-inverter near-zero-PCC candidates (and retains non-candidates/transient matches), computes command-transition deltas/settling times and pre/post-trigger Gdes sensitivity, compares against the Labor Phase C reference and writes sanitized `summary.json`/CSV | `ari-live-operating-point-*` bundles containing `telemetry/*.jsonl.gz`, `audit/control-audit.sqlite`, `recovery-snapshots/`, `api/control-ari.json`; synthetic test `test_ari_live_operating_point.py` |
 
 Every script accepts explicit paths:
 
@@ -38,6 +39,8 @@ python3 research/measurement/analyze_labor_rc_experiment.py --help
 python3 research/measurement/analyze_selfuse_phase_asymmetry.py --help
 python3 research/measurement/analyze_control_authority.py --help
 python3 research/measurement/analyze_state_specific_authority.py --help
+python3 research/measurement/analyze_ari_live_operating_point.py --help
+python3 research/measurement/test_ari_live_operating_point.py
 python3 research/measurement/analyze_selfuse_phase_asymmetry.py \
   --evidence-dir .private-evidence/experiment-20261222T112700Z-labor-selfuse-rc-load \
   --output-dir /tmp/research-output --ari-snapshot .private-evidence/experiment-20261219T102453Z-production-snapshot

@@ -26,6 +26,7 @@ PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_ds_passive_invar
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_selfuse_invariants.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_authority.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_state_specific_authority.py
+PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_live_operating_point.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/firmware/test_migration_assessment.py
 
 echo "[4/8] Measurement analyzers (only if preserved private evidence exists)"
@@ -362,6 +363,32 @@ PY6
   cmp "$TMP/firmware-migration/sofar_v112351_support_inquiry.txt" docs/research/assets/ari-migration-20261222/sofar_v112351_support_inquiry.txt
 else
   echo "  skipped firmware migration evidence checks: required manifest/inventory/firmware root not present"
+fi
+
+if compgen -G "$EVIDENCE_ROOT/ari-live-operating-point-*" >/dev/null; then
+  echo "[7b/8] Optional private-evidence: ARI live operating-point analysis"
+  LIVE_ARGS=()
+  for b in "$EVIDENCE_ROOT"/ari-live-operating-point-*; do
+    if [ -f "$b/telemetry/cycles.jsonl.gz" ]; then
+      LIVE_ARGS+=(--bundle-dir "$b")
+    fi
+  done
+  if [ "${#LIVE_ARGS[@]}" -gt 0 ]; then
+    python3 research/measurement/analyze_ari_live_operating_point.py \
+      "${LIVE_ARGS[@]}" --evidence-root "$EVIDENCE_ROOT" \
+      --output-dir "$TMP/ari-live" >/dev/null
+    python3 - "$TMP/ari-live/summary.json" <<'PY7'
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j['contract'] == 'ari_live_operating_point_analysis_v1'
+assert j['data_window']['n_cycles'] > 0
+assert 'candidate_intervals' in j and 'gdes_sensitivity' in j
+assert 'state_interval_labor_comparisons' in j
+print('  ARI live operating-point analysis smoke check passed')
+PY7
+  fi
+else
+  echo "  skipped ARI live operating-point smoke check: bundle not present"
 fi
 
 echo "[8/8] Research script path hygiene check"

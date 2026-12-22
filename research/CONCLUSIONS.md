@@ -46,6 +46,28 @@ addresses and evidence classifications remain in `docs/research/`.
   Labor Phase C at ARI via supported commands (no capacitor/load control,
   no Self-use schedule write, no firmware change, no per-phase setpoint);
   report: `docs/research/labor-selfuse-phase-control-and-ari-comparison-20261222.md`.
+- **ARI live operating-point investigation (2026-12-22, §9.23):** two sealed
+  private snapshots preserve 14:34:27–15:05:29 UTC (2,073 cycle rows; 2,070
+  decoded; 12/12 operator commands readback-verified; session ended after
+  exact restoration to mode 0 / schedule 0/0/0). **No sustained interval and
+  no strict cycle matched all four desired criteria** (PV=0, battery charging,
+  inverter AC negative, |reported PCC|≤10 W); only one isolated pre-session
+  relaxed cycle at 14:43:47 UTC met |PCC|≤20 W (+20 W battery, −10 W
+  inverter, +20 W PCC, PV 0) and was not sustained. Closest Passive charging
+  states (Blo 150/100/110 W, Gdes −100, Bup 400) had battery +150/+100/+110 W,
+  inverter −129/−83/−96 W, but reported PCC **−202/−153/−170 W**, far from
+  Labor Phase C's +0.56 W (Blo=100 ΔA−Labor: battery +22.33 W, inverter
+  −22.93 W, PCC −153.79 W, LOAD +14.61 W, DC −13.9 V, residual −0.60 W).
+  Post-restoration Self-use mode 0 had near-zero PCC (+0.24 W tail-60s) but
+  opposite battery/inverter signs (−60.5 W/+75.0 W) and strong oscillation.
+  High-Blo=350 triggered verified post-trigger 1:1 Blo tracking (150→100→110
+  changed battery −50/+10 W), whereas all independent Gdes changes occurred
+  **before** the trigger in the low-charge ~9–16 W pinned state and had no
+  detectable effect; zero-PV post-trigger Gdes sensitivity remains
+  unresolved. No Viewer profile of this experiment was saved; profiles store
+  settings only, not the required trigger sequence/hidden state. Report:
+  `docs/research/ari-labor-internal-power-regulation-dc-bus.md` §9.23; tool
+  `research/measurement/analyze_ari_live_operating_point.py`.
 - **ARI setpoint non-repeatability / Blo=50 discrepancy:** identical Passive
   `0/50/400` produced +10.82 W in one preserved ARI window (settled 0/10/20 W
   quantised state, 444.7 s) and +50.00 W after a `Blo=320` trigger in another;

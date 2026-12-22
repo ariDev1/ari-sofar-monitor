@@ -6296,3 +6296,269 @@ V112351/608 reference. No physical or manufacturer action is implied.
   and exact Labor binary build identity; manufacturer downgrade/recovery
   authorization. No production code, device, firmware, electrical or
   configuration action is authorized.
+
+### 9.23 ARI live operating-point investigation (2026-12-22): no sustained zero-PV charging/near-zero-PCC candidate; verified state-dependent Blo tracking, unresolved post-trigger Gdes sensitivity
+
+Read-only preservation and analysis of the operator's live ARI
+(`inverter_home`, V120005 / protocol 01.36) experiment. The operator reported
+that the desired Labor-like behavior "may finally have been achieved" and was
+actively using Viewer manual control. Monitor/gateway services, operator
+sessions, inverter settings and physical wiring were never touched; no
+command, restore, firmware, configuration or service action was performed by
+this investigation. Reusable analyzer and synthetic test:
+`research/measurement/analyze_ari_live_operating_point.py`,
+`research/measurement/test_ari_live_operating_point.py`.
+
+#### 9.23.1 Evidence preservation and session inventory
+
+Two separate private evidence bundles were created with read-only SQLite WAL
+snapshots (raw rows, raw words, timestamps, missingness preserved; no
+interpolation; no credentials/configs copied; root and telemetry SHA-256
+manifests verified):
+
+| Bundle | Window / scope UTC | Preserved raw telemetry |
+|---|---|---|
+| `ari-live-operating-point-20261222T145520Z` | Initial 30 min snapshot, 14:25:00–14:55:20 | 1,332 cycles, 71,463 measurements, 11,610 blocks, 843 auxiliary snapshots, 1,450 auxiliary blocks, 1,447 auxiliary values, 23 System Log events, full read-only control-audit/System Log DB snapshots, recovery snapshots, API control/readiness/latest/activity state |
+| `ari-live-operating-point-20261222T150530Z-followup` | Subsequent ~10 min observation, 14:55:20–15:05:30 | 741 cycles, 39,533 measurements, 6,293 blocks, 1,313 auxiliary snapshots, 2,249 auxiliary blocks, 2,241 auxiliary values, 2 System Log events, updated read-only control-audit/System Log DB snapshots, recovery snapshots, API status/control/readiness/latest/profiles/application state |
+
+Combined unique window is **2026-12-22 14:34:27.162–15:05:29.281 UTC**
+(15:34:27–16:05:29 Vienna local CET), spanning all 12 commands of session
+`cc33d297-f367-4ee2-92a7-1823ba60627e` (started 14:45:55.792 UTC, ended
+`ended_after_physical_restoration` at 15:03:38.810 UTC). A total of 2,073
+preserved cycle rows cover 2,070 decoded measurement cycles; communication
+outcomes were 2,060 success, 10 paused and 3 partial_failure (missing samples
+kept missing). Every one of the 12 physical commands was FC16-transmitted,
+acknowledged and immediately FC03-readback verified (`readback_match=true`);
+the operator session performed exact restoration (schedule `0/0/0`, mode
+`0`). Post-session status showed both devices online, no active control
+sessions and no outstanding restoration obligations.
+
+#### 9.23.2 Automated identification of the desired point: none sustained
+
+Cycle qualification used the preserved raw/decoded telemetry with explicit
+thresholds: reported PV total ≤0.1 W, `battery1_power > 0 W`,
+`inverter_active_power_total < 0 W`, and reported PCC active total near zero
+(primary strict `|PCC| ≤ 10 W`, one 10 W quantisation step; relaxed
+`|PCC| ≤ 20 W`, two steps), requiring a sustained run of at least 10 s/3
+cycles with ≤3 s gaps. Over 2,066 cycles containing PV/battery/inverter/PCC
+values:
+
+| Criterion count | Cycles |
+|---|---:|
+| PV zero (≤0.1 W) | 1,717 |
+| Battery positive charging | 1,787 |
+| Inverter AC negative | 1,241 |
+| `|PCC| ≤ 10 W` / `≤ 20 W` | 370 / 424 |
+| PV zero + battery positive + inverter negative | 1,219 |
+| **All four, strict `|PCC| ≤ 10 W`** | **0** |
+| **All four, relaxed `|PCC| ≤ 20 W`** | **1 transient cycle** |
+
+**No sustained interval met all four criteria** (0 strict intervals, 0 relaxed
+intervals). The single relaxed-matching cycle was at **14:43:47.446 UTC
+(15:43:47 Vienna)**, before the operator session began, during Self-use mode 0
+with inactive schedule: battery +20 W, inverter −10 W, PCC +20 W, PV 0 W,
+LOAD/EPS 170 W (raw battery power `[2]` = 20 W, inverter `[65535]` = −10 W,
+PCC `[2]` = 20 W). Adjacent cycles did not satisfy the criteria; it lasted one
+cycle (~0.8 s), not a sustained operating point, and its Self-use schedule was
+inactive.
+
+All configured intervals were retained rather than discarded. The closest
+sustained positive-charge/negative-inverter intervals were all **Passive mode
+3**, and every one had a large negative reported PCC (not near zero):
+
+| UTC interval / Vienna local | Duration | Mode; Gdes/Blo/Bup W | Battery W | Inverter total W | PCC total W | LOAD/EPS W | PV W | DC bus V |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| 14:48:01–14:48:17 / 15:48:01–15:48:17 | 16.1 s | 3; −100/350/400 | +350.0 | −327.5 | −399.4 | 180.0 | 0 | 678.1 |
+| 14:48:17–14:55:31 / 15:48:17–15:55:31 | 434.3 s | 3; −100/150/400 | +150.0 | −129.2 | −201.8 | 180.4 | 0 | 678.5 |
+| 14:55:31–15:02:45 / 15:55:31–16:02:45 | 433.7 s | 3; −100/100/400 | +100.0 | −82.6 | −153.2 | 175.7 | 0 | 678.3 |
+| 15:02:45–15:03:37 / 16:02:45–16:03:37 | 51.6 s | 3; −100/110/400 | +110.0 | −95.9 | −170.0 | 170.0 | 0 | 677.9 |
+
+The only sustained zero-PV/near-zero-PCC interval was instead **Self-use mode
+0 after the operator's restoration** (15:03:38–15:05:29 UTC, 110.6 s), where
+battery was discharging and inverter AC positive: last-60 s tail (n=42)
+battery **−60.48 W** (V×I −62.99 W, current −0.16 A), inverter **+75.0 W**,
+PCC **+0.24 W**, LOAD/EPS **170.48 W**, PV 0 W, DC bus **674.13 V**, PCC mean
+current **7.78 A**. That is the opposite battery/inverter sign pattern to
+Labor's capacitor-only charging reference. The earlier pre-session Self-use
+context (14:34:27–14:45:55 UTC) also contained PV-reported input initially
+(~106 W mean; PV later 0) and mostly discharging/positive-inverter behavior;
+it is preserved in the same telemetry bundle.
+
+#### 9.23.3 Chronological verified command and electrical timeline
+
+Values are settled-state means over the state interval after a 5 s guard
+(except the final mode-0 row, which uses the last 60 s tail because
+variability persisted); 10 W active-power quantisation applies. Battery
+positive = charging; inverter total positive = AC output, negative = AC-side
+draw; PCC uses the preserved raw telemetry sign; LOAD/EPS is the reported
+P2-derived consumption-positive total. Phases are L1/L2/L3. Vienna local is
+CET (UTC+1).
+
+| Vienna local (UTC) | Verified command change → immediate readback raw words | Battery P / I | Inverter AC total (L1/L2/L3) W | PCC total (L1/L2/L3) W | LOAD/EPS total (L1/L2/L3) W | PV; DC bus | Settling; stable duration |
+|---|---|---|---|---|---|---|---|
+| 15:46:01 (14:46:01) | Mode 0→3 (0x1110=[3]) | +10.0 W / 0.04 A | 0 (20/−60/40) | −50 (−10/−20/−20) | 180 (70/0/110) | 0 W; — | Not isolated; 6.1 s until next command |
+| 15:46:07 (14:46:07) | Schedule 0/0/0→0/166/400 (0x1187=[0,0,0,166,0,400]) | +9.29 W / 0.031 A | +10 (20/−50.7/40) | −50 (−10/−20/−20) | 180 (70/0/110) | 0 W; 679.7 V | 1.27 s; 25.0 s |
+| 15:46:32 (14:46:32) | Gdes 0→+103 (0x1187=[0,103,0,166,0,400]) | +8.89 W / 0.032 A | +10 (20/−50/40) | −50 (−10/−20/−20) | 180 (70/0/110) | 0 W; 679.7 V | 1.27 s; 17.9 s |
+| 15:46:50 (14:46:50) | Gdes +103→−63 ([65535,65473,0,166,0,400]) | +13.57 W / 0.042 A | +9.31 (19.3/−50/40) | −50.7 (−10.7/−20/−20) | 180 (70/0/110) | 0 W; 679.3 V | 1.27 s; 25.5 s |
+| 15:47:15 (14:47:15) | Gdes −63→−100 ([65535,65436,0,166,0,400]) | +12.57 W / 0.040 A | +10 (20/−50.6/40) | −50 (−10/−20/−20) | 180 (70/0/110) | 0 W; 679.6 V | 1.25 s; 30.2 s |
+| 15:47:46 (14:47:46) | Blo 166→200 ([65535,65436,0,200,0,400]) | +15.71 W / 0.048 A | +8 (20/−50/40) | −50 (−10/−20/−20) | 180 (70/0/110) | 0 W; 679.6 V | 1.27 s; 15.4 s |
+| 15:48:01 (14:48:01) | Blo 200→350 ([65535,65436,0,350,0,400]) | +350.0 W / 0.88 A | −327.5 (−90/−170/−60) | −399.4 (−130/−138.1/−131.3) | 180 (70/0/110) | 0 W; 678.1 V | 5.14 s; 16.1 s |
+| 15:48:17 (14:48:17) | Blo 350→150 ([65535,65436,0,150,0,400]) | +150.0 W / 0.38 A | −129.2 (−28.5/−102.5/+1.1) | −201.8 (−68.6/−68.6/−64.6) | 180.4 (69.5/0/111.0) | 0 W; 678.5 V | 4.44 s; 434.3 s |
+| 15:55:31 (14:55:31) | Blo 150→100 ([65535,65436,0,100,0,400]) | +100.0 W / 0.260 A | −82.6 (−13.8/−77.9/+10.3) | −153.2 (−53.0/−50.6/−49.7) | 175.7 (66.4/5.0/104.3) | 0 W; 678.3 V | 3.81 s; 433.7 s |
+| 16:02:45 (15:02:45) | Blo 100→110 ([65535,65436,0,110,0,400]) | +110.0 W / 0.28 A | −95.9 (−20/−78.7/+1.3) | −170.0 (−59.3/−59.7/−51.0) | 170 (60/10/100) | 0 W; 677.9 V | 1.30 s; 51.6 s |
+| 16:03:37 (15:03:37) | Restore schedule −100/110/400→0/0/0 ([0,0,0,0,0,0]) | — | — | — | — | —; — | No cycle; mode restore 1.4 s later |
+| 16:03:38 (15:03:38) | Restore mode 3→0 (0x1110=[0]) | −60.48 W / −0.16 A (tail) | +75.0 (+30/−15.2/+59.5) | +0.24 (−0.5/+1.2/−0.5) | 170.5 (61.0/10/99.5) | 0 W; 674.1 V | Threshold-settled 17.96 s; 110.6 s, oscillatory (range battery −250…+80 W, inverter −20…+340 W, PCC −70…+240 W in 82 cycles) |
+
+All command timestamps and raw readbacks above are verified audit records; no
+register word was fabricated or inferred from telemetry.
+
+#### 9.23.4 Comparison with the published Labor capacitor-only reference
+
+Reference: Labor Self-use Phase C (2026-12-22, 249 cycles, capacitors only,
+`docs/research/labor-selfuse-rc-load-experiment-20261222.md` and §9.19–§9.22):
+battery +77.67 W (V×I +80.36 W, +0.20 A), inverter total −59.64 W
+(+25.06/−74.98/−9.52 W), PCC +0.56 W (mean current 7.45 A), LOAD/EPS
+161.08 W (110/10/41.08 W), PV 0 W, DC bus 692.21 V, residual
+`P_bat+P_inv−P_V` +18.03 W.
+
+| Metric | Labor Phase C | ARI Passive Blo=100 (closest charging) | Δ ARI−Labor | ARI Self-use tail 60 s (near-zero PCC) | Δ ARI−Labor |
+|---|---:|---:|---:|---:|---:|
+| Battery P / V×I (W) | +77.67 / +80.36 | +100.0 / +104.53 | **+22.33 / +24.17** | −60.48 / −62.99 | −138.15 / −143.35 |
+| Battery current (A) | +0.20 | +0.26 | +0.06 | −0.16 | −0.36 |
+| Inverter total (W) | −59.64 | −82.57 | −22.93 | +75.0 | +134.64 |
+| Inverter L1/L2/L3 (W) | +25.06 / −74.98 / −9.52 | −13.78 / −77.93 / +10.30 | −38.84 / −2.95 / +19.82 | +30.0 / −15.24 / +59.52 | +4.94 / +59.74 / +69.04 |
+| PCC total (W) | +0.56 | −153.23 | **−153.79** | +0.24 | −0.32 |
+| PCC mean current (A) | 7.45 | 7.83 | +0.38 | 7.78 | +0.33 |
+| LOAD/EPS total (W) | 161.08 | 175.69 | +14.61 | 170.48 | +9.40 |
+| LOAD/EPS L1/L2/L3 (W) | 110 / 10 / 41.08 | 66.44 / 4.96 / 104.30 | −43.56 / −5.04 / +63.22 | 60.95 / 10 / 99.52 | −49.05 / 0 / +58.44 |
+| PV (W) | 0 | 0 | 0 | 0 | 0 |
+| DC bus (V) | 692.21 | 678.31 | −13.90 | 674.13 | −18.08 |
+| Residual `P_bat+P_inv−P_V` (W) | +18.03 | +17.43 | −0.60 | +14.52 | −3.51 |
+
+**ARI did not reproduce Labor's reported electrical operating point in any
+sustained interval during this session.** The closest Passive charging states
+match the sign pattern (battery charging, inverter negative, PV zero, residual
+~17–23 W) and have similar LOAD/EPS and PCC current, but their reported PCC
+active power is strongly negative (−153 to −202 W for Blo 100–150) rather than
+near zero, and battery/inverter magnitudes track Blo instead of Labor's
++77.67/−59.64 W point. The near-zero-PCC state at the end is Self-use mode 0
+with opposite battery/inverter signs (discharging, positive inverter AC) and
+strong oscillation, not charging. The energy-balance residual remains
+positive ~14–23 W across states, similar to Labor; no independent calibrated
+AC/PCC or DC battery meter existed, so reported-register comparison is all
+that is established.
+
+#### 9.23.5 Command transitions, Blo/Gdes mechanism and causality limits
+
+State-to-state settled deltas (from preceding interval; W unless noted):
+
+| Command transition | Mode; Gdes/Blo/Bup after | ΔBattery | ΔInverter | ΔPCC | Settling / state effect |
+|---|---|---:|---:|---:|---|
+| Mode 0→3 | 3; 0/0/0 | small/transitional | — | — | Enabled Passive path; baseline changed |
+| Schedule 0/0/0→0/166/400 | 3; 0/166/400 | ≈0 (9.3 vs 10.0 W) | +10 | 0 | Low-charge pinned branch ~9–10 W despite Blo=166 |
+| Gdes 0→+103 | 3; +103/166/400 | −0.4 | 0 | 0 | No detectable effect (low-charge state) |
+| Gdes +103→−63 | 3; −63/166/400 | +4.7 | −0.7 | −0.7 | Within drift/10 W quantization |
+| Gdes −63→−100 | 3; −100/166/400 | −1.0 | +0.7 | +0.7 | No detectable effect |
+| Blo 166→200 | 3; −100/200/400 | +3.1 | −2.0 | 0 | Still low-charge branch ~15.7 W |
+| Blo 200→350 | 3; −100/350/400 | **+334.3** | **−335.5** | **−349.4** | High-Blo trigger; 5.14 s settling to 350 W |
+| Blo 350→150 | 3; −100/150/400 | **−200.0** | **+198.3** | **+197.6** | Post-trigger 1:1 battery tracking; 4.44 s |
+| Blo 150→100 | 3; −100/100/400 | **−50.0** | **+46.7** | **+48.6** | Post-trigger 1:1 tracking; 3.81 s |
+| Blo 100→110 | 3; −100/110/400 | **+10.0** | **−13.3** | **−16.8** | Post-trigger 1:1 tracking; 1.30 s |
+| Restore schedule + mode 0 | 0; 0/0/0 | ≈−170.5 (vs Blo110) | ≈+170.9 | ≈+170.2 | Ends Passive charging; final Self-use oscillatory |
+
+Key mechanism findings:
+
+* **State-dependent Blo tracking reproduced.** In the initial low-charge state
+  (Mode 3, Blo 166/200, Gdes varied 0→+103→−63→−100), battery stayed
+  ~9–16 W and inverter ~8–10 W despite large Gdes changes and Blo=166/200.
+  A single high-Blo command to **Blo=350/Bup=400/Gdes=−100** triggered a
+  transition to battery **+350 W**, inverter **−327.5 W**, PCC **−399.4 W**
+  with ~5.1 s settling. Subsequent Blo steps at fixed Gdes=−100/Bup=400
+  tracked battery nearly 1:1 (+150→+100→+110 W for Blo 150→100→110), with
+  inverter/PCC moving opposite by comparable amounts. This is consistent with
+  the previously established high-Blo/DS state-dependence and helper bounds
+  (§9.14/§9.18/§9.22), not a new independent control law.
+* **Previously missing post-trigger Gdes sensitivity is still unresolved.**
+  All three independent Gdes transitions (0→+103→−63→−100 W, fixed
+  Blo=166/Bup=400) occurred **before** the Blo=350 trigger, in the
+  low-charge pinned state, and produced no detectable battery/inverter/PCC
+  response beyond 10 W quantization/drift. After the trigger, Gdes remained
+  fixed at −100 W; only Blo was varied (150, 100, 110) before restoration.
+  Therefore this session supplies **no zero-PV post-trigger Gdes step** and
+  cannot resolve the missing §9.22 Gdes sensitivity/threshold or distinguish
+  whether a post-trigger Gdes change would lift output off the Blo floor toward
+  Bup.
+* **Correlation vs causality.** The sequence is an uncontrolled, single-pass
+  operator experiment with no repeated matched transitions and no independent
+  calibrated AC/PCC or DC battery meter. The Blo↔battery 1:1 relationship after
+  the high-Blo trigger and the lack of Gdes response before it are verified
+  reported-telemetry correlations/state-specific observations; they do not
+  prove a unique hidden DS state, calibrate the trigger threshold, or close
+  the physical energy balance. Q/PF (`0x1105` flags/Q/PF) and active
+  export/import/feed-in limits stayed unchanged throughout (`flags=0`,
+  Q_raw=0, PF_raw=100, export/import raw=1000, feed-in mode/limit=0/0,
+  allowed feed-in/import=0/0, timeout=0/0, remote on/off=1, unbalanced
+  support=1); no Q/PF or limit effect is claimed from this session.
+
+#### 9.23.6 Reproducibility, restoration and Viewer profile
+
+* **Initial captured configuration** (session original snapshot, 14:45:55.792
+  UTC; raw readback words preserved): mode 0, Gdes/Blo/Bup 0/0/0 W
+  (`0x1110=[0]`, `0x1184=[0,0]`, `0x1187=[0,0,0,0,0,0]`), remote power block
+  flags 0 / Q 0 / PF raw 100 / export 1000 / import 1000, feed-in mode/limit
+  0/0, allowed feed-in/import 0/0, timeout/action 0/0, remote on/off 1,
+  unbalanced support 1, Q/PF flags 0.
+* **Exact chronological command sequence** is the table in §9.23.3 (all 12
+  commands readback-verified; raw words listed). Required preceding
+  conditions for the observed post-trigger tracking are: Passive mode 3,
+  zero reported PV, the high-Blo=350 trigger sequence before lower Blo
+  steps, and operator-reported physical configuration (V120005, experimental
+  DC input disconnected, delta capacitors only on LOAD, no additional LOAD
+  consumers — reported context, not independently measured). The observed
+  final settings alone are **not sufficient** to reproduce the intermediate
+  states or trigger history.
+* **Verified final settings** after restoration (15:03:37–15:03:38 UTC):
+  schedule 0/0/0 W (`0x1187=[0,0,0,0,0,0]`), mode 0 (`0x1110=[0]`), other
+  settings unchanged; session ended after physical restoration. Post-session
+  status: no active sessions, no unresolved restorations, both devices online.
+* **Observed stability/limitations:** Passive post-trigger states Blo 150,
+  100 and 110 were stable for 434, 434 and 52 s respectively (battery exactly
+  150/100/110 W; inverter/PCC quantized scatter). Final Self-use mode 0 after
+  restoration was **not stable**: 82 cycles/110.6 s had battery mean −56.3 W
+  (SD 53.6, range −250…+80 W), inverter mean +77.2 W (SD 56.0, range −20…+340),
+  PCC mean +5.4 W (SD 47.5, range −70…+240), load ~170 W, PV 0; the last
+  60 s still had battery range/persistent transitions. The 3 partial_failure
+  and 10 paused cycles are retained as missingness. No sustained charging
+  near-zero-PCC point was achieved.
+* **Viewer configuration profile:** The existing Viewer supports saving a
+  `control_configuration_profile_v1` from current persisted/verified readback
+  (mode, Passive Gdes/Blo/Bup, remote power block incl. Q/PF/limits, feed-in
+  limit, remote on/off; read-only/uncommissioned fields marked) and building
+  an advisory reproduction plan; it never authorizes/transmits and cannot
+  encode the preceding high-Blo trigger history, hidden DS state, capacitor/DC
+  wiring or guarantee state reconvergence. One pre-existing acceptance
+  baseline profile exists in the local store; **no profile of this
+  experiment's Passive settings was saved**, and the restored final state is
+  Self-use 0/0/0. A profile could preserve the exact final Passive settings
+  only if captured while those settings are applied/verified, but it would not
+  preserve the required preceding sequence or physical conditions.
+
+#### 9.23.7 Evidence classification
+
+* **Verified measured/audit:** two sealed bundles SHA-256 verified; 2,073
+  preserved cycles / 2,070 decoded cycles; 12/12 physical commands FC16
+  acknowledged and immediate FC03 readback matched; exact session restoration
+  and end state; per-cycle criterion counts (0 strict, 1 transient relaxed
+  cycle, 0 sustained intervals); all state-interval statistics, settling times
+  and Labor differences above; final Self-use oscillation; unchanged Q/PF/
+  limits/feed-in settings throughout.
+* **Probable/consistent-with-static evidence:** post-trigger Blo≈1:1 tracking
+  and pre-trigger low-charge pinning are consistent with the prior DS
+  high-Blo/helper state model; not a new firmware-law proof.
+* **Unproven/unavailable:** any sustained ARI point matching all four desired
+  criteria; zero-PV post-trigger Gdes sensitivity/threshold (no such step was
+  performed); Bup binding under zero PV; Q/PF/limit effects (not varied);
+  physical capacitor/DC/load configuration measurement; independent
+  calibrated AC/PCC or DC battery energy balance; unique causal hidden-state
+  identity. No production software, device, gateway, firmware, electrical or
+  configuration change was made by this investigation.
