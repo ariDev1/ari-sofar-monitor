@@ -25,6 +25,7 @@ echo "[3/8] Verified helper/array/allocator and Self-use invariant tests"
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_ds_passive_invariants.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_selfuse_invariants.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_adaptive_ems_controller.py
+PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_peak_shaving_invariants.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_authority.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_state_specific_authority.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_live_operating_point.py

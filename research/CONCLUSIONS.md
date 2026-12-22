@@ -272,6 +272,25 @@ addresses and evidence classifications remain in `docs/research/`.
   unproven; bias/purchase controls affect reporting and DM limits, not the DS
   battery law directly.
 
+- **§9.28 Peak Shaving 0x1110=4 / 0x1130/4:** static V120005/V112351 ARM
+  handler `0x23744`/`0x221C4` accepts only exact four-word high-word-first U32
+  thresholds, rejects >655000 W on both and <100 W on V120 only, stores RAM
+  before send, sends immediate `[Bup=+fixed limit, Blo=-fixed limit, Gdes=0,
+  P4=threshold2, P5=+threshold1]` with state-byte ±10/15/20 kW limits, and
+  persists NVM `0xB30/0x2B30` only after ACK success. Mode-4 runtime builder
+  `0x2D850`/`0x2C9E8` uses `P5=-threshold1`, model-scaled Pmax, and sets dirty
+  only when P4/P5 change. The common `0x1035` Parallel-control `+0x68/+0x6A`
+  check is a status-1 refusal branch, not a required precondition. DS branches
+  use strict `P4>100` / `P5<-100` (V120 >600 dwell both; V112 positive branch
+  immediate, negative >600). Manufacturer-safe range is `100..65535 W` (not
+  internal 655000); `0x1134/0x1135` are mask-unsupported. Both ARI/Labor
+  persisted `[0,0,0,0]`; mode 0 restore does not clear NVM, V120 cannot write
+  0 -> exact restoration after threshold change is classification C (not
+  established), never exact. Viewer mode 4, compact neutral threshold UI,
+  declarative backend command/preflight/restore/audit, offline simulator and
+  virtual-bench/browser tests are implemented; production physical threshold
+  writes remain gated off pending a separate documented operator decision.
+  See `docs/research/peak-shaving-0x1130-mode4-20261222.md`.
 - **§9.27 extended register/SVG corrections:** `0x118D/F` and Passive scheduler
   `0x1191–0x11A9` (including `0x11A9`) are absent from V120005/V112351
   readback/write handlers and consumers; accepted Passive starts are only

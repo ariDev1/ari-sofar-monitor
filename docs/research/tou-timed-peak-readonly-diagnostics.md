@@ -182,3 +182,14 @@ is unproven. In contrast, the 2021 Passive scheduler addresses
 `0x1191–0x11A9` (and `0x11A9` management mode) have **no handler, readback
 field or runtime consumer** on V120005 or V112351. No physical writes or
 commissioning are authorized by this note.
+
+## §9.28 implementation addendum (2026-12-22)
+
+Peak Shaving mode 4 and the exact atomic `0x1130/4` threshold group are now
+implemented in a gated, default-off declarative control path with a compact
+neutral Viewer area and offline simulator/virtual-bench tests. Physical
+threshold writes remain unavailable: both sites last observed `[0,0,0,0]`, NVM
+persists thresholds, mode 0 does not clear them, V120005 rejects `<100 W`, and
+2021 vs V1.41/V1.43 names/directions conflict. `0x1134/0x1135` remain
+mask-unsupported and unexposed. See
+[Peak Shaving 0x1110=4 / 0x1130/4 §9.28](peak-shaving-0x1130-mode4-20261222.md).

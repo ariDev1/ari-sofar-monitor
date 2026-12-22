@@ -1,11 +1,20 @@
 # Offline DS Passive / active-power-feedback / adaptive EMS models
 
-Two offline models live here:
+Three offline models live here:
 
 * `simulate_ds_passive.py` is a standalone Python 3 standard-library model of
   the audited V120005/V112351 DS Passive regulator, CHINT-to-`p45A` reporting
   chain and DM→DS mode-0 feedback quantisation. It is an offline research model,
   not a control implementation and not a device simulator.
+* `simulate_peak_shaving.py` is a standalone standard-library offline model of
+  the static V120005/V112351 Peak Shaving 0x1130/4 handler and Mode-4 runtime
+  builder, high-word-first encoding, manufacturer-safe vs firmware-internal
+  range boundaries, immediate-vs-runtime P4/P5 sign/limit conflict, persistence/
+  partial ACK behavior, DS >100/<-100 strict branches and 600-pass dwell,
+  exact-vs-infeasible synthetic objectives and A/B/C restoration classes.
+  Evidence classes math/static/reported/physical are kept separate; it makes
+  no physical safety/effectiveness claim. Tests:
+  `test_peak_shaving_invariants.py`.
 * `adaptive_ems_controller.py` is a standalone, deterministic **research-only**
   adaptive EMS supervisory controller, observer and replay simulator. It
   consumes only SOFAR-reported measurements and reviewed manual commands and
@@ -76,6 +85,8 @@ python3 research/models/adaptive_ems_controller.py --scenarios
 python3 research/models/adaptive_ems_controller.py --pareto
 python3 research/models/adaptive_ems_controller.py --replay-evidence .private-evidence/latest-manual-experiments-20261222T20261222T175123Z .private-evidence/latest-manual-experiments-20261222T20261222T182332Z-post-edad858
 python3 research/models/test_adaptive_ems_controller.py
+python3 research/models/simulate_peak_shaving.py --json
+python3 research/models/test_peak_shaving_invariants.py
 ```
 
 Deterministic expected outputs are checked into `expected/` and compared by

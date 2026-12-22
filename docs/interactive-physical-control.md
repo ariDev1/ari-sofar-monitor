@@ -1858,3 +1858,26 @@ or automatic research-record writer is present in the runtime after §9.27.
 Manual Passive mode/Gdes/Blo/Bup and Restore & finish are the supported
 supervised operations; offline adaptive EMS design is research-only and is not
 integrated into the Viewer.
+
+## 39. Peak Shaving mode 4 and 0x1130/4 thresholds (§9.28)
+
+The Inverter Control mode selector now includes **Peak Shaving (4)**. Selecting
+it never transmits; it hides the Passive Gdes/Blo/Bup editor and shows a compact
+neutral threshold area for `0x1130/4`: two high-word-first U32 thresholds in W,
+manufacturer-safe bounds `100..65535 W`, neutral 2021 vs V1.41/V1.43
+direction/sign explanation, current verified mode, NVM persistence/restoration
+class and ordering note, `Apply settings` and the existing `Restore & finish`.
+No charts/telemetry/polling behavior was changed and no presets were restored.
+
+Backend support is a declarative `peak_shaving_thresholds` command group using
+existing authorization, capability, gateway-ownership, snapshot, budget,
+preflight/BMS/fault/freshness, readback, audit and recovery paths for the exact
+atomic four-word block. Threshold writes are ordered in verified Self-use mode
+0 before entering mode 4 and refused while mode 4 is active; restoration orders
+mode before thresholds. Because both sites' observed original thresholds are
+`[0,0,0,0]` W and V120005 rejects `<100 W` while mode 0 does not clear NVM
+thresholds, exact restoration is classification C (not established). Physical
+threshold writes therefore remain unavailable by default behind an explicit
+independent gate; no gateway rule/allowlist, config, deployment or service
+restart was changed. See
+[Peak Shaving 0x1110=4 / 0x1130/4 §9.28](research/peak-shaving-0x1130-mode4-20261222.md).
