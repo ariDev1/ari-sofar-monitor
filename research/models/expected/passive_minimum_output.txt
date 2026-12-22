@@ -1,0 +1,70 @@
+== PASSIVE MINIMUM: VERIFIED HELPER / ARRAY / ALLOCATOR MODEL ==
+All feedback/array/flag inputs below are explicit scenarios, not
+measured runtime internal values; no fitted physical constants.
+Reset U/L = +/-22000; handler clamp +/-88000; schedule targets 0/50/400.
+
+-- Q. Verified steady helper/factor at settled L>0.9 (default flags) --
+Blo= 50 | V120 helper=  50.00 final= -50.00 factor=1.000 U= 400.00 L=  50.00 | V112 helper=  50.00 final= -50.00 factor=1.000 3B7@26=  -53.25
+Blo=100 | V120 helper= 100.00 final=-100.00 factor=1.000 U= 400.00 L= 100.00 | V112 helper= 100.00 final=-100.00 factor=1.000 3B7@26= -106.50
+
+-- R. Helper source gate at steady L>0.9 / L<=0.9 --
+default Blo=50 flag38=0        | helper=   50.00 final=   -50.00 b_up=  400.00 b_lo=   50.00 factor=1.000
+default Blo=50 flag38=1        | helper=   50.00 final=   -50.00 b_up=  400.00 b_lo=   50.00 factor=1.000
+default Blo=50 flag38=1 3e9=1  | helper=   50.00 final=   -50.00 b_up=  400.00 b_lo=   50.00 factor=1.000
+default Blo=50 f26=1           | helper=    0.00 final=    -0.00 b_up=    0.00 b_lo=    0.00 factor=1.000
+default Blo=50 bit7 array      | helper=   50.00 final=   -50.00 b_up=22000.00 b_lo=   50.00 factor=1.000
+default Blo=50 bit9            | helper=22000.00 final=-22000.00 b_up=22000.00 b_lo=22000.00 factor=1.000
+default Blo=50 F15E[0]=1       | helper=   62.50 final=   -62.50 b_up=22000.00 b_lo=   62.50 factor=1.000
+default Blo=50 F15E=[1,1,0,0]  | helper=   25.00 final=   -25.00 b_up=22000.00 b_lo=   25.00 factor=1.000
+default Blo=50 F15E=[1,1,1,1]  | helper=   50.00 final=   -50.00 b_up=22000.00 b_lo=   50.00 factor=1.000
+default Blo=50 F15E=[0,0,1,0]  | helper=   50.00 final=   -50.00 b_up=  400.00 b_lo=   50.00 factor=1.000
+
+-- S. Per-channel array path exact gating (F146=[12.5]*4, Blo=50/100) --
+Blo= 50 bit7=1            | helper=   50.00 final=   -50.00 F14E=[50.0, 50.0, 50.0, 50.0]
+Blo= 50 F15E=[1,0,0,0]    | helper=   62.50 final=   -62.50 F14E=[50.0, 50.0, 50.0, 50.0]
+Blo= 50 F15E=[1,1,0,0]    | helper=   25.00 final=   -25.00 F14E=[50.0, 50.0, 50.0, 50.0]
+Blo= 50 F15E=[1,1,1,1]    | helper=   50.00 final=   -50.00 F14E=[50.0, 50.0, 50.0, 50.0]
+Blo= 50 F15E=[0,0,1,0]    | helper=   50.00 final=   -50.00 F14E=[0.0, 0.0, 0.0, 0.0]
+Blo=100 bit7=1            | helper=   50.00 final=   -50.00 F14E=[100.0, 100.0, 100.0, 100.0]
+Blo=100 F15E=[1,0,0,0]    | helper=  112.50 final=  -112.50 F14E=[100.0, 100.0, 100.0, 100.0]
+Blo=100 F15E=[1,1,0,0]    | helper=   25.00 final=   -25.00 F14E=[100.0, 100.0, 100.0, 100.0]
+Blo=100 F15E=[1,1,1,1]    | helper=   50.00 final=   -50.00 F14E=[100.0, 100.0, 100.0, 100.0]
+Blo=100 F15E=[0,0,1,0]    | helper=  100.00 final=  -100.00 F14E=[0.0, 0.0, 0.0, 0.0]
+
+-- T. Single active channel array-sum counterfactual (Blo independent) --
+Blo= 50 bit7=1 F146=[12.5,.001,.001,.001] | helper=  12.503 final=  -12.503 cf26=  -12.503 cf28=  440.0
+Blo=100 bit7=1 F146=[12.5,.001,.001,.001] | helper=  12.503 final=  -12.503 cf26=  -12.503 cf28=  440.0
+
+-- U. Allocator 876AA/87BEB limits and channel selection --
+final_arg= -100.0 | V120 3CF@26= -100.00 3CF@28=  440.0 offset= 0.0 | V112 3CE@26= -100.00 3CE@28=  440.0
+final_arg=  -50.0 | V120 3CF@26=  -50.00 3CF@28=  440.0 offset= 0.0 | V112 3CE@26=  -50.00 3CE@28=  440.0
+final_arg=  -12.5 | V120 3CF@26=  -12.50 3CF@28=  440.0 offset= 0.0 | V112 3CE@26=  -12.50 3CE@28=  440.0
+final_arg=    0.0 | V120 3CF@26=    0.00 3CF@28=  440.0 offset= 0.0 | V112 3CE@26=    0.00 3CE@28=  440.0
+final_arg=   25.0 | V120 3CF@26= -440.00 3CF@28=   25.0 offset= 0.0 | V112 3CE@26= -440.00 3CE@28=   25.0
+channel states=[4, 4, 4, 4] | processed=[0, 1, 2, 3] share= 12.50 structural_delivered= 50.00
+channel states=[3, 0, 0, 0] | processed=[0] share= 12.50 structural_delivered= 12.50
+channel states=[4, 0, 0, 0] | processed=[0] share= 12.50 structural_delivered= 12.50
+channel states=[0, 0, 0, 0] | processed=[] share= 12.50 structural_delivered=  0.00
+
+-- V. Preserved ARI/Labor window targets vs verified branches --
+Window           Blo  observed_W  default_final  one_channel_share  four_channel_share
+ARI S1 08:52       50     10.815         -50.00              12.50              50.00
+ARI S2 09:02      100     10.969        -100.00              25.00             100.00
+ARI L12 10:14      50     50.024         -50.00              12.50              50.00
+Labor C 20:22      50     44.333         -50.00              12.50              50.00
+  S1 vs S2: observed mean changes only +0.154 W when Blo 50->100;
+  default helper predicts -50 -> -100.  Active non-default helper array
+  (bit7/F15E) ignores Blo and yields the same output for Blo=50 and 100;
+  JSON premise histograms (raw evidence) are 0/10/20 W bins and do not
+  independently resolve the hidden F146/EF00/channel state.
+
+-- W. Downstream trace beyond final_arg (verified static) --
+  V120 0x876AA (V112 0x87BEB) receives final_arg, calls init
+  0x8B739/0x8B665 and feedback 0x888F9/0x88731, writes 3CF/3CE@26/28.
+  Per-channel loop handles state 3 or 4 only; 89571/891BC updates
+  channel records/counters and reciprocal reference F45A/F41A.
+  V120 0x91A02 consumes 3CF@26/28 as bounds on 3CF@24/@2A; 0x91B0C
+  and related loops compute per-channel current/power references.
+  Battery power telemetry is measured separately and can diverge from
+  final_arg/3CF limits through channel state, per-channel factors/limits,
+  converter dynamics, BMS availability and reporting quantisation.

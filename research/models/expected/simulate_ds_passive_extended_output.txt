@@ -38,7 +38,7 @@ c= 100 | V120 final=  -70.00 f30= -95.00 | V112 final=  -80.00 f2c= -95.00 3B7@2
 base                   | V120 final=  -70.00 | V112 final=  -80.00 3B7@26=  -31.95
 bit3c5_6 (50-pass)     | V120 final=  -70.00 | V112 final=  -80.00 3B7@26=  -31.95
 bit3c5_7 helper-alt    | V120 final=  -70.00 | V112 final=  -80.00 3B7@26=  -31.95
-bit3c5_9 scale-alt     | V120 final=-88000.00 | V112 final=-88000.00 3B7@26=-93666.75
+bit3c5_9 scale-alt     | V120 final=-22000.00 | V112 final=-22000.00 3B7@26=-23376.75
 3df/3e8 status=1       | V120 final=  -70.00 | V112 final=  -80.00 3B7@26=  -31.95
 F15A nonzero           | V120 final=  -70.00 | V112 final=  -80.00 3B7@26= -200.00
 count=2                | V120 final=  -50.00 | V112 final=  -80.00 3B7@26=  -31.95

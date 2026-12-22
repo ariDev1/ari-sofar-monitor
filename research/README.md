@@ -43,6 +43,9 @@ Or run individual tools:
 ```bash
 python3 research/models/simulate_ds_passive.py --extended
 python3 research/models/simulate_ds_passive.py --active-feedback
+python3 research/models/simulate_ds_passive.py --passive-minimum
+python3 research/models/test_ds_passive_invariants.py
+python3 research/measurement/analyze_passive_minimum.py --help
 python3 research/measurement/analyze_pcc_balance.py --help
 python3 research/firmware/disasm_range.py --help
 ```

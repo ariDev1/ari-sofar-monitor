@@ -165,8 +165,10 @@ def bd_helpers(channels: list[ChannelState]) -> dict:
 class State:
     # common meaningful state
     gdes: float = 0.0
-    u: float = 88000.0      # 3C6@02 initialized +88000
-    l: float = -88000.0     # 3C6@04 initialized -88000
+    # Verified reset 0x89CB3/0x89BC8 writes 0x46ABE000/0xC6ABE000 = +/-22000,
+    # not +/-88000 (handler clamp remains +/-88000 at 0x47ABE000/0xC7ABE000).
+    u: float = 22000.0      # 3C6@02 reset +22000
+    l: float = -22000.0     # 3C6@04 reset -22000
     p4: float = 0.0         # 3C6@06
     p5: float = 0.0         # 3C6@08
     f26: int = 0            # 3C6@26
@@ -197,9 +199,17 @@ class State:
     # helper bound states
     b_up: float = 0.0       # V120 3C2@12 / V112 3C2@0e
     b_lo: float = 0.0       # V120 3C2@2c / V112 3C2@12
-    factor: float = 1.0     # V120 3C2@20 / V112 3C2@16
-    flag38: int = 0         # V120 3C2@38 / V112 3C2@2a
+    factor: float = 0.0     # V120 3C2@20 / V112 3C2@16 (RAM zero; gate forces 1)
+    flag38: int = 0         # V120 3C2@38 / V112 3C2@2a (NOT 3DF@38)
     flag3e9: int = 0        # V120 3E9@38 / V112 3E8@38
+    status3df38: int = 0    # V120 3DF@38 status byte (handler bit3)
+    # Verified per-channel helper arrays (F146/F14E, 4 entries each).
+    f146: list = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
+    f14e: list = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
+    # Allocator 3C2@3A state and 3CF@26/@28 (V120) / 3CE@26/@28 (V112).
+    offset_3c2_3a: float = 0.0
+    charge_limit_cf26: float = 0.0
+    discharge_limit_cf28: float = 0.0
     bit3c5_6: int = 0       # selects 5 vs 50 divider V120
     bit3cd_3c_2: int = 0    # V120 r0=max(P4,F32) when set
     bit3df37_15: int = 0    # V120/V112 scale source select
@@ -232,11 +242,13 @@ def handler_v120(s: State, bup, blo, gdes, p4=0.0, p5=0.0, flag=1, f15a_nonzero=
     if flag == 1:
         s.gdes = float(gdes)
         s.t_up = bup; s.t_lo = blo
-        s.flag38 = (s.flag38 & ~0x8) | (0x8 if abs(s.gdes + 0.0) > 9.0 else 0)
+        # Handler writes 3DF@38 bit3 (|Gdes + 0x3C2@14| > 9), NOT helper
+        # gate byte 3C2@38 (which is driven by 0x9037C/0x9006B status logic).
+        s.status3df38 = (s.status3df38 & ~0x8) | (0x8 if abs(s.gdes) > 9.0 else 0)
     elif flag == 0:
         s.gdes = 0.0
-        # status bit3 update in flag0 path uses 3DF@39 bit2 (stored model as flag38 refresh)
-        s.flag38 = s.flag38 & ~0x8
+        # status bit3 refresh from 3DF@39 bit2 (0x8C625..8C62D)
+        s.status3df38 = s.status3df38 & ~0x8
         if f15a_nonzero:
             # static firmware shows both targets use r1 (Blo) because r0 was zeroed at 0x8c61e
             s.t_lo = max(blo, s.prev1c)
@@ -260,22 +272,49 @@ def handler_v112(s: State, bup, blo, gdes, p4=0.0, p5=0.0, flag=1, f15a_nonzero=
 
 # ---------------- helper bound filters (0x8AF8C / 0x8AF50) ----------------
 def helper_bounds(s: State, inp: float, variant: str, inp_fb: RegInput, flags: dict):
-    # select upper/lower source
-    bit7 = flags.get('bit3c5_7', 0)
-    bit9 = flags.get('bit3c5_9', 0)
-    f15e = flags.get('f15e_nonzero', 0)
-    f15a = flags.get('f15a_nonzero', 0)
+    """Verified V120 0x8AF8C / V112 0x8AF50 bound helper.
+
+    Verified source order/thresholds:
+      bit9 3C5@22 -> upper=lower=+22000 (0x46ABE000)
+      else bit7 or F15E[0] or F15E[1] nonzero -> per-channel F146/F14E path
+      else F26 != 0 -> upper=lower=0
+      else 3C2@38==0 or 3E9/3E8@38!=0 or L>0.9 -> upper=U, lower=L
+      else upper=+3E6/3E5@08, lower=-3E6/3E5@08
+    The per-channel loop updates F14E[0..1] only when L<=0.9 (0 and 1
+    alternate index 1-r in F146); when L>0.9 all four F14E entries are
+    written with L.  Summation includes F146[r] when bit7 or F15E[r] is
+    nonzero, otherwise F14E[r] only for r in {0,1}; entries 2/3 are skipped
+    when bit7=0 and their F15E entry is zero.  Array total is capped at 22000.
+    """
+    bit7 = int(flags.get('bit3c5_7', 0))
+    bit9 = int(flags.get('bit3c5_9', 0))
+    f15e = flags.get('f15e', flags.get('f15e_nonzero', [0, 0, 0, 0]))
+    if isinstance(f15e, int):
+        f15e = [f15e, 0, 0, 0]
+    f15e = (list(f15e) + [0, 0, 0, 0])[:4]
     if bit9:
-        up = lo = 88000.0
-    elif bit7 or f15e:
-        # per-channel array sum path (arrays persist, not modelled fully); synthetic cap
-        up = 88000.0; lo = flags.get('array_sum', 0.0)
+        up = lo = 22000.0
+    elif bit7 or f15e[0] or f15e[1]:
+        if s.l > 0.9:
+            s.f14e = [s.l, s.l, s.l, s.l]
+        else:
+            # loop processes r=0,1 ((r & 0xFFFE) == 0); index in F146 is 1-r
+            for r in (0, 1):
+                s.f14e[r] = max(inp - s.f146[1 - r], 0.0)
+        total = 0.0
+        for r in range(4):
+            if bit7 or f15e[r]:
+                total += s.f146[r]
+            elif (r & 0xFFFE) == 0:
+                total += s.f14e[r]
+        up = 22000.0
+        lo = min(total, 22000.0)
     elif s.f26 != 0:
-        up = 0.0; lo = 0.0
+        up = lo = 0.0
     elif s.flag38 == 0 or s.flag3e9 != 0 or s.l > 0.9:
         up = s.u; lo = s.l
     else:
-        up = flags.get('scale', 0.0); lo = -flags.get('scale', 0.0)
+        up = s.scale_3e; lo = -s.scale_3e
     s.b_up = s.b_up + 0.7 * (up - s.b_up)
     s.b_lo = s.b_lo + 0.7 * (lo - s.b_lo)
     if inp > s.b_up: out = s.b_up
@@ -300,6 +339,13 @@ def factor_update(s: State, val: float, inp: RegInput, flags: dict, variant: str
 
 def reg_v120(s: State, inp: RegInput, flags: dict | None = None):
     flags = flags or {}
+    # Optional wiring for offline flag scenarios (handler/status writes are
+    # separate; these aliases keep synthetic scenarios explicit).
+    if 'flag38' in flags: s.flag38 = int(flags['flag38'])
+    if 'flag3e9' in flags: s.flag3e9 = int(flags['flag3e9'])
+    if '3e9_38' in flags: s.flag3e9 = int(flags['3e9_38'])
+    if '3e8_38' in flags: s.flag3e9 = int(flags['3e8_38'])
+    if 'scale' in flags and s.scale_3e == 0.0: s.scale_3e = float(flags['scale'])
     # ramps
     s.u = s.u + 0.7 * (s.t_up - s.u)
     s.l = s.l + 0.7 * (s.t_lo - s.l)
@@ -403,7 +449,7 @@ def reg_v120(s: State, inp: RegInput, flags: dict | None = None):
     r = factor_update(s, -h, inp, flags, 'v120')
     s.final_arg = r
     # post-allocation flags (0x87dc9-0x87df2)
-    if s.flag38 != 0 and not flags.get('bit3c5_7') and not flags.get('bit3c5_9') and flags.get('3e9_38', 0) == 0:
+    if s.flag38 != 0 and not flags.get('bit3c5_7') and not flags.get('bit3c5_9') and s.flag3e9 == 0:
         s.flags2e = 1; s.flags2f = 1
     else:
         if h < 0.0:
@@ -416,6 +462,11 @@ def reg_v120(s: State, inp: RegInput, flags: dict | None = None):
 
 def reg_v112(s: State, inp: RegInput, flags: dict | None = None):
     flags = flags or {}
+    if 'flag38' in flags: s.flag38 = int(flags['flag38'])
+    if 'flag3e9' in flags: s.flag3e9 = int(flags['flag3e9'])
+    if '3e9_38' in flags: s.flag3e9 = int(flags['3e9_38'])
+    if '3e8_38' in flags: s.flag3e9 = int(flags['3e8_38'])
+    if 'scale' in flags and s.scale_3e == 0.0: s.scale_3e = float(flags['scale'])
     s.u = s.u + 0.7 * (s.t_up - s.u)
     s.l = s.l + 0.7 * (s.t_lo - s.l)
     s.f2c = s.f2c + 0.05 * ((inp.y - inp.c) - s.f2c)
@@ -484,7 +535,7 @@ def reg_v112(s: State, inp: RegInput, flags: dict | None = None):
     r = factor_update(s, -h, inp, flags, 'v112')
     s.final_arg = r
     # post-allocation flags (0x886eb-0x88727)
-    if s.flag38 != 0 and not flags.get('bit3c5_7') and not flags.get('bit3c5_9') and flags.get('3e8_38', 0) == 0:
+    if s.flag38 != 0 and not flags.get('bit3c5_7') and not flags.get('bit3c5_9') and s.flag3e9 == 0:
         if s.l < 0.9:
             s.packet26 = -1.0
         s.flags28 = 1; s.flags29 = 1
@@ -867,7 +918,213 @@ def active_feedback_experiments():
     print('    (V120) / 3C4@22 (V112); physical meaning of the getter remains open.')
 
 
+# ---------------- verified per-channel arrays and allocators (2026-12-22) ----------------
+def populate_f146(scale_3c5_04: float, ef00: list[float]) -> list[float]:
+    """Verified V120 0x887C0/V112 0x889D0 array population:
+    F146[i] = max(3C5@04 * EF00[i], 0.001)  (0x3A83126F floor).
+    F146 is a non-negative per-channel power/limit reference; EF00[0..3] are
+    per-channel DS feedback values (physical labels unresolved)."""
+    vals = (list(ef00) + [0.0] * 4)[:4]
+    return [max(float(scale_3c5_04) * float(v), 0.001) for v in vals]
+
+
+def allocator_limits(s: State, variant: str, final_arg: float, flags: dict | None = None):
+    """Verified V120 0x876AA / V112 0x87BEB charge/discharge limit output.
+
+    Input final_arg is the signed scalar after helper/factor (not a direct
+    watt command).  Outputs:
+      V120 3CF@26 (negative/charge limit) and 3CF@28 (positive/discharge);
+      V112 3CE@26/3CE@28; offset state 3C2@3A (V120) / 3C2@22 (V112).
+    Special branch sets +/-22000 and clears offset when:
+      3B7@1E != 0 (V112 3B7@16), or 3DF/3DE@36/37 bits 5/6 set, or
+      mode 3DF@33/3DE@34 == 1.
+    Otherwise offset updates by 5 per pass (>=0, <=22000) from comparison of
+      3B9@1E with (3B7@2C - 10) for V120 (V112 3B7@24).
+    If final_arg > 0: @28=min(final_arg,22000), @26=-440-offset.
+    If final_arg <=0: @28=+440, @26=max(final_arg-offset,-22000).
+    """
+    flags = flags or {}
+    r4 = float(final_arg)
+    if variant == 'v112':
+        b1e_key = ('3b7_16', 'b3b7_1e')
+        b2c_key = ('3b7_24', 'b3b7_2c')
+        m33_key = ('3de34', '3df33')
+        blk5_key = ('3de37_b5', '3df36_b5')
+        blk6_key = ('3de37_b6', '3df36_b6')
+    else:
+        b1e_key = ('3b7_1e', 'b3b7_1e')
+        b2c_key = ('3b7_2c', 'b3b7_2c')
+        m33_key = ('3df33',)
+        blk5_key = ('3df36_b5',)
+        blk6_key = ('3df36_b6',)
+    def fg(keys, default=0.0):
+        for k in keys:
+            if k in flags:
+                return flags[k]
+        return default
+    special = (fg(b1e_key, 0.0) != 0.0 or bool(fg(blk5_key, 0)) or
+               bool(fg(blk6_key, 0)) or fg(m33_key, 0.0) == 1.0)
+    if special:
+        s.offset_3c2_3a = 0.0
+        s.charge_limit_cf26 = -22000.0
+        s.discharge_limit_cf28 = 22000.0
+    else:
+        b9 = float(fg(('b3b9_1e', '3b9_1e'), 0.0))
+        b2c = float(fg(b2c_key, 0.0))
+        if b9 > b2c - 10.0:
+            s.offset_3c2_3a = clamp(s.offset_3c2_3a + 5.0, 0.0, 22000.0)
+        elif s.offset_3c2_3a > 5.0:
+            s.offset_3c2_3a = clamp(s.offset_3c2_3a - 5.0, 0.0, 22000.0)
+        if r4 > 0.0:
+            s.discharge_limit_cf28 = min(r4, 22000.0)
+            s.charge_limit_cf26 = -440.0 - s.offset_3c2_3a
+        else:
+            s.discharge_limit_cf28 = 440.0
+            s.charge_limit_cf26 = max(r4 - s.offset_3c2_3a, -22000.0)
+    return {'offset': s.offset_3c2_3a,
+            'charge_limit': s.charge_limit_cf26,
+            'discharge_limit': s.discharge_limit_cf28}
+
+
+def channel_allocation_counterfactual(total_limit: float, channel_states,
+                                      allocation_count: int = 4,
+                                      per_channel_factor: float = 1.0) -> dict:
+    """Structural counterfactual only: 876AA/87BEB process a channel body only
+    when state byte (F47F/F43F stride 0x40) is 3 or 4; 888F9/88731 use
+    3C5@17 (uint16 count) and per-channel factors F2D6/F108 / F296/F1C8.
+    Equal split over allocation_count is stated as a scenario assumption, not
+    a claimed proven converter-sharing equation."""
+    states = (list(channel_states) + [0] * 4)[:4]
+    active = [i for i, st in enumerate(states) if st in (3, 4)]
+    count = max(1, int(allocation_count))
+    share = float(total_limit) / count
+    delivered = sum(share * float(per_channel_factor) for _ in active)
+    return {'active_channel_indices': active,
+            'active_count': len(active),
+            'allocation_count': count,
+            'per_channel_share': share,
+            'per_channel_factor': float(per_channel_factor),
+            'structural_delivered_estimate': delivered}
+
+
+def passive_minimum_experiments():
+    print('== PASSIVE MINIMUM: VERIFIED HELPER / ARRAY / ALLOCATOR MODEL ==')
+    print('All feedback/array/flag inputs below are explicit scenarios, not')
+    print('measured runtime internal values; no fitted physical constants.')
+    print('Reset U/L = +/-22000; handler clamp +/-88000; schedule targets 0/50/400.')
+
+    print('\n-- Q. Verified steady helper/factor at settled L>0.9 (default flags) --')
+    for blo in (50, 100):
+        inp = RegInput(en=1, count=1)
+        s = steady('v120', 0, blo, 400, inp)
+        sv = steady('v112', 0, blo, 400, inp)
+        print(f'Blo={blo:>3} | V120 helper={s.helper_out:7.2f} final={s.final_arg:7.2f} factor={s.factor:.3f} '
+              f'U={s.u:7.2f} L={s.l:7.2f} | V112 helper={sv.helper_out:7.2f} final={sv.final_arg:7.2f} '
+              f'factor={sv.factor:.3f} 3B7@26={sv.packet26:8.2f}')
+
+    print('\n-- R. Helper source gate at steady L>0.9 / L<=0.9 --')
+    cases = [
+        ('default Blo=50 flag38=0', dict(blo=50, flags={})),
+        ('default Blo=50 flag38=1', dict(blo=50, flags={'flag38': 1})),
+        ('default Blo=50 flag38=1 3e9=1', dict(blo=50, flags={'flag38': 1, 'flag3e9': 1})),
+        ('default Blo=50 f26=1', dict(blo=50, flags={'f26': 1})),
+        ('default Blo=50 bit7 array', dict(blo=50, flags={'bit3c5_7': 1})),
+        ('default Blo=50 bit9', dict(blo=50, flags={'bit3c5_9': 1})),
+        ('default Blo=50 F15E[0]=1', dict(blo=50, flags={'f15e': [1, 0, 0, 0]})),
+        ('default Blo=50 F15E=[1,1,0,0]', dict(blo=50, flags={'f15e': [1, 1, 0, 0]})),
+        ('default Blo=50 F15E=[1,1,1,1]', dict(blo=50, flags={'f15e': [1, 1, 1, 1]})),
+        ('default Blo=50 F15E=[0,0,1,0]', dict(blo=50, flags={'f15e': [0, 0, 1, 0]})),
+    ]
+    # Explicit per-channel arrays: four equal 12.5 W references.
+    f146 = populate_f146(1.0, [12.5, 12.5, 12.5, 12.5])
+    for name, kw in cases:
+        flags = dict(kw['flags'])
+        s = State(f146=list(f146))
+        # Direct steady schedule application then settle with explicit state.
+        handler_v120(s, 400, kw['blo'], 0, flag=1)
+        if 'f26' in flags:
+            s.f26 = int(flags['f26'])
+        for _ in range(1500):
+            reg_v120(s, RegInput(en=1, count=1), flags)
+        print(f'{name:<30} | helper={s.helper_out:8.2f} final={s.final_arg:9.2f} '
+              f'b_up={s.b_up:8.2f} b_lo={s.b_lo:8.2f} factor={s.factor:.3f}')
+
+    print('\n-- S. Per-channel array path exact gating (F146=[12.5]*4, Blo=50/100) --')
+    for blo in (50, 100):
+        for label, flags in [
+            ('bit7=1', {'bit3c5_7': 1}),
+            ('F15E=[1,0,0,0]', {'f15e': [1, 0, 0, 0]}),
+            ('F15E=[1,1,0,0]', {'f15e': [1, 1, 0, 0]}),
+            ('F15E=[1,1,1,1]', {'f15e': [1, 1, 1, 1]}),
+            ('F15E=[0,0,1,0]', {'f15e': [0, 0, 1, 0]}),
+        ]:
+            s = State(f146=list(f146))
+            handler_v120(s, 400, blo, 0, flag=1)
+            for _ in range(1500):
+                reg_v120(s, RegInput(en=1, count=1), flags)
+            print(f'Blo={blo:>3} {label:<17} | helper={s.helper_out:8.2f} '
+                  f'final={s.final_arg:9.2f} F14E={[round(x,2) for x in s.f14e]}')
+
+    print('\n-- T. Single active channel array-sum counterfactual (Blo independent) --')
+    # 12.5 W = exact equal share of 50 W over 4 channels, no fitted parameter;
+    # inactive entries stay at verified 0.001 floor.
+    f146_one = populate_f146(1.0, [12.5, 0.0, 0.0, 0.0])
+    for blo in (50, 100):
+        s = State(f146=list(f146_one))
+        handler_v120(s, 400, blo, 0, flag=1)
+        for _ in range(1500):
+            reg_v120(s, RegInput(en=1, count=1), {'bit3c5_7': 1})
+        lim = allocator_limits(s, 'v120', s.final_arg, {'b3b9_1e': 0.0, 'b3b7_2c': 10.0})
+        print(f'Blo={blo:>3} bit7=1 F146=[12.5,.001,.001,.001] | helper={s.helper_out:8.3f} '
+              f'final={s.final_arg:9.3f} cf26={lim["charge_limit"]:9.3f} cf28={lim["discharge_limit"]:7.1f}')
+
+    print('\n-- U. Allocator 876AA/87BEB limits and channel selection --')
+    for final_arg in (-100.0, -50.0, -12.5, 0.0, 25.0):
+        s = State()
+        lim = allocator_limits(s, 'v120', final_arg, {'b3b9_1e': 0.0, 'b3b7_2c': 10.0})
+        sv = State()
+        limv = allocator_limits(sv, 'v112', final_arg, {'3b9_1e': 0.0, '3b7_24': 10.0})
+        print(f'final_arg={final_arg:7.1f} | V120 3CF@26={lim["charge_limit"]:8.2f} '
+              f'3CF@28={lim["discharge_limit"]:7.1f} offset={lim["offset"]:4.1f} | '
+              f'V112 3CE@26={limv["charge_limit"]:8.2f} 3CE@28={limv["discharge_limit"]:7.1f}')
+    for states in ([4, 4, 4, 4], [3, 0, 0, 0], [4, 0, 0, 0], [0, 0, 0, 0]):
+        c = channel_allocation_counterfactual(50.0, states, allocation_count=4)
+        print(f'channel states={states} | processed={c["active_channel_indices"]} '
+              f'share={c["per_channel_share"]:6.2f} structural_delivered={c["structural_delivered_estimate"]:6.2f}')
+
+    print('\n-- V. Preserved ARI/Labor window targets vs verified branches --')
+    targets = [
+        ('ARI S1 08:52', 50, 10.815),
+        ('ARI S2 09:02', 100, 10.969),
+        ('ARI L12 10:14', 50, 50.024),
+        ('Labor C 20:22', 50, 44.333),
+    ]
+    print('Window           Blo  observed_W  default_final  one_channel_share  four_channel_share')
+    for name, blo, obs in targets:
+        s = steady('v120', 0, blo, 400, RegInput(en=1, count=1))
+        print(f'{name:<16} {blo:>4} {obs:10.3f} {s.final_arg:14.2f} {blo/4:18.2f} {blo:18.2f}')
+    print('  S1 vs S2: observed mean changes only +0.154 W when Blo 50->100;')
+    print('  default helper predicts -50 -> -100.  Active non-default helper array')
+    print('  (bit7/F15E) ignores Blo and yields the same output for Blo=50 and 100;')
+    print('  JSON premise histograms (raw evidence) are 0/10/20 W bins and do not')
+    print('  independently resolve the hidden F146/EF00/channel state.')
+
+    print('\n-- W. Downstream trace beyond final_arg (verified static) --')
+    print('  V120 0x876AA (V112 0x87BEB) receives final_arg, calls init')
+    print('  0x8B739/0x8B665 and feedback 0x888F9/0x88731, writes 3CF/3CE@26/28.')
+    print('  Per-channel loop handles state 3 or 4 only; 89571/891BC updates')
+    print('  channel records/counters and reciprocal reference F45A/F41A.')
+    print('  V120 0x91A02 consumes 3CF@26/28 as bounds on 3CF@24/@2A; 0x91B0C')
+    print('  and related loops compute per-channel current/power references.')
+    print('  Battery power telemetry is measured separately and can diverge from')
+    print('  final_arg/3CF limits through channel state, per-channel factors/limits,')
+    print('  converter dynamics, BMS availability and reporting quantisation.')
+
+
 if __name__ == '__main__':
+    if '--passive-minimum' in sys.argv:
+        passive_minimum_experiments()
+        sys.exit(0)
     if '--active-feedback' in sys.argv:
         active_feedback_experiments()
         sys.exit(0)

@@ -3,7 +3,11 @@
 `simulate_ds_passive.py` is a standalone Python 3 standard-library model of
 the audited V120005/V112351 DS Passive regulator, CHINT-to-`p45A` reporting
 chain and DM→DS mode-0 feedback quantisation. It is an offline research model,
-not a control implementation and not a device simulator.
+not a control implementation and not a device simulator. The 2026-12-22
+revision corrects the reset U/L values to ±22,000 W, replaces the synthetic
+helper array-sum path with the verified `F146/F14E` loop/gating and
+`3C6@08`/`3E5@08` sources, separates handler `3DF@38` from helper gate
+`3C2@38/2A`, and adds allocator `876AA/87BEB` limit/channel counterfactuals.
 
 ## Verified equations modelled
 
@@ -15,8 +19,15 @@ not a control implementation and not a device simulator.
   integrator terms, helper bound `0.7/pass`, factor `±0.002/pass` and
   post-allocation flags. See
   `docs/research/ari-labor-internal-power-regulation-dc-bus.md` §9.14.
-- **Channel helpers:** `3BD@16` = sum of positive `0xEF46` for states 1/2 or
-  5/sub1; `3BD@18` = unfiltered sum for states 3/4 or 5/sub2.
+- **Channel helpers/arrays:** `3BD@16` = sum of positive `0xEF46` for states
+  1/2 or 5/sub1; `3BD@18` = unfiltered sum for states 3/4 or 5/sub2.
+  `F146[i]=max(3C5@04*EF00[i],0.001)`; helper array path exact `F14E` rewrite
+  and `bit7/F15E[r]` summation/cap rules; helper default sources `U/L`,
+  `±3E6/3E5@08`, `0`, or `+22000` by flag order.
+- **Allocator/downstream:** V120 `876AA` / V112 `87BEB` written limits
+  `3CF/3CE@26/@28` from `final_arg` and offset `3C2@3A/22`, special ±22,000
+  branch, per-channel state 3/4 processing and structural channel-share
+  counterfactual (not a proven equal-sharing equation).
 - **Reporting chain:** CHINT decode/ratio scales, two slots summed, clamped
   `0x1069` bias ±300.224121 W split `/3` per phase, 500-sample average,
   mode-2 10 W packet truncation, `p45A` reporting separated from regulation.
@@ -25,15 +36,19 @@ not a control implementation and not a device simulator.
   `p1C@26` conversion.
 - **Mode-0 feedback (2026-12-22):** V120/V112 `p17`-field selection,
   `i16(0.1*value)` truncation to 10 W steps, V112 hardcoded zero `0x0E`.
-- **Preserved A/B/C targets:** ARI S1 +10.82 W, ARI L12 +50.00 W, Labor
-  2026-12-21 +44.33 W at Passive `0/50/400` (reported registers only, not
-  independent energy-balance validation).
+- **Preserved A/B/C targets:** ARI S1 +10.82 W, ARI S2 +10.97 W at
+  `0/100/400`, ARI L12 +50.00 W, Labor 2026-12-21 +44.33 W at Passive
+  `0/50/400` (reported registers only, not independent energy-balance
+  validation). S1/S2 schedule-independence falsifies default `final=-Blo`
+  as sole explanation at Blo=100.
 
 ## Commands
 
 ```bash
 python3 research/models/simulate_ds_passive.py --extended
 python3 research/models/simulate_ds_passive.py --active-feedback
+python3 research/models/simulate_ds_passive.py --passive-minimum
+python3 research/models/test_ds_passive_invariants.py
 ```
 
 Deterministic expected outputs are checked into `expected/` and compared by

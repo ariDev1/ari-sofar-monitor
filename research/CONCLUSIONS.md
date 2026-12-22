@@ -11,10 +11,17 @@ addresses and evidence classifications remain in `docs/research/`.
   0 W. Historical Labor zero-PV charging was ~30–50 W. No independent
   calibrated AC/DC energy balance exists yet; `E_battery + E_inverter` does
   not close independently.
-- **ARI setpoint non-repeatability:** identical Passive `0/50/400` produced
-  +10.82 W in one preserved ARI window and +50.00 W after a `Blo=320` trigger
-  in another, while pre-trigger schedule writes including `Blo=50/15/30/100`
-  kept battery near 0–20 W. Schedule alone does not determine the result.
+- **ARI setpoint non-repeatability / Blo=50 discrepancy:** identical Passive
+  `0/50/400` produced +10.82 W in one preserved ARI window (settled 0/10/20 W
+  quantised state, 444.7 s) and +50.00 W after a `Blo=320` trigger in another;
+  ARI at verified `0/100/400` still produced only +10.97 W, proving the ~11 W
+  state is independent of Blo 50/100 and that Blo is not a guaranteed physical
+  minimum. Labor at `0/50/400` produced +44.33 W. Static tracing found verified
+  helper override paths (`bit9`, `bit7/F15E` per-channel `F146/F14E` array,
+  `F26`), corrected reset U/L ±22,000 W and factor boundaries, and downstream
+  allocator/channel-state limits (V120 `876AA`/V112 `87BEB` →
+  `3CF/3CE@26/@28` → per-channel 3/4-state control); runtime flags/channel
+  strengths remain unobserved, so no unique cause is claimed.
 - **94.77 W PCC difference reconstructed:** the rounded difference
   (`−106.81 − −12.04 W`) becomes **94.831 W** in the defined raw windows.
   Battery differs only 5.69 W, inverter AC total 0.38 W, and LOAD/EPS differs

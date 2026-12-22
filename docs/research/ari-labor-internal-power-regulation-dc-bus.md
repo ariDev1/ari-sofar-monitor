@@ -5011,3 +5011,277 @@ independent whole-house load. *Unproven:* physical identity of `3B7@06/@08`,
 seconds, and causal uniqueness of the ARI/Labor PCC difference. No
 production ARI behavior, setting, firmware or service was changed; no
 monitoring was started.
+
+### 9.18 Passive minimum `Blo=50` discrepancy: reconstructed premise, corrected helper/factor/array model, downstream allocation and counterfactuals (2026-12-22)
+
+Read-only follow-up to §9.14.8–§9.17. No device, gateway, production
+database, service or configuration was contacted; no physical command,
+inverter setting, firmware or deployment change was made. Raw windows were
+reconstructed directly from the preserved private evidence by
+`research/measurement/analyze_passive_minimum.py`; static equations were
+re-checked against the same official V120005/V112351 DS listings. Reusable
+version-controlled outputs are in `research/models/` and
+`research/measurement/`; private extraction/JSON files remain under
+`.private-evidence/passive-minimum-20261222/` and are not committed.
+
+**Evidence classes used below.** *Verified measured arithmetic:* window
+statistics, histograms, timestamps and readbacks computed from preserved raw
+rows. *Verified static:* instruction-level addresses, branches, scaling,
+thresholds and field sources in the DS/ARM listings. *Probable inference:*
+physical roles/identities of internal registers not directly labelled by
+Modbus telemetry. *Unresolved:* runtime internal flags (`3C5@22`,
+`F15E`, `F146`, channel states, `3B7/3BD/3C4`, allocator counters) and
+independent calibrated battery/AC boundary metering.
+
+#### 9.18.1 Reconstructed premise from preserved raw evidence
+
+`analyze_passive_minimum.py` reconstructs four preserved windows without
+modifying raw rows. All four have passive mode `0x1110=3`, timeout group
+`[0,0]`, zero fault/protection words, complete polling (no gap >5 s), and
+direct schedule readbacks as shown:
+
+| Window | Schedule readback `0x1187` raw | Duration / cycles | Battery mean (min–max) | Battery histogram (10 W bins) | Mean current / V×I | First60 / last60 W |
+|---|---|---:|---|---|---|---|
+| ARI S1 2026-12-19 08:52 | `[0,0,0,50,0,400]` (35 reads) | 444.737 s / 577 | **+10.815 W** (0–20) | 0 W ×74, 10 W ×382, 20 W ×121 | 0.0349 A / 13.846 W | 12.31 / 10.26 |
+| ARI S2 2026-12-19 09:02 | `[0,0,0,100,0,400]` (25 reads) | 321.006 s / 413 | **+10.969 W** (0–20) | 0 W ×57, 10 W ×259, 20 W ×97 | similar low-current state | — |
+| ARI L12 2026-12-19 10:14 | `[0,0,0,50,0,400]` (50 reads) | 671.294 s / 841 | **+50.024 W** (50–70) | 50 W ×840, 70 W ×1 | 0.1318 A / 52.516 W | 50.27 / 50.0 |
+| Labor C 2026-12-21 20:22 | `[0,0,0,50,0,400]` (17 reads; restore `0/0/0` at end) | 212.545 s / 271 | **+44.333 W** (40–60) | 40 W ×154, 50 W ×115, 60 W ×1 | 0.1201 A / 48.681 W | 44.74 / 43.87 |
+
+Additional verified checks:
+
+* ARI S1 had 113 mode-3 reads, 34 scheduling-block corroborations, allowed
+  feed-in/import `[0,0]`, BMS current limits `[266,1333]`
+  (2.66 A / 13.33 A) and BMS alarms `[4096,0]` throughout; S1 slope was
+  −0.0076 W/s with all 577 samples below 50 W. The 0/10/20 W histogram and
+  V×I mean 13.85 W show a **settled, quantised low-power measurement**, not a
+  ramp or schedule interruption artifact.
+* ARI S2 is the decisive control: doubling Blo from 50 to 100 left battery
+  power at 10.969 W (+0.154 W vs S1), including the same 0/10/20 W
+  quantisation. Default DS regulation with settled `L=100>0.9` would produce
+  `final_arg ≈ −100`, so either a non-default helper branch or an internal
+  downstream/plant ceiling independent of Blo is required. Blo alone is not a
+  guaranteed physical battery minimum.
+* ARI L12 at the same 0/50/400 schedule reached +50.024 W after the earlier
+  Blo=320 trigger; Labor C reached +44.333 W at the same 0/50/400 with the
+  same mode/timeout/fault readbacks. The difference cannot be attributed to
+  schedule or mode telemetry.
+* E19 control-readback audit confirms ARI S1 schedule application at
+  08:52:29.517 and no schedule write during the S1 window until 09:00:01;
+  the preserve window starts 2.3 s after the verified write.
+
+#### 9.18.2 Corrected static reset, helper and factor verification
+
+The following corrections supersede specific details in §9.14.8 and the
+pre-2026-12-22 simulator:
+
+1. **Reset versus handler clamps.** Reset `0x89CB3` / `0x89BC8` writes
+   `3C6@02 = +22000` and `3C6@04 = −22000` (`0x46ABE000` /
+   `0xC6ABE000`), not ±88000. The schedule handler still clamps incoming
+   Bup/Blo to ±88000 (`0x47ABE000` / `0xC7ABE000`). Starting from reset,
+   the U/L ramps (`0.7/pass`) must traverse from ±22000 toward the schedule
+   targets; this transient difference does not explain a 444 s settled
+   window.
+2. **Helper bound source selection (`8AF8C` V120 / `8AF50` V112), exact order:**
+   * `3C5@22 bit9` set → upper = lower = `+22000`.
+   * else `3C5@22 bit7` set **or** `F15E[0]` or `F15E[1]` nonzero →
+     per-channel array path (below), upper `+22000`.
+   * else `3C6@26 (F26) != 0` → upper = lower = `0`.
+   * else `3C2@38 == 0` (V112 `3C2@2A == 0`) **or** `3E9@38 != 0` (V112
+     `3E8@38 != 0`) **or** `L > 0.9` → upper = `U` (`3C6@02`), lower = `L`
+     (`3C6@04`).
+   * else → upper = `+3E6@08` (V112 `3E5@08`), lower = `−3E6@08`. The
+     older simulator's synthetic `flags['scale']`/`array_sum` inputs are
+     replaced by the actual `3E6/3E5@08` state word and per-channel arrays.
+   * Bound states `B_up`/`B_lo` (`3C2@12`/`3C2@2C` V120; `3C2@0E`/`3C2@12`
+     V112) each ramp `0.7` toward their selected source; the returned helper
+     value is `clamp(arg, B_lo, B_up)`.
+3. **Per-channel array path (`F146`/`F14E`) verified instruction by
+   instruction.** The helper's array loop processes four channel entries,
+   but the recomputation loop condition `(index & 0xFFFE) == 0` is true
+   only for entries 0 and 1; entries 2/3 keep their prior `F14E` unless
+   `L > 0.9`. When `L > 0.9`, all four `F14E[r]` are written with `L`;
+   when `L <= 0.9`, `F14E[0] = max(arg − F146[1], 0)` and
+   `F14E[1] = max(arg − F146[0], 0)`. The summation loop then adds:
+   * `F146[r]` if `bit7` is set or `F15E[r] != 0`;
+   * otherwise `F14E[r]` only for `r ∈ {0,1}`; entries 2/3 are skipped.
+   The total is capped at `+22000` and becomes the lower source; upper
+   source is `+22000`.
+   `F146` population (`0x887C0`/`0x889D0`, confirmed in the same feedback
+   path) is `F146[i] = max(3C5@04 × EF00[i], 0.001)` (floor constant
+   `0x3A83126F = 0.001`); `EF00[0..3]` and `3C5@04` are DS internal
+   per-channel feedback/value sources, not Modbus telemetry. `F14E` starts
+   from reset/initialisation and persists across passes.
+4. **Why `flag38` is not the handler's 3DF@38 bit.** Handler `8C5E8` writes
+   bit 3 of `3DF@38`, not `3C2@38`. The helper/factor gate byte
+   `3C2@38` (V112 `3C2@2A`) is updated by status function `9037C` (V112
+   `9006B`) to 1 only when all of `3C5@22 bit12`, `3DB@0D != 0`,
+   `3DF@33 == 2` and `3C2@39 bit0` are set; otherwise it is cleared to 0.
+   At settled `Blo=50/100` (`L>0.9`), helper source remains U/L regardless
+   of `flag38`/`flag3e9`; the only difference when `flag38=0` is the factor
+   helper's bypass (`factor=1`), which is the same effective result as the
+   `L>0.9` increment path.
+5. **Derating factor `8C6FE` V120 / `8C3DC` V112.** If `flag38 == 0` or
+   `3C5@22 bit7/bit9` or `flag3e9` is set, factor is forced to 1 and the
+   input passes unchanged. Otherwise:
+   * replacement `val ← −min(b,100)` occurs only when `b <= |y−x|` **and**
+     `L <= 0.9` (boundary `L=0.9` still allows replacement; `b` is
+     `3BD@16`, `x/y` are `3B7@00/@02`);
+   * factor increments by `+0.002` (clamped `[0,1]`) if `b >= 300`, `L >= 0.9`,
+     `x >= −0.01` or `x <= −100`; otherwise decrements by `−0.002`;
+   * output is `factor × val`.
+   At settled `Blo=50/100`, `L > 0.9` makes the factor increment toward 1
+   and blocks `−min(b,100)` replacement, so factor/flag branches alone
+   cannot explain a steady low-power output at `L≈50/100` unless the helper
+   lower bound or downstream state differs.
+6. **Flag writers (static capability, not proven runtime state):**
+   `8C0CA` V120 / `8D154` V112 decode command-`0x20` flag-word bits into
+   `3C5@22 bit7` (bit8), `3C5@22 bit13/14` (bits9/10),
+   `F15E[0/1]` (bits11/12) and `F15A[0/1]` (bits13/14), with low-byte bits
+   0–3 updating per-channel `F257/F217` bit1, gated by `3E9@37 == 0`.
+   The V120 ARM periodic protocol-1 command-`0x20` builder `2A96C` sets
+   bits 8–10 of flag word `0x040003E6` (`Gdes/Blo/Bup` bytes plus flags);
+   no inspected writer sets bits 11/12, so `F15E` is code-reachable but
+   likely zero under this periodic builder unless another writer changes
+   that word. `bit9` (`3C5@22 bit9`) is driven by DS feedback function
+   `8B5D2` (and the corresponding V112 feedback loop) from per-channel `state==4`/`EF00`
+   thresholds, not by the Modbus schedule. `F26` is the 501-consecutive-pass
+   hysteresis flag; at constant Passive `P4=P5=0` it does not turn on.
+   No reviewed documented Modbus setting directly selects these internal
+   flag branches.
+
+#### 9.18.3 Downstream trace beyond `final_arg`
+
+`final_arg` is the signed regulatory scalar after helper clamping and
+derating/factor update; it is **not** a direct battery-watt command and is
+not the Modbus battery-power measurement. Static downstream trace:
+
+* **V120 `0x876AA` / V112 `0x87BEB`** receive `final_arg` and first call
+  per-channel initialisation (`0x8B739` V120 / `0x8B665` V112) and feedback
+  update (`0x888F9` V120 / `0x88731` V112). `888F9/88731` updates a global
+  state `3C6@0C` by `±0.05` per pass (clamped `[0,1]`, direction from
+  `EF08 > F19C` comparison over state-4 channels) and per-channel factors
+  (`F2D6`/`F108` V120; `F296`/`F1C8` V112) from channel feedback, count
+  `3C5@17`, and limits; it uses `1/count` logic and can vary with channel
+  availability without changing the schedule.
+* The allocator then writes charge/discharge limit pair
+  `3CF@26/@28` (V112 `3CE@26/@28`):
+  * special branch (`3B7@1E !=0` V112 `3B7@16`, or `3DF/3DE@36/37` bits 5/6,
+    or mode `3DF@33/3DE@34 == 1`) → `@26 = −22000`, `@28 = +22000`, offset
+    state cleared;
+  * otherwise offset `3C2@3A` (V112 `3C2@22`) updates by ±5 per pass,
+    clamped `[0,22000]`, from comparing `3B9@1E` with `3B7@2C − 10`
+    (V112 `3B7@24`); for `final_arg > 0`: `@28=min(final_arg,22000)`,
+    `@26=−440−offset`; for `final_arg <= 0`: `@28=+440`,
+    `@26=max(final_arg−offset,−22000)`.
+  Thus at offset 0 a charge request `final_arg=−50` gives `3CF@26=−50`;
+  the allocator does not attenuate Blo=50 there; a positive offset makes
+  `@26` **more** negative (more charge magnitude), not less. Special branch
+  can replace the limit with ±22000.
+* **Per-channel loop / current references.** Only channels whose state byte
+  (`0xF47F`/`0xF43F`, stride `0x40` in four channel structs) equals 3 or 4
+  enter the allocator body. Per-channel record fields are updated and
+  per-channel helpers `0x89571` V120 / `0x891BC` V112 run a channel state
+  machine with counters (`F0F4`, `F0EC`, `F0F0`, `F0F8`, `F0C8`, `F110`),
+  thresholds (25/170/200/300/440/780 W-scale constants in the listing),
+  per-channel limits/factors (`F2C8`, `F2D8`, `F2D6`, `F257` bits 2/3/8),
+  and write reciprocal reference `F45A/F41A = F248×F2D6 / max(EF00,1)`.
+  Channel state/composition and BMS/converter availability therefore
+  directly constrain delivered power while the Modbus schedule remains
+  `0/50/400`.
+* **Further limiters and control consumers.** V120 `0x91A02` consumes
+  `3CF@26/@28` as the lower/upper bounds on `3CF@24/@2A` (with base
+  `3CF@2E×3CF@20`; in mode 3DF@33==1 it substitutes fixed 360/−120 bounds);
+  `0x91B0C` and related channel loops compute per-channel current/power
+  references from `3B9@1E`, `EF00/EF40/EF48`, `3C5@22` bit13/14 and
+  `F440` record fields. V112 has the parallel per-channel path around
+  `891BC`/`3CE`. These are intermediate converter/current references, not
+  the battery telemetry value.
+* **Where battery power is measured.** Preserved telemetry fields
+  `battery1_power`, `battery1_current`, `battery1_voltage` (and BMS
+  realtime/current limits) are reported by inverter/BMS registers, not
+  read from `final_arg`/`3C6`/`3CF`. Their 10 W histogram bins and the
+  difference between telemetry mean and `V×I` (S1 10.82 vs 13.85 W; L12
+  50.02 vs 52.52 W; Labor 44.33 vs 48.68 W) quantify only reported-arithmetic
+  mismatch/quantisation; no independent calibrated DC shunt/meter is
+  preserved, so an exact physical conversion from `final_arg` to battery
+  telemetry cannot be closed here.
+
+#### 9.18.4 What `Blo` is and counterfactual offline tests
+
+`Blo` is a **conditional schedule lower-bound target**, not a guaranteed
+physical minimum and not a direct converter command: the handler stores it
+as `Tlo` and the regulation ramps `L` toward it; under the default helper
+branch with settled `L>0.9`, the helper clamps the internal argument to
+`L` and factor=1, giving `final_arg = −H` (e.g. `−50` at Blo=50). That
+chain is conditional on helper flags, per-channel state/factors,
+allocator limits, converter/BMS availability and measurement
+quantisation. ARI S2 (`Blo=100`, battery still ~10.97 W) falsifies treating
+Blo as a guaranteed physical floor; Labor C (+44.33 W at Blo=50) also shows
+target and measured power differ. The verified code contains no reviewed
+documented user register that directly sets the helper flags/array path or
+channel state; internal command `0x20` flag bits are the only located
+writer of `F15E/F15A/3C5@22` high bits, and `bit9`/`F26`/channel states are
+DS internal feedback states.
+
+Counterfactual results from `research/models/simulate_ds_passive.py
+--passive-minimum` (explicit internal inputs only; no fitted physical
+constants; deterministic expected output checked in Git):
+
+| Scenario (steady 0/Blo/400 unless noted) | Verified model result | Interpretation |
+|---|---|---|
+| Default flags, Blo=50 | helper 50, `final_arg=−50`, factor 1 | matches L12 50 W magnitude; contradicts ARI S1 |
+| Default flags, Blo=100 | helper 100, `final_arg=−100`, factor 1 | contradicts ARI S2 ~10.97 W |
+| `flag38=0/1`, `flag3e9=1` at L>0.9 | same U/L helper 50/100, factor 1 | cannot explain S1/S2 |
+| `F26=1` | helper 0, `final_arg=0` | rules out F26 alone for +10.8 W |
+| `3C5@22 bit9=1` | helper 22000, `final_arg=−22000` | extreme charge request; implausible alone at ~11 W |
+| `bit7=1`, `F146=[12.5,12.5,12.5,12.5]` | helper 50, final −50 at Blo=50 **and** Blo=100 | array path ignores Blo; matches L12/Labor scale but not S1 |
+| `bit7=1`, `F146=[12.5,0.001,0.001,0.001]` | helper 12.503, final −12.503 at Blo=50 **and** 100 | one active/qualified channel share; ~1.69 W from S1 mean, within 10 W telemetry bin; S2 ~10.97 also same order |
+| `F15E=[1,0,0,0]` | lower = `F146[0] + Blo` (62.5 at F1460=12.5/Blo=50; 112.5 at Blo=100) | Blo-dependent mixed path |
+| `F15E=[1,1,0,0]` | lower = `F146[0]+F146[1]` (25 with 12.5 each), independent of Blo | exact `F15E[0/1]` gating bypasses Blo |
+| `F15E=[1,1,1,1]` | sum all F146 (50), independent of Blo | array-sum path |
+| `F15E=[0,0,1,0]` | default U/L (50/100), F14E untouched | entries 2/3 alone do not select array path |
+| Allocator `final=−50`, offset 0 | `3CF@26=−50`, `@28=440` | downstream does not reduce Blo=50 via offset limit |
+| Allocator `final=−12.503`, offset 0 | `3CF@26=−12.503` | carries reduced array-path request |
+| Channel states `[4,4,4,4]` vs `[4,0,0,0]` (equal share count 4) | structural delivered 50 vs 12.5 W | verified state 3/4 selection + illustrative equal split; explains ARI-vs-Labor scale pattern but not S2's Blo-independence by itself |
+
+**Unreproducible without hidden runtime state or measurement calibration.**
+No single verified internal change with fixed schedule reproduces all four
+windows exactly using only observed telemetry: ARI S1 10.815 W and S2
+10.969 W are stable across Blo=50→100, pointing to a Blo-independent
+per-channel/array lower bound (e.g. `bit7/F15E` `F146/F14E` path) or a
+Blo-independent downstream channel/plant ceiling; L12 50.024 W and Labor C
+44.333 W are consistent with the default 50 W target with channel/feedback
+derating and 10 W reported quantisation. `F146` depends on unobserved
+`3C5@04` and `EF00[0..3]`; channel states, helper flags (`bit7`,
+`F15E`, `bit9`, `F26`), per-channel factors and allocator counters are not
+in Modbus telemetry. No arbitrary fitted constant is inserted; the 12.5 W
+single-channel value is the exact 50/4 schedule share and the remaining
+differences are bounded as missing internal-state/telemetry uncertainty.
+PCC discrepancy remains a separate DM/CHINT reporting-boundary issue
+(§9.17), not explained by this battery regulation branch.
+
+#### 9.18.5 Reproducible artifacts and validation
+
+* `research/models/simulate_ds_passive.py` now uses reset ±22000, exact
+  helper branch order/per-channel `F146/F14E` semantics, actual
+  `3E6/3E5@08`, separated handler/helper `flag38`, verified factor boundary
+  rules, allocator `876AA/87BEB` limit equations and channel-state
+  counterfactual; new CLI mode `--passive-minimum`.
+* `research/models/test_ds_passive_invariants.py` contains 21 focused
+  invariant tests (reset/handler, helper gates/array gating/floor,
+  factor bypass/replacement/boundaries, default vs array schedule
+  independence, V112 residual, allocator limits/offset/special branch,
+  channel selection).
+* Deterministic expected outputs:
+  `research/models/expected/{simulate_ds_passive_extended_output.txt,active_feedback_output.txt,passive_minimum_output.txt}`;
+  `research/verify_research.sh` checks all three, runs the invariant tests,
+  and when preserved private evidence exists re-runs
+  `analyze_passive_minimum.py` and asserts the reconstructed S1/S2/L12/Labor
+  means and schedule readbacks.
+* **Next decisive evidence:** read-only runtime capture of internal DS
+  state/flags (`3C5@22` bits 7/9/13/14, `F15E/F15A`, `F146/EF00`,
+  `F257/F217` channel flags, channel states, `3C2@38/3A`, `3B7/3BD`) or
+  manufacturer description of the command-`0x20` flag word; synchronized
+  independent calibrated battery DC and AC/PCC metering to separate
+  regulation target, converter delivery and telemetry quantisation. No
+  setting/firmware change is justified without that evidence.
