@@ -14,6 +14,7 @@ Local-first read-only SOFAR HYD monitor: Python 3.12/aiohttp, SQLite schema v9, 
 ## Authoritative locations
 
 - `docs/README.md`: topic → source/test map. `docs/architecture.md`: ownership/runtime flow. Topic contracts live in `docs/`.
+- `research/`: version-controlled reusable research tools, offline models, methodology, conclusions and workstation sync procedure; detailed findings live in `docs/research/`. Private evidence, firmware binaries/listings and raw measurements remain outside Git.
 - Modules: `devices.py` config/interfaces; `runtime.py`+`transport/` reads/construction/ownership/errors; `gateway/` standalone RS485 service; `acquisition*.py`+`scheduling.py`+`identity.py` workers; `catalogue.py`/`decoder.py`/`auxiliary*.py`/`metadata_discovery.py`/`diagnostics.py` domain; `calculations.py`/`derived.py`/`counters.py`/`capability.py`/`evidence*.py` math/views; `storage.py`/`backup.py`/`retention.py` persistence; `web/` API + `web/frontend/` UI; `cli.py`/`chint/` CLI/passive meter.
 - Tests in `tests/` are named by subsystem (`test_modbus_rtu*`, `test_remote_rtu*`, `test_flexible_communication*`, `test_acquisition*`, `test_v092_*`, `test_*_browser.py`). Preserve assertions; add focused synthetic coverage.
 
@@ -67,4 +68,14 @@ In addition:
 
 ## Workflow and publication
 
-Inspect `git status`; edit the smallest authoritative module(s); update focused tests and one authoritative doc when a contract changes; apply the risk-based testing policy above and report the selected tests; preserve compatibility wrappers/legacy config. Local commits only when requested; no merge/push/tag/re-tag/deployment without owner authorization; never rewrite history/published tags. Historical release reports stay in Git history/tags, not the active tree.
+Inspect `git status`; edit the smallest authoritative module(s); update focused tests and one authoritative doc when a contract changes; apply the risk-based testing policy above and report the selected tests; preserve compatibility wrappers/legacy config.
+
+### Research publication (Git)
+
+- Completed research findings, `docs/research/` updates and reusable research tools/models in `research/` must be committed and pushed to the active research branch (`research/external-energy-management` unless the owner changes it) as part of normal task completion, using descriptive logical commits.
+- Research publication and production deployment are independent operations. Committing/pushing research docs or tools does not authorize deployment, service restart, firmware/inverter changes, electrical modification or gateway reconfiguration.
+- Research-only changes require appropriate focused validation (for example `bash research/verify_research.sh`, Python compile checks for changed scripts, documentation/link checks and `git diff --check`), not a full application regression suite.
+- Before reconciling workstations, back up modified/untracked research documents outside Git, preserve findings from both sides and never force-push or rewrite published history/tags. Review and stage explicit files individually; never blindly stage directories.
+- Keep credentials/authorization files/tokens, production configs, private databases, raw experimental evidence, manufacturer firmware binaries/disassembly dumps, personal/device-identifying details and third-party binaries/dependencies outside Git. Follow `research/WORKSTATION_SYNC.md`.
+
+Application code changes retain the safety and publication rules above: local commits only when requested; no merge/tag/re-tag/deployment without owner authorization; never rewrite history/published tags. Historical release reports stay in Git history/tags, not the active tree.

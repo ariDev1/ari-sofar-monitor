@@ -8,6 +8,7 @@ and cleanup history remain available from Git tags/history (e.g. `v0.9.2`,
 ## Start here
 
 - [AGENTS.md](../AGENTS.md) — concise agent entry point, invariants and commands.
+- [Version-controlled research directory](../research/README.md) — methodology, reusable models/scripts, conclusions and ARI/Labor workstation sync procedure.
 - [Architecture](architecture.md) — runtime boundaries, source ownership, data flow and invariants.
 - [README](../README.md) — installation, operation, CLI, backup and security overview.
 - [Web API](web-api.md) — `/api/v1` and WebSocket contracts, compact/full modes and exports.
