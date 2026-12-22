@@ -28,6 +28,7 @@ PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_aut
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_state_specific_authority.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_live_operating_point.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_charging_preset.py
+PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_historical_replay.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/firmware/test_migration_assessment.py
 
 echo "[4/8] Measurement analyzers (only if preserved private evidence exists)"
@@ -435,6 +436,33 @@ print('  ARI charging-preset physical execution checks passed')
 PY7C
 else
   echo "  skipped ARI charging-preset smoke check: bundle not present"
+fi
+
+if [ -f "$PRESET_BUNDLE/telemetry/cycles.jsonl.gz" ] && \
+   [ -f "$PRESET_BUNDLE/audit/control-audit.sqlite" ] && \
+   [ -f "$SUPP_BUNDLE/telemetry/cycles.jsonl.gz" ] && \
+   [ -d "$EVIDENCE_ROOT/ari-live-operating-point-20261222T145520Z" ]; then
+  echo "[7d/8] Optional private-evidence: ARI historical chronology and timing"
+  python3 research/measurement/analyze_ari_historical_replay.py \
+    --output "$TMP/ari-historical-replay.json" >/dev/null
+  python3 - "$TMP/ari-historical-replay.json" <<'PY7D'
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j['contract'] == 'ari_historical_replay_analysis_v1'
+orig = j['original_manual_session']
+assert len(orig['commands']) == 12
+assert abs(orig['command_to_command_total_hold_s'] - 1004.233) < 1e-6
+assert abs(orig['commands'][7]['command_to_command_s'] - 434.324) < 1e-6
+assert abs(orig['commands'][8]['command_to_command_s'] - 433.672) < 1e-6
+assert orig['commands'][7]['windows']['complete_settled_interval']
+assert len(j['automated_preset_timing']['matched_points']) == 3
+assert j['automated_preset_timing']['matched_points']['150']['preset_settled_tail_to_next_s'] < 1.0
+assert 'SET' not in j['firmware_timing_report']
+assert len(j['historical_replay_preset_plan']['stages']) == 9
+print('  ARI historical chronology analysis checks passed')
+PY7D
+else
+  echo "  skipped ARI historical chronology smoke check: bundles not present"
 fi
 
 echo "[8/8] Research script path hygiene check"

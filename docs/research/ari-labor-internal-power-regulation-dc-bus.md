@@ -6714,3 +6714,226 @@ manual 150 W ≥60 s), while recording Emonio P3 per-phase, receive-only native
 CHINT GRID-branch and independent calibrated DC battery clamp/shunt data with
 UTC offsets and raw SOFAR words. No setting, firmware, capacitor, preset or
 service change is justified before that measurement.
+
+### 9.26 Historical 100 W charging replay: complete per-command chronology, firmware timing boundaries and additive supervised preset (2026-12-22)
+
+Read-only offline reconstruction of the preserved 2026-12-22 manual ARI
+experiment (`cc33d297-f367-4ee2-92a7-1823ba60627e`, commands 336–347), the
+automated preset (`aa28b882-726b-46e9-96d9-94e112ffef35`) and the two
+preserved supplemental sessions (`054ff3bb…`, `6bc55b5a…`) was completed to
+define the additive supervised **Historical 100 W charging** preset. All
+inputs were existing preserved private bundles; the reusable analyzer is
+`research/measurement/analyze_ari_historical_replay.py` with synthetic test
+`test_ari_historical_replay.py` (sanitized output remains private; no
+production database, device, gateway, service, acquisition or operator
+session was touched during the active physical experiment). Per operator
+direction no deployment, service restart or production configuration change
+was performed.
+
+#### 9.26.1 Verified manual command sequence and historical holds
+
+Every original command was FC16 acknowledged and immediately FC03 readback
+verified (`match=true`, exact raw words). The preset-defining first nine
+commands through the completed historical 100 W dwell are:
+
+| # | Audit ID | UTC command time | Raw words / target | Historical command-to-command hold |
+|---:|---:|---|---|---:|
+| 1 | 336 | 14:46:01.414 | `0x1110 [3]` Passive mode 3 (stored 0/0/0) | **6.074 s** |
+| 2 | 337 | 14:46:07.488 | `0x1187 [0,0,0,166,0,400]` Gdes 0 / Blo 166 / Bup 400 | **25.009 s** |
+| 3 | 338 | 14:46:32.497 | `[0,103,0,166,0,400]` Gdes +103 / Blo 166 / Bup 400 | **17.930 s** |
+| 4 | 339 | 14:46:50.427 | `[65535,65473,0,166,0,400]` Gdes −63 / Blo 166 / Bup 400 | **25.521 s** |
+| 5 | 340 | 14:47:15.948 | `[65535,65436,0,166,0,400]` Gdes −100 / Blo 166 / Bup 400 | **30.235 s** |
+| 6 | 341 | 14:47:46.183 | `[65535,65436,0,200,0,400]` Gdes −100 / Blo 200 / Bup 400 | **15.405 s** |
+| 7 | 342 | 14:48:01.588 | `[65535,65436,0,350,0,400]` activation Blo 350 | **16.063 s** |
+| 8 | 343 | 14:48:17.651 | `[65535,65436,0,150,0,400]` intermediate Blo 150 | **434.324 s** |
+| 9 | 344 | 14:55:31.974 | `[65535,65436,0,100,0,400]` final Blo 100 | **433.672 s** |
+| — | 345 | 15:02:45.646 | `[65535,65436,0,110,0,400]` Blo 110 | 51.646 s |
+| — | 346 | 15:03:37.292 | restoration schedule `[0,0,0,0,0,0]` | 1.408 s |
+| — | 347 | 15:03:38.699 | restoration mode `[0]` | 0.110 s to session end |
+
+The nine preset-defining holds sum to **1004.233 s** (16 min 44.233 s). The
+final 100 W hold is the command-to-command interval to the historical Blo=110
+command (433.672 s). Blo=110 followed the complete 100 W dwell and preceded
+restoration; it is intentionally **not** a tenth replay stage, and the
+historical preset ends after the verified 100 W dwell, leaving exact
+restoration to the existing **Restore & finish** workflow. The five
+pre-trigger commands 337–341 are explicitly documented verified stages
+(not silently added) because the objective is complete temporal and internal
+regulation-state reproduction; §9.24 already showed they are not required to
+reach the 350 W trigger from a clean 0/0/0 state.
+
+#### 9.26.2 Per-command electrical chronology and window evaluation
+
+All twelve preserved commands were evaluated separately over the initial
+fresh response, settling (all-metric battery/inverter/PCC tolerance ≥20 W),
+first 30 s, first 60 s, one-minute intervals and complete settled interval;
+missing/paused samples remain missing. Key settled-after-5 s means (SOFAR
+signs; battery +charge, inverter +AC output, PCC raw −import) and timing:
+
+| Audit ID / state | Hold s | First fresh s | Settling s | Battery W | Inverter total W | PCC raw total W | Load W | DC bus V | Residual P W |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 336 mode 3 (stored 0/0/0) | 6.074 | 1.251 | 5.093 | +10.00 | 0.00 | −50.00 | 180.0 | — (n=2) | +10.00 |
+| 337 Blo166 Gdes 0 | 25.009 | 1.265 | 1.265 | +9.29 | +10.00 | −50.00 | 180.0 | 679.7 | +19.29 |
+| 338 Blo166 Gdes +103 | 17.930 | 1.265 | 1.265 | +8.89 | +10.00 | −50.00 | 180.0 | 679.7 | +18.89 |
+| 339 Blo166 Gdes −63 | 25.521 | 1.267 | 1.267 | +13.57 | +9.31 | −50.69 | 180.0 | 679.3 | +22.86 |
+| 340 Blo166 Gdes −100 | 30.235 | 1.252 | 1.252 | +12.57 | +10.00 | −50.00 | 180.0 | 679.6 | +22.57 |
+| 341 Blo200 Gdes −100 | 15.405 | 1.270 | 1.270 | +15.71 | +8.00 | −50.00 | 180.0 | 679.6 | +23.57 |
+| 342 activation Blo350 | 16.063 | 1.283 | **5.139** | +350.00 | −327.50 | −399.38 | 180.0 | 678.1 | +22.67 |
+| 343 intermediate Blo150 | 434.324 | 1.265 | **4.436** | +150.00 | −129.23 | −201.81 | 180.4 | 678.5 | +20.77 |
+| 344 final Blo100 | 433.672 | 1.249 | **3.807** | +100.00 | −82.57 | −153.23 | 175.7 | 678.3 | +17.43 |
+| 345 Blo110 | 51.646 | 1.297 | — (not in ref map) | +110.00 | −95.90 | −170.00 | 170.0 | 677.9 | +14.10 |
+
+The pre-trigger low branch (337–341) stayed pinned at ~9–16 W battery and
+~8–10 W inverter despite large Gdes changes, with only 10 W quantisation
+scatter; the high-Blo=350 command then triggered the 1:1 Blo-tracking regime
+within 5.139 s. The output settles to 350/150/100 W in 5.14/4.44/3.81 s;
+each first fresh telemetry cycle appears ~1.25–1.30 s after the command
+(consistent with acquisition cadence plus command/poll phase).
+
+**Comparison with the automated four-stage preset (§9.24).** The existing
+`Activate 100 W charging` preset reproduced the settled total points closely
+(new − original): battery 0 W at all three stages; inverter total +4.17 W
+(350 W), −4.10 W (150 W), −1.29 W (100 W); PCC raw total −0.62 W, −8.19 W,
+−2.55 W; DC bus −3.50/−5.12/−2.86 V; load −20.0/−20.45/−4.0 W; residual
++2.33/−4.10/−1.29 W. Its timing differed materially: command-to-command
+dwells were 6.367 s (350), **5.166 s (150)** with only **0.732 s** settled
+tail before the next write, and 126.429 s (100 W to operator mode 0) with
+122.614 s settled tail, versus historical 16.063/434.324/433.672 s. Its
+150 W settled tail also showed transitional system-load/DC-bus values
+(160.0 W load, 673.4 V DC vs historical 180.4 W, 678.5 V). Thus the existing
+preset reached the historical 100 W reported point but neither sustained the
+intermediate historical dwell nor reproduced the full temporal path.
+
+**Supplemental preserved sessions.** `054ff3bb…` (15:07:47–15:10:48 UTC):
+mode 3 then Blo=100/Gdes=0 stayed low-branch (+9.05 W battery, +10 W
+inverter, −51.43 W PCC); Blo=338 triggered +340/−313.64/−373.64 W; Blo=100
+after trigger settled +100/−80.0/−153.02 W; Blo=304 settled
++300/−287.08/−361.25 W; Blo=100/Gdes=−100 settled +100/−89.13/−155.22 W.
+`6bc55b5a…` (15:12:16–15:14:36 UTC): after restoration and new session,
+Blo=50/Gdes=0 remained low-branch (+4.63 W battery, +9.87 W inverter,
+−56.40 W PCC), confirming no persistent high-Blo trigger state survived the
+mode-0/restoration boundary. Both sessions ended restored. Later operator
+telemetry/audit evidence remains preserved in production storage untouched;
+it was not re-queried during the active control session.
+
+#### 9.26.3 Firmware timing: confirmed static structure versus unproven wall-clock rate
+
+**Confirmed static (prior disassembly §9.14/§9.17/§9.18, unchanged).**
+V120 DS calls regulation function `0x87BA5` once per enabled main-background
+loop pass from `0x8F167`; schedule handler `0x8C5E8` parses the B2/00
+Gdes/Blo/Bup frame; helper bounds `0x8AF8C` ramps at 0.7/pass; filter gain
+0.05/pass; output slew ±445/pass; factor 0.002/pass; hysteresis/deadband
+counters 500 passes (updates on the >500 pass), dwell counters 600 passes
+(updates on >600), sum-update divider 5 passes (50 only if `3C5@22 bit6`),
+and CHINT 500-sample average. These are **pass counts, not seconds**. DS
+startup `0x89CB3` resets state only at initialization; later Passive schedule
+writes and mode transitions do not reset filters, counters, latches `F26`,
+helper bounds or derating factor.
+
+**Identical-schedule rewrite (static vs physical).** Re-writing identical
+`0x1187/6` values re-enters `0x8C5E8` with flag 1 and rewrites
+Gdes/targets/P4/P5 plus the `|Gdes+H|>9` status bit, but does not clear the
+DS filters/counters/latches. It is therefore not a state reset and cannot be
+assumed to be a watchdog keepalive (stored Passive timeout is 0/0 disabled;
+no keepalive read/write is introduced). No preserved primary bundle isolates
+a controlled identical-schedule rewrite, so its physical convergence effect
+remains **unproven** and is not used by the historical preset.
+
+**Confirmed reported timing observations.** Across original manual,
+automated preset and supplemental transitions, reported battery reaches a
+new Blo track in ~3–5 s after write, with the first fresh cycle at ~1.25–1.3 s
+and full all-metric settling ~3.8–5.8 s; independent repeats (350/150/100)
+agree within ~1 s. These values include telemetry cycle latency, RS485/poll
+cadence, ARM→DS update and physical current-loop/plant response.
+
+**Unproven / not inferable.** Exact wall-clock DS pass rate (CPU clock,
+interrupt load and blocking calls uncalibrated), exact runtime internal
+flags/counters/filters/feedback values, whether a specific >500/>600-pass
+branch had elapsed during the 434 s holds, and whether identical-schedule
+rewrite changes convergence. The long historical dwells reproduce the
+observed temporal/internal-state path under supervision, but the preserved
+evidence does not support claiming a deterministic DS timer or a unique
+hidden-state explanation.
+
+#### 9.26.4 Additive historical preset, automatic research record and validation
+
+The new backend-declared preset `historical_100w_charging` — **Historical
+100 W charging** — is additive; `activate_100w_charging` (**Activate 100 W
+charging**) is unchanged. It declares the nine verified stages above with
+their exact raw words and monotonic `hold_s` (6.074, 25.009, 17.930, 25.521,
+30.235, 15.405, 16.063, 434.324, 433.672 s; total 1004.233 s), plus
+per-stage historical settled reference metrics. It uses only the existing
+authorized `propose → review → apply` path for every write, preserves
+readback/uncertainty/audit/restoration controls, and refuses:
+
+* non-restored starting configuration (requires mode 0, schedule 0/0/0,
+  timeout 0/0);
+* nonzero stored Passive timeout/action (no undocumented keepalive/reset);
+* insufficient command budget (9 preset writes + projected restoration
+  writes must fit with reserve), insufficient authorization/session time
+  (`estimated_max_duration_s` 1030 s + 60 s restoration reserve), missing
+  scopes, active session conflict, recovery/uncertain writes or wrong
+  device/firmware.
+
+Historical execution uses monotonic deadlines anchored at each command start:
+verification time counts inside the hold and the runner **never advances
+early when a target is reached**; stages 7–9 retain activation/intermediate/
+near-100 W response verification, and all stages require fresh zero-PV
+telemetry. Continuous supervision during holds stops on cancellation,
+telemetry staleness/missing cycle/PV nonzero, authorization/session expiry or
+restoration reserve, active/unmapped fault or incomplete fault coverage, BMS
+protection bits, missing BMS protection words, non-positive charge-current
+limit or explicit BMS charge-permission denial. No new write path, retry,
+auto-restore, automatic physical experiment or extra device polling was
+added.
+
+On every historical execution the runner automatically preserves a local
+private research record under the production-data sibling directory
+`control-research-records/<record_id>/` (configurable for tests): immutable
+`record.json` with per-stage command/readback/hold timing and evaluations,
+gzipped raw persisted telemetry/auxiliary/control-audit/System-Log snapshots
+for the experiment window (using existing measurement infrastructure,
+read-only), `manifest.json` and `SHA256SUMS` (mode 0700/0600). Each stage is
+evaluated separately over `initial_response`, `settling`, `first_30s`,
+`first_60s`, `one_minute_intervals` (partial final interval flagged) and
+`complete_settled_interval`, preserving missing counts. Six outcomes remain
+explicit and distinct:
+
+* **A** historical register sequence and monotonic timing reproduced;
+* **B** historical battery response at SOFAR-reported telemetry (no
+  independent DC meter);
+* **C** historical inverter AC operating point at SOFAR-reported total
+  (no independent AC terminal meter);
+* **D** historical SOFAR-reported PCC operating point (no independent/favorable
+  grid claim);
+* **E** historical reported per-phase distribution (no independent phase
+  meter);
+* **F** independent physical energy balance — **null / not evaluated** unless
+  synchronized independent evidence exists; reported residual is retained
+  descriptively only. Grid-power optimization is not claimed.
+
+UI keeps the existing button and preview defaults, adds a compact preset
+selector, shows historical sequence/holds/timing basis/timeout policy, live
+hold remaining, per-stage holds, six outcome states and local research record
+status; restore remains manual through **Restore & finish**. Additive API
+routes: `GET /api/v1/ems/devices/{device_id}/control/presets/records` and
+`.../records/{record_id}` (read-only local record listing/get). Offline
+synthetic validation in `tests/test_control_historical_preset.py` and
+`tests/test_control_historical_preset_browser.py` covers definition/
+preconditions/confirmation, exact nine-command sequence and raw words,
+monotonic holds/no early advance, response verification, cancellation during
+the long 150 W hold, stale/PV/BMS/fault/time-reserve supervision, partial
+failure/no retry, restoration and audit chains, local record windows/
+missingness/outcomes, preview/UI selection/outcome/restore. No physical
+write, deployment or service restart was performed; production remains at
+the previously observed deployed revision (`5c27368`) until explicit owner
+permission. Supervised physical execution instructions are maintained in
+`docs/interactive-physical-control.md` §38.
+
+**Classification.** Verified measured/audit: all 12 original commands and
+readbacks, preserved bundle manifests, automated preset/supplemental timing
+and points. Verified static: DS pass-count structure, handler/helper
+addresses, reset scope and identical-schedule rewrite non-reset. Unproven:
+DS wall-clock pass rate, runtime internal state values, identical-schedule
+rewrite physical convergence, independent physical energy balance, and any
+causal firmware explanation beyond observed reported timing/state tracking.
