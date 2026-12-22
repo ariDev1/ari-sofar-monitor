@@ -1368,6 +1368,36 @@ def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
         category = "control"
         verification = "rejected"
         event_type = "command_rejected"
+    elif original_event_type.startswith("interactive_control_preset_"):
+        preset_map = {
+            "interactive_control_preset_started": (
+                "control_preset_started", "preset_started", "INFO"),
+            "interactive_control_preset_stage_started": (
+                "control_preset_stage_started", "preset_stage_started", "INFO"),
+            "interactive_control_preset_stage_completed": (
+                "control_preset_stage_verified", "preset_stage_verified", "SUCCESS"),
+            "interactive_control_preset_completed": (
+                "control_preset_completed", "preset_verified", "SUCCESS"),
+            "interactive_control_preset_failed": (
+                "control_preset_failed", "preset_failed", "ERROR"),
+            "interactive_control_preset_cancelled": (
+                "control_preset_cancelled", "preset_cancelled", "WARNING"),
+            "interactive_control_preset_cancel_requested": (
+                "control_preset_cancel_requested", "preset_cancel_requested", "INFO"),
+        }
+        mapped = preset_map.get(original_event_type)
+        if mapped is not None:
+            event_type, verification, mapped_severity = mapped
+            severity = mapped_severity
+            if original_event_type == "interactive_control_preset_stage_completed" \
+                    and result != "verified":
+                severity = "WARNING"
+            elif original_event_type == "interactive_control_preset_completed" \
+                    and result != "verified":
+                severity = "WARNING"
+        else:
+            event_type = "control_preset_event"
+            verification = result
     old_values = event.get("old_values")
     new_values = event.get("new_values")
     changes = event.get("changes") if isinstance(event.get("changes"), list) else []

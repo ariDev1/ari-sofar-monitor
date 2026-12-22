@@ -76,6 +76,13 @@ CONTROL_CATEGORIES = {
     "interactive_control_restore_requested": "restore",
     "interactive_control_continuous_acquisition_started": "acquisition",
     "interactive_control_continuous_acquisition_stopped": "acquisition",
+    "interactive_control_preset_started": "apply",
+    "interactive_control_preset_stage_started": "apply",
+    "interactive_control_preset_stage_completed": "apply",
+    "interactive_control_preset_completed": "apply",
+    "interactive_control_preset_failed": "apply",
+    "interactive_control_preset_cancelled": "apply",
+    "interactive_control_preset_cancel_requested": "apply",
 }
 
 PHYSICAL_CATEGORIES = {
@@ -170,6 +177,16 @@ def _control_result(event_type: str, payload: Mapping[str, Any]) -> str:
         return "info"
     if event_type == "interactive_control_proposal_updated":
         return "info"
+    if event_type.startswith("interactive_control_preset_"):
+        lowered = str(status or "").lower()
+        if lowered in ("verified", "completed", "succeeded"):
+            return "verified"
+        if lowered in ("failed", "error"):
+            return "failed"
+        if lowered in ("cancelled", "cancel_requested"):
+            return "info"
+        if lowered in ("refused", "blocked", "failed_precondition"):
+            return "rejected"
     return _result_heuristic(status, error_category=error_category,
                              outcome_unknown=outcome_unknown)
 

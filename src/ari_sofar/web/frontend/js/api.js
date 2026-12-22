@@ -147,6 +147,13 @@ export const interactiveControlEnd = (id, body = {}, trace) =>
   postJson(`${controlPath(id)}/session/end`, body, trace);
 export const interactiveControlResearchEnvelope = (id, body) =>
   postJson(`${controlPath(id)}/research-envelope`, body);
+export const interactiveControlPresets = (id, signal) =>
+  get(`${controlPath(id)}/presets`, signal);
+export const interactiveControlPresetActivate = (id, presetId) =>
+  postJson(`${controlPath(id)}/presets/${encodeURIComponent(presetId)}/activate`,
+    {confirmed: true});
+export const interactiveControlPresetCancel = (id, presetId) =>
+  postJson(`${controlPath(id)}/presets/${encodeURIComponent(presetId)}/cancel`, {});
 export const controlEvents = (id, start, end, signal) => get(
   `/api/v1/devices/${encodeURIComponent(id)}/control-events?${new URLSearchParams({
     ...(start ? {start} : {}), ...(end ? {end} : {}), limit: 500,

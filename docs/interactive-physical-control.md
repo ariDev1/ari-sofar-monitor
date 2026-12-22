@@ -1823,3 +1823,116 @@ command records to concrete blocker details (for example `Apply refused
 generic "Preconditions not satisfied" label. No electrical protection,
 authorization, readback, restoration or gateway rule was relaxed, and no
 physical command was transmitted during this correction.
+
+## 37. Supervised reusable 100 W charging preset (2026-12-22)
+
+A compact supervised preset is integrated into the existing Inverter Control
+panel for ARI (`inverter_home`, V120005 / protocol 01.36). It reproduces the
+verified 2026-12-22 Passive staged charging activation documented in
+`docs/research/ari-labor-internal-power-regulation-dc-bus.md` §9.23 and the
+preserved physical command audit records. The sequence is declared once in
+backend `src/ari_sofar/control/presets.py` (`control_charging_preset_v1`);
+frontend JavaScript renders the declaration and never hard-codes command
+targets or register words.
+
+### Verified sequence and timing basis
+
+The preserved operator session (`cc33d297-…`, audit commands 336–347) recorded
+all commands readback-verified (`prepare_*` FC16, immediate FC03 readback
+`match=true`) with zero PV reported and the operator-reported capacitor-only
+configuration. The published §9.23 settled responses were: Passive mode 3,
+then `Gdes=-100 W, Blo=350 W, Bup=400 W` activation (observed ~5.14 s
+settling to battery +350 W / inverter −327.5 W / PCC −399.4 W), then
+`Gdes=-100 W, Blo=150 W, Bup=400 W` intermediate (~4.44 s settling to
++150 W / −129.2 W / −201.8 W), then `Gdes=-100 W, Blo=100 W, Bup=400 W`
+final (~3.81 s settling to +100 W / −82.6 W / −153.2 W). Earlier Gdes sweep
+and Blo=166/200 commands were part of operator exploration before the
+successful activation; the preset writes the complete Gdes/Blo/Bup block
+atomically at each stage so it does not require manual entry of intermediate
+settings, while retaining the observed activation/intermediate/final order and
+all three charging stages. No 434 s operator wait is required: each stage is
+advanced only after fresh measured response confirmation, with bounded
+timeouts (15 s activation, 12 s intermediate, 15 s final) and 3/3/5
+consecutive fresh-cycle stability requirements.
+
+### UI and workflow
+
+The compact operating-mode row now includes the button
+**Activate 100 W charging**. Clicking it opens a backend-declared sequence
+preview and an explicit operator confirmation checkbox/action (the backend
+also requires `confirmed=true`; clicking without confirmation never
+transmits). While/after execution the panel shows the current activation stage
+and stage list, actual measured battery power, verified register readback
+(value/raw words/match), clear success/failure/cancel outcome, and restoration
+status with the existing **Restore & finish** action. **Cancel preset** is
+available while running; it requests cancellation, lets the current bounded
+step/readback finish, and stops before any later stage. Existing Restore &
+finish remains disabled only while the preset is active and is available after
+success, failure, cancellation or partial execution. The idle panel remains
+within its established compact height; preview/details are collapsed until
+requested.
+
+### Supervised execution and safeguards
+
+Every stage runs exclusively through the existing authorized control
+infrastructure (`propose → review → apply`) with the existing short-lived
+device-bound authorization, operator on-site/shutdown confirmations,
+command-specific preflight, BMS protection/alarm and battery-current-limit
+checks, fault coverage, fresh electrical telemetry, gateway capability,
+single-owner acquisition gating, exact FC16 write, immediate FC03 readback,
+uncertain-write handling, audit hash chains and restoration planner. The
+preset adds only orchestration:
+
+* It is offered only when the session snapshot is complete, no recovery or
+  uncertain write is pending, the device/firmware/protocol matches ARI
+  V120005/01.36, both `operating_mode` and `passive_schedule` are commissioned,
+  authorization scopes cover `{0,3}` and all target schedule bounds, and
+  remaining command/time budget covers all four staged writes plus the
+  projected restoration reserve (at least 2 restoration writes for the
+  original 0/0/0 mode-0 baseline). Each stage still re-runs the existing
+  backend reserve check.
+* A single preset execution per device is allowed; `preset_active` rejects
+  concurrent propose/review/apply/restore/session-end (except the preset's
+  own staged calls) and a second preset activation. No automatic retry is
+  added: a communication failure/refusal/uncertain outcome/readback mismatch
+  stops the preset immediately, and an uncertain write blocks restoration
+  until existing fresh-readback reconciliation completes.
+* Before advancing from each charging stage, fresh persisted telemetry must
+  report near-zero PV and the expected measured battery charging band
+  (activation 200–450 W; intermediate 100–250 W; final 100 W ± 20 W over five
+  consecutive fresh cycles). Stale/missing fresh telemetry, non-zero PV,
+  absent charging response or unexpected response stops without advancing.
+* Success criteria are explicitly separate: `charging_activation_successful`
+  (all staged commands acknowledged/read back plus activation/intermediate
+  responses verified), `battery_charging_stabilized_near_100w` (final
+  consecutive fresh-cycle band), and `grid_power_optimization_achieved` which
+  is always `null` with an explicit note that this preset does not evaluate
+  or claim zero-grid/PCC optimization; successful battery charging alone is
+  never presented as zero-grid charging.
+* Every stage start/completion/failure, cancel request, preset start/outcome
+  is recorded in the existing hash-chained control audit store and mapped
+  into Activity Log and System Log (`control_preset_*` event types), in
+  addition to each stage's normal propose/review/apply and physical-command
+  audit records. No automatic restoration or session end is performed by the
+  preset.
+
+### API and validation
+
+Additive routes: `GET /api/v1/ems/devices/{device_id}/control/presets`,
+`POST /api/v1/ems/devices/{device_id}/control/presets/{preset_id}/activate`
+(requires `{"confirmed": true}`), and
+`POST /api/v1/ems/devices/{device_id}/control/presets/{preset_id}/cancel`.
+The control state payload includes `manual_research.presets` (declarative
+preview/availability/blockers) and `manual_research.preset_execution`.
+
+Synthetic validation uses the real Modbus RTU framing over the virtual PTY
+bench (`VirtualSerialBench`) backed by the existing control audit/gateway/
+restoration machinery. `tests/test_control_charging_preset.py` covers the
+complete sequence, per-stage readback/response, preview and confirmation
+guard, budget refusal, partial failure/no-retry, cancellation, stale telemetry,
+no charging response, activation-vs-stabilization distinction, exact
+restoration and audit chains; `tests/test_control_charging_preset_browser.py`
+covers browser preview/confirmation/stage/battery/readback/success/cancel and
+Restore & finish acceptance. No physical inverter command was transmitted
+during development or acceptance; the operator performs the physical test
+manually under the existing authorization workflow.

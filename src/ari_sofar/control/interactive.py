@@ -87,6 +87,11 @@ from ari_sofar.control.firmware_semantics import (
     firmware_semantics_summary, interpret_register)
 from ari_sofar.control.inventory import control_function_inventory
 from ari_sofar.control.models import CommandType
+from ari_sofar.control.presets import (
+    PRESET_EXECUTION_CONTRACT,
+    PRESETS, get_preset, preset_device_applicable,
+    preset_projected_state, preset_required_command_counts, public_preset,
+)
 from ari_sofar.control.readiness import evaluate_control_readiness
 from ari_sofar.control.registers import (mask_self_bits_set,
                         mask_supports_address, parse_mask_evidence)
@@ -3449,6 +3454,7 @@ class InteractiveControlManager:
         # never used by GET /control, so serial/gateway waits cannot block it.
         self._lock = threading.RLock()
         self._command_lock = threading.Lock()
+        self._audit_lock = threading.RLock()
         self._sessions: dict[str, dict[str, Any]] = {}
         self.physical_authorization_path = physical_authorization_path
         self.physical_authorization_template_path = None
@@ -3463,6 +3469,10 @@ class InteractiveControlManager:
         self.physical_apply_recovery_wait_s = max(
             0.0, min(float(physical_apply_recovery_wait_s), MAX_RECOVERY_WAIT_S))
         self.physical_recovery_poll_s = 0.5
+        self.preset_poll_s = 0.2
+        self.preset_response_timeout_s = None
+        self.preset_telemetry_max_age_s = 5.0
+        self._preset_context = threading.local()
         self._load_unresolved_recovery_sessions()
 
     def _recovery_capture_paths(self):
@@ -3684,13 +3694,14 @@ class InteractiveControlManager:
         audit_session_id = session.get("audit_session_id")
         if not audit_session_id:
             return
-        store = self._open_audit()
-        try:
-            store.record_event(audit_session_id, event_type,
-                               {**dict(payload), "physical_transmission": False,
-                                "execution_classification": EXECUTION_CLASSIFICATION})
-        finally:
-            store.close()
+        with self._audit_lock:
+            store = self._open_audit()
+            try:
+                store.record_event(audit_session_id, event_type,
+                                   {**dict(payload), "physical_transmission": False,
+                                    "execution_classification": EXECUTION_CLASSIFICATION})
+            finally:
+                store.close()
 
     def _recent_events(self, device_id: str) -> list[dict[str, Any]]:
         path = _control_audit_path(self.runtime)
@@ -6030,6 +6041,10 @@ class InteractiveControlManager:
             device, session, authorization, auth_error,
             budget=command_budget, permission=command_permission,
             restoration=restoration, latest_command=latest_command)
+        preset_catalog = self._preset_catalog_payload(
+            device, session, authorization, auth_error,
+            budget=command_budget, restoration=restoration,
+            capabilities=capabilities, now=now)
         return {
             "contract": "manual_research_control_v1",
             "device_id": device.id,
@@ -6043,6 +6058,8 @@ class InteractiveControlManager:
             "command_permission": command_permission,
             "latest_command": latest_command,
             "operator_status": operator_status,
+            "presets": preset_catalog,
+            "preset_execution": self._preset_execution_public(session),
             "restoration_renewal_available": renewal_available,
             "restoration_renewal_reason": renewal_reason,
             "authorization_setup": self._authorization_setup_status(
@@ -6213,6 +6230,7 @@ class InteractiveControlManager:
                     session.get("uncertain_physical_writes") or [])
                 if isinstance(item, Mapping)],
             "physical_execution": session.get("physical_execution"),
+            "preset_execution": self._preset_execution_public(session),
             "research_violation_history": list(
                 session.get("research_violation_history") or []),
             "authorization": session.get("physical_authorization_public") or {
@@ -6222,6 +6240,966 @@ class InteractiveControlManager:
                           "viewer session is not physical authorization",
             },
         }
+
+    # ------------------------------------------------------------------
+    # Supervised reusable charging presets
+    # ------------------------------------------------------------------
+    def _preset_context_allows(self, session: Mapping[str, Any] | None) -> bool:
+        return bool(
+            session and
+            getattr(self._preset_context, "session_id", None) == session.get("session_id") and
+            getattr(self._preset_context, "preset_token", None) == session.get("preset_token"))
+
+    def _preset_conflict_response(self, device_id: str,
+                                  session: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if session and session.get("preset_active") and \
+                not self._preset_context_allows(session):
+            return {
+                "request_status": "failure",
+                "error_category": "preset_execution_active",
+                "status": "REFUSED_PRESET_EXECUTION_ACTIVE",
+                "physical_transmission": False,
+                "error_message": (
+                    "A supervised charging preset is executing for this device; "
+                    "wait for completion or cancel it before another control action."),
+                "preset_execution": self._preset_execution_public(session),
+                "state": self.state(device_id),
+            }
+        return None
+
+    @staticmethod
+    def _preset_live_measurements(live: Mapping[str, Any]) -> dict[str, Any]:
+        normalized = live.get("normalized") if isinstance(live.get("normalized"), Mapping) else {}
+        out = {}
+        for name in ("battery_power_w", "battery_current_a", "battery_voltage_v",
+                     "pv_power_w", "pcc_active_power_total_w",
+                     "inverter_active_power_total_w", "dc_bus_voltage_v"):
+            entry = normalized.get(name) if isinstance(normalized.get(name), Mapping) else {}
+            out[name] = {
+                "value": _finite_number_or_none(entry.get("value")),
+                "observed_at": entry.get("observed_at"),
+                "quality": entry.get("quality"),
+                "cycle_id": entry.get("cycle_id"),
+                "raw_value": entry.get("raw_value"),
+            }
+        return out
+
+    @classmethod
+    def _preset_event_safe(cls, value: Any) -> Any:
+        """Recursively remove nested physical_transmission flags for software audit."""
+        if isinstance(value, Mapping):
+            return {
+                key: cls._preset_event_safe(item)
+                for key, item in value.items()
+                if key != "physical_transmission"
+            }
+        if isinstance(value, (list, tuple)):
+            return [cls._preset_event_safe(item) for item in value]
+        return value
+
+    def _preset_execution_public(self, session: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(session, Mapping):
+            return None
+        execution = session.get("preset_execution")
+        if not isinstance(execution, Mapping):
+            return None
+        try:
+            public = json.loads(json.dumps(execution, default=str))
+        except (TypeError, ValueError):
+            public = {key: value for key, value in execution.items()
+                      if not str(key).startswith("_")}
+        public = {key: value for key, value in public.items()
+                  if not str(key).startswith("_")}
+        differences = self._restoration_differences(session)
+        uncertain = self._uncertain_writes(session)
+        last_restore = session.get("last_restore") if isinstance(
+            session.get("last_restore"), Mapping) else {}
+        required = bool(differences or uncertain)
+        public["active"] = bool(session.get("preset_active"))
+        public["cancel_requested"] = bool(session.get("preset_cancel_requested"))
+        public["restoration"] = {
+            "required": required,
+            "verified_original": not required,
+            "last_restore_status": last_restore.get("status"),
+            "last_restore_verified": last_restore.get("restoration_verified"),
+            "differences": list(differences.keys()),
+            "uncertain_writes": len(uncertain),
+            "note": (
+                "Use the existing Restore & finish action to restore exact captured "
+                "original settings; preset success/failure/cancel never auto-restores."),
+        }
+        return public
+
+    def _preset_blockers_for(self, device, preset: Mapping[str, Any], *,
+                             session: Mapping[str, Any] | None,
+                             authorization, auth_error: str | None,
+                             capabilities: Mapping[str, Any],
+                             now: datetime) -> list[dict[str, Any]]:
+        blockers: list[dict[str, Any]] = []
+
+        def add(code: str, detail: str, **extra):
+            if any(item.get("code") == code for item in blockers):
+                return
+            blockers.append({"code": code, "detail": detail, **extra})
+
+        forbidden = self._forbidden(device)
+        if forbidden:
+            add("control_forbidden", forbidden.get("reason") or "Control forbidden")
+        applicable, reason = preset_device_applicable(
+            preset, device_id=device.id, firmware=_device_firmware(device),
+            protocol_version=_device_protocol_version(device))
+        if not applicable:
+            add("preset_device_not_applicable", reason or "Device/firmware mismatch")
+        write_path = capabilities.get("write_path") or capabilities.get("transport") or {}
+        if not bool(write_path.get("available",
+                                  capabilities.get("transport", {}).get("available", False))):
+            add("physical_write_unavailable",
+                str(write_path.get("reason") or
+                    capabilities.get("transport", {}).get("reason") or
+                    "No verified physical write transport"))
+        available_commands = set()
+        for item in capabilities.get("available_commands") or []:
+            if isinstance(item, str):
+                available_commands.add(item)
+            elif isinstance(item, Mapping) and item.get("id"):
+                available_commands.add(str(item.get("id")))
+        for item in capabilities.get("commands") or []:
+            if isinstance(item, Mapping) and item.get("available") is True and item.get("id"):
+                available_commands.add(str(item.get("id")))
+        required_commands = list(preset.get("required_commissioned_commands") or [])
+        missing_commands = [item for item in required_commands
+                            if available_commands and item not in available_commands]
+        if not available_commands or missing_commands:
+            add("preset_command_not_commissioned",
+                "Preset requires physically commissioned controls: " +
+                ", ".join(missing_commands or required_commands))
+        if session is None:
+            add("session_required", "Start an authorized control session first.")
+            return blockers
+        if not session.get("snapshot_complete"):
+            add("preset_snapshot_incomplete",
+                "Original configuration snapshot is incomplete; preset cannot start.")
+        if session.get("recovery_requires_reconciliation"):
+            add("preset_recovery_requires_reconciliation",
+                "Recovered session requires physical reconciliation before activation.")
+        if self._has_uncertain_writes(session):
+            add("preset_uncertain_write_requires_reconciliation",
+                "An uncertain physical write requires reconciliation before activation.")
+        if session.get("preset_active"):
+            add("preset_execution_active",
+                "A supervised charging preset is already executing.")
+        if auth_error:
+            add("physical_authorization_invalid",
+                f"Physical authorization is invalid: {auth_error}")
+        elif authorization is None:
+            add("physical_authorization_missing",
+                "Short-lived owner-only physical write authorization is required.")
+        elif authorization.purpose == "restore_only":
+            add("restoration_only_authorization",
+                "Restoration-only authorization cannot execute the activation preset.")
+        else:
+            session_policy = _session_experimental_policy(session)
+            auth_policy = normalize_experimental_policy(
+                authorization.experimental_policy,
+                default=DEFAULT_EXPERIMENTAL_POLICY)
+            if session_policy != auth_policy:
+                add("experimental_policy_mismatch",
+                    "Session experimental policy does not match active authorization.")
+            if not authorization.has_scope(
+                    OPERATING_MODE_REGISTER_ADDRESS,
+                    OPERATING_MODE_REGISTER_WIDTH,
+                    OPERATING_MODE_ALLOWED_VALUES):
+                add("preset_authorization_scope_missing",
+                    "Authorization lacks Passive mode {0,3} scope required by the preset.")
+            scope = authorization.scope_for(
+                PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                PASSIVE_SCHEDULE_REGISTER_WIDTH)
+            if scope is None or scope.kind != "passive_schedule":
+                add("preset_authorization_scope_missing",
+                    "Authorization lacks six-word 0x1187/6 Passive schedule scope.")
+            else:
+                current = session.get("current_verified") or session.get("original") or {}
+                current_schedule = {field: current.get(field)
+                                    for field in PASSIVE_SCHEDULE_FIELDS}
+                if all(isinstance(value, int) and not isinstance(value, bool)
+                       for value in current_schedule.values()):
+                    ok, reason = scope.validate_schedule_values(current_schedule)
+                    if not ok:
+                        add("preset_current_schedule_outside_authorization_bounds",
+                            f"Current schedule is outside authorization bounds: {reason}")
+                for stage in preset.get("stages") or []:
+                    if stage.get("command_kind") != "passive_schedule":
+                        continue
+                    target = {field: (stage.get("values") or {}).get(field)
+                              for field in PASSIVE_SCHEDULE_FIELDS}
+                    ok, reason = scope.validate_schedule_values(target)
+                    if not ok:
+                        add("preset_target_outside_authorization_bounds",
+                            f"Stage {stage.get('stage_id')} target is outside "
+                            f"authorization bounds: {reason}",
+                            stage_id=stage.get("stage_id"))
+            execution_state = session.get("physical_execution") or {}
+            if execution_state.get("authorization_id") and \
+                    execution_state.get("authorization_id") != authorization.authorization_id:
+                add("physical_authorization_session_mismatch",
+                    "Authorization is bound to a different session.")
+            projected = preset_projected_state(
+                session.get("current_verified") or session.get("original") or {},
+                preset)
+            restore_steps = len(_restoration_step_kinds(
+                session.get("original") or {}, projected))
+            counts = preset_required_command_counts(preset, restore_steps)
+            total = min(int(authorization.max_commands), MAX_SESSION_COMMANDS)
+            consumed = int(execution_state.get("command_count", 0))
+            if consumed + counts["total_required"] > total:
+                add("preset_command_budget_insufficient",
+                    f"Preset needs {counts['preset_commands']} experimental commands "
+                    f"plus {counts['restoration_commands_reserved_after_preset']} "
+                    f"restoration commands reserved ({counts['total_required']} total); "
+                    f"{max(0, total - consumed)} remain of {total}.",
+                    required=counts, total=total, consumed=consumed)
+            expires = parse_timestamp(authorization.expires_at)
+            auth_remaining = ((expires - now).total_seconds()
+                              if expires is not None else 0.0)
+            started = parse_timestamp(
+                execution_state.get("started_at") or session.get("started_at"))
+            limit_duration = min(int(authorization.max_session_duration_s),
+                                 MAX_SESSION_DURATION_S)
+            session_remaining = ((limit_duration - (now - started).total_seconds())
+                                 if started is not None else 0.0)
+            required_time = (float(preset.get("estimated_max_duration_s") or 0.0) +
+                             RESTORATION_TIME_RESERVE_S)
+            if min(auth_remaining, session_remaining) <= required_time:
+                add("preset_time_reserve_insufficient",
+                    f"Preset requires more than {required_time:.0f} s remaining "
+                    f"(bounded preset duration plus restoration reserve); "
+                    f"{min(auth_remaining, session_remaining):.1f} s remain.")
+        return blockers
+
+    def _preset_catalog_payload(self, device, session,
+                                authorization, auth_error, *,
+                                budget, restoration, capabilities,
+                                now: datetime) -> list[dict[str, Any]]:
+        execution = session.get("preset_execution") if isinstance(session, Mapping) else None
+        catalog = []
+        for preset in PRESETS.values():
+            public = public_preset(preset)
+            blockers = self._preset_blockers_for(
+                device, preset, session=session, authorization=authorization,
+                auth_error=auth_error, capabilities=capabilities, now=now)
+            public["available"] = not blockers
+            public["blockers"] = blockers
+            public["blocker_codes"] = [item["code"] for item in blockers]
+            public["execution_status"] = (
+                execution.get("status")
+                if isinstance(execution, Mapping) and
+                execution.get("preset_id") == preset["preset_id"] else None)
+            catalog.append(public)
+        return catalog
+
+    def preset_catalog(self, device_id: str) -> dict[str, Any]:
+        try:
+            device = self._device(device_id)
+        except (KeyError, ValueError) as exc:
+            return {"request_status": "failure", "error_category": "unknown_device",
+                    "error_message": str(exc), "physical_transmission": False}
+        state = self.state(device.id)
+        manual = state.get("manual_research") or {}
+        return {
+            "request_status": "success",
+            "contract": "control_charging_presets_v1",
+            "device_id": device.id,
+            "session_active": state.get("session_active"),
+            "physical_write_authorized": state.get("physical_write_authorized"),
+            "presets": manual.get("presets") or [],
+            "preset_execution": manual.get("preset_execution"),
+            "physical_transmission": False,
+        }
+
+    def activate_preset(self, device_id: str, preset_id: str,
+                        body: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        body = dict(body or {}) if isinstance(body, Mapping) else {}
+        unknown = sorted(set(body) - {"confirmed"})
+        if unknown:
+            return {"request_status": "failure",
+                    "error_category": "invalid_request",
+                    "error_message": "Unknown preset field(s): " + ", ".join(unknown),
+                    "physical_transmission": False}
+        if body.get("confirmed") is not True:
+            return {"request_status": "failure",
+                    "error_category": "confirmation_required",
+                    "status": "REFUSED_CONFIRMATION_REQUIRED",
+                    "error_message": (
+                        "Explicit operator confirmation (confirmed=true) is required "
+                        "before activating a supervised charging preset."),
+                    "physical_transmission": False}
+        try:
+            device = self._device(device_id)
+        except (KeyError, ValueError) as exc:
+            return {"request_status": "failure", "error_category": "unknown_device",
+                    "error_message": str(exc), "physical_transmission": False}
+        try:
+            preset = get_preset(preset_id)
+        except KeyError as exc:
+            return {"request_status": "failure", "error_category": "unknown_preset",
+                    "error_message": str(exc), "physical_transmission": False}
+        with progress.command_lock(self._command_lock):
+            with self._lock:
+                session = self._sessions.get(device.id)
+            if session is None:
+                return {"request_status": "failure",
+                        "error_category": "session_inactive",
+                        "error_message": "Start an authorized control session before activating the preset.",
+                        "state": self.state(device.id)}
+            now = datetime.now(timezone.utc)
+            authorization, auth_error, _auth_info = self._physical_authorization_for_detail(device)
+            capabilities = self._capabilities_for(device, authorization=authorization)
+            blockers = self._preset_blockers_for(
+                device, preset, session=session, authorization=authorization,
+                auth_error=auth_error, capabilities=capabilities, now=now)
+            if blockers:
+                return {"request_status": "failure",
+                        "error_category": "preset_precondition_failed",
+                        "status": "REFUSED_PRESET_PRECONDITIONS",
+                        "physical_transmission": False,
+                        "preset_id": preset["preset_id"],
+                        "blockers": blockers,
+                        "blocker_codes": [item["code"] for item in blockers],
+                        "message": "Preset preconditions are not satisfied; no command was transmitted.",
+                        "state": self.state(device.id)}
+            live = _live_payload(self.runtime, device)
+            measurements = self._preset_live_measurements(live)
+            token = uuid.uuid4().hex
+            execution = {
+                "contract": PRESET_EXECUTION_CONTRACT,
+                "preset_id": preset["preset_id"],
+                "label": preset["label"],
+                "device_id": device.id,
+                "session_id": session.get("session_id"),
+                "audit_session_id": session.get("audit_session_id"),
+                "status": "running",
+                "active": True,
+                "started_at": iso_now(),
+                "finished_at": None,
+                "current_stage_id": None,
+                "current_stage_index": 0,
+                "current_stage_label": None,
+                "completed_stages": 0,
+                "stages_planned": len(preset.get("stages") or []),
+                "stages": [
+                    {
+                        "index": index,
+                        "stage_id": stage["stage_id"],
+                        "label": stage["label"],
+                        "status": "pending",
+                        "started_at": None,
+                        "completed_at": None,
+                        "readback": None,
+                        "response": None,
+                        "error_category": None,
+                        "message": None,
+                    }
+                    for index, stage in enumerate(preset.get("stages") or (), start=1)
+                ],
+                "battery_power_w": measurements["battery_power_w"]["value"],
+                "battery_current_a": measurements["battery_current_a"]["value"],
+                "pv_power_w": measurements["pv_power_w"]["value"],
+                "measured": measurements,
+                "readback": None,
+                "response": None,
+                "success_criteria": {
+                    "charging_activation_successful": False,
+                    "battery_charging_stabilized_near_100w": False,
+                    "grid_power_optimization_achieved": None,
+                    "grid_power_optimization_note": (
+                        "Not evaluated or claimed by this preset; successful battery "
+                        "charging does not establish zero-grid charging."),
+                },
+                "error_category": None,
+                "message": "Supervised preset started; monitoring staged readbacks and measured charging response.",
+                "cancel_requested": False,
+                "reference": preset.get("reference"),
+                "execution_classification": EXECUTION_CLASSIFICATION,
+            }
+            with self._lock:
+                session["preset_execution"] = execution
+                session["preset_active"] = True
+                session["preset_token"] = token
+                session["preset_cancel_requested"] = False
+                thread = threading.Thread(
+                    target=self._run_preset_thread,
+                    args=(device.id, session["session_id"], token),
+                    name=f"ari-control-preset-{preset['preset_id']}",
+                    daemon=True)
+                session["_preset_thread"] = thread
+            self._record_event(session, "interactive_control_preset_started", {
+                "preset_id": preset["preset_id"],
+                "label": preset["label"],
+                "stages": [
+                    {"stage_id": stage["stage_id"], "label": stage["label"],
+                     "register_hex": stage.get("register_hex"),
+                     "register_width": stage.get("register_width"),
+                     "target_values": dict(stage.get("values") or {}),
+                     "raw_encoded_words": list(stage.get("raw_encoded_words") or [])}
+                    for stage in preset.get("stages") or []],
+                "status": "running",
+                "execution_classification": EXECUTION_CLASSIFICATION,
+                "summary": (
+                    f"Supervised charging preset started: {preset['label']} "
+                    f"({len(preset.get('stages') or [])} staged commands)"),
+                "display_label": "Charging preset started",
+                "physical_transmission": False,
+            })
+            thread.start()
+        return {
+            "request_status": "success",
+            "status": "PRESET_STARTED",
+            "preset_id": preset["preset_id"],
+            "preset_execution": self._preset_execution_public(session),
+            "state": self.state(device.id),
+        }
+
+    def cancel_preset(self, device_id: str, preset_id: str) -> dict[str, Any]:
+        try:
+            device = self._device(device_id)
+        except (KeyError, ValueError) as exc:
+            return {"request_status": "failure", "error_category": "unknown_device",
+                    "error_message": str(exc), "physical_transmission": False}
+        try:
+            preset = get_preset(preset_id)
+        except KeyError as exc:
+            return {"request_status": "failure", "error_category": "unknown_preset",
+                    "error_message": str(exc), "physical_transmission": False}
+        with self._lock:
+            session = self._sessions.get(device.id)
+            if session is None:
+                return {"request_status": "failure",
+                        "error_category": "session_inactive",
+                        "error_message": "No active control session.",
+                        "state": self.state(device.id)}
+            execution = session.get("preset_execution")
+            if not isinstance(execution, Mapping) or not session.get("preset_active") or \
+                    execution.get("preset_id") != preset["preset_id"]:
+                return {"request_status": "failure",
+                        "error_category": "preset_not_active",
+                        "error_message": "No active execution for this charging preset.",
+                        "preset_execution": self._preset_execution_public(session),
+                        "state": self.state(device.id)}
+            session["preset_cancel_requested"] = True
+            execution["cancel_requested"] = True
+            execution["message"] = (
+                "Cancel requested; finishing the current bounded step/readback "
+                "before stopping. No further stage will start.")
+            execution["status"] = "cancel_requested"
+        self._record_event(session, "interactive_control_preset_cancel_requested", {
+            "preset_id": preset["preset_id"],
+            "status": "cancel_requested",
+            "execution_classification": EXECUTION_CLASSIFICATION,
+            "summary": "Operator requested cancellation of the charging preset",
+            "display_label": "Preset cancel requested",
+            "physical_transmission": False,
+        })
+        return {"request_status": "success",
+                "status": "PRESET_CANCEL_REQUESTED",
+                "preset_id": preset["preset_id"],
+                "preset_execution": self._preset_execution_public(session),
+                "state": self.state(device.id)}
+
+    def _finish_preset(self, device_id: str, session_id: str, token: str,
+                       final_status: str, *, error_category: str | None = None,
+                       message: str | None = None, stage_id: str | None = None,
+                       stage_status: str | None = None,
+                       stage_message: str | None = None,
+                       stage_response: Mapping[str, Any] | None = None,
+                       stage_readback: Mapping[str, Any] | None = None) -> None:
+        session = None
+        event_payload = None
+        event_type = {
+            "succeeded": "interactive_control_preset_completed",
+            "failed": "interactive_control_preset_failed",
+            "cancelled": "interactive_control_preset_cancelled",
+        }.get(final_status, "interactive_control_preset_failed")
+        with self._lock:
+            session = self._sessions.get(device_id)
+            if session is None or session.get("session_id") != session_id or \
+                    session.get("preset_token") != token:
+                return
+            execution = session.get("preset_execution")
+            if not isinstance(execution, dict):
+                return
+            if stage_id:
+                for stage in execution.get("stages") or []:
+                    if stage.get("stage_id") == stage_id:
+                        stage["status"] = stage_status or final_status
+                        stage["completed_at"] = iso_now()
+                        if stage_message is not None:
+                            stage["message"] = stage_message
+                        if error_category is not None:
+                            stage["error_category"] = error_category
+                        if stage_response is not None:
+                            stage["response"] = json.loads(
+                                json.dumps(dict(stage_response), default=str))
+                        if stage_readback is not None:
+                            stage["readback"] = json.loads(
+                                json.dumps(dict(stage_readback), default=str))
+                        break
+            execution["status"] = final_status
+            execution["active"] = False
+            execution["finished_at"] = iso_now()
+            execution["error_category"] = error_category
+            execution["message"] = message or execution.get("message")
+            execution["cancel_requested"] = bool(session.get("preset_cancel_requested"))
+            if final_status == "cancelled":
+                execution["success_criteria"]["battery_charging_stabilized_near_100w"] = False
+            session["preset_active"] = False
+            session["preset_cancel_requested"] = False
+            session.pop("_preset_thread", None)
+            event_payload = {
+                "preset_id": execution.get("preset_id"),
+                "status": ("verified" if final_status == "succeeded" else
+                           ("cancelled" if final_status == "cancelled" else "failed")),
+                "outcome": final_status,
+                "error_category": error_category,
+                "message": execution.get("message"),
+                "success_criteria": dict(execution.get("success_criteria") or {}),
+                "completed_stages": execution.get("completed_stages"),
+                "stages_planned": execution.get("stages_planned"),
+                "battery_power_w": execution.get("battery_power_w"),
+                "readback": self._preset_event_safe(execution.get("readback")),
+                "execution_classification": EXECUTION_CLASSIFICATION,
+                "summary": (
+                    f"Charging preset {final_status}: {execution.get('label')}"
+                    + (f" — {message}" if message else "")),
+                "display_label": f"Charging preset {final_status}",
+                "physical_transmission": False,
+            }
+        if session is not None and event_payload is not None:
+            self._record_event(session, event_type, event_payload)
+
+    def _wait_for_preset_response(self, device, session, stage: Mapping[str, Any],
+                                  response_def: Mapping[str, Any], *,
+                                  baseline_observed_at: datetime | None,
+                                  token: str) -> dict[str, Any]:
+        timeout_s = self.preset_response_timeout_s
+        if timeout_s is None:
+            timeout_s = response_def.get("timeout_s") or 10.0
+        timeout_s = max(0.01, float(timeout_s))
+        poll_s = max(0.005, min(float(self.preset_poll_s), timeout_s / 4.0))
+        max_age = float(self.preset_telemetry_max_age_s)
+        deadline = time.monotonic() + timeout_s
+        stable: list[dict[str, Any]] = []
+        samples: list[dict[str, Any]] = []
+        fresh_cycles = 0
+        last_observed: datetime | None = None
+        required = max(1, int(response_def.get("stable_cycles") or 1))
+        while True:
+            with self._lock:
+                current = self._sessions.get(device.id)
+                if current is None or current.get("session_id") != session.get("session_id") or \
+                        current.get("preset_token") != token:
+                    return {"verified": False, "cancelled": True,
+                            "error_category": "preset_session_ended",
+                            "message": "Control session ended during preset response verification."}
+                if current.get("preset_cancel_requested"):
+                    return {"verified": False, "cancelled": True,
+                            "error_category": "preset_cancelled_by_operator",
+                            "message": "Preset cancelled by operator; no further stage will start."}
+            live = _live_payload(self.runtime, device)
+            measured = self._preset_live_measurements(live)
+            battery = measured["battery_power_w"]
+            pv = measured["pv_power_w"]
+            battery_value = battery.get("value")
+            pv_value = pv.get("value")
+            observed = parse_timestamp(battery.get("observed_at"))
+            quality = battery.get("quality")
+            pv_quality = pv.get("quality")
+            now = datetime.now(timezone.utc)
+            age = ((now - observed).total_seconds() if observed is not None else None)
+            fresh = bool(
+                observed is not None and battery_value is not None and
+                quality in ("valid", "derived") and
+                age is not None and -1.0 <= age <= max_age and
+                (baseline_observed_at is None or observed > baseline_observed_at) and
+                (not response_def.get("require_pv_zero") or
+                 (pv_value is not None and pv_quality in ("valid", "derived"))))
+            if fresh and (last_observed is None or observed > last_observed):
+                last_observed = observed
+                fresh_cycles += 1
+                sample = {
+                    "observed_at": battery.get("observed_at"),
+                    "cycle_id": battery.get("cycle_id"),
+                    "battery_power_w": battery_value,
+                    "battery_current_a": measured["battery_current_a"].get("value"),
+                    "pv_power_w": pv_value,
+                    "quality": quality,
+                    "age_s": round(max(0.0, age), 3),
+                }
+                samples.append(sample)
+                if len(samples) > 30:
+                    samples = samples[-30:]
+                with self._lock:
+                    current = self._sessions.get(device.id)
+                    execution = current.get("preset_execution") if current else None
+                    if isinstance(execution, dict):
+                        execution["battery_power_w"] = battery_value
+                        execution["battery_current_a"] = sample["battery_current_a"]
+                        execution["pv_power_w"] = pv_value
+                        execution["measured"] = measured
+                        execution["response"] = {
+                            "stage_id": stage["stage_id"],
+                            "samples_observed": len(samples),
+                            "latest_sample": sample,
+                        }
+                if response_def.get("require_pv_zero") and pv_value is not None and \
+                        abs(float(pv_value)) > 0.1:
+                    return {
+                        "verified": False,
+                        "error_category": "preset_pv_not_zero",
+                        "message": (f"Reported PV input {pv_value} W is not zero; "
+                                    "preset aborted without advancing."),
+                        "samples": samples[-10:],
+                        "fresh_cycles": fresh_cycles,
+                    }
+                qualifies = False
+                if response_def.get("require_positive_charge") and battery_value <= 0:
+                    qualifies = False
+                else:
+                    kind = response_def.get("type")
+                    if kind == "battery_power_band":
+                        qualifies = (float(response_def["min_w"]) <= battery_value <=
+                                     float(response_def["max_w"]))
+                    elif kind == "battery_power_near_target":
+                        target = float(response_def.get("target_w", 100.0))
+                        tolerance = float(response_def.get("tolerance_w", 20.0))
+                        qualifies = (
+                            abs(battery_value - target) <= tolerance and
+                            float(response_def.get("min_w", target - tolerance)) <= battery_value <=
+                            float(response_def.get("max_w", target + tolerance)))
+                if qualifies:
+                    stable.append(sample)
+                else:
+                    stable = []
+                if len(stable) >= required:
+                    values = [item["battery_power_w"] for item in stable]
+                    mean = sum(values) / len(values)
+                    if response_def.get("type") == "battery_power_near_target":
+                        target = float(response_def.get("target_w", 100.0))
+                        tolerance = float(response_def.get("tolerance_w", 20.0))
+                        if abs(mean - target) > tolerance:
+                            stable = []
+                            continue
+                    return {
+                        "verified": True,
+                        "stable_cycles": required,
+                        "stable_mean_w": round(mean, 3),
+                        "stable_min_w": round(min(values), 3),
+                        "stable_max_w": round(max(values), 3),
+                        "samples": stable[-10:],
+                        "fresh_cycles": fresh_cycles,
+                        "last_observed_at": battery.get("observed_at"),
+                        "pv_power_w": pv_value,
+                        "message": str(response_def.get("label") or "Charging response verified"),
+                    }
+            if time.monotonic() >= deadline:
+                values = [item["battery_power_w"] for item in samples]
+                if fresh_cycles == 0:
+                    error_category = "preset_stale_telemetry"
+                    message = (
+                        f"No fresh battery/PV telemetry was observed after the "
+                        f"{stage.get('stage_id')} command within {timeout_s:.1f} s; "
+                        "preset aborted without advancing.")
+                elif response_def.get("type") == "battery_power_band":
+                    if not values or max(values) < float(response_def["min_w"]):
+                        error_category = "preset_no_charging_response"
+                    else:
+                        error_category = "preset_unexpected_charging_response"
+                    message = (
+                        f"{stage.get('label')} response was not confirmed within "
+                        f"{timeout_s:.1f} s: observed battery range "
+                        f"{min(values) if values else '—'}..{max(values) if values else '—'} W, "
+                        f"required {response_def['min_w']}..{response_def['max_w']} W.")
+                else:
+                    min_w = float(response_def.get("min_w", 80.0))
+                    max_w = float(response_def.get("max_w", 120.0))
+                    if not values or max(values) < min_w:
+                        error_category = "preset_no_charging_response"
+                    elif any(min_w <= value <= max_w for value in values):
+                        error_category = "preset_charging_stabilization_timeout"
+                    else:
+                        error_category = "preset_unexpected_charging_response"
+                    message = (
+                        f"Battery charging did not stabilize near 100 W within "
+                        f"{timeout_s:.1f} s: observed range "
+                        f"{min(values) if values else '—'}..{max(values) if values else '—'} W, "
+                        f"required {min_w}..{max_w} W for {required} consecutive fresh cycles.")
+                return {
+                    "verified": False,
+                    "error_category": error_category,
+                    "message": message,
+                    "samples": samples[-15:],
+                    "fresh_cycles": fresh_cycles,
+                }
+            time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
+
+    def _run_preset_thread(self, device_id: str, session_id: str, token: str) -> None:
+        self._preset_context.session_id = session_id
+        self._preset_context.preset_token = token
+        try:
+            device = self._device(device_id)
+            with self._lock:
+                session = self._sessions.get(device_id)
+                if session is None or session.get("session_id") != session_id or \
+                        session.get("preset_token") != token:
+                    return
+                preset = get_preset(session["preset_execution"]["preset_id"])
+            stages = list(preset.get("stages") or [])
+            for index, stage in enumerate(stages):
+                stage_id = stage["stage_id"]
+                with self._lock:
+                    session = self._sessions.get(device_id)
+                    if session is None or session.get("session_id") != session_id or \
+                            session.get("preset_token") != token:
+                        return
+                    execution = session["preset_execution"]
+                    if session.get("preset_cancel_requested"):
+                        self._finish_preset(
+                            device_id, session_id, token, "cancelled",
+                            error_category="preset_cancelled_by_operator",
+                            message="Preset cancelled by operator before the next stage; no further command was transmitted.",
+                            stage_id=stage_id, stage_status="cancelled")
+                        return
+                    stage_state = execution["stages"][index]
+                    stage_state["status"] = "running"
+                    stage_state["started_at"] = iso_now()
+                    execution["current_stage_id"] = stage_id
+                    execution["current_stage_index"] = index + 1
+                    execution["current_stage_label"] = stage["label"]
+                    current = dict(session.get("current_verified") or session["original"])
+                self._record_event(session, "interactive_control_preset_stage_started", {
+                    "preset_id": preset["preset_id"],
+                    "stage_id": stage_id,
+                    "stage_index": index + 1,
+                    "stage_count": len(stages),
+                    "label": stage["label"],
+                    "target_values": dict(stage.get("values") or {}),
+                    "register_hex": stage.get("register_hex"),
+                    "register_width": stage.get("register_width"),
+                    "raw_encoded_words": list(stage.get("raw_encoded_words") or []),
+                    "status": "running",
+                    "execution_classification": EXECUTION_CLASSIFICATION,
+                    "summary": (f"Preset stage {index + 1}/{len(stages)} started: "
+                                f"{stage['label']}"),
+                    "display_label": "Preset stage started",
+                    "physical_transmission": False,
+                })
+                live_before = _live_payload(self.runtime, device)
+                before_measurements = self._preset_live_measurements(live_before)
+                baseline_observed = parse_timestamp(
+                    before_measurements["battery_power_w"].get("observed_at"))
+                values = dict(stage.get("values") or {})
+                already_at_target = all(current.get(key) == value
+                                        for key, value in values.items())
+                apply_result = None
+                readback = None
+                if not already_at_target:
+                    proposed = self.propose(device_id, {"values": values})
+                    if proposed.get("request_status") != "success":
+                        error_category = str(proposed.get("error_category") or
+                                             "preset_propose_failed")
+                        message = str(proposed.get("error_message") or
+                                      "Preset proposal was refused")
+                        self._finish_preset(
+                            device_id, session_id, token, "failed",
+                            error_category=error_category, message=message,
+                            stage_id=stage_id, stage_status="failed",
+                            stage_message=message)
+                        return
+                    reviewed = self.review(device_id, {})
+                    review_payload = reviewed.get("review") or {}
+                    if reviewed.get("request_status") != "success" or \
+                            review_payload.get("status") != "authorized_review_available" or \
+                            review_payload.get("executable") is not True:
+                        error_category = str(reviewed.get("error_category") or
+                                             "preset_review_not_executable")
+                        message = str(
+                            review_payload.get("status_reason") or
+                            reviewed.get("error_message") or
+                            "Preset stage review is not executable")
+                        self._finish_preset(
+                            device_id, session_id, token, "failed",
+                            error_category=error_category, message=message,
+                            stage_id=stage_id, stage_status="failed",
+                            stage_message=message,
+                            stage_response={
+                                "review_status": review_payload.get("status"),
+                                "blocker_codes": review_payload.get("applicable_blocker_codes") or [],
+                                "blockers": review_payload.get("applicable_blockers") or [],
+                            })
+                        return
+                    apply_result = self.apply(device_id, {})
+                    readback = apply_result.get("readback") if isinstance(
+                        apply_result.get("readback"), Mapping) else None
+                    applied = (
+                        apply_result.get("request_status") == "success" and
+                        readback is not None and readback.get("match") is True and
+                        apply_result.get("physical_transmission") is True)
+                    if not applied:
+                        error_category = str(apply_result.get("error_category") or
+                                             apply_result.get("status") or
+                                             "preset_command_failed")
+                        message = str(apply_result.get("message") or
+                                      apply_result.get("status") or
+                                      "Preset stage apply failed")
+                        self._finish_preset(
+                            device_id, session_id, token, "failed",
+                            error_category=error_category, message=message,
+                            stage_id=stage_id, stage_status="failed",
+                            stage_message=message,
+                            stage_readback=readback,
+                            stage_response={
+                                "outcome_unknown": bool(apply_result.get("outcome_unknown")),
+                                "physical_transmission": bool(apply_result.get("physical_transmission")),
+                                "status": apply_result.get("status"),
+                                "blockers": apply_result.get("blockers") or [],
+                            })
+                        return
+                else:
+                    raw_words = list(stage.get("raw_encoded_words") or [])
+                    decoded = values if stage.get("register_width", 1) > 1 else next(iter(values.values()))
+                    readback = {
+                        "register_address": stage.get("register_address"),
+                        "raw_words": raw_words,
+                        "value": decoded,
+                        "decoded": decoded if stage.get("register_width", 1) > 1 else None,
+                        "match": True,
+                        "source": "session_current_verified_already_at_target",
+                        "physical_transmission": False,
+                        "observed_at": iso_now(),
+                    }
+                with self._lock:
+                    session = self._sessions.get(device_id)
+                    if session is None:
+                        return
+                    execution = session["preset_execution"]
+                    if apply_result is not None and isinstance(
+                            apply_result.get("electrical_after"), Mapping):
+                        after = apply_result["electrical_after"].get("metrics") or {}
+                        if isinstance(after.get("battery_power_w"), (int, float)):
+                            execution["battery_power_w"] = after["battery_power_w"]
+                    execution["readback"] = json.loads(
+                        json.dumps(dict(readback or {}), default=str))
+                    stage_state = execution["stages"][index]
+                    stage_state["readback"] = json.loads(
+                        json.dumps(dict(readback or {}), default=str))
+                    stage_state["status"] = "command_verified"
+                    if already_at_target:
+                        stage_state["message"] = "Already at target in verified session state; no duplicate write transmitted."
+                    if session.get("preset_cancel_requested"):
+                        self._finish_preset(
+                            device_id, session_id, token, "cancelled",
+                            error_category="preset_cancelled_by_operator",
+                            message="Preset cancelled by operator after the current command/readback; no further stage was started.",
+                            stage_id=stage_id, stage_status="cancelled")
+                        return
+                if stage.get("response"):
+                    if stage_id == stages[-1]["stage_id"] and \
+                            index == len(stages) - 1:
+                        with self._lock:
+                            execution = session["preset_execution"]
+                            execution["success_criteria"]["charging_activation_successful"] = True
+                    response_result = self._wait_for_preset_response(
+                        device, session, stage, stage["response"],
+                        baseline_observed_at=baseline_observed,
+                        token=token)
+                    if response_result.get("cancelled"):
+                        self._finish_preset(
+                            device_id, session_id, token, "cancelled",
+                            error_category=response_result.get("error_category") or
+                            "preset_cancelled_by_operator",
+                            message=response_result.get("message") or
+                            "Preset cancelled during response verification.",
+                            stage_id=stage_id, stage_status="cancelled",
+                            stage_message=response_result.get("message"),
+                            stage_response=response_result)
+                        return
+                    if not response_result.get("verified"):
+                        self._finish_preset(
+                            device_id, session_id, token, "failed",
+                            error_category=response_result.get("error_category") or
+                            "preset_charging_response_failed",
+                            message=response_result.get("message") or
+                            "Charging response verification failed; preset stopped without advancing.",
+                            stage_id=stage_id, stage_status="failed",
+                            stage_message=response_result.get("message"),
+                            stage_response=response_result)
+                        return
+                    if stage_id == stages[-1]["stage_id"]:
+                        with self._lock:
+                            execution = session["preset_execution"]
+                            execution["success_criteria"][
+                                "battery_charging_stabilized_near_100w"] = True
+                with self._lock:
+                    session = self._sessions.get(device_id)
+                    if session is None:
+                        return
+                    execution = session["preset_execution"]
+                    stage_state = execution["stages"][index]
+                    stage_state["status"] = "completed"
+                    stage_state["completed_at"] = iso_now()
+                    stage_state["response"] = (
+                        json.loads(json.dumps(dict(response_result), default=str))
+                        if stage.get("response") else None)
+                    stage_state["message"] = str(
+                        stage.get("success_label") or stage.get("label"))
+                    execution["completed_stages"] = index + 1
+                    execution["response"] = stage_state["response"]
+                    execution["message"] = (
+                        f"Stage {index + 1}/{len(stages)} completed: {stage.get('success_label') or stage['label']}")
+                self._record_event(session, "interactive_control_preset_stage_completed", {
+                    "preset_id": preset["preset_id"],
+                    "stage_id": stage_id,
+                    "stage_index": index + 1,
+                    "stage_count": len(stages),
+                    "label": stage["label"],
+                    "target_values": values,
+                    "register_hex": stage.get("register_hex"),
+                    "register_width": stage.get("register_width"),
+                    "raw_encoded_words": list(stage.get("raw_encoded_words") or []),
+                    "readback": self._preset_event_safe(readback),
+                    "response": self._preset_event_safe(stage_state["response"]),
+                    "status": "verified",
+                    "result_classification": "verified_readback",
+                    "execution_classification": EXECUTION_CLASSIFICATION,
+                    "summary": (
+                        f"Preset stage {index + 1}/{len(stages)} completed: "
+                        f"{stage.get('success_label') or stage['label']}"),
+                    "display_label": "Preset stage verified",
+                    "physical_transmission": False,
+                })
+            with self._lock:
+                session = self._sessions.get(device_id)
+                cancel_before_finish = bool(
+                    session is not None and session.get("preset_cancel_requested"))
+            if cancel_before_finish:
+                self._finish_preset(
+                    device_id, session_id, token, "cancelled",
+                    error_category="preset_cancelled_by_operator",
+                    message="Preset cancelled by operator after final verification; no further command was transmitted.")
+            else:
+                self._finish_preset(
+                    device_id, session_id, token, "succeeded",
+                    message=(
+                        "Charging activation successful and battery charging stabilized "
+                        "near 100 W. Grid-power optimization/zero-grid charging is not "
+                        "evaluated or claimed. Use Restore & finish to restore originals."))
+        except Exception as exc:  # pragma: no cover - defensive thread guard
+            self._finish_preset(
+                device_id, session_id, token, "failed",
+                error_category="preset_execution_error",
+                message=f"{type(exc).__name__}: {exc}")
+        finally:
+            self._preset_context.session_id = None
+            self._preset_context.preset_token = None
 
     def request_session(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         device = self._device(device_id)
@@ -6686,6 +7664,9 @@ class InteractiveControlManager:
             if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
                         "error_message": str(error), "state": self.state(device_id)}
+            conflict = self._preset_conflict_response(device_id, session)
+            if conflict is not None:
+                return conflict
             values = body.get("values") if isinstance(body, Mapping) else None
             if not isinstance(values, Mapping) or not values:
                 return {"request_status": "failure", "error_category": "invalid_request",
@@ -7655,6 +8636,9 @@ class InteractiveControlManager:
             if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
                         "error_message": str(error), "state": self.state(device_id)}
+            conflict = self._preset_conflict_response(device_id, session)
+            if conflict is not None:
+                return conflict
             evidence = read_persisted_control_evidence(
                 self.runtime.queries.path, device.id)
             readiness = _build_readiness(self.runtime, device, evidence=evidence)
@@ -9913,6 +10897,9 @@ class InteractiveControlManager:
             if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
                         "error_message": str(error), "state": self.state(device_id)}
+            conflict = self._preset_conflict_response(device_id, session)
+            if conflict is not None:
+                return conflict
             if session.get("recovery_requires_reconciliation"):
                 return {"request_status": "failure",
                         "error_category": "recovered_session_restoration_only",
@@ -10397,6 +11384,9 @@ class InteractiveControlManager:
             if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
                         "error_message": str(error), "state": self.state(device_id)}
+            conflict = self._preset_conflict_response(device_id, session)
+            if conflict is not None:
+                return conflict
             recovery_wait_s = DEFAULT_RESTORE_RECOVERY_WAIT_S
             if isinstance(body, Mapping) and "recovery_wait_s" in body:
                 try:
@@ -11284,6 +12274,9 @@ class InteractiveControlManager:
                 return {"request_status": "failure",
                         "error_category": "session_or_control_error",
                         "error_message": str(error), "state": self.state(device_id)}
+            conflict = self._preset_conflict_response(device_id, session)
+            if conflict is not None:
+                return conflict
             body = body if isinstance(body, Mapping) else {}
             if "experimental_policy" in body:
                 return {"request_status": "failure",
@@ -11668,6 +12661,9 @@ class InteractiveControlManager:
                     return {"request_status": "failure",
                             "error_category": "session_or_control_error",
                             "error_message": str(exc)}
+                conflict = self._preset_conflict_response(device_id, session)
+                if conflict is not None:
+                    return conflict
                 if not session.get("recovery_requires_reconciliation"):
                     return {"request_status": "failure",
                             "error_category": "reconciliation_not_required"}
@@ -11763,6 +12759,9 @@ class InteractiveControlManager:
             session = None
             with self._lock:
                 session = self._sessions.get(device.id)
+                conflict = self._preset_conflict_response(device_id, session)
+                if conflict is not None:
+                    return conflict
                 if session is not None:
                     progress.stage(session_id=session.get("session_id"))
                     differences = self._restoration_differences(session)
