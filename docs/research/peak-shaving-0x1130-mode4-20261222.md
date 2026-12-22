@@ -168,7 +168,8 @@ modification is proposed.
   default-off persistent-write gate. `0x1134/0x1135` are never exposed. No
   gateway allowlist/deployment or production configuration was changed; the
   deployed gateway intentionally has no `0x1130/4` rule.
-- **Viewer:** existing mode selector now offers Peak Shaving (4). Selecting it
+- **Viewer (§9.28; compact table supersedes the initial area in §8):**
+  existing mode selector now offers Peak Shaving (4). Selecting it
   never transmits. A compact neutral area shows current/proposed Threshold 1
   (`0x1130/2`) and Threshold 2 (`0x1132/2`) in W, validated 100..65535 W bounds,
   neutral 2021 vs V1.41/V1.43 direction/sign warning, current verified mode,
@@ -212,9 +213,10 @@ Key results:
 
 New/updated offline tests:
 
-- `research/models/test_peak_shaving_invariants.py` — 11 invariant tests
+- `research/models/test_peak_shaving_invariants.py` — invariant tests
   (boundary sweep, codec/frames/Pmax, DS dwell/branches, objectives,
-  restoration classes); included in `research/verify_research.sh`.
+  restoration classes, LCD editor open/seed/input/confirm); included in
+  `research/verify_research.sh`.
 - `tests/test_peak_shaving_control.py` — codec/scope/gateway validation,
   virtual bench atomic block/firmware range (V120/V112), Viewer state/
   neutral labels/restoration C, default-off physical write gate, enabled
@@ -249,3 +251,130 @@ New/updated offline tests:
    fault/freshness safety, readback/restoration verification, mode/threshold
    ordering validation, and confirmation of actual grid/battery response plus
    DC-bus/capacitor interaction. No physical claim is made by this report.
+
+
+## 8. §9.29 LCD editor verification, compact Viewer table and commissioning decision (2026-12-22)
+
+Status: read-only static V120005/V112351 verification, compact Viewer
+redesign, offline LCD model invariants and browser/regression tests. No
+physical write, mode-4 activation, gateway/config change, deployment or
+firmware change was performed. Physical threshold writes remain disabled.
+
+### 8.1 Verified LCD editor addresses and behaviour
+
+The 2026-12-19 operator LCD photograph (private evidence, outside Git) shows
+`Peak Shaving` and `Priority Buy power  000.1kW`. The preliminary mapped
+addresses were independently checked against both ARM images. File offsets map
+to runtime addresses at `file + 0x8000`:
+
+| Item | V120005 mapped (file) | V112351 mapped (file) | Verification |
+|---|---:|---:|---|
+| LCD threshold editor init body | `0x1A43C` (`0x1243C`) | `0x19DE8` (`0x11DE8`) | Confirmed: copies stored threshold1 to editor word 0 and forces editor word 1 to `0x64` (100 W) |
+| First field input setup | `0x1BE8C` (`0x13E8C`) | `0x1B8F0` (`0x138F0`) | Confirmed: displays editor word 0 divided by 100 |
+| Second field input setup | `0x1BF00` (`0x13F00`) | `0x1B960` (`0x13960`) | Additional verified setup path: displays editor word 1 divided by 100 |
+| Input conversion callback | `0x1BE44` (`0x13E44`) | `0x1B8A4` (`0x138A4`) | Confirmed: multiplies entered step value by 100 W and stores into editor word by field index |
+| Confirmation callback | `0x1A390` (`0x12390`) | `0x19D3C` (`0x11D3C`; copy body at `0x19D46`/`0x11D46`) | Confirmed: copies both editor words to threshold RAM, then calls shared mode-apply/save dispatcher with value 4 |
+| Shared mode-apply/NVM save dispatcher | `0x167F8` (`0xE7F8`) | `0x169A0` (`0xE9A0`) | Confirmed: case 4 writes eight threshold bytes to NVM `0xB30` and `0x2B30`, records mode 4 and calls mode activation; same dispatcher is called by the `0x1110` mode handler, not by the Modbus `0x1130/4` immediate handler |
+
+Corrections to the preliminary address list: V112 confirmation callback entry
+is `0x19D3C` (the cited `0x19D46` is inside that callback); both builds also
+have the verified second-field setup (`0x1BF00` / `0x1B960`), and the
+`0x167F8`/`0x169A0` routine is the shared mode-apply/save dispatcher rather
+than a threshold-only persistence helper.
+
+Behaviour established from the two builds:
+
+1. **Opening the editor does not save anything.** Init copies stored
+   threshold1 (RAM `0x20001084` V120 / `0x04000080` V112) into editor word 0
+   (`base+8`) and unconditionally writes 100 W into editor word 1 (`base+0xC`).
+   RAM thresholds and NVM remain unchanged until confirmation.
+2. **Display resolution is 0.1 kW.** Each field displays its editor word
+   divided by 100 as a 0.1 kW step value; the input callback multiplies the
+   step value by 100 W and stores it back. Thus `000.1 kW` represents the
+   100 W word seeded into editor word 1.
+3. **Why the photograph shows 0.1 kW while Modbus reads `[0,0]`.** With stored
+   thresholds `[0,0]`, an unedited second field displays the editor's seeded
+   100 W (`000.1 kW`), not a persisted register value. The stored Modbus block
+   remains `[0,0,0,0]` until the operator confirms. If the operator confirms
+   without editing that field, both editor words are copied to threshold RAM
+   and persisted to NVM, silently changing the stored pair to
+   `[stored_threshold1, 100]` and selecting mode 4.
+4. **LCD confirmation is a mode-4 configuration change.** It invokes the same
+   dispatcher used by the `0x1110` mode handler, writes the eight threshold
+   bytes to NVM `0xB30`/`0x2B30`, records mode 4 and calls the activation
+   helper. It is distinct from the Modbus `0x1130/4` immediate fixed-limit
+   frame path.
+5. **LCD labels do not resolve the register semantics conflict.** Both
+   `Priority Sell power` and `Priority Buy power` strings and two edit fields
+   exist, but the static label-to-register mapping is not proven against the
+   conflicting 2021 `Discharge/Charge` and V1.41/V1.43 max import/export
+   names. The Viewer therefore keeps neutral `Threshold 1`/`Threshold 2`
+   labels and place this mapping discussion in Technical details.
+
+### 8.2 Restoration and operator-decision consequence
+
+The LCD evidence strengthens the §9.28 restoration finding:
+
+- **Exact restoration** of both sites' observed original `[0,0,0,0]` remains
+  class **C** (not established). V120005 rejects thresholds `<100 W`; no
+  documented handler/clear path to write 0 was found; V112351 structurally
+  accepts 0 but its zero/disable semantics and intended unconfigured restore
+  remain unproven. The LCD editor uses 0.1 kW steps and seeds a 100 W default,
+  so it is not a documented zero/disable restoration path either.
+- **Returning only to Self-use (mode 0)** clears runtime P4/P5 but leaves
+  changed thresholds in NVM: this is class **B**, mode restored but persistent
+  threshold change remains, never exact restoration. An untouched LCD open
+  followed by confirm can itself create that persistent change by writing the
+  100 W seed.
+- **Documented operator acceptance** is viable only as an explicit acceptance
+  of a *non-exact persistent change*: the operator must acknowledge that after
+  a threshold change or LCD confirmation, restoring Self-use leaves changed
+  NVM thresholds (including any seeded 100 W value), that exact `[0,0]`
+  restoration is not available through documented software paths, and that the
+  changed thresholds may affect later mode-4 operation until a manufacturer
+  clear/reset procedure is established. It is not a substitute for exact
+  restoration and does not satisfy the current default-off software gate by
+  itself. Enabling any physical persistence path still requires a separate
+  documented decision, gateway rule/deployment authorization, updated
+  restoration policy and supervised test plan.
+- **Supervised commissioning caution:** do not enter/confirm the local LCD
+  Peak Shaving page during software commissioning unless that persistent
+  change and mode-4 selection are explicitly intended; confirmation persists
+  the editor values and selects mode 4 independently of the Viewer.
+
+If exact restoration is mandatory, physical commissioning remains blocked
+pending manufacturer-confirmed zero/clear semantics or a documented reset
+procedure for both builds. If the owner chooses to accept non-exact persistent
+state, the exact decision required is: authorize persistent `0x1130/4`
+threshold changes on the named device/firmware, accept that return to Self-use
+leaves changed NVM thresholds and that observed `[0,0,0,0]` cannot be restored
+exactly, and separately authorize the gateway/config deployment and supervised
+test plan.
+
+### 8.3 Compact Viewer redesign and tests
+
+The Peak Shaving area in the operating-mode card now matches the compact
+Passive layout: a `Peak Shaving` heading with concise commissioning status, a
+three-column `Setting / Current / Proposed` table with `Threshold 1` and
+`Threshold 2` rows (`0 W` current, compact `[100]` W proposed inputs), one-line
+persistent-configuration warning, `Apply settings`, inline plain-language
+validation/disabled reason, and a collapsed **Technical details** disclosure.
+Register addresses, atomic block/high-word-first encoding, 100..65535 W range,
+protocol/direction conflict, NVM addresses, firmware immediate-vs-runtime
+explanations, restoration class (readable label, not raw identifier), ordering
+rules and LCD editor behaviour were moved into Technical details. Raw internal
+status identifiers are not displayed. All existing manual controls, Theme
+support, absence of removed presets, Passive editor behavior and no-transmit
+dropdown selection are preserved.
+
+Validation added/updated:
+
+- `research/models/simulate_peak_shaving.py` + `test_peak_shaving_invariants.py` — LCD editor open/seed/input/confirm model and supplied step tests (13 invariant tests total).
+- `tests/test_peak_shaving_browser.py` — compact table columns/rows/default
+  100 W inputs, one-line warning, collapsed/expanded Technical details, edit
+  and inline validation, plain-language disabled reason, no transmit on
+  dropdown/edit, preserved manual/restore controls, presets absence, full
+  (1440), half-screen beside Emonio Viewer (960), 720 and 390 widths across
+  Dark/Light/Instrument themes, no page/table horizontal overflow.
+- Existing `tests/test_peak_shaving_control.py` virtual Modbus bench and gate/
+  restoration/apply/restore tests retained unchanged.

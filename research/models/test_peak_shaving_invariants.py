@@ -170,6 +170,69 @@ class TestRegulationBoundaries(unittest.TestCase):
         self.assertGreater(late["final_f30_or_f2c"], early["final_f30_or_f2c"])
 
 
+class TestLcdEditor(unittest.TestCase):
+    def test_lcd_open_seeds_second_value_100_w_without_persisting(self):
+        state = m.RuntimeState(variant="v120", ram_thresholds=(0, 0),
+                               nvm_thresholds=(0, 0))
+        opened = m.lcd_editor_open(state)
+        self.assertEqual(opened["editor"]["editor_watts"], (0, 100))
+        self.assertEqual(opened["display_texts"], ["000.0 kW", "000.1 kW"])
+        self.assertEqual(opened["display_kw"], [0.0, 0.1])
+        self.assertEqual(opened["stored_ram_before"], [0, 0])
+        self.assertEqual(opened["stored_nvm_before"], [0, 0])
+        self.assertTrue(opened["stored_ram_unchanged"])
+        self.assertTrue(opened["stored_nvm_unchanged"])
+        # V120 and V112 init functions are structurally equivalent.
+        for variant, addresses in m.LCD_EDITOR_ADDRESSES.items():
+            state.variant = "v112" if variant == "V112351" else "v120"
+            res = m.lcd_editor_open(state)
+            self.assertEqual(res["editor"]["editor_watts"], (0, 100))
+            self.assertEqual(res["display_texts"][1], "000.1 kW")
+            self.assertEqual(res["addresses"], addresses)
+            for key, value in addresses.items():
+                if key.endswith("_file"):
+                    self.assertEqual(
+                        addresses[key.replace("_file", "_runtime")] - 0x8000,
+                        value)
+        self.assertEqual(m.LCD_EDITOR_ADDRESSES["V120005"][
+            "mode_save_dispatcher_runtime"], 0x167F8)
+        self.assertEqual(m.LCD_EDITOR_ADDRESSES["V112351"][
+            "mode_save_dispatcher_runtime"], 0x169A0)
+
+    def test_lcd_input_multiplies_by_100_and_confirmation_persists_mode4(self):
+        state = m.RuntimeState(variant="v120", ram_thresholds=(0, 0),
+                               nvm_thresholds=(0, 0))
+        editor = m.LcdEditorState(**m.lcd_editor_open(state)["editor"])
+        entered = m.lcd_editor_input(editor, 0, 5)  # 0.5 kW = 500 W
+        self.assertEqual(entered["stored_editor_watts"], 500)
+        self.assertEqual(entered["resolution_w"], 100)
+        self.assertEqual(entered["display_texts"], ["000.5 kW", "000.1 kW"])
+        confirmed = m.lcd_editor_confirm(state, editor)
+        self.assertTrue(confirmed["accepted"])
+        self.assertEqual(confirmed["mode"], 4)
+        self.assertEqual(confirmed["ram_thresholds"], [500, 100])
+        self.assertEqual(confirmed["nvm_thresholds"], [500, 100])
+        self.assertEqual(confirmed["persisted_nvm_addresses"], [0x0B30, 0x2B30])
+        self.assertFalse(confirmed["uses_modbus_immediate_handler"])
+        # Confirming after an untouched open also persists the unseen 100 W seed.
+        state2 = m.RuntimeState(variant="v112", ram_thresholds=(0, 0),
+                                nvm_thresholds=(0, 0))
+        editor2 = m.LcdEditorState(**m.lcd_editor_open(state2)["editor"])
+        confirmed2 = m.lcd_editor_confirm(state2, editor2)
+        self.assertEqual(confirmed2["nvm_thresholds"], [0, 100])
+        # Exact restoration of observed original 0/0 remains class C; returning
+        # only to Self-use leaves the persistent NVM thresholds in place.
+        restore = m.classify_restoration("v120", (0, 0))
+        self.assertEqual(restore["classification"], "C")
+        self.assertFalse(restore["threshold_restore_exact"])
+        self.assertEqual(restore["mode_restore_only_classification"], "B")
+        self.assertEqual(state.nvm_thresholds, (500, 100))
+        demo = m.lcd_behavior_demo()
+        self.assertEqual(demo["lcd_editor"]["display_texts"][1], "000.1 kW")
+        self.assertTrue(demo["mode_only_return_to_self_use"][
+            "persistent_thresholds_preserved"])
+
+
 class TestObjectivesAndRestoration(unittest.TestCase):
     def test_exact_and_infeasible_objective_distinction(self):
         exact = m.battery_tracking(200, 400, 250, 300)

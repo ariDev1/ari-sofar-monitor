@@ -1881,3 +1881,37 @@ threshold writes therefore remain unavailable by default behind an explicit
 independent gate; no gateway rule/allowlist, config, deployment or service
 restart was changed. See
 [Peak Shaving 0x1110=4 / 0x1130/4 §9.28](research/peak-shaving-0x1130-mode4-20261222.md).
+
+
+## 40. Peak Shaving compact table and LCD commissioning evidence (§9.29)
+
+The Peak Shaving configuration area now uses the compact Passive-like table
+requested for §9.29: `Peak Shaving` heading with concise plain-language
+commissioning status, `Setting / Current / Proposed` columns, `Threshold 1`
+and `Threshold 2` rows (`0 W` current, compact `[100]` W proposed inputs),
+one-line persistent-configuration warning, `Apply settings`, inline
+validation/disabled reason and a collapsed **Technical details** disclosure.
+Register addresses, atomic block encoding, range, 2021 vs V1.41/V1.43
+direction conflict, NVM addresses, firmware immediate-vs-runtime explanation,
+restoration classification and engineer ordering/control notes live only in
+Technical details; raw internal blockers/status identifiers are not shown in
+the operational area. Selecting Peak Shaving still transmits nothing; Passive
+editor hiding, existing manual/restore controls, themes, charts and
+presets-absent state are preserved.
+
+LCD photo/static firmware evidence (`IMG_20261219_094611`, private evidence)
+confirms the editor seeds its second value to 100 W and displays it as
+`000.1 kW` before any save while persisted Modbus thresholds remain `[0,0]`;
+opening does not modify stored values, but confirmation persists both editor
+values to NVM `0xB30`/`0x2B30` and invokes the same mode-apply dispatcher as
+`0x1110` to select mode 4. Local LCD confirmation is therefore itself a
+persistent change and must not be used during a Viewer session unless that
+change/mode 4 is explicitly intended. Returning to Self-use while changed
+thresholds persist is class **B** (not exact restoration); exact restoration of
+observed `[0,0,0,0]` remains class **C** (not established). Physical threshold
+writes remain disabled by default (`allow_peak_shaving_threshold_writes =
+False`), and no gateway rule, config, deployment, service restart or physical
+write is authorized by this UI/evidence update. A separate documented operator
+decision accepting non-exact persistent thresholds (or a manufacturer exact
+clear procedure) is still required before any physical commissioning. See
+[Peak Shaving 0x1110=4 / 0x1130/4 §9.28–§9.29](research/peak-shaving-0x1130-mode4-20261222.md#8-929-lcd-editor-verification-compact-viewer-table-and-commissioning-decision-2026-12-22).

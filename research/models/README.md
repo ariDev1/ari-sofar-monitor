@@ -11,7 +11,8 @@ Three offline models live here:
   builder, high-word-first encoding, manufacturer-safe vs firmware-internal
   range boundaries, immediate-vs-runtime P4/P5 sign/limit conflict, persistence/
   partial ACK behavior, DS >100/<-100 strict branches and 600-pass dwell,
-  exact-vs-infeasible synthetic objectives and A/B/C restoration classes.
+  exact-vs-infeasible synthetic objectives, A/B/C restoration classes and the
+  §9.29 LCD editor open/100 W seed/0.1 kW step/confirm persistence model.
   Evidence classes math/static/reported/physical are kept separate; it makes
   no physical safety/effectiveness claim. Tests:
   `test_peak_shaving_invariants.py`.

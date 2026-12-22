@@ -193,3 +193,20 @@ persists thresholds, mode 0 does not clear them, V120005 rejects `<100 W`, and
 2021 vs V1.41/V1.43 names/directions conflict. `0x1134/0x1135` remain
 mask-unsupported and unexposed. See
 [Peak Shaving 0x1110=4 / 0x1130/4 §9.28](peak-shaving-0x1130-mode4-20261222.md).
+
+
+## §9.29 LCD editor evidence addendum (2026-12-22)
+
+The operator LCD photograph (`Peak Shaving` / `Priority Buy power  000.1kW`)
+and independent V120005/V112351 disassembly confirm the LCD editor init seeds
+the second edit-buffer word to 100 W and shows 0.1 kW steps without persisting;
+the displayed 0.1 kW therefore differs from stored Modbus `[0,0]` until
+confirmation. Confirmation copies both edit values to threshold RAM, persists
+them to NVM `0xB30`/`0x2B30` and selects mode 4 via the shared mode dispatcher;
+local LCD confirmation is itself a persistent configuration change. The Viewer
+Peak Shaving area is now a compact Passive-like table with Technical details
+and plain-language status. Physical threshold writes remain disabled pending a
+documented operator decision (acceptance of non-exact persistent change or a
+manufacturer exact zero/clear procedure), direction/sign resolution and
+separate gateway/deployment authorization. See
+[Peak Shaving 0x1110=4 / 0x1130/4 §9.29](peak-shaving-0x1130-mode4-20261222.md#8-929-lcd-editor-verification-compact-viewer-table-and-commissioning-decision-2026-12-22).

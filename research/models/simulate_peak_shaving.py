@@ -491,6 +491,182 @@ def restoration_demo() -> dict[str, Any]:
     }
 
 
+# Static LCD editor trace (§9.29). File offsets map to runtime addresses at
+# file + 0x8000; these addresses were independently verified in both builds.
+LCD_EDITOR_ADDRESSES = {
+    "V120005": {
+        "editor_init_runtime": 0x1A43C,
+        "editor_init_file": 0x1243C,
+        "field1_setup_runtime": 0x1BE8C,
+        "field1_setup_file": 0x13E8C,
+        "field2_setup_runtime": 0x1BF00,
+        "field2_setup_file": 0x13F00,
+        "input_callback_runtime": 0x1BE44,
+        "input_callback_file": 0x13E44,
+        "confirm_callback_runtime": 0x1A390,
+        "confirm_callback_file": 0x12390,
+        "mode_save_dispatcher_runtime": 0x167F8,
+        "mode_save_dispatcher_file": 0x0E7F8,
+    },
+    "V112351": {
+        "editor_init_runtime": 0x19DE8,
+        "editor_init_file": 0x11DE8,
+        "field1_setup_runtime": 0x1B8F0,
+        "field1_setup_file": 0x138F0,
+        "field2_setup_runtime": 0x1B960,
+        "field2_setup_file": 0x13960,
+        "input_callback_runtime": 0x1B8A4,
+        "input_callback_file": 0x138A4,
+        "confirm_callback_runtime": 0x19D3C,
+        "confirm_callback_file": 0x11D3C,
+        "mode_save_dispatcher_runtime": 0x169A0,
+        "mode_save_dispatcher_file": 0x0E9A0,
+    },
+}
+
+
+def _lcd_kw_text(watts: int) -> str:
+    """Format stored watts as the LCD's fixed XXX.X kW text (100 W steps)."""
+    tenths_kw = int(watts) // 100
+    return f"{tenths_kw // 10:03d}.{tenths_kw % 10:01d} kW"
+
+
+@dataclass
+class LcdEditorState:
+    """Synthetic LCD editor buffer: two power values in 0.1 kW input steps."""
+    variant: str = "v120"
+    editor_watts: tuple[int, int] = (0, 0)
+    selected_field: int = 0
+    mode: int = 0
+
+
+def lcd_editor_open(state: RuntimeState, *,
+                    variant: str | None = None) -> dict[str, Any]:
+    """Model LCD editor initialization in V120 0x1A43C / V112 0x19DE8.
+
+    The firmware copies stored threshold1 (RAM 0x20001084 / 0x04000080) into
+    editor buffer word 0 and unconditionally writes 100 W into buffer word 1.
+    No RAM threshold or NVM value is changed merely by opening the editor.
+    """
+    variant = ("v112" if str(variant or state.variant).lower()
+               in ("v112", "v112351") else "v120")
+    stored_first, _stored_second = state.ram_thresholds
+    editor = LcdEditorState(variant=variant,
+                            editor_watts=(int(stored_first), 100),
+                            selected_field=0, mode=0)
+    return {
+        "evidence_class": "static",
+        "addresses": LCD_EDITOR_ADDRESSES[
+            "V112351" if variant == "v112" else "V120005"],
+        "stored_ram_before": list(state.ram_thresholds),
+        "stored_nvm_before": list(state.nvm_thresholds),
+        "editor": asdict(editor),
+        "display_kw": [editor.editor_watts[0] / 1000.0,
+                       editor.editor_watts[1] / 1000.0],
+        "display_texts": [
+            _lcd_kw_text(editor.editor_watts[0]),
+            _lcd_kw_text(editor.editor_watts[1]),
+        ],
+        "stored_ram_unchanged": True,
+        "stored_nvm_unchanged": True,
+        "note": ("Opening the editor displays 0.1 kW for the second field "
+                 "when both stored thresholds are 0 W, but nothing is persisted "
+                 "until confirmation."),
+    }
+
+
+def lcd_editor_input(editor: LcdEditorState, field_index: int,
+                     displayed_0_1_kw: int) -> dict[str, Any]:
+    """Model LCD input callback ×100 conversion (V120 0x1BE44 / V112 0x1B8A4).
+
+    The input widget displays value/100 and the callback multiplies the
+    entered 0.1 kW step value by 100 W into the selected edit-buffer word.
+    """
+    index = int(field_index)
+    units = int(displayed_0_1_kw)
+    if index not in (0, 1):
+        raise ValueError("field_index must be 0 or 1")
+    if isinstance(displayed_0_1_kw, bool) or units < 0:
+        raise ValueError("displayed value must be a non-negative integer 0.1 kW step")
+    watts = units * 100
+    words = list(editor.editor_watts)
+    words[index] = watts
+    editor.editor_watts = (words[0], words[1])
+    editor.selected_field = index
+    return {
+        "evidence_class": "static",
+        "entered_0_1_kw": units,
+        "stored_editor_watts": watts,
+        "resolution_w": 100,
+        "editor": asdict(editor),
+        "display_kw": [words[0] / 1000.0, words[1] / 1000.0],
+        "display_texts": [_lcd_kw_text(words[0]), _lcd_kw_text(words[1])],
+    }
+
+
+def lcd_editor_confirm(state: RuntimeState, editor: LcdEditorState, *,
+                       ack: bool = True) -> dict[str, Any]:
+    """Model LCD confirmation (V120 0x1A390 / V112 0x19D3C).
+
+    On confirmation the editor copies both buffer words into threshold RAM
+    and calls the shared mode-apply/save dispatcher with mode 4 (V120 0x167F8
+    / V112 0x169A0). That dispatcher persists the eight threshold bytes to NVM
+    0xB30/0x2B30, records mode 4, and invokes the mode activation helper.
+    This path is distinct from the Modbus immediate 0x1130/4 handler frame.
+    """
+    if not ack:
+        return {
+            "evidence_class": "static",
+            "accepted": False,
+            "reason": "confirmation_ack_failure",
+            "state": asdict(state),
+            "editor": asdict(editor),
+        }
+    state.ram_thresholds = tuple(editor.editor_watts)
+    state.nvm_thresholds = tuple(editor.editor_watts)
+    state.variant = editor.variant or state.variant
+    editor.mode = 4
+    return {
+        "evidence_class": "static",
+        "accepted": True,
+        "mode": 4,
+        "ram_thresholds": list(state.ram_thresholds),
+        "nvm_thresholds": list(state.nvm_thresholds),
+        "editor": asdict(editor),
+        "persisted_nvm_addresses": [0x0B30, 0x2B30],
+        "uses_modbus_immediate_handler": False,
+        "note": ("Confirmation persists both edited values (including the "
+                 "editor's seeded 100 W value if untouched) and selects mode 4."),
+    }
+
+
+def lcd_behavior_demo() -> dict[str, Any]:
+    """Reproduce the 2026-12-19 photo discrepancy with synthetic 0/0 state."""
+    state = RuntimeState(variant="v120", ram_thresholds=(0, 0),
+                         nvm_thresholds=(0, 0))
+    opened = lcd_editor_open(state)
+    editor = LcdEditorState(**opened["editor"])
+    # Untouched confirmation persists [0, 100] even if operator only entered
+    # the menu and confirmed without editing the second field.
+    edited = lcd_editor_input(editor, 0, 5)  # first field 0.5 kW = 500 W
+    confirmed = lcd_editor_confirm(state, editor)
+    after_restore = classify_restoration("v120", (0, 0))
+    mode_only = {
+        "mode": 0,
+        "ram_thresholds": list(state.ram_thresholds),
+        "nvm_thresholds": list(state.nvm_thresholds),
+        "persistent_thresholds_preserved": list(state.nvm_thresholds) == [500, 100],
+    }
+    return {
+        "evidence_class": "static",
+        "lcd_editor": opened,
+        "edited": edited,
+        "confirmed": confirmed,
+        "restoration_after_lcd_confirm": after_restore,
+        "mode_only_return_to_self_use": mode_only,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--json" in argv:
@@ -500,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
             "boundary_sweep": boundary_sweep(),
             "immediate_vs_runtime": immediate_vs_runtime_demo(),
             "restoration": restoration_demo(),
+            "lcd_editor": lcd_behavior_demo(),
             "regulation_boundaries": {
                 "v120_p4_100_positive": simulate_regulation(
                     "v120", 200, 100, grid_feedback_w=300, passes=700),
