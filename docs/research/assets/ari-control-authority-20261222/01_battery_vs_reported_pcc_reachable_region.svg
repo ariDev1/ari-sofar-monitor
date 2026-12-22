@@ -1,0 +1,184 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1300" height="820" viewBox="0 0 1300 820">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="90" y="30" font-family="sans-serif" font-size="18" font-weight="bold" fill="#111">ARI zero-PV supported command reachability: reported battery vs reported PCC active power</text>
+<text x="90" y="50" font-family="sans-serif" font-size="11" fill="#444">Zero reported PV, reported inverter telemetry only (no independent calibrated meter); PCC raw sign = positive export / negative import; bars: ±max(10 W LSB, 95% batch mean CI)</text>
+<rect x="90" y="65" width="820" height="650" fill="#fbfbfb" stroke="#333" stroke-width="1"/>
+<line x1="124.2" y1="65" x2="124.2" y2="715" stroke="#e3e3e3" stroke-width="1"/>
+<text x="124.2" y="733" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">-400</text>
+<line x1="209.6" y1="65" x2="209.6" y2="715" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="295.0" y1="65" x2="295.0" y2="715" stroke="#e3e3e3" stroke-width="1"/>
+<text x="295.0" y="733" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">-300</text>
+<line x1="380.4" y1="65" x2="380.4" y2="715" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="465.8" y1="65" x2="465.8" y2="715" stroke="#e3e3e3" stroke-width="1"/>
+<text x="465.8" y="733" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">-200</text>
+<line x1="551.2" y1="65" x2="551.2" y2="715" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="636.7" y1="65" x2="636.7" y2="715" stroke="#e3e3e3" stroke-width="1"/>
+<text x="636.7" y="733" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">-100</text>
+<line x1="722.1" y1="65" x2="722.1" y2="715" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="807.5" y1="65" x2="807.5" y2="715" stroke="#e3e3e3" stroke-width="1"/>
+<text x="807.5" y="733" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">0</text>
+<line x1="892.9" y1="65" x2="892.9" y2="715" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="90" y1="701.2" x2="910" y2="701.2" stroke="#e3e3e3" stroke-width="1"/>
+<text x="80" y="704.2" text-anchor="end" font-family="sans-serif" font-size="10" fill="#333">-100</text>
+<line x1="90" y1="632.0" x2="910" y2="632.0" stroke="#e3e3e3" stroke-width="1"/>
+<text x="80" y="635.0" text-anchor="end" font-family="sans-serif" font-size="10" fill="#333">-50</text>
+<line x1="90" y1="562.9" x2="910" y2="562.9" stroke="#e3e3e3" stroke-width="1"/>
+<text x="80" y="565.9" text-anchor="end" font-family="sans-serif" font-size="10" fill="#333">0</text>
+<line x1="90" y1="493.7" x2="910" y2="493.7" stroke="#e3e3e3" stroke-width="1"/>
+<text x="80" y="496.7" text-anchor="end" font-family="sans-serif" font-size="10" fill="#333">50</text>
+<line x1="90" y1="424.6" x2="910" y2="424.6" stroke="#e3e3e3" stroke-width="1"/>
+<text x="80" y="427.6" text-anchor="end" font-family="sans-serif" font-size="10" fill="#333">100</text>
+<line x1="90" y1="355.4" x2="910" y2="355.4" stroke="#e3e3e3" stroke-width="1"/>
+<text x="80" y="358.4" text-anchor="end" font-family="sans-serif" font-size="10" fill="#333">150</text>
+<line x1="90" y1="286.3" x2="910" y2="286.3" stroke="#e3e3e3" stroke-width="1"/>
+<text x="80" y="289.3" text-anchor="end" font-family="sans-serif" font-size="10" fill="#333">200</text>
+<line x1="90" y1="217.1" x2="910" y2="217.1" stroke="#e3e3e3" stroke-width="1"/>
+<text x="80" y="220.1" text-anchor="end" font-family="sans-serif" font-size="10" fill="#333">250</text>
+<line x1="90" y1="148.0" x2="910" y2="148.0" stroke="#e3e3e3" stroke-width="1"/>
+<text x="80" y="151.0" text-anchor="end" font-family="sans-serif" font-size="10" fill="#333">300</text>
+<line x1="90" y1="78.8" x2="910" y2="78.8" stroke="#e3e3e3" stroke-width="1"/>
+<text x="80" y="81.8" text-anchor="end" font-family="sans-serif" font-size="10" fill="#333">350</text>
+<line x1="807.5" y1="65" x2="807.5" y2="715" stroke="#777" stroke-width="1.2" stroke-dasharray="4 3"/>
+<line x1="90" y1="562.9" x2="910" y2="562.9" stroke="#777" stroke-width="1.2" stroke-dasharray="4 3"/>
+<rect x="90" y="65" width="820" height="41.5" fill="#d9d9d9" opacity="0.35"/>
+<line x1="90" y1="106.5" x2="910" y2="106.5" stroke="#888" stroke-width="1" stroke-dasharray="6 4"/>
+<text x="98" y="83" font-family="sans-serif" font-size="10" fill="#555">Extrapolated / unsupported above tested battery charge 330 W</text>
+<rect x="790.4" y="106.5" width="34.2" height="456.4" fill="#f8c8c8" opacity="0.65" stroke="#c33" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="782.4" y="203.3" text-anchor="end" font-family="sans-serif" font-size="10" fill="#a11">Target: battery &gt; 0 and</text>
+<text x="782.4" y="231.0" text-anchor="end" font-family="sans-serif" font-size="10" fill="#a11">|PCC raw| &lt;= 10 W</text>
+<text x="782.4" y="258.6" text-anchor="end" font-family="sans-serif" font-size="10" fill="#a11">no zero-PV ARI point</text>
+<polygon points="607.4,493.7 583.6,474.4 559.9,455.0 536.1,435.6 512.4,416.3 488.6,396.9 464.9,377.6 441.2,358.2 417.4,338.8 393.7,319.5 369.9,300.1 346.2,280.7 322.4,261.4 298.7,242.0 275.0,222.7 251.2,203.3 227.5,183.9 203.7,164.6 180.0,145.2 156.2,125.9 132.5,106.5 166.7,106.5 190.4,125.9 214.1,145.2 237.9,164.6 261.6,183.9 285.4,203.3 309.1,222.7 332.9,242.0 356.6,261.4 380.4,280.7 404.1,300.1 427.8,319.5 451.6,338.8 475.3,358.2 499.1,377.6 522.8,396.9 546.6,416.3 570.3,435.6 594.0,455.0 617.8,474.4 641.5,493.7" fill="#9ecae1" opacity="0.45" stroke="none"/>
+<polyline points="624.5,493.7 600.7,474.4 577.0,455.0 553.2,435.6 529.5,416.3 505.7,396.9 482.0,377.6 458.2,358.2 434.5,338.8 410.8,319.5 387.0,300.1 363.3,280.7 339.5,261.4 315.8,242.0 292.0,222.7 268.3,203.3 244.5,183.9 220.8,164.6 197.1,145.2 173.3,125.9 149.6,106.5" fill="none" stroke="#1f77b4" stroke-width="2"/>
+<text x="454.9" y="279.4" font-family="sans-serif" font-size="10" fill="#145a7a">supported triggered branch (zero-PV Passive, Blo 50-330 W)</text>
+<rect x="698.7" y="528.3" width="30.9" height="39.0" fill="#b2df8a" opacity="0.35" stroke="#2ca02c" stroke-width="1" stroke-dasharray="4 2"/>
+<text x="707.2" y="500.6" font-family="sans-serif" font-size="10" fill="#1b6e1b">pre-trigger low-charge cluster (history-gated; Blo 15-136, Gdes ±400 W)</text>
+<line x1="154.6" y1="120.3" x2="171.7" y2="120.3" stroke="#888" stroke-width="0.8"/>
+<line x1="163.2" y1="127.2" x2="163.2" y2="113.4" stroke="#888" stroke-width="0.8"/>
+<circle cx="163.2" cy="120.3" r="4.2" fill="#1f77b4" stroke="#111" stroke-width="0.7"/>
+<text x="169.2" y="114.3" font-family="sans-serif" font-size="9" fill="#145a7a">Blo=320</text>
+<line x1="286.5" y1="231.0" x2="303.5" y2="231.0" stroke="#888" stroke-width="0.8"/>
+<line x1="295.0" y1="237.9" x2="295.0" y2="224.0" stroke="#888" stroke-width="0.8"/>
+<circle cx="295.0" cy="231.0" r="4.2" fill="#1f77b4" stroke="#111" stroke-width="0.7"/>
+<text x="301.0" y="225.0" font-family="sans-serif" font-size="9" fill="#145a7a">Blo=240</text>
+<line x1="573.5" y1="467.1" x2="592.3" y2="467.1" stroke="#888" stroke-width="0.8"/>
+<line x1="582.9" y1="474.0" x2="582.9" y2="460.2" stroke="#888" stroke-width="0.8"/>
+<circle cx="582.9" cy="467.1" r="4.2" fill="#1f77b4" stroke="#111" stroke-width="0.7"/>
+<text x="588.9" y="461.1" font-family="sans-serif" font-size="9" fill="#145a7a">Blo=66</text>
+<line x1="620.9" y1="493.7" x2="638.0" y2="493.7" stroke="#888" stroke-width="0.8"/>
+<line x1="629.4" y1="500.6" x2="629.4" y2="486.8" stroke="#888" stroke-width="0.8"/>
+<circle cx="629.4" cy="493.7" r="4.2" fill="#1f77b4" stroke="#111" stroke-width="0.7"/>
+<text x="635.4" y="487.7" font-family="sans-serif" font-size="9" fill="#145a7a">Blo=50</text>
+<line x1="149.8" y1="106.5" x2="166.9" y2="106.5" stroke="#888" stroke-width="0.8"/>
+<line x1="158.3" y1="113.4" x2="158.3" y2="99.6" stroke="#888" stroke-width="0.8"/>
+<circle cx="158.3" cy="106.5" r="4.2" fill="#1f77b4" stroke="#111" stroke-width="0.7"/>
+<text x="164.3" y="100.5" font-family="sans-serif" font-size="9" fill="#145a7a">Blo=330</text>
+<line x1="621.7" y1="493.7" x2="638.8" y2="493.7" stroke="#888" stroke-width="0.8"/>
+<line x1="630.2" y1="500.6" x2="630.2" y2="486.8" stroke="#888" stroke-width="0.8"/>
+<circle cx="630.2" cy="493.7" r="4.2" fill="#1f77b4" stroke="#111" stroke-width="0.7"/>
+<line x1="704.7" y1="547.9" x2="721.7" y2="547.9" stroke="#888" stroke-width="0.8"/>
+<line x1="713.2" y1="554.9" x2="713.2" y2="541.0" stroke="#888" stroke-width="0.8"/>
+<circle cx="713.2" cy="547.9" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="707.3" y1="547.8" x2="724.4" y2="547.8" stroke="#888" stroke-width="0.8"/>
+<line x1="715.9" y1="554.7" x2="715.9" y2="540.9" stroke="#888" stroke-width="0.8"/>
+<circle cx="715.9" cy="547.8" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="707.8" y1="551.5" x2="724.9" y2="551.5" stroke="#888" stroke-width="0.8"/>
+<line x1="716.4" y1="558.4" x2="716.4" y2="544.6" stroke="#888" stroke-width="0.8"/>
+<circle cx="716.4" cy="551.5" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="699.5" y1="558.3" x2="721.9" y2="558.3" stroke="#888" stroke-width="0.8"/>
+<line x1="710.7" y1="567.3" x2="710.7" y2="549.2" stroke="#888" stroke-width="0.8"/>
+<circle cx="710.7" cy="558.3" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="709.9" y1="545.4" x2="727.0" y2="545.4" stroke="#888" stroke-width="0.8"/>
+<line x1="718.5" y1="552.3" x2="718.5" y2="538.5" stroke="#888" stroke-width="0.8"/>
+<circle cx="718.5" cy="545.4" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="707.4" y1="550.1" x2="724.5" y2="550.1" stroke="#888" stroke-width="0.8"/>
+<line x1="715.9" y1="557.0" x2="715.9" y2="543.2" stroke="#888" stroke-width="0.8"/>
+<circle cx="715.9" cy="550.1" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="699.2" y1="552.0" x2="716.3" y2="552.0" stroke="#888" stroke-width="0.8"/>
+<line x1="707.8" y1="558.9" x2="707.8" y2="545.1" stroke="#888" stroke-width="0.8"/>
+<circle cx="707.8" cy="552.0" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="699.8" y1="548.9" x2="716.9" y2="548.9" stroke="#888" stroke-width="0.8"/>
+<line x1="708.3" y1="555.8" x2="708.3" y2="542.0" stroke="#888" stroke-width="0.8"/>
+<circle cx="708.3" cy="548.9" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="710.7" y1="549.0" x2="727.8" y2="549.0" stroke="#888" stroke-width="0.8"/>
+<line x1="719.2" y1="556.0" x2="719.2" y2="542.1" stroke="#888" stroke-width="0.8"/>
+<circle cx="719.2" cy="549.0" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="705.7" y1="554.7" x2="722.8" y2="554.7" stroke="#888" stroke-width="0.8"/>
+<line x1="714.2" y1="561.6" x2="714.2" y2="547.7" stroke="#888" stroke-width="0.8"/>
+<circle cx="714.2" cy="554.7" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="698.7" y1="549.0" x2="715.7" y2="549.0" stroke="#888" stroke-width="0.8"/>
+<line x1="707.2" y1="556.0" x2="707.2" y2="542.1" stroke="#888" stroke-width="0.8"/>
+<circle cx="707.2" cy="549.0" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="712.5" y1="560.4" x2="729.6" y2="560.4" stroke="#888" stroke-width="0.8"/>
+<line x1="721.0" y1="567.3" x2="721.0" y2="553.4" stroke="#888" stroke-width="0.8"/>
+<circle cx="721.0" cy="560.4" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="711.4" y1="556.7" x2="728.5" y2="556.7" stroke="#888" stroke-width="0.8"/>
+<line x1="720.0" y1="563.6" x2="720.0" y2="549.8" stroke="#888" stroke-width="0.8"/>
+<circle cx="720.0" cy="556.7" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="710.0" y1="549.9" x2="727.1" y2="549.9" stroke="#888" stroke-width="0.8"/>
+<line x1="718.6" y1="556.8" x2="718.6" y2="542.9" stroke="#888" stroke-width="0.8"/>
+<circle cx="718.6" cy="549.9" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="711.5" y1="535.2" x2="728.6" y2="535.2" stroke="#888" stroke-width="0.8"/>
+<line x1="720.1" y1="542.1" x2="720.1" y2="528.3" stroke="#888" stroke-width="0.8"/>
+<circle cx="720.1" cy="535.2" r="4.2" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<line x1="797.7" y1="651.0" x2="816.8" y2="651.0" stroke="#888" stroke-width="0.8"/>
+<line x1="807.2" y1="670.3" x2="807.2" y2="631.7" stroke="#888" stroke-width="0.8"/>
+<polygon points="807.2,645.0 813.2,656.0 801.2,656.0" fill="#d62728" stroke="#111" stroke-width="0.7"/>
+<line x1="798.2" y1="634.5" x2="815.3" y2="634.5" stroke="#888" stroke-width="0.8"/>
+<line x1="806.8" y1="641.4" x2="806.8" y2="627.5" stroke="#888" stroke-width="0.8"/>
+<polygon points="806.8,628.5 812.8,639.5 800.8,639.5" fill="#d62728" stroke="#111" stroke-width="0.7"/>
+<line x1="749.7" y1="635.4" x2="826.8" y2="635.4" stroke="#888" stroke-width="0.8"/>
+<line x1="788.2" y1="675.0" x2="788.2" y2="595.8" stroke="#888" stroke-width="0.8"/>
+<polygon points="788.2,629.4 794.2,640.4 782.2,640.4" fill="#d62728" stroke="#111" stroke-width="0.7"/>
+<line x1="774.4" y1="612.6" x2="813.9" y2="612.6" stroke="#888" stroke-width="0.8"/>
+<line x1="794.2" y1="639.3" x2="794.2" y2="585.9" stroke="#888" stroke-width="0.8"/>
+<polygon points="794.2,606.6 800.2,617.6 788.2,617.6" fill="#d62728" stroke="#111" stroke-width="0.7"/>
+<text x="769.9" y="662.4" text-anchor="end" font-family="sans-serif" font-size="10" fill="#9b1c1c">ARI zero-PV Self-use (battery discharging)</text>
+<line x1="619.6" y1="285.0" x2="636.7" y2="285.0" stroke="#888" stroke-width="0.8"/>
+<line x1="628.1" y1="291.9" x2="628.1" y2="278.1" stroke="#888" stroke-width="0.8"/>
+<rect x="624.1" y="281.0" width="8" height="8" fill="#ffffff" stroke="#777" stroke-width="1.2"/>
+<line x1="798.6" y1="410.7" x2="815.7" y2="410.7" stroke="#888" stroke-width="0.8"/>
+<line x1="807.2" y1="417.7" x2="807.2" y2="403.8" stroke="#888" stroke-width="0.8"/>
+<rect x="803.2" y="406.7" width="8" height="8" fill="#ffffff" stroke="#777" stroke-width="1.2"/>
+<text x="801.2" y="402.7" text-anchor="end" font-family="sans-serif" font-size="9" fill="#555">PV~190 Blo=110</text>
+<line x1="730.6" y1="355.4" x2="747.7" y2="355.4" stroke="#888" stroke-width="0.8"/>
+<line x1="739.2" y1="362.3" x2="739.2" y2="348.5" stroke="#888" stroke-width="0.8"/>
+<rect x="735.2" y="351.4" width="8" height="8" fill="#ffffff" stroke="#777" stroke-width="1.2"/>
+<line x1="715.7" y1="327.8" x2="732.8" y2="327.8" stroke="#888" stroke-width="0.8"/>
+<line x1="724.2" y1="334.7" x2="724.2" y2="320.9" stroke="#888" stroke-width="0.8"/>
+<rect x="720.2" y="323.8" width="8" height="8" fill="#ffffff" stroke="#777" stroke-width="1.2"/>
+<line x1="791.8" y1="396.9" x2="808.9" y2="396.9" stroke="#888" stroke-width="0.8"/>
+<line x1="800.4" y1="403.8" x2="800.4" y2="390.0" stroke="#888" stroke-width="0.8"/>
+<rect x="796.4" y="392.9" width="8" height="8" fill="#ffffff" stroke="#777" stroke-width="1.2"/>
+<text x="794.4" y="388.9" text-anchor="end" font-family="sans-serif" font-size="9" fill="#555">PV~190 Blo=120</text>
+<line x1="791.4" y1="455.5" x2="825.5" y2="455.5" stroke="#888" stroke-width="0.8"/>
+<line x1="808.5" y1="469.3" x2="808.5" y2="441.6" stroke="#888" stroke-width="0.8"/>
+<polygon points="808.5,447.5 816.5,455.5 808.5,463.5 800.5,455.5" fill="#ff7f0e" stroke="#111" stroke-width="1"/>
+<text x="798.5" y="443.5" text-anchor="end" font-family="sans-serif" font-size="10" fill="#9a4b00">Labor C: battery +77.7 W, PCC +0.6 W</text>
+<text x="500.0" y="792" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#111">Reported PCC active power, raw sign (W; negative = import)</text>
+<text x="24" y="390.0" transform="rotate(-90 24 390.0)" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#111">Reported battery power (W; positive = charging)</text>
+<text x="938" y="75" font-family="sans-serif" font-size="13" font-weight="bold" fill="#111">Legend</text>
+<circle cx="946" cy="96" r="4" fill="#1f77b4" stroke="#111" stroke-width="0.7"/>
+<text x="962" y="99" font-family="sans-serif" font-size="10" fill="#222">ARI Passive zero-PV triggered (labels Blo)</text>
+<circle cx="946" cy="122" r="4" fill="#2ca02c" stroke="#111" stroke-width="0.7"/>
+<text x="962" y="125" font-family="sans-serif" font-size="10" fill="#222">ARI Passive zero-PV low-charge pre-trigger</text>
+<polygon points="946,142 952,152 940,152" fill="#d62728" stroke="#111" stroke-width="0.7"/>
+<text x="962" y="151" font-family="sans-serif" font-size="10" fill="#222">ARI Self-use zero-PV windows</text>
+<rect x="942" y="170" width="8" height="8" fill="#fff" stroke="#777777" stroke-width="1.2"/>
+<text x="962" y="177" font-family="sans-serif" font-size="10" fill="#222">Dec21 ARI Passive PV-reported &gt;0 (not zero-PV)</text>
+<polygon points="946,193 954,200 946,207 938,200" fill="#ff7f0e" stroke="#111"/>
+<text x="962" y="203" font-family="sans-serif" font-size="10" fill="#222">Labor 2026-12-22 Phase C capacitor-only</text>
+<rect x="938" y="219" width="16" height="12" fill="#9ecae1" opacity="0.45"/>
+<text x="962" y="229" font-family="sans-serif" font-size="10" fill="#222">Triggered branch fit ±max(10 W, 1.96σ residual)</text>
+<text x="938" y="265" font-family="sans-serif" font-size="10" font-weight="bold" fill="#333">Unsupported / extrapolated:</text>
+<text x="938" y="280" font-family="sans-serif" font-size="10" font-weight="bold" fill="#333">• target quadrant battery&gt;0 and |PCC raw|&lt;=10 W:</text>
+<text x="938" y="295" font-family="sans-serif" font-size="10" font-weight="normal" fill="#333">  0 ARI zero-PV observations (Self-use near-zero PCC is discharging)</text>
+<text x="938" y="310" font-family="sans-serif" font-size="10" font-weight="normal" fill="#333">• battery/Blo &gt;330 W: untested extrapolation</text>
+<text x="938" y="325" font-family="sans-serif" font-size="10" font-weight="normal" fill="#333">• zero-PV Q/PF/Gdes active decoupling: not demonstrated;</text>
+<text x="938" y="340" font-family="sans-serif" font-size="10" font-weight="normal" fill="#333">  Q/PF only tested with PV-reported ~130-220 W</text>
+<text x="938" y="355" font-family="sans-serif" font-size="10" font-weight="normal" fill="#333">• Bup 200-400 W nonbinding above observed charge</text>
+<text x="938" y="370" font-family="sans-serif" font-size="10" font-weight="normal" fill="#333">• no synchronized independent AC/DC meter for any point</text>
+<text x="938" y="385" font-family="sans-serif" font-size="10" font-weight="normal" fill="#333"></text>
+<text x="938" y="400" font-family="sans-serif" font-size="10" font-weight="normal" fill="#333">History gate: identical Blo=100/50 gave +9-13 W before</text>
+<text x="938" y="415" font-family="sans-serif" font-size="10" font-weight="normal" fill="#333">the Dec19 Blo=320 trigger and +50 W after. Model is a</text>
+<text x="938" y="430" font-family="sans-serif" font-size="10" font-weight="normal" fill="#333">union of observed branches, not memoryless transfer.</text>
+</svg>

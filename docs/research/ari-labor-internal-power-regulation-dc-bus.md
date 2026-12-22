@@ -5641,3 +5641,370 @@ AC/DC metering.
   mapping, runtime headroom ceiling `L`, and causal uniqueness of the
   Labor/ARI sign difference. No production change or firmware/config/electrical
   action is authorized by this analysis.
+
+### 9.21 Supported-command control authority to reproduce Labor's zero-PV capacitor-connected positive-charging near-zero-PCC point (2026-12-22)
+
+Dedicated report: [`ari-supported-command-control-authority-20261222.md`](ari-supported-command-control-authority-20261222.md).
+
+Read-only identification over all preserved 2026-12-18..22 ARI physical
+experiments and the preserved 2026-12-22 Labor capacitor-only reference. No
+device, gateway, service, production database, configuration, firmware,
+electrical wiring, capacitor or load was changed; no new experiment was
+performed. Reusable analyzer:
+`research/measurement/analyze_control_authority.py`; synthetic tests:
+`research/measurement/test_control_authority.py`. Generated sanitized plots
+are under
+[`assets/ari-control-authority-20261222/`](assets/ari-control-authority-20261222/).
+All numeric quantities below are reported inverter/device telemetry unless
+explicitly labelled otherwise; no synchronized independent calibrated AC/DC
+meter exists for these experiments.
+
+#### 9.21.1 Evidence inventory, readback provenance and independent-meter boundary
+
+* The preserved control-audit SQLite snapshot is the complete 2026-12-17..
+  21 history: **80 sessions** (43 ARI `inverter_home` restored physical
+  sessions, 35 ARI preparation-only sessions, 2 Labor `inverter_lab` restored
+  sessions), **335 physical-command rows** (333 applied and 2
+  `modbus_exception` rows), **31 refused audit events** (no transmission).
+  Applied immediate FC03 readback matches are **333/333 true**, outcome
+  `write_acknowledged_readback_verified` for every applied command. ARI
+  command counts by UTC day are Dec17 61, Dec18 98, Dec19 63, Dec20 98 and
+  Dec21 8 (plus 7 Labor Dec21 commands); no Dec22 ARI command or bundle
+  exists.
+* Original-state replay from captured session originals through every
+  applied write/restore matches the captured state on all tracked fields
+  (mode, schedule, remote power block, feed-in block, remote on/off) with
+  **0 mismatches** for both devices. Auxiliary polling independently
+  corroborates schedule/mode/flags transitions in 50/55 covered ARI Dec19
+  checks and 7/8 covered ARI Dec21 checks; the six unverified checks are
+  final schedule restores immediately followed by a mode restore before the
+  next auxiliary poll (immediate FC03 readback was nevertheless verified).
+* Preserved decoded time series cover Dec19 ARI (3 snapshot exports,
+  1,151 + 8,043 + 13,513 source cycles deduplicated to **16,465 unique
+  cycles**, 08:23:39–15:11:28 UTC, zero overlap value conflicts) and the
+  Dec21 20:10–20:46 UTC window (2,462 ARI + 2,256 Labor cycles). Dec18 and
+  Dec20 have **no preserved full time series**; only command-time
+  pre-write electrical snapshots exist (267 ARI command snapshots across
+  Dec18–21). Those snapshots preserve instantaneous values and command
+  readbacks but cannot reconstruct settled pre/post windows, phase-current
+  means or independent settling; they are used for context/Q-mapping and
+  never as settled response fits.
+* Reported PV interface power is a binary-ish condition in these files
+  (roughly 180–220 W when nonzero, 0 W in zero-PV windows), including at
+  night/evening snapshots. It is treated strictly as **reported PV interface
+  power**: zero vs nonzero telemetry, not asserted solar irradiance. All
+  Dec18/20 and Dec21 ARI command snapshots/windows report nonzero PV; the
+  only preserved zero-PV ARI control sweeps are Dec19.
+* **Independent measurement audit:** no synchronized calibrated AC/PCC meter,
+  DC battery shunt, native CHINT capture or Emonio recording exists for any
+  2026-12-18..22 ARI command experiment. The prior 2026-12-14 summarized
+  Emonio reference (`emonio_compare.json`, 29 VALID 5 s records) is
+  non-contemporaneous and its raw CSV is absent under the private evidence
+  root; it is not used to validate these command points. The Dec22 Labor
+  bundle is likewise inverter-reported only. All "equivalent measurable
+  electrical behavior" statements below are therefore reported-telemetry
+  statements unless marked unproven.
+* **Sign conventions:** battery power positive = charging; inverter AC active
+  positive = output/discharge toward AC system; **reported PCC active uses
+  raw SOFAR register/decoder sign: positive export, negative import**.
+  Control-audit snapshot `metrics.pcc_total_w` is the preserved
+  import-positive normalizer and is converted once by multiplying by −1
+  (stored as `pcc_active_power_total_raw_w` in CSV/JSON). Residual DC power is
+  `P_battery + P_inverter − P_pv1 − P_pv2`.
+
+#### 9.21.2 Reconstructed verified operating points
+
+**Zero-PV ARI (Dec19, guarded 5 s/5 s state-run windows or 5 s-after/1 s-before
+command windows; all cycles in each row have reported PV = 0):**
+
+| Window (UTC) | Class / setting | n | Bat W | Inv total W | Inv L1/L2/L3 W | PCC raw W | LOAD/EPS W | `0x04AF` W | PCC L1/L2/L3 A | DC bus V | Residual P W |
+|---|---|---:|---:|---:|---|---:|---:|---:|---|---:|---:|
+| 08:47:35–08:52:05 | Self-use 0 (early) | 261 | **−63.72** | **+76.51** | +41.53/−28.20/+60.80 | −0.15 | 171.72 | 79.85 | 7.62/7.77/7.67 | 673.25 | +12.80 |
+| 09:24:51–10:03:58 | Self-use 0 (long) | 2313 | **−51.76** | **+73.79** | +28.56/−23.91/+68.04 | −0.42 | 171.08 | 75.37 | 7.50/7.84/7.73 | 671.07 | +22.02 |
+| 10:57:49–10:59:10 | Self-use 0 (restore fragment) | 70 | −52.43 | +63.71 | +39.71/−29.00/+51.71 | −11.29 | 170.29 | 77.86 | 7.70/7.87/7.60 | 679.17 | +11.29 |
+| 11:04:03–11:04:46 | Self-use 0 (restore fragment) | 32 | −35.94 | +70.00 | +43.12/−30.31/+57.81 | −7.81 | 174.06 | 75.31 | 7.66/7.78/7.72 | missing | +34.06 |
+| 08:52:29–09:00:01 | Passive `0/50/400` (pre-trigger) | 579 | +10.79 | +7.37 | +10.12/−45.72/+43.89 | −55.20 | 171.99 | 62.47 | 7.55/7.80/7.76 | 674.03 | +18.17 |
+| 09:02:00–09:24:49 | Passive `0/100/400` (pre-trigger) | 1736 | +9.26 | +9.12 | −7.41/−13.25/+36.08 | −53.59 | 165.18 | 62.76 | 7.32/8.05/7.50 | 673.69 | +18.38 |
+| 10:04:18–10:12:39 | Passive pre-trigger sweep Blo 15–100, Gdes −53..400 (8 windows) | 141/103/12/128/31/33/65/68 | +1.82..+12.63 | +0.23..+10.0 | mixed-sign | −50.61..−58.71 | ~164–175 | ~50–69 | ~7.3–7.64 | ~678–681 | ~13–20 |
+| 10:12:39–10:13:20 | Passive `0/320/400` (triggered) | 46 | **+320.0** | **−306.30** | −91.30/−160.22/−43.04 | **−377.17** | 177.39 | 70.00 | 7.65/7.87/7.88 | 678.91 | +13.70 |
+| 10:13:20–10:13:33 | Passive `0/240/400` | 8 | +240.0 | −221.25 | −60.00/−130.00/−20.00 | −300.00 | 180.00 | 78.75 | 7.65/7.84/7.87 | 679.95 | +18.75 |
+| 10:13:33–10:14:01 | Passive `0/66/400` | 27 | +69.26 | −56.30 | −3.33/−75.19/+23.33 | −131.48 | 180.00 | 74.44 | 7.63/7.82/7.87 | 681.10 | +12.96 |
+| 10:14:01–10:57:47 | Passive `0/50/400` (triggered) | 3283 | +50.0 | −32.17 | +1.33/−66.60/+26.46 | −104.24 | 174.99 | 72.08 | 7.62/7.81/7.76 | 678.65 | +17.83 |
+| 10:59:38–10:59:58 | Passive `0/330/400` (triggered) | 17 | +330.0 | −305.29 | −70.00/−164.12/−60.00 | −380.00 | 180.00 | 75.29 | 7.72/7.82/7.72 | 679.92 | +24.71 |
+| 10:59:58–11:04:01 | Passive `0/50/400` repeat (triggered) | 299 | +50.0 | −30.87 | +6.76/−70.30/+22.31 | −103.78 | 178.46 | 72.91 | 7.67/7.80/7.76 | 681.74 | +19.13 |
+
+Key zero-PV facts: (i) Self-use can show near-zero PCC raw active power
+with high PCC current (~7.5–7.9 A/phase) and high LOAD/EPS (~171 W), but its
+battery is **discharging** and inverter is **outputting** in every preserved
+zero-PV Self-use window. (ii) Positive battery charging in Passive mode
+occurred only after the history/state trigger at 10:12:39 (`Blo=320`): before
+the trigger, writes of Blo 15–136 and Gdes −53..+400 W left battery at
+~1.8–12.6 W and PCC import ~51–59 W; after the trigger, identical Blo=50/100
+tracks 50/100 W and PCC import grows with charging. The trigger state
+persists across the later 10:59 session. (iii) Every triggered zero-PV
+Passive point with positive battery charging has **negative/importing raw
+PCC active power** from ~−104 W at 50 W charging to ~−380 W at 330 W charging.
+(iv) Residual `P_bat + P_inv` stays positive ~+13..+25 W in these windows
+(consistent with prior residual arithmetic; not an independent energy
+balance).
+
+**PV-reported nonzero operating points (not substitutable for zero-PV
+target):**
+
+| Window (UTC) | Setting | n | Reported PV1 W | Bat W | Inv total W | PCC raw W | Load W |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 2026-12-19 11:07:12–11:12:01 | Passive Blo 350→200, Gdes −100..+100, Bup400 | 14–47 each | 183–208 | 350 / 200 / 200 / 200 / 200 / 310 / 200 | −161.8 / −0.7 / −3.8 / −1.5 / −3.2 / −125.0 / −18.1 | −235.3 / −75.0 / −76.3 / −74.3 / −72.4 / −199.8 / −90.2 | ~170–186 |
+| 2026-12-19 11:24:13–11:25:24 | Self-use flags3 Q=0/−1000/+1000 raw | 19/23/23 | 190–200 | +86.84 / −32.61 / −67.83 | +82.63 / +126.52 / +54.78 | −11.05 / −3.91 / −2.61 | 180 / 180 / 172.61 |
+| 2026-12-19 14:52:33–15:05:08 | Passive Blo50/100, Bup400→200→400, Gdes0 | 228–253 | 177–189 | 98.77 / 92.94 / 100.39 / 100.0 / 81.31 | +74.11 / +73.15 / +68.65 / +68.77 / +83.49 | −0.95 / −1.53 / −0.70 / −1.93 / +3.76 | 168–175 |
+| 2026-12-21 20:27:30–20:44:57 | Passive Blo 200→110→150→170→120, Bup400 | 22/100/9/16/1190 | 181.5–190.8 | 200.91 / 110.0 / 150.0 / 170.0 / 120.0 | −31.36 / +65.8 / +20.0 / +10.0 / +63.24 | −105.0 / −0.20 / −40.0 / −48.75 / −4.17 | 175/179/180/180/168 |
+
+The Dec21 ARI Passive sequence shows near-zero raw PCC at Blo=110/120 W with
+positive battery charging **only while reported PV1 is ~182–191 W**; Dec21
+also confirms that after triggering, reported battery tracks Blo almost
+exactly in PV-supported state too. No zero-PV ARI point reaches the Labor-like
+combination of positive battery charging and near-zero reported PCC.
+
+**Dec18/20 snapshot-only sessions (pre-write instantaneous snapshots;
+no settled windows):** Dec18 contains Passive Blo/Bup sweeps
+(06:49/07:18/07:22/08:18/08:21/08:59/09:03/10:21/19:58/21:18/21:23), Q-target
+steps (`aaf4cc04` Q raw +210/+411/−234 at 06:52–06:54; `63e7c166` Q −542 at
+07:24–07:32; `32049732` Q +38/+88 then Passive at 16:11–16:16), PF flags6
+PF=98 (`bc19d742`), active export/import 90 % (`fb7b756b`, `4291b2dd`),
+active input 50 % (`0349efd9`), feed-in mode1 100 W (`54678d5a`) and a
+mode-only session. Dec20 contains Passive Blo/Bup/Gdes sweeps
+(`eaa68ad7`, `461232bd`, `d0474baa`, `0b59ff35`, `60c3d0e1`, `8feb06cf`),
+Q steps (`ab61efd9`: −1000/+1000/0/−500/+500 then feed-in/mode tests;
+`4ea01d3f`, `daca27fa` PF/Q plus Passive), feed-in limits and active limits
+(`daca27fa` flags1). All these snapshots report nonzero PV (~120–220 W) and
+lack phase-current/FULL-window fields. They provide context (for example
+Q->reactive mapping below) but no settled zero-PV sensitivity evidence.
+
+#### 9.21.3 Supported local sensitivity matrix, rank/conditioning and uncertainty
+
+**Blo zero-PV triggered branch (6 guard-stable command windows, Blo
+50–330 W):** OLS slopes (reported telemetry, W per W):
+
+* Battery `P = +1.226 + 0.99612·Blo` (95 % CI slope
+  `[0.98365, 1.00859]`, R² 0.99992, residual SD 1.37 W);
+* Inverter AC `P = +14.919 − 0.98645·Blo` (CI `[−1.03527, −0.93763]`,
+  R² 0.99873, residual SD 5.35 W);
+* Raw PCC `P = −58.761 − 0.98874·Blo` (CI `[−1.04198, −0.93550]`,
+  R² 0.99850, residual SD 5.83 W).
+
+Equivalently versus battery power: raw PCC = `−57.51 − 0.99278·P_bat`
+(CI slope `[−1.03746, −0.94810]`, residual SD 4.87 W) and inverter AC =
+`+16.16 − 0.99043·P_bat` (residual SD 4.53 W). Thus within the triggered
+state every +1 W of reported battery charging moves inverter AC and reported
+PCC by roughly −1 W (PCC more negative/importing): a **single coupled
+direction**, not independent control of charging and grid exchange.
+
+**Gdes zero-PV pre-trigger matched sweep (Blo=30 W, Bup=200 W, Gdes −53, 10,
+100, 400 W):** slopes are practically zero and 95 % CIs include zero on all
+three outputs:
+
+* Battery `+0.00173 W/W` (CI `[−0.04986, +0.05333]`, R² 0.010);
+* Inverter `−0.00165 W/W` (CI `[−0.00657, +0.00328]`, R² 0.508);
+* Raw PCC `+0.00294 W/W` (CI `[−0.05282, +0.05869]`, R² 0.025).
+
+PV-supported corroboration at Blo=200/Bup=400 W, Gdes −100..+100 W
+(PV1 ~198–208 W) gives battery slope exactly `0.0` (all six points exactly
+200 W reported battery), inverter slope `−0.00448 W/W` (CI
+`[−0.05336, +0.04440]`) and raw PCC slope `+0.01254 W/W` (CI
+`[−0.03034, +0.05541]`). No detectable Gdes authority over battery/PCC was
+observed in any matched sweep; its role in firmware state remains
+unproven beyond this local zero result.
+
+**Bup PV-supported contrasted pairs** (all tested Bup 200–400 W exceeded Blo
+50/100 W and observed charge; no zero-PV isolated Bup contrast exists):
+
+| Pair | ΔBup W | ΔBat W | Slope Bat W/W | ΔInv W | Slope Inv W/W | ΔPCC raw W | Slope PCC W/W |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Blo50 Bup400→200 (14:52→14:55) | −200 | −5.84 | +0.0292 | −0.96 | +0.0048 | −0.58 | +0.0029 |
+| Blo100 Bup200→400 (14:59→15:02) | +200 | −0.39 | −0.0020 | +0.12 | +0.0006 | −1.23 | −0.0062 |
+| Blo50 Bup400 repeat drift control (14:52→15:05) | 0 | −17.46 | — | +9.38 | — | +4.70 | — |
+
+The repeat of the same Blo50/Bup400 setting drifted battery by −17.46 W and
+raw PCC by +4.70 W over 12.5 min, much larger than the ±5.8 W pair contrast,
+so Bup is **not identified/nonbinding in the tested range** rather than a
+measured zero.
+
+**Q full-scale step (Dec19 11:24–11:25 UTC, fixed Self-use flags=3, Q mode;
+PV1 ~190–200 W; reported telemetry):**
+
+| Q raw (%) | n | Bat W | Inv AC W | PCC raw W | Inv reactive var | Inv currents L1/L2/L3 A | PCC currents L1/L2/L3 A | Reported total PF | `0x04AF` W | Residual P W |
+|---|---:|---:|---:|---:|---:|---|---|---:|---:|---:|
+| 0 (0 %) | 19 | +86.84 | +82.63 | −11.05 | 0.0 | 1.11/1.33/1.34 | 7.46/7.75/7.79 | −1.000 | 84.21 | −20.53 |
+| −1000 (−100 %) | 23 | −32.61 | +126.52 | −3.91 | +8996.5 | 12.08/11.96/12.03 | 20.47/20.90/21.00 | −0.014 | 135.22 | −106.09 |
+| +1000 (+100 %) | 23 | −67.83 | +54.78 | −2.61 | −9000.0 | 14.46/14.66/14.70 | 6.17/5.94/6.01 | +0.0097 | 59.13 | −202.61 |
+
+Within 60 s after restore (flags=0/Q=0), reported battery returned to mean
++92.36 W, inverter +82.36 W, PCC raw −0.36 W, `0x04AF` 75.45 W; Q effect
+timing follows the command but active response is not a clean linear
+sensitivity. Relative to Q=0, full-scale Q gives battery Δ −119.5 W and
+−154.7 W (non-antisymmetric, both signs lower reported charging), inverter
+Δ +43.9 W / −27.8 W, raw PCC Δ +7.1 W / +8.4 W (all within ~10 W
+quantization), while reported reactive flips roughly ±9 kvar and phase
+currents redistribute drastically.
+
+Across 25 observed Q-mode/inverter-reactive pairs (Dec19 time series +
+Dec18/19/20 snapshots), the reported mapping is **sign-inverted**:
+`Q_var/Q_raw` median `−9.99`, range `−10.0..−8.997`, with clipping/saturation
+at **±9000 var** for ±1000 raw (`+210→−2100`, `+411→−4110`, `−234→+2330`,
+`−542→+5420`, `+88→−880`, `+38→−380`, `±500→∓5000`, `±200→∓2000` var).
+Thus the Q mode is a real reactive-current command (large phase-current
+redistribution consistent with vector addition/cancellation against the
+delta-capacitor current), but it is not a verified active-power command axis.
+
+**Supported local active matrix summary (zero-PV Passive context; W/W for
+Gdes/Blo; Bup/Q unavailable for zero-PV Jacobian):**
+
+| Input | Battery P | Inverter AC P | PCC raw P | Status / uncertainty |
+|---|---|---|---|---|
+| Gdes W | +0.00173 `[−0.0499,+0.0533]` | −0.00165 `[−0.0066,+0.0033]` | +0.00294 `[−0.0528,+0.0587]` | measured no significant local effect; PV-supported corroboration battery slope 0 |
+| Blo W | +0.99612 `[+0.9836,+1.0086]` | −0.98645 `[−1.0353,−0.9376]` | −0.98874 `[−1.0420,−0.9355]` | supported **state-conditional** (triggered branch); pre-trigger cluster battery 1.8–20 W (mean 8.98) and PCC −58.7..−50.6 raw |
+| Bup W | not identified | not identified | not identified | tested 200–400 W nonbinding above charge; repeat drift 17.5 W > pair contrast; no zero-PV isolated test |
+| Q raw | not supported as zero-PV active Jacobian; PV-reported full-scale Δbat −119.5/−154.7 W | PV-reported Δinv +43.9/−27.8 W | PV-reported Δpcc raw +7.1/+8.4 W | strong reactive current/phase-current authority; active authority nonmonotonic/confounded; no zero-PV Q test |
+
+Numeric Gdes+Blo 3×2 matrix: singular values **1.71550 and 0.0037768**,
+point-estimate rank 2, **condition number 454.2**; every Gdes slope CI
+includes zero and Gdes magnitudes are only ~0.1–0.3 % of Blo. Uncertainty-
+aware **robust active rank = 1**; with all four declared inputs Bup/Q are
+unidentified, so the full four-input active matrix is rank-deficient and the
+only robust direction moves battery, inverter and raw PCC together.
+Independent charging-vs-grid control is therefore not available in the
+supported local model.
+
+**Q/PF active-vs-meter discussion (reusing existing Q evidence; no new Q/PF
+experiments):**
+
+* Q adjustment plainly changes **phase-current distribution**: PCC current L1
+  rises 7.46→20.47 A at Q=−100 % and falls to 6.17 A at Q=+100 %, while
+  inverter current rises 1.11→12.08/14.46 A; this is consistent with physical
+  reactive current adding to/cancelling the capacitive current vector.
+  Reported inverter reactive reaches +8.997/−9.000 kvar with symmetric
+  polarity reversal. Q does not keep reported PCC active power constant by
+  control; it simply leaves it near zero within 10 W quantization in this
+  PV-matched window.
+* Reported active quantities under Q are **not independently resolved**.
+  In the Dec19 step, PV/load were nearly stable, reported inverter AC remains
+  positive output, reported raw PCC stays near zero, yet reported battery
+  swings from +86.8 W (Q=0) to −32.6/−67.8 W (±100 %) and residual degrades
+  from −20.5 W to −106.1/−202.6 W. This could reflect real reactive-loss/
+  derating or active control interaction, internal active-estimate coupling,
+  or meter phase-angle/CT error at high reactive current; the same pattern
+  is not consistent in Dec18/20 snapshots (e.g. `aaf4cc04` battery stepped
+  140→70→20→30 W across Q +210/+411/−234; `ab61efd9` saw +100 W at Q=0,
+  −110 W at Q=+1000 and +20 W at ±500 with PV/load/time drift), and no
+  independent DC/AC meter exists. Prior non-contemporaneous 6.2 kvar Emonio
+  phase sensitivity (~90–109 W per degree) shows the scale at which meter
+  phase error can masquerade as active power; it cannot be used to fit these
+  points. Therefore Q's active effect is **unproven** and not an independent
+  active control authority; no claim is made that it is meter-only.
+* PF mode is not equivalent to Q mode: Dec18/20 flags6/7 PF snapshots
+  (PF raw 98/−5/−50/−100) report inverter reactive only −80..+140 var.
+  Dec19 flags7 PF=−5 reports `power_factor_total_reported` −0.70 (not a
+  simple −0.05 scaling), `inverter_reactive_power_total` mean −107 var,
+  battery +289 W and inverter −139.8 W while feed-in limit was concurrently
+  active; after feed-in disable battery +347 W/inverter −47.8 W under the
+  same PF setting. PF semantics/scale and its active interaction remain
+  unresolved and confounded by feed-in/state.
+* No internal active/reactive limit registers are exposed at runtime;
+  reported Q clipping at ±9000 var is an observable ceiling, not proof of
+  internal active-limit behaviour. Active export/import limits (flag bit0)
+  were only tested at 50–100 % while observed |inverter active| stayed
+  ≤170 W in limit states (Dec18 90 %/90 %/50 % and Dec19 22:17 input 50 %
+  snapshots; Dec19 11:16 100 % time-series window), far from binding; no
+  clipping or independent active authority was observed. Feed-in limitation
+  was exercised only with reported PV >0 (`fi1/0`, `fi1/100`, `fi1/200`
+  windows/snapshots; concurrent PV/load/state changes), never at zero PV;
+  it cannot be used as an independent charge/grid setpoint. Remote on/off
+  raw 0 at Dec19 08:26 stopped the inverter (battery 0 W, inverter 0 W,
+  PV 0 W over 37 cycles, PCC raw −17.3 W, LOAD/EPS 160.5 W); it is an
+  operational stop, not a charging/grid-control setpoint.
+
+#### 9.21.4 Offline experimentally supported reachable-region model and plots
+
+The model is deliberately a **union of observed state branches**, not a
+fitted hidden-state controller or a memoryless transfer function:
+
+1. **Triggered zero-PV Passive branch** (Blo 50–330 W, 6 windows):
+   reported battery ≈ `1.23 + 0.9961·Blo`; raw PCC ≈
+   `−57.51 − 0.9928·P_bat`; inverter AC ≈ `16.16 − 0.9904·P_bat`; residual
+   ~+14..+25 W. Supported band uncertainty shown in the plot is
+   ±max(10 W LSB, 1.96·residual scatter), explicitly not calibrated physical
+   uncertainty. Domain: Blo 50–330 W, triggered history, zero reported PV,
+   Gdes 0/Bup > Blo; positive charge drives raw PCC strongly negative
+   (importing).
+2. **Pre-trigger low-charge Passive branch** (15 zero-PV windows: Blo
+   15–136 W, Gdes −53..+400 W): battery **1.82–20.0 W** (mean 8.98 W), raw
+   PCC **−58.71..−50.61 W** (mean −54.07 W), largely insensitive to Blo/Gdes
+   before the historical trigger. Blo=50/100 gave ~8–13 W before the Dec19
+   Blo=320 trigger and +50 W after, a verified history gate.
+3. **Zero-PV Self-use branch** (4 windows): battery **−63.7..−35.9 W**
+   (discharging), inverter +63.7..+76.5 W, raw PCC −11.3..−0.15 W with PCC
+   current ~7.5–7.9 A. Near-zero PCC occurs only with negative battery power;
+   Self-use has no writable battery/grid setpoint.
+4. **Labor capacitor-only reference (Dec22 Phase C, 249 cycles):** battery
+   **+77.67 W** (V×I +80.35 W), inverter **−59.64 W** (phases
+   +25.06/−74.98/−9.52 W), raw PCC **+0.56 W**, LOAD/EPS 161.08 W,
+   `0x04AF` 0 W, PCC currents 7.50/7.55/7.29 A, DC bus 692.21 V, residual
+   +18.03 W, PV 0 W. It has Labor-like near-zero PCC/high capacitor current
+   with opposite battery/inverter signs to ARI zero-PV Self-use and lies
+   outside the ARI zero-PV Passive branch (which predicts ~−135 W raw PCC at
+   +78 W battery); independent physical metering is absent.
+5. **PV-reported Dec21 ARI Passive points** (open markers, Blo 110–200 W,
+   PV1 181–191 W): near-zero PCC raw at +110/120 W battery exists only with
+   nonzero reported PV and is **excluded** from the zero-PV reachable region.
+6. **Unsupported/extrapolated regions:** zero-PV positive battery charging
+   with |raw PCC| ≤10 W (0 ARI observations inside; target count = 0),
+   battery/Blo >330 W, positive charging in Self-use, zero-PV Q/PF/Gdes
+   active decoupling, Bup below/near operating charge, and any independent
+   physical energy-balance claim without calibrated meters.
+
+Plots (deterministic SVG checked byte-for-byte by `verify_research.sh`):
+[reachable region battery vs reported PCC](assets/ari-control-authority-20261222/01_battery_vs_reported_pcc_reachable_region.svg),
+[supported sensitivity matrix/rank](assets/ari-control-authority-20261222/02_control_authority_sensitivity_matrix.svg),
+[Q-step active power and phase currents](assets/ari-control-authority-20261222/03_q_step_active_power_and_currents.svg).
+
+#### 9.21.5 Classification and exact limitation
+
+**Result: C — demonstrably insufficient.**
+
+* **Not A:** no supported command pair demonstrates independent authority over
+  battery charging and grid exchange, and no zero-PV ARI operating point
+  combines positive battery charging with near-zero reported PCC; no
+  independent meter confirms physical equivalence.
+* **Exact limitation:** the supported/documented active API is a scalar
+  aggregate Passive schedule (`Gdes`/`Blo`/`Bup`) with only **one robust
+  active direction** (Blo, state-conditional; rank 1; battery, inverter AC
+  and raw PCC coupled ≈1:−1:−1). Gdes shows no measurable local effect over
+  −53..+400 W zero-PV and −100..+100 W PV-supported; Bup is unidentified/
+  nonbinding in tested 200–400 W; Q/PF strongly changes reactive current and
+  phase-current distribution (PV-supported) but has no verified active DS-law
+  path, nonmonotonic/confounded reported active changes, and no zero-PV
+  experiment; active limits/feed-in were nonbinding or PV-confounded; no
+  signed per-phase active setpoint exists in the supported commands (prior
+  §9.14/§9.17 static results; Unbalanced Support write rejected once `0x04`).
+  Firmware V120→V112 is a fixed control-law/measurement-boundary difference,
+  not a command axis and not a justified physical energy-balance fix.
+* **Why not B:** further experiments/meters could refine causal attribution
+  of Q-current active coupling or close the physical energy balance, but the
+  preserved matched zero-PV Blo/Gdes/Bup sweeps plus verified readbacks/
+  static command paths already demonstrate the absence of independent
+  charge-vs-grid authority. The missing independent AC/DC metering is a
+  hard boundary for any physical claim, not evidence of hidden command
+  authority. No bounded external controller is proposed.
+* **Evidence classification:** *Verified measured arithmetic:* inventory/
+  readback counts, state replay, all reported-window means/slopes/CIs,
+  history-gated Blo branch, Gdes near-zero slopes, Bup contrast/drift, Q
+  reactive mapping ±9000 var, phase-current redistribution, target count 0,
+  reachable branch fits, plots. *Verified static (prior sections retained):*
+  scalar Passive command path, no direct Q/PF/feed-in active DS consumer,
+  absence of documented per-phase active setpoint, V120/V112 difference.
+  *Unproven/unavailable:* independent physical AC/DC energy balance,
+  physical truth vs meter phase-angle/CT error under Q, untraced DSP
+  reactive/active coupling, runtime internal states, universal Gdes/Bup
+  behaviour outside tested states, Dec18/20 settled post-step windows
+  (time series absent), and causal uniqueness of Labor Phase C. No
+  production software, device, firmware, electrical or configuration action
+  is authorized.

@@ -72,6 +72,28 @@ addresses and evidence classifications remain in `docs/research/`.
   regulation is called from one free-running background loop per variant with
   no located software delay; 500/600 counters are passes, not proven seconds.
 
+- **ARI supported-command control authority (2026-12-22):** complete
+  Dec18–21 ARI control history (80 sessions, 335 command rows, 333 applied
+  writes all immediate-readback verified, 0 state-replay mismatches) plus
+  zero-PV Dec19 and PV-supported Dec21 time series and Dec22 Labor Phase C
+  reference show **result C — demonstrably insufficient** independent active
+  guidance. Zero-PV triggered Passive `Blo` 50–330 W gives reported battery
+  slope +0.996 W/W, inverter −0.986 W/W and raw PCC −0.989 W/W (state-gated;
+  pre-trigger Blo 15–136 W leaves battery 1.8–20 W; identical Blo=50/100 gave
+  ~10 W before the Blo=320 trigger and +50 W after). `Gdes` local slopes are
+  within zero uncertainty (95 % CIs include 0 at zero PV and PV-supported);
+  `Bup` 200–400 W is nonbinding/unidentified (same-setting repeat drift
+  17.5 W > pair contrast); numeric Gdes+Blo matrix SVD `[1.7155, 0.00378]`,
+  condition ~454, uncertainty-aware robust active rank **1**. Q steps strongly
+  redistribute reactive current/phase currents (PCC L1 7.46→20.47→6.17 A;
+  reported reactive ±9 kvar with sign inversion, 25 pairs median −9.99
+  var/raw) but are PV-supported only with nonmonotonic/confounded active
+  changes; no zero-PV Q/PF test and no independent calibrated AC/DC meter
+  exists for Dec18–22. No zero-PV ARI command point has positive battery
+  charging with |raw PCC|≤10 W; no bounded external control is proposed and
+  V120→V112 is not a physical energy-balance fix. Report:
+  `docs/research/ari-supported-command-control-authority-20261222.md`, §9.21.
+
 ## Verified static firmware conclusions
 
 - **Passive schedule path:** `0x1110=3` + `0x1187/6` (Gdes/Blo/Bup) is sent
@@ -120,3 +142,8 @@ addresses and evidence classifications remain in `docs/research/`.
 5. Independent calibrated energy balance remains the decisive physical
    constraint; no setting, firmware or capacitor change is justified by
    current evidence alone.
+6. Do not repeat Q/PF/passive setting sweeps without independent metering:
+   supported active authority is rank-1 coupled (Blo only, state-gated) and
+   no zero-PV positive-charge/near-zero-PCC point is demonstrated; a
+   synchronized calibrated AC/PCC (+ native CHINT) and DC battery capture is
+   required to resolve physical active vs meter phase-angle/CT effects.
