@@ -449,54 +449,6 @@ async def control_authorization_revoke(request):
                                    body=False, authorization="revoke")
 
 
-async def control_presets(request):
-    device = _device(request)
-    result = await asyncio.to_thread(
-        _manager(request).preset_catalog, device.id)
-    return web.json_response(result)
-
-
-async def control_preset_research_records(request):
-    device = _device(request)
-    record_id = request.match_info.get("record_id")
-    result = await asyncio.to_thread(
-        _manager(request).preset_research_records, device.id, record_id)
-    return web.json_response(result)
-
-
-async def control_preset_activate(request):
-    device = _device(request)
-    runtime = _runtime(request)
-    preset_id = request.match_info["preset_id"]
-    body = await _json_object(request)
-    start_at = iso_now()
-    result = await asyncio.to_thread(
-        _manager(request).activate_preset, device.id, preset_id, body)
-    if getattr(runtime, "system_log_subscribers", None):
-        try:
-            runtime.schedule_control_audit_projection(
-                device.id, start_at, iso_now())
-        except Exception:
-            pass
-    return web.json_response(result)
-
-
-async def control_preset_cancel(request):
-    device = _device(request)
-    runtime = _runtime(request)
-    preset_id = request.match_info["preset_id"]
-    start_at = iso_now()
-    result = await asyncio.to_thread(
-        _manager(request).cancel_preset, device.id, preset_id)
-    if getattr(runtime, "system_log_subscribers", None):
-        try:
-            runtime.schedule_control_audit_projection(
-                device.id, start_at, iso_now())
-        except Exception:
-            pass
-    return web.json_response(result)
-
-
 async def control_restoration_authorization(request):
     """Explicit on-site renewal bound to the active immutable restoration snapshot."""
     return await _control_response(request, "create_restoration_authorization",
@@ -837,20 +789,6 @@ def register_control_routes(app):
                        control_inventory)
     app.router.add_get("/api/v1/ems/devices/{device_id}/control-inventory",
                        control_inventory)
-    app.router.add_get("/api/v1/ems/devices/{device_id}/control/presets",
-                       control_presets)
-    app.router.add_get(
-        "/api/v1/ems/devices/{device_id}/control/presets/records",
-        control_preset_research_records)
-    app.router.add_get(
-        "/api/v1/ems/devices/{device_id}/control/presets/records/{record_id}",
-        control_preset_research_records)
-    app.router.add_post(
-        "/api/v1/ems/devices/{device_id}/control/presets/{preset_id}/activate",
-        control_preset_activate)
-    app.router.add_post(
-        "/api/v1/ems/devices/{device_id}/control/presets/{preset_id}/cancel",
-        control_preset_cancel)
     app.router.add_get("/api/v1/control/profiles", control_profiles_list)
     app.router.add_post("/api/v1/control/profiles", control_profile_save)
     app.router.add_post("/api/v1/control/profiles/compare",

@@ -27,7 +27,7 @@ identity and hash chain.
 |---|---|---|
 | `physical_command` | `physical_commands` | Actual physical write/readback command record (one canonical row per command). |
 | `physical_event` | `physical_audit_events` (non-command events) | Original snapshot preserved, restoration sequence completed, refused command, recovery and restoration-authorization events. |
-| `software_event` | `control_audit_events` | Session request/end, proposal updates, command reviews, software apply/restore records, acquisition hold start/stop, and supervised charging-preset start/stage/cancel/completion/failure events (`interactive_control_preset_*`). |
+| `software_event` | `control_audit_events` | Session request/end, proposal updates, command reviews, software apply/restore records, acquisition hold start/stop, and historical supervised charging-preset start/stage/cancel/completion/failure events (`interactive_control_preset_*`; presets removed in §9.27, mappings retained for preserved audit history). |
 | `observed_state` | Measurements and auxiliary snapshots | Independently observed operating-state transitions (`measurement_history.exact_stored_measurement: true`) and persisted fault-status words with active/unknown bits. |
 
 Per-command physical bookkeeping events (`physical_command_attempt_prepared`,

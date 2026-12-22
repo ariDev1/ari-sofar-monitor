@@ -161,6 +161,9 @@ def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy
             try:
                 _open_control_workspace(page, service)
                 body_text = page.locator("#control-body").inner_text()
+                assert page.locator("#control-preset-card").count() == 0
+                assert page.locator("#control-preset-activate").count() == 0
+                assert page.locator("#control-preset-select").count() == 0
                 assert "[object" not in body_text
                 assert '"' not in page.locator(".control-energy-row").inner_text()
                 # Passive scheduling collapses completely in Self-use instead of
