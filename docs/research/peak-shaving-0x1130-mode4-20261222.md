@@ -582,3 +582,125 @@ Production/Omarchy were not modified or restarted. Remaining blockers are the
 separately authorized deployment/restart of the updated gateway rule and ARI
 device config, followed by supervised physical evaluation of real transient/
 electrical/BMS/ACK behaviour; no physical inverter command was transmitted.
+
+
+## 11. §9.31 Peak Shaving restoration reliability and operator workflow (2026-12-22)
+
+Operator brief: Phase §9.31. Status: synthetic/virtual-bench and browser
+validation completed; production deployment through the official lifecycle
+workflow is performed only after confirming no active physical session,
+unresolved restoration, uncertain write or ongoing experiment exists. No
+physical inverter command, automatic experiment or gateway change is part of
+this correction.
+
+### 11.1 Incident reconstruction and actual recovery
+
+- **22:08:31–22:10:55 UTC:** preparation-only session; proposed Mode 4 without
+  configured thresholds refused (`peak_shaving_mode_4_requires_configured_thresholds`);
+  restored with `ALREADY_ORIGINAL_NO_WRITE`; no inverter command transmitted.
+- **22:11:02–22:15:44 UTC:** classification-B session on the accepted ARI
+  device; thresholds written `[0,0] -> [100,100] -> [200,200] W`; Mode 4 and
+  Passive mode exercised with schedule changes; class-B restore restored the
+  original mode only and retained `200/200 W`. Thus the next session captured
+  valid original thresholds `200/200 W`.
+- **22:16:09–22:29:17 UTC (incident):** new session captured original Self-use
+  `0x1110=0`, passive schedule `0/0/0`, thresholds `200/200 W`. Operator wrote
+  thresholds `100/300 W` in Self-use, entered Mode 4, later Passive Mode 3,
+  modified the passive schedule, then invoked Restore & finish.
+  - `22:24:54.27Z`: passive schedule restored to `Gdes=0, Blo=0, Bup=0` with
+    immediate FC03 readback verified.
+  - `22:24:55.57Z`: Mode `3 -> 0` restored and immediate FC03 readback verified
+    `[0]`.
+  - `22:24:55.61Z`: the following threshold-restoration step was refused with
+    `peak_shaving_thresholds_require_self_use_mode_order` reporting
+    `observed_mode=3`; no threshold write was transmitted. The session remained
+    active with thresholds `100/300 W` vs captured original `200/200 W`.
+- **22:29:16–22:29:17 UTC:** operator retried Restore & finish on the still
+  active session after fresh auxiliary telemetry showed mode `0`. Thresholds
+  were restored `100/300 -> 200/200 W` with immediate FC03 verification and the
+  session ended with `PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED`.
+- **22:29:25–22:31:48 UTC:** operator verification session selected Passive
+  Mode 3 and schedule values, then restored schedule `0/0/0` and mode `3 -> 0`;
+  thresholds remained `200/200 W`. Final state: no active session/authorization,
+  Self-use 0, passive schedule `0/0/0`, thresholds `200/200 W`, both inverters
+  acquiring normally. Private evidence, audit databases and recovery snapshots
+  were preserved outside Git before any code change.
+
+### 11.2 Confirmed root causes
+
+1. **Stale mode evidence after a verified mode write:** preflight evaluated the
+   cached auxiliary `energy_storage_mode=3` observation from `22:24:52.97Z`
+   (2.6 s old, still within the 10 s control freshness rule) instead of the
+   authoritative immediate FC03 readback `0` from `22:24:55.57Z`. The preflight
+   did not request refresh because no freshness blocker was raised, and the
+   immediate verified readback was not persisted as mode telemetry.
+2. **Classification B gated on invalid original range:** session classification
+   selected B only when accepted persistence and original thresholds were
+   outside `100..65535 W`. ARI's explicit persistent decision
+   `ARI-DEC-PEAK-20261222` was ignored for valid original `200/200 W`, so the
+   session reverted to classification A and queued an unwanted threshold restore.
+3. **Viewer acquisition status stale after command:** physical commands pause/
+   drain the acquisition gate briefly. The control panel did not refresh the
+   actual `/acquisition` state after command completion/refusal, and diagnostic
+   status was cached, so a transient `Paused` display could outlive the
+   verified resume.
+4. **Mode Apply UX gap:** Peak Shaving could be selected for Mode Apply even
+   when current persisted thresholds were not configured, relying on backend
+   refusal instead of disabling with an actionable explanation.
+
+### 11.3 Implemented corrections
+
+- **Authoritative mode evidence (`control/mode_evidence.py`, `interactive.py`):**
+  every verified Mode readback (write+immediate FC03, fresh pre-write readback
+  already at target, uncertain-write reconciliation) records authoritative mode
+  evidence and timestamp; immediate mode readback is persisted in the existing
+  additive auxiliary evidence store as `physical_command_verified_readback`.
+  Preflight supersedes older cached auxiliary observations, requires mode
+  evidence newer than the last verified mode change for subsequent commands,
+  and fails closed with explicit `energy_management_mode_conflicting_evidence`
+  or retryable `energy_management_mode_evidence_superseded` when telemetry is
+  newer-contradictory or stale. No sleep-based workarounds were added.
+- **Consistent multi-command workflows:** interactive restore sequences and
+  standalone recovery preflights use authoritative verified mode readback;
+  recovery records fresh FC03 verification in the captured state before the
+  next restoration step (schedule -> mode -> thresholds where applicable).
+- **Explicit persistent retention policy:** active session authorization's
+  explicit `peak_shaving_thresholds` scope selects persistent retention;
+  accepted device decision + explicit session selection classifies B even when
+  captured original thresholds are valid (`200/200 W`). B retains configured
+  thresholds, restores original mode plus all other temporary settings, writes
+  no thresholds, excludes them from restoration differences/restoration scope
+  and records original/retained values in session/capture/audit history.
+  Exact A restoration remains when valid originals were captured without
+  explicit persistent retention selection; observed-zero without explicit
+  retention remains C. Historical session decisions are not altered.
+- **Viewer/operator workflow:** mode Apply is disabled for Peak Shaving with
+  the exact message `Apply threshold settings first.` until both persisted
+  thresholds are within `100..65535 W`; persistent vs temporary distinction
+  and concise refusal reasons are shown in the main panel, with full raw
+  blockers/technical evidence kept in Technical details/diagnostics. After any
+  command outcome (success, refusal, cancellation/failure path), one
+  `/acquisition` refresh synchronizes the real backend state; no permanent
+  polling was added. Unresolved restoration obligations and uncertain writes
+  remain visible and are never hidden by recovery UI.
+- **No gateway/config change:** the deployed gateway and reviewed config remain
+  sufficient; Labor behaviour is unchanged.
+
+### 11.4 Regression coverage
+
+- Exact virtual serial/Modbus gateway-bench incident: valid original
+  `200/200 W` -> `100/300 W` -> Mode 4 -> Passive Mode 3 -> schedule write ->
+  stale older auxiliary mode telemetry -> restore schedule and Self-use with
+  configured `100/300 W` retained, no second threshold write, audit retention
+  event, acquisition online.
+- Valid-original class-B repeated sessions; explicit A without persistent
+  selection; original-zero B/C paths; stale older mode telemetry ignored after
+  verified mode write; newer contradictory mode evidence blocks explicitly.
+- Standalone class-B recovery with valid original thresholds retains configured
+  `100/300 W`; recovery snapshots and application restart preserve recorded
+  classification/selection policy.
+- Existing expired authorization/recovery renewal, command-budget reservation,
+  readback mismatch/uncertain-write reconciliation, ARI/Labor isolation,
+  manual-control workflows and browser suites revalidated.
+- Browser checks verify disabled Mode Apply + `Apply threshold settings first.`
+  and one-shot acquisition-status synchronization without extra polling.
