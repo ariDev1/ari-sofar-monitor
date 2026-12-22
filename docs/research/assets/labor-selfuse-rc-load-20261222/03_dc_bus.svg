@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="260" viewBox="0 0 1200 260">
+<rect x="0" y="0" width="1200" height="260" fill="white"/>
+<rect x="70.00" y="35" width="370.00" height="180" fill="#eef5ff" opacity="0.7"/>
+<text x="255.00" y="209" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#555">Baseline</text>
+<rect x="547.21" y="35" width="57.96" height="180" fill="#fff4e5" opacity="0.7"/>
+<text x="576.19" y="209" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#555">Phase A</text>
+<rect x="611.33" y="35" width="229.15" height="180" fill="#e9f8e9" opacity="0.7"/>
+<text x="725.91" y="209" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#555">Phase B</text>
+<rect x="849.10" y="35" width="9.82" height="180" fill="#f5f5f5" opacity="0.7"/>
+<rect x="873.51" y="35" width="306.49" height="180" fill="#f3e8ff" opacity="0.7"/>
+<text x="1026.75" y="209" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#555">Phase C</text>
+<line x1="70" y1="215.00" x2="1180" y2="215.00" stroke="#dddddd" stroke-width="0.8"/>
+<text x="62" y="219.00" text-anchor="end" font-family="sans-serif" font-size="11" fill="#333">683</text>
+<line x1="70" y1="170.00" x2="1180" y2="170.00" stroke="#dddddd" stroke-width="0.8"/>
+<text x="62" y="174.00" text-anchor="end" font-family="sans-serif" font-size="11" fill="#333">686</text>
+<line x1="70" y1="125.00" x2="1180" y2="125.00" stroke="#dddddd" stroke-width="0.8"/>
+<text x="62" y="129.00" text-anchor="end" font-family="sans-serif" font-size="11" fill="#333">690</text>
+<line x1="70" y1="80.00" x2="1180" y2="80.00" stroke="#dddddd" stroke-width="0.8"/>
+<text x="62" y="84.00" text-anchor="end" font-family="sans-serif" font-size="11" fill="#333">694</text>
+<line x1="70" y1="35.00" x2="1180" y2="35.00" stroke="#dddddd" stroke-width="0.8"/>
+<text x="62" y="39.00" text-anchor="end" font-family="sans-serif" font-size="11" fill="#333">697</text>
+<line x1="163.32" y1="35" x2="163.32" y2="215" stroke="#e5e5e5" stroke-width="0.7"/>
+<text x="163.32" y="242" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:12</text>
+<line x1="311.32" y1="35" x2="311.32" y2="215" stroke="#e5e5e5" stroke-width="0.7"/>
+<text x="311.32" y="242" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:14</text>
+<line x1="459.32" y1="35" x2="459.32" y2="215" stroke="#e5e5e5" stroke-width="0.7"/>
+<text x="459.32" y="242" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:16</text>
+<line x1="607.32" y1="35" x2="607.32" y2="215" stroke="#e5e5e5" stroke-width="0.7"/>
+<text x="607.32" y="242" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:18</text>
+<line x1="755.32" y1="35" x2="755.32" y2="215" stroke="#e5e5e5" stroke-width="0.7"/>
+<text x="755.32" y="242" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:20</text>
+<line x1="903.32" y1="35" x2="903.32" y2="215" stroke="#e5e5e5" stroke-width="0.7"/>
+<text x="903.32" y="242" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:22</text>
+<line x1="1051.32" y1="35" x2="1051.32" y2="215" stroke="#e5e5e5" stroke-width="0.7"/>
+<text x="1051.32" y="242" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:24</text>
+<rect x="70" y="35" width="1110" height="180" fill="none" stroke="#555" stroke-width="1"/>
+<text x="70" y="20" font-family="sans-serif" font-size="14" font-weight="bold" fill="#111">Labor Self-use 2026-12-22: reported DC-bus voltage (0x06CC)</text>
+<text x="14" y="125" transform="rotate(-90 14 125)" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#333">DC bus voltage (V)</text>
+<text x="1176" y="256" text-anchor="end" font-family="sans-serif" font-size="10" fill="#555">UTC time; Vienna local = UTC+1 (CET). Shaded bands = stable phase windows.</text>
+<line x1="495.07" y1="35" x2="495.07" y2="215" stroke="#b03030" stroke-width="1.2" stroke-dasharray="4 3"/>
+<text x="498.07" y="47" font-family="sans-serif" font-size="9" fill="#8b1a1a">caps off</text>
+<line x1="607.64" y1="35" x2="607.64" y2="215" stroke="#b03030" stroke-width="1.2" stroke-dasharray="4 3"/>
+<text x="610.64" y="59" font-family="sans-serif" font-size="9" fill="#8b1a1a">bulbs on</text>
+<line x1="844.17" y1="35" x2="844.17" y2="215" stroke="#b03030" stroke-width="1.2" stroke-dasharray="4 3"/>
+<text x="847.17" y="71" font-family="sans-serif" font-size="9" fill="#8b1a1a">bulbs off</text>
+<line x1="863.64" y1="35" x2="863.64" y2="215" stroke="#b03030" stroke-width="1.2" stroke-dasharray="4 3"/>
+<text x="866.64" y="47" font-family="sans-serif" font-size="9" fill="#8b1a1a">caps on</text>
+<line x1="75" y1="47" x2="93" y2="47" stroke="#8c564b" stroke-width="2"/>
+<text x="97" y="50" font-family="sans-serif" font-size="10" fill="#222">DC-bus total V</text>
+</svg>

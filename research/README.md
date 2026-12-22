@@ -27,6 +27,7 @@ Detailed topic conclusions, source maps and unresolved questions remain in
 - [ARI/Labor internal power regulation, DC-bus and Passive chain](../docs/research/ari-labor-internal-power-regulation-dc-bus.md)
 - [Energy-balance residual and regulation investigation](../docs/research/energy-balance-residual-and-regulation-investigation.md)
 - [Labor sustained charging energy balance](../docs/research/labor-sustained-charging-energy-balance.md)
+- [Labor Self-use R/C load and delta-capacitor experiment 2026-12-22](../docs/research/labor-selfuse-rc-load-experiment-20261222.md)
 - [Advanced EMS phase regulation investigation](../docs/research/advanced-ems-phase-regulation-investigation.md)
 - [ARI/Labor firmware semantics independent review](../docs/research/ari-labor-firmware-semantics-independent-review.md)
 
@@ -46,6 +47,8 @@ python3 research/models/simulate_ds_passive.py --active-feedback
 python3 research/models/simulate_ds_passive.py --passive-minimum
 python3 research/models/test_ds_passive_invariants.py
 python3 research/measurement/analyze_passive_minimum.py --help
+python3 research/measurement/preserve_production_window.py --help
+python3 research/measurement/analyze_labor_rc_experiment.py --help
 python3 research/measurement/analyze_pcc_balance.py --help
 python3 research/firmware/disasm_range.py --help
 ```

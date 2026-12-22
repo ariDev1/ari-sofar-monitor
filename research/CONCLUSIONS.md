@@ -11,6 +11,22 @@ addresses and evidence classifications remain in `docs/research/`.
   0 W. Historical Labor zero-PV charging was ~30–50 W. No independent
   calibrated AC/DC energy balance exists yet; `E_battery + E_inverter` does
   not close independently.
+- **Labor 2026-12-22 R/C/capacitor experiment (preserved production window):**
+  with capacitors disconnected/no loads (Phase A) battery drew −38.3 W
+  (V×I −40.4 W) and inverter AC read +56.8 W; adding nominal 120 W bulbs
+  (Phase B, capacitors off) changed battery by −120.1 W and inverter by
+  +120.3 W while LOAD/EPS reported 90 W; reconnecting capacitors with bulbs
+  removed (Phase C) shifted battery to +77.7 W (V×I +80.4 W; 249/249 cycles
+  charging) and inverter to −59.6 W, with PCC active near zero and PCC
+  current 7.45 A. `0x04AF` behaved as unsigned/clamped
+  `max(0, inverter−PCC)` (176.7 W in Phase B, 0 W in Phase C), not external
+  resistive load. The P-register residual `P_bat+P_inv−P_pv` stayed
+  ~17.5–19.9 W in all phases including capacitors off (Phase C−A ≈−0.5 W,
+  unresolvable); DC bus stayed ~689–692 V. Phase C qualitatively reproduces
+  prior Labor capacitive-charging behavior, but magnitudes and the
+  reconnected vs pre-experiment baseline differ. Raw evidence is preserved
+  privately with SHA-256; report:
+  `docs/research/labor-selfuse-rc-load-experiment-20261222.md`.
 - **ARI setpoint non-repeatability / Blo=50 discrepancy:** identical Passive
   `0/50/400` produced +10.82 W in one preserved ARI window (settled 0/10/20 W
   quantised state, 444.7 s) and +50.00 W after a `Blo=320` trigger in another;

@@ -5285,3 +5285,63 @@ PCC discrepancy remains a separate DM/CHINT reporting-boundary issue
   independent calibrated battery DC and AC/PCC metering to separate
   regulation target, converter delivery and telemetry quantisation. No
   setting/firmware change is justified without that evidence.
+
+### 9.19 Operated Labor Self-use R/C/capacitor experiment on 2026-12-22 (preserved production window)
+
+After the static/offline work through §9.18, the operator performed a physical
+State-dependent Self-use experiment on `inverter_lab`: Phase A delta capacitors
+disconnected and external loads disconnected; Phase B three nominal 40 W bulbs
+(120 W nominal) added with capacitors disconnected; Phase C bulbs removed and
+capacitors reconnected. This analysis is read-only over a preserved production
+window; no command, setting, firmware, service or electrical change was made by
+the analysis.
+
+The dedicated report is
+[`labor-selfuse-rc-load-experiment-20261222.md`](labor-selfuse-rc-load-experiment-20261222.md),
+with reusable scripts `research/measurement/preserve_production_window.py` and
+`research/measurement/analyze_labor_rc_experiment.py` and sanitized plots under
+`docs/research/assets/labor-selfuse-rc-load-20261222/`.
+
+Key findings cross-checked against §9.14–§9.18:
+
+* Automatic transition detection finds capacitors-off between **11:16:26.989
+  and 11:16:28.986 UTC** (Vienna 12:16:26.989–12:16:28.986), bulbs-on around
+  **11:17:59.264–11:18:00.255 UTC**, bulbs-off around **11:21:11.051–11:21:12.041
+  UTC**, and capacitors-on around **11:21:26.005–11:21:27.826 UTC**. Guarded
+  stable windows are baseline pre-5min (11:10:44–11:15:44 UTC), Phase A
+  11:17:11–11:17:58, Phase B 11:18:03–11:21:09, and Phase C 11:21:36–11:25:44.
+* Phase A (no capacitors, no loads): battery −38.30 W (V×I −40.36 W), inverter
+  AC +56.81 W, LOAD/EPS 0 W, PCC active −0.21 W; self-consumption is ~38–40 W
+  DC or ~57 W AC-side reading, with ~18.5 W residual between them.
+* Phase B (120 W nominal bulbs, capacitors off): battery change −120.12 W,
+  inverter change +120.35 W, `0x04AF` change +119.49 W, but LOAD/EPS 0x0504
+  reads only 90 W. The measured active-power step agrees with 120 W nominal
+  better than the 90 W register; nominal power is not assumed exact.
+* Phase C (capacitors reconnected, no bulbs): battery **+77.67 W** (V×I
+  +80.36 W; 249/249 cycles positive), inverter **−59.64 W**, LOAD/EPS 161.08 W,
+  PCC active +0.56 W, PCC mean current 7.45 A. Reconnecting capacitors
+  transitions discharge→charge within ~2–4 s (battery +200 W transient at
+  11:21:30.956 UTC; inverter −140 W at 11:21:31.819 UTC).
+* `0x04AF` again behaves as an unsigned/clamped `max(0, inverter−PCC)`
+  partition (Phase B 176.72 W = inverter−PCC; Phase C clamped 0 in 249/249
+  cycles; baseline 0.67 W vs negative unclamped −10.17 W), confirming the
+  clamped/partitioned character inferred in §9.17 but not proving its internal
+  firmware equation.
+* DC-bus total stayed 685.2–695.4 V; phase means baseline 692.19 V,
+  A 690.00 V, B 688.79 V, C 692.21 V (<0.6% spread; B−C −3.42 V). The single
+  internal transition snapshot (11:21:31 UTC) gave positive half-bus 347.0 V,
+  negative half-bus 346.9 V, balance current 0 A.
+* Energy-balance residual `P_bat + P_inv − P_pv` was positive in **every**
+  condition: baseline 17.55 W, Phase A 18.51 W, Phase B 18.74 W, Phase C
+  18.03 W (V×I: 20.32/16.45/15.74/20.72 W). The P-register residual does not
+  depend on capacitor connection within uncertainty (C−A −0.48 W, naive 95%
+  CI [−13.9, +13.0]); Phase C is therefore not required for the ~18 W residual.
+* Phase C qualitatively reproduces prior Labor capacitive-charging behavior
+  (large ~7 A PCC current at near-zero active PCC, zero `0x04AF`, positive
+  zero-PV battery charging, negative inverter AC, ~160–200 W LOAD/EPS, positive
+  residual) but not the same magnitudes as the 2026-12-21 Labor C window
+  (+44.33 W battery, −34.58 W inverter, 196.89 W LOAD/EPS, 687.48 V bus), and
+  it also differs from the pre-experiment capacitor-connected baseline (+28.36 W
+  battery, −10.81 W inverter, 193.05 W LOAD/EPS). Capacitor-connected is not a
+  unique operating point; hidden converter/channel control state remains
+  unobserved and no causal uniqueness is claimed.

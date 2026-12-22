@@ -13,6 +13,8 @@ under `.private-evidence/` (ignored by Git).
 | `analyze_timing.py` | Telemetry cadence and selected command-to-reported-battery transitions | Same as above plus preserved `physical_commands.jsonl.gz` |
 | `analyze_pcc_correlations.py` | Same-cycle PCC/LOAD/inverter/DC/PV/battery correlations and ARI/Labor phase-window comparison | A preserved experiment snapshot directory containing `ari_decoded.csv.gz` and `labor_decoded.csv.gz` |
 | `analyze_passive_minimum.py` | Reconstruct ARI S1/L12, ARI S2 Blo=100 control and Labor C Passive windows: schedule/mode/timeout/BMS readbacks, battery/current/voltage stats, histograms, trends, gaps; supports §9.18 | `experiment-20261219T085229Z-090729Z`, `experiment-20261219T102453Z-production-snapshot`, `experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z` within `--evidence-root` |
+| `preserve_production_window.py` | Read-only single-transaction SQLite WAL export of a bounded device time window (cycles, measurements, blocks, auxiliary snapshots/blocks/values, optional system log) to compressed private JSONL with `manifest.json` and `SHA256SUMS` | Live or archived SQLite database path; explicit device/time window; output directory outside Git |
+| `analyze_labor_rc_experiment.py` | Automatically detect transitions, define guarded stable phases, compute full statistics/energy balance, map sparse BMS/internal/fault diagnostics, answer questions A–J and generate deterministic SVG plots for the 2026-12-22 Labor Self-use R/C experiment | Private bundle produced by `preserve_production_window.py` for `experiment-20261222T112700Z-labor-selfuse-rc-load` |
 
 Every script accepts explicit paths:
 
@@ -28,6 +30,8 @@ python3 research/measurement/analyze_pcc_correlations.py \
   --output-dir /tmp/research-output
 python3 research/measurement/analyze_passive_minimum.py \
   --evidence-root .private-evidence --output-dir /tmp/research-output
+python3 research/measurement/preserve_production_window.py --help
+python3 research/measurement/analyze_labor_rc_experiment.py --help
 ```
 
 Defaults point to repository-relative `.private-evidence/` locations and write

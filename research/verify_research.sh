@@ -76,6 +76,35 @@ else
   echo "  skipped: preserved private evidence directories not present under $EVIDENCE_ROOT"
 fi
 
+if [ -d "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" ]; then
+  echo "  [optional private-evidence] 2026-12-22 Labor R/C experiment preservation + analysis"
+  (cd "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" && sha256sum -c SHA256SUMS >/dev/null)
+  python3 research/measurement/analyze_labor_rc_experiment.py \
+    --evidence-dir "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" \
+    --output-dir "$TMP/labor_rc" --plots-dir "$TMP/labor_rc/plots" >/dev/null
+  python3 - "$TMP/labor_rc/labor_rc_experiment_summary.json" <<'PY2'
+import json, sys
+j = json.load(open(sys.argv[1]))
+ev = j['events']
+assert 'capacitor_disconnect' in ev and 'bulbs_connected' in ev
+assert 'bulbs_disconnected' in ev and 'capacitor_reconnect' in ev
+st = j['phase_stats']
+assert abs(st['phase_a']['battery1_power']['mean'] - (-38.297872340425535)) < 0.01
+assert abs(st['phase_b']['battery1_power']['mean'] - (-158.4153005464481)) < 0.01
+assert abs(st['phase_c']['battery1_power']['mean'] - 77.6706827309237) < 0.01
+assert abs(st['baseline_pre5']['load_active_power_total']['mean'] - 193.05369127516778) < 0.01
+assert abs(st['phase_b']['load_active_power_total']['mean'] - 90.0) < 0.01
+assert abs(st['phase_c']['active_power_load_system_reported']['mean'] - 0.0) < 1e-9
+assert abs(st['phase_b']['active_power_load_system_reported']['mean'] - 176.72131147540983) < 0.05
+assert abs(st['phase_a']['residual_dc_power']['mean'] - 18.51063829787234) < 0.05
+assert abs(st['phase_c']['residual_dc_power']['mean'] - 18.032128514056225) < 0.05
+assert abs(j['energy_balance']['phase_c']['residual_p_register']['by_channel_energy_wh'] - 1.2404188916666659) < 0.001
+assert j['auxiliary']['mode_summary'] == {'distinct_values': [0], 'n': 36}
+assert not j['auxiliary']['fault_summary']['nonzero_words']
+print('  Labor R/C experiment reproducibility checks passed')
+PY2
+fi
+
 echo "[5/5] Research script path hygiene check"
 if grep -RInE '/home/|/Users/|192\.168\.|Downloads' research --exclude='verify_research.sh'; then
   echo "ERROR: workstation-specific path detected in research/" >&2
