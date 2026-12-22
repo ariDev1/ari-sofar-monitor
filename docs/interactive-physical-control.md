@@ -1952,3 +1952,166 @@ covers browser preview/confirmation/stage/battery/readback/success/cancel and
 Restore & finish acceptance. No physical inverter command was transmitted
 during development or acceptance; the operator performs the physical test
 manually under the existing authorization workflow.
+
+## 38. Additive Historical 100 W charging replay, local research record and supervision (2026-12-22 / §9.26)
+
+The existing **Activate 100 W charging** preset (`activate_100w_charging`,
+four stages) is unchanged. A second additive backend-declared preset
+`historical_100w_charging` — **Historical 100 W charging** — reproduces the
+complete verified 2026-12-22 manual ARI sequence and historical
+command-to-command holds from preserved prompt/audit commands 336–344:
+
+| Stage | Target | Raw words | Monotonic hold |
+|---:|---|---|---:|
+| 1 | mode 3 (stored 0/0/0) | `0x1110 [3]` | 6.074 s |
+| 2 | Gdes 0 / Blo 166 / Bup 400 | `0x1187 [0,0,0,166,0,400]` | 25.009 s |
+| 3 | Gdes +103 / Blo 166 / Bup 400 | `[0,103,0,166,0,400]` | 17.930 s |
+| 4 | Gdes −63 / Blo 166 / Bup 400 | `[65535,65473,0,166,0,400]` | 25.521 s |
+| 5 | Gdes −100 / Blo 166 / Bup 400 | `[65535,65436,0,166,0,400]` | 30.235 s |
+| 6 | Gdes −100 / Blo 200 / Bup 400 | `[65535,65436,0,200,0,400]` | 15.405 s |
+| 7 | activation Gdes −100 / Blo 350 / Bup 400 | `[65535,65436,0,350,0,400]` | 16.063 s |
+| 8 | intermediate Gdes −100 / Blo 150 / Bup 400 | `[65535,65436,0,150,0,400]` | 434.324 s |
+| 9 | final Gdes −100 / Blo 100 / Bup 400 | `[65535,65436,0,100,0,400]` | 433.672 s |
+
+Total planned hold is 1004.233 s; `estimated_max_duration_s` is 1030 s plus
+the existing 60 s restoration reserve. Historical Blo=110 and restoration
+commands are not replay stages; the preset ends after the completed 100 W
+dwell and leaves exact restoration to **Restore & finish**. The five
+pre-trigger commands are explicitly documented evidence stages, not silent
+extra writes. Each stage uses the existing `propose → review → apply`
+authorization, preflight, exact FC16 write, immediate FC03 readback,
+uncertainty, command-budget/restoration-reserve, audit and restoration path.
+Stages 7–9 retain the activation/intermediate/near-100 W response checks;
+all stages require fresh battery and zero-PV telemetry.
+
+### Timing, supervision and preconditions
+
+* **Monotonic holds:** each stage hold is timed from command start with
+  `time.monotonic`; verification time counts inside the hold. Reaching the
+  target never shortens or advances a hold early. Holds are retained through
+  the complete historical duration; cancellation still stops before any
+  further stage.
+* **Continuous supervision during holds:** cancellation/session/token loss,
+  physical authorization removal/replacement/expiry, session duration limit
+  or restoration time-reserve exhaustion, stale/missing/inconsistent
+  telemetry beyond the freshness window, nonzero PV, active/unmapped fault
+  or incomplete fault coverage, BMS protection bits/missing protection
+  words, non-positive charge-current limit and explicit BMS charge-permission
+  denial all stop the preset without advancement. Supervision reads existing
+  persisted evidence/authorization only; it adds no device polling or extra
+  writes.
+* **Preconditions:** in addition to the existing preset checks (ARI
+  V120005/01.36, commissioned mode/schedule, scopes, complete snapshot, no
+  recovery/uncertain writes, no concurrent preset, command budget, time
+  reserve), historical replay requires restored mode 0 / schedule 0/0/0 /
+  stored Passive timeout 0/0. A nonzero timeout/action is refused explicitly
+  (`preset_passive_timeout_not_disabled`): the preset does not introduce
+  keepalive or schedule-rewrite writes to cope with a non-disabled watchdog.
+  Starting-state mismatch yields `preset_historical_initial_state_required`.
+* **Unchanged safety invariants:** explicit `confirmed=true`, active
+  short-lived owner authorization, on-site/shutdown confirmations, existing
+  fresh BMS/fault/electrical preflights at every stage, no automatic retry,
+  no automatic physical experiment, no automatic restoration/session end,
+  and existing restore/concurrency locks remain intact.
+
+### Automatic local research record and six outcomes
+
+Each historical execution automatically writes a private local record next
+to the production-data directory (default
+`control-research-records/<record_id>/`; mode 0700/0600) containing:
+
+* `record.json`: preset/session provenance, original snapshot, planned and
+  observed monotonic holds, per-stage command/readback/response, stage
+  evaluations and outcome evidence;
+* `telemetry/cycles.jsonl.gz`, `measurements.jsonl.gz`, `blocks.jsonl.gz`,
+  `auxiliary_snapshots.jsonl.gz`, `auxiliary_blocks.jsonl.gz`,
+  `auxiliary_values.jsonl.gz`: read-only snapshot export from the existing
+  measurement database for the experiment window (raw rows/timestamps/words
+  preserved, never interpolated);
+* `audit/control_audit_events.jsonl.gz`, `physical_audit_events.jsonl.gz`,
+  `physical_commands.jsonl.gz` and optional `system_log_events.jsonl.gz`;
+* `manifest.json` and `SHA256SUMS`.
+
+Each stage is evaluated separately over: **initial response** (first fresh
+complete cycle/latency), **settling** (first cycle meeting all-metric
+historical tolerance), **first 30 s**, **first 60 s** (marked unavailable
+when the historical hold is shorter), **one-minute intervals** (partial last
+interval explicitly flagged) and **complete settled interval**. Missing
+samples are counted, never filled. Outcomes stay distinct:
+
+* **A** historical register sequence and timing reproduced;
+* **B** historical battery charging response (SOFAR-reported; no independent
+  DC measurement claimed);
+* **C** historical inverter AC operating point (reported total; no
+  independent AC terminal meter claimed);
+* **D** historical SOFAR-reported PCC point (no independent grid/zero-grid
+  claim);
+* **E** historical reported phase-specific distribution (no independent
+  phase meter claimed);
+* **F** independent physical energy balance: **`null` / not evaluated**
+  unless synchronized independent evidence exists; reported residual is
+  descriptive only.
+
+Read-only additive routes: `GET /api/v1/ems/devices/{device_id}/control/presets/records`
+and `GET /api/v1/ems/devices/{device_id}/control/presets/records/{record_id}`.
+`manual_research.preset_execution.research_record` exposes record id/path,
+persistence status and outcome summary; `outcome_details` and stage
+`evaluation` expose details in the execution state (sample arrays are
+omitted from API responses to keep state compact).
+
+### UI and offline validation
+
+The Inverter Control workspace adds a compact preset selector (`#control-preset-select`)
+while keeping the default **Activate 100 W charging** button behavior and
+the existing four-stage preview. Selecting **Historical 100 W charging**
+shows sequence/holds/timing basis/preceding-stage evidence/timeout policy;
+during execution it shows live hold remaining, per-stage hold progress,
+verified readback, six outcome states, local record status and the existing
+Cancel/Restore controls. Exact restoration remains manual.
+
+Synthetic validation only (real Modbus RTU framing over the virtual PTY
+bench, isolated temp databases, no physical write): `tests/test_control_historical_preset.py`
+covers catalog additivity/unchanged existing preset, definition/raw words/
+holds, precondition refusal (budget/time/initial-state/passive-timeout/
+confirmation), exact nine-stage sequence and monotonic holds, response
+verification without early advance, cancellation during the long 150 W hold,
+stale telemetry/PV refusal, BMS protection/charge-limit loss, authorization
+time-reserve interruption, partial failure/no retry/readback uncertainty,
+restoration, audit chains and local record windows/missingness/outcomes;
+`tests/test_control_historical_preset_browser.py` covers selection, preview,
+confirmation, execution, outcomes, record persistence, readback and
+restoration. `research/measurement/analyze_ari_historical_replay.py` and
+`test_ari_historical_replay.py` provide the offline chronology/timing report.
+
+### Supervised physical execution instructions (only after explicit owner authorization)
+
+Deployment is **not** performed automatically; production remains at the
+previous observed revision until the owner explicitly permits deployment.
+Once the owner explicitly authorizes deployment and a supervised physical
+run:
+
+1. Confirm no other control session, restoration obligation or independent
+   experiment is active; do not restart acquisition or interfere with an
+   operator session.
+2. Prepare a fresh owner-only physical authorization with an authorized
+   session duration sufficient for the full replay plus restoration (at
+   least ~19 min required by the 1030 s max + 60 s reserve check; recommend
+   30–60 min) and command budget ≥ 11 (9 preset writes + 2 restoration
+   writes; default 20). Keep on-site supervision and independent electrical
+   shutdown readiness.
+3. Confirm restored starting state: mode 0, schedule 0/0/0, stored Passive
+   timeout/action 0/0, PV 0 W, fresh fault-free/BMS-clear/charge-enabled
+   evidence. If independent physical energy balance evaluation is desired,
+   attach synchronized independent AC/PCC and DC battery metering with UTC
+   alignment; otherwise outcome F remains not evaluated.
+4. Open Inverter Control, select **Historical 100 W charging**, review the
+   full nine-stage preview and holds, tick explicit confirmation and start.
+   Monitor the live stage/hold countdown, battery power, readback and
+   supervision; **Cancel preset** stops before any later stage. Do not leave
+   the run unattended; restoration is never automatic.
+5. After completion/failure/cancel, use **Restore & finish**, verify restored
+   mode 0/schedule 0/0/0 and end the session/revoke authorization. Preserve
+   the local `control-research-records/<record_id>/` directory and any
+   additional private evidence outside Git; review outcomes A–F separately
+   and do not present reported battery/inverter/PCC values as an independent
+   energy balance or zero-grid result.

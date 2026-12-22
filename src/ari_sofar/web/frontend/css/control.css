@@ -1377,6 +1377,14 @@
 }
 .control-preset-activate:hover:not(:disabled) { background: var(--surface); }
 .control-preset-activate:disabled { opacity: .45; cursor: not-allowed; }
+.control-preset-select {
+  min-height: 22px; max-width: 190px; padding: 1px 4px;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-control);
+  background: var(--surface); color: var(--text);
+  font: 600 0.54rem/1.2 var(--mono);
+}
+.control-preset-select[hidden] { display: none !important; }
+.control-preset-select:disabled { opacity: .55; cursor: not-allowed; }
 .control-preset-preview summary {
   cursor: pointer; color: var(--muted);
   font: 600 0.54rem/1.2 var(--mono);

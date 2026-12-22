@@ -180,6 +180,14 @@ def test_charging_preset_browser_cancel_then_restore(tmp_path):
                         """() => /Activate charging/.test(
                             document.getElementById('control-preset-stage')?.textContent || '')""",
                         timeout=15000)
+                    # Wait until the activation write itself was admitted and
+                    # read back, then cancel during its bounded response wait
+                    # (avoids racing cancellation before stage 2 dispatch).
+                    import time as _time
+                    deadline = _time.monotonic() + 10
+                    while len(_writes(bench)) < 2 and _time.monotonic() < deadline:
+                        _time.sleep(0.02)
+                    assert len(_writes(bench)) == 2
                     cancel = page.locator("#control-preset-cancel")
                     cancel.wait_for(state="visible", timeout=5000)
                     cancel.click()

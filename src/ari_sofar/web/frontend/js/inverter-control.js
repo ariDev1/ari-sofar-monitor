@@ -170,6 +170,7 @@ const state = {
   authDialogDismissed: false,
   presetConfirmId: null,
   presetConfirmChecked: false,
+  selectedPresetId: null,
   samples: [],
   lastSampleKey: null,
   eventSignature: null,
@@ -1555,6 +1556,10 @@ function mountSkeleton() {
   const presetButton = el("button", {
     type: "button", className: "control-preset-activate",
     id: "control-preset-activate"}, "Activate 100 W charging");
+  const presetSelect = el("select", {
+    className: "control-preset-select", id: "control-preset-select",
+    "aria-label": "Supervised charging preset"});
+  presetSelect.hidden = true;
   const presetPreview = el("details", {
     className: "control-preset-preview", id: "control-preset-preview"});
   const presetPreviewSummary = el("summary", {}, "Sequence preview");
@@ -1564,7 +1569,7 @@ function mountSkeleton() {
   const presetSummary = el("span", {
     className: "control-note control-note-compact control-preset-summary",
     id: "control-preset-summary"}, "—");
-  modeRow.append(presetButton);
+  modeRow.append(presetButton, presetSelect);
   presetHead.append(presetTitle, presetPreview, presetSummary);
   const presetConfirm = el("div", {
     className: "control-preset-confirm", id: "control-preset-confirm"});
@@ -1672,7 +1677,7 @@ function mountSkeleton() {
     criteriaConfig, criteriaInputs, criteriaSave, baselineRecapture,
     criticalAlerts, warningBanner,
     restorationState, restoreFinish, gridBreach,
-    presetBar, presetButton, presetPreview, presetPreviewBody, presetSummary,
+    presetBar, presetButton, presetSelect, presetPreview, presetPreviewBody, presetSummary,
     presetConfirm, presetConfirmText, presetConfirmAck, presetConfirmAckLabel:
       presetConfirmLabel, presetConfirmAckText, presetConfirmStart,
     presetConfirmCancel, presetExecution, presetStatus, presetStage,
@@ -1786,6 +1791,13 @@ function mountSkeleton() {
   bupApply.addEventListener("click", () => applyBup());
   modeApply.addEventListener("click", () => applyMode());
   presetButton.addEventListener("click", () => openPresetConfirm());
+  presetSelect.addEventListener("change", () => {
+    state.selectedPresetId = presetSelect.value || null;
+    state.presetConfirmId = null;
+    state.presetConfirmChecked = false;
+    if (state.elements.presetConfirmAck) state.elements.presetConfirmAck.checked = false;
+    render();
+  });
   presetConfirmAck.addEventListener("change", () => {
     state.presetConfirmChecked = Boolean(presetConfirmAck.checked);
     render();
@@ -1849,6 +1861,7 @@ function resetWorkspaceForDevice(deviceId) {
   state.authDialogDismissed = false;
   state.presetConfirmId = null;
   state.presetConfirmChecked = false;
+  state.selectedPresetId = null;
   if (state.elements?.authorizeAck) state.elements.authorizeAck.checked = false;
   if (state.elements?.presetConfirmAck) state.elements.presetConfirmAck.checked = false;
   state.samples = [];
@@ -1895,6 +1908,10 @@ function presetIsRunning(manual = currentPayload()?.manual_research) {
 function currentChargingPreset(payload = currentPayload()) {
   const presets = payload?.manual_research?.presets;
   if (!Array.isArray(presets) || !presets.length) return null;
+  if (state.selectedPresetId) {
+    const selected = presets.find(item => item.preset_id === state.selectedPresetId);
+    if (selected) return selected;
+  }
   return presets.find(item => item.preset_id === "activate_100w_charging") || presets[0];
 }
 
@@ -1915,33 +1932,50 @@ function renderPresetPreview(preset, body) {
   const signature = JSON.stringify({
     id: preset.preset_id, stages: preset.stages,
     criteria: preset.success_criteria_labels, description: preset.description,
-    reference: preset.reference,
+    reference: preset.reference, timing_basis: preset.timing_basis,
+    historical_total_hold_s: preset.historical_total_hold_s,
+    preceding_stage_evidence: preset.preceding_stage_evidence,
+    passive_timeout_policy: preset.passive_timeout_policy,
   });
   if (body.dataset.signature === signature) return;
   body.dataset.signature = signature;
+  const children = [];
   const description = el("p", {className: "control-note control-note-compact"},
     preset.description || "");
+  children.push(description);
+  if (preset.historical_replay) {
+    children.push(el("p", {className: "control-note control-note-compact",
+      id: "control-preset-historical-plan"},
+      `Historical monotonic holds total ${preset.historical_total_hold_s} s ` +
+      `(estimated max ${preset.estimated_max_duration_s} s plus restoration reserve). ` +
+      `${preset.timing_basis || ""} ${preset.preceding_stage_evidence || ""} ` +
+      `${preset.passive_timeout_policy?.note || ""}`));
+  }
   const sequence = el("ol", {id: "control-preset-preview-stages"});
   for (const stage of preset.stages || []) {
     const target = Object.entries(stage.target_values || {})
       .map(([key, value]) => `${key}=${value}`).join(", ");
     const raw = (stage.raw_encoded_words || []).join(",");
+    const hold = stage.hold_s !== null && stage.hold_s !== undefined
+      ? ` · historical hold ${stage.hold_s} s (monotonic; verification time counts inside)`
+      : "";
     const li = el("li", {dataset: {stageId: stage.stage_id}});
     li.textContent = `${stage.label} · ${stage.register_hex}/${stage.register_width} ` +
       `raw [${raw}] · target ${target} · ` +
       `${stage.response_requirement ? presetStageRequirementText(stage.response_requirement) : "readback verification"} · ` +
-      `timeout ${stage.timeout_s} s`;
+      `timeout ${stage.timeout_s} s${hold}`;
     sequence.append(li);
   }
+  children.push(el("strong", {}, "Declared command sequence"), sequence);
   const criteria = el("ul", {className: "control-preset-preview-criteria"});
   for (const [key, text] of Object.entries(preset.success_criteria_labels || {})) {
     criteria.append(el("li", {dataset: {criterion: key}}, text));
   }
-  const note = el("p", {className: "control-note control-note-compact"},
+  children.push(el("strong", {}, "Success criteria (kept distinct)"), criteria);
+  children.push(el("p", {className: "control-note control-note-compact"},
     "Reference: " + (preset.reference || "—") +
-    ". Exact restoration remains manual through Restore & finish; preset success/failure/cancel never auto-restores.");
-  body.replaceChildren(description, el("strong", {}, "Declared command sequence"),
-    sequence, el("strong", {}, "Success criteria (kept distinct)"), criteria, note);
+    ". Exact restoration remains manual through Restore & finish; preset success/failure/cancel never auto-restores."));
+  body.replaceChildren(...children);
 }
 
 function renderPreset(payload, manual, session) {
@@ -1959,6 +1993,23 @@ function renderPreset(payload, manual, session) {
   const blockers = preset.blockers || [];
   const blockerText = blockers.map(item => item.detail || item.code).join(" · ");
   const localBusy = Boolean(state.busy);
+  const allPresets = payload?.manual_research?.presets || [];
+  if (e.presetSelect) {
+    const ids = allPresets.map(item => item.preset_id).join("|");
+    if (e.presetSelect.dataset.ids !== ids) {
+      e.presetSelect.replaceChildren();
+      for (const item of allPresets) {
+        e.presetSelect.append(el("option", {value: item.preset_id}, item.label));
+      }
+      e.presetSelect.dataset.ids = ids;
+    }
+    e.presetSelect.hidden = allPresets.length <= 1;
+    if (!e.presetSelect.hidden && e.presetSelect.value !== preset.preset_id) {
+      e.presetSelect.value = preset.preset_id;
+    }
+    e.presetSelect.disabled = Boolean(running || localBusy || !session);
+    e.presetSelect.title = "Select a backend-declared supervised charging preset; preview never transmits";
+  }
   sameText(e.presetButton, preset.label || "Activate 100 W charging");
   e.presetButton.disabled = Boolean(!preset.available || running || localBusy || !session);
   e.presetButton.title = preset.available
@@ -1989,8 +2040,12 @@ function renderPreset(payload, manual, session) {
       statusName === "failed" ? "danger" :
         (statusName === "running" || statusName === "cancel_requested") ? "warning" : "neutral";
     const stagesPlanned = execution.stages_planned || preset.stage_count || 0;
+    const holdRemaining = Number(execution.current_hold_remaining_s);
+    const holdText = Number.isFinite(holdRemaining) && execution.current_hold_remaining_s !== null &&
+      execution.current_hold_remaining_s !== undefined
+      ? ` · hold ${Math.max(0, holdRemaining).toFixed(1)} s remaining` : "";
     sameText(e.presetStage, execution.current_stage_label
-      ? `Stage ${execution.current_stage_index || "—"}/${stagesPlanned}: ${execution.current_stage_label}`
+      ? `Stage ${execution.current_stage_index || "—"}/${stagesPlanned}: ${execution.current_stage_label}${holdText}`
       : `Stages ${execution.completed_stages || 0}/${stagesPlanned}`);
     const liveBattery = manual.live?.values?.battery_power_w;
     const battery = Number.isFinite(Number(liveBattery)) && liveBattery !== null &&
@@ -2008,27 +2063,51 @@ function renderPreset(payload, manual, session) {
     }
     const criteria = execution.success_criteria || {};
     const outcomeParts = [];
+    const historical = execution.historical_replay === true ||
+      preset.historical_replay === true;
     if (running) {
-      outcomeParts.push(`Activation running${execution.cancel_requested ? " · cancel requested; finishing current bounded step" : ""}`);
+      outcomeParts.push(historical
+        ? `Historical replay running${execution.cancel_requested ? " · cancel requested; finishing current bounded step" : ""}`
+        : `Activation running${execution.cancel_requested ? " · cancel requested; finishing current bounded step" : ""}`);
     } else if (execution.status === "succeeded") {
-      const grid = execution.response?.reported_grid_import_mean_w;
-      const exchange = !Number.isFinite(grid) ? "unavailable"
-        : grid === 0 ? "0 W reported"
-        : `${Math.abs(grid).toFixed(1)} W ${grid > 0 ? "import" : "export"}`;
-      outcomeParts.push("BATTERY SUCCESS — charging activation successful",
-        `SOFAR PCC during final verification: ${exchange}`);
+      if (historical) {
+        outcomeParts.push("HISTORICAL REPLAY SUCCEEDED — command sequence and monotonic historical holds completed");
+      } else {
+        const grid = execution.response?.reported_grid_import_mean_w;
+        const exchange = !Number.isFinite(grid) ? "unavailable"
+          : grid === 0 ? "0 W reported"
+          : `${Math.abs(grid).toFixed(1)} W ${grid > 0 ? "import" : "export"}`;
+        outcomeParts.push("BATTERY SUCCESS — charging activation successful",
+          `SOFAR PCC during final verification: ${exchange}`);
+      }
     } else if (execution.status === "cancelled") {
-      outcomeParts.push("CANCELLED — no further stage was transmitted");
+      outcomeParts.push(historical
+        ? "HISTORICAL REPLAY CANCELLED — no further stage was transmitted"
+        : "CANCELLED — no further stage was transmitted");
     } else if (execution.status === "failed") {
-      outcomeParts.push(`FAILED — ${execution.error_category || "preset failure"}`);
+      outcomeParts.push(`${historical ? "HISTORICAL REPLAY FAILED" : "FAILED"} — ${execution.error_category || "preset failure"}`);
     } else {
       outcomeParts.push("Preset status " + statusName);
     }
     if (execution.message) outcomeParts.push(execution.message);
-    outcomeParts.push(
-      `Charging activation: ${criteria.charging_activation_successful ? "successful" : "not successful"}`,
-      `Battery charging stabilized near 100 W: ${criteria.battery_charging_stabilized_near_100w ? "yes" : "no"}`,
-      "Grid-power optimization / zero-grid charging: not evaluated or claimed by this preset");
+    if (historical) {
+      const labels = preset.success_criteria_labels || {};
+      for (const [key, value] of Object.entries(criteria)) {
+        const label = String(labels[key] || key).split(" — ")[0];
+        const text = value === null || value === undefined ? "not evaluated"
+          : value === true ? "yes" : "no";
+        outcomeParts.push(`${label}: ${text}`);
+      }
+      const record = execution.research_record || {};
+      outcomeParts.push(`Local research record: ${record.persisted ? "persisted" : (record.status || "pending")}` +
+        (record.record_id ? ` (${record.record_id})` : ""));
+      outcomeParts.push("Independent physical energy balance: not evaluated unless independent evidence exists");
+    } else {
+      outcomeParts.push(
+        `Charging activation: ${criteria.charging_activation_successful ? "successful" : "not successful"}`,
+        `Battery charging stabilized near 100 W: ${criteria.battery_charging_stabilized_near_100w ? "yes" : "no"}`,
+        "Grid-power optimization / zero-grid charging: not evaluated or claimed by this preset");
+    }
     sameText(e.presetOutcome, outcomeParts.join(" · "));
     const restoration = execution.restoration || {};
     const restoreParts = [];
@@ -2045,7 +2124,10 @@ function renderPreset(payload, manual, session) {
     e.presetStages.replaceChildren();
     for (const stage of execution.stages || []) {
       const li = el("li", {dataset: {stageId: stage.stage_id, status: stage.status || "pending"}});
-      li.textContent = `${stage.index}. ${stage.label} — ${stage.status || "pending"}` +
+      const hold = stage.planned_hold_s !== null && stage.planned_hold_s !== undefined
+        ? ` · hold ${Number(stage.hold_elapsed_s || 0).toFixed(1)}/${stage.planned_hold_s} s` +
+          (stage.hold_satisfied ? " ✓" : "") : "";
+      li.textContent = `${stage.index}. ${stage.label} — ${stage.status || "pending"}${hold}` +
         (stage.message ? ` · ${stage.message}` : "");
       e.presetStages.append(li);
     }

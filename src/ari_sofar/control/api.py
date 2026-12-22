@@ -456,6 +456,14 @@ async def control_presets(request):
     return web.json_response(result)
 
 
+async def control_preset_research_records(request):
+    device = _device(request)
+    record_id = request.match_info.get("record_id")
+    result = await asyncio.to_thread(
+        _manager(request).preset_research_records, device.id, record_id)
+    return web.json_response(result)
+
+
 async def control_preset_activate(request):
     device = _device(request)
     runtime = _runtime(request)
@@ -831,6 +839,12 @@ def register_control_routes(app):
                        control_inventory)
     app.router.add_get("/api/v1/ems/devices/{device_id}/control/presets",
                        control_presets)
+    app.router.add_get(
+        "/api/v1/ems/devices/{device_id}/control/presets/records",
+        control_preset_research_records)
+    app.router.add_get(
+        "/api/v1/ems/devices/{device_id}/control/presets/records/{record_id}",
+        control_preset_research_records)
     app.router.add_post(
         "/api/v1/ems/devices/{device_id}/control/presets/{preset_id}/activate",
         control_preset_activate)
