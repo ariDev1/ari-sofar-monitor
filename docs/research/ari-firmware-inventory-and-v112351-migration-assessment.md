@@ -7,6 +7,23 @@ or installation change was performed. Private inverter/logger serials, local
 network details and proprietary firmware binaries are excluded from this
 document; they remain only in ignored local private research material.
 
+> **Update 2026-12-22 (§9.22 reassessment):** all three current archives
+> plus the historical Labor V100013 archive were re-compared against the
+> actual ARI/Labor inventories with the reusable script
+> `research/firmware/assess_v112351_migration.py`. The overall
+> **NO-GO** remains and is now quantified in the 20-requirement compatibility
+> matrix (`docs/research/assets/ari-migration-20261222/firmware_migration_compatibility_matrix.csv`):
+> 1 confirmed compatible (Austria region identifier), 1 partial (14-char
+> serial read format; generation unknown), 5 confirmed incompatible (safety
+> identity 1051≠1008/608, BMS/PCU V010033 pairing excludes V112351, package
+> lacks BDU/BMS/PCU, migration cannot reproduce Labor full configuration) and
+> 13 unknown manufacturer requirements. V112351 ARM lacks the V120005
+> `%.14s`/`%.20s` serial format strings, so serial preservation/generation is
+> unconfirmed. This report's earlier unresolved question 1/3/4/5 are refined
+> in §9.22.6–9.22.7 and the concise draft SOFAR inquiry
+> `docs/research/sofar-v112351-support-inquiry-20261222.md`. No firmware or
+> device action was performed or authorized.
+
 > Update 2026-12-19 (independent follow-up): operator LCD/app photographs and
 > older local archives refine this assessment without any device action:
 > ARI LCD shows BDU `V010011`, PCU `V010033`, `Austria TOR-A cos phi`, LED meter

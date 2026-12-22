@@ -72,27 +72,55 @@ addresses and evidence classifications remain in `docs/research/`.
   regulation is called from one free-running background loop per variant with
   no located software delay; 500/600 counters are passes, not proven seconds.
 
-- **ARI supported-command control authority (2026-12-22):** complete
-  Dec18–21 ARI control history (80 sessions, 335 command rows, 333 applied
-  writes all immediate-readback verified, 0 state-replay mismatches) plus
-  zero-PV Dec19 and PV-supported Dec21 time series and Dec22 Labor Phase C
-  reference show **result C — demonstrably insufficient** independent active
-  guidance. Zero-PV triggered Passive `Blo` 50–330 W gives reported battery
-  slope +0.996 W/W, inverter −0.986 W/W and raw PCC −0.989 W/W (state-gated;
-  pre-trigger Blo 15–136 W leaves battery 1.8–20 W; identical Blo=50/100 gave
-  ~10 W before the Blo=320 trigger and +50 W after). `Gdes` local slopes are
-  within zero uncertainty (95 % CIs include 0 at zero PV and PV-supported);
-  `Bup` 200–400 W is nonbinding/unidentified (same-setting repeat drift
-  17.5 W > pair contrast); numeric Gdes+Blo matrix SVD `[1.7155, 0.00378]`,
-  condition ~454, uncertainty-aware robust active rank **1**. Q steps strongly
-  redistribute reactive current/phase currents (PCC L1 7.46→20.47→6.17 A;
-  reported reactive ±9 kvar with sign inversion, 25 pairs median −9.99
-  var/raw) but are PV-supported only with nonmonotonic/confounded active
-  changes; no zero-PV Q/PF test and no independent calibrated AC/DC meter
-  exists for Dec18–22. No zero-PV ARI command point has positive battery
-  charging with |raw PCC|≤10 W; no bounded external control is proposed and
-  V120→V112 is not a physical energy-balance fix. Report:
-  `docs/research/ari-supported-command-control-authority-20261222.md`, §9.21.
+- **ARI supported-command control authority — state-specific correction
+  (2026-12-22, supersedes §9.21 result C):** complete Dec18–21 ARI history (80
+  sessions, 335 command rows, 333 applied writes all immediate-readback
+  verified, 0 state-replay mismatches) plus zero-PV Dec19 and PV-supported
+  Dec21 time series remain valid, but the §9.21 combined zero-PV matrix mixed
+  pre-trigger Gdes with post-trigger Blo and over-stated result C. Corrected
+  state-separated matrices: **Self-use** Passive schedule inputs inactive
+  (N/A), zero-PV Q unmeasured; **Passive pre-trigger zero-PV** Gdes slope
+  +0.0017 `[−0.050,+0.053]` battery (CI includes 0), Blo weak/confounded
+  +0.061 `[+0.003,+0.120]`, Bup/Q unknown; **Passive post-trigger zero-PV**
+  only Blo measured: battery +0.9961 `[+0.984,+1.009]`, inverter −0.9865,
+  raw PCC −0.9887 W/W, while Gdes/Bup/Q are explicitly **unknown** (never
+  zero; rank ≥1 only, rank-one claim withdrawn); **PV-supported Passive**
+  Blo tracks +1.000 battery over 11 windows, Gdes is directional/nonlinear
+  below threshold and can lift charge to Bup (Dec20 Blo350/Bup400/Gdes+300
+  battery 350→400 W; negative Gdes pinned at Blo), Bup is a hard cap, Q has
+  no verified independent active DS path and no zero-PV test. Verified DS
+  equations (`Z=Gdes+H` upstream of `clamp(arg,B_lo,B_up)`) confirm Gdes can
+  lift off an active Blo lower bound toward Bup; Bup=Blo pins output. Revised
+  classification **B — missing measurements/experiments**: a small zero-PV
+  post-trigger Gdes/Bup/Q test with independent calibrated AC/PCC and DC
+  battery metering is designed but **not performed**; no bounded external
+  control is proposed and V120→V112 is not a physical energy-balance fix.
+  Reports: `docs/research/ari-supported-command-control-authority-20261222.md`
+  (§9.21, corrected) and `docs/research/ari-labor-internal-power-regulation-dc-bus.md`
+  §9.22, tools `research/measurement/analyze_state_specific_authority.py` and
+  `research/measurement/test_state_specific_authority.py`.
+- **V112351 migration compatibility reassessment (2026-12-22):** comparison of
+  the three current preserved downloads archives (V112351 Austria 2024,
+  V120005 2025, V120005+BDU/BMS/PCU 2026) plus historical Labor V100013 context
+  against actual ARI/Labor inventories confirms **NO-GO** for migration:
+  the available V112351 `-51-51 (Österreich)` archive (SHA-256 `d614acb6…597f`)
+  contains V112351 ESHV_ARM/DM/DS plus `safety/013-000-1051.txt` but **no
+  ESHV_SAFETY.bin, release note, BDU/BMS/PCU**, installing/referencing safety
+  **1051** (not ARI `1008`, not Labor `608`), while the 2026 V010033 BMS/PCU
+  and V010011 BDU release notes pair only with HYD V120005 (and ESI
+  V050023), not V112351. Both units read 14-character serials, but V120005 ARM
+  has explicit `%.14s`/`%.20s` serial format strings while V112351 retains
+  older `Product SN` labels; serial preservation/generation is unconfirmed.
+  Migration alone cannot reproduce Labor's 8K vs 10K hardware, safety608,
+  battery/BDU/BMS/PCU versions, 14 vs 35 A limits, DOD 90 vs 80 %, masks,
+  logger or configuration. Matrix has 1 confirmed compatible (Austria region
+  identifier), 1 partial (14-char serial read format; generation unknown),
+  5 confirmed incompatible and 13 unknown manufacturer requirements. Report:
+  `docs/research/ari-labor-internal-power-regulation-dc-bus.md` §9.22,
+  `docs/research/ari-firmware-inventory-and-v112351-migration-assessment.md`,
+  draft inquiry `docs/research/sofar-v112351-support-inquiry-20261222.md`;
+  tools `research/firmware/assess_v112351_migration.py`,
+  `research/firmware/test_migration_assessment.py`.
 
 ## Verified static firmware conclusions
 
@@ -143,7 +171,17 @@ addresses and evidence classifications remain in `docs/research/`.
    constraint; no setting, firmware or capacitor change is justified by
    current evidence alone.
 6. Do not repeat Q/PF/passive setting sweeps without independent metering:
-   supported active authority is rank-1 coupled (Blo only, state-gated) and
-   no zero-PV positive-charge/near-zero-PCC point is demonstrated; a
-   synchronized calibrated AC/PCC (+ native CHINT) and DC battery capture is
-   required to resolve physical active vs meter phase-angle/CT effects.
+   zero-PV post-trigger Gdes/Bup/Q cells and their rank remain unmeasured
+   (state-specific classification B), and no zero-PV positive-charge/
+   near-zero-PCC point is demonstrated; the smallest informative isolated
+   zero-PV post-trigger Gdes/Bup/Q experiment is designed in §9.22.5 but not
+   authorized/performed. A synchronized calibrated AC/PCC (+ native CHINT) and
+   DC battery capture is required to resolve physical active vs meter
+   phase-angle/CT effects.
+7. Written SOFAR confirmation is required before any V112351 migration:
+   exact HYD 10KTL-3PH hardware/serial applicability and downgrade approval,
+   safety 1008/608/1051 mapping and approval, installed BDU/BMS/PCU
+   V010011/V010033 compatibility, serial preservation/generation, flash/
+   rollback/recovery procedure, logger 1.22/01.08 compatibility and exact
+   Labor binary build identity; inquiry draft in
+   `docs/research/sofar-v112351-support-inquiry-20261222.md`.

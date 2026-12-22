@@ -29,6 +29,7 @@ vendored here. Only install/use them from trusted local sources.
 | `expand_cfg.py` | Expand C28x CFG roots after returns | `$WORK_ROOT/c28x_ref/c28x_cfg` |
 | `cfg_annotate.py` | Print DP-page annotated lines for a full listing | `<name>_full.txt` listing |
 | `dm_annot_all.py` | Write `<name>_annot.txt` with inferred DP pages | `<name>_full.txt` listing |
+| `assess_v112351_migration.py` | Read-only §9.22 migration compatibility matrix/inquiry generator; consumes private manifest/inventory/firmware strings and emits sanitized outputs with serials/paths redacted; no firmware execution | Private package manifest, inventory and optional extracted ARM images |
 
 `build_cfg.py`, `expand_cfg.py`, `cfg_annotate.py` and `dm_annot_all.py`
 accept `--work-root DIR`; otherwise they use
@@ -51,6 +52,13 @@ python3 research/firmware/build_cfg.py V120_DM <private>/firmware/v120005/ESHV_D
 python3 research/firmware/dm_annot_all.py V120_DM
 python3 research/firmware/cfg_annotate.py V120_DM 0x90ea9
 python3 research/firmware/taint.py <private>/disassembly/V120_DM_linear.txt 0x8e782 0x8e841
+
+# Read-only migration compatibility assessment (sanitized outputs only)
+python3 research/firmware/assess_v112351_migration.py \
+  --manifest .private-evidence/firmware-compatibility-20261219/firmware_package_manifest.json \
+  --inventory .private-evidence/firmware-compatibility-20261219/firmware_inventory.json \
+  --firmware-root .private-evidence/firmware-analysis-20261222/firmware \
+  --output-dir /tmp/research-output/firmware-migration
 ```
 
 Known DM/DS reset roots from the audited builds: V120_V120005 DM `0x90EA9`,

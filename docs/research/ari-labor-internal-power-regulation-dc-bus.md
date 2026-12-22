@@ -5644,6 +5644,16 @@ AC/DC metering.
 
 ### 9.21 Supported-command control authority to reproduce Labor's zero-PV capacitor-connected positive-charging near-zero-PCC point (2026-12-22)
 
+> **Correction (2026-12-22, §9.22):** the combined zero-PV matrix in this
+> section mixed a pre-trigger Gdes sweep with a post-trigger Blo sweep, treated
+> unmeasured post-trigger Gdes/Bup/Q cells as if they supported a rank-one
+> conclusion, and consequently over-stated result C. §9.22 separates matrices
+> by operating state, shows from verified DS equations and preserved Dec20
+> snapshots that Gdes can lift a lower-bound-limited request toward Bup, and
+> revises the classification to **B — missing measurements/experiments**.
+> The preserved measurements and Q/current findings below remain valid; the
+> unconditional rank-one/C interpretation is superseded.
+
 Dedicated report: [`ari-supported-command-control-authority-20261222.md`](ari-supported-command-control-authority-20261222.md).
 
 Read-only identification over all preserved 2026-12-18..22 ARI physical
@@ -6008,3 +6018,281 @@ Plots (deterministic SVG checked byte-for-byte by `verify_research.sh`):
   (time series absent), and causal uniqueness of Labor Phase C. No
   production software, device, firmware, electrical or configuration action
   is authorized.
+
+### 9.22 State-specific control-authority correction and V112351 migration compatibility assessment (2026-12-22)
+
+Two read-only investigations following §9.21: (A) a state-separated correction
+of the control-authority matrix, firmware-equation check for Gdes/Bup/Q, and a
+minimal experiment design; (B) a reopened comparison of all preserved
+manufacturer firmware archives against the actual ARI/Labor inventories.
+No device, gateway, service, production database, configuration, firmware,
+electrical wiring, capacitor or load was changed; no command or update was
+transmitted or installed. Reusable tools:
+`research/measurement/analyze_state_specific_authority.py`,
+`research/firmware/assess_v112351_migration.py` and their synthetic tests.
+Sanitized outputs are in
+[`assets/ari-control-authority-20261222/`](assets/ari-control-authority-20261222/)
+(including `04_state_specific_sensitivity_matrices.svg`) and
+[`assets/ari-migration-20261222/`](assets/ari-migration-20261222/) (full
+20-requirement matrix CSV and inquiry text). A formatted technical inquiry is
+[`sofar-v112351-support-inquiry-20261222.md`](sofar-v112351-support-inquiry-20261222.md).
+
+#### 9.22.1 Correction to the §9.21 mixed-state matrix and classification
+
+The §9.21 zero-PV Gdes slopes were measured at Blo=30/Bup=200 **before** the
+Dec19 high-Blo transition, while the Blo slopes came from Blo 50–330 **after**
+the transition. Those operating states have different hidden/gated DS
+behaviour; combining them as rows of one Jacobian was invalid. The corrected
+state-separated evidence gives:
+
+* Pre-trigger zero-PV state: Gdes and Blo both show weak/undetectable local
+  response; Bup and Q are unmeasured.
+* Post-trigger zero-PV state: only Blo is measured; Gdes, Bup and Q were not
+  independently varied there. They are **unknown**, never zero; the matrix rank
+  cannot be concluded to be one (measured rank lower bound is 1).
+* PV-supported Passive state: Blo tracks strongly; Gdes has a
+  direction/threshold effect (below-threshold no effect, positive Gdes above
+  threshold can lift charging to Bup), and Bup binding is a hard cap; Q is
+  unmeasured in Passive.
+* Self-use: Passive Gdes/Blo/Bup schedule is inactive (not applicable, not
+  zero); zero-PV Q/PF was not tested.
+
+Verified DS equations show why treating post-trigger Gdes as zero was wrong:
+Gdes enters Z (`Gdes + H`) upstream of the helper clamp
+`H_out = clamp(arg, B_lo, B_up)` where `B_lo/B_up` ramp toward Blo/Bup. While
+the active Blo lower bound pins the output, negative/small Gdes has zero local
+output derivative, but positive Gdes above a state-dependent threshold raises
+the request off the Blo floor toward Bup. Preserved Dec20 PV-supported
+snapshots confirm this direction: at Blo=350/Bup=400, Gdes=-300 held 312 s
+reported battery 350 W; Gdes=+300 held 111 s reported battery **400 W** (=Bup);
+Gdes=+100/0 reported 350 W. This is not a calibrated threshold or proof of
+independent real-power/grid authority, but it invalidates the unconditional
+"Gdes has no authority" and rank-one conclusions. The corrected overall result
+is **B — missing measurements/experiments**: a small matched zero-PV
+post-trigger test with independent metering is required (design in §9.22.5).
+No bounded external controller is proposed.
+
+#### 9.22.2 State-specific sensitivity matrices
+
+Outputs are reported battery P, inverter AC P and raw PCC P; inputs Gdes,
+Blo, Bup (W) and Q raw. `unknown` is explicit missing measurement; `N/A` means
+the schedule input is inactive in Self-use. Values in brackets are 95 % CIs.
+The full matrix table is also plotted in
+[`04_state_specific_sensitivity_matrices.svg`](assets/ari-control-authority-20261222/04_state_specific_sensitivity_matrices.svg).
+
+| State | Input | Battery P | Inverter AC P | Raw PCC P | Status / context |
+|---|---|---|---|---|---|
+| Self-use (mode 0) | Gdes/Blo/Bup | N/A | N/A | N/A | Passive schedule inactive; no writable Self-use battery/grid target. Zero-PV Self-use windows (4) had battery −63.7..−35.9 W, inverter +63.7..+76.5 W, raw PCC −11.3..−0.15 W, all discharging. |
+| Self-use | Q raw | **unknown** under zero PV | **unknown** | **unknown** | PV-supported Q step observed (battery +86.84/−32.61/−67.83 W at Q=0/−1000/+1000; PCC raw −11.05/−3.91/−2.61 W) but nonmonotonic/confounded and no independent meter; no zero-PV Q test. |
+| Passive pre-trigger zero-PV (Blo 15–136 W, mean battery 8.98 W) | Gdes | +0.00173 `[−0.0499,+0.0533]` | −0.00165 `[−0.0066,+0.0033]` | +0.00294 `[−0.0528,+0.0587]` | Matched Blo=30/Bup=200, Gdes −53..400 W; no detectable local response in hidden low-charge branch. |
+| Passive pre-trigger zero-PV | Blo | +0.0611 `[+0.0026,+0.1196]` | −0.0304 `[−0.0863,+0.0256]` | +0.0252 `[−0.0165,+0.0669]` | 15 schedule windows; weak low-branch slope (R² 0.28) confounded with history/Gdes, far from triggered ≈1 W/W; not a normal schedule-tracking state. |
+| Passive pre-trigger zero-PV | Bup | **unknown** | **unknown** | **unknown** | Observed charge 1.8–20 W far below tested Bup 200/400 W; no fixed-Blo/Gdes Bup sweep. |
+| Passive pre-trigger zero-PV | Q raw | **unknown** | **unknown** | **unknown** | No Q/PF command applied in Passive. |
+| Passive post-trigger zero-PV (Blo 50–330 W) | Gdes | **unknown** | **unknown** | **unknown** | No independent Gdes change occurred after the zero-PV trigger; pre-trigger and PV-supported Gdes tests are different states. |
+| Passive post-trigger zero-PV | Blo | +0.99612 `[+0.98365,+1.00859]` | −0.98645 `[−1.03527,−0.93763]` | −0.98874 `[−1.04198,−0.93550]` | 6 windows; R² 0.9985–0.9999; state/history-gated. Rank lower bound 1, full rank unknown; §9.21 cross-state rank-one claim withdrawn. |
+| Passive post-trigger zero-PV | Bup | **unknown** | **unknown** | **unknown** | All triggered windows used Bup=400 W with Blo≤330 W; never bound. |
+| Passive post-trigger zero-PV | Q raw | **unknown** | **unknown** | **unknown** | Never tested in this state. |
+| PV-supported Passive | Blo | +0.99998 `[+0.99713,+1.00284]` | −0.9552 `[−1.0673,−0.8432]` | −1.0021 `[−1.1034,−0.9008]` | 11 established-tracking windows (Dec21 n=5 + Dec19 b51 n=6; PV1 ~182–208 W). Dec21-only slopes: battery +1.0084, inverter −1.0921, PCC −1.1281 (wider CIs due n=5). |
+| PV-supported Passive | Gdes | no single linear slope | −0.00448 `[−0.0534,+0.0444]` | +0.01254 `[−0.0303,+0.0554]` | Dec19 Blo200/Bup400 Gdes −100..+100 W: battery exactly 200 W throughout (below/at threshold; lower-bound pinned); Dec20 snapshot Blo350/Bup400 Gdes +300 raised battery to 350→400 W (Bup cap), +100/0 stayed 350 W. Direction/threshold/nonlinear regime. |
+| PV-supported Passive | Bup | piecewise bound; **unknown** slope | **unknown**/static bound | **unknown**/static bound | Nonbinding when above request; binding cap observed at 400 W; Bup=Blo pins output; zero-PV post-trigger binding unmeasured. |
+| PV-supported Passive | Q raw | **unknown** | **unknown** | **unknown** | No clean Passive Q-only test; Q/PF snapshots in Dec18/20 are mode/feed-in confounded. |
+
+#### 9.22.3 Independent Gdes changes during established Blo tracking
+
+Search over all preserved command histories (19 unique independent Gdes changes
+with fixed Blo/Bup and dwell ≥8 s; full CSV in
+`gdes_independent_changes.csv` from the analyzer) finds **no zero-PV
+post-trigger Gdes change**; all established-tracking changes are PV-reported:
+
+| When / source | Fixed Blo/Bup W | Gdes step W | Hold s | Observed under first setting | Interpretation |
+|---|---|---:|---:|---|---|
+| Dec18 07:20:43,07:20:53 snapshots (`6e756953`) | 137/206 | 0→55→22 | 10/27.5 | bat ~140–160 W, inverter 50→40 W, raw PCC 0 | PV-supported snapshot; weak/ambiguous (battery slightly above Blo, short holds, no time series). |
+| Dec19 11:07:49,11:08:06,11:08:31 time series (`b51eb781`) | 200/400 | 0→−50→−100→+100 | 17/24.8/45.7 | bat exactly 200 W every step; inverter −0.7/−3.8/−1.5/−3.2 W; raw PCC −75.0/−76.3/−74.3/−72.4 W | Negative Gdes below lower bound has no battery effect; +100 W is at/below threshold for this Blo/Bup; reported PCC small changes within drift/quantization. |
+| Dec20 11:26:29–11:28:31 snapshots (`d0474baa`) | 200/400 | 0→−100→−150→−200 | 73/49/58.8 | bat 200 W all three; inverter −20/−10/−20 W; raw PCC −80/−70/−90 W | Snapshot-only; negative Gdes cannot lower battery below active Blo lower bound. |
+| Dec20 11:44:43–11:51:46 snapshots (`0b59ff35`) | 350/400 | −300→+300→+100→0 | 311.7/111.2/46.5 | under −300: bat 350 W; under +300: bat **400 W (=Bup)**; under +100: bat 350 W; under 0: bat 350 W; raw PCC −230→−290→−250→−240 W with PV 200→170→190→190 W | Snapshot-only; positive Gdes above threshold lifts charge to Bup cap; PV/load drift and no settled time series prevent exact slope/threshold calibration. Corroborates verified DS equation direction. |
+| Zero-PV pre-trigger Dec19 (`496607af`, `bc71b485`) | 15–60 / 200–400 | 0↔32, 0→10, 10→100, 100→−53, −53→400 | 30–108 | battery 1.8–10.9 W, raw PCC −50.6..−60 W | Hidden low-charge branch; no measurable response. |
+| Zero-PV post-trigger Dec19 | 50–330 / 400 | **none** | — | — | **Unmeasured**; no Gdes change after the high-Blo trigger. |
+
+#### 9.22.4 Verified firmware equations: Gdes under active lower bound, Bup binding, Q under zero PV
+
+The static equations of §9.14.7–9.14.8 were re-examined and exercised only in
+the offline synthetic model (`simulate_ds_passive.py`); synthetic feedback is
+not a physical calibration.
+
+* **Gdes while the Blo lower bound is active — YES, directionally upward.**
+  In Passive `P4=P5=0`; after the >600-pass dwell both variants use
+  `Z = Gdes + H` (V120 `3C2@14`; V112 `3C2@30`) and propagate `Z` through
+  `R24/A3C/R1e` (V120) or `R20/A24/F14` (V112) into the helper argument. The
+  helper outputs `H_out = clamp(arg, B_lo, B_up)`, with `B_lo/B_up` ramped
+  0.7/pass toward Blo/Bup. When `arg < Blo`, output is pinned at Blo:
+  changing Gdes a little changes internal integrator/slew state but not
+  `H_out` (dH_out/dGdes = 0 locally), and negative Gdes cannot lower output
+  below Blo. When positive Gdes raises `arg` above Blo, `H_out` rises with
+  Gdes until Bup caps it. Factor/helper flags (`3C5@22` bits7/9,
+  `F15E/F146` paths, `F26`, `flag38/3E9/3E8`, `3C4@20/@22`) and runtime
+  feedback/scale can shift the threshold and mask the response; those are not
+  observable in Modbus telemetry. Observed Dec20 +300/Blo350/Bup400→bat400 vs
+  +100/0→350 is consistent with this chain; Dec19 Blo200 ±100 no change is
+  consistent with the pinned/below-threshold side.
+* **Synthetic counterfactuals (zero feedback, Blo=50/Bup=400):** both variants
+  gave helper output W = 50 for Gdes ≤0, then 60 at +30, 100 at +50, 200 at
+  +100, 400 at ≥+200. With synthetic feedback `(x=−10,y=5,b=50,c=0)` the
+  pinned boundary shifted: V120 helper = 50/70/170/270/400 at
+  Gdes=−50/0/+50/+100/+200; V112 = 50/80/180/280/400. These are illustrative
+  equation checks, not fitted ARI thresholds.
+* **Bup binding — hard upper cap, changes effective sensitivity.**
+  `H_out = clamp(arg, Blo, Bup)`. With upper bound active (`arg ≥ Bup`):
+  `dH_out/dBup = +1` (while request remains above Bup), while further
+  increases in Gdes or Blo (below Bup) have zero effect on the requested
+  output. If `Blo = Bup`, both bounds pin the output (synthetic check:
+  Blo=Bup=50 gave helper 50 W for Gdes −200..+300; Blo=Bup=100 gave 100 W).
+  In synthetic Blo350/Gdes300 sweeps, helper followed Bup 350→600 W until
+  the unclamped request (~600 W in that synthetic case) was reached, then
+  capped. Zero-PV post-trigger never bound Bup (Blo≤330 < Bup400), so Bup
+  binding under zero-PV remains **unmeasured**; observed PV-supported
+  battery400 at Blo350/Bup400/Gdes+300 and Blo=Bup=400 snapshots are
+  consistent with the cap.
+* **Q under zero-PV — cannot be treated as independent active authority.**
+  No Q/PF target (`0x1108/0x1109`) enters the `B2/00` Passive frame or the
+  traced DS `87BA5`/`88507` active-power equations (§9.14/§9.16/§9.17).
+  Q/PF strongly changes reactive current and phase-current distribution in
+  PV-supported tests, but active battery changes were nonmonotonic/
+  confounded and reported PCC active stayed near zero within 10 W
+  quantization; no zero-PV Q/PF test exists and no independent calibrated
+  DC/AC meter exists. Q cannot supply sustained real energy; any active
+  change would be reactive-loss/derating or phase-angle/CT/estimator
+  coupling, not independent real-power/grid-exchange control. A zero-PV Q
+  step with independent meter can quantify that coupling but cannot create
+  an independent energy source.
+
+#### 9.22.5 Smallest informative ARI experiment (design only; not performed)
+
+The smallest experiment that resolves the remaining **zero-PV post-trigger**
+unknowns is a single authorized maintenance session with independent metering
+and no changes to capacitors/loads/config/firmware/protections:
+
+1. **Independent measurement (mandatory):** synchronized calibrated 3-phase
+   AC/PCC meter (or independent meter plus native CHINT receive-only capture)
+   and independent DC battery clamp/shunt, alongside existing single-owner
+   ARI telemetry; no competing RS485 master, preserve 20 ms gaps.
+2. **Preconditions:** zero reported PV interface; Passive mode 3; grid state
+   2; no active faults/BMS protection; stable load/SOC/temperature; explicit
+   owner authorization and independent electrical shutdown ready.
+3. **Establish triggered state:** authorized high-Blo step (e.g.
+   Blo=320/Bup=400/Gdes=0) as in Dec19, then return to Blo=100/Bup=400/Gdes=0
+   and wait until reported battery tracks 100 W (target state established).
+4. **Gdes lower-bound block:** fixed Blo=100/Bup=400; Gdes = −100, 0, +100,
+   +200, +400 W, each settled, with repeat Gdes=0 references. This maps the
+   pinned region and positive-Gdes threshold up to Bup, and tests independent
+   charging above Blo.
+5. **Bup-binding block:** fixed Blo=100; compare Bup=120 vs 400 at Gdes=+200 W
+   (and optional Blo=Bup=120 pin). Expected signature if binding: battery
+   capped at Bup, dP_bat/dBup≈+1, Gdes/Blo requests have no effect while
+   pinned.
+6. **Zero-PV Q block:** stable Blo=100/Bup=400/Gdes=0; flags=0 baseline then
+   flags=3 Q=0, −100 %, +100 %, restore. Only this zero-PV Q test is needed
+   to classify reported active coupling versus independent-meter physical
+   change; do not repeat PV-supported Q/PF sweeps.
+7. **Decision/restoration:** accept no sensitivity from any cell without
+   settled matched data and independent meters; restore flags=0/Q=0,
+   schedule=0/0/0, mode=0 and verify exact readbacks. This experiment is a
+   proposal only and requires separate authorization; none of it was run.
+
+#### 9.22.6 V112351 migration compatibility reassessment (Task B)
+
+Reopened comparison of the preserved manufacturer archives against actual ARI
+(`HYD 10KTL-3PH`, V120005/01.36, country `[3328]`, safety `[1008]`, BMS raw
+`10033`, logger reference 1.22) and Labor (`HYD 8KTL-3PH`, V112351/01.08,
+country `[3328]`, safety `[608]`, BMS raw `10012`, logger reference 1.10)
+inventories. Three current candidate archives plus the historical Labor
+V100013 archive (context only; not a migration candidate):
+
+| Archive | Date / SHA-256 | Contents and documented compatibility |
+|---|---|---|
+| V112351 Austria (`HYD 5-20KTL-3PH_Firmware_V112351-51-51 (Österreich).zip`) | 2024-04-07; `d614acb6...597f` | ESHV_ARM (450,560 B, V112351, 07 Apr 2024, hash `b35c119b...`), ESHV_DM (`4fb592ba...`), ESHV_DS (`edc9b261...`); `safety/013-000-1051.txt` (3,033 B; header `13,00,1051`, `CS:111,136`); **no ESHV_SAFETY.bin, no BDU/BMS/PCU, no release note/compatibility statement**. |
+| V120005 2025 (`...2025-04-14_V120005.zip`) | 2025-04-14 (note 2025-04-16); `0212bf7a...8927` | ESHV_ARM (`71a34724...`), DM (`0dc709d1...`), DS (`470987de...`), ESHV_SAFETY (`5769523b...`, embedded 13,00/13,01,1008) + changelog. Models HYD 5/6/8/10/15/20KTL-3PH; compatibility LSW3_15_MQTT_270A_1.10+, BTS 5K V010028, BTS 5K-BDU V010010, Chint meter only; hardware changes NA. |
+| V120005 2026 (`...2026-05-07_V120005 (BDU-V010011 BMS+PCU-V010033).zip`) | 2026-05-07 (notes 2024-11-11 / 2026-04-15); `366d65fe...bcf8` | **Identical ESHV binaries** to 2025 V120005 (SHA-256 equal) plus BTS-5K_BDU_G2 V010011 (`457f394e...`), HYD3-6K-HV_BMS V010033 (`5f2ef770...`), HYD3-6K-HV_PCU V010033 (`80082334...`) and notes. BDU note fixes EEPROM read/write; BTS 5K V010033 note lists compatibility HYD 5-20KTL-3PH **V120005** and ESI 3-6K-S1 V050023 only. |
+| Historical Labor V100013 (`...V100013-13-10.zip`, context) | 2023-06-23; `3b4c8ab9...0c9a` | ESHV_ARM V100010/V040021/V000001; DM/DS V100013; ESHV_SAFETY 801 headers; many safety/*-0801.txt binary blobs + USB instructions; loose historical side folder BMS V010012 / PCU V010014 / BDU V010009; no model/battery compatibility release note. |
+
+**Compatibility matrix (full 20 rows also in
+[`firmware_migration_compatibility_matrix.csv`](assets/ari-migration-20261222/firmware_migration_compatibility_matrix.csv); statuses distinguish confirmed compatible, confirmed incompatible and unknown requirement):**
+
+| Requirement | Classification | Key evidence / limitation |
+|---|---|---|
+| Inverter model/rated-power applicability | **UNKNOWN** | ARI 10KTL vs Labor 8KTL; V112351 filename says 5-20KTL family but archive has no model list/release note; V120005 note explicitly lists 5/6/8/10/15/20KTL. |
+| Exact hardware revision `V001` | **UNKNOWN** | Both read coarse `V001`; no board revision compatibility table; V120005 currently installed/known on ARI. |
+| 14-character serial read format | **PARTIAL** (format confirmed; generation unknown) | Both units read 14-char serials; V112351 on Labor reads a 14-char serial. No serial binding metadata. |
+| Serial generation/preservation across migration | **UNKNOWN** | V120005 ARM contains `%.14s` and `%.20s` serial format strings; V112351 lacks those strings and uses older `Product SN` labels; no manufacturer statement that migration preserves/regenerates ARI serial. |
+| ARM firmware combination | **UNKNOWN** | V112351 ARM 07 Apr 2024 hash `b35c119b...` differs from V120005 (`71a34724...`, identical between 2025/2026); exact Labor binary hash and ARI hardware approval unavailable. |
+| DM firmware combination | **UNKNOWN** | V112351 DM hash differs from V120005; target mapping inferred; no paired ARI approval. |
+| DS firmware / regulation-law identity | **UNKNOWN** | V112351 DS (hash `edc9b261...`) differs from V120005 DS (`470987de...`); §9.14 verified fixed law divergence; exact match to Labor installed DS build unproven. |
+| ARM+DM+DS+safety archive layout/flash combination | **UNKNOWN** | V112351 lacks ESHV_SAFETY.bin and uses external `safety/013-000-1051.txt`; V120005 embeds ESHV_SAFETY.bin; no approval to mix layouts or flash order. |
+| Austrian country/region identifier | **CONFIRMED COMPATIBLE** | Country raw `[3328]` (`0x0D00`, region 13/00) same on ARI/Labor; package headers 13,00 consistent; does not prove safety-version equivalence. |
+| Safety-version identity (ARI 1008 vs Labor 608 vs package 1051 vs old 801) | **CONFIRMED INCOMPATIBLE** (identity/reproduction) | Available V112351 package supplies/references **1051**, not ARI current **1008** and not Labor installed **608**; old V100013 supplies **801**. Functional approval for 1051 is a separate unknown. |
+| Austrian grid-code approval of safety 1051 on ARI | **UNKNOWN** | No standards/compatibility statement in archive; must confirm 1051 is valid for ARI Austria TOR-A cos phi/grid code and protection behavior. |
+| BDU dependency (ARI LCD V010011) | **UNKNOWN** | V112351 (2024-04) predates BDU V010011 note (2024-11-11) and contains no BDU; 2026 V120005 package contains matching V010011 + note. |
+| BMS dependency (ARI raw 10033 inferred V010033) | **CONFIRMED INCOMPATIBLE** (documented pairing) | V010033 release note explicitly pairs with HYD V120005 and ESI 3-6K-S1 V050023 only; V112351 archive predates and omits BMS-binary. |
+| PCU dependency (ARI LCD V010033) | **CONFIRMED INCOMPATIBLE** (documented pairing) | Same V010033 pairing excludes V112351; 2026 V120005 package includes PCU V010033. |
+| BDU/BMS/PCU firmware included in candidate package | **CONFIRMED INCOMPATIBLE** | V112351 contains only ARM/DM/DS + safety text; cannot provide ARI battery/BDU/PCU firmware components or full-stack recovery. |
+| Logger/meter compatibility | **UNKNOWN** | V120005 requires LSW3 ≥1.10 and Chint meter; V112351 has no logger/meter statement (Labor 1.10 operation is empirical only; ARI 1.22 unconfirmed). |
+| Manufacturer-supported downgrade from V120005 to V112351 | **UNKNOWN** | No downgrade restriction/procedure documented; V112351 predates current ARI safety/battery firmware and V120005 feature set; 2026 notes pair battery firmware with V120005. |
+| Manufacturer-supported recovery/rollback | **UNKNOWN** | No manufacturer rollback/recovery procedure or approval; local V120005 archives are preserved but not manufacturer authorization; historical USB instruction only retries update from step 5. |
+| Reproduce Labor installed DS implementation | **UNKNOWN** | Version string matches Labor V112351, but exact installed build/hash and regulated hardware/safety/battery stack differ; cannot claim identical implementation without manufacturer build/hash confirmation. |
+| Reproduce Labor full regulation configuration/electrical behavior | **CONFIRMED INCOMPATIBLE** | Migration alone cannot change 10K vs 8K model, safety1051 vs Labor608, BMS/BDU/PCU V010033/V010011 vs Labor older/V010012, battery limits 35/35 vs 14/14 A, DOD 80 vs 90 %, dynamic limits 2.66/13.33 vs 13.33/13.33 A, masks/basic 0x1012, logger 1.22 vs 1.10, `0x1060` response 1 vs unpopulated 0; firmware cannot resolve physical energy-balance/measurement-boundary issues. |
+
+**Serial-number generation finding:** ARI and Labor both report 14-character ASCII
+serials (complete values withheld), but the two V120005 archives' ARM binary
+contains explicit localized `Numero di serie:,%.20s` / `%.14s` format strings
+whereas V112351 ARM lacks those format strings and retains older `Product SN`
+labels. This establishes only format compatibility for 14-char readback; no
+manufacturer documentation confirms that V112351 preserves the ARI serial
+unchanged or supports the V120005-era 14/20-char generation/storage path.
+
+**Diffusion/configuration conclusion:** V112351 migration is **NO-GO** now.
+Even if hardware/safety approval were obtained, flashing the available
+V112351 Austria archive would install safety 1051 (not Labor 608, not current
+ARI 1008), lacks ARI's newer BDU/BMS/PCU V010011/V010033 stack (whose notes
+pair only with V120005), and leaves hardware/model, battery limits/DOD,
+masks, logger and stored configuration differences unchanged. It therefore
+cannot reproduce Labor's full regulation implementation/configuration and must
+not be assumed to resolve physical energy-balance or meter-boundary issues.
+
+#### 9.22.7 Concise SOFAR technical inquiry (draft only; not sent)
+
+Only unresolved manufacturer questions are listed in
+[`sofar-v112351-support-inquiry-20261222.md`](sofar-v112351-support-inquiry-20261222.md)
+(also plain text in
+[`assets/ari-migration-20261222/sofar_v112351_support_inquiry.txt`](assets/ari-migration-20261222/sofar_v112351_support_inquiry.txt)):
+exact HYD 10KTL-3PH V001/serial applicability and V112351 downgrade approval;
+mapping/approval of safety 1008 vs 608 vs 1051 and missing ESHV_SAFETY.bin;
+V112351 compatibility with installed BDU V010011 / BMS+PCU V010033 or required
+battery firmware; serial preservation/generation; approved flash order,
+interruption handling and V120005 rollback/recovery; logger 1.22/CHINT/01.08
+compatibility; V112351/01.08 release notes and register-semantics changes; and
+whether the archive binaries are the exact builds on the HYD 8KTL-3PH
+V112351/608 reference. No physical or manufacturer action is implied.
+
+#### 9.22.8 Evidence classification
+
+* **Verified measured arithmetic (Task A):** 4 Self-use zero-PV runs;
+  pre-trigger Gdes/Blo weak slopes/CIs; post-trigger zero-PV Blo slopes/CIs;
+  PV-supported Blo tracking slopes; 19 independent Gdes-change records and
+  Dec20 +300 W/Blo350/Bup400→battery400 W snapshot cap; Dec19 b51 Gdes
+  below-threshold battery invariance; Q PV-supported phase-current/reactive
+  mapping and zero-PV missingness.
+* **Verified static/offline (Task A):** DS `B2/00`/handler equations, Passive
+  `P4=P5=0` branches, `Z=Gdes+H`, helper clamp `B_lo/B_up`, factor/flag paths,
+  Bup/ Blo binding equations, synthetic counterfactuals, absence of traced
+  Q/PF active DS consumer and prior §9.14 Q/PF path results.
+* **Verified measured/archive facts (Task B):** inventory values/masks/BMS/
+  LCD evidence; archive hashes/contents/release notes; country/safety raw
+  identifiers and headers 1008/608/1051/801; BMS/PCU V010033 pairing note;
+  serial-format string presence/absence; absence of downgrade/recovery
+  documentation.
+* **Unproven/unavailable:** zero-PV post-trigger Gdes/Bup/Q sensitivities and
+  exact Gdes threshold/offset; Bup binding under zero-PV; independent
+  calibrated AC/DC meter for any command experiment; any Q physical-vs-meter
+  attribution under zero PV; V112351 hardware/safety/serial/battery approval
+  and exact Labor binary build identity; manufacturer downgrade/recovery
+  authorization. No production code, device, firmware, electrical or
+  configuration action is authorized.

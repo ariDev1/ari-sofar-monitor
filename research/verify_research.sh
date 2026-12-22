@@ -8,10 +8,10 @@ cd "$ROOT"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "[1/7] Python compile check"
+echo "[1/8] Python compile check"
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m compileall -q research
 
-echo "[2/7] Offline DS/Self-use model deterministic checks"
+echo "[2/8] Offline DS/Self-use model deterministic checks"
 python3 research/models/simulate_ds_passive.py --extended > "$TMP/extended.txt"
 cmp "$TMP/extended.txt" research/models/expected/simulate_ds_passive_extended_output.txt
 python3 research/models/simulate_ds_passive.py --active-feedback > "$TMP/active.txt"
@@ -21,12 +21,14 @@ cmp "$TMP/minimum.txt" research/models/expected/passive_minimum_output.txt
 python3 research/models/simulate_ds_passive.py --self-use > "$TMP/selfuse.txt"
 cmp "$TMP/selfuse.txt" research/models/expected/selfuse_output.txt
 
-echo "[3/7] Verified helper/array/allocator and Self-use invariant tests"
+echo "[3/8] Verified helper/array/allocator and Self-use invariant tests"
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_ds_passive_invariants.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_selfuse_invariants.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_authority.py
+PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_state_specific_authority.py
+PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/firmware/test_migration_assessment.py
 
-echo "[4/7] Measurement analyzers (only if preserved private evidence exists)"
+echo "[4/8] Measurement analyzers (only if preserved private evidence exists)"
 EVIDENCE_ROOT="${RESEARCH_EVIDENCE_ROOT:-$ROOT/.private-evidence}"
 if [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ] && \
    [ -d "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z" ]; then
@@ -81,7 +83,7 @@ else
 fi
 
 if [ -d "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" ]; then
-  echo "[5/7] Optional private-evidence: 2026-12-22 Labor R/C/Self-use preservation + analysis"
+  echo "[5/8] Optional private-evidence: 2026-12-22 Labor R/C/Self-use preservation + analysis"
   (cd "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" && sha256sum -c SHA256SUMS >/dev/null)
   python3 research/measurement/analyze_labor_rc_experiment.py \
     --evidence-dir "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" \
@@ -186,7 +188,7 @@ if [ -f "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive
    [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ] && \
    [ -d "$EVIDENCE_ROOT/experiment-20261219T144857Z-state-dependent-passive" ] && \
    [ -d "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z" ]; then
-  echo "[6/7] Optional private-evidence: ARI supported-command control-authority identification"
+  echo "[6/8] Optional private-evidence: ARI supported-command control-authority identification"
   python3 research/measurement/analyze_control_authority.py \
     --evidence-root "$EVIDENCE_ROOT" \
     --output-dir "$TMP/control-authority" \
@@ -265,7 +267,104 @@ else
   echo "  skipped control-authority private-evidence checks: required audit/Dec22 bundles not present"
 fi
 
-echo "[7/7] Research script path hygiene check"
+echo "[7/8] Optional private-evidence: state-specific authority correction + firmware migration reassessment"
+if [ -f "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z/control-audit-snapshot.sqlite" ] && \
+   [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ] && \
+   [ -d "$EVIDENCE_ROOT/experiment-20261219T144857Z-state-dependent-passive" ]; then
+  python3 research/measurement/analyze_state_specific_authority.py \
+    --evidence-root "$EVIDENCE_ROOT" \
+    --output-dir "$TMP/state-specific" \
+    --plots-dir "$TMP/state-specific/plots" >/dev/null
+  python3 - "$TMP/state-specific/state_specific_authority_summary.json" "$TMP/state-specific/gdes_independent_changes.csv" <<'PY5'
+import csv, json, sys
+j = json.load(open(sys.argv[1]))
+assert j['correction']['corrected_classification'] == 'B — missing measurements/experiments'
+assert set(j['state_matrices']) == {'selfuse', 'passive_pre_trigger_zero_pv',
+                                    'passive_post_trigger_zero_pv', 'passive_pv_supported'}
+post = j['state_matrices']['passive_post_trigger_zero_pv']['inputs']
+for inp in ('gdes_w', 'bup_w', 'q_raw'):
+    for out in ('battery_power_w', 'inverter_active_power_total_w', 'pcc_active_power_total_raw_w'):
+        assert post[inp][out]['value'] is None
+        assert 'unknown' in post[inp][out]['status']
+post_blo = post['blo_w']['battery_power_w']['value']
+assert abs(post_blo - 0.9961199294532629) < 1e-6
+pre = j['state_matrices']['passive_pre_trigger_zero_pv']['inputs']
+assert abs(pre['gdes_w']['battery_power_w']['value'] - 0.0017341753716956444) < 1e-6
+assert pre['gdes_w']['battery_power_w']['slope_ci95'][0] < 0 < pre['gdes_w']['battery_power_w']['slope_ci95'][1]
+assert pre['bup_w']['battery_power_w']['value'] is None
+pv = j['state_matrices']['passive_pv_supported']['inputs']
+assert abs(pv['blo_w']['battery_power_w']['value'] - 0.9999842554397455) < 1e-6
+assert pv['gdes_w']['battery_power_w']['value'] is None
+assert pv['bup_w']['battery_power_w']['value'] is None
+assert pv['q_raw']['battery_power_w']['value'] is None
+fw = j['firmware_counterfactuals']['gdes_with_blo_lower_bound_50_bup_400']
+for var in ('v120', 'v112'):
+    rows = {r['gdes_w']: r for r in fw[var]}
+    assert rows[-100]['zero_feedback_helper_w'] == 50.0 and rows[-100]['zero_feedback_lower_bound_pinned'] is True
+    assert rows[100]['zero_feedback_helper_w'] > 50.0
+    assert rows[200]['zero_feedback_upper_bound_pinned'] is True
+    assert rows[0]['synthetic_feedback_helper_w'] > 50.0
+    pin = j['firmware_counterfactuals']['blo_equals_bup_pin'][var]
+    assert {r['helper_w'] for r in pin if r['blo_w'] == 100} == {100.0}
+sym = j['symbolic_firmware_assessment']
+assert sym['gdes_under_active_battery_lower_bound']['answer'].startswith('YES')
+assert 'not established' in sym['q_under_zero_pv']['could_provide_independent_control_authority'].lower()
+assert 'not authorized/performed' in j['smallest_informative_experiment']['status']
+assert len(j['independent_gdes_changes_during_established_blo_tracking']) == 19
+assert any(c.get('bup_binding_observed') and c['observed_under_first_setting'].get('battery_power_w') == 400.0
+           for c in j['independent_gdes_changes_during_established_blo_tracking'])
+rows = list(csv.DictReader(open(sys.argv[2])))
+assert len(rows) == 19
+assert any(r['gdes_from_w'] == '300.0' and r['blo_w'] == '350.0' and r['bup_w'] == '400.0'
+           and r['battery_power_w'] == '400.0' and r['bup_binding_observed'] == 'True' for r in rows)
+assert not any(r['state_class'] == 'zero_pv_post_trigger' for r in rows)
+print('  state-specific authority correction checks passed')
+PY5
+  test -s "$TMP/state-specific/plots/04_state_specific_sensitivity_matrices.svg"
+  cmp "$TMP/state-specific/plots/04_state_specific_sensitivity_matrices.svg" docs/research/assets/ari-control-authority-20261222/04_state_specific_sensitivity_matrices.svg
+else
+  echo "  skipped state-specific authority evidence checks: required bundles not present"
+fi
+
+if [ -f "$EVIDENCE_ROOT/firmware-compatibility-20261219/firmware_package_manifest.json" ] && \
+   [ -f "$EVIDENCE_ROOT/firmware-compatibility-20261219/firmware_inventory.json" ] && \
+   [ -d "$EVIDENCE_ROOT/firmware-analysis-20261222/firmware" ]; then
+  python3 research/firmware/assess_v112351_migration.py \
+    --manifest "$EVIDENCE_ROOT/firmware-compatibility-20261219/firmware_package_manifest.json" \
+    --inventory "$EVIDENCE_ROOT/firmware-compatibility-20261219/firmware_inventory.json" \
+    --firmware-root "$EVIDENCE_ROOT/firmware-analysis-20261222/firmware" \
+    --output-dir "$TMP/firmware-migration" >/dev/null
+  python3 - "$TMP/firmware-migration/firmware_migration_compatibility_summary.json" <<'PY6'
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert len(j['compatibility_matrix']['rows']) == 20
+counts = {}
+for r in j['compatibility_matrix']['rows']:
+    counts[r['classification']] = counts.get(r['classification'], 0) + 1
+assert counts['CONFIRMED_COMPATIBLE'] == 1
+assert counts['CONFIRMED_INCOMPATIBLE'] == 5
+assert counts['UNKNOWN_REQUIREMENT'] == 13
+assert counts['PARTIAL_CONFIRMED_FORMAT_UNKNOWN_GENERATION'] == 1
+assert j['devices']['inverter_home']['serial_length_chars'] == 14
+assert j['devices']['inverter_lab']['serial_length_chars'] == 14
+assert j['devices']['inverter_home']['safety_raw_words'] == [1008]
+assert j['devices']['inverter_lab']['safety_raw_words'] == [608]
+se = j['compatibility_matrix']['serial_format_evidence']
+assert se['files']['V112351_ARM']['has_14char_format_string'] is False
+assert se['files']['V120005_ARM']['has_14char_format_string'] is True
+assert se['files']['V120005_ARM']['has_20char_format_string'] is True
+assert j['overall_recommendation'].startswith('NO-GO')
+blob = json.dumps(j)
+assert 'SP2ES' not in blob and '/home/' not in blob and 'Downloads' not in blob
+print('  firmware migration compatibility checks passed')
+PY6
+  cmp "$TMP/firmware-migration/firmware_migration_compatibility_matrix.csv" docs/research/assets/ari-migration-20261222/firmware_migration_compatibility_matrix.csv
+  cmp "$TMP/firmware-migration/sofar_v112351_support_inquiry.txt" docs/research/assets/ari-migration-20261222/sofar_v112351_support_inquiry.txt
+else
+  echo "  skipped firmware migration evidence checks: required manifest/inventory/firmware root not present"
+fi
+
+echo "[8/8] Research script path hygiene check"
 if grep -RInE '/home/|/Users/|192\.168\.|Downloads' research --exclude='verify_research.sh'; then
   echo "ERROR: workstation-specific path detected in research/" >&2
   exit 1
