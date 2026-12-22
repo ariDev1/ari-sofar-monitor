@@ -791,6 +791,9 @@ def _control_event(event: Mapping[str, Any], session: Mapping[str, Any] | None,
     result = _control_result(event_type, payload)
     label = payload.get("display_label") or payload.get("summary") or _labelize(event_type)
     summary = payload.get("summary") or label
+    if event_type == "interactive_control_session_ended" and \
+            "no physical command transmitted" in str(summary).lower():
+        summary = "Interactive control session ended; this event transmitted no command"
     changes = _normalize_changes(payload.get("changes"))
     if not changes and isinstance(payload.get("changed_values"), Mapping):
         changes = [{"field": key, "old": None, "new": value}

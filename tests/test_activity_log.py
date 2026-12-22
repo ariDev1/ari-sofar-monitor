@@ -720,6 +720,25 @@ def test_activity_log_csv_jsonl_export_contract(tmp_path):
     asyncio.run(run())
 
 
+def test_activity_log_normalizes_legacy_session_end_wording():
+    from ari_sofar.control.activity import _control_event
+    event = _control_event({
+        "event_id": 1,
+        "created_at": "2026-12-21T20:45:00+00:00",
+        "event_type": "interactive_control_session_ended",
+        "payload": {
+            "display_label": "Session ended",
+            "summary": ("Interactive control session ended; "
+                        "no physical command transmitted"),
+            "status": "ended",
+        },
+    }, {"session_id": "session-1", "device_id": "inverter_home"}, "ARI")
+    assert event["summary"] == (
+        "Interactive control session ended; this event transmitted no command")
+    assert event["details"]["payload"]["summary"].endswith(
+        "no physical command transmitted")
+
+
 def test_activity_log_observed_states_without_audit_database(tmp_path):
     app, home, lab, production = _service(tmp_path)
     audit_path = tmp_path / "ari-sofar-control-audit.sqlite"

@@ -378,6 +378,15 @@ def _scenario(tmp_path):
             assert ended["request_status"] == "success"
             assert ended["state"]["session_active"] is False
             assert ended["session"]["status"] == "ended"
+            ended_events = await (await client.get(
+                f"/api/v1/devices/{home.id}/control-events",
+                params={"start": start, "end": end})).json()
+            session_ended = next(item for item in ended_events["events"]
+                                 if item["event_type"] ==
+                                 "interactive_control_session_ended")
+            assert session_ended["summary"].endswith(
+                "this event transmitted no command")
+            assert "no physical command transmitted" not in session_ended["summary"]
 
             # Read-only readiness route keeps GET-only semantics and no generic write route.
             assert (await client.post(

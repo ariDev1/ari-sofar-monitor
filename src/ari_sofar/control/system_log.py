@@ -1239,6 +1239,11 @@ def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
     device_id = event.get("device_id")
     device_name = event.get("device_name")
     details = event.get("details") if isinstance(event.get("details"), Mapping) else {}
+    details_payload = (details.get("payload")
+                       if isinstance(details.get("payload"), Mapping) else {})
+    result_classification = details.get("result_classification")
+    if result_classification is None:
+        result_classification = details_payload.get("result_classification")
     category = "control"
     source = "Control"
     provenance = "existing_audit_record"
@@ -1286,17 +1291,38 @@ def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
             event_type = ("acquisition_hold_started" if "started" in original_event_type
                           else "acquisition_hold_stopped")
         elif result == "verified":
-            verified_readback = (
-                (details.get("verification_record") or {}).get("readback_match")
-                if isinstance(details.get("verification_record"), Mapping) else None)
-            if verified_readback is True or event.get("readback_match") is True:
-                verification = "verified_readback"
-                event_type = ("restoration_verified" if "restore" in original_event_type
-                              else "command_verified")
-            else:
+            verification_record = details.get("verification_record")
+            record_match = (verification_record.get("readback_match")
+                            if isinstance(verification_record, Mapping) else None)
+            readback = details.get("readback")
+            readback_match = (readback.get("match")
+                              if isinstance(readback, Mapping) else None)
+            explicit_matches = [value for value in (
+                event.get("readback_match"), record_match, readback_match)
+                if isinstance(value, bool)]
+            if explicit_matches and any(value is False for value in explicit_matches):
                 verification = "verified_without_readback_match"
                 severity = "WARNING"
                 event_type = "command_readback_unverified"
+            else:
+                status_value = str(
+                    details.get("status") or details_payload.get("status") or "").upper()
+                zero_write = (
+                    status_value == "ALREADY_ORIGINAL_NO_WRITE" or
+                    str(result_classification or "") == "already_original_no_write")
+                verified_readback = (
+                    any(value is True for value in explicit_matches) or
+                    str(result_classification or "") == "verified_readback" or
+                    zero_write)
+                if verified_readback:
+                    verification = ("verified_no_write" if zero_write
+                                    else "verified_readback")
+                    event_type = ("restoration_verified" if "restore" in original_event_type
+                                  else "command_verified")
+                else:
+                    verification = "verified_without_readback_match"
+                    severity = "WARNING"
+                    event_type = "command_readback_unverified"
         elif result == "rejected":
             verification = "rejected"
             event_type = ("restoration_failed" if "restore" in original_event_type
@@ -1362,6 +1388,9 @@ def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
         elif field.endswith("_v"):
             unit = "V"
     message = event.get("summary") or event.get("label") or event_type
+    if original_event_type == "interactive_control_session_ended" and \
+            "no physical command transmitted" in str(message).lower():
+        message = "Interactive control session ended; this event transmitted no command"
     if old_values is not None or new_values is not None:
         parts = []
         if changes:

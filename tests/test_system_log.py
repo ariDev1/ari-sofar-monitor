@@ -320,6 +320,94 @@ def test_system_log_control_mapping_and_verification_distinction():
     assert rejected["verification_status"] == "rejected"
     assert rejected["severity"] == "ERROR"
 
+    # Software apply/restore events verified through physical command readback
+    # carry result_classification rather than a top-level readback_match.
+    for original_type, expected_event_type in (
+            ("interactive_control_apply_requested", "command_verified"),
+            ("interactive_control_restore_requested", "restoration_verified")):
+        verified_software = _map_activity_event({
+            "activity_id": f"control_event:{original_type}",
+            "created_at": "2026-12-21T20:44:59+00:00",
+            "device_id": "inverter_home", "device_name": "ARI",
+            "event_class": "software_event", "layer": "software",
+            "category": "apply", "event_type": original_type,
+            "result": "verified", "physical_transmission": False,
+            "summary": ("Physical restore "
+                        "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED; "
+                        "physical_transmission=True"),
+            "details": {
+                "status": ("PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED"
+                           if "restore" in original_type
+                           else "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED"),
+                "result_classification": "verified_readback",
+                "readback": None,
+                "payload": {"result_classification": "verified_readback"},
+            },
+        })
+        assert verified_software["event_type"] == expected_event_type
+        assert verified_software["verification_status"] == "verified_readback"
+        assert verified_software["severity"] == "SUCCESS"
+
+    zero_write = _map_activity_event({
+        "activity_id": "control_event:zero-write-restore",
+        "created_at": "2026-12-21T20:45:00+00:00",
+        "device_id": "inverter_lab", "device_name": "Labor",
+        "event_class": "software_event", "layer": "software",
+        "category": "restore", "event_type": "interactive_control_restore_requested",
+        "result": "verified", "physical_transmission": False,
+        "summary": "Restore: already original; no write transmitted",
+        "details": {"status": "ALREADY_ORIGINAL_NO_WRITE",
+                    "result_classification": "already_original_no_write"},
+    })
+    assert zero_write["event_type"] == "restoration_verified"
+    assert zero_write["verification_status"] == "verified_no_write"
+    assert zero_write["severity"] == "SUCCESS"
+
+    # Genuine missing or explicit mismatched readback still warns.
+    missing = _map_activity_event({
+        "activity_id": "control_event:missing-readback",
+        "created_at": "2026-12-21T20:45:01+00:00",
+        "device_id": "inverter_lab", "device_name": "Labor",
+        "event_class": "software_event", "layer": "software",
+        "category": "apply", "event_type": "interactive_control_apply_requested",
+        "result": "verified", "physical_transmission": False,
+        "summary": "Physical apply verified without classification",
+        "details": {"status": "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED"},
+    })
+    assert missing["event_type"] == "command_readback_unverified"
+    assert missing["severity"] == "WARNING"
+    mismatch = _map_activity_event({
+        "activity_id": "control_event:mismatch",
+        "created_at": "2026-12-21T20:45:02+00:00",
+        "device_id": "inverter_lab", "device_name": "Labor",
+        "event_class": "software_event", "layer": "software",
+        "category": "apply", "event_type": "interactive_control_apply_requested",
+        "result": "verified", "physical_transmission": False,
+        "readback_match": False,
+        "summary": "Physical apply readback mismatch",
+        "details": {"result_classification": "verified_readback",
+                    "readback": {"match": False}},
+    })
+    assert mismatch["event_type"] == "command_readback_unverified"
+    assert mismatch["severity"] == "WARNING"
+
+    # Historical session-ended wording must not imply the session had no
+    # physical commands; the event itself never transmits.
+    session_end = _map_activity_event({
+        "activity_id": "control_event:session-end",
+        "created_at": "2026-12-21T20:45:03+00:00",
+        "device_id": "inverter_home", "device_name": "ARI",
+        "event_class": "software_event", "layer": "software",
+        "category": "session",
+        "event_type": "interactive_control_session_ended",
+        "result": "info", "physical_transmission": False,
+        "summary": "Interactive control session ended; no physical command transmitted",
+        "details": {"status": "ended"},
+    })
+    assert session_end["event_type"] == "control_session_completed"
+    assert session_end["message"] == (
+        "Interactive control session ended; this event transmitted no command")
+
     # A refused command exposes the concrete blocker reason rather than only
     # the generic REFUSED_PRECONDITIONS_NOT_SATISFIED label.
     refusal = _map_activity_event({

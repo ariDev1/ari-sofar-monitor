@@ -10915,10 +10915,11 @@ class InteractiveControlManager:
                     self._record_event(session, "interactive_control_restore_requested", {
                         "status": outcome["status"],
                         "executed": False,
+                        "result_classification": outcome.get(
+                            "result_classification"),
                         "physical_transmission": False,
                         "summary": "Restore: already original; no write transmitted",
                         "display_label": "Already original",
-                        "physical_transmission": False,
                     })
                     return {**outcome, "state": self.state(device_id)}
 
@@ -11817,9 +11818,21 @@ class InteractiveControlManager:
                     with self._lock:
                         session["continuous_hold_stop_error"] = (
                             f"{type(exc).__name__}: {exc}")
+            physical_command_count = 0
+            for execution_key in ("physical_execution", "restoration_execution"):
+                execution = session.get(execution_key)
+                if isinstance(execution, Mapping):
+                    count = execution.get("command_count", 0)
+                    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                        physical_command_count += count
+            session_summary = (
+                "Interactive control session ended after completed restoration "
+                "verification; this event transmitted no command"
+                if physical_command_count > 0 else
+                "Interactive control session ended; this event transmitted no command")
             self._record_event(session, "interactive_control_session_ended", {
                 "status": "ended",
-                "summary": "Interactive control session ended; no physical command transmitted",
+                "summary": session_summary,
                 "display_label": "Session ended",
                 "physical_transmission": False,
             })
