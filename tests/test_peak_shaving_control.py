@@ -18,7 +18,10 @@ from aiohttp.test_utils import TestClient, TestServer
 from ari_sofar.command.unbalanced_support import (
     PEAK_SHAVING_ADDRESS, PEAK_SHAVING_COMMAND_TYPE, PEAK_SHAVING_FIELDS,
     PhysicalCommandError, build_peak_shaving_thresholds_plan,
+    build_physical_operating_mode_plan,
     decode_peak_shaving_block, encode_peak_shaving_block,
+    evaluate_operating_mode_preflight,
+    load_physical_command_authorization,
     parse_physical_command_scope, validate_peak_shaving_values,
 )
 from ari_sofar.control.audit import ControlAuditStore
@@ -137,10 +140,15 @@ class FakePeakClient:
         }
 
 
-def _gateway_probe_with_peak(bounds=((100, 1000), (100, 1000))):
+def _gateway_probe_with_peak(bounds=((100, 1000), (100, 1000)), *,
+                             mode4=True):
     def probe(device):
         base = _gateway_status_rules(device, feed_in=False,
                                      remote_on_off=False)
+        if mode4:
+            for rule in base["status"]["command"]["rules"]:
+                if rule.get("register_address") == 0x1110:
+                    rule["allowed_values"] = [0, 3, 4]
         base["status"]["command"]["rules"].append({
             "register_address": 0x1130, "width": 4, "function_code": 16,
             "kind": "peak_shaving_thresholds", "allowed_values": [],
@@ -205,7 +213,7 @@ def _peak_b_authorization(tmp_path, *, auth_id="peak-b-auth"):
                  "peak_shaving_threshold_2_w": [100, 1000]}},
             {"kind": "operating_mode",
              "register_address": 0x1110, "width": 1, "function_code": 16,
-             "allowed_values": [0, 3]},
+             "allowed_values": [0, 3, 4]},
         ])
     data = json.loads(path.read_text())
     data["max_commands"] = 6
@@ -230,9 +238,10 @@ def _enable_peak_class_b(manager, reference="ARI-DEC-PEAK-20261222"):
 
 
 class FakePeakModeClient(FakePeakClient):
-    def __init__(self, first=0, second=0):
+    def __init__(self, first=0, second=0, *, mode_fault=None):
         super().__init__(first=first, second=second)
         self.registers[0x1110] = [0]
+        self.mode_fault = mode_fault
 
     def readback(self, *, register_address=None, register_width=None,
                  request_id=None, **kwargs):
@@ -254,6 +263,19 @@ class FakePeakModeClient(FakePeakClient):
             words = list(words)
             self.writes.append((0x1110, words))
             self.registers[0x1110] = list(words)
+            if self.mode_fault == "timeout_after_send":
+                from ari_sofar.command.unbalanced_support import (
+                    PhysicalCommandTransportError,
+                )
+                raise PhysicalCommandTransportError(
+                    "simulated mode write timeout", category="network_timeout",
+                    physical_transmission=True, outcome_unknown=True,
+                    write_acknowledged=False)
+            readback_words = list(words)
+            readback_match = True
+            if self.mode_fault == "readback_mismatch":
+                readback_words = [0]
+                readback_match = False
             return {
                 "request_status": "success", "operation": "write",
                 "request_id": request_id, "gateway_session_id": "fake",
@@ -264,8 +286,11 @@ class FakePeakModeClient(FakePeakClient):
                 "write_acknowledged": True, "applied": True,
                 "physical_transmission": True, "serial_transmission": True,
                 "readback_address": 0x1110, "readback_quantity": 1,
-                "readback_raw_words": list(words), "readback_match": True,
-                "outcome": "write_acknowledged_readback_verified",
+                "readback_raw_words": readback_words,
+                "readback_match": readback_match,
+                "outcome": ("write_acknowledged_readback_verified"
+                            if readback_match else
+                            "write_acknowledged_readback_mismatch"),
                 "outcome_unknown": False,
             }
         return super().write_words(
@@ -750,21 +775,30 @@ def test_peak_shaving_class_b_accepted_device_persistent_apply_mode_restore_audi
             assert applied["readback"]["raw_words"] == [0, 300, 0, 400]
             assert fake.writes == [(0x1130, [0, 300, 0, 400])]
 
-            # Enter allowed Passive mode 3 after thresholds are configured.
+            # Enter Peak Shaving mode 4 after thresholds are configured.
             mode = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
-                json={"values": {"energy_storage_mode": 3}})).json()
+                json={"values": {"energy_storage_mode": 4}})).json()
             assert mode["request_status"] == "success", mode
             mode_review = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review",
                 json={})).json()
             assert mode_review["review"]["executable"] is True, mode_review
+            mode_command = mode_review["review"]["commands"][0]
+            assert mode_command["command_type"] == "prepare_operating_mode_transition"
+            assert mode_command["raw_encoded_words"] == [4]
             mode_applied = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/apply",
                 json={"recovery_wait_s": 0})).json()
             assert mode_applied["request_status"] == "success", mode_applied
-            assert mode_applied["readback"]["raw_words"] == [3]
-            assert fake.writes[-1] == (0x1110, [3])
+            assert mode_applied["readback"]["raw_words"] == [4]
+            assert mode_applied["readback"]["value"] == 4
+            assert mode_applied["readback"]["match"] is True
+            assert mode_applied["preflight"]["command_scope"] == (
+                "0x1110/1 FC16 values {0,3,4}")
+            assert mode_applied["verified_operating_mode_before"] == 0
+            assert mode_applied["verified_operating_mode_after"] == 4
+            assert fake.writes[-1] == (0x1110, [4])
 
             # Classification B restore: original mode 0 only, no threshold write.
             restored = await (await client.post(
@@ -809,6 +843,452 @@ def test_peak_shaving_class_b_accepted_device_persistent_apply_mode_restore_audi
                     "peak_shaving_threshold_2_w": 400}
             finally:
                 audit.close()
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_peak_shaving_mode4_device_specific_preflight_plan_and_scope_restrictions(
+        tmp_path):
+    auth_path = _peak_b_authorization(tmp_path)
+    app, home, production, manager, _, _ = _service(
+        tmp_path, first=300, second=400, gate=False, auth=auth_path,
+        fake=FakePeakModeClient(300, 400))
+    _enable_peak_class_b(manager, "ARI-DEC-PEAK-20261222")
+    frame = manager._fresh_frame_for_physical(home)
+    evidence = read_persisted_control_evidence(production, home.id)
+    authorization = load_physical_command_authorization(auth_path)
+    base = dict(
+        frame=frame, evidence=evidence, device_id=home.id,
+        firmware="V120005", protocol_version="01.36",
+        gateway_channel="inverter_1", authorization=authorization,
+        original_value=0, proposed_value=4, current_value=0,
+        changes={"energy_storage_mode": {"original": 0, "proposed": 4}},
+        action="apply", allowed_mode_values=(0, 3, 4))
+    ready = evaluate_operating_mode_preflight(**base)
+    assert ready["ready"] is True, ready
+    assert ready["command_scope"] == "0x1110/1 FC16 values {0,3,4}"
+    assert ready["state_tracking"]["peak_shaving_mode_4_enabled"] is True
+    assert any(item["code"] == "peak_shaving_mode_4_runtime_and_ordering_note"
+               for item in ready["warnings"])
+
+    # Default/uncommissioned preflight remains restricted to {0,3}.
+    uncommissioned = evaluate_operating_mode_preflight(**{
+        **base, "allowed_mode_values": None})
+    assert uncommissioned["ready"] is False
+    codes = set(uncommissioned["blocker_codes"])
+    assert "operating_mode_value_not_allowed" in codes
+    assert "operating_mode_peak_shaving_4_not_supported_for_device" in codes
+    assert uncommissioned["command_scope"] == "0x1110/1 FC16 values {0,3}"
+
+    # Non-ARI/Labor identity is refused even if a caller passes {0,3,4}.
+    lab_scope_block = evaluate_operating_mode_preflight(**{
+        **base, "device_id": "inverter_lab", "firmware": "V112351",
+        "protocol_version": "01.08"})
+    assert "operating_mode_peak_shaving_4_not_supported_for_device" in         lab_scope_block["blocker_codes"]
+
+    # Legacy auth [0,3] cannot authorize mode 4.
+    legacy_auth_path = tmp_path / "legacy-mode-auth.json"
+    auth_data = json.loads(auth_path.read_text())
+    for item in auth_data["allowed_commands"]:
+        if item["kind"] == "operating_mode":
+            item["allowed_values"] = [0, 3]
+    legacy_auth_path.write_text(json.dumps(auth_data))
+    legacy_auth_path.chmod(0o600)
+    legacy_auth = load_physical_command_authorization(legacy_auth_path)
+    legacy_result = evaluate_operating_mode_preflight(**{
+        **base, "authorization": legacy_auth})
+    assert legacy_result["ready"] is False
+    assert "physical_authorization_scope_mismatch" in legacy_result[
+        "blocker_codes"]
+
+    # Mode 4 before thresholds are configured is refused.
+    (tmp_path / "zero-threshold-mode4").mkdir()
+    app0, home0, production0, manager0, _, auth0 = _service(
+        tmp_path / "zero-threshold-mode4", first=0, second=0, gate=False,
+        auth=_peak_b_authorization(tmp_path, auth_id="peak-b-zero"),
+        fake=FakePeakModeClient(0, 0))
+    # _service writes auth into the shared tmp root; use its actual path.
+    _enable_peak_class_b(manager0, "ARI-DEC-PEAK-20261222")
+    frame0 = manager0._fresh_frame_for_physical(home0)
+    evidence0 = read_persisted_control_evidence(production0, home0.id)
+    zero_result = evaluate_operating_mode_preflight(**{
+        **base,
+        "frame": frame0, "evidence": evidence0, "device_id": home0.id,
+        "authorization": load_physical_command_authorization(auth0)})
+    assert zero_result["ready"] is False
+    assert "peak_shaving_mode_4_requires_configured_thresholds" in         zero_result["blocker_codes"]
+
+    # Plan builder is device-specific as well.
+    plan = build_physical_operating_mode_plan(
+        "inverter_home", "V120005", value=4, original_value=0,
+        protocol_version="01.36", allowed_mode_values=(0, 3, 4))
+    assert plan["raw_encoded_words"] == [4]
+    assert "{0,3,4}" in plan["encoding"]
+    with pytest.raises(PhysicalCommandError):
+        build_physical_operating_mode_plan(
+            "inverter_home", "V120005", value=4, original_value=0,
+            protocol_version="01.36")
+    with pytest.raises(PhysicalCommandError):
+        build_physical_operating_mode_plan(
+            "inverter_lab", "V112351", value=4, original_value=0,
+            protocol_version="01.08", allowed_mode_values=(0, 3, 4))
+
+
+def test_peak_shaving_mode4_failure_readback_mismatch_restore_retains_thresholds(
+        tmp_path):
+    auth_path = _peak_b_authorization(tmp_path)
+    fake = FakePeakModeClient(first=0, second=0, mode_fault="readback_mismatch")
+    app, home, production, manager, _, _ = _service(
+        tmp_path, first=0, second=0, gate=False, auth=auth_path, fake=fake)
+    _enable_peak_class_b(manager, "ARI-DEC-PEAK-20261222")
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "peak-mode4-fail"})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"peak_shaving_threshold_1_w": 300,
+                                 "peak_shaving_threshold_2_w": 400}})
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert applied["request_status"] == "success", applied
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 4}})
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert reviewed["review"]["executable"] is True, reviewed
+            failed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert failed["request_status"] == "failure", failed
+            assert failed["status"] == "PHYSICAL_READBACK_MISMATCH"
+            assert failed["error_category"] == "readback_mismatch"
+            assert failed["no_automatic_retry"] is True
+            assert failed["readback"]["raw_words"] == [0]
+            assert [item for item in fake.writes if item[0] == 0x1110] == [
+                (0x1110, [4])]
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["session"]["uncertain_physical_writes"]
+            assert state["session"]["current_verified_values"][
+                "energy_storage_mode"] == 0
+
+            # Restore reconciles the uncertain 0x1110 readback (actual 4) and
+            # restores the captured original mode 0 only; thresholds persist.
+            fake.mode_fault = None
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert restored["uncertain_write_reconciliation"][
+                "entries"][0]["decoded"] == 4
+            assert [step["kind"] for step in restored["restoration_steps"]] == [
+                "operating_mode"]
+            assert restored["persistent_thresholds_retained"] is True
+            assert restored["current_verified_values"]["energy_storage_mode"] == 0
+            assert restored["current_verified_values"][
+                "peak_shaving_threshold_1_w"] == 300
+            assert [item for item in fake.writes if item[0] == 0x1110] == [
+                (0x1110, [4]), (0x1110, [0])]
+            assert len([item for item in fake.writes
+                        if item[0] == 0x1130]) == 1
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_peak_shaving_mode4_authorization_opt_in_and_uncommissioned_restrictions(
+        tmp_path):
+    def _template(path):
+        path.write_text(json.dumps({
+            "gateway_channel": "inverter_1",
+            "gateway_address": "127.0.0.1",
+            "gateway_port": 18080,
+            "expected_serial_path": (
+                "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0"),
+            "command_token_file": str(tmp_path / "command.token"),
+        }))
+        path.chmod(0o600)
+        return path
+
+    auth_path = _peak_b_authorization(tmp_path)
+    app, home, production, manager, _, _ = _service(
+        tmp_path, first=0, second=0, gate=False, auth=auth_path,
+        fake=FakePeakModeClient(0, 0))
+    _enable_peak_class_b(manager, "ARI-DEC-PEAK-20261222")
+    template_path = _template(tmp_path / "auth-template.json")
+    manager.physical_authorization_template_path = template_path
+    base_body = {
+        "operator": "owner-on-site", "experiment_id": "auth-mode4",
+        "max_commands": 6, "max_session_duration_s": 300,
+        "operator_on_site": True, "independent_shutdown_ready": True,
+        "explicit_write_authorization": True,
+    }
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            setup = state["manual_research"]["authorization_setup"]
+            assert setup["peak_shaving_mode"]["available"] is True
+            assert setup["peak_shaving_mode"]["gateway_rule_verified"] is True
+            mode_scope = next(scope for scope in setup["scopes"]
+                              if scope["kind"] == "operating_mode")
+            assert mode_scope["allowed_values"] == [0, 3, 4]
+
+            created = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_body, "peak_shaving_thresholds": True,
+                      "peak_shaving_mode": True})).json()
+            assert created["request_status"] == "success", created
+            raw = json.loads(auth_path.read_text())
+            scopes = {item["kind"]: item for item in raw["allowed_commands"]}
+            assert scopes["operating_mode"]["allowed_values"] == [0, 3, 4]
+            assert "peak_shaving_thresholds" in scopes
+            # A prepared authorization can be cancelled before any session.
+            revoked = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
+                json={})).json()
+            assert revoked["request_status"] == "success"
+            assert revoked["removed"] is True
+            assert not auth_path.exists()
+
+            # Legacy combined opt-in defaults to explicit mode 4 only when the
+            # device+gateway capability is available.
+            created_default = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_body, "peak_shaving_thresholds": True})).json()
+            assert created_default["request_status"] == "success", created_default
+            raw_default = json.loads(auth_path.read_text())
+            scopes_default = {item["kind"]: item
+                              for item in raw_default["allowed_commands"]}
+            assert scopes_default["operating_mode"]["allowed_values"] == [
+                0, 3, 4]
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
+                json={})
+
+            # Explicit peak_shaving_mode=false preserves the legacy [0,3] scope.
+            created_off = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_body, "peak_shaving_thresholds": True,
+                      "peak_shaving_mode": False})).json()
+            assert created_off["request_status"] == "success", created_off
+            raw_off = json.loads(auth_path.read_text())
+            scopes_off = {item["kind"]: item
+                          for item in raw_off["allowed_commands"]}
+            assert scopes_off["operating_mode"]["allowed_values"] == [0, 3]
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
+                json={})
+
+            # Explicit mode-4-only opt-in authorizes Mode 4 without threshold scope.
+            created_mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_body, "peak_shaving_mode": True})).json()
+            assert created_mode["request_status"] == "success", created_mode
+            raw_mode = json.loads(auth_path.read_text())
+            scopes_mode = {item["kind"]: item
+                           for item in raw_mode["allowed_commands"]}
+            assert scopes_mode["operating_mode"]["allowed_values"] == [
+                0, 3, 4]
+            assert "peak_shaving_thresholds" not in scopes_mode
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
+                json={})
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "mode4-auth-deny"})).json()
+            assert session["request_status"] == "success", session
+            # With only legacy [0,3] authorization mode 4 is refused.
+            created_legacy = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization",
+                json={**base_body, "peak_shaving_thresholds": False})).json()
+            assert created_legacy["request_status"] == "failure"
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+    # Uncommissioned device: explicit mode 4 authorization refused.
+    (tmp_path / "uncomm").mkdir()
+    app2, home2, _, manager2, _, _ = _service(
+        tmp_path / "uncomm", first=0, second=0, gate=False,
+        fake=FakePeakModeClient(0, 0))
+    template2 = _template(tmp_path / "auth-template-uncomm.json")
+    manager2.physical_authorization_template_path = template2
+    async def run_uncommissioned():
+        client = TestClient(TestServer(app2))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home2.id}/control")).json()
+            setup = state["manual_research"]["authorization_setup"]
+            assert setup["peak_shaving_mode"]["available"] is False
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home2.id}/control/authorization",
+                json={**base_body, "peak_shaving_mode": True})).json()
+            assert refused["request_status"] == "failure"
+            assert refused["error_category"] == "peak_shaving_mode_unavailable"
+        finally:
+            await client.close()
+    asyncio.run(run_uncommissioned())
+
+    # ARI acceptance configured but gateway 0x1110 rule still [0,3]: explicit
+    # mode 4 authorization refused; threshold-only compatibility still [0,3].
+    (tmp_path / "nomode4rule").mkdir()
+    app3, home3, _, manager3, _, auth_path3 = _service(
+        tmp_path / "nomode4rule", first=0, second=0, gate=False,
+        fake=FakePeakModeClient(0, 0))
+    manager3.gateway_command_capability_probe = _gateway_probe_with_peak(
+        mode4=False)
+    _enable_peak_class_b(manager3, "ARI-DEC-PEAK-20261222")
+    template3 = _template(tmp_path / "auth-template-nomode4.json")
+    manager3.physical_authorization_template_path = template3
+    async def run_no_mode4_rule():
+        client = TestClient(TestServer(app3))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home3.id}/control")).json()
+            setup = state["manual_research"]["authorization_setup"]
+            assert setup["peak_shaving_mode"]["available"] is False
+            assert "mode 4" in setup["peak_shaving_mode"]["reason"]
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home3.id}/control/authorization",
+                json={**base_body, "peak_shaving_mode": True})).json()
+            assert refused["request_status"] == "failure"
+            assert refused["error_category"] == "peak_shaving_mode_unavailable"
+            threshold_only = await (await client.post(
+                f"/api/v1/ems/devices/{home3.id}/control/authorization",
+                json={**base_body, "peak_shaving_thresholds": True})).json()
+            assert threshold_only["request_status"] == "success", threshold_only
+            raw = json.loads(auth_path3.read_text())
+            scopes = {item["kind"]: item for item in raw["allowed_commands"]}
+            assert scopes["operating_mode"]["allowed_values"] == [0, 3]
+            await client.post(
+                f"/api/v1/ems/devices/{home3.id}/control/authorization/revoke",
+                json={})
+        finally:
+            await client.close()
+    asyncio.run(run_no_mode4_rule())
+
+
+def test_peak_shaving_mode4_expired_authorization_and_restore_renewal_retains(
+        tmp_path):
+    auth_path = _peak_b_authorization(tmp_path)
+    fake = FakePeakModeClient(first=0, second=0)
+    app, home, production, manager, _, _ = _service(
+        tmp_path, first=0, second=0, gate=False, auth=auth_path, fake=fake)
+    _enable_peak_class_b(manager, "ARI-DEC-PEAK-20261222")
+    template_path = tmp_path / "auth-template-expire.json"
+    template_path.write_text(json.dumps({
+        "gateway_channel": "inverter_1",
+        "gateway_address": "127.0.0.1",
+        "gateway_port": 18080,
+        "expected_serial_path": (
+            "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0"),
+        "command_token_file": str(tmp_path / "command.token"),
+    }))
+    template_path.chmod(0o600)
+    manager.physical_authorization_template_path = template_path
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "mode4-expiry"})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"peak_shaving_threshold_1_w": 300,
+                                 "peak_shaving_threshold_2_w": 400}})
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert applied["request_status"] == "success", applied
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 4}})
+            mode_applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert mode_applied["request_status"] == "success", mode_applied
+            assert mode_applied["readback"]["raw_words"] == [4]
+            assert [item for item in fake.writes if item[0] == 0x1110] == [
+                (0x1110, [4])]
+            # Simulate operator-cancelled/expired authorization after Mode 4:
+            # restore must fail closed and require restoration-only renewal.
+            data = json.loads(auth_path.read_text())
+            data["issued_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+            data["expires_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+            auth_path.write_text(json.dumps(data))
+            auth_path.chmod(0o600)
+            refused = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert refused["request_status"] == "failure"
+            assert refused["status"] == "REFUSED_AUTHORIZATION_INVALID"
+            assert refused["physical_transmission"] is False
+            assert [item for item in fake.writes if item[0] == 0x1110] == [
+                (0x1110, [4])]
+
+            # Restoration-only renewal is allowed for the configured ARI mode-4
+            # device and includes the explicit [0,3,4] operating-mode scope so
+            # current mode 4 can be returned to the captured original 0.
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["manual_research"]["restoration_renewal_available"] is True
+            renewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/authorization/restore",
+                json={"operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True})).json()
+            assert renewed["request_status"] == "success", renewed
+            raw = json.loads(auth_path.read_text())
+            scopes = {item["kind"]: item for item in raw["allowed_commands"]}
+            assert scopes["operating_mode"]["allowed_values"] == [0, 3, 4]
+            assert "peak_shaving_thresholds" not in scopes
+            assert raw["recovery_original"]["energy_storage_mode"] == 0
+            assert raw["recovery_original"]["gdes_w"] == 0
+            assert raw["recovery_original"]["blo_w"] == 0
+            assert raw["recovery_original"]["bup_w"] == 0
+            assert "peak_shaving_threshold_1_w" not in raw[
+                "recovery_original"]
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert restored["persistent_thresholds_retained"] is True
+            assert [item for item in fake.writes if item[0] == 0x1110] == [
+                (0x1110, [4]), (0x1110, [0])]
+            assert [item for item in fake.writes if item[0] == 0x1130] == [
+                (0x1130, [0, 300, 0, 400])]
             ended = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/session/end",
                 json={"revoke_authorization": True})).json()

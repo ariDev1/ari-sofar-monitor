@@ -37,7 +37,8 @@ from ari_sofar.command.unbalanced_support import (
     DEFAULT_AUTHORIZATION_VALIDITY_S, RESTORATION_VALIDITY_ALLOWANCE_S,
     RESTORATION_MAX_COMMANDS, RESTORATION_MAX_SESSION_DURATION_S,
     RESTORATION_MAX_VALIDITY_S,
-    OPERATING_MODE_ALLOWED_VALUES, OPERATING_MODE_REGISTER_ADDRESS,
+    OPERATING_MODE_ALLOWED_VALUES, OPERATING_MODE_BASE_ALLOWED_VALUES,
+    OPERATING_MODE_REGISTER_ADDRESS,
     OPERATING_MODE_REGISTER_WIDTH, PASSIVE_SCHEDULE_FIELDS,
     PASSIVE_SCHEDULE_REGISTER_ADDRESS, PASSIVE_SCHEDULE_REGISTER_WIDTH,
     PASSIVE_EXTENDED_FIELDS, PASSIVE_EXTENDED_POLICY,
@@ -97,6 +98,11 @@ from ari_sofar.control.firmware_semantics import (
     firmware_semantics_summary, interpret_register)
 from ari_sofar.control.inventory import control_function_inventory
 from ari_sofar.control.models import CommandType
+from ari_sofar.control.operating_modes import (
+    OPERATING_MODE_BASE_VALUES, OPERATING_MODE_PEAK_SHAVING_VALUES,
+    device_operating_mode_allowed_values,
+    device_peak_shaving_mode4_supported,
+)
 from ari_sofar.control.readiness import evaluate_control_readiness
 from ari_sofar.control.registers import (mask_self_bits_set,
                         mask_supports_address, parse_mask_evidence)
@@ -115,6 +121,7 @@ AUTHORIZATION_REQUEST_FIELDS = (
     "operator", "experiment_id", "max_commands", "max_session_duration_s",
     "validity_s", "experimental_policy", "extended_passive_schedule",
     "feed_in_limit", "remote_on_off", "peak_shaving_thresholds",
+    "peak_shaving_mode",
     "operator_on_site", "independent_shutdown_ready",
     "explicit_write_authorization",
 )
@@ -128,6 +135,62 @@ EXTENDED_SCHEDULE_KEYS = ("allowed_feed_in_w", "allowed_grid_import_w")
 FEED_IN_LIMIT_KEYS = tuple(FEED_IN_LIMIT_FIELDS)
 PEAK_SHAVING_KEYS = tuple(PEAK_SHAVING_FIELDS)
 LABOR_DEVICE_ID = "inverter_lab"
+
+
+def _operating_mode_scope(authorization):
+    if authorization is None:
+        return None
+    scope = authorization.scope_for(
+        OPERATING_MODE_REGISTER_ADDRESS, OPERATING_MODE_REGISTER_WIDTH)
+    if scope is None or scope.kind != "operating_mode":
+        return None
+    return scope
+
+
+def _operating_mode_scope_has(authorization, required_values) -> bool:
+    scope = _operating_mode_scope(authorization)
+    if scope is None:
+        return False
+    return set(required_values).issubset(set(scope.allowed_values))
+
+
+def _authorization_operating_mode_scope_ok(
+        authorization, *, device_modes, original_mode=None,
+        current_mode=None, proposed_mode=None) -> tuple[bool, str | None]:
+    scope = _operating_mode_scope(authorization)
+    if scope is None:
+        return False, "Active authorization lacks an exact 0x1110 operating mode scope."
+    scope_values = set(scope.allowed_values)
+    allowed_device_modes = set(device_modes)
+    required = set(OPERATING_MODE_BASE_VALUES)
+    involved = {value for value in (original_mode, current_mode, proposed_mode)
+                if isinstance(value, int) and not isinstance(value, bool)}
+    if 4 in involved:
+        required.add(4)
+    if not required.issubset(scope_values):
+        return False, ("Active authorization operating mode scope "
+                       f"{sorted(scope_values)} does not include required values "
+                       f"{sorted(required)}"
+                       + ("; mode 4 requires explicit allowed_values [0,3,4]"
+                          if 4 in required else ""))
+    if not scope_values.issubset(allowed_device_modes):
+        return False, ("Active authorization operating mode scope "
+                       f"{sorted(scope_values)} exceeds this device's reviewed "
+                       f"mode support {sorted(allowed_device_modes)}")
+    return True, None
+
+
+def _gateway_mode_values(capability: Mapping[str, Any] | None) -> set[int]:
+    if not isinstance(capability, Mapping):
+        return set()
+    rule = capability.get("gateway_rule")
+    if not isinstance(rule, Mapping):
+        return set()
+    values = rule.get("allowed_values")
+    if not isinstance(values, (list, tuple)):
+        return set()
+    return {int(value) for value in values
+            if isinstance(value, int) and not isinstance(value, bool)}
 
 
 def _device_protocol_version(device) -> str:
@@ -4080,6 +4143,9 @@ class InteractiveControlManager:
             self._remote_on_off_authorization_capability(
                 device, capabilities=capabilities,
                 authorization=authorization))
+        capabilities["peak_shaving_mode"] = (
+            self._peak_shaving_mode_authorization_capability(
+                device, capabilities=capabilities))
         return capabilities
 
     def _open_audit(self) -> ControlAuditStore:
@@ -4346,24 +4412,33 @@ class InteractiveControlManager:
             active_scope_public = None
             device_channel = str(getattr(device, "gateway_channel", "") or "")
             device_slave = getattr(device, "slave_id", PHYSICAL_SLAVE_ID)
-            authorized_commands = [
-                {**policy,
-                 "device_id": device.id,
-                 "firmware": device_firmware,
-                 "protocol_version": device_protocol,
-                 "gateway_channel": device_channel,
-                 "slave_id": device_slave,
-                 "available": bool(next((item for item in capabilities["commands"]
-                                         if item["id"] == {
-                                             COMMAND_REGISTER_ADDRESS: "unbalanced_support",
-                                             OPERATING_MODE_REGISTER_ADDRESS: "operating_mode",
-                                             PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_schedule",
-                                             REMOTE_POWER_BLOCK_ADDRESS: "remote_power_block",
-                                             FEED_IN_LIMIT_ADDRESS: "feed_in_limit",
-                                             REMOTE_ON_OFF_ADDRESS: "remote_on_off",
-                                             PEAK_SHAVING_ADDRESS: PEAK_SHAVING_COMMAND_ID,
-                                         }.get(policy["register_address"])), {}).get("available", False))}
-                for policy in PHYSICAL_COMMAND_POLICIES]
+            authorized_commands = []
+            for policy in PHYSICAL_COMMAND_POLICIES:
+                command_id = {
+                    COMMAND_REGISTER_ADDRESS: "unbalanced_support",
+                    OPERATING_MODE_REGISTER_ADDRESS: "operating_mode",
+                    PASSIVE_SCHEDULE_REGISTER_ADDRESS: "passive_schedule",
+                    REMOTE_POWER_BLOCK_ADDRESS: "remote_power_block",
+                    FEED_IN_LIMIT_ADDRESS: "feed_in_limit",
+                    REMOTE_ON_OFF_ADDRESS: "remote_on_off",
+                    PEAK_SHAVING_ADDRESS: PEAK_SHAVING_COMMAND_ID,
+                }.get(policy["register_address"])
+                entry = {**policy}
+                if policy["register_address"] == OPERATING_MODE_REGISTER_ADDRESS:
+                    entry["allowed_values"] = list(
+                        device_operating_mode_allowed_values(device))
+                entry.update({
+                    "device_id": device.id,
+                    "firmware": device_firmware,
+                    "protocol_version": device_protocol,
+                    "gateway_channel": device_channel,
+                    "slave_id": device_slave,
+                    "available": bool(next(
+                        (item for item in capabilities["commands"]
+                         if item["id"] == command_id), {}).get(
+                             "available", False)),
+                })
+                authorized_commands.append(entry)
         return {
             "contract": INTERACTIVE_CONTRACT,
             "research_only": True,
@@ -4469,7 +4544,8 @@ class InteractiveControlManager:
                     "Self-use/Passive/Peak Shaving is unverified"),
                 "operating_mode_0x1110": (
                     "ARI reads 0 Self-use; restricted physical command policy is "
-                    "FC16 0x1110 values {0,3}; entering Passive uses the stored "
+                    "FC16 0x1110 values {0,3}, plus explicit device-specific ARI {0,3,4} "
+                    "for accepted Mode 4; entering Passive uses the stored "
                     "schedule (zeros are active setpoints, not neutral), timeout=0 "
                     "disables automatic fallback, restoration to 0 is an explicit "
                     "inverse write, and BMS/fault protections remain required"),
@@ -5580,6 +5656,73 @@ class InteractiveControlManager:
                 "control only, never electrical isolation."),
         }
 
+    def _peak_shaving_mode_authorization_capability(
+            self, device=None, *, capabilities: Mapping[str, Any] | None = None
+            ) -> dict[str, Any]:
+        """Explicit per-session Mode 4 authorization capability (ARI only)."""
+        reasons: list[str] = []
+        if device is None:
+            reasons.append("device_required")
+            command = {}
+        else:
+            if not device_peak_shaving_mode4_supported(device):
+                reasons.append(
+                    "peak_shaving_mode_4_requires_explicit_ari_persistent_"
+                    "configuration_acceptance_and_commissioned_peak_thresholds")
+            capabilities = (capabilities if isinstance(capabilities, Mapping)
+                            else self._capabilities_for(device))
+            command = next(
+                (item for item in capabilities.get("commands") or ()
+                 if item.get("id") == "operating_mode"), None) or {}
+            if not command.get("firmware_supported"):
+                reasons.append("firmware_command_support_unverified")
+            elif not command.get("implemented"):
+                reasons.append("command_not_implemented")
+            elif not command.get("firmware_registered"):
+                reasons.append("firmware_profile_does_not_define_command")
+            elif not command.get("transport_supported"):
+                reasons.append("physical_write_transport_unavailable")
+            elif command.get("capability_mask") == "declared_unsupported":
+                reasons.append("capability_mask_declares_register_unsupported")
+            elif not command.get("commissioned"):
+                reasons.append("device_not_physically_commissioned")
+            elif command.get("gateway_capability_available") is not True:
+                reasons.append("Gateway support unavailable: " + str(
+                    command.get("gateway_capability_reason") or
+                    command.get("gateway_capability_status") or
+                    "deployed_gateway_operating_mode_rule_not_verified"))
+            elif 4 not in _gateway_mode_values(command):
+                reasons.append(
+                    "deployed gateway 0x1110 rule does not include explicit "
+                    "mode 4 allowed value 4")
+        available = not reasons
+        gateway_rule = command.get("gateway_rule") if isinstance(command, Mapping) else None
+        return {
+            "field_supported": True,
+            "explicit_opt_in": True,
+            "default_enabled": False,
+            "device_supported": bool(
+                device_peak_shaving_mode4_supported(device)
+                if device is not None else False),
+            "firmware_supported": bool(command.get("firmware_supported")),
+            "commissioned": bool(command.get("commissioned")),
+            "gateway_capability_available": bool(
+                command.get("gateway_capability_available") is True),
+            "gateway_rule_verified": bool(
+                command.get("gateway_capability_available") is True and
+                4 in _gateway_mode_values(command)),
+            "gateway_rule": dict(gateway_rule) if isinstance(gateway_rule, Mapping) else None,
+            "available": available,
+            "offered": available,
+            "status": "available" if available else "unavailable",
+            "reason": "; ".join(dict.fromkeys(reasons)) if reasons else None,
+            "semantics_note": (
+                "Explicit mode 4 opt-in widens this session's 0x1110 scope to "
+                "allowed_values [0,3,4] only for the configured/commissioned "
+                "ARI device with a verified gateway rule containing mode 4; "
+                "uncommissioned devices remain restricted to [0,3]."),
+        }
+
     def _peak_shaving_authorization_capability(
             self, device=None, *, capabilities=None, authorization=None
             ) -> dict[str, Any]:
@@ -5686,9 +5829,12 @@ class InteractiveControlManager:
         }
         schedule_bounds = _schedule_bounds(_theme_limit_values(
             getattr(self.runtime, "ems_config", None)))
+        device_mode_values = (device_operating_mode_allowed_values(device)
+                              if device is not None else
+                              OPERATING_MODE_BASE_VALUES)
         scopes = [
             {"kind": "operating_mode", "register_hex": "0x1110", "width": 1,
-             "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES)},
+             "allowed_values": list(device_mode_values)},
             {"kind": "passive_schedule", "register_hex": "0x1187", "width": 6,
              "bounds": {field: list(schedule_bounds[field])
                         for field in PASSIVE_SCHEDULE_FIELDS},
@@ -5762,6 +5908,9 @@ class InteractiveControlManager:
             "peak_shaving_thresholds": capabilities.get("peak_shaving_thresholds") or (
                 self._peak_shaving_authorization_capability(
                     device, capabilities=capabilities)),
+            "peak_shaving_mode": capabilities.get("peak_shaving_mode") or (
+                self._peak_shaving_mode_authorization_capability(
+                    device, capabilities=capabilities)),
             "default_experimental_policy": DEFAULT_EXPERIMENTAL_POLICY,
             "experimental_policies": _public_experimental_policies(),
             "restoration_allowance_s": RESTORATION_VALIDITY_ALLOWANCE_S,
@@ -5812,7 +5961,7 @@ class InteractiveControlManager:
                    "max_session_duration_s", "validity_s",
                    "experimental_policy", "extended_passive_schedule",
                    "feed_in_limit", "remote_on_off",
-                   "peak_shaving_thresholds",
+                   "peak_shaving_thresholds", "peak_shaving_mode",
                    "operator_on_site", "independent_shutdown_ready",
                    "explicit_write_authorization"}
         unknown = sorted(set(body) - allowed)
@@ -5905,7 +6054,8 @@ class InteractiveControlManager:
         peak_shaving_capability = None
         if include_peak_shaving and not restore_only:
             peak_shaving_capability = (
-                self._peak_shaving_authorization_capability(device))
+                self._peak_shaving_authorization_capability(
+                    device, capabilities=capabilities))
             if not peak_shaving_capability["available"]:
                 reason = peak_shaving_capability.get("reason") or (
                     "Peak Shaving thresholds are not available for this device")
@@ -5916,6 +6066,45 @@ class InteractiveControlManager:
                             "authorization: " + reason),
                         "peak_shaving_thresholds": peak_shaving_capability,
                         "state": self.state(device_id)}
+        raw_peak_mode = body.get("peak_shaving_mode", None)
+        if raw_peak_mode is not None and not isinstance(raw_peak_mode, bool):
+            return {"request_status": "failure",
+                    "error_category": "invalid_request",
+                    "error_message": "peak_shaving_mode must be boolean",
+                    "state": self.state(device_id)}
+        if restore_only and raw_peak_mode is True:
+            return {"request_status": "failure",
+                    "error_category": "invalid_request",
+                    "error_message": ("Restoration authorization is derived "
+                                      "from the captured session; "
+                                      "peak_shaving_mode cannot be set on a "
+                                      "restoration-only request"),
+                    "state": self.state(device_id)}
+        explicit_peak_mode = raw_peak_mode is not None
+        include_peak_shaving_mode = bool(raw_peak_mode) if explicit_peak_mode else False
+        peak_shaving_mode_capability = None
+        if not restore_only and (explicit_peak_mode or include_peak_shaving):
+            peak_shaving_mode_capability = (
+                self._peak_shaving_mode_authorization_capability(
+                    device, capabilities=capabilities))
+            if explicit_peak_mode and include_peak_shaving_mode:
+                if not peak_shaving_mode_capability["available"]:
+                    reason = peak_shaving_mode_capability.get("reason") or (
+                        "Peak Shaving mode 4 is not available for this device")
+                    return {"request_status": "failure",
+                            "error_category": "peak_shaving_mode_unavailable",
+                            "error_message": (
+                                "Peak Shaving mode 4 is not available for "
+                                "authorization: " + reason),
+                            "peak_shaving_mode": peak_shaving_mode_capability,
+                            "state": self.state(device_id)}
+            elif include_peak_shaving and not explicit_peak_mode:
+                # Backward-compatible combined Peak Shaving opt-in: include the
+                # explicit mode-4 scope only when the device and deployed
+                # gateway rule both support it; otherwise threshold-only scope
+                # remains available with the legacy [0,3] mode scope.
+                include_peak_shaving_mode = bool(
+                    peak_shaving_mode_capability["available"])
         extended_capability = None
         if include_extended_schedule and not restore_only:
             extended_capability = self._extended_schedule_authorization_capability(
@@ -6010,7 +6199,8 @@ class InteractiveControlManager:
                 captured_peak = _session_original_peak_shaving_thresholds(session)
                 if captured_peak is not None:
                     original_restore.update(captured_peak)
-                if (original_restore["energy_storage_mode"] not in (0, 3) or
+                device_mode_values = device_operating_mode_allowed_values(device)
+                if (original_restore["energy_storage_mode"] not in device_mode_values or
                         any(isinstance(v, bool) or not isinstance(v, int)
                             for v in original_restore.values())):
                     return {"request_status": "failure",
@@ -6070,12 +6260,16 @@ class InteractiveControlManager:
                 getattr(self.runtime, "ems_config", None))
             schedule_bounds = _schedule_bounds(limits_for_auth)
             extended_bounds = _extended_schedule_bounds(limits_for_auth)
+            device_mode_values = device_operating_mode_allowed_values(device)
+            session_mode_values = (
+                list(device_mode_values) if include_peak_shaving_mode
+                else list(OPERATING_MODE_BASE_ALLOWED_VALUES))
             experiment_allowed_commands = [
                 {"kind": "operating_mode",
                  "register_address": OPERATING_MODE_REGISTER_ADDRESS,
                  "width": OPERATING_MODE_REGISTER_WIDTH,
                  "function_code": COMMAND_FUNCTION_CODE,
-                 "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES)},
+                 "allowed_values": session_mode_values},
                 {"kind": "passive_schedule",
                  "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
                  "width": PASSIVE_SCHEDULE_REGISTER_WIDTH,
@@ -6195,7 +6389,8 @@ class InteractiveControlManager:
                     {"kind": "operating_mode",
                      "register_address": OPERATING_MODE_REGISTER_ADDRESS,
                      "width": 1, "function_code": COMMAND_FUNCTION_CODE,
-                     "allowed_values": list(OPERATING_MODE_ALLOWED_VALUES)},
+                     "allowed_values": list(
+                         device_operating_mode_allowed_values(device))},
                     {"kind": ("passive_schedule_extended" if restore_extended
                               else "passive_schedule"),
                      "register_address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
@@ -7582,6 +7777,10 @@ class InteractiveControlManager:
             peak_decision["persistent_configuration_accepted"] and
             _peak_shaving_complete_integer_values(peak_original_snapshot) and
             not peak_original_in_range)
+        device_mode_values = device_operating_mode_allowed_values(device)
+        mode_write_supported = bool(
+            device_peak_shaving_mode4_supported(device) and
+            4 in device_mode_values)
         commands = []
         firmware = _device_firmware(device)
         protocol = _device_protocol_version(device)
@@ -8007,17 +8206,34 @@ class InteractiveControlManager:
             commands[0].get("register_address") == COMMAND_REGISTER_ADDRESS and
             commands[0].get("register_width") == COMMAND_REGISTER_WIDTH and
             commands[0].get("raw_encoded_words") in ([0], [1]))
+        proposed_mode_value = proposed.get("energy_storage_mode")
+        mode_scope_ok, mode_scope_reason = _authorization_operating_mode_scope_ok(
+            physical_authorization,
+            device_modes=device_mode_values,
+            original_mode=current_verified.get("energy_storage_mode"),
+            current_mode=current_verified.get("energy_storage_mode"),
+            proposed_mode=proposed_mode_value)
+        gateway_operating_mode_capability = (
+            self._gateway_capability_for_command(device, "operating_mode")
+            if only_mode else None)
+        gateway_mode4_rule_ok = bool(
+            isinstance(gateway_operating_mode_capability, Mapping) and
+            gateway_operating_mode_capability.get("available") is not False and
+            4 in _gateway_mode_values(gateway_operating_mode_capability))
+        mode4_gateway_ok = bool(
+            proposed_mode_value != 4 or gateway_mode4_rule_ok)
         exact_mode = bool(
             physical_authorization is not None and only_mode and
-            physical_authorization.has_scope(
-                OPERATING_MODE_REGISTER_ADDRESS, OPERATING_MODE_REGISTER_WIDTH,
-                OPERATING_MODE_ALLOWED_VALUES) and
+            proposed_mode_value in device_mode_values and
+            not (proposed_mode_value == 4 and not mode_write_supported) and
+            mode_scope_ok and mode4_gateway_ok and
             len(commands) == 1 and
             commands[0].get("command_type") == "prepare_operating_mode_transition" and
             commands[0].get("function_code") == COMMAND_FUNCTION_CODE and
             commands[0].get("register_address") == OPERATING_MODE_REGISTER_ADDRESS and
             commands[0].get("register_width") == OPERATING_MODE_REGISTER_WIDTH and
-            commands[0].get("raw_encoded_words") in ([0], [3]))
+            commands[0].get("raw_encoded_words") in (
+                ([0], [3], [4]) if mode_write_supported else ([0], [3])))
         extended_schedule_scope = (
             physical_authorization.scope_for(
                 PASSIVE_EXTENDED_REGISTER_ADDRESS,
@@ -8307,8 +8523,25 @@ class InteractiveControlManager:
                     non_executable_reasons.append(
                         "Passive schedule command is not in the exact reviewed executable scope.")
             elif only_mode:
-                non_executable_reasons.append(
-                    "Operating-mode command is outside the active authorization scope.")
+                if proposed_mode_value == 4 and not mode_write_supported:
+                    non_executable_reasons.append(
+                        "Peak Shaving mode 4 is restricted to the explicitly "
+                        "configured/commissioned ARI V120005/01.36 device with "
+                        "accepted classification-B persistent configuration.")
+                elif proposed_mode_value not in device_mode_values:
+                    non_executable_reasons.append(
+                        "Proposed operating-mode value is outside this device's "
+                        f"reviewed command scope {list(device_mode_values)}.")
+                elif not mode_scope_ok:
+                    non_executable_reasons.append(mode_scope_reason or
+                        "Operating-mode command is outside the active authorization scope.")
+                elif proposed_mode_value == 4 and not gateway_mode4_rule_ok:
+                    non_executable_reasons.append(
+                        "Gateway support unavailable: deployed 0x1110 rule does "
+                        "not include explicit mode 4 allowed value 4.")
+                else:
+                    non_executable_reasons.append(
+                        "Operating-mode command is outside the active authorization scope.")
             elif only_unbalanced:
                 non_executable_reasons.append(
                     "Unbalanced Support command is outside the active authorization scope.")
@@ -8342,14 +8575,30 @@ class InteractiveControlManager:
                     if code not in (
                         "mode_write_function_code_and_transition_semantics_unverified",
                         "mode_peak_shaving_behavior_unverified",
+                        "peak_shaving_parameters_unverified",
+                        "peak_shaving_threshold_restoration_not_established",
+                        "peak_shaving_threshold_writes_unavailable_pending_operator_decision",
                         "watchdog_not_verified",
                     )
                 ]
-                target_command["command_specific_note"] = (
-                    "Exact authorized physical command candidate: FC16 0x1110 {0,3}; "
-                    "stored Passive schedule/timeout/fallback/restoration and BMS/fault "
-                    "preflight, fresh pre-write 0x1110 readback and immediate readback "
-                    "verification are required; 0x1038 acceptance is not a prerequisite.")
+                if proposed_mode_value == 4:
+                    target_command["command_specific_note"] = (
+                        "Exact authorized physical command candidate: FC16 0x1110 "
+                        "mode 4 Peak Shaving for explicitly configured ARI "
+                        "V120005/01.36. Thresholds must already be configured "
+                        "within manufacturer-safe 100..65535 W in verified Self-use "
+                        "mode 0; fresh pre-write 0x1110 readback, gateway rule "
+                        "including mode 4, BMS/fault/telemetry preflight and "
+                        "immediate readback verification [4] are required. "
+                        "Restore original operating mode only and retain persistent "
+                        "thresholds under classification B.")
+                else:
+                    target_command["command_specific_note"] = (
+                        "Exact authorized physical command candidate: FC16 0x1110 "
+                        f"{sorted(device_mode_values)}; "
+                        "stored Passive schedule/timeout/fallback/restoration and BMS/fault "
+                        "preflight, fresh pre-write 0x1110 readback and immediate readback "
+                        "verification are required; 0x1038 acceptance is not a prerequisite.")
             elif exact_remote_power:
                 target_command["firmware_write_applicability"] = (
                     "reviewed contiguous five-word 0x1105/5 block selected for "
@@ -8417,6 +8666,8 @@ class InteractiveControlManager:
                         "pcc_power_bias_read_only_calibration",
                         "peak_shaving_parameters_unverified",
                         "mode_peak_shaving_behavior_unverified",
+                        "peak_shaving_threshold_restoration_not_established",
+                        "peak_shaving_threshold_writes_unavailable_pending_operator_decision",
                     )
                 ]
                 if peak_class_b_restore:
@@ -8561,7 +8812,8 @@ class InteractiveControlManager:
             "no_automatic_retry": True,
             "note": ("Review only. There is no unrestricted write interface and no "
                      "physical command is transmitted by review. Only the exact "
-                     "authorized 0x1038/1 FC16 {0,1}, 0x1110/1 FC16 {0,3}, "
+                     "authorized 0x1038/1 FC16 {0,1}, 0x1110/1 FC16 {0,3} "
+                     "(or explicitly configured ARI {0,3,4}), "
                      "six-word 0x1187/6 FC16 Gdes/Blo/Bup block, explicitly "
                      "authorized ten-word 0x1187/10 extended block, contiguous "
                      "five-word 0x1105/5 remote-power block, explicitly authorized "
@@ -9117,7 +9369,8 @@ class InteractiveControlManager:
                 proposed_value=proposed_value, changes=changes,
                 current_value=current_value,
                 current_verified_at=session.get("current_verified_at"),
-                action=action)
+                action=action,
+                allowed_mode_values=device_operating_mode_allowed_values(device))
         elif register == PASSIVE_SCHEDULE_REGISTER_ADDRESS:
             extended = bool(
                 isinstance(proposed_value, Mapping) and
@@ -9613,6 +9866,8 @@ class InteractiveControlManager:
         is_feed_in_limit = register == FEED_IN_LIMIT_ADDRESS
         is_remote_on_off = register == REMOTE_ON_OFF_ADDRESS
         is_peak_shaving = register == PEAK_SHAVING_ADDRESS
+        is_operating_mode = register == OPERATING_MODE_REGISTER_ADDRESS
+        device_mode_values = device_operating_mode_allowed_values(device)
         if is_schedule and register_width is None and authorization is not None:
             schedule_scope_for_width = authorization.scope_for(
                 register, PASSIVE_EXTENDED_REGISTER_WIDTH)
@@ -9635,6 +9890,8 @@ class InteractiveControlManager:
             schedule_fields = PASSIVE_SCHEDULE_FIELDS
         parameter = policy["parameter"]
         allowed_values = policy.get("allowed_values") or ()
+        if is_operating_mode:
+            allowed_values = device_mode_values
         register_hex = policy["hex"]
         width = (register_width if register_width is not None
                  else policy["width"])
@@ -9700,7 +9957,8 @@ class InteractiveControlManager:
                 register_address=register, register_width=width,
                 protocol_version=_device_protocol_version(device) or None,
                 gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
-                slave_id=getattr(device, "slave_id", None))
+                slave_id=getattr(device, "slave_id", None),
+                allowed_mode_values=device_mode_values)
         except PhysicalCommandError as exc:
             fallback_words = []
             if is_schedule and isinstance(proposed_value, Mapping):
@@ -9935,6 +10193,11 @@ class InteractiveControlManager:
                 validate_remote_on_off_value(proposed_value)[0] and
                 remote_on_off_scope is not None and
                 remote_on_off_scope.kind == "remote_on_off")
+        elif is_operating_mode:
+            scope_ok, _mode_scope_reason = _authorization_operating_mode_scope_ok(
+                authorization, device_modes=device_mode_values,
+                original_mode=original_value, current_mode=current_value,
+                proposed_mode=proposed_value)
         else:
             scope_ok = authorization.has_scope(register, width, allowed_values)
         if not scope_ok:
@@ -9973,6 +10236,19 @@ class InteractiveControlManager:
                     "Gateway support unavailable; no write was transmitted.",
                     blockers=[{"code": "gateway_capability_unavailable",
                                "detail": detail}],
+                    extra={"gateway_capability": gateway_capability})
+            if (gateway_command_id == "operating_mode" and
+                    proposed_value == 4 and
+                    4 not in _gateway_mode_values(gateway_capability)):
+                return refused(
+                    "REFUSED_GATEWAY_CAPABILITY_UNAVAILABLE",
+                    "gateway_capability_unavailable",
+                    "Deployed gateway 0x1110 rule does not include explicit "
+                    "mode 4 allowed value 4; no write was transmitted.",
+                    blockers=[{
+                        "code": "gateway_mode_4_rule_missing",
+                        "detail": ("Gateway operating_mode rule allowed_values "
+                                   "must include 4 for ARI mode-4 activation")}],
                     extra={"gateway_capability": gateway_capability})
 
         with self._lock:
@@ -11148,10 +11424,8 @@ class InteractiveControlManager:
                             PASSIVE_SCHEDULE_REGISTER_WIDTH) and schedule_changed:
                         register = PASSIVE_SCHEDULE_REGISTER_ADDRESS
                         register_width = PASSIVE_SCHEDULE_REGISTER_WIDTH
-                    elif authorization.has_scope(
-                            OPERATING_MODE_REGISTER_ADDRESS,
-                            OPERATING_MODE_REGISTER_WIDTH,
-                            OPERATING_MODE_ALLOWED_VALUES) and \
+                    elif _operating_mode_scope_has(
+                            authorization, OPERATING_MODE_BASE_VALUES) and \
                             "energy_storage_mode" in changed_keys:
                         register = OPERATING_MODE_REGISTER_ADDRESS
                     elif authorization.has_scope(
@@ -11372,7 +11646,8 @@ class InteractiveControlManager:
         return {**outcome, "state": self.state(device_id)}
 
     @staticmethod
-    def _decode_uncertain_readback(register: int, width: int, words: Any):
+    def _decode_uncertain_readback(register: int, width: int, words: Any,
+                                   *, allowed_mode_values: Any = None):
         if not isinstance(words, list) or len(words) != width or any(
                 isinstance(word, bool) or not isinstance(word, int) or
                 not 0 <= word <= 0xFFFF for word in words):
@@ -11410,9 +11685,18 @@ class InteractiveControlManager:
                     f"Fresh 0x1104 readback is invalid: {reason}")
             return words[0]
         if width == 1 and register == OPERATING_MODE_REGISTER_ADDRESS:
-            if words[0] not in OPERATING_MODE_ALLOWED_VALUES:
+            allowed_modes = (tuple(sorted(allowed_mode_values))
+                             if allowed_mode_values is not None else
+                             tuple(OPERATING_MODE_BASE_ALLOWED_VALUES))
+            if allowed_modes not in (
+                    tuple(sorted(OPERATING_MODE_BASE_ALLOWED_VALUES)),
+                    tuple(sorted(OPERATING_MODE_ALLOWED_VALUES))):
                 raise PhysicalCommandError(
-                    f"Fresh 0x1110 readback {words[0]} is outside {{0, 3}}")
+                    "Fresh 0x1110 reconciliation allowed modes are invalid")
+            if words[0] not in allowed_modes:
+                raise PhysicalCommandError(
+                    f"Fresh 0x1110 readback {words[0]} is outside "
+                    f"{set(allowed_modes)}")
             return words[0]
         if width == 1 and register == COMMAND_REGISTER_ADDRESS:
             if words[0] not in COMMAND_ALLOWED_VALUES:
@@ -11463,7 +11747,9 @@ class InteractiveControlManager:
                     readback = self._readback_with_scope(client, register, width)
                     words = readback.get("raw_words")
                     decoded = self._decode_uncertain_readback(
-                        register, width, words)
+                        register, width, words,
+                        allowed_mode_values=device_operating_mode_allowed_values(
+                            device))
                 except (PhysicalCommandTransportError, PhysicalCommandError,
                         ValueError, KeyError, TypeError) as exc:
                     return {
@@ -11960,24 +12246,28 @@ class InteractiveControlManager:
                 original_mode = original.get("energy_storage_mode")
                 mode_scope_missing = False
 
+                device_mode_values = device_operating_mode_allowed_values(device)
+
                 def append_mode_step(target_mode: int, *,
                                      temporary: bool = False) -> None:
                     nonlocal mode_scope_missing
-                    if not authorization.has_scope(
-                            OPERATING_MODE_REGISTER_ADDRESS,
-                            OPERATING_MODE_REGISTER_WIDTH,
-                            OPERATING_MODE_ALLOWED_VALUES):
+                    scope_ok, scope_reason = _authorization_operating_mode_scope_ok(
+                        authorization, device_modes=device_mode_values,
+                        original_mode=original_mode, current_mode=current_mode,
+                        proposed_mode=target_mode)
+                    if not scope_ok:
                         if not mode_scope_missing:
                             missing_scopes.append(
                                 "0x1110/1 operating mode scope" +
                                 (" (required to enter Passive before schedule restoration)"
-                                 if temporary else ""))
+                                 if temporary else "") +
+                                (f": {scope_reason}" if scope_reason else ""))
                             mode_scope_missing = True
                     if not temporary and (
                             isinstance(original_mode, bool) or
-                            original_mode not in (0, 3)):
+                            original_mode not in device_mode_values):
                         message = ("captured original 0x1110 mode is "
-                                   "missing/outside {0,3}")
+                                   f"missing/outside {set(device_mode_values)}")
                         if message not in invalid_original:
                             invalid_original.append(message)
                     steps_plan.append({
@@ -12972,7 +13262,8 @@ class InteractiveControlManager:
                 firmware=getattr(device, "firmware", "") or "",
                 authorization=None, original_value=original,
                 proposed_value=proposed, changes=changes,
-                current_value=current_value, action=action)
+                current_value=current_value, action=action,
+                allowed_mode_values=device_operating_mode_allowed_values(device))
             freshness = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
                 frame, reference_time=frame.reference_time)
             measurements = {}

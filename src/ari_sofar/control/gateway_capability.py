@@ -47,7 +47,8 @@ def _rule_matches(rule: Mapping[str, Any], command_id: str) -> bool:
     if command_id == "operating_mode":
         values = rule.get("allowed_values")
         return (address == 0x1110 and width == 1 and
-                isinstance(values, list) and sorted(values) == [0, 3])
+                isinstance(values, list) and
+                sorted(values) in ([0, 3], [0, 3, 4]))
     if command_id == "passive_schedule":
         return address == 0x1187 and width == 6 and \
             rule.get("kind") == "passive_schedule"

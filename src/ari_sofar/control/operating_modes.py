@@ -14,6 +14,9 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 APPLICABLE = "applicable"
+OPERATING_MODE_BASE_VALUES = (0, 3)
+PEAK_SHAVING_MODE_VALUE = 4
+OPERATING_MODE_PEAK_SHAVING_VALUES = (0, 3, 4)
 NOT_APPLICABLE = "not_applicable"
 APPLICABILITY_NOT_VERIFIED = "applicability_not_verified"
 AWAITING_PHYSICAL_COMMISSIONING = "awaiting_physical_commissioning"
@@ -279,6 +282,56 @@ EVIDENCE_NOTES = (
 )
 
 
+def peak_shaving_mode4_supported(
+        *, device_id: Any, firmware: Any, protocol_version: Any,
+        control_enabled: bool = True,
+        commissioned_commands: Any = (),
+        persistent_configuration_accepted: bool = False,
+        decision_reference: Any = "") -> bool:
+    """Return whether this exact device is configured for supervised Mode 4.
+
+    Mode 4 support is deliberately device-specific and explicit: it requires
+    the ARI identity/firmware/protocol, control enabled, an explicit accepted
+    persistent-configuration decision reference and the
+    ``peak_shaving_thresholds`` commissioned command. It is never inherited by
+    another configured inverter or an uncommissioned device.
+    """
+    try:
+        commissioned = tuple(commissioned_commands or ())
+    except TypeError:
+        commissioned = ()
+    return bool(
+        control_enabled is True and
+        str(device_id or "") == "inverter_home" and
+        str(firmware or "") == "V120005" and
+        str(protocol_version or "") == "01.36" and
+        bool(persistent_configuration_accepted) and
+        str(decision_reference or "").strip() and
+        "peak_shaving_thresholds" in commissioned)
+
+
+def device_peak_shaving_mode4_supported(device: Any) -> bool:
+    if device is None:
+        return False
+    return peak_shaving_mode4_supported(
+        device_id=getattr(device, "id", None),
+        firmware=getattr(device, "firmware", None),
+        protocol_version=getattr(device, "protocol_version", None),
+        control_enabled=bool(getattr(device, "control_enabled", True)),
+        commissioned_commands=getattr(device, "control_commissioned_commands", ()),
+        persistent_configuration_accepted=bool(getattr(
+            device, "control_peak_shaving_persistent_configuration_accepted",
+            False)),
+        decision_reference=getattr(
+            device, "control_peak_shaving_decision_reference", ""))
+
+
+def device_operating_mode_allowed_values(device: Any) -> tuple[int, ...]:
+    return (OPERATING_MODE_PEAK_SHAVING_VALUES
+            if device_peak_shaving_mode4_supported(device)
+            else OPERATING_MODE_BASE_VALUES)
+
+
 def mode_label(value: int | None) -> str:
     if value is None:
         return "Unverified"
@@ -366,4 +419,8 @@ __all__ = [
     "normalize_mode", "function_mode_applicability",
     "command_mode_applicability", "resolve_operating_mode_status",
     "mode_public_map",
+    "OPERATING_MODE_BASE_VALUES", "PEAK_SHAVING_MODE_VALUE",
+    "OPERATING_MODE_PEAK_SHAVING_VALUES", "peak_shaving_mode4_supported",
+    "device_peak_shaving_mode4_supported",
+    "device_operating_mode_allowed_values",
 ]

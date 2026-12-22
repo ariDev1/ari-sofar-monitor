@@ -149,7 +149,10 @@ catalogue = "sofar_hyd_g3"
 # Peak Shaving 0x1130/4 thresholds are persistent NVM configuration. Only after
 # a separate documented operator decision accepting restoration classification B
 # (restore original mode only; retain configured thresholds; observed original
-# [0,0] not exactly recoverable) may a specific device set both:
+# [0,0] not exactly recoverable) may a specific device set both. On an explicitly
+# accepted/commissioned ARI device this also enables device-specific supervised
+# Mode 4 activation through the exact 0x1110 command chain and explicit session
+# authorization; uncommissioned/other devices remain restricted to modes {0,3}:
 #   peak_shaving_persistent_configuration_accepted = true
 #   peak_shaving_decision_reference = "<operator-decision-reference>"
 # under [devices.control] (or as control_* flat keys). Keep this false on all

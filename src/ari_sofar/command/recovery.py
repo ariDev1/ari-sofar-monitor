@@ -41,6 +41,10 @@ from ari_sofar.command.physical import verify_physical_snapshot
 from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.control.evidence import read_persisted_control_evidence
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
+from ari_sofar.control.operating_modes import (
+    OPERATING_MODE_BASE_VALUES, OPERATING_MODE_PEAK_SHAVING_VALUES,
+    peak_shaving_mode4_supported,
+)
 from ari_sofar.devices import get_device, load_settings
 from ari_sofar.ems.adapter import ProductionMeasurementAdapter
 from ari_sofar.ems.config import load_ems_config
@@ -169,6 +173,28 @@ def _captured_peak_shaving_original(capture) -> dict[str, int] | None:
         raise RecoveryRefused(
             f"Captured Peak Shaving threshold block is invalid: {reason}")
     return values
+
+
+def _capture_operating_mode_allowed_values(capture) -> tuple[int, ...]:
+    """Return the capture-bound mode scope (base {0,3} or ARI {0,3,4})."""
+    accepted = bool(
+        capture.get("peak_shaving_persistent_configuration_accepted") and
+        str(capture.get("peak_restoration_classification") or "").startswith(
+            "B_"))
+    device_id = str(capture.get("device_id") or "")
+    firmware = capture.get("firmware") or (
+        "V120005" if device_id == "inverter_home" else "")
+    protocol = capture.get("protocol_version") or (
+        "01.36" if device_id == "inverter_home" else "")
+    if peak_shaving_mode4_supported(
+            device_id=device_id, firmware=firmware, protocol_version=protocol,
+            control_enabled=True,
+            commissioned_commands=(
+                ("peak_shaving_thresholds",) if accepted else ()),
+            persistent_configuration_accepted=accepted,
+            decision_reference=capture.get("peak_shaving_decision_reference")):
+        return tuple(OPERATING_MODE_PEAK_SHAVING_VALUES)
+    return tuple(OPERATING_MODE_BASE_VALUES)
 
 
 def _capture_schedule_fields(capture) -> tuple[str, ...]:
@@ -376,14 +402,16 @@ def prepare_authorization(capture, *, template_path, authorization_path,
     remote_on_off = _captured_remote_on_off_original(capture)
     if remote_on_off is not None:
         exact.update(remote_on_off)
-    if exact["energy_storage_mode"] not in (0, 3) or any(
+    allowed_modes = _capture_operating_mode_allowed_values(capture)
+    if exact["energy_storage_mode"] not in allowed_modes or any(
             isinstance(value, bool) or not isinstance(value, int)
             for value in exact.values()):
         raise RecoveryRefused("Original has invalid mode or schedule words")
     extended = bool(capture.get("extended_schedule_used"))
     allowed_commands = [
         {"kind": "operating_mode", "register_address": 0x1110,
-         "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+         "width": 1, "function_code": 16,
+         "allowed_values": list(allowed_modes)},
         {"kind": ("passive_schedule_extended" if extended
                   else "passive_schedule"),
          "register_address": 0x1187,
@@ -630,6 +658,7 @@ def production_preflight(base, *, config_path, ems_config_path,
                 original_value=original["energy_storage_mode"],
                 proposed_value=original["energy_storage_mode"],
                 current_value=verified["energy_storage_mode"], action="restore",
+                allowed_mode_values=_capture_operating_mode_allowed_values(capture),
                 changes={"energy_storage_mode": {
                     "original": verified["energy_storage_mode"],
                     "proposed": original["energy_storage_mode"]}})

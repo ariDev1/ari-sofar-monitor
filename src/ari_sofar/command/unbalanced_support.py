@@ -100,7 +100,8 @@ COMMAND_FUNCTION_CODE = 16
 COMMAND_ALLOWED_VALUES = (0, 1)
 OPERATING_MODE_REGISTER_ADDRESS = 0x1110
 OPERATING_MODE_REGISTER_WIDTH = 1
-OPERATING_MODE_ALLOWED_VALUES = (0, 3)
+OPERATING_MODE_BASE_ALLOWED_VALUES = (0, 3)
+OPERATING_MODE_ALLOWED_VALUES = (0, 3, 4)
 PASSIVE_SCHEDULE_REGISTER_ADDRESS = 0x1187
 PASSIVE_SCHEDULE_REGISTER_WIDTH = 6
 PASSIVE_SCHEDULE_FIELDS = ("gdes_w", "blo_w", "bup_w")
@@ -310,7 +311,15 @@ def command_policy_for(register_address: int, allowed_values=None,
             "0x1187 (6 or 10 words), 0x1105, 0x1023 or 0x1130")
     expected = policy.get("allowed_values")
     if expected is not None:
-        if allowed_values is None or tuple(sorted(allowed_values)) != tuple(sorted(expected)):
+        if register_address == OPERATING_MODE_REGISTER_ADDRESS:
+            accepted_sets = (tuple(sorted(OPERATING_MODE_BASE_ALLOWED_VALUES)),
+                             tuple(sorted(OPERATING_MODE_ALLOWED_VALUES)))
+            if allowed_values is None or tuple(sorted(allowed_values)) not in accepted_sets:
+                raise PhysicalCommandError(
+                    "Physical command values for 0x1110 must be exact "
+                    "{0, 3} (default/uncommissioned) or {0, 3, 4} "
+                    "(device-specific explicit ARI mode 4 authorization)")
+        elif allowed_values is None or tuple(sorted(allowed_values)) != tuple(sorted(expected)):
             raise PhysicalCommandError(
                 f"Physical command values for 0x{register_address:04X} must be exact "
                 f"{set(expected)}")
@@ -795,13 +804,25 @@ def parse_physical_command_scope(raw: Any) -> PhysicalCommandScope:
             raise PhysicalCommandError(
                 f"Physical authorization width for 0x{register_address:04X} must be exact {expected_width}")
         values = raw.get("allowed_values")
-        expected_list = list(expected_values)
-        if (not isinstance(values, list) or len(values) != len(expected_list) or
-                any(isinstance(v, bool) or not isinstance(v, int) for v in values) or
-                sorted(values) != sorted(expected_list)):
-            raise PhysicalCommandError(
-                f"Physical authorization values for 0x{register_address:04X} must be "
-                f"exact {set(expected_list)}")
+        if register_address == OPERATING_MODE_REGISTER_ADDRESS:
+            accepted_sets = (sorted(OPERATING_MODE_BASE_ALLOWED_VALUES),
+                             sorted(OPERATING_MODE_ALLOWED_VALUES))
+            if (not isinstance(values, list) or
+                    any(isinstance(v, bool) or not isinstance(v, int)
+                        for v in values) or
+                    sorted(values) not in accepted_sets):
+                raise PhysicalCommandError(
+                    "Physical authorization values for 0x1110 must be exact "
+                    "{0, 3} or, for an explicitly authorized ARI mode-4 "
+                    "session, {0, 3, 4}")
+        else:
+            expected_list = list(expected_values)
+            if (not isinstance(values, list) or len(values) != len(expected_list) or
+                    any(isinstance(v, bool) or not isinstance(v, int) for v in values) or
+                    sorted(values) != sorted(expected_list)):
+                raise PhysicalCommandError(
+                    f"Physical authorization values for 0x{register_address:04X} must be "
+                    f"exact {set(expected_list)}")
         return PhysicalCommandScope(
             kind=expected_kind, register_address=register_address,
             register_width=expected_width, function_code=COMMAND_FUNCTION_CODE,
@@ -1466,6 +1487,9 @@ def load_physical_command_authorization(
                           if scope.register_address == OPERATING_MODE_REGISTER_ADDRESS)
         if mode_scope.kind != "operating_mode":
             raise PhysicalCommandError("Restoration mode scope kind is invalid")
+        if original["energy_storage_mode"] not in mode_scope.allowed_values:
+            raise PhysicalCommandError(
+                "Restoration mode scope must include the captured original mode")
         if has_remote_original:
             remote_scope = next(scope for scope in scopes
                                 if scope.register_address == REMOTE_POWER_BLOCK_ADDRESS)
@@ -2243,8 +2267,15 @@ def evaluate_operating_mode_preflight(
     current_value: Any = None,
     current_verified_at: str | None = None,
     action: str = "apply", now: datetime | None = None,
+    allowed_mode_values: Any = None,
 ) -> dict[str, Any]:
-    """Command-specific safety/evidence preflight for exact ``0x1110/1`` FC16 {0,3}.
+    """Command-specific safety/evidence preflight for exact ``0x1110/1`` FC16.
+
+    The default device scope is Self-use 0 / Passive 3. ARI with explicit
+    per-device persistent Peak Shaving acceptance and commissioned
+    ``peak_shaving_thresholds`` may explicitly authorize mode 4 through the
+    ``allowed_mode_values=(0, 3, 4)`` call path; all other devices remain
+    restricted to {0,3}.
 
     Resolves the operating-mode transition requirements without requiring the
     unrelated 0x1038 installer configuration.  Entering Passive Mode with the
@@ -2266,6 +2297,21 @@ def evaluate_operating_mode_preflight(
     def warn(code: str, detail: str, **extra):
         warnings.append({"code": code, "detail": detail, **extra})
 
+    if allowed_mode_values is None:
+        allowed_modes = tuple(OPERATING_MODE_BASE_ALLOWED_VALUES)
+    else:
+        try:
+            allowed_modes = tuple(sorted(int(value) for value in allowed_mode_values))
+        except (TypeError, ValueError):
+            allowed_modes = ()
+    if allowed_modes not in (
+            tuple(sorted(OPERATING_MODE_BASE_ALLOWED_VALUES)),
+            tuple(sorted(OPERATING_MODE_ALLOWED_VALUES))):
+        block("operating_mode_allowed_values_invalid",
+              "Supported operating-mode values must be exact {0,3} or "
+              "{0,3,4} for accepted ARI mode 4")
+        allowed_modes = tuple(OPERATING_MODE_BASE_ALLOWED_VALUES)
+
     if authorization is None:
         block("physical_authorization_missing",
               "No short-lived owner-only physical write authorization file exists")
@@ -2274,12 +2320,29 @@ def evaluate_operating_mode_preflight(
             block, authorization, device_id=device_id, firmware=firmware,
             protocol_version=protocol_version,
             gateway_channel=gateway_channel)
+        mode_scope = authorization.scope_for(
+            OPERATING_MODE_REGISTER_ADDRESS, OPERATING_MODE_REGISTER_WIDTH)
+        scope_values = (set(mode_scope.allowed_values)
+                        if mode_scope is not None and
+                        mode_scope.kind == "operating_mode" else None)
+        required_scope_values = set(OPERATING_MODE_BASE_ALLOWED_VALUES)
+        # Only require 4 in the active scope when the operation actually
+        # involves mode 4. Legacy [0,3] authorization remains valid for
+        # mode 0/3 operations on a mode-4-capable ARI device.
+        if 4 in (original_value, current_value, proposed_value):
+            required_scope_values.add(4)
         if authorization.function_code != COMMAND_FUNCTION_CODE or \
-                not authorization.has_scope(OPERATING_MODE_REGISTER_ADDRESS,
-                                            OPERATING_MODE_REGISTER_WIDTH,
-                                            OPERATING_MODE_ALLOWED_VALUES):
+                scope_values is None or \
+                not required_scope_values.issubset(scope_values):
             block("physical_authorization_scope_mismatch",
-                  "Physical authorization does not match exact 0x1110 FC16 {0,3}")
+                  "Physical authorization does not match exact 0x1110 FC16 "
+                  f"{sorted(required_scope_values)}"
+                  + ("; mode 4 requires an explicit 0x1110 scope containing 4"
+                     if 4 in required_scope_values else ""))
+        elif 4 in scope_values and 4 not in allowed_modes:
+            block("operating_mode_scope_exceeds_device_support",
+                  "Physical authorization includes mode 4 but this device is "
+                  "not explicitly configured/commissioned for Mode 4")
         if not authorization.operator_on_site or not \
                 authorization.independent_shutdown_ready or not \
                 authorization.explicit_write_authorization:
@@ -2313,9 +2376,22 @@ def evaluate_operating_mode_preflight(
     for label, value in (("original", original_value),
                          ("last_verified_applied", last_verified),
                          ("proposed", proposed_value)):
-        if isinstance(value, bool) or value not in OPERATING_MODE_ALLOWED_VALUES:
+        if isinstance(value, bool) or value not in allowed_modes:
             block("operating_mode_value_not_allowed",
-                  f"{label} value {value!r} is outside exact {{0, 3}}")
+                  f"{label} value {value!r} is outside exact "
+                  f"{set(allowed_modes)}")
+    if 4 in (original_value, last_verified, proposed_value):
+        if 4 not in allowed_modes or not (
+                device_id == PHYSICAL_DEVICE_ID and
+                firmware == PHYSICAL_FIRMWARE and
+                (protocol_version in (None, PHYSICAL_PROTOCOL_VERSION))):
+            block("operating_mode_peak_shaving_4_not_supported_for_device",
+                  "Peak Shaving mode 4 is restricted to explicitly "
+                  "configured/commissioned ARI V120005/01.36; no other or "
+                  "uncommissioned device may write mode 4",
+                  device_id=device_id, firmware=firmware,
+                  protocol_version=protocol_version,
+                  allowed_modes=list(allowed_modes))
     if action == "apply" and last_verified == proposed_value:
         block("operating_mode_no_transition",
               "Proposed mode equals last verified applied mode; no write is needed")
@@ -2337,6 +2413,21 @@ def evaluate_operating_mode_preflight(
               "Passive timeout/scheduling registers supported")
 
     config = evidence.get("configuration_readback") or {}
+    if proposed_value == 4:
+        stored_peak = peak_shaving_values_from_config(config)
+        if not peak_shaving_values_in_manufacturer_range(stored_peak):
+            block("peak_shaving_mode_4_requires_configured_thresholds",
+                  "Peak Shaving mode 4 requires configured 0x1130/4 import/export "
+                  "thresholds within manufacturer-safe 100..65535 W (configure "
+                  "thresholds in verified Self-use mode 0 before entering mode 4)",
+                  thresholds=dict(stored_peak))
+        warn("peak_shaving_mode_4_runtime_and_ordering_note",
+             "Mode 4 activation enters the firmware Peak Shaving runtime builder, "
+             "which uses P4=export threshold, P5=-import threshold and model-scaled "
+             "Pmax. Thresholds must already be configured in verified Self-use mode "
+             "0; do not write 0x1130/4 while mode 4 is active. Actual electrical "
+             "direction/transient response remains subject to supervised verification.",
+             thresholds=dict(stored_peak))
     persisted_mode_record = (config.get("energy_storage_mode") or
                              config.get("energy_management_mode"))
     persisted_mode = _record_int(persisted_mode_record)
@@ -2358,7 +2449,7 @@ def evaluate_operating_mode_preflight(
                   restoration_target=proposed_value,
                   snapshot_original=original_value)
     elif persisted_mode != last_verified:
-        if stale_persisted_mode and persisted_mode in OPERATING_MODE_ALLOWED_VALUES:
+        if stale_persisted_mode and persisted_mode in allowed_modes:
             warn("persisted_operating_mode_evidence_stale",
                  "Persisted 0x1110 readback predates the last verified physical "
                  "command; fresh pre-write gateway readback will verify the live "
@@ -2510,9 +2601,10 @@ def evaluate_operating_mode_preflight(
     stale_frame_mode = bool(
         verified_at is not None and mode_observed_at_ts is not None and
         mode_observed_at_ts <= verified_at)
-    if mode_value not in OPERATING_MODE_ALLOWED_VALUES:
+    if mode_value not in allowed_modes:
         block("operating_mode_outside_command_scope",
-              f"Energy storage mode {mode_value!r} is outside documented self-use/Passive scope")
+              f"Energy storage mode {mode_value!r} is outside the reviewed "
+              f"device command scope {allowed_modes}")
     elif action == "apply" and mode_value != last_verified:
         if stale_frame_mode:
             warn("operating_mode_frame_evidence_stale",
@@ -2603,7 +2695,9 @@ def evaluate_operating_mode_preflight(
         "status": "READY_FOR_EXPLICIT_PHYSICAL_COMMAND" if not blockers else "BLOCKED",
         "ready": not blockers,
         "physical_execution_available": not blockers,
-        "command_scope": "0x1110/1 FC16 values {0,3}",
+        "command_scope": (
+            "0x1110/1 FC16 values {0,3,4}"
+            if 4 in allowed_modes else "0x1110/1 FC16 values {0,3}"),
         "blockers": blockers,
         "blocker_codes": [item["code"] for item in blockers],
         "warnings": warnings,
@@ -2616,6 +2710,8 @@ def evaluate_operating_mode_preflight(
             "persisted_observed": persisted_mode,
             "proposed": proposed_value,
             "action": action,
+            "allowed_mode_values": list(allowed_modes),
+            "peak_shaving_mode_4_enabled": 4 in allowed_modes,
         },
         "stored_passive_schedule": schedule if schedule_fresh else None,
         "stored_passive_schedule_observed": schedule_observed,
@@ -2629,12 +2725,15 @@ def evaluate_operating_mode_preflight(
             "restoration_action": "FC16 0x1110 -> captured original mode under same authorization",
             "restoration_is_independent_electrical_shutdown": False,
         },
-        "note": ("Command-specific preflight for exact 0x1110/1 FC16 {0,3}. "
-                 "Unrelated 0x1038 installer-configuration write acceptance, six/ten-word "
-                 "Passive block write width and 0x118D/0x118F write semantics are not "
-                 "required for this single mode write, but stored schedule readbacks, "
-                 "timeout/fallback/restoration implications, active faults, BMS protection "
-                 "and fresh electrical measurements are checked."),
+        "note": ("Command-specific preflight for exact 0x1110/1 FC16 "
+                 + ("{0,3,4} (device-specific ARI Peak Shaving mode 4). "
+                    if 4 in allowed_modes else "{0,3}. ")
+                 + "Unrelated 0x1038 installer-configuration write acceptance, "
+                 "six/ten-word Passive block write width and 0x118D/0x118F write "
+                 "semantics are not required for this single mode write, but stored "
+                 "schedule readbacks, timeout/fallback/restoration implications, "
+                 "configured Peak Shaving thresholds (for mode 4), active faults, "
+                 "BMS protection and fresh electrical measurements are checked."),
     }
 
 
@@ -3376,14 +3475,38 @@ def build_physical_operating_mode_plan(device_id: str, firmware: str, *,
                                        value: int, original_value: int,
                                        protocol_version: str | None = None,
                                        gateway_channel: str | None = None,
-                                       slave_id: int | None = None
+                                       slave_id: int | None = None,
+                                       allowed_mode_values: Any = None
                                        ) -> dict[str, Any]:
-    """Return the exact reviewed plan for single-register FC16 0x1110 {0,3}."""
-    if isinstance(value, bool) or value not in OPERATING_MODE_ALLOWED_VALUES:
-        raise PhysicalCommandError("Operating mode value must be 0 or 3")
+    """Return the exact reviewed plan for single-register FC16 0x1110."""
+    if allowed_mode_values is None:
+        allowed_modes = tuple(OPERATING_MODE_BASE_ALLOWED_VALUES)
+    else:
+        try:
+            allowed_modes = tuple(sorted(int(item) for item in allowed_mode_values))
+        except (TypeError, ValueError):
+            allowed_modes = ()
+    if allowed_modes not in (
+            tuple(sorted(OPERATING_MODE_BASE_ALLOWED_VALUES)),
+            tuple(sorted(OPERATING_MODE_ALLOWED_VALUES))):
+        raise PhysicalCommandError(
+            "Operating mode allowed values must be exact {0,3} or {0,3,4}")
+    if isinstance(value, bool) or value not in allowed_modes:
+        raise PhysicalCommandError(
+            f"Operating mode value {value!r} is outside exact {set(allowed_modes)}")
     if isinstance(original_value, bool) or \
-            original_value not in OPERATING_MODE_ALLOWED_VALUES:
-        raise PhysicalCommandError("Captured original operating mode must be 0 or 3")
+            original_value not in allowed_modes:
+        raise PhysicalCommandError(
+            "Captured original operating mode must be in exact "
+            f"{set(allowed_modes)}")
+    if 4 in (value, original_value):
+        if 4 not in allowed_modes or not (
+                device_id == PHYSICAL_DEVICE_ID and
+                firmware == PHYSICAL_FIRMWARE and
+                (protocol_version in (None, PHYSICAL_PROTOCOL_VERSION))):
+            raise PhysicalCommandError(
+                "Peak Shaving mode 4 is restricted to explicitly configured/"
+                "commissioned ARI V120005/01.36")
     if not isinstance(device_id, str) or not device_id.strip() or \
             not isinstance(firmware, str) or not firmware.strip():
         raise PhysicalCommandError("Plan identity requires configured device_id and firmware")
@@ -3405,12 +3528,25 @@ def build_physical_operating_mode_plan(device_id: str, firmware: str, *,
         "register_hex": "0x1110",
         "proposed_value": {"energy_storage_mode": value},
         "raw_encoded_words": [value],
-        "encoding": "U16 0 self-use / 3 Passive (restricted policy {0,3})",
+        "encoding": (
+            "U16 0 self-use / 3 Passive / 4 Peak Shaving (device-specific "
+            "explicit ARI policy {0,3,4})"
+            if 4 in allowed_modes else
+            "U16 0 self-use / 3 Passive (restricted policy {0,3})"),
         "unit": "mode",
         "original_value": {"energy_storage_mode": original_value},
         "expected_readback": {"raw_words": [value],
                               "decoded": {"energy_storage_mode": value}},
         "expected_electrical_response": (
+            "Mode 4 enters Peak Shaving using already-configured persistent "
+            "0x1130/4 import/export thresholds. The firmware mode-4 runtime "
+            "builder uses P4=export threshold, P5=-import threshold and "
+            "model-scaled Pmax; thresholds must be configured in verified "
+            "Self-use mode 0 before entering mode 4. Class-B restoration returns "
+            "to the captured original operating mode and retains configured "
+            "thresholds. Actual grid/battery/transient response remains subject "
+            "to supervised verification."
+            if value == 4 else
             "Mode 3 enters Passive Mode using the currently stored Gdes/Blo/Bup, "
             "allowed feed-in/import, timeout and fallback parameters. Zero stored "
             "values are active setpoints (zero grid target, zero battery window, "
@@ -3428,8 +3564,13 @@ def build_physical_operating_mode_plan(device_id: str, firmware: str, *,
         },
         "abort_conditions": [
             "owner authorization missing/invalid/expired or operator/shutdown confirmations false",
-            "authorization scope is not exact 0x1110/1 FC16 {0,3}",
-            "pre-write fresh 0x1110 readback mismatch or outside {0,3}",
+            "authorization scope does not match exact 0x1110/1 FC16 allowed modes "
+            + ("{0,3,4}" if 4 in allowed_modes else "{0,3}"),
+            "pre-write fresh 0x1110 readback mismatch or outside reviewed "
+            + ("{0,3,4}" if 4 in allowed_modes else "{0,3}"),
+            *(["mode 4 requires configured manufacturer-safe 100..65535 W thresholds",
+               "mode 4 is restricted to explicitly configured/commissioned ARI V120005/01.36"]
+              if value == 4 else []),
             "remote1 mask missing/unsupported for 0x1110 or remote3 stored-schedule mask missing/unsupported",
             "stored Passive schedule/timeout readbacks missing/stale or Blo > Bup",
             "any active/unmapped fault bit or BMS protection bit",
@@ -5267,7 +5408,8 @@ def build_physical_command_plan(device_id: str, firmware: str, *, value: int,
                                 register_width: int | None = None,
                                 protocol_version: str | None = None,
                                 gateway_channel: str | None = None,
-                                slave_id: int | None = None
+                                slave_id: int | None = None,
+                                allowed_mode_values: Any = None
                                 ) -> dict[str, Any]:
     """Return the exact reviewed plan for a supported physical command."""
     identity = {
@@ -5278,7 +5420,7 @@ def build_physical_command_plan(device_id: str, firmware: str, *, value: int,
     if register_address == OPERATING_MODE_REGISTER_ADDRESS:
         return build_physical_operating_mode_plan(
             device_id, firmware, value=value, original_value=original_value,
-            **identity)
+            allowed_mode_values=allowed_mode_values, **identity)
     if register_address == PASSIVE_SCHEDULE_REGISTER_ADDRESS:
         extended = (
             register_width == PASSIVE_EXTENDED_REGISTER_WIDTH or
@@ -5385,7 +5527,8 @@ __all__ = [
     "PHYSICAL_CHANNEL", "PHYSICAL_SLAVE_ID", "COMMAND_REGISTER_ADDRESS",
     "COMMAND_REGISTER_WIDTH", "COMMAND_FUNCTION_CODE", "COMMAND_ALLOWED_VALUES",
     "OPERATING_MODE_REGISTER_ADDRESS", "OPERATING_MODE_REGISTER_WIDTH",
-    "OPERATING_MODE_ALLOWED_VALUES", "PASSIVE_SCHEDULE_REGISTER_ADDRESS",
+    "OPERATING_MODE_ALLOWED_VALUES", "OPERATING_MODE_BASE_ALLOWED_VALUES",
+    "PASSIVE_SCHEDULE_REGISTER_ADDRESS",
     "PASSIVE_SCHEDULE_REGISTER_WIDTH", "PASSIVE_SCHEDULE_FIELDS",
     "PASSIVE_SCHEDULE_MAX_ABS_W", "PASSIVE_EXTENDED_REGISTER_ADDRESS",
     "PASSIVE_EXTENDED_REGISTER_WIDTH", "PASSIVE_EXTENDED_FIELDS",

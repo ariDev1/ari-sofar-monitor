@@ -494,3 +494,91 @@ physically established and keep automatic physical execution blocked.
 4. Operator authorizes the session interactively in Viewer (explicit
    persistent Peak Shaving opt-in and on-site/shutdown/write acknowledgements);
    no authorization file is pre-created.
+
+
+## 10. §9.31 Critical Mode 4 command-chain correction (2026-12-22)
+
+Correction to §9.30: the first classification-B implementation still left
+actual Mode 4 activation incomplete (`0x1110` gateway rule and command chain
+restricted to `{0,3}`; the classification-B test entered Passive mode 3 instead
+of Peak Shaving mode 4). This is corrected without any deployment, gateway
+restart or physical inverter command.
+
+### 10.1 Device-specific explicit Mode 4 command chain
+
+- **Device configuration gate:** Mode 4 is enabled only when the selected device
+  is the exact ARI identity (`inverter_home`, `V120005`, `01.36`) with control
+  enabled, accepted persistent Peak Shaving configuration
+  (`control_peak_shaving_persistent_configuration_accepted = true`), a non-empty
+  `control_peak_shaving_decision_reference` and commissioned
+  `peak_shaving_thresholds`. The helper never inherits across devices;
+  uncommissioned devices and Labor retain exact `{0,3}`.
+- **Command/preflight chain:** `OPERATING_MODE_ALLOWED_VALUES` now includes 4
+  for device-specific callers, while base/uncommissioned scopes remain `{0,3}`.
+  `evaluate_operating_mode_preflight` and `build_physical_operating_mode_plan`
+  accept device-specific `{0,3,4}` only with explicit authorization scope
+  containing 4 and exact ARI identity. Mode 4 apply additionally requires
+  configured `0x1130/4` thresholds inside manufacturer-safe `100..65535` W
+  (enforcing Self-use threshold configuration before Mode 4), fresh BMS/fault/
+  electrical protections and gateway rule allowed values containing 4.
+- **Authorization:** Existing `peak_shaving_thresholds` opt-in remains
+  backward-compatible and, when the ARI device and gateway rule permit Mode 4,
+  widens the session's operating-mode scope to explicit `[0,3,4]`; the explicit
+  `peak_shaving_mode` request field allows separate opt-in/opt-out. Explicit
+  mode-4 opt-in fails closed (`peak_shaving_mode_unavailable`) on
+  uncommissioned devices or when the deployed gateway rule lacks value 4.
+  Restoration-only renewal includes `[0,3,4]` for the configured ARI device so
+  mode 4 can return to captured original Self-use 0; Original Peak thresholds
+  remain excluded under class B.
+- **Gateway configuration:** Production gateway config validation accepts
+  `0x1110` `allowed_values = [0, 3, 4]` only for the exact ARI identity and
+  retains `{0,3}` for all other/uncommissioned devices; the exact four-word
+  `0x1130/4` peak rule remains bounded `[100,65535]` W. Capability matching
+  recognizes both rule shapes and mode-4 availability requires the explicit
+  ARI rule.
+- **Viewer:** Existing compact Peak Shaving opt-in explicitly requests Mode 4
+  authorization when offered and displays Self-use 0 / Passive 3 / Peak Shaving
+  4 scope and restoration-B retained-threshold messaging; uncommissioned devices
+  keep the prior restriction.
+- **Restore/recovery:** Interactive Restore & finish and standalone recovery
+  restore the captured original mode 0 only, retain configured thresholds
+  300/400 W, write no thresholds, and emit retained-threshold audit/journal
+  events. Failure (readback mismatch/uncertain write reconciliation),
+  cancellation/expiry (fail closed before Mode 4 write), restoration renewal
+  and authorization boundaries are covered by synthetic tests.
+
+### 10.2 Actual virtual serial/Modbus gateway bench sequence
+
+`tests/test_peak_shaving_mode4_gateway_bench.py` runs the complete sequence over
+an actual PTY virtual serial port + Modbus RTU slave emulator + production
+gateway HTTP command endpoint (real Modbus FC16/FC03 framing and gateway rules,
+not a direct in-memory apply):
+
+1. Self-use 0 verified readback.
+2. Persistent `0x1130/4` import/export thresholds 300/400 W written over FC16
+   and verified by immediate FC03 readback.
+3. Peak Shaving mode 4 written via `0x1110/1` over FC16 after threshold
+   verification in Self-use; immediate readback verified `[4]`; bench registers
+   `0x1110=4` and thresholds remain `(300,400)`.
+4. Restore & finish writes `0x1110=0`, immediate readback verified `[0]`, state
+   returns to Self-use 0, thresholds remain `(300,400)`, original `[0,0]`
+   preserved in audit and explicit retention event recorded; no threshold
+   restoration write occurs.
+
+Additional tests cover Mode 4 readback-mismatch failure/uncertain-write
+reconciliation, expired/cancelled authorization and restoration-only renewal,
+explicit authorization opt-in/opt-out/refusal on uncommissioned devices and
+missing gateway mode-4 rule, standalone class-B mode-4 recovery, preflight/
+plan restrictions, and compact Viewer authorization/retained-threshold text.
+
+### 10.3 Proposed live gateway config verification and remaining blockers
+
+The private proposed ARI gateway config
+`.private-evidence/peak-shaving-commissioning-20261222/ari-gateway.toml.proposed`
+was updated and validated with `load_gateway_config`: 7 rules including
+`0x1110` allowed `[0, 3, 4]` and exact `0x1130/4` peak rule `[100,65535]` W,
+matching the rules exercised by the real virtual gateway bench test.
+Production/Omarchy were not modified or restarted. Remaining blockers are the
+separately authorized deployment/restart of the updated gateway rule and ARI
+device config, followed by supervised physical evaluation of real transient/
+electrical/BMS/ACK behaviour; no physical inverter command was transmitted.

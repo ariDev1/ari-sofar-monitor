@@ -489,7 +489,10 @@ production uses `device_id = "inverter_lab"`, `firmware = "V112351"`,
 `protocol_version = "01.08"`, port `18081`. Both use the same reviewed exact
 rule families: scalar `0x1038/1` FC16 `allowed_values = [0, 1]`;
 scalar `0x1104/1` FC16 `allowed_values = [0, 1]`; scalar `0x1110/1` FC16
-`allowed_values = [0, 3]`; six-word `0x1187/6` FC16 with
+`allowed_values = [0, 3]`, or explicitly reviewed `[0, 3, 4]` only for the
+configured ARI identity (`inverter_home`, `V120005`, `01.36`) to permit
+supervised Mode 4 activation while other/uncommissioned devices stay `[0, 3]`;
+six-word `0x1187/6` FC16 with
 `gdes`/`blo`/`bup` bounds (`require_blo_le_bup`); contiguous five-word
 `0x1105/5` FC16 `remote_power_block` with exact `field_bounds` for
 `power_control_flags` `0..7`, `active_export_limit_raw` `0..1000`,

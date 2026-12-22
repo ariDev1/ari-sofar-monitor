@@ -15,6 +15,9 @@ from ari_sofar.control.faults import classify_bms_alarm_status, classify_fault_s
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY, FreshnessPolicy
 from ari_sofar.control.models import (ControlReadinessStatus, ReadinessBlocker,
                      ReadinessReport)
+from ari_sofar.control.operating_modes import (
+    device_peak_shaving_mode4_supported,
+)
 from ari_sofar.control.registers import (REMOTE1_MASK_ADDRESS, REMOTE3_MASK_ADDRESS,
                         mask_self_bits_set, mask_supports_address,
                         parse_mask_evidence)
@@ -406,11 +409,16 @@ def evaluate_control_readiness(
         operating_mode.update(
             status="available",
             mode_name=mode_names[int(mode_measurement.value)],
-            passive_mode_active=(int(mode_measurement.value) == 3))
-        if int(mode_measurement.value) not in (0, 3):
+            passive_mode_active=(int(mode_measurement.value) == 3),
+            peak_shaving_mode_active=(int(mode_measurement.value) == 4))
+        allowed_modes = ((0, 3, 4) if device_peak_shaving_mode4_supported(device)
+                         else (0, 3))
+        if int(mode_measurement.value) not in allowed_modes:
             block("energy_management_mode_not_supported_for_control",
                   "BLOCKED_BY_CONFIGURATION", "operating_mode",
-                  "only self-use (0) baseline or Passive (3) is in initial command scope",
+                  "only self-use (0) baseline or Passive (3) is in the "
+                  "uncommissioned command scope; mode 4 requires explicit "
+                  "device-specific ARI configuration/commissioning",
                   value=mode_measurement.value)
 
     # Operating state.

@@ -329,7 +329,9 @@ _CONTROL_CAVEATS = {
         "physically command-verified for register readback/restoration."),
     "operating_mode": (
         "V120/V112 share the documented 0x1110 mode values; Self-use and "
-        "Passive command readback is verified on ARI only."),
+        "Passive command readback is verified on ARI, and device-specific "
+        "supervised Mode 4 support is implemented for the explicitly configured/"
+        "authorized ARI identity; uncommissioned devices remain {0,3}."),
     "passive_schedule": (
         "Six-word 0x1187/6 Gdes/Blo/Bup is physically command-verified on ARI; "
         "V120/V112 dynamic tracking and interaction with Unbalanced Support "
@@ -343,9 +345,11 @@ _CONTROL_CAVEATS = {
         "runtime builder. Immediate P5=+threshold1 with fixed +/-10/15/20 kW "
         "limits conflicts with runtime P5=-threshold1 and model-scaled Pmax. "
         "Thresholds persist in NVM; observed [0,0,0,0] is not restorable via "
-        "V120005 (<100 W rejected). 0x1134/0x1135 mask-unsupported. Direction/"
-        "sign names conflict between 2021 and V1.41/V1.43; no physical write "
-        "or mode activation is offered."),
+        "V120005 (<100 W rejected). 0x1134/0x1135 mask-unsupported. Direction "
+        "is statically reconciled (0x1130 import/purchase, 0x1132 export/sell); "
+        "device-specific ARI classification-B configuration and supervised "
+        "Mode 4 activation require explicit acceptance/authorization and "
+        "deployed gateway rules."),
 }
 
 

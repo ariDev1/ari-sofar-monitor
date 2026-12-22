@@ -16,9 +16,12 @@ from ari_sofar.control.firmware_semantics import (
     firmware_semantics_summary, control_applicability_notes)
 from ari_sofar.control.operating_modes import (
     APPLICABLE, COMMAND_MODE_APPLICABILITY, EVIDENCE_NOTES,
-    FUNCTION_MODE_APPLICABILITY, OPERATING_MODES, STATUS_LABELS,
-    command_mode_applicability, function_mode_applicability, mode_label,
-    mode_public_map, normalize_mode, resolve_operating_mode_status,
+    FUNCTION_MODE_APPLICABILITY, OPERATING_MODES,
+    OPERATING_MODE_PEAK_SHAVING_VALUES, STATUS_LABELS,
+    command_mode_applicability, device_operating_mode_allowed_values,
+    device_peak_shaving_mode4_supported, function_mode_applicability,
+    mode_label, mode_public_map, normalize_mode,
+    resolve_operating_mode_status,
 )
 
 
@@ -279,12 +282,14 @@ CONTROL_COMMISSIONING_EVIDENCE = (
 COMMAND_DEFINITIONS = (
     CommandDefinition(
         id="operating_mode",
-        label="Self-use / Passive operating mode",
+        label="Self-use / Passive / ARI Peak Shaving operating mode",
         kind="operating_mode",
-        register_address=0x1110, width=1, allowed_values=(0, 3),
+        register_address=0x1110, width=1, allowed_values=(0, 3, 4),
         category="operating_mode_selection",
         mask_name="remote1_mask", mask_address=0x1100,
-        note="Single-word FC16 mode selection; Self-use 0 and Passive 3."),
+        note=("Single-word FC16 mode selection; Self-use 0 and Passive 3 "
+              "globally, with Mode 4 only for the explicitly configured/"
+              "commissioned ARI identity and explicit session authorization.")),
     CommandDefinition(
         id="passive_schedule",
         label="Gdes / Blo / Bup Passive scheduling",
@@ -366,13 +371,16 @@ COMMAND_DEFINITIONS = (
         note=("Declarative Peak Shaving group: one atomic four-word FC16 "
               "0x1130/4 block of two high-word-first U32 threshold fields in W. "
               "Manufacturer-safe range 100..65535 W (not the firmware internal "
-              "655000 bound). 2021 names/directions conflict with V1.41/V1.43, "
-              "thresholds persist in NVM, and mode 0 does not clear them; "
-              "observed ARI/Labor [0,0,0,0] is not restorable under the "
+              "655000 bound). Direction reconciled: 0x1130 grid import/purchase "
+              "(battery discharge) and 0x1132 grid export/sell (battery charge). "
+              "Thresholds persist in NVM, and mode 0 does not clear them; "
+              "observed ARI/Labor [0,0,0,0] is not exactly restorable under the "
               "documented handler. Configure thresholds in verified Self-use "
-              "before activating mode 4. Physical threshold writes remain "
-              "unavailable pending a documented operator decision; no gateway "
-              "rule/deployment change is made by this software.")),
+              "before activating mode 4. ARI device-specific classification-B "
+              "persistent configuration and supervised Mode 4 activation are "
+              "implemented behind explicit per-device acceptance, session "
+              "authorization and exact gateway rules; no deployment occurs by "
+              "this software.")),
 )
 
 COMMAND_BY_ID = {item.id: item for item in COMMAND_DEFINITIONS}
@@ -558,6 +566,8 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
         authorized_kinds = set(active_authorization_kinds)
     profile = resolve_firmware_profile(device)
     current_mode = normalize_mode(current_operating_mode)
+    peak_shaving_mode4 = device_peak_shaving_mode4_supported(device)
+    device_mode_values = device_operating_mode_allowed_values(device)
     transport = _transport_capability(device, profile)
     control_enabled = bool(getattr(device, "control_enabled", True))
     raw_explicit = getattr(device, "control_commissioned_commands", None)
@@ -670,6 +680,10 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             mask_status = "declared_supported"
         else:
             mask_status = "declared_unsupported"
+        allowed_values = list(
+            device_mode_values
+            if definition.id == "operating_mode"
+            else definition.allowed_values)
         commands.append({
             "id": definition.id,
             "label": definition.label,
@@ -679,7 +693,7 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "register_hex": f"0x{definition.register_address:04X}",
             "width": definition.width,
             "function_code": definition.function_code,
-            "allowed_values": list(definition.allowed_values),
+            "allowed_values": allowed_values,
             "implemented": bool(definition.implemented),
             "software_implemented": bool(definition.implemented),
             "firmware_registered": bool(registered),
@@ -724,7 +738,15 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
 
     for command in commands:
         applicability_map = _command_applicability_map(command["id"])
-        current_cell = command_mode_applicability(command["id"], current_mode)
+        if command["id"] == "operating_mode" and peak_shaving_mode4:
+            # Only the explicitly configured/commissioned ARI device may use
+            # mode 4; all other commands/devices retain the legacy matrix.
+            applicability_map = {
+                **applicability_map, "4": APPLICABLE}
+        current_cell = (APPLICABLE
+                        if command["id"] == "operating_mode" and
+                        peak_shaving_mode4 and current_mode == 4 else
+                        command_mode_applicability(command["id"], current_mode))
         mode_status, mode_reasons = resolve_operating_mode_status(
             current_cell, command, bool(command["commissioned"]))
         command.update({
@@ -851,13 +873,35 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
         }
         for item in commands
     ]
+    mode_definitions = []
+    for item in OPERATING_MODES:
+        entry = dict(item)
+        if entry["value"] == 4 and peak_shaving_mode4:
+            entry = {
+                **entry,
+                "offered": True,
+                "commissioned": True,
+                "status": APPLICABLE,
+                "device_specific_authorization": (
+                    "ARI V120005/01.36 explicit persistent-configuration "
+                    "acceptance + commissioned peak_shaving_thresholds + "
+                    "explicit per-session mode-4 authorization"),
+                "documentation": (
+                    "Supervised ARI mode 4 support is implemented through the "
+                    "reviewed 0x1110/1 FC16 command chain with explicit device "
+                    "configuration, authorization scope, preflight, gateway "
+                    "rule, readback and class-B original-mode restoration."),
+            }
+        mode_definitions.append(entry)
     operating_mode_compatibility = {
         "schema": "operating_mode_compatibility_v1",
         "current_mode": current_mode,
         "current_mode_label": mode_label(current_mode),
         "current_mode_verified": current_mode is not None,
+        "peak_shaving_mode_4_supported": peak_shaving_mode4,
+        "allowed_operating_modes": list(device_mode_values),
         "status_labels": dict(STATUS_LABELS),
-        "modes": [dict(item) for item in OPERATING_MODES],
+        "modes": mode_definitions,
         "functions": mode_functions,
         "commands": mode_commands,
         "evidence": list(EVIDENCE_NOTES),

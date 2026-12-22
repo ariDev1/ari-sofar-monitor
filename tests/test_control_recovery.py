@@ -277,6 +277,128 @@ def test_standalone_class_b_restoration_restores_mode_only_retains_thresholds(
     assert not auth_path.exists()
 
 
+def test_standalone_class_b_mode4_recovery_restores_self_use_retains_thresholds(
+        tmp_path, monkeypatch):
+    capture = dict(_capture(tmp_path))
+    capture.pop("capture_sha256")
+    capture["original_values"] = {
+        **capture["original_values"],
+        "peak_shaving_threshold_1_w": 0,
+        "peak_shaving_threshold_2_w": 0}
+    capture["current_verified_values"] = {
+        "energy_storage_mode": 4, "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+        "peak_shaving_threshold_1_w": 300,
+        "peak_shaving_threshold_2_w": 400}
+    capture["peak_shaving_thresholds_used"] = True
+    capture["peak_shaving_persistent_configuration_accepted"] = True
+    capture["peak_restoration_classification"] = (
+        "B_persistent_threshold_change_accepted_mode_only_restore")
+    capture["peak_shaving_decision_reference"] = "ARI-DEC-PEAK-20261222"
+    capture["capture_sha256"] = recovery._digest(capture)
+    capture_path = tmp_path / "captured-class-b-mode4.json"
+    recovery._atomic_new(capture_path, capture)
+    capture = recovery.load_capture(capture_path)
+    token = tmp_path / "token"
+    token.write_text("synthetic-token\n")
+    token.chmod(0o600)
+    template = tmp_path / "template.json"
+    recovery._atomic_new(template, {
+        "gateway_address": "127.0.0.1", "gateway_port": 18080,
+        "gateway_channel": "inverter_1",
+        "expected_serial_path": "/dev/serial/by-id/usb-SYNTHETIC",
+        "command_token_file": str(token)})
+    auth_path = tmp_path / "restoration-b-mode4-authorization.json"
+    auth = recovery.prepare_authorization(
+        capture, template_path=template, authorization_path=auth_path,
+        operator="owner", operator_on_site=True,
+        independent_shutdown_ready=True, explicit_write_authorization=True)
+    assert auth.recovery_original == {
+        "energy_storage_mode": 0, "gdes_w": 0, "blo_w": 0, "bup_w": 0}
+    mode_scope = next(scope for scope in auth.command_scopes
+                      if scope.kind == "operating_mode")
+    assert mode_scope.allowed_values == (0, 3, 4)
+    assert all(item.kind != "peak_shaving_thresholds"
+               for item in auth.command_scopes)
+
+    audit = tmp_path / "control-audit.sqlite"
+    store = ControlAuditStore(audit)
+    sid = store.begin_session(device_id="inverter_home", firmware="V120005",
+                              operator="owner")
+    store.db.execute("UPDATE control_sessions SET session_id=? WHERE session_id=?",
+                     (capture["audit_session_id"], sid))
+    store.db.commit()
+    store.close()
+    registers = {0x1187: [0] * 6, 0x1110: [4], 0x1130: [0, 300, 0, 400]}
+    actions = []
+    acquisition = {"requested": True, "actual": "online"}
+
+    def api(_base, method, path, body=None):
+        if path.endswith("/control"):
+            return {
+                "session": {
+                    "session_id": capture["session_id"],
+                    "audit_session_id": capture["audit_session_id"],
+                    "snapshot_integrity_sha256": capture[
+                        "snapshot_integrity_sha256"],
+                    "original_values": capture["original_values"]},
+                "physical_write_authorized": False}
+        if path.endswith("/acquisition"):
+            if method == "PUT":
+                acquisition.update(requested=body["action"] == "resume",
+                                   actual="online" if body["action"] == "resume"
+                                   else "paused")
+                actions.append(body["action"])
+            return {**acquisition, "in_flight": 0}
+        return {"requested": True, "actual": "online", "in_flight": 0}
+
+    class Client:
+        def __init__(self, **_kwargs):
+            pass
+
+        def readback(self, *, register_address, register_width):
+            assert len(registers[register_address]) == register_width
+            return {"raw_words": registers[register_address][:]}
+
+        def write_words(self, words, *, register_address, register_width):
+            assert actions[-1] == "pause"
+            registers[register_address] = list(words)
+            return {"readback_raw_words": list(words), "readback_match": True,
+                    "request_id": "synthetic-request"}
+
+    monkeypatch.setattr(recovery, "_api", api)
+    monkeypatch.setattr(recovery, "PhysicalCommandClient", Client)
+    writes = []
+    original_write_words = Client.write_words
+    def record_write(self, words, *, register_address, register_width):
+        writes.append((register_address, list(words)))
+        return original_write_words(self, words,
+                                    register_address=register_address,
+                                    register_width=register_width)
+    Client.write_words = record_write
+    checked = []
+    assert recovery.recover(
+        capture, base="http://127.0.0.1:8788", authorization_path=auth_path,
+        audit_path=audit, journal_path=tmp_path / "attempt-mode4.json",
+        preflight_check=lambda address, *_: checked.append(address))
+    assert checked == [0x1187, 0x1110]
+    assert writes == [(0x1110, [0])]
+    assert registers[0x1110] == [0]
+    assert registers[0x1130] == [0, 300, 0, 400]
+    events = [
+        json.loads(line) for line in
+        (tmp_path / "attempt-mode4.json.events.jsonl").read_text().splitlines()]
+    retained = [item for item in events
+                if item["event"] == "persistent_peak_shaving_thresholds_retained"]
+    assert len(retained) == 1
+    assert retained[0]["retained_thresholds"] == {
+        "peak_shaving_threshold_1_w": 300,
+        "peak_shaving_threshold_2_w": 400}
+    assert retained[0]["original_thresholds"] == {
+        "peak_shaving_threshold_1_w": 0,
+        "peak_shaving_threshold_2_w": 0}
+    assert not auth_path.exists()
+
+
 def test_standalone_preflight_refusal_never_pauses_or_writes(tmp_path, monkeypatch):
     capture = _capture(tmp_path)
     auth_path = _authorization(tmp_path, capture)

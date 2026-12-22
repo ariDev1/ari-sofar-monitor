@@ -305,8 +305,9 @@ class GatewayCommandConfig:
 
     This is not a generic write endpoint: only reviewed FC16 commands are
     representable: 0x1038 Unbalanced Support {0,1}, 0x1110 Energy Storage Mode
-    {0,3}, and the six-word 0x1187/6 Gdes/Blo/Bup schedule within explicit
-    per-field bounds.
+    {0,3} (plus device-specific ARI {0,3,4} only when explicitly configured),
+    and the six-word 0x1187/6 Gdes/Blo/Bup schedule within explicit per-field
+    bounds.
     """
     token_file: str
     channel: str
@@ -700,13 +701,19 @@ def _validate_command_rule(raw_rule, *, prefix: str) -> GatewayCommandRule:
         raise GatewayConfigurationError(f"{prefix}.width is restricted to exact 1")
     expected = REVIEWED_COMMAND_RULES[key]
     values = raw_rule.get("allowed_values")
-    if (not isinstance(values, list) or len(values) != len(expected) or
+    accepted_sets = [sorted(expected)]
+    if key == (0x1110, 1, 16):
+        accepted_sets.append([0, 3, 4])
+    if (not isinstance(values, list) or
             any(isinstance(v, bool) or not isinstance(v, int) for v in values) or
-            sorted(values) != sorted(expected)):
-        raise GatewayConfigurationError(
-            f"{prefix}.allowed_values for 0x{address:04X} is restricted to exact "
-            f"{set(expected)}")
-    return GatewayCommandRule(address, width, function_code, expected)
+            sorted(values) not in accepted_sets):
+        message = (f"{prefix}.allowed_values for 0x{address:04X} is restricted "
+                   f"to exact {set(expected)}")
+        if key == (0x1110, 1, 16):
+            message += " (or exact {0, 3, 4} for explicitly configured ARI)"
+        raise GatewayConfigurationError(message)
+    return GatewayCommandRule(address, width, function_code,
+                              tuple(sorted(values)))
 
 
 def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayCommandConfig:
@@ -773,6 +780,18 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
         rules = (_validate_command_rule(
             {field: raw.get(field) for field in legacy_fields},
             prefix="command"),)
+    mode4_rules = [
+        rule for rule in rules
+        if rule.register_address == 0x1110 and rule.width == 1 and
+        rule.kind == "single_u16" and 4 in rule.allowed_values]
+    if mode4_rules and not (
+            raw["device_id"].strip() == "inverter_home" and
+            raw["firmware"].strip() == "V120005" and
+            raw["protocol_version"].strip() == "01.36"):
+        raise GatewayConfigurationError(
+            "command.rules 0x1110 allowed_values [0, 3, 4] is restricted to "
+            "the explicitly configured ARI identity inverter_home/V120005/01.36; "
+            "uncommissioned/other devices preserve exact {0, 3}")
     return GatewayCommandConfig(
         token_file=token_file, channel=channel_id, slave_id=slave_id,
         device_id=raw["device_id"].strip(),

@@ -280,22 +280,23 @@ CONTROL_FUNCTION_INVENTORY: tuple[dict[str, Any], ...] = (
         "command_id": "peak_shaving_thresholds",
         "function_ids": ["peak_shaving_thresholds"],
         "category": "operating_mode",
-        "manufacturer_support": "manual/V1.41/V1.43 describe mode and fields; 2021 names conflict",
+        "manufacturer_support": "manual/V1.41/V1.43 describe mode and fields; direction statically reconciled (0x1130 import/buy, 0x1132 export/sell)",
         "software_implemented": True,
         "commissioned_devices": [],
         "commissioned_modes": [],
         "physical_execution": "blocked",
         "blockers": [
-            "physical_threshold_writes_unavailable_pending_operator_decision",
-            "observed_original_0_0_not_restorable_on_V120005",
-            "0x1130_0x1132_names_direction_conflict_2021_vs_V1.41",
+            "requires_explicit_per_device_ari_acceptance_and_supervised_commissioning",
+            "observed_original_0_0_not_exactly_restorable_V120005",
             "0x1134_0x1135_mask_unsupported",
-            "mode4_and_threshold_write_trigger_not_physically_commissioned"],
-        "notes": ("Peak Shaving mode 4 is selectable in the Viewer and the exact "
-                  "atomic 0x1130/4 block codec/preflight/restoration path is "
-                  "implemented, but physical threshold writes/mode activation "
-                  "remain blocked/uncommissioned; ARI/Labor persisted thresholds "
-                  "are [0,0,0,0]."),
+            "gateway_mode4_and_peak_rules_not_deployed_on_live_omarchy"],
+        "notes": ("Peak Shaving mode 4 is implemented through the device-specific, "
+                  "explicitly authorized ARI 0x1110 command chain and atomic "
+                  "0x1130/4 block codec/preflight/readback/class-B restore path. "
+                  "Uncommissioned devices remain restricted to {0,3}; live "
+                  "gateway/config deployment and supervised physical transient "
+                  "verification remain required. Original persisted thresholds "
+                  "remain [0,0,0,0] and are retained/preserved under class B."),
     },
     {
         "id": "time_of_use",
@@ -533,11 +534,13 @@ EXACT_OUTSTANDING_BLOCKERS = {
         "an unpopulated response placeholder (not 'disabled' or mode 0), and no "
         "selectable meter-source write procedure is proven."),
     "peak_shaving": (
-        "Physical threshold writes unavailable pending documented operator "
-        "decision: 0x1130/4 persists to NVM, mode 0 does not clear thresholds, "
-        "observed ARI/Labor original [0,0,0,0] is not writable/restorable via "
-        "the V120005 handler, 2021/V1.41 names/directions conflict, 0x1134/"
-        "0x1135 are mask-unsupported, and mode-4 activation is uncommissioned."),
+        "Device-specific ARI classification-B persistent configuration and "
+        "supervised Mode 4 command chain are implemented behind explicit "
+        "per-device acceptance, session authorization, gateway rules and "
+        "readback; uncommissioned devices remain {0,3}. Original [0,0,0,0] "
+        "is not exactly restorable via V120005 and is preserved/retained under "
+        "class B; 0x1134/0x1135 are mask-unsupported. Live deployment and "
+        "physical transient/electrical verification remain pending."),
     "time_of_use": (
         "Not eligible for physical write: 0x1111 selector and 0x1113-0x112F "
         "rule-word encoding/push semantics are unverified, mode 1 is not offered, "

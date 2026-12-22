@@ -299,6 +299,11 @@ def test_peak_shaving_class_b_persistent_opt_in_and_retained_message_browser(
                 timeout=20000)
             assert authorization_requests
             assert authorization_requests[-1]["peak_shaving_thresholds"] is True
+            assert authorization_requests[-1]["peak_shaving_mode"] is True
+            scope_after = page.locator(
+                "#control-auth-scope-summary").text_content()
+            assert "Peak Shaving 4" in scope_after
+            assert "mode 4 included by explicit Peak Shaving opt-in" in scope_after
             page.wait_for_timeout(300)
             page.locator("#control-mode-select").select_option("4")
             page.wait_for_function(
