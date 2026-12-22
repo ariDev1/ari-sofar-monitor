@@ -15,6 +15,7 @@ under `.private-evidence/` (ignored by Git).
 | `analyze_passive_minimum.py` | Reconstruct ARI S1/L12, ARI S2 Blo=100 control and Labor C Passive windows: schedule/mode/timeout/BMS readbacks, battery/current/voltage stats, histograms, trends, gaps; supports §9.18 | `experiment-20261219T085229Z-090729Z`, `experiment-20261219T102453Z-production-snapshot`, `experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z` within `--evidence-root` |
 | `preserve_production_window.py` | Read-only single-transaction SQLite WAL export of a bounded device time window (cycles, measurements, blocks, auxiliary snapshots/blocks/values, optional system log) to compressed private JSONL with `manifest.json` and `SHA256SUMS` | Live or archived SQLite database path; explicit device/time window; output directory outside Git |
 | `analyze_labor_rc_experiment.py` | Automatically detect transitions, define guarded stable phases, compute full statistics/energy balance, map sparse BMS/internal/fault diagnostics, answer questions A–J and generate deterministic SVG plots for the 2026-12-22 Labor Self-use R/C experiment | Private bundle produced by `preserve_production_window.py` for `experiment-20261222T112700Z-labor-selfuse-rc-load` |
+| `analyze_selfuse_phase_asymmetry.py` | Per-phase controlled-condition stats/raw words, reconnect transition detail, capability-mask qualification, P1/P2/headroom conditional analysis, LOAD/EPS provenance, zero-PV ARI Self-use/Passive window search, ARI–Labor comparison and deterministic SVG plots | Labor bundle above; optional preserved ARI snapshot directories containing `ari_decoded.csv(.gz)` and `ari_auxiliary.jsonl(.gz)` (e.g. `experiment-20261219T102453Z-production-snapshot`) |
 
 Every script accepts explicit paths:
 
@@ -32,6 +33,10 @@ python3 research/measurement/analyze_passive_minimum.py \
   --evidence-root .private-evidence --output-dir /tmp/research-output
 python3 research/measurement/preserve_production_window.py --help
 python3 research/measurement/analyze_labor_rc_experiment.py --help
+python3 research/measurement/analyze_selfuse_phase_asymmetry.py --help
+python3 research/measurement/analyze_selfuse_phase_asymmetry.py \
+  --evidence-dir .private-evidence/experiment-20261222T112700Z-labor-selfuse-rc-load \
+  --output-dir /tmp/research-output --ari-snapshot .private-evidence/experiment-20261219T102453Z-production-snapshot
 ```
 
 Defaults point to repository-relative `.private-evidence/` locations and write

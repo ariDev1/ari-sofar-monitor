@@ -31,6 +31,12 @@ helper array-sum path with the verified `F146/F14E` loop/gating and
 - **Reporting chain:** CHINT decode/ratio scales, two slots summed, clamped
   `0x1069` bias ±300.224121 W split `/3` per phase, 500-sample average,
   mode-2 10 W packet truncation, `p45A` reporting separated from regulation.
+- **Self-use phase/P1/P2/headroom/LOAD model (2026-12-22):** ARM mode-0
+  records (V112 symmetric ±Pmax; V120 conditional feedback-bound branch),
+  signed V120 vs per-phase `absf32` V112 P2 corrected phases and distinct
+  `ΣP`/`|ΣP|`/`Σ|P|` aggregates, V120 filtered-signed vs V112 absolute-total
+  headroom, P2-derived LOAD/EPS 10 W truncation and ARM phase-sum total,
+  and shared-DS comparison of Self-use symmetric bounds vs Passive schedule.
 - **V112 residual/limits:** `3B7@26 = 3BD@16 − H`, negative ×1.065, `F15A`
   clamp −200, post-force −1.0 branch, `0x5303` sentinel/word `0x14` and DM
   `p1C@26` conversion.
@@ -48,7 +54,9 @@ helper array-sum path with the verified `F146/F14E` loop/gating and
 python3 research/models/simulate_ds_passive.py --extended
 python3 research/models/simulate_ds_passive.py --active-feedback
 python3 research/models/simulate_ds_passive.py --passive-minimum
+python3 research/models/simulate_ds_passive.py --self-use
 python3 research/models/test_ds_passive_invariants.py
+python3 research/models/test_selfuse_invariants.py
 ```
 
 Deterministic expected outputs are checked into `expected/` and compared by

@@ -27,6 +27,25 @@ addresses and evidence classifications remain in `docs/research/`.
   reconnected vs pre-experiment baseline differ. Raw evidence is preserved
   privately with SHA-256; report:
   `docs/research/labor-selfuse-rc-load-experiment-20261222.md`.
+- **Labor Self-use phase/control and ARI comparison (2026-12-22):** LABOR
+  Self-use Phase C per-phase inverter registers were +25.06/−74.98/−9.52 W
+  (mask-unsupported AC phase active bits; total −59.64 W) with battery
+  +77.67 W; Phase B LOAD/EPS 3×30 W = 90 W is a P2-derived 10 W-truncated
+  reporting value, not a direct load meter or control input. P1/P2 are
+  internal CLA product sets: V120 signed P2 vs V112 per-phase
+  `abs(window sum)`; headroom uses V120 filtered signed `ΣP1` vs V112
+  `|ΣP1|` (39.63 W difference under Phase C, non-binding for ceiling
+  `L ≥ 240.68/359.56 W`; runtime L unobserved); no traced aggregate uses
+  `Σ|P1|`. Self-use mode 0 bypasses the ARM Passive handler but shares the
+  DS regulation/allocator; V112 uses symmetric ±Pmax, V120 adds a
+  conditional raw-count bound. ARI production snapshot contains two
+  verified zero-PV Self-use connected-capacitor windows (08:47–08:52,
+  09:25–10:04 UTC) with similar PCC current/LOAD/EPS but opposite battery
+  (−51.7 to −63.9 W) and inverter (+73.9 to +75.8 W) signs to Labor Phase C;
+  Passive ARI zero-PV windows are not substituted. Viewer cannot reproduce
+  Labor Phase C at ARI via supported commands (no capacitor/load control,
+  no Self-use schedule write, no firmware change, no per-phase setpoint);
+  report: `docs/research/labor-selfuse-phase-control-and-ari-comparison-20261222.md`.
 - **ARI setpoint non-repeatability / Blo=50 discrepancy:** identical Passive
   `0/50/400` produced +10.82 W in one preserved ARI window (settled 0/10/20 W
   quantised state, 444.7 s) and +50.00 W after a `Blo=320` trigger in another;

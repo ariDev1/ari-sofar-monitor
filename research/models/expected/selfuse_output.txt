@@ -1,0 +1,61 @@
+== SELF-USE PHASE-ACTIVE-POWER / P1-P2 / LOAD / SHARED-DS MODEL ==
+All numeric inputs below are synthetic scenarios unless explicitly marked
+as reported Labor Phase C phase means; no hidden P2/flags are fitted.
+
+-- S1. ARM mode-0 Self-use schedule records (V112 symmetric vs V120 conditional) --
+  V112 symmetric Pmax=400                                 -> Bup=+400.00 Blo=-400.00 Gdes=+0.00 cond=False
+  V120 symmetric default                                  -> Bup=+400.00 Blo=-400.00 Gdes=+0.00 cond=False
+  V120 cond nibble=3 status=0 inv=6 pcc=2 ext=0 thr=0     -> Bup=+400.00 Blo=  -4.00 Gdes=+0.00 cond=True
+  V120 cond nibble=3 status=0 inv=0 pcc=2 ext=0 thr=0     -> Bup=+400.00 Blo=  -0.00 Gdes=+0.00 cond=True
+  V120 cond nibble=3 status=0 inv=700 pcc=0 ext=0 thr=0   -> Bup=+400.00 Blo=-400.00 Gdes=+0.00 cond=True
+  V120 cond true threshold=5 inv=6 pcc=0 ext=0            -> Bup=+400.00 Blo=  -1.00 Gdes=+0.00 cond=True
+
+-- S2. P1/P2 corrected phases: V120 signed P2 vs V112 per-phase abs(P2) --
+  Input P1=(25.0, -75.0, -10.0) P2=(30.0, 20.0, 40.0)  [positive P2 (30,20,40)]
+    v120: P2_eff=(30.0, 20.0, 40.0) corrected_phases=(-5.0, -95.0, -50.0) total=-150.00 | P1_sum= -60.00 |P1_sum|=  60.00 sum|P1|= 110.00 sum|P2_eff|=  90.00
+    v112: P2_eff=(30.0, 20.0, 40.0) corrected_phases=(-5.0, -95.0, -50.0) total=-150.00 | P1_sum= -60.00 |P1_sum|=  60.00 sum|P1|= 110.00 sum|P2_eff|=  90.00
+  Input P1=(25.0, -75.0, -10.0) P2=(30.0, -20.0, 40.0)  [mixed-sign P2 (30,-20,40)]
+    v120: P2_eff=(30.0, -20.0, 40.0) corrected_phases=(-5.0, -55.0, -50.0) total=-110.00 | P1_sum= -60.00 |P1_sum|=  60.00 sum|P1|= 110.00 sum|P2_eff|=  90.00
+    v112: P2_eff=(30.0, 20.0, 40.0) corrected_phases=(-5.0, -95.0, -50.0) total=-150.00 | P1_sum= -60.00 |P1_sum|=  60.00 sum|P1|= 110.00 sum|P2_eff|=  90.00
+  Note: no traced aggregate computes sum(|P1_i|); V112 uses |P1 sum| only for headroom
+        and per-phase |P2_i| for corrected phases/total; V120 retains signed sums.
+
+-- S3. V120 filtered-signed vs V112 abs-total headroom (reported Labor Phase C P1 means) --
+  Reported Phase C inverter phase means (10 W words): (25.06, -74.98, -9.52)
+  Ceiling L is NOT observed; tested synthetic ceilings show the conditional difference.
+  ceiling   used120    H120    binds120   used112    H112    binds112   H120-H112
+        0    -59.44    19.81       True     59.44    10.00       True       9.81
+      100    -59.44    53.15       True     59.44    13.52       True      39.63
+      200    -59.44    86.48       True     59.44    46.85       True      39.63
+      400    -59.44   153.15      False     59.44   113.52      False      39.63
+     1000    -59.44   353.15      False     59.44   313.52      False      39.63
+     2000    -59.44   686.48      False     59.44   646.85      False      39.63
+    16000    -59.44  5353.15      False     59.44  5313.52      False      39.63
+    40000    -59.44 13353.15      False     59.44 13313.52      False      39.63
+  Threshold for both main residual tests non-binding: L>=240.68 W (V120), L>=359.56 W (V112); steady difference 39.63 W.
+
+-- S4. LOAD/EPS reporting: P2-derived 10 W truncation and ARM phase-sum total --
+  Input P2 average (39.4, 39.7, 39.9) [three near-40 W synthetic phases]
+    v120: raw=[3, 3, 3] phase_W=[30, 30, 30] total_raw=9 total_W=90 (true input sum=119.0 W)
+    v112: raw=[3, 3, 3] phase_W=[30, 30, 30] total_raw=9 total_W=90 (true input sum=119.0 W)
+  Input P2 average (-35.0, 10.0, 20.0) [mixed-sign synthetic P2 (-35,10,20)]
+    v120: raw=[0, 1, 2] phase_W=[0, 10, 20] total_raw=3 total_W=30 (true input sum=-5.0 W)
+    v112: raw=[3, 1, 2] phase_W=[30, 10, 20] total_raw=6 total_W=60 (true input sum=-5.0 W)
+  Reported LOAD/EPS is a clamped/averaged/truncated P2-derived reporting path,
+  not a direct load meter, not P1, and not a Self-use control input.
+
+-- S5. Shared DS law under mode-0 symmetric bounds vs Passive 0/50/400 --
+  Inputs are synthetic 3B7 feedback tuples; outputs are model final_arg (not battery W).
+  x=-60,y=-220   | v120 self final= +380.00 helper= -380.00 passive final=  -50.00 | v112 self final= +320.00 helper= -320.00 passive final=  -50.00
+  x=-60,y=0      | v120 self final=  -60.00 helper=  +60.00 passive final=  -60.00 | v112 self final= -120.00 helper= +120.00 passive final= -120.00
+  x=20,y=-20     | v120 self final=  +60.00 helper=  -60.00 passive final=  -50.00 | v112 self final=  +80.00 helper=  -80.00 passive final=  -50.00
+  x=0,y=0        | v120 self final=   -0.00 helper=   +0.00 passive final=  -50.00 | v112 self final=   -0.00 helper=   +0.00 passive final=  -50.00
+  Mode 0 bypasses the ARM Passive mode-3 handler but reuses the same DS regulation;
+  symmetric Blo=-Pmax/Bup=+Pmax removes Passive Blo=+50 W charge forcing in the model.
+
+-- S6. Validation limits/assumptions --
+  * P2_i, runtime p17 slot occupancy/order, K bias, 3B7/3BD/3C4/3C5/3C6/3DF/3DE flags,
+    V120 config/status/threshold fields and Pmax helper physical scaling are unobserved.
+  * LOAD/EPS total is frame-coherent phase sum; sequential block reads may differ transiently.
+  * Reported labor phase means are quantized 10 W registers and mask-unsupported as phase power.
+  * No fitted constants, no physical validation, and no production controller authority are claimed.

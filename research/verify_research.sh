@@ -8,21 +8,24 @@ cd "$ROOT"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "[1/5] Python compile check"
+echo "[1/6] Python compile check"
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m compileall -q research
 
-echo "[2/5] Offline DS model deterministic checks"
+echo "[2/6] Offline DS/Self-use model deterministic checks"
 python3 research/models/simulate_ds_passive.py --extended > "$TMP/extended.txt"
 cmp "$TMP/extended.txt" research/models/expected/simulate_ds_passive_extended_output.txt
 python3 research/models/simulate_ds_passive.py --active-feedback > "$TMP/active.txt"
 cmp "$TMP/active.txt" research/models/expected/active_feedback_output.txt
 python3 research/models/simulate_ds_passive.py --passive-minimum > "$TMP/minimum.txt"
 cmp "$TMP/minimum.txt" research/models/expected/passive_minimum_output.txt
+python3 research/models/simulate_ds_passive.py --self-use > "$TMP/selfuse.txt"
+cmp "$TMP/selfuse.txt" research/models/expected/selfuse_output.txt
 
-echo "[3/5] Verified helper/array/allocator invariant tests"
+echo "[3/6] Verified helper/array/allocator and Self-use invariant tests"
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_ds_passive_invariants.py
+PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_selfuse_invariants.py
 
-echo "[4/5] Measurement analyzers (only if preserved private evidence exists)"
+echo "[4/6] Measurement analyzers (only if preserved private evidence exists)"
 EVIDENCE_ROOT="${RESEARCH_EVIDENCE_ROOT:-$ROOT/.private-evidence}"
 if [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ] && \
    [ -d "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z" ]; then
@@ -77,7 +80,7 @@ else
 fi
 
 if [ -d "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" ]; then
-  echo "  [optional private-evidence] 2026-12-22 Labor R/C experiment preservation + analysis"
+  echo "[5/6] Optional private-evidence: 2026-12-22 Labor R/C/Self-use preservation + analysis"
   (cd "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" && sha256sum -c SHA256SUMS >/dev/null)
   python3 research/measurement/analyze_labor_rc_experiment.py \
     --evidence-dir "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" \
@@ -103,9 +106,81 @@ assert j['auxiliary']['mode_summary'] == {'distinct_values': [0], 'n': 36}
 assert not j['auxiliary']['fault_summary']['nonzero_words']
 print('  Labor R/C experiment reproducibility checks passed')
 PY2
+  ARI_ARGS=()
+  if [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ]; then
+    ARI_ARGS+=(--ari-snapshot "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot")
+    if [ -d "$EVIDENCE_ROOT/experiment-20261219T144857Z-state-dependent-passive" ]; then
+      ARI_ARGS+=(--extra-ari-snapshot "$EVIDENCE_ROOT/experiment-20261219T144857Z-state-dependent-passive")
+    fi
+    if [ -d "$EVIDENCE_ROOT/experiment-20261219T085229Z-090729Z" ]; then
+      ARI_ARGS+=(--extra-ari-snapshot "$EVIDENCE_ROOT/experiment-20261219T085229Z-090729Z")
+    fi
+  fi
+  python3 research/measurement/analyze_selfuse_phase_asymmetry.py \
+    --evidence-dir "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" \
+    --output-dir "$TMP/selfuse" --plots-dir "$TMP/selfuse/plots" "${ARI_ARGS[@]}" >/dev/null
+  python3 - "$TMP/selfuse/selfuse_phase_asymmetry_summary.json" <<'PY3'
+import json, sys
+j = json.load(open(sys.argv[1]))
+cap = j['capability_masks']
+assert cap['ac_mask_hex'] == '0x0000C318630C613F'
+assert cap['load_mask_hex'] == '0x000000001C1C1C9F'
+assert cap['phase_active_capability_unsupported'] is True
+st = j['condition_stats']
+assert [round(st['phase_c'][f'inverter_active_power_l{i}']['mean'], 4) for i in (1,2,3)] == [25.0602, -74.9799, -9.5181]
+assert st['phase_c']['inverter_active_power_l2']['negative_count'] == 249
+assert st['phase_c']['inverter_active_power_l3']['negative_count'] == 179
+assert st['phase_b']['load_active_power_l1']['raw_word_histogram'] == {'3': 183}
+assert st['phase_b']['load_active_power_total']['raw_word_histogram'] == {'9': 183}
+assert st['phase_c']['load_active_power_l1']['raw_word_histogram'] == {'11': 249}
+assert st['phase_c']['load_active_power_l2']['raw_word_histogram'] == {'1': 249}
+assert st['phase_c']['load_active_power_l3']['raw_word_histogram'] == {'4': 222, '5': 27}
+assert j['load_eps_raw_audit']['total_equals_sum_raw_exception_count'] == 20
+tr = j['transition_capacitor_reconnect']
+assert tr['mixed_inverter_phase_sign_onset']['time_utc'] == '2026-12-22T11:21:29.330393+00:00'
+assert tr['full_l1pos_l2neg_l3neg_onset']['time_utc'] == '2026-12-22T11:21:34.346049+00:00'
+assert tr['battery_first_positive']['time_utc'] == '2026-12-22T11:21:28.402419+00:00'
+assert tr['load_first_ge_160w']['time_utc'] == '2026-12-22T11:21:29.330393+00:00'
+head = j['headroom_comparison']['phase_c']
+assert abs(head['headroom_threshold_nonbinding_l_v120_w'] - 240.68273092369478) < 0.01
+assert abs(head['headroom_threshold_nonbinding_l_v112_w'] - 359.55823293172693) < 0.01
+row400 = [r for r in head['conditional_ceilings'] if r['ceiling_w'] == 400][0]
+assert abs(row400['h120_minus_h112_w'] - 39.62516733601072) < 0.01
+assert row400['h120_max_abs_binds'] is False and row400['h112_max_abs_binds'] is False
+assert j['provenance_and_feasibility']['viewer_feasibility']['can_reproduce_labor_selfuse_phase_c_at_ari_via_supported_commands'] is False
+if j['ari_zero_pv_scan']:
+    ws = j['ari_zero_pv_scan']['windows']
+    su = [w for w in ws if w['mode'] == 0]
+    assert len(su) == 2 and len([w for w in ws if w['mode'] == 3]) == 2
+    long = [w for w in su if w['n'] > 1000][0]
+    assert long['start_utc'] == '2026-12-19T09:25:02.793898+00:00'
+    assert long['end_utc'] == '2026-12-19T10:03:45.484042+00:00'
+    assert abs(long['metrics']['battery1_power']['mean'] - (-51.666666666666664)) < 0.01
+    assert abs(long['metrics']['inverter_active_power_total']['mean'] - 73.92515230635335) < 0.01
+    assert abs(long['metrics']['load_active_power_total']['mean'] - 171.05354810622552) < 0.01
+    assert abs(long['metrics']['active_power_load_system_reported']['mean'] - 75.41340295909487) < 0.01
+    assert abs(long['metrics']['residual_dc_power']['mean'] - 22.258485639686683) < 0.05
+    early = [w for w in su if w['n'] < 1000][0]
+    assert abs(early['metrics']['battery1_power']['mean'] - (-63.88235294117647)) < 0.01
+    cmp_long = j['ari_labor_comparison'][long['id']]
+    assert abs(cmp_long['ari_battery_minus_labor_c_w'] - (-129.33734939759037)) < 0.01
+    extras = {s['directory']: s for s in j['ari_extra_scans']}
+    if 'experiment-20261219T085229Z-090729Z' in extras:
+        assert len(extras['experiment-20261219T085229Z-090729Z']['zero_pv_windows']) == 1
+        assert extras['experiment-20261219T085229Z-090729Z']['zero_pv_windows'][0]['n_cycles'] == 1122
+    if 'experiment-20261219T144857Z-state-dependent-passive' in extras:
+        assert len(extras['experiment-20261219T144857Z-state-dependent-passive']['rejected_mode_runs']) == 3
+print('  Self-use phase/headroom/ARI comparison reproducibility checks passed')
+PY3
+  test -s "$TMP/selfuse/plots/05_inverter_phase_active_power.svg"
+  test -s "$TMP/selfuse/plots/06_load_eps_phase_reporting.svg"
+  test -s "$TMP/selfuse/plots/07_phase_c_reconnect_transition.svg"
+  if [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ]; then
+    test -s "$TMP/selfuse/plots/08_labor_vs_ari_zero_pv_selfuse.svg"
+  fi
 fi
 
-echo "[5/5] Research script path hygiene check"
+echo "[6/6] Research script path hygiene check"
 if grep -RInE '/home/|/Users/|192\.168\.|Downloads' research --exclude='verify_research.sh'; then
   echo "ERROR: workstation-specific path detected in research/" >&2
   exit 1

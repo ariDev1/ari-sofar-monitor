@@ -5345,3 +5345,299 @@ Key findings cross-checked against §9.14–§9.18:
   battery, −10.81 W inverter, 193.05 W LOAD/EPS). Capacitor-connected is not a
   unique operating point; hidden converter/channel control state remains
   unobserved and no causal uniqueness is claimed.
+
+### 9.20 Self-use mode 0 under asymmetric phase active power, P1/P2/headroom/LOAD provenance, and matched ARI zero-PV Self-use comparison (2026-12-22)
+
+Read-only follow-up to §9.19 continuing from commit `0e2de67`. It uses the
+preserved Labor 2026-12-22 Self-use R/C bundle and all preserved ARI
+CSV/auxiliary exports under `.private-evidence/` plus static disassembly of
+the same V120005/V112351 binaries. No device, gateway, production database,
+service, firmware, configuration or electrical state was changed; no new
+experiment was performed. Raw evidence remains outside Git. The dedicated
+report with full tables and plots is
+[`labor-selfuse-phase-control-and-ari-comparison-20261222.md`](labor-selfuse-phase-control-and-ari-comparison-20261222.md);
+reusable analyzer is
+`research/measurement/analyze_selfuse_phase_asymmetry.py`; offline model
+extension is `research/models/simulate_ds_passive.py --self-use` with
+expected output `research/models/expected/selfuse_output.txt`.
+
+**Naming correction.** This subsection reserves **P1_i/P2_i** for the two
+DSP/CLA per-phase active-power product sets. Earlier exploratory wording that
+called a configured ceiling “P1” or described P2 as a single DM-local total is
+superseded here: limits are called `L`, `m` or `d`. The older §9.13 summary in
+`advanced-ems-phase-regulation-investigation.md` is therefore corrected by
+the verified CLA/headroom analysis below.
+
+#### 9.20.1 Per-phase conditions, transitions and mask qualification
+
+All 2,726 Labor cycles succeeded; stable sample counts are baseline 298,
+Phase A 47, Phase B 183, Phase C 249. Capability masks are identical in every
+cycle: AC block `0x0480/4 = [0,49944,25356,24895]` =
+**`0x0000C318630C613F`**, and LOAD mask `0x0500/4 = [0,0,7196,7327]` =
+`0x000000001C1C1C9F`. Bits for inverter phase active registers
+`0x048F/049A/04A5` are **clear/unsupported**; total `0x0485`, PCC total
+`0x0488`, PCC phases `0x0493/049E/04A9`, system load `0x04AF`, external
+generation `0x04AE`, and LOAD `0x0504/050C/0514/051C` are supported. Phase
+active values are therefore retained as **mask-unsupported diagnostic
+display** (`diagnostic_mask_unsupported_phase_active_power`, see
+`capability.py`/`derived.py`), not as independent calibrated phase metering.
+
+| Metric (mean; `n` below) | Baseline pre-5 min (298) | Phase A (47) | Phase B (183) | Phase C (249) |
+|---|---:|---:|---:|---:|
+| Inverter L1 / L2 / L3 active power (W) | −14.83 / −5.34 / +10.17 | +15.11 / +13.62 / +15.96 | +53.83 / +54.10 / +59.34 | +25.06 / −74.98 / −9.52 |
+| Inverter total (W) | −10.81 | +56.81 | +177.16 | −59.64 |
+| Phase spread `max−min` mean (W) | 25.00 | 4.04 | 7.81 | 100.04 |
+| Signed phase sum `ΣP` / `Σ|P|` mean (W) | −10.00 / 30.47 | +44.68 / 44.68 | +167.27 / 167.27 | −59.44 / 109.56 |
+| Total − phase-sum mean (W) | −0.81 | +12.13 | +9.89 | −0.20 |
+| Negative phase counts L1/L2/L3 | 285/147/1 | 0/0/0 | 0/0/0 | 0/249/179 |
+| LOAD/EPS L1/L2/L3 reported (W) | 52.48/70.60/70.00 | 0/0/0 | 30/30/30 | 110/10/41.08 |
+| LOAD raw words L1/L2/L3 | 5–6 / 7–8 / 7 | 0/0/0 | 3/3/3 | 11 / 1 / 4–5 |
+| LOAD total raw word | 19–20 | 0 | 9 | 16–17 |
+| PCC currents L1/L2/L3 (A) | 6.92/6.76/6.91 | 0.32/0.31/0.36 | 0.30/0.28/0.34 | 7.50/7.55/7.29 |
+| PCC active total (W) | −0.64 | −0.21 | +0.44 | +0.56 |
+| Battery P / V×I (W) | +28.36 / +31.12 | −38.30 / −40.36 | −158.42 / −161.42 | +77.67 / +80.36 |
+| System load `0x04AF` (W) | 0.67 | 57.23 | 176.72 | 0.00 |
+| Residual `P_bat+P_inv−P_pv` (W) | +17.55 | +18.51 | +18.74 | +18.03 |
+
+The `total − phase-sum` offset in positive Phase A/B is explained by
+independent truncation: three positive phase fields each lose up to 10 W
+(mean ~5 W) while the separately built total loses once. In signed Phase C
+the truncation errors mostly cancel (−0.20 W). `Σ|P|` and `|ΣP|` are distinct
+and only the latter appears in V112 headroom.
+
+Transition reconstruction (detection intervals UTC / Vienna CET; see §9.19):
+capacitor disconnect 11:16:26.989–11:16:28.986 / 12:16:26.989–12:16:28.986;
+bulbs on 11:17:59.264–11:18:00.255 / 12:17:59.264–12:18:00.255; bulbs off
+11:21:11.051–11:21:12.041 / 12:21:11.051–12:21:12.041; capacitor reconnect
+11:21:26.005–11:21:27.826 / 12:21:26.005–12:21:27.826. Within reconnect:
+battery first positive and LOAD/EPS first nonzero at 11:21:28.402
+(12:21:28.402); LOAD/EPS ≥160 W and mixed inverter signs `L1>0,L2<0` at
+11:21:29.330 (12:21:29.330); battery +200 W overshoot at 11:21:31.343
+(12:21:31.343); inverter total −140 W at 11:21:32.333; first full
+`L1>0,L2<0,L3<0` cycle at 11:21:34.346 (12:21:34.346); guarded Phase C from
+11:21:35.826. Profiles: Phase C has persistent L2 inversion (249/249 cycles)
+and L3 negative in 179/249 cycles, whereas Phase A/B are all nonnegative.
+
+#### 9.20.2 P1/P2 exact equations and aggregate distinction
+
+* **P1_i:** CLA task 5 signed `V1_i × I1_i` window average; maps to ARM
+  inverter telemetry total `0x0485` and phases `0x048F/049A/04A5` in 10 W
+  registers.
+* **P2_i:** separate internal ADC/calibration product group `V2_i × I2_i`,
+  not CHINT and not proven to be LOAD/EPS or net grid current. V120 stores
+  signed `P2_i = (1/N)Σ_k p2_i(k)`. V112 applies `absf32` to each phase's
+  **window-accumulated sum** before scaling (`0x89C9A/C/E`), i.e.
+  `P2_i = |(1/N)Σ_k p2_i(k)|`.
+* **Corrected phases:** V120 main path
+  `X_i = P1_i − P2_i + CAN31_i − CAN33_i`; V112 main path
+  `X_i = P1_i − |P2_i|` (CAN terms enter downstream nodes per §9.13.5).
+* **Shared slot accumulator:** both variants pass the corrected values to
+  `0x90663` (V120) / `0x8FEFA` (V112), which sums two meter/internal slots
+  and adds clamped bias `K` (`pf@06/0C`, ±300.224 W) as `K/3` per phase and
+  `K` total. Meter-parser paths also call the same accumulators with decoded
+  phase power. Runtime slot occupancy/order and any nonzero `K` are not
+  observable in Modbus telemetry; preserved `0x1069` reads are zero/unsupported
+  but do not prove runtime `K=0`. `p17` outputs are therefore mixed slot sums,
+  not a clean physical meter.
+
+| Aggregate | V120 | V112 | Traced use |
+|---|---|---|---|
+| `ΣP1_i` signed | yes | yes | P1 total/reporting; headroom input |
+| `|ΣP1_i|` | no | yes | V112 headroom |
+| `Σ|P1_i|` | not found | not found | **not** used in traced aggregates |
+| `ΣP2_i` signed | yes | no | V120 corrected total and grid-limit helper |
+| `Σ|P2_i|` | signed P2 / per-phase max(0) in LOAD builder | yes | V112 corrected total, LOAD reporting, grid-limit helper |
+
+The grid-limit helper `0x934D7`/`0x92C51` also uses
+`L = min(1.100110054·d, max(m−S,0))` with signed `S=ΣP2` (V120) vs
+`S=Σ|P2|` (V112), feeding AC current limits (`0x8E11D`/`0x8DAAD` →
+`page7` references → current control/ePWM6–11). That helper is distinct
+from the phase-residual headroom `H` below.
+
+#### 9.20.3 Headroom equations and Phase C test
+
+```
+V120 0x89952: L = min(p1B@0e, p1C@10)
+  Pterm = LPF_0.059(signed ΣP1_i)   [steady-state = ΣP1_i]
+  H120 = max((L − Pterm)/3, 10 W)
+V112 0x8AAC5: L = min(p1B@0c, p1C@12)
+  Pterm = |ΣP1_i| (raw absf32 of signed sum)
+  H112 = max((L − Pterm)/3, 10 W)
+```
+
+Both floor corrected residual phases to magnitude ≥10 W preserving sign
+(zero → −10 W) before max-abs/spread scaling. Measured Phase C means give
+`ΣP1 = −59.44 W`, so `H120 − H112 = 2|ΣP1|/3 = 39.63 W` until the 10 W floor
+binds. With floor max-abs 74.98 W and spread 100.04 W:
+
+| Synthetic ceiling `L` (W) | `H120` (W) | `H112` (W) | `H120−H112` (W) | Residual tests binding? |
+|---:|---:|---:|---:|---|
+| 0 | 19.81 | 10.00 | 9.81 | both bind |
+| 100 | 53.15 | 13.52 | 39.63 | both bind |
+| 200 | 86.48 | 46.85 | 39.63 | V120 spread; V112 both |
+| 400 | 153.15 | 113.52 | 39.63 | **neither** |
+| 2,000 | 686.48 | 646.85 | 39.63 | neither |
+| 16,000 | 5,353.15 | 5,313.52 | 39.63 | neither |
+| 40,000 | 13,353.15 | 13,313.52 | 39.63 | neither |
+
+Both residual tests are non-binding for **`L ≥ 240.68 W` (V120)** and
+**`L ≥ 359.56 W` (V112)**. Runtime `L` is unobserved; for kW-class mode
+ceilings the sign-loss/headroom arithmetic is non-binding at the observed
+Phase C residual spread. Only for very low runtime ceilings (<~0.24–0.36 kW)
+could it change scaling. It is a phase residual/current scaling path, not a
+direct DS battery-charge setpoint; causal attribution to the Phase C operating
+point is not established.
+
+#### 9.20.4 LOAD/EPS 3×30 W provenance and non-control role
+
+V120 DM builder `0x88174`/`0x882FC..0x8834E` uses 500-sample-averaged P2
+phases (`p3B7@18/1A/1C`) plus corrections, `max(0,...)`, `×0.1` and
+`f32toi16`. V112 builder `0x87804`/later (`0x87999..0x87A41`) uses the
+500-sample-averaged P2-derived fields `p3B7@12/14/16 × max(p35F@1c,1)`
+(helper `0x93953`), `f32toi32`; ARM parser `0x24824` (`0x24952..0x249C4`)
+divides each 32-bit field by 10 with truncation. Both ARM parsers form
+`0x0504` as the 16-bit sum of the three truncated phase words
+(`0x25F56..0x25F5A` V120 / `0x24B54..0x24B5A` V112), and response builders
+`0x201A0`/`0x1ED9C` copy the LOAD/EPS structure (`0x04001768`/`0x04002E70`)
+for display; formatting routines only read those offsets. No ARM mode-0 or
+DS regulation function reads the LOAD/EPS fields.
+
+Phase B `raw=[3,3,3] total=9` means each true P2-derived phase average lies in
+`[30,40) W`; each phase truncates to 30 W before the total is summed, giving
+90 W although three near-40 W phases produce the observed ~120 W inverter/
+battery step. Phase C `raw=[11,1,4/5]` gives intervals `[110,120)`,
+`[10,20)`, `[40,50)`/`[50,60)` W. It is unsigned/clamped, 500-sample-averaged
+P2 reporting, not a direct load meter and not a signed phase-power measurement.
+Raw total differs from separately read phase sums in **20/2,725 cycles**
+(sequential Modbus block reads straddling a DM frame refresh; two stable Phase
+C examples at 11:24:13.328 and 11:25:36.328), not a different total formula.
+Synthetic negative P2 is clamped to 0 in the V120 builder but rectified by
+V112 `absf32` before reporting, explaining nonzero LOAD/EPS reporting under
+mixed-sign conditions without a real resistive load.
+
+#### 9.20.5 Self-use mode 0 vs Passive paths
+
+* **ARM mode 0:** V112 `0x159C` writes `Gdes=0, Bup=+Pmax, Blo=−Pmax`;
+  V120 `0x1574` default is the same using Pmax helper `0x4875C` (V112 analog
+  `0x46534`). V120 adds one conditional branch if
+  `((byte[0x20014228+0x6a] >> 3) & 0xf) == 3` and
+  `halfword[0x2001429c+6] == 0`:
+  ```
+  t = raw_inv_total(0x0485) − raw_pcc_total(0x0488)
+      + raw_ext_gen(0x04AE)
+  [if 32-bit t+0x13 wraps, t := 0]
+  avail = max(0, t − dword[0x20014228+0x4e])
+  Blo = −min(Pmax, avail)        # avail==0 yields Blo=0
+  ```
+  Bup stays `+Pmax`, Gdes=0. Config/status/threshold identities and unit
+  scaling are unproven; Labor is V112 and does not execute this branch.
+* **Shared/ bypassed paths:** both mode-0 handlers bypass ARM Passive mode-3
+  (`0x2730C`/`0x26968`) and the `0x1187` write path, and emit the same
+  `B2/00` schedule frame (dispatcher `0x35760`/`0x3580C`, builder
+  `0x37A54`/`0x37A90`, sender `0x2F44C`/`0x2E248`, DS parser
+  `0x8B2E2`/`0x8B2A9` → `0x8DAE5`/`0x8D716`). DS handlers
+  `0x8C5E8`/`0x8DC73` and regulation `0x87BA5`/`0x88507` plus
+  helper/factor/allocator are **shared**; no separate Self-use DS law was
+  found.
+* **Per-phase/AC-side path:** DM/CLA corrected phase residuals/headroom
+  (`0x89952`/`0x8AAC5` → `page3E3@00/04/08`) and grid limits feed the
+  AC current-reference/ePWM6–11 chain; import/export and charge/discharge
+  direction come from `3B7` feedback, hidden `3BD`/flags and schedule bounds.
+  Battery requests go through DS allocator `0x876AA`/`0x87BEB` →
+  `3CF/3CE@26/28` and channel state-3/4 records → DS converter stages; exact
+  physical PWM/channel mapping is unproven.
+* **Unbalanced Support/per-phase actuation:** DM per-phase current control
+  exists, but no direct consumer of `0x1038` was found in audited DS/DM
+  regulation; both sites stored `0x1038=1`, one ARI write was rejected
+  `0x04`, and effective per-phase support is unverified. There is no reviewed
+  writable signed per-phase active-power setpoint.
+* **LOAD/EPS:** reporting/display only as above; not a Self-use control input.
+
+#### 9.20.6 Offline simulation extension
+
+`simulate_ds_passive.py --self-use` models `p1_p2_phase_model`,
+`headroom_model`, `load_eps_phase_word/load_eps_registers`,
+`selfuse_mode0_schedule`, and symmetric-mode0-vs-Passive DS comparison under
+identical synthetic feedback. Example deterministic results: mixed-sign
+synthetic P2 `(30,−20,40)` with P1 `(25,−75,−10)` gives V120 corrected total
+−110 W vs V112 −150 W; LOAD near-40 W phases report `[3,3,3]` total 90 W;
+mode-0 `(0,−400,+400)` returns `final_arg=0` at zero feedback vs Passive
+`(0,50,400)` −50 W; synthetic `(x=−60,y=−220)` gives +380 W (V120) vs +320 W
+(V112) under mode-0 bounds. No fitted hidden quantities or physical
+validation are claimed; expected output and invariants are tested by
+`verify_research.sh`.
+
+#### 9.20.7 Matched ARI zero-PV Self-use comparison and search limits
+
+Preserved ARI data were scanned for verified mode + zero-PV intervals (same
+mode observations within ≤90 s, every included cycle PV total ≤0.1 W, 5 s
+guards, no interpolation). Production snapshot
+`experiment-20261219T102453Z-production-snapshot` contains two verified ARI
+Self-use zero-PV windows and two Passive zero-PV windows:
+
+| ARI window UTC | Vienna local | Mode | n | Battery W | Inverter total W | Inverter L1/L2/L3 W | LOAD/EPS W | `0x04AF` W | PCC current A | Residual P W |
+|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|
+| 08:47:40.965–08:51:55.069 | 09:47:40.965–09:51:55.069 | Self-use 0 | 255 | **−63.88** | **+75.80** | +41.33/−28.39/+60.55 | 171.77 | 79.69 | 7.683 | +11.92 |
+| 09:25:02.794–10:03:45.484 | 10:25:02.794–11:03:45.484 | Self-use 0 | 2298 | **−51.67** | **+73.93** | +28.59/−23.90/+68.11 | 171.05 | 75.41 | 7.690 | +22.26 |
+| 08:52:18.860–09:24:35.709 | 09:52:18.860–10:24:35.709 | Passive 3 | 2463 | +9.68 | +8.38 | −2.85/−22.04/+38.52 | 166.87 | 62.27 | 7.644 | +18.06 |
+| 10:04:11.784–10:25:02.264 | 11:04:11.784–11:25:02.264 | Passive 3 | 1555 | +43.30 | −27.18 | +0.64/−63.17/+32.80 | 172.75 | 69.14 | 7.741 | +16.08 |
+
+Additional preserved evidence: `experiment-20261219T085229Z-090729Z`
+contains the earlier Passive schedule experiment with zero PV (08:52–09:07,
+mode 3; 1,122 cycles in the scanned guarded mode window; schedule changes
+inside S1/S2); `experiment-20261219T144857Z-state-dependent-passive` contains
+zero-PV Passive windows in its wider export but its 14:49 and 15:08 Self-use
+phases have PV ≈179–191 W, so no zero-PV Self-use window there. Passive
+windows are **not** substituted for Self-use comparison.
+
+Labor Phase C differs sharply from both ARI Self-use windows: similar high
+PCC current (7.45 A vs 7.68/7.69 A) and LOAD/EPS magnitude (161 W vs 171 W),
+but **opposite battery sign** (+77.67 W vs −63.88/−51.67 W) and inverter sign
+(−59.64 W vs +75.80/+73.93 W), different phase mix, system load 0 vs
+~75–80 W, and ARI V120005 vs Labor V112351 firmware. The ARI long-window
+battery-minus-Labor-C difference is −129.3 W and inverter difference
++133.6 W. Zero-PV Self-use with connected capacitors is therefore not a
+unique charging operating point; capacitor connection alone does not
+determine battery/inverter direction. Existing energy-balance residual is
+positive in both sites (Labor ~18 W; ARI ~12–22 W), so no new energy-balance
+closure is implied.
+
+#### 9.20.8 Viewer feasibility and recommendation
+
+Viewer/supported commands can read/display telemetry and, with explicit
+owner authorization, apply restricted operating-mode, Passive `0x1187/6`
+schedule, remote power block, feed-in limitation or remote on/off commands.
+It **cannot** switch capacitors/loads, write a Self-use `±Pmax` schedule,
+change V120 firmware to V112, or issue a signed per-phase active setpoint;
+Unbalanced Support `0x1038` is not physically commissioned and one write was
+rejected `0x04`; extended ten-word Passive semantics are not physically
+verified/offered. Passive mode 3 changes the control mode and uses a user
+schedule rather than Self-use symmetric bounds, and historical Passive
+responses are stateful/non-repeatable. Therefore **the Viewer cannot reproduce
+Labor Self-use Phase C at ARI via supported commands**; Passive or power-limit
+writes are not equivalent reproduction and no speculative regulation is
+proposed. Natural ARI Self-use zero-PV windows can be monitored/recorded
+read-only with mask/provenance flags; any future controlled physical
+comparison would require separate authorization plus independent calibrated
+AC/DC metering.
+
+#### 9.20.9 Evidence classification
+
+* **Verified static:** P1/P2 CLA equations and V112 per-phase `absf32` on
+  window sums; V120/V112 corrected phases; V120 filtered signed vs V112
+  absolute-total headroom; absence of `Σ|P1_i|` in traced aggregates; separate
+  grid-limit helper; LOAD/EPS builder/parser/ARM-sum path and reporting-only
+  ARM/DS references; ARM mode-0 schedule records and V120 conditional branch;
+  shared `B2/00`/DS regulation/helper/allocator; no direct `0x1038` DS
+  consumer; mask bits.
+* **Verified measured arithmetic:** four-condition per-phase means, spreads,
+  raw-word histograms and conversion intervals; transition onset ordering;
+  LOAD total/read exceptions; ARI zero-PV Self-use/Passive windows and
+  opposite-sign comparison; residual means.
+* **Unproven / unavailable:** physical board net of P2 (direct-CT System A vs
+  internal grid/load current vs other AC sensing), runtime P2_i, p17 slot
+  occupancy/order and `K` bias, V120 config/status/threshold/Pmax identities,
+  runtime `3B7/3BD/3C4/3C5/3C6/3DF/3DE/3E8/3E9` state, converter/PWM channel
+  mapping, runtime headroom ceiling `L`, and causal uniqueness of the
+  Labor/ARI sign difference. No production change or firmware/config/electrical
+  action is authorized by this analysis.

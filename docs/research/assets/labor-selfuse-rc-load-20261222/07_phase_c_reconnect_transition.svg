@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300">
+<rect x="0" y="0" width="1200" height="300" fill="white"/>
+<line x1="72" y1="254.00" x2="1180" y2="254.00" stroke="#dddddd" stroke-width="0.8"/>
+<text x="64" y="258.00" text-anchor="end" font-family="sans-serif" font-size="11" fill="#333">-120</text>
+<line x1="72" y1="200.00" x2="1180" y2="200.00" stroke="#dddddd" stroke-width="0.8"/>
+<text x="64" y="204.00" text-anchor="end" font-family="sans-serif" font-size="11" fill="#333">-35</text>
+<line x1="72" y1="146.00" x2="1180" y2="146.00" stroke="#dddddd" stroke-width="0.8"/>
+<text x="64" y="150.00" text-anchor="end" font-family="sans-serif" font-size="11" fill="#333">50</text>
+<line x1="72" y1="92.00" x2="1180" y2="92.00" stroke="#dddddd" stroke-width="0.8"/>
+<text x="64" y="96.00" text-anchor="end" font-family="sans-serif" font-size="11" fill="#333">135</text>
+<line x1="72" y1="38.00" x2="1180" y2="38.00" stroke="#dddddd" stroke-width="0.8"/>
+<text x="64" y="42.00" text-anchor="end" font-family="sans-serif" font-size="11" fill="#333">220</text>
+<line x1="71.84" y1="38" x2="71.84" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="71.84" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:20</text>
+<line x1="141.48" y1="38" x2="141.48" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="141.48" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:22</text>
+<line x1="211.12" y1="38" x2="211.12" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="211.12" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:24</text>
+<line x1="280.76" y1="38" x2="280.76" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="280.76" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:26</text>
+<line x1="350.40" y1="38" x2="350.40" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="350.40" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:28</text>
+<line x1="420.04" y1="38" x2="420.04" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="420.04" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:30</text>
+<line x1="489.68" y1="38" x2="489.68" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="489.68" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:32</text>
+<line x1="559.32" y1="38" x2="559.32" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="559.32" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:34</text>
+<line x1="628.96" y1="38" x2="628.96" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="628.96" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:36</text>
+<line x1="698.60" y1="38" x2="698.60" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="698.60" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:38</text>
+<line x1="768.24" y1="38" x2="768.24" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="768.24" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:40</text>
+<line x1="837.88" y1="38" x2="837.88" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="837.88" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:42</text>
+<line x1="907.51" y1="38" x2="907.51" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="907.51" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:44</text>
+<line x1="977.15" y1="38" x2="977.15" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="977.15" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:46</text>
+<line x1="1046.79" y1="38" x2="1046.79" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="1046.79" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:48</text>
+<line x1="1116.43" y1="38" x2="1116.43" y2="254" stroke="#e8e8e8" stroke-width="0.7"/>
+<text x="1116.43" y="282" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#333">11:21:50</text>
+<rect x="72" y="38" width="1108" height="216" fill="none" stroke="#555" stroke-width="1"/>
+<text x="72" y="21" font-family="sans-serif" font-size="14" font-weight="bold" fill="#111">Labor Self-use 2026-12-22: capacitor-reconnect transition (per-phase inverter P, battery, LOAD/EPS)</text>
+<text x="15" y="146" transform="rotate(-90 15 146)" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#333">reported power (W)</text>
+<text x="1176" y="296" text-anchor="end" font-family="sans-serif" font-size="10" fill="#555">UTC time (2 s grid); Vienna local = UTC+1 (CET). Sequential Modbus block offsets &lt;=0.8 s.</text>
+<path d="M50.17,203.18 L82.99,203.18 L120.28,203.18 L154.14,177.76 L189.53,196.82 L221.48,196.82 L268.45,203.18 L310.47,190.47 L364.41,171.41 L396.72,171.41 L431.80,171.41 L466.82,50.71 L501.29,76.12 L538.59,76.12 L571.37,114.24 L605.88,101.53 L640.89,101.53 L676.58,126.94 L709.91,107.88 L747.70,107.88 L780.52,133.29 L815.01,107.88 L849.52,107.88 L885.13,133.29 L919.05,133.29 L956.28,120.59 L988.58,120.59 L1024.23,120.59 L1059.32,133.29 L1093.14,126.94 L1130.42,126.94 L1162.76,139.65 L1198.37,114.24" fill="none" stroke="#1f77b4" stroke-width="1.2" opacity="0.92"/>
+<path d="M50.17,158.71 L82.99,139.65 L120.28,139.65 L154.14,139.65 L189.53,158.71 L221.48,158.71 L268.45,146.00 L310.47,139.65 L364.41,146.00 L396.72,165.06 L431.80,165.06 L466.82,171.41 L501.29,266.71 L538.59,266.71 L571.37,247.65 L605.88,222.24 L640.89,222.24 L676.58,222.24 L709.91,209.53 L747.70,209.53 L780.52,234.94 L815.01,234.94 L849.52,215.88 L885.13,234.94 L919.05,234.94 L956.28,196.82 L988.58,222.24 L1024.23,222.24 L1059.32,222.24 L1093.14,215.88 L1130.42,215.88 L1162.76,215.88 L1198.37,209.53" fill="none" stroke="#000000" stroke-width="1.2" opacity="0.92"/>
+<path d="M50.17,177.76 L82.99,177.76 L120.28,177.76 L154.14,177.76 L189.53,177.76 L221.48,177.76 L268.45,177.76 L310.47,177.76 L364.41,139.65 L396.72,76.12 L431.80,69.76 L466.82,69.76 L501.29,76.12 L538.59,76.12 L571.37,76.12 L605.88,76.12 L640.89,76.12 L676.58,76.12 L709.91,76.12 L747.70,76.12 L780.52,76.12 L815.01,76.12 L849.52,76.12 L885.13,76.12 L919.05,76.12 L956.28,76.12 L988.58,76.12 L1024.23,76.12 L1059.32,76.12 L1093.14,76.12 L1130.42,76.12 L1162.76,76.12 L1198.37,76.12" fill="none" stroke="#9467bd" stroke-width="1.2" opacity="0.92"/>
+<line x1="77" y1="51" x2="95" y2="51" stroke="#1f77b4" stroke-width="2"/>
+<text x="99" y="54" font-family="sans-serif" font-size="10" fill="#222">Battery P (+ charge)</text>
+<line x1="211.0" y1="51" x2="229.0" y2="51" stroke="#000000" stroke-width="2"/>
+<text x="233.0" y="54" font-family="sans-serif" font-size="10" fill="#222">Inverter total</text>
+<line x1="318.0" y1="51" x2="336.0" y2="51" stroke="#6baed6" stroke-width="2"/>
+<text x="340.0" y="54" font-family="sans-serif" font-size="10" fill="#222">Inverter L1</text>
+<line x1="425.0" y1="51" x2="443.0" y2="51" stroke="#fb6a4a" stroke-width="2"/>
+<text x="447.0" y="54" font-family="sans-serif" font-size="10" fill="#222">Inverter L2</text>
+<line x1="532.0" y1="51" x2="550.0" y2="51" stroke="#74c476" stroke-width="2"/>
+<text x="554.0" y="54" font-family="sans-serif" font-size="10" fill="#222">Inverter L3</text>
+<line x1="639.0" y1="51" x2="657.0" y2="51" stroke="#9467bd" stroke-width="2"/>
+<text x="661.0" y="54" font-family="sans-serif" font-size="10" fill="#222">LOAD/EPS total</text>
+</svg>

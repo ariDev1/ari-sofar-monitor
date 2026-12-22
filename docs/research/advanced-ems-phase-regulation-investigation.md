@@ -12,6 +12,13 @@
 > standalone-regulation trace; both remain static firmware evidence, not
 > physical operating-behavior validation. No register, firmware, electrical,
 > capacitor or service change is authorized by either analysis.
+>
+> **Naming correction (2026-12-22):** the older sentence below describing
+> “P2 as a DM-local measured-power total” and “P1 as a model/config power
+> ceiling” is superseded by §9.20 of that report. Verified CLA products are
+> `P1_i` (inverter-side signed product) and `P2_i` (second internal product;
+> V120 signed, V112 per-phase `abs(window sum)`); configured/limit ceilings are
+> `L`/`m`/`d`. See [the 2026-12-22 Self-use phase-control report](labor-selfuse-phase-control-and-ari-comparison-20261222.md).
 
 Status: 2026-12-19, branch `research/external-energy-management`. This is a
 **read-only investigation** using existing persisted/preserved evidence,

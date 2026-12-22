@@ -1121,7 +1121,290 @@ def passive_minimum_experiments():
     print('  converter dynamics, BMS availability and reporting quantisation.')
 
 
+# ---------------- 2026-12-22 Self-use phase-active-power / P1/P2 / LOAD model ----------------
+def residual_floor_10(x: float) -> float:
+    """Verified post-correction minimum-magnitude floor in V120 0x89952
+    (0x89b03..0x89b31) and V112 0x8AAC5 (0x8abc2..0x8abfc):
+    if |x| < 10, preserve sign but set magnitude to 10; x==0 -> -10."""
+    x = float(x)
+    if abs(x) >= 10.0:
+        return x
+    return 10.0 if x > 0.0 else -10.0
+
+
+def p1_p2_phase_model(variant: str, p1_phases, p2_phases, corrections=None) -> dict:
+    """Verified P1/P2 corrected-phase equations.
+
+    p1_phases and p2_phases are window-averaged per-phase CLA products.
+    V120 retains signed P2_i; V112 applies absf32 to each window-accumulated
+    P2_i before scaling, so P2_i_effective = |P2_i|.  Optional corrections are
+    only explicit synthetic terms (e.g. V120 CAN corrections); default zero.
+    Aggregates explicitly separate sum(P), sum(abs(P)) and abs(sum(P)).
+    """
+    p1 = [float(x) for x in p1_phases]
+    p2 = [float(x) for x in p2_phases]
+    corr = [0.0, 0.0, 0.0] if corrections is None else [float(x) for x in corrections]
+    if variant == 'v112':
+        p2_eff = [abs(x) for x in p2]
+        corrected = [p1[i] - p2_eff[i] for i in range(3)]
+    else:
+        p2_eff = list(p2)
+        corrected = [p1[i] - p2_eff[i] + corr[i] for i in range(3)]
+    p1_sum = sum(p1)
+    p2_sum = sum(p2)
+    return {
+        'variant': variant,
+        'p1_phases': p1,
+        'p2_phases_raw': p2,
+        'p2_phases_effective': p2_eff,
+        'corrections': corr,
+        'corrected_phases': corrected,
+        'p1_sum_signed': p1_sum,
+        'p1_abs_sum': abs(p1_sum),
+        'p1_sum_abs_phases': sum(abs(x) for x in p1),
+        'p2_sum_signed': p2_sum,
+        'p2_abs_sum': abs(p2_sum),
+        'p2_sum_abs_phases': sum(abs(x) for x in p2_eff),
+        'corrected_total': sum(corrected),
+    }
+
+
+def headroom_model(variant: str, p1_phases, ceiling_w: float,
+                   p1_filtered_signed_total: float | None = None,
+                   residuals=None) -> dict:
+    """Verified headroom/saturation test in V120 0x89952 / V112 0x8AAC5.
+
+    V120 uses the 0.059-filtered signed P1 total (steady-state sum(P1_i))
+    and L=min(p1B@0e, p1C@10); V112 uses abs(raw sum(P1_i)) and
+    L=min(p1B@0c, p1C@12).  H=max((L - used_total)/3, 10 W).  Neither uses
+    sum(|P1_i|).  max_abs/spread comparisons are the exact non-binding tests
+    for the two main V112 ratios; V120 additionally has a negative-direction
+    ratio whose detailed branch is intentionally not claimed here.
+    """
+    p1 = [float(x) for x in p1_phases]
+    p1_sum = sum(p1)
+    if variant == 'v112':
+        used = abs(p1_sum)
+    else:
+        used = p1_sum if p1_filtered_signed_total is None else float(p1_filtered_signed_total)
+    headroom = max((float(ceiling_w) - used) / 3.0, 10.0)
+    out = {
+        'variant': variant,
+        'ceiling_w': float(ceiling_w),
+        'p1_total_used_w': used,
+        'p1_sum_signed_w': p1_sum,
+        'p1_abs_sum_w': abs(p1_sum),
+        'p1_sum_abs_phases_w': sum(abs(x) for x in p1),
+        'headroom_w': headroom,
+    }
+    if residuals is not None:
+        floored = [residual_floor_10(x) for x in residuals]
+        max_abs = max(abs(x) for x in floored)
+        spread = max(floored) - min(floored)
+        out.update({
+            'floored_residuals_w': floored,
+            'max_abs_floored_residual_w': max_abs,
+            'spread_floored_residual_w': spread,
+            'max_abs_nonbinding': max_abs <= headroom,
+            'spread_nonbinding': spread <= headroom,
+        })
+    return out
+
+
+def _i32_trunc(x: float) -> int:
+    v = int(float(x))
+    return ((v + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+
+
+def _trunc_div10(v: int) -> int:
+    """C28x/C signed integer division truncates toward zero."""
+    if v >= 0:
+        return v // 10
+    return -((-v) // 10)
+
+
+def load_eps_phase_word(variant: str, p2_average_w: float,
+                        correction_w: float = 0.0, factor: float = 1.0) -> int:
+    """Verified frame/register phase-word conversion for LOAD/EPS.
+
+    V120 builder (0x88174/0x882FC..): max(0, p2_average + correction),
+    then f32toi16(0.1 * value) truncating toward zero.
+    V112 builder (0x87804/later, helper 0x93953): input P2 is per-phase
+    abs(window sum); take abs for a cross-variant signed input scenario,
+    multiply by max(p35F@1c,1), f32toi32, then ARM parser
+    0x24952..0x249c4 divides by 10 with truncation toward zero.
+    Both produce a signed 16-bit register raw word; 1 LSB = 10 W.
+    """
+    if variant == 'v112':
+        scaled = abs(float(p2_average_w)) * max(float(factor), 1.0)
+        return _trunc_div10(_i32_trunc(scaled))
+    value = max(0.0, float(p2_average_w) + float(correction_w))
+    return i16_trunc(0.1 * value)
+
+
+def load_eps_registers(variant: str, p2_average_w, corrections_w=None,
+                       factor: float = 1.0) -> dict:
+    """Frame-coherent LOAD/EPS phase words and ARM-summed total.
+
+    Note: 0x0504 total is the ARM parser's sum of the three raw phase words
+    when all four fields come from the same frame.  L1/L2/L3 and total are
+    separate sequential Modbus block reads; a DM refresh between block reads
+    can therefore produce transient total != sum(phase) in persisted rows.
+    """
+    p2 = [float(x) for x in p2_average_w]
+    corr = [0.0, 0.0, 0.0] if corrections_w is None else [float(x) for x in corrections_w]
+    raw = [load_eps_phase_word(variant, p2[i], corr[i], factor) for i in range(3)]
+    return {
+        'variant': variant,
+        'p2_average_input_w': p2,
+        'corrections_w': corr,
+        'factor': max(float(factor), 1.0) if variant == 'v112' else float(factor),
+        'raw_words': raw,
+        'phase_reported_w': [10 * x for x in raw],
+        'total_raw_word': sum(raw),
+        'total_reported_w': 10 * sum(raw),
+    }
+
+
+def selfuse_mode0_schedule(variant: str, pmax_w: float,
+                           config_nibble: int = 0, status_half: int = 0,
+                           inv_total_raw: int = 0, pcc_total_raw: int = 0,
+                           ext_gen_raw: int = 0, threshold_raw: int = 0) -> dict:
+    """Verified ARM mode-0 Self-use schedule record.
+
+    V112 0x159C: record +0 Bup=+Pmax, +4 Blo=-Pmax, +8 Gdes=0.
+    V120 0x1574: same default, but if config_nibble==3 and status_half==0:
+      t = inv_total(0x0485) - pcc_total(0x0488) + ext_gen(0x04AE) [raw words]
+      overflow guard: adds.w t+0x13 with carry -> t=0
+      avail = max(0, t - threshold_raw [0x20014228+0x4e])
+      record +4 Blo = -min(Pmax, avail) (0 if avail==0)
+    Physical identity/scaling of the V120 config/status/threshold fields and
+    Pmax helper output are not established; all numeric inputs here are
+    explicit synthetic scenario values, not fitted constants.
+    """
+    pmax = float(pmax_w)
+    bup = pmax
+    blo = -pmax
+    gdes = 0.0
+    conditional = (variant == 'v120' and int(config_nibble) == 3
+                   and int(status_half) == 0)
+    if conditional:
+        t = int(inv_total_raw) - int(pcc_total_raw) + int(ext_gen_raw)
+        if ((t & 0xFFFFFFFF) + 0x13) > 0xFFFFFFFF:
+            t = 0
+        avail = max(0, t - int(threshold_raw))
+        blo = -min(pmax, float(avail))
+    return {
+        'variant': variant,
+        'pmax_w': pmax,
+        'conditional_v120_branch': conditional,
+        'record_offsets_semantics': {'+0_Bup': bup, '+4_Blo': blo, '+8_Gdes': gdes},
+        'Bup': bup,
+        'Blo': blo,
+        'Gdes': gdes,
+    }
+
+
+def selfuse_experiments():
+    print('== SELF-USE PHASE-ACTIVE-POWER / P1-P2 / LOAD / SHARED-DS MODEL ==')
+    print('All numeric inputs below are synthetic scenarios unless explicitly marked')
+    print('as reported Labor Phase C phase means; no hidden P2/flags are fitted.')
+
+    print('\n-- S1. ARM mode-0 Self-use schedule records (V112 symmetric vs V120 conditional) --')
+    for label, kwargs in [
+        ('V112 symmetric Pmax=400', dict(variant='v112', pmax_w=400)),
+        ('V120 symmetric default', dict(variant='v120', pmax_w=400)),
+        ('V120 cond nibble=3 status=0 inv=6 pcc=2 ext=0 thr=0', dict(
+            variant='v120', pmax_w=400, config_nibble=3, status_half=0,
+            inv_total_raw=6, pcc_total_raw=2, ext_gen_raw=0, threshold_raw=0)),
+        ('V120 cond nibble=3 status=0 inv=0 pcc=2 ext=0 thr=0', dict(
+            variant='v120', pmax_w=400, config_nibble=3, status_half=0,
+            inv_total_raw=0, pcc_total_raw=2, ext_gen_raw=0, threshold_raw=0)),
+        ('V120 cond nibble=3 status=0 inv=700 pcc=0 ext=0 thr=0', dict(
+            variant='v120', pmax_w=400, config_nibble=3, status_half=0,
+            inv_total_raw=700, pcc_total_raw=0, ext_gen_raw=0, threshold_raw=0)),
+        ('V120 cond true threshold=5 inv=6 pcc=0 ext=0', dict(
+            variant='v120', pmax_w=400, config_nibble=3, status_half=0,
+            inv_total_raw=6, pcc_total_raw=0, ext_gen_raw=0, threshold_raw=5)),
+    ]:
+        r = selfuse_mode0_schedule(**kwargs)
+        print(f"  {label:<55s} -> Bup={r['Bup']:+7.2f} Blo={r['Blo']:+7.2f} Gdes={r['Gdes']:+.2f} cond={r['conditional_v120_branch']}")
+
+    print('\n-- S2. P1/P2 corrected phases: V120 signed P2 vs V112 per-phase abs(P2) --')
+    p1 = (25.0, -75.0, -10.0)
+    for label, p2 in [('positive P2 (30,20,40)', (30.0, 20.0, 40.0)),
+                      ('mixed-sign P2 (30,-20,40)', (30.0, -20.0, 40.0))]:
+        print(f'  Input P1={p1} P2={p2}  [{label}]')
+        for variant in ('v120', 'v112'):
+            r = p1_p2_phase_model(variant, p1, p2)
+            print(f"    {variant}: P2_eff={tuple(round(x,2) for x in r['p2_phases_effective'])} "
+                  f"corrected_phases={tuple(round(x,2) for x in r['corrected_phases'])} "
+                  f"total={r['corrected_total']:7.2f} | P1_sum={r['p1_sum_signed']:7.2f} "
+                  f"|P1_sum|={r['p1_abs_sum']:7.2f} sum|P1|={r['p1_sum_abs_phases']:7.2f} "
+                  f"sum|P2_eff|={r['p2_sum_abs_phases']:7.2f}")
+    print('  Note: no traced aggregate computes sum(|P1_i|); V112 uses |P1 sum| only for headroom')
+    print('        and per-phase |P2_i| for corrected phases/total; V120 retains signed sums.')
+
+    print('\n-- S3. V120 filtered-signed vs V112 abs-total headroom (reported Labor Phase C P1 means) --')
+    p1_c_means = (25.06024096385542, -74.97991967871486, -9.518072289156626)
+    print(f'  Reported Phase C inverter phase means (10 W words): {tuple(round(x,2) for x in p1_c_means)}')
+    print('  Ceiling L is NOT observed; tested synthetic ceilings show the conditional difference.')
+    print('  ceiling   used120    H120    binds120   used112    H112    binds112   H120-H112')
+    for ceil in (0, 100, 200, 400, 1000, 2000, 16000, 40000):
+        r120 = headroom_model('v120', p1_c_means, ceil, residuals=p1_c_means)
+        r112 = headroom_model('v112', p1_c_means, ceil, residuals=p1_c_means)
+        binds120 = r120['max_abs_nonbinding'] is False or r120['spread_nonbinding'] is False
+        binds112 = r112['max_abs_nonbinding'] is False or r112['spread_nonbinding'] is False
+        print(f"  {ceil:7.0f} {r120['p1_total_used_w']:9.2f} {r120['headroom_w']:8.2f} "
+              f"{str(binds120):>10s} {r112['p1_total_used_w']:9.2f} {r112['headroom_w']:8.2f} "
+              f"{str(binds112):>10s} {r120['headroom_w']-r112['headroom_w']:10.2f}")
+    print('  Threshold for both main residual tests non-binding: '
+          'L>=240.68 W (V120), L>=359.56 W (V112); steady difference 39.63 W.')
+
+    print('\n-- S4. LOAD/EPS reporting: P2-derived 10 W truncation and ARM phase-sum total --')
+    for label, p2 in [('three near-40 W synthetic phases', (39.4, 39.7, 39.9)),
+                      ('mixed-sign synthetic P2 (-35,10,20)', (-35.0, 10.0, 20.0))]:
+        print(f'  Input P2 average {p2} [{label}]')
+        for variant in ('v120', 'v112'):
+            r = load_eps_registers(variant, p2)
+            print(f"    {variant}: raw={r['raw_words']} phase_W={r['phase_reported_w']} "
+                  f"total_raw={r['total_raw_word']} total_W={r['total_reported_w']} "
+                  f"(true input sum={sum(p2):.1f} W)")
+    print('  Reported LOAD/EPS is a clamped/averaged/truncated P2-derived reporting path,')
+    print('  not a direct load meter, not P1, and not a Self-use control input.')
+
+    print('\n-- S5. Shared DS law under mode-0 symmetric bounds vs Passive 0/50/400 --')
+    print('  Inputs are synthetic 3B7 feedback tuples; outputs are model final_arg (not battery W).')
+    scenarios = [
+        ('x=-60,y=-220', dict(x=-60.0, y=-220.0)),
+        ('x=-60,y=0', dict(x=-60.0, y=0.0)),
+        ('x=20,y=-20', dict(x=20.0, y=-20.0)),
+        ('x=0,y=0', dict(x=0.0, y=0.0)),
+    ]
+    for label, kw in scenarios:
+        inp = RegInput(**kw)
+        line = [f'  {label:<14s}']
+        for variant in ('v120', 'v112'):
+            self_s = steady(variant, 0, -400, 400, inp, passes=2000)
+            pass_s = steady(variant, 0, 50, 400, inp, passes=2000)
+            line.append(f"{variant} self final={self_s.final_arg:+8.2f} helper={self_s.helper_out:+8.2f} "
+                        f"passive final={pass_s.final_arg:+8.2f}")
+        print(' | '.join(line))
+    print('  Mode 0 bypasses the ARM Passive mode-3 handler but reuses the same DS regulation;')
+    print('  symmetric Blo=-Pmax/Bup=+Pmax removes Passive Blo=+50 W charge forcing in the model.')
+
+    print('\n-- S6. Validation limits/assumptions --')
+    print('  * P2_i, runtime p17 slot occupancy/order, K bias, 3B7/3BD/3C4/3C5/3C6/3DF/3DE flags,')
+    print('    V120 config/status/threshold fields and Pmax helper physical scaling are unobserved.')
+    print('  * LOAD/EPS total is frame-coherent phase sum; sequential block reads may differ transiently.')
+    print('  * Reported labor phase means are quantized 10 W registers and mask-unsupported as phase power.')
+    print('  * No fitted constants, no physical validation, and no production controller authority are claimed.')
+
+
 if __name__ == '__main__':
+    if '--self-use' in sys.argv:
+        selfuse_experiments()
+        sys.exit(0)
     if '--passive-minimum' in sys.argv:
         passive_minimum_experiments()
         sys.exit(0)

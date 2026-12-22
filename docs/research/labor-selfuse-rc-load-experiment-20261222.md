@@ -919,3 +919,5 @@ Note: the analysis script is deterministic for a fixed evidence bundle and
 does not contact the production database, device, gateway or network. Raw
 evidence and generated private analysis JSON/CSV remain outside Git; only
 this report, the reusable scripts and the sanitized SVG figures are published.
+
+> **Follow-up (2026-12-22):** phase-active-power, P1/P2/headroom, LOAD/EPS provenance, Self-use mode-0 control tracing and matched ARI zero-PV Self-use comparison are in [Labor Self-use phase control and ARI comparison](labor-selfuse-phase-control-and-ari-comparison-20261222.md) and §9.20 of the internal-regulation report.
