@@ -1,4 +1,4 @@
-"""Browser acceptance for compact Peak Shaving mode/threshold UI."""
+"""Browser acceptance for the compact Peak Shaving table UI (§9.29)."""
 from __future__ import annotations
 
 import pytest
@@ -10,7 +10,35 @@ from test_peak_shaving_control import _seed_peak_thresholds
 from test_unbalanced_support_physical import _seed_energy_storage_mode
 
 
-def test_peak_shaving_compact_ui_selection_hides_passive_and_never_transmits(
+def _assert_no_page_overflow(page):
+    assert page.evaluate(
+        "() => document.documentElement.scrollWidth <= "
+        "document.documentElement.clientWidth + 1") is True
+
+
+def _assert_peak_geometry(page, peak):
+    metrics = peak.evaluate("""el => {
+      const r = el.getBoundingClientRect();
+      const table = el.querySelector('.control-peak-table');
+      const t = table ? table.getBoundingClientRect() : r;
+      return {
+        left: r.left, right: r.right,
+        client: el.clientWidth, scroll: el.scrollWidth,
+        tableLeft: t.left, tableRight: t.right,
+        tableClient: table ? table.clientWidth : 0,
+        tableScroll: table ? table.scrollWidth : 0,
+        viewport: window.innerWidth,
+      };
+    }""")
+    assert metrics["left"] >= 0
+    assert metrics["right"] <= metrics["viewport"] + 1
+    assert metrics["scroll"] <= metrics["client"] + 1
+    assert metrics["tableLeft"] >= metrics["left"] - 1
+    assert metrics["tableRight"] <= metrics["right"] + 1
+    assert metrics["tableScroll"] <= metrics["tableClient"] + 1
+
+
+def test_peak_shaving_compact_table_selection_validation_and_technical_details(
         tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_control_service(tmp_path, with_template=True)
@@ -20,7 +48,7 @@ def test_peak_shaving_compact_ui_selection_hides_passive_and_never_transmits(
     try:
         with playwright.sync_playwright() as tool:
             browser = tool.chromium.launch()
-            page = browser.new_page(viewport={"width": 1024, "height": 1024})
+            page = browser.new_page(viewport={"width": 1440, "height": 1024})
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.on("console", lambda message: errors.append(message.text)
@@ -36,6 +64,7 @@ def test_peak_shaving_compact_ui_selection_hides_passive_and_never_transmits(
             _open_control_workspace(page, service)
             # Presets remain absent.
             assert page.locator("#control-preset-card").count() == 0
+            assert page.locator("#control-preset-activate").count() == 0
             assert page.locator("#control-preset-select").count() == 0
             _authorize_ui(page)
             page.wait_for_timeout(400)
@@ -50,7 +79,10 @@ def test_peak_shaving_compact_ui_selection_hides_passive_and_never_transmits(
             # is transmitted and verified mode remains Passive (3).
             writes.clear()
             page.locator("#control-mode-select").select_option("4")
-            page.wait_for_timeout(450)
+            page.wait_for_function(
+                "() => !document.getElementById('control-peak-shaving-block').hidden",
+                timeout=5000)
+            page.wait_for_timeout(250)
             assert writes == []
             assert service["fake_client"].writes == []
             assert page.locator("#control-mode-actual").inner_text().strip() == "Passive (3)"
@@ -58,27 +90,109 @@ def test_peak_shaving_compact_ui_selection_hides_passive_and_never_transmits(
             assert page.locator("#control-schedule-body").is_hidden()
             peak = page.locator("#control-peak-shaving-block")
             assert peak.is_visible()
-            text = peak.inner_text()
-            for expected in (
-                    "Peak Shaving thresholds", "Threshold 1 (0x1130/2)",
-                    "Threshold 2 (0x1132/2)", "Current 0 W",
-                    "Proposed 0 W", "Neutral labels", "2021",
-                    "V1.41/V1.43", "100..65535 W", "0x1130/4",
-                    "NVM", "does not clear stored thresholds",
-                    "not established", "pending", "Apply settings"):
-                assert expected.lower() in text.lower(), expected
-            assert "import" in text.lower() and "export" in text.lower()
-            assert peak.locator("input[type=number]").count() == 2
+
+            # Compact three-column table matching Passive typography.
+            headers = [item.inner_text().strip() for item in
+                       peak.locator(".control-peak-table-head > [role=columnheader]").all()]
+            assert headers == ["Setting", "Current", "Proposed"]
+            rows = peak.locator(".control-peak-row")
+            assert rows.count() == 2
+            assert [row.get_attribute("data-threshold") for row in rows.all()] == [
+                "peak_shaving_threshold_1_w", "peak_shaving_threshold_2_w"]
+            assert [item.inner_text().strip() for item in
+                    peak.locator(".control-peak-setting").all()] == [
+                        "Threshold 1", "Threshold 2"]
+            assert [item.inner_text().strip() for item in
+                    peak.locator(".control-peak-current").all()] == ["0 W", "0 W"]
             for input_box in peak.locator("input[type=number]").all():
+                assert input_box.input_value() == "100"
                 assert input_box.get_attribute("min") == "100"
                 assert input_box.get_attribute("max") == "65535"
+                assert input_box.get_attribute("step") == "1"
+                assert input_box.get_attribute("aria-invalid") == "false"
+
+            main_text = peak.inner_text()
+            for expected in (
+                    "Peak Shaving", "Setting", "Current", "Proposed",
+                    "Threshold 1", "Threshold 2", "0 W", "Apply settings",
+                    "Persistent configuration", "operator approval",
+                    "restoration procedure", "Not commissioned"):
+                assert expected.lower() in main_text.lower(), expected
+            # Main table is compact; engineering detail is not shown until the
+            # Technical details disclosure is opened.
+            for hidden_detail in (
+                    "0x1130", "0x1132", "0xB30", "0x2B30", "NVM", "2021",
+                    "V1.41", "V1.43", "restoration class",
+                    "C_not_established", "unavailable_pending",
+                    "high-word-first", "P4", "P5"):
+                assert hidden_detail.lower() not in main_text.lower(), hidden_detail
+
+            details = page.locator("#control-peak-technical")
+            assert details.evaluate("e => e.open") is False
+            assert page.locator("#control-peak-technical-body").is_visible() is False
+            details.locator("summary").click()
+            assert details.evaluate("e => e.open") is True
+            body = page.locator("#control-peak-technical-body")
+            assert body.is_visible()
+            tech_text = body.inner_text()
+            for expected in (
+                    "0x1130/2", "0x1132/2", "0x1130/4", "0xB30", "0x2B30",
+                    "high-word-first", "100..65535", "2021", "V1.41/V1.43",
+                    "Restoration: C — exact restoration is not established",
+                    "local LCD editor", "0.1 kW", "100 W", "mode 4",
+                    "verified Self-use"):
+                assert expected.lower() in tech_text.lower(), expected
+            full_peak_text = peak.inner_text()
+            for forbidden in ("C_not_established_observed_original_outside_writable_range",
+                              "unavailable_pending_operator_decision"):
+                assert forbidden not in full_peak_text
+            # Collapsing again keeps only the summary visible.
+            details.locator("summary").click()
+            assert details.evaluate("e => e.open") is False
+            assert page.locator("#control-peak-technical-body").is_visible() is False
+
+            # Threshold editing and inline validation: invalid input is flagged
+            # in plain language; valid edits remain local and transmit nothing.
+            first = page.locator("#control-peak-threshold-1-value")
+            second = page.locator("#control-peak-threshold-2-value")
+            first.fill("99")
+            page.wait_for_function("""() => document.getElementById(
+                'control-peak-threshold-1-value').getAttribute('aria-invalid') === 'true'""",
+                timeout=5000)
+            validation = page.locator("#control-peak-validation")
+            assert validation.is_visible()
+            assert "100 to 65535" in validation.inner_text()
+            assert writes == [] and service["fake_client"].writes == []
+            first.fill("1500")
+            second.fill("2000")
+            page.wait_for_function("""() => {
+                const a = document.getElementById('control-peak-threshold-1-value');
+                const b = document.getElementById('control-peak-threshold-2-value');
+                return a.getAttribute('aria-invalid') === 'false' &&
+                  b.getAttribute('aria-invalid') === 'false' &&
+                  document.getElementById('control-peak-validation').hidden;
+            }""", timeout=5000)
+            assert rows.nth(0).get_attribute("data-proposed") == "1500"
+            assert rows.nth(1).get_attribute("data-proposed") == "2000"
+            assert writes == [] and service["fake_client"].writes == []
+
             apply_button = page.locator("#control-peak-apply")
             assert apply_button.is_disabled()
-            assert "pending" in (apply_button.get_attribute("title") or "").lower()
-            assert page.locator("#control-restore-finish").count() == 1
-            # Existing manual AC and restore controls remain present.
-            assert page.locator("#control-remote-value").count() == 1
-            assert page.locator("#control-bup-apply").count() == 1
+            apply_title = (apply_button.get_attribute("title") or "").lower()
+            assert "approved" in apply_title or "operator approval" in apply_title
+            assert "pending" in apply_title
+            status_text = page.locator("#control-peak-status").inner_text().lower()
+            assert "operator approval" in status_text
+            assert "restoration" in status_text
+            assert "0x1130" not in status_text and "c_not" not in status_text
+            # Existing manual mode/AC/Passive/restore controls remain present.
+            for selector in (
+                    "#control-restore-finish", "#control-mode-select",
+                    "#control-mode-apply", "#control-remote-mode",
+                    "#control-remote-value", "#control-remote-apply",
+                    "#control-bup-apply"):
+                assert page.locator(selector).count() == 1, selector
+
             # Selecting back to Passive shows the Passive editor again and
             # still transmits nothing.
             page.locator("#control-mode-select").select_option("3")
@@ -88,19 +202,35 @@ def test_peak_shaving_compact_ui_selection_hides_passive_and_never_transmits(
             assert page.locator("#control-schedule-block").is_visible()
             assert peak.is_hidden()
 
-            # Compact responsive layout at narrow viewport: no peak-block
-            # horizontal overflow and controls remain inside the viewport.
-            page.set_viewport_size({"width": 390, "height": 844})
+            # Full-screen, half-screen (Emonio Viewer beside SOFAR) and narrow
+            # layouts plus all three themes remain compact and overflow-free.
             page.locator("#control-mode-select").select_option("4")
-            page.wait_for_timeout(300)
-            metrics = peak.evaluate("""el => {
-              const r = el.getBoundingClientRect();
-              return {left: r.left, right: r.right, client: el.clientWidth,
-                      scroll: el.scrollWidth, viewport: window.innerWidth};
-            }""")
-            assert metrics["left"] >= 0
-            assert metrics["right"] <= metrics["viewport"] + 1
-            assert metrics["scroll"] <= metrics["client"] + 1
+            page.wait_for_function(
+                "() => !document.getElementById('control-peak-shaving-block').hidden",
+                timeout=5000)
+            for theme in ("dark", "light", "instrument"):
+                page.evaluate("""theme => {
+                  for (let i = 0; i < 3 &&
+                       document.documentElement.dataset.theme !== theme; i++)
+                    document.getElementById('theme-toggle').click();
+                }""", theme)
+                assert page.evaluate("document.documentElement.dataset.theme") == theme
+                for width, height in ((1440, 1024), (960, 1024), (720, 1024),
+                                      (390, 844)):
+                    page.set_viewport_size({"width": width, "height": height})
+                    page.wait_for_timeout(120)
+                    _assert_no_page_overflow(page)
+                    _assert_peak_geometry(page, peak)
+                    box = peak.bounding_box()
+                    assert box and box["height"] < 260, (theme, width, box)
+                    assert box["width"] > 250, (theme, width, box)
+                    if width == 960 and theme == "dark":
+                        details.locator("summary").click()
+                        assert page.locator("#control-peak-technical-body").is_visible()
+                        _assert_no_page_overflow(page)
+                        _assert_peak_geometry(page, peak)
+                        details.locator("summary").click()
+            assert writes == [] and service["fake_client"].writes == []
             assert errors == []
             page.close()
             browser.close()
