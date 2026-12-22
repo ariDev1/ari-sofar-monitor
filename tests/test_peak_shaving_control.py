@@ -1601,3 +1601,342 @@ def test_peak_shaving_preflight_protections_mode_order_and_budget(tmp_path):
         finally:
             await client.close()
     asyncio.run(run_budget())
+
+
+def test_peak_shaving_class_b_valid_original_thresholds_retained_across_sessions(
+        tmp_path):
+    auth_path = _peak_b_authorization(tmp_path, auth_id="peak-b-valid-1")
+    fake = FakePeakModeClient(first=200, second=200)
+    app, home, production, manager, _, _ = _service(
+        tmp_path, first=200, second=200, gate=False, auth=auth_path, fake=fake)
+    _enable_peak_class_b(manager, "ARI-DEC-PEAK-20261222")
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            peak = state["peak_shaving_control"]
+            assert peak["restoration_classification"].startswith("B_")
+            assert peak["restoration"]["mode_only_restore"] is True
+            assert peak["restoration"]["exact_restoration_possible"] is False
+
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "peak-b-valid"})).json()
+            assert session["request_status"] == "success", session
+            audit_id = session["session"]["audit_session_id"]
+            assert session["session"]["peak_restoration_classification"].startswith("B_")
+            assert session["session"][
+                "peak_shaving_persistent_retention_selected"] is True
+            assert session["request_status"] == "success"
+
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"peak_shaving_threshold_1_w": 100,
+                                 "peak_shaving_threshold_2_w": 300}})).json()
+            assert applied["request_status"] == "success", applied
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert reviewed["review"]["executable"] is True, reviewed
+            threshold_command = next(
+                item for item in reviewed["review"]["commands"]
+                if item["command_type"] == PEAK_SHAVING_COMMAND_TYPE)
+            assert threshold_command["restoration_classification"].startswith("B_")
+            assert threshold_command["restoration_action"][
+                "restoration_classification"].startswith("B_")
+            result = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert result["request_status"] == "success", result
+            assert fake.writes == [(0x1130, [0, 100, 0, 300])]
+
+            for mode in (4, 3):
+                proposed = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/propose",
+                    json={"values": {"energy_storage_mode": mode}})).json()
+                assert proposed["request_status"] == "success", proposed
+                applied_mode = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/apply",
+                    json={"recovery_wait_s": 0})).json()
+                assert applied_mode["request_status"] == "success", applied_mode
+
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert [step["kind"] for step in restored["restoration_steps"]] == [
+                "operating_mode"]
+            assert restored["persistent_thresholds_retained"] is True
+            assert restored["original_threshold_values"] == {
+                "peak_shaving_threshold_1_w": 200,
+                "peak_shaving_threshold_2_w": 200}
+            assert restored["retained_threshold_values"] == {
+                "peak_shaving_threshold_1_w": 100,
+                "peak_shaving_threshold_2_w": 300}
+            assert [item for item in fake.writes if item[0] == 0x1130] == [
+                (0x1130, [0, 100, 0, 300])]
+            assert fake.registers[0x1130] == [0, 100, 0, 300]
+
+            audit = ControlAuditStore(
+                tmp_path / "ari-sofar-control-audit.sqlite")
+            try:
+                retained = [
+                    event["payload"] for event in audit.physical_events(audit_id)
+                    if event["event_type"] ==
+                    "persistent_peak_shaving_thresholds_retained"]
+                assert retained
+                assert retained[-1]["original_thresholds"] == {
+                    "peak_shaving_threshold_1_w": 200,
+                    "peak_shaving_threshold_2_w": 200}
+                assert retained[-1]["retained_thresholds"] == {
+                    "peak_shaving_threshold_1_w": 100,
+                    "peak_shaving_threshold_2_w": 300}
+                assert audit.verify_chain(audit_id) is True
+            finally:
+                audit.close()
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+            assert not auth_path.exists()
+
+            # A repeated session sees the retained 100/300 W thresholds as its
+            # captured original and never writes them back on restore.
+            _peak_b_authorization(tmp_path, auth_id="peak-b-valid-2")
+            second = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "peak-b-valid-repeat"})).json()
+            assert second["request_status"] == "success", second
+            second_audit_id = second["session"]["audit_session_id"]
+            assert second["session"]["peak_restoration_classification"].startswith("B_")
+            assert second["session"]["original_values"][
+                "peak_shaving_threshold_1_w"] == 100
+            assert second["session"]["original_values"][
+                "peak_shaving_threshold_2_w"] == 300
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 4}})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})
+            second_restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert second_restored["request_status"] == "success", second_restored
+            assert second_restored["persistent_thresholds_retained"] is True
+            assert second_restored["original_threshold_values"] == {
+                "peak_shaving_threshold_1_w": 100,
+                "peak_shaving_threshold_2_w": 300}
+            assert second_restored["retained_threshold_values"] == {
+                "peak_shaving_threshold_1_w": 100,
+                "peak_shaving_threshold_2_w": 300}
+            assert [item for item in fake.writes if item[0] == 0x1130] == [
+                (0x1130, [0, 100, 0, 300])]
+            audit = ControlAuditStore(
+                tmp_path / "ari-sofar-control-audit.sqlite")
+            try:
+                retained = [
+                    event["payload"] for event in audit.physical_events(second_audit_id)
+                    if event["event_type"] ==
+                    "persistent_peak_shaving_thresholds_retained"]
+                assert retained
+                assert retained[-1]["original_thresholds"] == {
+                    "peak_shaving_threshold_1_w": 100,
+                    "peak_shaving_threshold_2_w": 300}
+                assert retained[-1]["retained_thresholds"] == {
+                    "peak_shaving_threshold_1_w": 100,
+                    "peak_shaving_threshold_2_w": 300}
+            finally:
+                audit.close()
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_peak_shaving_explicit_a_without_persistent_selection_and_stale_mode_restore(
+        tmp_path):
+    # Device acceptance alone without explicit persistent threshold scope keeps
+    # the valid-original session on the exact-restoration A path.
+    auth_mode_only = _write_authorization(
+        tmp_path,
+        authorization_id="peak-mode-only-a",
+        allowed_commands=[{
+            "kind": "operating_mode", "register_address": 0x1110,
+            "width": 1, "function_code": 16, "allowed_values": [0, 3, 4]}])
+    data = json.loads(auth_mode_only.read_text())
+    data["max_commands"] = 6
+    data["max_session_duration_s"] = 600
+    auth_mode_only.write_text(json.dumps(data))
+    auth_mode_only.chmod(0o600)
+    app, home, production, manager, _, _ = _service(
+        tmp_path, first=200, second=200, gate=False,
+        auth=auth_mode_only, fake=FakePeakModeClient(200, 200))
+    _enable_peak_class_b(manager, "ARI-DEC-PEAK-20261222")
+
+    async def run_explicit_a():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "peak-a-only"})).json()
+            assert session["request_status"] == "success", session
+            assert session["session"]["peak_restoration_classification"].startswith("A_")
+            assert session["session"][
+                "peak_shaving_persistent_retention_selected"] is False
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["peak_shaving_control"][
+                "restoration_classification"].startswith("A_")
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})
+        finally:
+            await client.close()
+    asyncio.run(run_explicit_a())
+
+    # Exact A restoration: a delayed/stale cached mode 3 row must not block the
+    # threshold restore after mode 3 -> 0 was verified by immediate FC03.
+    (tmp_path / "stale_mode").mkdir()
+    auth_stale = _peak_b_authorization(
+        tmp_path / "stale_mode", auth_id="peak-stale-mode-auth")
+    data = json.loads(auth_stale.read_text())
+    for item in data["allowed_commands"]:
+        if item["kind"] == "operating_mode":
+            item["allowed_values"] = [0, 3]
+    auth_stale.write_text(json.dumps(data))
+    auth_stale.chmod(0o600)
+    app2, home2, production2, manager2, fake2, auth2 = _service(
+        tmp_path / "stale_mode", first=200, second=200, gate=True,
+        auth=auth_stale, fake=FakePeakModeClient(200, 200))
+    _seed_energy_storage_mode(production2, home2.id, 0)
+
+    async def run_stale_mode():
+        client = TestClient(TestServer(app2))
+        await client.start_server()
+        try:
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home2.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "peak-stale-mode"})).json()
+            assert session["request_status"] == "success", session
+            await client.post(
+                f"/api/v1/ems/devices/{home2.id}/control/propose",
+                json={"values": {"peak_shaving_threshold_1_w": 100,
+                                 "peak_shaving_threshold_2_w": 300}})
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home2.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert applied["request_status"] == "success", applied
+            await client.post(
+                f"/api/v1/ems/devices/{home2.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})
+            mode_applied = await (await client.post(
+                f"/api/v1/ems/devices/{home2.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert mode_applied["request_status"] == "success", mode_applied
+            # Insert an older delayed auxiliary telemetry row still reporting 3.
+            _seed_energy_storage_mode(
+                production2, home2.id, 3,
+                at=datetime.now(timezone.utc) - timedelta(seconds=30))
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home2.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert [step["kind"] for step in restored["restoration_steps"]] == [
+                "operating_mode", "peak_shaving_thresholds"]
+            threshold_step = restored["restoration_steps"][1]
+            assert threshold_step["status"] == (
+                "PHYSICAL_RESTORATION_ACKNOWLEDGED_AND_READBACK_VERIFIED")
+            assert threshold_step["preflight"]["state_tracking"][
+                "observed_mode"] == 0
+            assert fake2.registers[0x1130] == [0, 200, 0, 200]
+            assert [item for item in fake2.writes if item[0] == 0x1130][-1] == (
+                0x1130, [0, 200, 0, 200])
+            await client.post(
+                f"/api/v1/ems/devices/{home2.id}/control/session/end",
+                json={"revoke_authorization": True})
+        finally:
+            await client.close()
+    asyncio.run(run_stale_mode())
+
+
+def test_mode_evidence_conflict_blocks_silent_acceptance(tmp_path):
+    from ari_sofar.control.mode_evidence import apply_mode_evidence
+    app, home, production, manager, _, _ = _service(
+        tmp_path, first=200, second=200, gate=True,
+        fake=FakePeakModeClient(200, 200))
+    frame = manager._fresh_frame_for_physical(home)
+    apply_mode_evidence(
+        frame,
+        verified={"value": 0, "observed_at": "2026-12-22T22:24:55+00:00",
+                  "source": "gateway_immediate_fc03_readback_after_fc16"})
+    measurement = frame.measurements["energy_management_mode"]
+    assert measurement.usable and measurement.value == 0
+    # A newer cached observation contradicting the verified readback fails
+    # closed instead of silently overriding it.
+    measurement.observed_at = "2026-12-22T22:24:56+00:00"
+    measurement.value = 3
+    measurement.quality = "valid"
+    result = apply_mode_evidence(
+        frame,
+        verified={"value": 0, "observed_at": "2026-12-22T22:24:55+00:00",
+                  "source": "gateway_immediate_fc03_readback_after_fc16"},
+        last_change_at="2026-12-22T22:24:55+00:00")
+    assert result["status"] == "conflict"
+    assert frame.measurements["energy_management_mode"].quality == "invalid"
+    assert frame.measurements["energy_management_mode"].value is None
+    blocker = {"blockers": [], "blocker_codes": [], "ready": True}
+    manager._apply_mode_evidence_preflight_blockers(blocker, frame)
+    assert "energy_management_mode_conflicting_evidence" in blocker[
+        "blocker_codes"]
+    assert blocker["ready"] is False
+
+
+def test_peak_shaving_class_b_restart_recovery_preserves_policy(tmp_path):
+    auth_path = _peak_b_authorization(tmp_path, auth_id="peak-b-restart")
+    app, home, production, manager, fake, _ = _service(
+        tmp_path, first=200, second=200, gate=False, auth=auth_path,
+        fake=FakePeakModeClient(200, 200))
+    _enable_peak_class_b(manager, "ARI-DEC-PEAK-20261222")
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "peak-b-restart"})).json()
+            assert session["request_status"] == "success", session
+            original_session_id = session["session"]["session_id"]
+            assert session["session"][
+                "peak_restoration_classification"].startswith("B_")
+            # Simulate application restart: drop in-memory sessions and reload
+            # immutable recovery snapshots from disk.
+            manager._sessions.clear()
+            manager._load_unresolved_recovery_sessions()
+            recovered = manager._sessions[home.id]
+            assert recovered["session_id"] == original_session_id
+            assert recovered["peak_restoration_classification"].startswith("B_")
+            assert recovered["peak_shaving_persistent_retention_selected"] is True
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["session"]["status"] == "recovered_pending_readback"
+            assert state["session"]["peak_restoration_classification"].startswith("B_")
+            assert state["session"][
+                "peak_shaving_persistent_retention_selected"] is True
+            assert state["peak_shaving_control"][
+                "restoration_classification"].startswith("B_")
+            assert state["peak_shaving_control"]["restoration"][
+                "mode_only_restore"] is True
+        finally:
+            await client.close()
+    asyncio.run(run())

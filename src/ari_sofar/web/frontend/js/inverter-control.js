@@ -489,6 +489,32 @@ function functionOperatingLabel(status) {
   return MODE_FUNCTION_LABELS[status] || "Applicability not verified";
 }
 
+const BLOCKER_REASON_TEXT = {
+  peak_shaving_mode_4_requires_configured_thresholds:
+    "apply threshold settings first",
+  peak_shaving_thresholds_require_self_use_mode_order:
+    "verified Self-use mode is required before changing Peak Shaving thresholds",
+  peak_shaving_thresholds_retained_class_b:
+    "restoration retains configured persistent Peak Shaving thresholds",
+  peak_shaving_thresholds_proposed_outside_authorized_bounds:
+    "thresholds are outside the authorized bounds",
+  energy_management_mode_conflicting_evidence:
+    "mode readback conflicts with the verified value; fresh confirmation required",
+  energy_management_mode_evidence_superseded:
+    "fresh mode confirmation is required before the next command",
+  required_measurement_not_control_fresh: "fresh control telemetry is required",
+  physical_authorization_scope_mismatch:
+    "the authorization scope does not cover this command",
+};
+
+function blockerReasonText(blockers) {
+  for (const item of blockers || []) {
+    const code = typeof item === "string" ? item : item?.code;
+    if (code && BLOCKER_REASON_TEXT[code]) return BLOCKER_REASON_TEXT[code];
+  }
+  return "";
+}
+
 function conciseRefusal(label, result) {
   const status = String(result?.status || result?.error_category || "");
   const blockerCodes = new Set((result?.blockers || [])
@@ -515,6 +541,10 @@ function conciseRefusal(label, result) {
   }
   if (blockerCodes.has("operating_mode_outside_command_scope")) {
     return `${shortLabel} not applied — not applicable in the current operating mode. No write sent.`;
+  }
+  const specific = blockerReasonText(result?.blockers);
+  if (specific) {
+    return `${shortLabel} not applied — ${specific}. No write sent.`;
   }
   if (status === "REFUSED_AUTHORIZATION_INVALID" || result?.error_category === "physical_authorization_rejected") {
     return `${shortLabel} not applied — authorization is not valid for this command. No write sent.`;
@@ -2364,21 +2394,18 @@ function collectAlerts(payload, session) {
     const status = String(restore.status || "");
     const gatewayUnavailable = status === "REFUSED_GATEWAY_UNAVAILABLE" ||
       restore.error_category === "gateway_status_unavailable";
-    const blockers = (restore.blockers || []).map(item => item.code).filter(Boolean);
+    const reason = blockerReasonText(restore.blockers) ||
+      restore.message || restore.error_category || status || "Restoration failure";
     critical.push({
       title: gatewayUnavailable
         ? "Restoration deferred — gateway unavailable"
         : (/OUTCOME_UNKNOWN|UNKNOWN/.test(status)
           ? "Restoration outcome uncertain — verify and restore"
-          : "Restoration failed — exact original not verified"),
+          : "Restoration incomplete — exact original not verified"),
       detail: gatewayUnavailable
-        ? `${restore.message || status || restore.error_category || "Gateway unavailable"}` +
-          (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "") +
-          ". Authorization was not rejected and no restoration write was transmitted. " +
+        ? `${reason}. Authorization was not rejected and no restoration write was transmitted. ` +
           "Retry when the gateway is reachable."
-        : `${restore.message || status || restore.error_category || "Restoration failure"}` +
-          (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "") +
-          ". Verify physical readback and restore the exact original configuration.",
+        : `${reason}. Verify physical readback before retrying; session remains active.`,
     });
   }
   return {critical, warnings};
@@ -3283,9 +3310,24 @@ function renderSettings(payload, manual, session) {
   const verifiedMode = verifiedActualMode(payload, manual);
   const modeDraft = state.modeDraft !== null ? state.modeDraft : verifiedMode;
   const selectedMode = [0, 3, 4].includes(Number(modeDraft)) ? Number(modeDraft) : 0;
+  const peakControlForMode = payload.peak_shaving_control || {};
+  const peakModeThresholds = session?.current_verified_values ||
+    peakControlForMode.current_verified || peakControlForMode.actual || {};
+  const peakModeThresholdsConfigured = [
+    "peak_shaving_threshold_1_w", "peak_shaving_threshold_2_w",
+  ].every(key => {
+    const value = Number(peakModeThresholds?.[key]);
+    return Number.isInteger(value) && value >= 100 && value <= 65535;
+  });
+  const peakModeThresholdsRequired = selectedMode === 4 &&
+    !peakModeThresholdsConfigured;
+  const modeApplyReason = peakModeThresholdsRequired
+    ? "Apply threshold settings first." : applyBlockReason;
   e.modeSelect.value = String(selectedMode);
   e.modeSelect.disabled = !canControl;
-  e.modeApply.disabled = !canControl;
+  e.modeApply.disabled = Boolean(!canControl || peakModeThresholdsRequired);
+  e.modeApply.title = modeApplyReason ||
+    (canControl ? "Apply selected operating mode" : "Control is unavailable.");
   sameText(e.modeActual, verifiedMode === null
     ? "Mode unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`);
   e.modeActual.dataset.mode = verifiedMode === null ? "" : String(verifiedMode);
@@ -3296,8 +3338,8 @@ function renderSettings(payload, manual, session) {
     : `Verified: ${verifiedMode === null ? "unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`}`);
   e.modeVerified.dataset.pending = String(pendingMode);
   if (e.modeNote) {
-    sameText(e.modeNote, applyBlockReason || "");
-    e.modeNote.hidden = !applyBlockReason;
+    sameText(e.modeNote, modeApplyReason || "");
+    e.modeNote.hidden = !modeApplyReason;
   }
   if (e.scheduleHint) {
     sameText(e.scheduleHint, "");
@@ -5124,6 +5166,7 @@ async function runPhysicalSequence(values, label) {
   const phase = startOperation(deviceId, "Preparing command");
   state.message = `${label}: validating and reviewing…`;
   render();
+  let verifiedOutcome = false;
   try {
     const proposed = await interactiveControlPropose(deviceId, values, phase("Preparing command"));
     if (deviceId !== state.deviceId) return;
@@ -5143,6 +5186,8 @@ async function runPhysicalSequence(values, label) {
     const applied = await interactiveControlApply(deviceId, phase("Submitting command"));
     if (deviceId !== state.deviceId) return;
     applyControlResult(applied);
+    verifiedOutcome = applied.request_status === "success" &&
+      applied.readback?.match === true;
     if (applied.outcome_unknown) {
       state.message = `Transmission uncertain — verification required · ${applied.status || label}`;
     } else if (applied.result_classification === "readback_mismatch") {
@@ -5188,16 +5233,12 @@ async function runPhysicalSequence(values, label) {
       state.message = (applied.status === "PHYSICAL_WRITE_FAILED" ? "Command failed — " : "Command refused — ") +
         conciseRefusal(label, applied);
     }
-    if (applied.physical_transmission === true || applied.outcome_unknown ||
-        applied.result_classification === "readback_mismatch") {
-      window.dispatchEvent(new CustomEvent("ari:control-command-completed", {
-        detail: {deviceId, verified: applied.request_status === "success" &&
-          applied.readback?.match === true},
-      }));
-    }
   } catch (error) {
     if (deviceId === state.deviceId) state.message = `Command response unavailable — verify outcome · ${error?.message || error}`;
   } finally {
+    window.dispatchEvent(new CustomEvent("ari:control-command-completed", {
+      detail: {deviceId, verified: verifiedOutcome},
+    }));
     finishOperation(deviceId);
   }
 }
@@ -5238,6 +5279,23 @@ async function applyMode() {
     state.message = "Mode rejected: select Self-use (0), Passive (3) or Peak Shaving (4).";
     render();
     return;
+  }
+  if (Number(value) === 4) {
+    const payload = currentPayload();
+    const peak = payload?.peak_shaving_control || {};
+    const current = payload?.session?.current_verified_values ||
+      peak.current_verified || peak.actual || {};
+    const configured = ["peak_shaving_threshold_1_w",
+      "peak_shaving_threshold_2_w"].every(key => {
+        const threshold = Number(current?.[key]);
+        return Number.isInteger(threshold) && threshold >= 100 &&
+          threshold <= 65535;
+      });
+    if (!configured) {
+      state.message = "Apply threshold settings first.";
+      render();
+      return;
+    }
   }
   const label = Number(value) === 3 ? "Mode 3 · Passive"
     : Number(value) === 4 ? "Mode 4 · Peak Shaving" : "Mode 0 · Self-use";
@@ -5507,12 +5565,9 @@ async function restoreAndFinish() {
       : await interactiveControlRestore(deviceId, phase("Preparing restoration"));
     if (deviceId !== state.deviceId) return;
     applyControlResult(restored);
-    if (restored.physical_transmission === true ||
-        restored.restoration_verified === true || restored.outcome_unknown) {
-      window.dispatchEvent(new CustomEvent("ari:control-command-completed", {
-        detail: {deviceId, verified: restored.restoration_verified === true},
-      }));
-    }
+    window.dispatchEvent(new CustomEvent("ari:control-command-completed", {
+      detail: {deviceId, verified: restored.restoration_verified === true},
+    }));
     if (restored.request_status !== "success" ||
         !(restored.restoration_verified === true || restored.status === "ALREADY_ORIGINAL_NO_WRITE")) {
       if (restored.status === "REFUSED_GATEWAY_UNAVAILABLE" ||
@@ -5534,10 +5589,10 @@ async function restoreAndFinish() {
           "original settings and finish. Experimental changes remain disabled.";
         return;
       }
-      const blockers = (restored.blockers || []).map(item => item.code).filter(Boolean);
+      const reason = blockerReasonText(restored.blockers) ||
+        restored.error_category || restored.status || "failure";
       state.message = (restored.outcome_unknown ? "Transmission uncertain — verification required · " : "") +
-        `Restoration incomplete — session remains active: ${restored.status || restored.error_category || "failure"}` +
-        (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "");
+        `Restoration incomplete — ${reason}. Session remains active; verify readback before retrying.`;
       return;
     }
     if (state.control?.session?.recovery_requires_reconciliation) {
@@ -5584,6 +5639,9 @@ async function restoreAndFinish() {
       (ended.authorization_revoked ? "" : " · authorization file was already absent.");
   } catch (error) {
     if (deviceId === state.deviceId) state.message = `Restoration response unavailable — verify outcome · ${error?.message || error}`;
+    window.dispatchEvent(new CustomEvent("ari:control-command-completed", {
+      detail: {deviceId, verified: false},
+    }));
   } finally {
     finishOperation(deviceId);
   }

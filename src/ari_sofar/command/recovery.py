@@ -41,6 +41,7 @@ from ari_sofar.command.physical import verify_physical_snapshot
 from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.control.evidence import read_persisted_control_evidence
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
+from ari_sofar.control.mode_evidence import apply_mode_evidence
 from ari_sofar.control.operating_modes import (
     OPERATING_MODE_BASE_VALUES, OPERATING_MODE_PEAK_SHAVING_VALUES,
     peak_shaving_mode4_supported,
@@ -146,6 +147,12 @@ def _capture_peak_shaving_class_b(capture) -> bool:
         capture.get("peak_shaving_persistent_configuration_accepted") and
         str(capture.get("peak_restoration_classification") or "").startswith(
             "B_"))
+
+
+def _capture_peak_shaving_retention_selected(capture) -> bool:
+    if "peak_shaving_persistent_retention_selected" in capture:
+        return bool(capture.get("peak_shaving_persistent_retention_selected"))
+    return _capture_peak_shaving_class_b(capture)
 
 
 def _captured_peak_shaving_original(capture) -> dict[str, int] | None:
@@ -258,6 +265,11 @@ def load_capture(path):
                     "peak_restoration_classification"), str):
             raise RecoveryRefused(
                 "Captured Peak Shaving restoration classification must be text")
+        if "peak_shaving_persistent_retention_selected" in capture and \
+                not isinstance(capture.get(
+                    "peak_shaving_persistent_retention_selected"), bool):
+            raise RecoveryRefused(
+                "Captured Peak Shaving retention selection must be boolean")
         _captured_remote_original(capture)
         _captured_feed_in_original(capture)
         _captured_peak_shaving_original(capture)
@@ -552,6 +564,11 @@ def production_preflight(base, *, config_path, ems_config_path,
         options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
         frame = ProductionMeasurementAdapter(queries).frame_for_device(
             device, now=iso_now(), validation_options=options)
+        recovery_mode = capture.get("recovery_verified_mode_readback")
+        if isinstance(recovery_mode, Mapping):
+            apply_mode_evidence(
+                frame, verified=recovery_mode,
+                last_change_at=recovery_mode.get("observed_at"))
         evidence = read_persisted_control_evidence(queries.path, device.id)
         original = capture["original_values"]
         verified = capture["current_verified_values"]
@@ -833,11 +850,16 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
         raise
     _journal(journal_events, {"event": "restoration_physically_verified",
                               "at": datetime.now(timezone.utc).isoformat()})
-    if (_capture_peak_shaving_class_b(capture) and
-            capture.get("peak_shaving_thresholds_used")):
+    retained_candidate = {
+        field: verified.get(field) for field in PEAK_SHAVING_FIELDS}
+    retain_event_required = bool(
+        _capture_peak_shaving_class_b(capture) and
+        (capture.get("peak_shaving_thresholds_used") or
+         (_capture_peak_shaving_retention_selected(capture) and
+          peak_shaving_values_in_manufacturer_range(retained_candidate))))
+    if retain_event_required:
         original = capture["original_values"]
-        retained = {
-            field: verified.get(field) for field in PEAK_SHAVING_FIELDS}
+        retained = retained_candidate
         if not peak_shaving_values_in_manufacturer_range(retained):
             raise RecoveryRefused(
                 "Classification-B retained Peak Shaving thresholds are "
@@ -845,6 +867,8 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
         retention = {
             "classification": capture.get("peak_restoration_classification"),
             "persistent_configuration_accepted": True,
+            "persistent_retention_selected": _capture_peak_shaving_retention_selected(
+                capture),
             "decision_reference": capture.get(
                 "peak_shaving_decision_reference"),
             "mode_restoration_performed": True,
@@ -997,6 +1021,16 @@ def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
                     register_width=len(expected_schedule))
                 if schedule_after_mode["raw_words"] != expected_schedule:
                     raise RecoveryRefused("Schedule changed after Self-use transition")
+                mode_observed_at = datetime.now(timezone.utc).isoformat()
+                mode_value = int(target[0])
+                verified["energy_storage_mode"] = mode_value
+                capture["current_verified_values"] = dict(verified)
+                capture["recovery_verified_mode_readback"] = {
+                    "value": mode_value,
+                    "observed_at": mode_observed_at,
+                    "source": "fresh_gateway_fc03_recovery_readback",
+                    "raw_words": [mode_value],
+                }
             _journal(journal_events, {"event": "step_readback_verified",
                                       "address": address, "target": target,
                                       "at": datetime.now(timezone.utc).isoformat()})

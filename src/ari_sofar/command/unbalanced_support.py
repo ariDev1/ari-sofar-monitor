@@ -4051,6 +4051,7 @@ def evaluate_peak_shaving_thresholds_preflight(
     action: str = "apply", now: datetime | None = None,
     physical_threshold_writes_enabled: bool = False,
     persistent_configuration_accepted: bool = False,
+    persistent_retention_selected: bool | None = None,
 ) -> dict[str, Any]:
     """Command-specific preflight for exact atomic 0x1130/4 thresholds.
 
@@ -4081,9 +4082,16 @@ def evaluate_peak_shaving_thresholds_preflight(
     original_in_range = bool(
         original_complete and
         peak_shaving_values_in_manufacturer_range(original_mapping))
+    # Explicit per-session persistent-retention selection makes classification
+    # B apply regardless of whether the captured original happens to be inside
+    # the writable range.  ``None`` preserves the legacy direct-call inference
+    # for observed originals outside the writable range.
+    retention_selected = (not original_in_range
+                          if persistent_retention_selected is None
+                          else bool(persistent_retention_selected))
     class_b_restore = bool(
         persistent_configuration_accepted and original_complete and
-        not original_in_range)
+        retention_selected)
     if not physical_threshold_writes_enabled:
         block("peak_shaving_threshold_writes_unavailable_pending_operator_decision",
               "Physical Peak Shaving threshold writes are disabled by default: "
@@ -4330,11 +4338,11 @@ def evaluate_peak_shaving_thresholds_preflight(
                  alarm_bits=list(alarm_bits)[:20])
     original_valid = peak_shaving_values_in_manufacturer_range(original_value)
     restoration_classification = (
-        "A_exact_mode_and_thresholds_writable"
-        if original_valid and action in ("apply", "restore")
-        else ("B_persistent_threshold_change_accepted_mode_only_restore"
-              if class_b_restore
-              else "C_not_established_infeasible_or_unverified_original")
+        "B_persistent_threshold_change_accepted_mode_only_restore"
+        if class_b_restore else
+        ("A_exact_mode_and_thresholds_writable"
+         if original_valid and action in ("apply", "restore")
+         else "C_not_established_infeasible_or_unverified_original")
     )
     restore_order = (
         ["restore_original_operating_mode_only",
@@ -4361,6 +4369,7 @@ def evaluate_peak_shaving_thresholds_preflight(
             "observed_mode": mode_value,
             "persistent_configuration_accepted": bool(
                 persistent_configuration_accepted),
+            "persistent_retention_selected": bool(retention_selected),
             "class_b_restore": class_b_restore,
             "restoration_classification": restoration_classification,
         },
@@ -4390,7 +4399,8 @@ def build_peak_shaving_thresholds_plan(
         device_id: str, firmware: str, *, proposed: Mapping[str, Any],
         current: Mapping[str, Any], protocol_version: str | None = None,
         gateway_channel: str | None = None, slave_id: int | None = None,
-        persistent_configuration_accepted: bool = False
+        persistent_configuration_accepted: bool = False,
+        persistent_retention_selected: bool | None = None,
 ) -> dict[str, Any]:
     if not isinstance(device_id, str) or not device_id.strip() or \
             not isinstance(firmware, str) or not firmware.strip():
@@ -4419,9 +4429,12 @@ def build_peak_shaving_thresholds_plan(
     current_valid = bool(
         current_complete and
         peak_shaving_values_in_manufacturer_range(current))
+    retention_selected = (not current_valid
+                          if persistent_retention_selected is None
+                          else bool(persistent_retention_selected))
     class_b_restore = bool(
         persistent_configuration_accepted and current_complete and
-        not current_valid)
+        retention_selected)
     restore_words = encode_peak_shaving_block(current) if current_valid else None
     restoration_classification = (
         "B_persistent_threshold_change_accepted_mode_only_restore"
@@ -4575,6 +4588,7 @@ def build_peak_shaving_thresholds_plan(
         "restoration_action": restoration_action,
         "persistent_configuration_accepted": bool(
             persistent_configuration_accepted),
+        "persistent_retention_selected": bool(retention_selected),
         "restoration_classification": restoration_classification,
         "prepared_only": True,
         "executable": False,

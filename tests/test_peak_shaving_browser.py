@@ -1,6 +1,8 @@
 """Browser acceptance for the compact Peak Shaving table UI (§9.29)."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from test_interactive_control_browser import (
@@ -334,4 +336,87 @@ def test_peak_shaving_class_b_persistent_opt_in_and_retained_message_browser(
             page.close()
             browser.close()
     finally:
+        service["stop"]()
+
+
+def test_peak_shaving_mode4_requires_thresholds_and_acquisition_sync_browser(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    _seed_energy_storage_mode(service["production"], service["home"].id, 0)
+    _seed_peak_thresholds(service["production"], service["home"].id, 0, 0)
+    _enable_peak_class_b(service["manager"], "ARI-DEC-PEAK-20261222")
+    service["manager"].gateway_command_capability_probe = (
+        _gateway_probe_with_peak())
+
+    class _RunningWorker:
+        @staticmethod
+        def done():
+            return False
+
+    service["runtime"].workers[service["home"].id] = _RunningWorker()
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1024, "height": 900})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            acquisition_requests = []
+
+            def acquisition_route(route):
+                acquisition_requests.append(route.request.url)
+                route.fulfill(status=200, content_type="application/json",
+                              body=json.dumps({
+                                  "device_id": service["home"].id,
+                                  "requested": True, "actual": "online",
+                                  "error": None,
+                                  "updated_at": "2099-01-01T00:00:00+00:00",
+                                  "in_flight": 0,
+                              }))
+            page.route("**/api/v1/devices/inverter_home/acquisition",
+                       acquisition_route)
+            _open_control_workspace(page, service)
+            _authorize_ui(page)
+            page.wait_for_timeout(300)
+            page.locator("#control-mode-select").select_option("4")
+            page.wait_for_function(
+                "() => !document.getElementById('control-peak-shaving-block').hidden",
+                timeout=5000)
+            assert page.locator("#control-mode-apply").is_disabled()
+            note = page.locator("#control-mode-availability")
+            assert note.is_visible()
+            assert note.inner_text().strip() == "Apply threshold settings first."
+            assert "Apply threshold settings first." in (
+                page.locator("#control-mode-apply").get_attribute("title") or "")
+            # Returning to Passive restores the normal mode Apply control.
+            page.locator("#control-mode-select").select_option("3")
+            page.wait_for_timeout(150)
+            assert page.locator("#control-mode-apply").is_enabled()
+            assert page.locator("#control-mode-availability").is_hidden()
+
+            # One-shot backend acquisition synchronization after a command
+            # outcome clears a stale transient Paused display without polling.
+            page.evaluate("""() => {
+              document.getElementById('acquisition-state').textContent = 'Paused';
+              const note = document.getElementById('acquisition-note');
+              note.hidden = false;
+              window.dispatchEvent(new CustomEvent('ari:control-command-completed', {
+                detail: {deviceId: 'inverter_home', verified: false},
+              }));
+            }""")
+            page.wait_for_function(
+                "() => document.getElementById('acquisition-state')?.textContent === 'Online'",
+                timeout=5000)
+            assert page.locator("#acquisition-note").is_hidden()
+            assert len(acquisition_requests) == 1
+            page.wait_for_timeout(1300)
+            assert len(acquisition_requests) == 1
+            assert service["fake_client"].writes == []
+            assert errors == []
+            page.close()
+            browser.close()
+    finally:
+        service["runtime"].workers.pop(service["home"].id, None)
         service["stop"]()

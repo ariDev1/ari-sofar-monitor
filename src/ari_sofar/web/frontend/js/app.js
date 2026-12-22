@@ -140,6 +140,20 @@ function renderAcquisition(value) {
   if (actual === "pausing" || actual === "resuming") startAcquisitionPoll();
   else clearAcquisitionPoll();
 }
+async function syncAcquisitionAfterControl(deviceId) {
+  if (!deviceId || deviceId !== selected) return;
+  statusCache = {id: null, at: 0, value: null};
+  chipStatusAt.delete(deviceId);
+  try {
+    const state = await acquisitionState(deviceId);
+    if (deviceId !== selected) return;
+    renderAcquisition(state);
+    if (lastStatus) lastStatus = {...lastStatus, acquisition: state};
+  } catch (error) {
+    text("strip-state", `Acquisition state unavailable · ${error.message}`);
+  }
+}
+
 function startAcquisitionPoll() {
   if (!selected) return;
   if (lastStatus && lastStatus.worker_running === false) return;
@@ -399,6 +413,13 @@ async function init() {
   setupHistory();
   setupInternal();
   setupQuadrantResize();
+  // A physical command briefly pauses/drains the acquisition gate. Refresh the
+  // actual backend acquisition state once after every command outcome so a
+  // transient "paused" display can never outlive the command. No polling is
+  // added; this is one request per completed/refused/failed command.
+  window.addEventListener("ari:control-command-completed", event => {
+    syncAcquisitionAfterControl(event?.detail?.deviceId);
+  });
   window.addEventListener("ari:open-history", event => {
     (async () => {
       const detail = event.detail || {};

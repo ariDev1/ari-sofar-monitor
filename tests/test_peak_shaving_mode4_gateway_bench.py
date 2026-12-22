@@ -298,3 +298,169 @@ def test_mode4_full_sequence_actual_virtual_serial_modbus_gateway_bench(tmp_path
             asyncio.run(run())
         finally:
             stop_gateway()
+
+
+def test_mode4_valid_original_class_b_incident_restore_retains_thresholds(
+        tmp_path):
+    """Regression for 2026-12-22 22:24:55 with valid original 200/200 W."""
+    from datetime import timedelta
+    from test_unbalanced_support_physical import _seed_energy_storage_mode
+    pytest.importorskip("serial")
+    bank = SimulatedRegisterBank(
+        peak_shaving_profile="V120005", registers={0x1110: 0})
+    bank.set_peak_shaving(0x1130, 200, 200)
+    with VirtualSerialBench(slave_id=1, register_bank=bank) as bench:
+        config_path, _, _, _ = _gateway_config_files(
+            tmp_path, rules=_proposed_ari_rules())
+        text = config_path.read_text().replace(
+            "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+            bench.slave_path)
+        config_path.write_text(text)
+        config = load_gateway_config(config_path)
+        gateway_port, stop_gateway = _start_gateway(config)
+        try:
+            app, home, lab, production = _make_physical_service(tmp_path)
+            _seed_zero_schedule(production, home.id)
+            _seed_peak_thresholds(production, home.id, 200, 200)
+            runtime = app[RUNTIME]
+            manager = runtime.interactive_control
+            settings = runtime.settings
+            devices = []
+            for device in settings.devices:
+                if device.id == "inverter_home":
+                    device = replace(
+                        device, port=gateway_port,
+                        control_peak_shaving_persistent_configuration_accepted=True,
+                        control_peak_shaving_decision_reference=(
+                            "ARI-DEC-PEAK-20261222"))
+                devices.append(device)
+            runtime.settings = replace(settings, devices=tuple(devices))
+            auth_path = _peak_b_authorization(
+                tmp_path, auth_id="peak-b-incident-bench")
+            auth_data = json.loads(auth_path.read_text())
+            auth_data["gateway_port"] = gateway_port
+            auth_data["allowed_commands"].append({
+                "kind": "passive_schedule", "register_address": 0x1187,
+                "width": 6, "function_code": 16,
+                "gdes_min_w": 0, "gdes_max_w": 0,
+                "blo_min_w": -200, "blo_max_w": 400,
+                "bup_min_w": 0, "bup_max_w": 400,
+                "require_blo_le_bup": True})
+            auth_path.write_text(json.dumps(auth_data))
+            auth_path.chmod(0o600)
+            manager.physical_authorization_path = auth_path
+            manager.physical_client_factory = None
+            manager.physical_post_write_wait_s = 0.0
+            manager.physical_apply_recovery_wait_s = 0.0
+            manager.allow_peak_shaving_threshold_writes = False
+
+            def probe(_device):
+                status_code, status_payload = _http(
+                    gateway_port, "GET", "/v1/status", token="read-token")
+                assert status_code == 200
+                return {
+                    "status": status_payload, "probe_status": "ok",
+                    "observed_at": datetime.now(timezone.utc).isoformat(),
+                    "error": None,
+                }
+
+            manager.gateway_command_capability_probe = probe
+            runtime.ownership = DummyOwnership()
+            acquisition = RecordingAcquisitionControl()
+            runtime.controls[home.id] = acquisition
+
+            async def run():
+                client = TestClient(TestServer(app))
+                await client.start_server()
+                try:
+                    session = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/session",
+                        json={"operator": "bench-operator",
+                              "experiment_id": "ari-incident-9-31"})).json()
+                    assert session["request_status"] == "success", session
+                    assert session["session"][
+                        "peak_restoration_classification"].startswith("B_")
+                    assert session["session"][
+                        "peak_shaving_persistent_retention_selected"] is True
+                    audit_id = session["session"]["audit_session_id"]
+
+                    for values, label in (
+                        ({"peak_shaving_threshold_1_w": 100,
+                          "peak_shaving_threshold_2_w": 300}, "thresholds"),
+                        ({"energy_storage_mode": 4}, "mode4"),
+                        ({"energy_storage_mode": 3}, "mode3"),
+                        ({"gdes_w": 0, "blo_w": 100, "bup_w": 400}, "schedule"),
+                    ):
+                        proposed = await (await client.post(
+                            f"/api/v1/ems/devices/{home.id}/control/propose",
+                            json={"values": values})).json()
+                        assert proposed["request_status"] == "success", (
+                            label, proposed)
+                        reviewed = await (await client.post(
+                            f"/api/v1/ems/devices/{home.id}/control/review",
+                            json={})).json()
+                        assert reviewed["review"]["executable"] is True, (
+                            label, reviewed["review"]["non_executable_reasons"])
+                        applied = await (await client.post(
+                            f"/api/v1/ems/devices/{home.id}/control/apply",
+                            json={"recovery_wait_s": 0})).json()
+                        assert applied["request_status"] == "success", (
+                            label, applied)
+                    assert bank.get_peak_shaving_thresholds() == (100, 300)
+                    assert bank.get_u16(0x1110) == 3
+
+                    # Delayed stale auxiliary telemetry still reporting mode 3
+                    # with an older observation timestamp. The next mode change
+                    # must be confirmed by authoritative readback, not this row.
+                    _seed_energy_storage_mode(
+                        production, home.id, 3,
+                        at=datetime.now(timezone.utc) - timedelta(seconds=30))
+
+                    restored = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/restore",
+                        json={"recovery_wait_s": 0})).json()
+                    assert restored["request_status"] == "success", restored
+                    assert restored["restoration_verified"] is True
+                    assert [step["kind"] for step in
+                            restored["restoration_steps"]] == [
+                        "passive_schedule", "operating_mode"]
+                    assert restored["persistent_thresholds_retained"] is True
+                    assert restored["original_threshold_values"] == {
+                        "peak_shaving_threshold_1_w": 200,
+                        "peak_shaving_threshold_2_w": 200}
+                    assert restored["retained_threshold_values"] == {
+                        "peak_shaving_threshold_1_w": 100,
+                        "peak_shaving_threshold_2_w": 300}
+                    assert bank.get_u16(0x1110) == 0
+                    assert bank.get_peak_shaving_thresholds() == (100, 300)
+                    assert bank.get_u16(0x1187) == 0
+                    assert bank.get_u16(0x1189) == 0
+                    assert bank.get_u16(0x118B) == 0
+                    assert acquisition.requested is True
+                    assert acquisition.actual == "online"
+                    audit = ControlAuditStore(
+                        tmp_path / "ari-sofar-control-audit.sqlite")
+                    try:
+                        retained = [
+                            item["payload"] for item in audit.physical_events(audit_id)
+                            if item["event_type"] ==
+                            "persistent_peak_shaving_thresholds_retained"]
+                        assert retained
+                        assert retained[-1]["original_thresholds"] == {
+                            "peak_shaving_threshold_1_w": 200,
+                            "peak_shaving_threshold_2_w": 200}
+                        assert retained[-1]["retained_thresholds"] == {
+                            "peak_shaving_threshold_1_w": 100,
+                            "peak_shaving_threshold_2_w": 300}
+                    finally:
+                        audit.close()
+                    ended = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/session/end",
+                        json={"revoke_authorization": True})).json()
+                    assert ended["request_status"] == "success", ended
+                finally:
+                    await client.close()
+
+            asyncio.run(run())
+        finally:
+            stop_gateway()
