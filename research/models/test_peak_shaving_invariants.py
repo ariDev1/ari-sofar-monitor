@@ -262,6 +262,40 @@ class TestObjectivesAndRestoration(unittest.TestCase):
             self.assertEqual(item["mode_restore_only_classification"], "B")
         unchanged = demo["unchanged_zero_mode_restore"]
         self.assertTrue(unchanged["exact_mode_and_thresholds"])
+        for key in ("accepted_v120_zero", "accepted_v112_zero"):
+            accepted = demo[key]
+            self.assertEqual(accepted["classification"], "B")
+            self.assertFalse(accepted["exact_mode_and_thresholds"])
+            self.assertTrue(accepted["mode_restore_exact"])
+            self.assertFalse(accepted["threshold_restore_exact"])
+            self.assertFalse(accepted["threshold_restoration_performed"])
+            self.assertTrue(accepted["retains_configured_thresholds"])
+            self.assertTrue(accepted["persistent_configuration_accepted"])
+        # A valid captured original retains exact classification A even when
+        # persistent configuration acceptance is configured on the device.
+        self.assertEqual(
+            demo["accepted_valid_original"]["classification"], "A")
+        self.assertTrue(demo["accepted_valid_original"][
+            "exact_mode_and_thresholds"])
+        semantics = demo["direction_semantics"]
+        self.assertEqual(semantics[m.THRESHOLD_1]["grid_direction"],
+                         "import_purchase_buy")
+        self.assertEqual(semantics[m.THRESHOLD_1]["battery_action"],
+                         "discharge")
+        self.assertEqual(semantics[m.THRESHOLD_2]["grid_direction"],
+                         "export_sell")
+        self.assertEqual(semantics[m.THRESHOLD_2]["battery_action"], "charge")
+        plan = demo["commissioning_verification_plan"]
+        sequence = "\n".join(plan["required_sequence"]).lower()
+        self.assertIn("self-use mode 0", sequence)
+        self.assertIn("readback", sequence)
+        self.assertIn("retain configured thresholds", sequence)
+        self.assertIn("do not write original [0,0]", sequence)
+        self.assertTrue(plan[
+            "transient_questions_requiring_physical_verification"])
+        self.assertTrue(any(">600" in item for item in plan[
+            "transient_questions_requiring_physical_verification"]))
+        self.assertIn("none", plan["physical_claim"].lower())
 
 
 if __name__ == "__main__":

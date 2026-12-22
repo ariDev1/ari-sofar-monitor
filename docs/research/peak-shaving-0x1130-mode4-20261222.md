@@ -116,8 +116,8 @@ DS consumption (STAT; existing verified model `research/models/simulate_ds_passi
   requested or exposed.
 - **Manufacturer-safe write/UI range is 100..65535 W per threshold**, not the
   firmware internal upper comparison `655000 W`. `0x1134`/`0x1135` are never
-  exposed. Direction/sign labels remain neutral in the Viewer because 2021 and
-  V1.41/V1.43 names conflict.
+  exposed. (The earlier neutral direction labels are superseded by the static
+  reconciliation and Viewer Import/Export labels in §9.30 below.)
 
 ## 3. Exact restoration feasibility for both sites
 
@@ -172,7 +172,8 @@ modification is proposed.
   existing mode selector now offers Peak Shaving (4). Selecting it
   never transmits. A compact neutral area shows current/proposed Threshold 1
   (`0x1130/2`) and Threshold 2 (`0x1132/2`) in W, validated 100..65535 W bounds,
-  neutral 2021 vs V1.41/V1.43 direction/sign warning, current verified mode,
+  direction/sign warning (labels superseded to Import/Export limits in §9.30),
+  current verified mode,
   NVM persistence/restoration-class text, ordering note, `Apply settings` and
   existing `Restore & finish`. The Passive Gdes/Blo/Bup editor is hidden while
   Peak Shaving is selected. Charts/telemetry/no-extra-polling/no Emonio/no
@@ -378,3 +379,118 @@ Validation added/updated:
   Dark/Light/Instrument themes, no page/table horizontal overflow.
 - Existing `tests/test_peak_shaving_control.py` virtual Modbus bench and gate/
   restoration/apply/restore tests retained unchanged.
+
+
+## 9. §9.30 Classification-B ARI commissioning preparation and direction reconciliation (2026-12-22)
+
+Status: operator accepted persistent Peak Shaving threshold configuration on
+ARI (`inverter_home`, `V120005`, protocol `01.36`) under restoration
+classification **B**, with explicit understanding that captured original
+`[0,0]` thresholds may not be recoverable and that returning to Self-use/
+original mode leaves configured thresholds stored. Code/configuration/viewer/
+recovery preparation and offline/virtual-bench validation were completed.
+**No physical inverter command was transmitted, no live Omarchy gateway file
+or service was modified/restarted, production `config.toml` was not modified,
+no production service was restarted, and no production authorization file was
+created automatically.**
+
+### 9.1 Classification-B semantics and per-device acceptance
+
+- Per-device configuration fields (never inherited across devices):
+  `control_peak_shaving_persistent_configuration_accepted = true` and non-empty
+  `control_peak_shaving_decision_reference` under `[devices.control]` (or flat
+  `control_*`). Validation requires control enabled and
+  `peak_shaving_thresholds` in that device's commissioned commands.
+- When acceptance is configured on a device **and** captured original
+  thresholds are outside manufacturer-safe `100..65535` W (ARI observed
+  `[0,0]`), threshold apply is permitted under B; restore restores the captured
+  original operating mode only, intentionally retains configured persistent
+  thresholds, performs **no** `0x1130/4` write, excludes retained thresholds
+  from restoration differences/end-session checks and recovery threshold
+  scopes/steps, and preserves original values in session/recovery/audit history
+  with explicit `persistent_peak_shaving_thresholds_retained` events.
+- Valid captured originals retain the existing classification **A** exact
+  restore path (original mode then exact thresholds). Without device acceptance,
+  invalid originals remain refused under **C**
+  (`peak_shaving_threshold_writes_unavailable_pending_operator_decision`,
+  `peak_shaving_threshold_restoration_not_established`). Acceptance never
+  affects Labor; its observed `[0,0]` remains C/default-disabled.
+- Threshold writes still require verified Self-use mode 0, fresh electrical/
+  fault/BMS protections, active exact `peak_shaving_thresholds` authorization
+  scope, deployed gateway `0x1130/4` rule and readback verification. Persistent
+  NVM configuration is explicitly distinguished from temporary experimental
+  commands in Viewer, authorization scope and audit payloads.
+
+### 9.2 Direction reconciliation and remaining physical timing questions
+
+Static reconciliation resolves the 2021 vs V1.41/V1.43 naming question:
+`0x1130/2` Threshold 1 is the **grid import/purchase (buy) limit** and
+triggers **battery discharge** when import exceeds it; `0x1132/2` Threshold 2
+is the **grid export/sell limit** and triggers **battery charge** when export
+exceeds it. The 2021 `Peak_Shaving_Discharge_Threshold` /
+`Peak_Shaving_Charge_Threshold` names describe the battery action; V1.41/V1.43
+max import/export and HYD manual V13.2 §7.3.5 maximum purchase power agree on
+grid direction. Viewer shows compact `Import limit` / `Export limit` labels and
+the reconciled explanation remains in Technical details. Direction itself is
+not an unresolved commissioning blocker; actual electrical direction/timing
+still requires supervised measurement.
+
+Transient/firmware sequencing remains a physical commissioning verification
+question: V120 requires >600 DS passes for both target branches; V112 applies
+the positive-`r1`/`P4>100` branch immediately and requires >600 passes for the
+negative-`r1`/`P5<-100` branch. Immediate handler frame (`P5=+threshold1`,
+fixed ±10/15/20 kW limits) differs from the mode-4 runtime frame
+(`P5=-threshold1`, model-scaled Pmax), so the ordered sequence remains:
+verified Self-use mode 0 → atomic threshold write → immediate readback →
+enter Peak Shaving mode 4 under supervision → restore original mode only
+(class B, thresholds retained). Electrical step/transient response with
+capacitors/phase asymmetry, BMS transitions and ACK/readback timing are not
+physically established and keep automatic physical execution blocked.
+
+### 9.3 Implementation, proposals and validation
+
+- Gateway: `GatewayCommandRule` supports exact four-word `0x1130/4` FC16
+  `peak_shaving_thresholds` with both field bounds restricted to `[100,65535]`
+  W and atomic high-word-first encoding; server/channel validation rejects
+  out-of-bounds/partial blocks with explicit message; config parser requires
+  exact field set and bounds. No live gateway was changed.
+- Viewer/auth: compact Peak Shaving card uses Import/Export limits, explicit
+  persistent-configuration warning, `Apply persistent settings`, B restoration
+  text/decision reference and technical details. Session authorization has an
+  explicit unchecked opt-in `Peak Shaving thresholds (persistent)` sending
+  `peak_shaving_thresholds: true` only when operator checks it; restoration
+  text/controls distinguish retained thresholds.
+- Offline proposals (private outside Git, owner-only):
+  `.private-evidence/peak-shaving-commissioning-20261222/` contains proposed
+  ARI gateway rule addition and proposed ARI device configuration (acceptance
+  fields + `peak_shaving_thresholds` commissioned), with redacted diffs and
+  validation results. Live gateway snapshot still reports 6 command rules with
+  no `0x1130/4`; production `config.toml` still lacks ARI peak commissioning and
+  acceptance fields. **Neither was deployed.**
+- Tests: `tests/test_peak_shaving_control.py` (codec, gateway config/endpoint,
+  device acceptance validation, A apply/restore, B persistent apply/mode-only
+  restore/audit retention, explicit original-zero C refusal, mode ordering,
+  uncertain write/reconciliation, protections/budget); `tests/test_control_recovery.py`
+  (standalone class-B mode-only recovery with retained thresholds and audit);
+  `tests/test_peak_shaving_browser.py` (compact responsive UI, import/export
+  labels, B warnings/technical details, explicit persistent authorization
+  opt-in, no-transmit interactions); `research/models/simulate_peak_shaving.py`
+  + invariant tests (direction mapping, B acceptance vs A/C, transient
+  verification plan). Synthetic/offline only.
+
+### 9.4 Remaining concrete commissioning blockers
+
+1. Deploy reviewed `0x1130/4` rule to the Omarchy ARI gateway and restart that
+   gateway through a separately authorized deployment; current live rule set
+   lacks it, so physical threshold writes are unavailable.
+2. Apply proposed ARI device config change (commissioned command + accepted B
+   decision reference) and controlled monitor service restart only when
+   authorized; keep Labor unchanged.
+3. Keep physical execution blocked until supervised ARI test plan is approved:
+   independent electrical shutdown, fresh protections/BMS/telemetry, verified
+   Self-use mode 0, single atomic threshold write, ACK/readback verification,
+   supervised mode 4 observation of import/export direction and transient/DS
+   dwell behavior, then original-mode-only restore with retained thresholds.
+4. Operator authorizes the session interactively in Viewer (explicit
+   persistent Peak Shaving opt-in and on-site/shutdown/write acknowledgements);
+   no authorization file is pre-created.

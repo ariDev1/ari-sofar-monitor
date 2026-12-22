@@ -43,6 +43,27 @@ EVIDENCE_BOUNDARY = {
 
 THRESHOLD_1 = "peak_shaving_threshold_1_w"
 THRESHOLD_2 = "peak_shaving_threshold_2_w"
+DIRECTION_SEMANTICS = {
+    THRESHOLD_1: {
+        "register": "0x1130/2",
+        "grid_direction": "import_purchase_buy",
+        "battery_action": "discharge",
+        "reconciliation": (
+            "0x1130 is the grid import/purchase (buy) limit; excess import "
+            "starts battery discharge. V1.41/V1.43 max grid import, the HYD "
+            "manual maximum purchase power and the 2021 Discharge_Threshold "
+            "battery-action name agree on this direction."),
+    },
+    THRESHOLD_2: {
+        "register": "0x1132/2",
+        "grid_direction": "export_sell",
+        "battery_action": "charge",
+        "reconciliation": (
+            "0x1132 is the grid export/sell limit; excess export starts battery "
+            "charge. V1.41/V1.43 max grid export and the 2021 Charge_Threshold "
+            "battery-action name agree on this direction."),
+    },
+}
 
 
 def clamp(value: float, low: float, high: float) -> float:
@@ -267,13 +288,17 @@ def mode0_restore(state: RuntimeState) -> dict[str, Any]:
 
 
 def classify_restoration(variant: str, original: tuple[int, int],
-                         *, thresholds_changed: bool = True) -> dict[str, Any]:
+                         *, thresholds_changed: bool = True,
+                         persistent_configuration_accepted: bool = False
+                         ) -> dict[str, Any]:
     """Classify restoration A/B/C without ever promoting B/C to exact.
 
     A: exact mode+thresholds restorable (original values within the documented
        writable range and handler accepts them).
-    B: mode can be restored but persistent threshold change remains (not exact).
-    C: exact restoration not established (e.g. V120 rejects observed 0/0; or
+    B: mode can be restored only; accepted persistent threshold change remains
+       (never exact).
+    C: exact restoration not established without an explicit classification-B
+       persistent-configuration acceptance (e.g. V120 rejects observed 0/0; or
        V112 zero semantics/range conflict makes exactness unproven).
     """
     variant = "v112" if str(variant).lower() in ("v112", "v112351") else "v120"
@@ -303,32 +328,47 @@ def classify_restoration(variant: str, original: tuple[int, int],
             "threshold_restore_exact": True,
             "note": "requires restoring original mode before exact threshold block",
         }
+    accepted = bool(persistent_configuration_accepted)
     if variant == "v120":
         # V120 cannot write either observed 0 below 100 W; mode-only restore
         # leaves the persistent NVM threshold change -> never exact.
         return {
             "evidence_class": "static",
-            "classification": "C",
+            "classification": "B" if accepted else "C",
             "exact_mode_and_thresholds": False,
             "mode_restore_only_classification": "B",
             "mode_restore_exact": True,
             "threshold_restore_exact": False,
+            "persistent_configuration_accepted": accepted,
+            "threshold_restoration_performed": False,
+            "retains_configured_thresholds": bool(accepted),
+            "original_values_preserved": True,
             "explanation": (
                 "V120 handler rejects original threshold(s) below 100 W; mode "
                 "restoration leaves persistent NVM threshold changes (B, not "
-                "exact) and full exact restoration is not established (C)."),
+                "exact) and full exact restoration is not established (C)."
+                + (" Persistent configuration accepted under classification B: "
+                   "restore original mode only and retain configured thresholds."
+                   if accepted else "")),
         }
     return {
         "evidence_class": "static",
-        "classification": "C",
+        "classification": "B" if accepted else "C",
         "exact_mode_and_thresholds": False,
         "mode_restore_only_classification": "B",
         "mode_restore_exact": True,
         "threshold_restore_exact": False,
+        "persistent_configuration_accepted": accepted,
+        "threshold_restoration_performed": False,
+        "retains_configured_thresholds": bool(accepted),
+        "original_values_preserved": True,
         "explanation": (
             "V112 accepts zero syntactically but zero semantics conflict with "
             "the documented active range [100,65535] W and persistence; exact "
-            "restoration is not established (C), never exact."),
+            "restoration is not established (C), never exact."
+            + (" Persistent configuration accepted under classification B: "
+               "restore original mode only and retain configured thresholds."
+               if accepted else "")),
     }
 
 
@@ -477,17 +517,60 @@ def immediate_vs_runtime_demo() -> dict[str, Any]:
     }
 
 
+def commissioning_verification_plan() -> dict[str, Any]:
+    """Ordered supervised commissioning plan with explicit physical unknowns.
+
+    The plan is advisory/offline only. It never grants write authority; the
+    physical items remain unestablished until an authorized supervised test.
+    """
+    return {
+        "evidence_class": "static",
+        "direction_semantics": {
+            key: dict(value) for key, value in DIRECTION_SEMANTICS.items()},
+        "required_sequence": [
+            "confirm fresh grid-connected Self-use mode 0 and no active/unknown faults",
+            "confirm BMS protection clear and required electrical telemetry fresh",
+            "write complete atomic 0x1130/4 import/export block once",
+            "verify ACK and immediate readback of all four words",
+            "only then enter Peak Shaving mode 4 under supervised observation",
+            "restore original operating mode only; retain configured thresholds (class B)",
+            "do not write original [0,0] back because exact restoration is not established",
+        ],
+        "transient_questions_requiring_physical_verification": [
+            "V120 positive-P4 branch needs >600 passes and negative-P5 branch >600 passes; V112 positive branch is immediate and negative >600",
+            "actual import/export limit direction and response under real grid/battery power",
+            "startup/step transient overshoot, settle time and phase asymmetry with delta capacitors",
+            "interaction between immediate handler frame (+P5/fixed limits) and mode-4 runtime frame (-P5/Pmax)",
+            "BMS charge/discharge transitions and protection/alarm reaction under real load",
+            "acknowledgement/readback timing and behavior on slow or failed serial ACK",
+        ],
+        "physical_claim": "none; requires separately authorized supervised test",
+    }
+
+
 def restoration_demo() -> dict[str, Any]:
     valid = classify_restoration("v120", (500, 600))
     v120_zero = classify_restoration("v120", (0, 0))
     v112_zero = classify_restoration("v112", (0, 0))
     unchanged = classify_restoration("v120", (0, 0), thresholds_changed=False)
+    accepted_v120_zero = classify_restoration(
+        "v120", (0, 0), persistent_configuration_accepted=True)
+    accepted_v112_zero = classify_restoration(
+        "v112", (0, 0), persistent_configuration_accepted=True)
+    accepted_valid = classify_restoration(
+        "v120", (500, 600), persistent_configuration_accepted=True)
     return {
         "evidence_class": "static",
         "valid_original": valid,
         "v120_observed_zero": v120_zero,
         "v112_observed_zero": v112_zero,
         "unchanged_zero_mode_restore": unchanged,
+        "accepted_v120_zero": accepted_v120_zero,
+        "accepted_v112_zero": accepted_v112_zero,
+        "accepted_valid_original": accepted_valid,
+        "direction_semantics": {
+            key: dict(value) for key, value in DIRECTION_SEMANTICS.items()},
+        "commissioning_verification_plan": commissioning_verification_plan(),
     }
 
 
