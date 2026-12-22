@@ -6,7 +6,9 @@ import pytest
 from test_interactive_control_browser import (
     _authorize_ui, _open_control_workspace, _start_control_service,
 )
-from test_peak_shaving_control import _seed_peak_thresholds
+from test_peak_shaving_control import (
+    _enable_peak_class_b, _gateway_probe_with_peak, _seed_peak_thresholds,
+)
 from test_unbalanced_support_physical import _seed_energy_storage_mode
 
 
@@ -101,7 +103,7 @@ def test_peak_shaving_compact_table_selection_validation_and_technical_details(
                 "peak_shaving_threshold_1_w", "peak_shaving_threshold_2_w"]
             assert [item.inner_text().strip() for item in
                     peak.locator(".control-peak-setting").all()] == [
-                        "Threshold 1", "Threshold 2"]
+                        "Import limit", "Export limit"]
             assert [item.inner_text().strip() for item in
                     peak.locator(".control-peak-current").all()] == ["0 W", "0 W"]
             for input_box in peak.locator("input[type=number]").all():
@@ -114,8 +116,9 @@ def test_peak_shaving_compact_table_selection_validation_and_technical_details(
             main_text = peak.inner_text()
             for expected in (
                     "Peak Shaving", "Setting", "Current", "Proposed",
-                    "Threshold 1", "Threshold 2", "0 W", "Apply settings",
-                    "Persistent configuration", "operator approval",
+                    "Import limit", "Export limit", "0 W",
+                    "Apply persistent settings", "Persistent configuration",
+                    "temporary experimental", "operator approval",
                     "restoration procedure", "Not commissioned"):
                 assert expected.lower() in main_text.lower(), expected
             # Main table is compact; engineering detail is not shown until the
@@ -139,6 +142,7 @@ def test_peak_shaving_compact_table_selection_validation_and_technical_details(
                     "0x1130/2", "0x1132/2", "0x1130/4", "0xB30", "0x2B30",
                     "high-word-first", "100..65535", "2021", "V1.41/V1.43",
                     "Restoration: C — exact restoration is not established",
+                    "Import limit 0x1130/2", "Export limit 0x1132/2",
                     "local LCD editor", "0.1 kW", "100 W", "mode 4",
                     "verified Self-use"):
                 assert expected.lower() in tech_text.lower(), expected
@@ -168,9 +172,12 @@ def test_peak_shaving_compact_table_selection_validation_and_technical_details(
             page.wait_for_function("""() => {
                 const a = document.getElementById('control-peak-threshold-1-value');
                 const b = document.getElementById('control-peak-threshold-2-value');
+                const rows = document.querySelectorAll('.control-peak-row');
                 return a.getAttribute('aria-invalid') === 'false' &&
                   b.getAttribute('aria-invalid') === 'false' &&
-                  document.getElementById('control-peak-validation').hidden;
+                  document.getElementById('control-peak-validation').hidden &&
+                  rows[0]?.getAttribute('data-proposed') === '1500' &&
+                  rows[1]?.getAttribute('data-proposed') === '2000';
             }""", timeout=5000)
             assert rows.nth(0).get_attribute("data-proposed") == "1500"
             assert rows.nth(1).get_attribute("data-proposed") == "2000"
@@ -231,6 +238,93 @@ def test_peak_shaving_compact_table_selection_validation_and_technical_details(
                         _assert_peak_geometry(page, peak)
                         details.locator("summary").click()
             assert writes == [] and service["fake_client"].writes == []
+            assert errors == []
+            page.close()
+            browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_peak_shaving_class_b_persistent_opt_in_and_retained_message_browser(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    _seed_energy_storage_mode(service["production"], service["home"].id, 0)
+    _seed_peak_thresholds(service["production"], service["home"].id, 0, 0)
+    _enable_peak_class_b(service["manager"], "ARI-DEC-PEAK-20261222")
+    service["manager"].gateway_command_capability_probe = (
+        _gateway_probe_with_peak())
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1024, "height": 1024})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            authorization_requests = []
+
+            def capture_request(request):
+                if request.method == "POST" and request.url.endswith(
+                        "/control/authorization"):
+                    try:
+                        authorization_requests.append(request.post_data_json)
+                    except Exception:
+                        authorization_requests.append(None)
+            page.on("request", capture_request)
+            _open_control_workspace(page, service)
+            page.locator("#control-authorize-open").click()
+            page.locator("#control-auth-modal").wait_for(
+                state="visible", timeout=5000)
+            peak_wrap = page.locator("#control-auth-peak-shaving-wrap")
+            assert peak_wrap.is_visible()
+            peak_check = page.locator("#control-auth-peak-shaving")
+            assert peak_check.is_checked() is False
+            scope_text = page.locator("#control-auth-scope-summary").text_content()
+            assert "Peak Shaving thresholds (persistent)" in scope_text
+            assert "classification B accepted" in scope_text
+            assert "Persistent NVM configuration" in scope_text
+            page.locator("#control-authorize-ack").check()
+            peak_check.check()
+            page.wait_for_function("""() => (document.getElementById(
+                'control-authorize-ack-text')?.textContent || '').includes(
+                'persistent NVM')""", timeout=5000)
+            assert page.locator("#control-authorize-ack-text").inner_text().count(
+                "persistent NVM") == 1
+            page.locator("#control-auth-max-commands").fill("8")
+            page.locator("#control-auth-duration").fill("20")
+            page.locator("#control-authorize-start").click()
+            page.wait_for_function("""() => document.getElementById(
+                'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                timeout=20000)
+            assert authorization_requests
+            assert authorization_requests[-1]["peak_shaving_thresholds"] is True
+            page.wait_for_timeout(300)
+            page.locator("#control-mode-select").select_option("4")
+            page.wait_for_function(
+                "() => !document.getElementById('control-peak-shaving-block').hidden",
+                timeout=5000)
+            peak = page.locator("#control-peak-shaving-block")
+            main_text = peak.inner_text()
+            assert "Import limit" in main_text and "Export limit" in main_text
+            warning = page.locator("#control-peak-persistence-warning").inner_text()
+            assert "Persistent configuration" in warning
+            assert "temporary experimental" in warning
+            assert "classification B" in warning
+            assert "ARI-DEC-PEAK-20261222" in warning
+            assert "retains these thresholds" in warning
+            apply_button = page.locator("#control-peak-apply")
+            assert apply_button.is_enabled()
+            details = page.locator("#control-peak-technical")
+            details.locator("summary").click()
+            tech = page.locator("#control-peak-technical-body").inner_text()
+            assert "Accepted classification B device decision" in tech
+            assert "ARI-DEC-PEAK-20261222" in tech
+            assert "Restoration: B" in tech
+            assert "configured persistent thresholds retained" in tech
+            assert "Import limit 0x1130/2" in tech
+            assert "Export limit 0x1132/2" in tech
+            assert service["fake_client"].writes == []
             assert errors == []
             page.close()
             browser.close()

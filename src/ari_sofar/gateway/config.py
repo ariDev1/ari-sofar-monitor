@@ -116,6 +116,7 @@ class GatewayCommandRule:
     schedule_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
     remote_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
     feed_in_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
+    peak_shaving_bounds: tuple[tuple[str, tuple[int, int]], ...] = ()
 
     @property
     def range_key(self) -> tuple[int, int]:
@@ -131,6 +132,8 @@ class GatewayCommandRule:
             return "remote_power_block"
         if self.register_address == 0x1023 and self.width == 2:
             return "feed_in_limit"
+        if self.register_address == 0x1130 and self.width == 4:
+            return "peak_shaving_thresholds"
         return "single_u16"
 
     @property
@@ -144,6 +147,10 @@ class GatewayCommandRule:
     @property
     def feed_in_bounds_dict(self) -> dict[str, tuple[int, int]]:
         return {name: tuple(bounds) for name, bounds in self.feed_in_bounds}
+
+    @property
+    def peak_shaving_bounds_dict(self) -> dict[str, tuple[int, int]]:
+        return {name: tuple(bounds) for name, bounds in self.peak_shaving_bounds}
 
     @staticmethod
     def _feed_in_words(words) -> dict[str, int] | None:
@@ -217,6 +224,18 @@ class GatewayCommandRule:
                 if field not in values or not low <= values[field] <= high:
                     return False
             return True
+        if self.kind == "peak_shaving_thresholds":
+            values = {
+                PEAK_SHAVING_FIELDS[0]: (words[0] << 16) | words[1],
+                PEAK_SHAVING_FIELDS[1]: (words[2] << 16) | words[3],
+            }
+            bounds = self.peak_shaving_bounds_dict
+            if set(bounds) != set(PEAK_SHAVING_FIELDS):
+                return False
+            for field, (low, high) in bounds.items():
+                if not low <= values[field] <= high:
+                    return False
+            return True
         return len(words) == 1 and words[0] in self.allowed_values
 
     def to_public_dict(self) -> dict:
@@ -241,6 +260,14 @@ class GatewayCommandRule:
             data["field_bounds"] = {
                 field: list(bounds) for field, bounds in self.feed_in_bounds_dict.items()}
             data["block_width"] = 2
+        elif self.kind == "peak_shaving_thresholds":
+            data["fields"] = list(PEAK_SHAVING_FIELDS)
+            data["field_bounds"] = {
+                field: list(bounds)
+                for field, bounds in self.peak_shaving_bounds_dict.items()}
+            data["block_width"] = 4
+            data["word_order"] = "high_word_first_u32_pair"
+            data["manufacturer_safe_range_w"] = [100, 65535]
         return data
 
 
@@ -490,6 +517,11 @@ FEED_IN_LIMIT_MAX_BOUNDS = {
     "feed_in_limitation_mode": (0, 1),
     "feed_in_power_limit_w": (0, 0x7FFF * 100),
 }
+PEAK_SHAVING_KEY = (0x1130, 4, 16)
+PEAK_SHAVING_FIELDS = (
+    "peak_shaving_threshold_1_w", "peak_shaving_threshold_2_w")
+PEAK_SHAVING_MAX_BOUNDS = {
+    field: (100, 65535) for field in PEAK_SHAVING_FIELDS}
 
 
 def _validate_command_rule(raw_rule, *, prefix: str) -> GatewayCommandRule:
@@ -618,11 +650,47 @@ def _validate_command_rule(raw_rule, *, prefix: str) -> GatewayCommandRule:
         return GatewayCommandRule(
             address, width, function_code,
             feed_in_bounds=tuple(bounds))
+    if key == PEAK_SHAVING_KEY:
+        allowed = {"register_address", "width", "function_code",
+                   "field_bounds"}
+        unknown = sorted(set(raw_rule) - allowed)
+        if unknown:
+            raise GatewayConfigurationError(
+                f"Unsupported {prefix} field(s): " + ", ".join(unknown))
+        raw_bounds = raw_rule.get("field_bounds")
+        if not isinstance(raw_bounds, dict) or \
+                set(raw_bounds) != set(PEAK_SHAVING_FIELDS):
+            raise GatewayConfigurationError(
+                f"{prefix}.field_bounds must define exact " +
+                ", ".join(PEAK_SHAVING_FIELDS))
+        bounds = []
+        for field in PEAK_SHAVING_FIELDS:
+            item = raw_bounds.get(field)
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise GatewayConfigurationError(
+                    f"{prefix}.{field} bounds must be [min,max]")
+            low, high = item
+            if isinstance(low, bool) or isinstance(high, bool) or \
+                    not isinstance(low, int) or not isinstance(high, int):
+                raise GatewayConfigurationError(
+                    f"{prefix}.{field} bounds must be integers")
+            if low > high:
+                raise GatewayConfigurationError(
+                    f"{prefix}.{field} min must be <= max")
+            max_low, max_high = PEAK_SHAVING_MAX_BOUNDS[field]
+            if low < max_low or high > max_high:
+                raise GatewayConfigurationError(
+                    f"{prefix}.{field} bounds must stay within "
+                    f"{max_low}..{max_high} W")
+            bounds.append((field, (low, high)))
+        return GatewayCommandRule(
+            address, width, function_code,
+            peak_shaving_bounds=tuple(bounds))
     if key not in REVIEWED_COMMAND_RULES:
         raise GatewayConfigurationError(
             f"{prefix}.register_address is restricted to exact 0x1038, 0x1104, "
-            "0x1110, six-word 0x1187, ten-word 0x1187, five-word 0x1105 or "
-            "two-word 0x1023")
+            "0x1110, six-word 0x1187, ten-word 0x1187, five-word 0x1105, "
+            "two-word 0x1023 or four-word 0x1130")
     allowed = {"register_address", "width", "function_code", "allowed_values"}
     unknown = sorted(set(raw_rule) - allowed)
     if unknown:

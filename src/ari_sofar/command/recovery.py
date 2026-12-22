@@ -137,9 +137,23 @@ def _captured_remote_on_off_original(capture) -> dict[str, int] | None:
     return {REMOTE_ON_OFF_FIELD: int(value)}
 
 
+def _capture_peak_shaving_class_b(capture) -> bool:
+    return bool(
+        capture.get("peak_shaving_persistent_configuration_accepted") and
+        str(capture.get("peak_restoration_classification") or "").startswith(
+            "B_"))
+
+
 def _captured_peak_shaving_original(capture) -> dict[str, int] | None:
-    """Return captured 0x1130/4 thresholds only when the session used them."""
+    """Return captured 0x1130/4 thresholds only when the session used them.
+
+    Accepted classification-B sessions restore the original operating mode only
+    and intentionally retain configured persistent thresholds; no threshold
+    scope or restore step is returned.
+    """
     if not capture.get("peak_shaving_thresholds_used"):
+        return None
+    if _capture_peak_shaving_class_b(capture):
         return None
     original = capture.get("original_values") or {}
     if not all(field in original and original.get(field) is not None
@@ -208,6 +222,16 @@ def load_capture(path):
                 any(original.get(key) is None for key in
                     ("energy_storage_mode", "gdes_w", "blo_w", "bup_w"))):
             raise RecoveryRefused("Captured identity/original incomplete")
+        if "peak_shaving_persistent_configuration_accepted" in capture and \
+                not isinstance(capture.get(
+                    "peak_shaving_persistent_configuration_accepted"), bool):
+            raise RecoveryRefused(
+                "Captured Peak Shaving persistence acceptance must be boolean")
+        if "peak_restoration_classification" in capture and \
+                not isinstance(capture.get(
+                    "peak_restoration_classification"), str):
+            raise RecoveryRefused(
+                "Captured Peak Shaving restoration classification must be text")
         _captured_remote_original(capture)
         _captured_feed_in_original(capture)
         _captured_peak_shaving_original(capture)
@@ -780,6 +804,46 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
         raise
     _journal(journal_events, {"event": "restoration_physically_verified",
                               "at": datetime.now(timezone.utc).isoformat()})
+    if (_capture_peak_shaving_class_b(capture) and
+            capture.get("peak_shaving_thresholds_used")):
+        original = capture["original_values"]
+        retained = {
+            field: verified.get(field) for field in PEAK_SHAVING_FIELDS}
+        if not peak_shaving_values_in_manufacturer_range(retained):
+            raise RecoveryRefused(
+                "Classification-B retained Peak Shaving thresholds are "
+                "incomplete/outside manufacturer-safe range")
+        retention = {
+            "classification": capture.get("peak_restoration_classification"),
+            "persistent_configuration_accepted": True,
+            "decision_reference": capture.get(
+                "peak_shaving_decision_reference"),
+            "mode_restoration_performed": True,
+            "original_mode_verified": True,
+            "original_thresholds": {
+                field: original.get(field) for field in PEAK_SHAVING_FIELDS},
+            "retained_thresholds": dict(retained),
+            "threshold_restoration_performed": False,
+            "threshold_write_issued": False,
+            "persistent_configuration_distinct_from_experimental_commands": True,
+            "physical_transmission": False,
+        }
+        _journal(journal_events, {
+            "event": "persistent_peak_shaving_thresholds_retained",
+            "at": datetime.now(timezone.utc).isoformat(),
+            **retention})
+        store = ControlAuditStore(Path(audit_path))
+        try:
+            store.record_physical_event(
+                capture["audit_session_id"],
+                "persistent_peak_shaving_thresholds_retained",
+                {**retention,
+                 "restoration_verified": True,
+                 "summary": ("Classification B recovery: original operating "
+                             "mode restored and persistent thresholds retained"),
+                 "display_label": "Persistent thresholds retained"})
+        finally:
+            store.close()
     current_auth = load_physical_command_authorization(authorization_path)
     if current_auth is not None and current_auth.authorization_id == auth.authorization_id:
         Path(authorization_path).unlink()

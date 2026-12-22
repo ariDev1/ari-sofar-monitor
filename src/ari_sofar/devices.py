@@ -174,6 +174,8 @@ class Device:
     protocol_version: str = ""
     control_enabled: bool = True
     control_commissioned_commands: tuple[str, ...] | None = None
+    control_peak_shaving_persistent_configuration_accepted: bool = False
+    control_peak_shaving_decision_reference: str = ""
     control_disabled_reason: str = ""
     inverter_serial: str = ""
     logger_firmware: str = ""
@@ -308,6 +310,28 @@ def _validate_device(device: Device) -> None:
             raise ValueError("control_commissioned_commands must be a tuple of bounded non-empty strings")
         if len(set(commissioned)) != len(commissioned):
             raise ValueError("control_commissioned_commands must not contain duplicates")
+    _boolean(device.control_peak_shaving_persistent_configuration_accepted,
+             "control_peak_shaving_persistent_configuration_accepted")
+    decision_reference = device.control_peak_shaving_decision_reference
+    if not isinstance(decision_reference, str):
+        raise ValueError(
+            "control_peak_shaving_decision_reference must be a string")
+    if len(decision_reference) > 200:
+        raise ValueError(
+            "control_peak_shaving_decision_reference must not exceed 200 characters")
+    if device.control_peak_shaving_persistent_configuration_accepted:
+        if not decision_reference.strip():
+            raise ValueError(
+                "control_peak_shaving_decision_reference is required when "
+                "persistent Peak Shaving configuration is accepted")
+        if not device.control_enabled:
+            raise ValueError(
+                "persistent Peak Shaving configuration acceptance requires "
+                "control_enabled=true")
+        if not commissioned or "peak_shaving_thresholds" not in commissioned:
+            raise ValueError(
+                "persistent Peak Shaving configuration acceptance requires "
+                "'peak_shaving_thresholds' in control_commissioned_commands")
     if device.identity_policy not in ("provisional", "strict"):
         raise ValueError("identity_policy must be provisional or strict")
     if device.battery_capacity_kwh is not None:
@@ -614,14 +638,17 @@ def load_settings(path: str | Path) -> Settings:
                 if not isinstance(raw_control, dict):
                     raise ValueError("control must be a table")
                 unknown_control = sorted(set(raw_control) - {
-                    "enabled", "commissioned_commands",
-                    "disabled_reason"})
+                    "enabled", "commissioned_commands", "disabled_reason",
+                    "peak_shaving_persistent_configuration_accepted",
+                    "peak_shaving_decision_reference"})
                 if unknown_control:
                     raise ValueError(
                         "Unsupported control field(s): " +
                         ", ".join(unknown_control))
                 for key in ("enabled", "commissioned_commands",
-                            "disabled_reason"):
+                            "disabled_reason",
+                            "peak_shaving_persistent_configuration_accepted",
+                            "peak_shaving_decision_reference"):
                     if key in raw_control:
                         flat = "control_" + key
                         if flat in raw:

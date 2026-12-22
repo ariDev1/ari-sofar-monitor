@@ -170,6 +170,29 @@ PEAK_SHAVING_MAX_BOUNDS = {
 }
 PEAK_SHAVING_COMMAND_ID = "peak_shaving_thresholds"
 PEAK_SHAVING_COMMAND_TYPE = "prepare_peak_shaving_thresholds_block"
+PEAK_SHAVING_FIELD_SEMANTICS = {
+    "peak_shaving_threshold_1_w": {
+        "label": "Import limit",
+        "short_label": "Import limit (buy)",
+        "grid_direction": "import_purchase_buy",
+        "battery_action": "discharge",
+        "reconciliation": (
+            "0x1130/2: V1.41/V1.43 max grid import; 2021 "
+            "Peak_Shaving_Discharge_Threshold describes the same limit by "
+            "battery discharge action; HYD manual V13.2 section 7.3.5 maximum "
+            "purchased power."),
+    },
+    "peak_shaving_threshold_2_w": {
+        "label": "Export limit",
+        "short_label": "Export limit (sell)",
+        "grid_direction": "export_sell",
+        "battery_action": "charge",
+        "reconciliation": (
+            "0x1132/2: V1.41/V1.43 max grid export; 2021 "
+            "Peak_Shaving_Charge_Threshold describes the same limit by battery "
+            "charge action."),
+    },
+}
 SUPPORTED_COMMAND_POLICIES = {
     COMMAND_REGISTER_ADDRESS: {
         "kind": "unbalanced_support",
@@ -3886,6 +3909,7 @@ def evaluate_peak_shaving_thresholds_preflight(
     current_value: Any = None, current_verified_at: str | None = None,
     action: str = "apply", now: datetime | None = None,
     physical_threshold_writes_enabled: bool = False,
+    persistent_configuration_accepted: bool = False,
 ) -> dict[str, Any]:
     """Command-specific preflight for exact atomic 0x1130/4 thresholds.
 
@@ -3908,6 +3932,17 @@ def evaluate_peak_shaving_thresholds_preflight(
     def warn(code: str, detail: str, **extra):
         warnings.append({"code": code, "detail": detail, **extra})
 
+    original_mapping = dict(original_value) if isinstance(original_value, Mapping) else {}
+    original_complete = all(
+        isinstance(original_mapping.get(field), int) and
+        not isinstance(original_mapping.get(field), bool)
+        for field in PEAK_SHAVING_FIELDS)
+    original_in_range = bool(
+        original_complete and
+        peak_shaving_values_in_manufacturer_range(original_mapping))
+    class_b_restore = bool(
+        persistent_configuration_accepted and original_complete and
+        not original_in_range)
     if not physical_threshold_writes_enabled:
         block("peak_shaving_threshold_writes_unavailable_pending_operator_decision",
               "Physical Peak Shaving threshold writes are disabled by default: "
@@ -3916,6 +3951,13 @@ def evaluate_peak_shaving_thresholds_preflight(
               "observed original [0,0,0,0] W is not established (V120005 rejects "
               "values <100 W; V112351 zero semantics conflict with the documented "
               "range). Separate documented operator decision required.")
+    elif class_b_restore:
+        warn("peak_shaving_persistent_configuration_accepted_class_b",
+             "Documented operator decision accepts persistent Peak Shaving "
+             "configuration under restoration classification B: restore the "
+             "original operating mode only and retain configured thresholds; "
+             f"original values {original_mapping} are preserved in session/audit "
+             "history and are not written back.")
 
     if authorization is None:
         block("physical_authorization_missing",
@@ -3962,6 +4004,13 @@ def evaluate_peak_shaving_thresholds_preflight(
                          ("proposed", proposed_value)):
         ok, reason = validate_peak_shaving_values(value)
         if not ok:
+            accepted_original_seed = bool(
+                class_b_restore and
+                label in ("original", "last_verified_applied") and
+                isinstance(value, Mapping) and
+                dict(value) == original_mapping)
+            if accepted_original_seed:
+                continue
             if label in ("original", "last_verified_applied") and \
                     isinstance(value, Mapping) and value:
                 block("peak_shaving_threshold_restoration_not_established",
@@ -3983,7 +4032,12 @@ def evaluate_peak_shaving_thresholds_preflight(
                 block("peak_shaving_thresholds_proposed_outside_authorized_bounds",
                       "Proposed 0x1130/4 block is outside authorization bounds: "
                       f"{reason}")
-        if action == "restore":
+        if action == "restore" and class_b_restore:
+            block("peak_shaving_thresholds_retained_class_b",
+                  "Restoration classification B restores the original operating "
+                  "mode only and retains configured Peak Shaving thresholds; "
+                  "no 0x1130/4 threshold restoration write is permitted.")
+        elif action == "restore":
             if proposed_value != original_value:
                 block("restoration_value_must_equal_captured_original",
                       "Restoration must write the exact captured original 0x1130/4 block")
@@ -4043,14 +4097,19 @@ def evaluate_peak_shaving_thresholds_preflight(
                       persisted=persisted, last_verified_applied=last_verified,
                       snapshot_original=original_value)
 
-    warn("peak_shaving_thresholds_persistence_and_sign_notes",
+    warn("peak_shaving_thresholds_persistence_and_direction_notes",
          "0x1130/4 is one atomic four-word block: two high-word-first U32 values "
-         "at 0x1130/2 and 0x1132/2. The immediate handler sends P5=+threshold1 "
-         "with fixed +/-10/15/20 kW limits, while the mode-4 runtime builder "
-         "sends P5=-threshold1 with model-scaled Pmax; 2021 names conflict with "
-         "V1.41/V1.43 max grid import/export wording, so no direction/sign is "
-         "assumed. Thresholds persist in NVM (0xB30/0x2B30) and mode 0 does not "
-         "clear them.")
+         "at 0x1130/2 and 0x1132/2. Direction is reconciled from firmware and "
+         "documents: 0x1130 (Threshold 1) is the grid import/purchase (buy) "
+         "limit that triggers battery discharge; 0x1132 (Threshold 2) is the "
+         "grid export/sell limit that triggers battery charge; 2021 "
+         "Discharge/Charge names describe those battery actions and match "
+         "V1.41/V1.43 max import/export. Immediate handler frame sends P5=+threshold1 "
+         "with fixed +/-10/15/20 kW limits, while mode-4 runtime builder sends "
+         "P5=-threshold1 with model-scaled Pmax; threshold writes therefore stay "
+         "ordered in verified Self-use mode 0 before mode 4. Thresholds persist "
+         "in NVM (0xB30/0x2B30) and mode 0 does not clear them. Actual electrical "
+         "transient timing and response remain subject to supervised commissioning.")
 
     validation = getattr(frame, "validation", None)
     if validation is None or not validation.identity_valid or validation.errors:
@@ -4132,8 +4191,16 @@ def evaluate_peak_shaving_thresholds_preflight(
     restoration_classification = (
         "A_exact_mode_and_thresholds_writable"
         if original_valid and action in ("apply", "restore")
-        else "C_not_established_infeasible_or_unverified_original"
+        else ("B_persistent_threshold_change_accepted_mode_only_restore"
+              if class_b_restore
+              else "C_not_established_infeasible_or_unverified_original")
     )
+    restore_order = (
+        ["restore_original_operating_mode_only",
+         "retain_configured_persistent_thresholds_no_threshold_write"]
+        if class_b_restore else
+        ["restore_original_mode_before_thresholds",
+         "write_exact_original_thresholds_if_restorable"])
     return {
         "status": "READY_FOR_EXPLICIT_PHYSICAL_COMMAND" if not blockers else "BLOCKED",
         "ready": not blockers,
@@ -4151,6 +4218,9 @@ def evaluate_peak_shaving_thresholds_preflight(
             "proposed": proposed_value,
             "action": action,
             "observed_mode": mode_value,
+            "persistent_configuration_accepted": bool(
+                persistent_configuration_accepted),
+            "class_b_restore": class_b_restore,
             "restoration_classification": restoration_classification,
         },
         "mode_threshold_ordering": {
@@ -4160,26 +4230,26 @@ def evaluate_peak_shaving_thresholds_preflight(
                 "verify_immediate_readback",
                 "enter_peak_shaving_mode_4",
             ],
-            "required_restore_order": [
-                "restore_original_mode_before_thresholds",
-                "write_exact_original_thresholds_if_restorable",
-            ],
+            "required_restore_order": restore_order,
             "threshold_write_while_mode4_allowed": False,
             "physical_threshold_writes_enabled": bool(physical_threshold_writes_enabled),
         },
         "note": ("Command-specific preflight for exact atomic four-word FC16 "
                  "0x1130/4 block. Manufacturer-safe range is 100..65535 W per "
                  "threshold (not the firmware internal 655000 comparison). "
-                 "Physical threshold writes remain unavailable unless a separate "
-                 "documented operator decision is recorded; exact restoration of "
-                 "observed [0,0,0,0] is not established."),
+                 "Physical threshold writes require the documented operator "
+                 "decision; under accepted classification B the original "
+                 "operating mode is restored and configured thresholds are "
+                 "retained; exact restoration of observed [0,0,0,0] is not "
+                 "claimed."),
     }
 
 
 def build_peak_shaving_thresholds_plan(
         device_id: str, firmware: str, *, proposed: Mapping[str, Any],
         current: Mapping[str, Any], protocol_version: str | None = None,
-        gateway_channel: str | None = None, slave_id: int | None = None
+        gateway_channel: str | None = None, slave_id: int | None = None,
+        persistent_configuration_accepted: bool = False
 ) -> dict[str, Any]:
     if not isinstance(device_id, str) or not device_id.strip() or \
             not isinstance(firmware, str) or not firmware.strip():
@@ -4201,8 +4271,52 @@ def build_peak_shaving_thresholds_plan(
             raise PhysicalCommandError(
                 f"Current 0x1130/4 {field} must be integer or null")
     words = encode_peak_shaving_block(proposed)
-    current_valid = peak_shaving_values_in_manufacturer_range(current)
+    current_complete = all(
+        isinstance(current.get(field), int) and
+        not isinstance(current.get(field), bool)
+        for field in PEAK_SHAVING_FIELDS)
+    current_valid = bool(
+        current_complete and
+        peak_shaving_values_in_manufacturer_range(current))
+    class_b_restore = bool(
+        persistent_configuration_accepted and current_complete and
+        not current_valid)
     restore_words = encode_peak_shaving_block(current) if current_valid else None
+    restoration_classification = (
+        "B_persistent_threshold_change_accepted_mode_only_restore"
+        if class_b_restore else
+        ("A_exact_mode_and_thresholds" if current_valid else
+         "C_not_established_infeasible_for_observed_original"))
+    restoration_action = (
+        {
+            "action": "restore_original_operating_mode_only_retain_configured_thresholds",
+            "restore_value": None,
+            "restore_raw_words": None,
+            "expected_readback": None,
+            "retain_configured_thresholds": True,
+            "threshold_restoration_performed": False,
+            "original_values_preserved": {
+                field: current.get(field) for field in PEAK_SHAVING_FIELDS},
+            "exact_restoration_established": False,
+            "restoration_classification": restoration_classification,
+            "requires_mode_restored_first": True,
+            "persistent_configuration_accepted": True,
+            "software_rollback_not_electrical_shutdown": True,
+            "supervised_recovery_required": True,
+        } if class_b_restore else
+        {
+            "action": "write_captured_original_peak_shaving_thresholds_0x1130_4",
+            "restore_value": dict(current),
+            "restore_raw_words": restore_words,
+            "expected_readback": (
+                {"raw_words": restore_words, "decoded": dict(current)}
+                if restore_words is not None else None),
+            "exact_restoration_established": bool(current_valid),
+            "restoration_classification": restoration_classification,
+            "requires_mode_restored_first": True,
+            "software_rollback_not_electrical_shutdown": True,
+            "supervised_recovery_required": True,
+        })
     return {
         "command_id": str(uuid.uuid4()),
         "command_type": PEAK_SHAVING_COMMAND_TYPE,
@@ -4226,25 +4340,30 @@ def build_peak_shaving_thresholds_plan(
         "expected_readback": {"raw_words": list(words), "decoded": dict(proposed)},
         "expected_electrical_response": (
             "Peak Shaving mode documentation describes limiting maximum grid "
-            "purchase power and supporting the battery discharge response when "
-            "import exceeds the configured maximum. 2021 names "
-            "Peak_Shaving_Discharge_Threshold / Charge_Threshold conflict with "
-            "V1.41/V1.43 max grid import/export wording; direction/sign is "
-            "intentionally neutral until physically confirmed."),
+            "purchase power and starting battery discharge when import exceeds "
+            "the configured maximum. Firmware/doc reconciliation: 0x1130/2 is "
+            "the grid import/purchase (buy) limit / battery discharge threshold; "
+            "0x1132/2 is the grid export/sell limit / battery charge threshold. "
+            "2021 Discharge/Charge names and V1.41/V1.43 max import/export names "
+            "describe the same directions by battery action and grid direction."),
         "documented_sources": [
-            "SOFAR V1.41/V1.43 section 5.10 peak-shaving fields",
-            "SOFAR 2021-10-14 PDF rows 1130-1133 (conflicting names/directions)",
-            "HYD manual V13.2 section 7.3.5 (max purchase power only)",
-            "Static V120005/V112351 ARM handler 0x1130/4 (file 0x23744/0x221C4)",
+            "SOFAR V1.41/V1.43 section 5.10 peak-shaving fields (max grid import 0x1130 / max grid export 0x1132)",
+            "SOFAR 2021-10-14 PDF rows 1130-1133 (Peak_Shaving_Discharge_Threshold / Charge_Threshold describing buy/sell limits)",
+            "HYD manual V13.2 section 7.3.5 (max purchase power; excess import starts battery discharge)",
+            "Static V120005/V112351 ARM handler 0x1130/4 (file 0x23744/0x221C4); Mode-4 runtime P4=threshold2 (positive/export), P5=-threshold1 (import)",
         ],
         "write_group": {
             "selected_register_address": PEAK_SHAVING_ADDRESS,
             "selected_width": PEAK_SHAVING_WIDTH,
             "registers": "0x1130-0x1133",
             "register_order": [
-                "0x1130/2 threshold 1 U32 high-word-first",
-                "0x1132/2 threshold 2 U32 high-word-first",
+                "0x1130/2 Threshold 1 grid import/purchase (buy) limit U32 high-word-first",
+                "0x1132/2 Threshold 2 grid export/sell limit U32 high-word-first",
             ],
+            "field_semantics": {
+                field: dict(PEAK_SHAVING_FIELD_SEMANTICS[field])
+                for field in PEAK_SHAVING_FIELDS},
+            "configuration_classification": "persistent_nonvolatile_thresholds",
             "basis": ("firmware accepts only exact 0x1130/4; 0x1130/2 or "
                       "0x1132/2 individual writes are rejected; both "
                       "thresholds are written atomically"),
@@ -4269,6 +4388,9 @@ def build_peak_shaving_thresholds_plan(
                     "readback, then enter mode 4; do not write thresholds "
                     "while mode 4 is active"),
                 "restore_order": (
+                    "restore original operating mode only and retain configured "
+                    "persistent thresholds under classification B"
+                    if class_b_restore else
                     "restore original mode first, then restore original "
                     "thresholds if restorable"),
             },
@@ -4293,7 +4415,9 @@ def build_peak_shaving_thresholds_plan(
             "owner authorization missing/invalid/expired or confirmations false",
             "Peak Shaving physical threshold writes unavailable pending documented operator decision",
             "authorization lacks exact 0x1130/4 manufacturer-safe bounds",
-            "original captured thresholds outside 100..65535 W (exact restoration not established)",
+            ("original captured thresholds outside 100..65535 W without accepted classification B decision"
+             if not class_b_restore else
+             "classification B mode-only restore attempted to write thresholds instead of retaining them"),
             "current mode is not verified Self-use 0",
             "any other proposed parameter change or partial single-threshold write",
             "pre-write fresh 0x1130/4 readback does not match current verified block",
@@ -4307,21 +4431,10 @@ def build_peak_shaving_thresholds_plan(
             "outcome_unknown_on_timeout": True,
             "on_timeout": "stop_and_require_explicit_operator_reconciliation",
         },
-        "restoration_action": {
-            "action": "write_captured_original_peak_shaving_thresholds_0x1130_4",
-            "restore_value": dict(current),
-            "restore_raw_words": restore_words,
-            "expected_readback": (
-                {"raw_words": restore_words, "decoded": dict(current)}
-                if restore_words is not None else None),
-            "exact_restoration_established": bool(current_valid),
-            "restoration_classification": (
-                "A_exact_mode_and_thresholds" if current_valid else
-                "C_not_established_infeasible_for_observed_original"),
-            "requires_mode_restored_first": True,
-            "software_rollback_not_electrical_shutdown": True,
-            "supervised_recovery_required": True,
-        },
+        "restoration_action": restoration_action,
+        "persistent_configuration_accepted": bool(
+            persistent_configuration_accepted),
+        "restoration_classification": restoration_classification,
         "prepared_only": True,
         "executable": False,
         "physical_transmission": False,

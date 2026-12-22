@@ -497,16 +497,24 @@ scalar `0x1104/1` FC16 `allowed_values = [0, 1]`; scalar `0x1110/1` FC16
 `-1000..1000` and signed `power_factor_setpoint_raw` `-100..100`; and exact
 two-word `0x1023/2` FC16 `feed_in_limit` with
 `feed_in_limitation_mode` `[0, 1]` and `feed_in_power_limit_w` `[0, 500]` W in
-100 W steps. The ten-word extended schedule and all other addresses remain
-unavailable. The read token is rejected on command endpoints and the command
+100 W steps. Optional exact four-word `0x1130/4` FC16
+`peak_shaving_thresholds` rules require both `field_bounds`
+`peak_shaving_threshold_1_w` (grid import/purchase limit / battery discharge
+threshold) and `peak_shaving_threshold_2_w` (grid export/sell limit / battery
+charge threshold) within manufacturer-safe `100..65535` W; the block is atomic
+high-word-first U32 pair, is persistent NVM configuration, and is only
+enabled for a device with explicit operator acceptance of restoration
+classification B (restore original mode only; retain configured thresholds).
+The ten-word extended schedule and all other addresses remain unavailable. The read token is rejected on command endpoints and the command
 token is rejected on the read endpoint. `POST /v1/command/readback` performs
 exact-range FC03; `POST /v1/command/write` performs one exact-range FC16 write
 under the existing single channel lock and immediately reads back the same
 range. Request-id duplicate caching and a one-time nonce registry prevent
 duplicate/replayed writes; no automatic retries, broadcasts, FC06, addresses
 outside configured reviewed rules or unrestricted writes exist. Gateway
-independently validates schedule bounds/order, five-word signed/flags semantics
-and feed-in mode/power bounds before serial transmission. Gateway `/v1/status`
+independently validates schedule bounds/order, five-word signed/flags semantics,
+feed-in mode/power bounds and four-word Peak Shaving threshold field bounds
+before serial transmission. Gateway `/v1/status`
 reports the configured identity and rules; the monitor refuses mismatched
 `device_id`, `firmware`, `protocol_version`, channel or missing rules. The
 existing read-only allowlist contract is unchanged except for the five reviewed

@@ -616,6 +616,9 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                  "FC16 two-word feed-in limitation block is outside the exact "
                  f"authorized mode/power bounds for 0x{rule.register_address:04X}"
                  if rule.kind == "feed_in_limit" else
+                 "FC16 four-word Peak Shaving thresholds block is outside the "
+                 f"exact authorized bounds for 0x{rule.register_address:04X}"
+                 if rule.kind == "peak_shaving_thresholds" else
                  f"FC16 value is outside the exact "
                  f"{set(rule.allowed_values)} allowlist for "
                  f"0x{rule.register_address:04X}"))

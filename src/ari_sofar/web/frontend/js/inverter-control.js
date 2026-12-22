@@ -127,9 +127,15 @@ const EXTENDED_SCHEDULE_FIELDS = [
 ];
 const PEAK_SHAVING_FIELDS = [
   {key: "peak_shaving_threshold_1_w", short: "peak-threshold-1",
-   title: "Threshold 1", register: "0x1130/2"},
+   title: "Import limit",
+   tooltip: "Import limit (0x1130/2): grid import/purchase (buy) limit; " +
+     "excess import starts battery discharge.",
+   register: "0x1130/2"},
   {key: "peak_shaving_threshold_2_w", short: "peak-threshold-2",
-   title: "Threshold 2", register: "0x1132/2"},
+   title: "Export limit",
+   tooltip: "Export limit (0x1132/2): grid export/sell limit; " +
+     "excess export starts battery charge.",
+   register: "0x1132/2"},
 ];
 const CRITERIA_SPECS = [
   ["total_margin_w", "Total margin", "W", "0.1"],
@@ -310,8 +316,8 @@ function describeReadbackValue(value) {
     return `Gdes ${value.gdes_w} W, Blo ${value.blo_w} W, Bup ${value.bup_w} W`;
   }
   if (Object.prototype.hasOwnProperty.call(value, "peak_shaving_threshold_1_w")) {
-    return `Threshold 1 ${value.peak_shaving_threshold_1_w} W, ` +
-      `Threshold 2 ${value.peak_shaving_threshold_2_w} W`;
+    return `Import limit ${value.peak_shaving_threshold_1_w} W, ` +
+      `Export limit ${value.peak_shaving_threshold_2_w} W`;
   }
   if (Object.prototype.hasOwnProperty.call(value, "reactive_power_setpoint_raw")) {
     const flags = value.power_control_flags;
@@ -341,7 +347,7 @@ function peakRestorationLabel(restoration) {
     return "A — exact mode and thresholds restorable if the original mode is restored first";
   }
   if (code.startsWith("B_")) {
-    return "B — mode restorable, but the persistent threshold change remains";
+    return "B — original mode restorable; configured persistent thresholds retained by accepted decision";
   }
   if (code === "C_original_threshold_readback_missing") {
     return "C — original threshold readback missing; exact restoration is not established";
@@ -1142,8 +1148,18 @@ function mountSkeleton() {
   const remoteOnOffScopeWrap = el("label", {className: "control-check control-auth-permission",
     id: "control-auth-remote-on-off-wrap", for: remoteOnOffScopeInput.id});
   remoteOnOffScopeWrap.append(remoteOnOffScopeInput, el("span", {}, "Remote start/stop"));
+  const peakShavingScopeInput = el("input", {type: "checkbox",
+    id: "control-auth-peak-shaving"});
+  const peakShavingScopeWrap = el("label", {
+    className: "control-check control-auth-permission",
+    id: "control-auth-peak-shaving-wrap", for: peakShavingScopeInput.id,
+    title: "Persistent Peak Shaving 0x1130/4 thresholds configuration " +
+      "(NVM-persistent; accepted classification B retains configured thresholds " +
+      "when returning to the original mode)"});
+  peakShavingScopeWrap.append(peakShavingScopeInput,
+    el("span", {}, "Peak Shaving thresholds (persistent)"));
   authOptional.append(authOptionalTitle, extendedScopeWrap, feedInScopeWrap,
-    remoteOnOffScopeWrap);
+    remoteOnOffScopeWrap, peakShavingScopeWrap);
   const authorizeAck = el("input", {type: "checkbox", id: "control-authorize-ack"});
   const authorizeAckText = el("span", {id: "control-authorize-ack-text"}, "");
   const authorizeAckLabel = el("label", {className: "control-check", for: "control-authorize-ack"});
@@ -1224,12 +1240,12 @@ function mountSkeleton() {
   const peakRows = {};
   for (const spec of PEAK_SHAVING_FIELDS) {
     const setting = el("span", {className: "control-peak-setting",
-      role: "rowheader"}, spec.title);
+      role: "rowheader", title: spec.tooltip || spec.title}, spec.title);
     const actual = el("span", {className: "control-peak-current",
       id: `control-${spec.short}-actual`, role: "cell"}, "—");
     const input = el("input", {type: "number", id: `control-${spec.short}-value`,
       step: "1", min: "100", max: "65535", value: "100", inputmode: "numeric",
-      "aria-label": `${spec.title} proposed value in watts`});
+      "aria-label": `${spec.title} proposed persistent value in watts`});
     const proposed = el("span", {className: "control-peak-proposed",
       id: `control-${spec.short}-proposed`, role: "cell"});
     proposed.append(input, el("span", {className: "control-unit"}, "W"));
@@ -1243,14 +1259,15 @@ function mountSkeleton() {
 
   const peakWarning = el("p", {
     className: "control-peak-warning", id: "control-peak-persistence-warning"},
-    "Persistent configuration: applied thresholds remain stored in the inverter after restart.");
+    "Persistent configuration (distinct from temporary experimental commands): " +
+    "applied thresholds remain stored in the inverter after restart.");
   const peakStatus = el("p", {className: "control-peak-status",
     id: "control-peak-status"}, "");
   const peakValidation = el("p", {className: "control-peak-validation",
     id: "control-peak-validation", hidden: true}, "");
   const peakActions = el("div", {className: "control-schedule-actions control-peak-actions"});
   const peakApply = el("button", {type: "button", className: "control-apply",
-    id: "control-peak-apply"}, "Apply settings");
+    id: "control-peak-apply"}, "Apply persistent settings");
   peakActions.append(peakApply, peakStatus);
 
   const peakTechnical = el("details", {className: "control-technical-details",
@@ -1660,7 +1677,7 @@ function mountSkeleton() {
   host.append(shell);
 
   state.elements = {
-    statusBand, statusBadge, statusText, verifiedMode,
+    statusBand, statusBadge, statusText, verifiedMode, peakWarning,
     operatorState, operatorStateDetail, operatorDetails, operatorPopover,
     operatorTechnical,
     authOpen, authModal, authClose, authCard,
@@ -1669,6 +1686,7 @@ function mountSkeleton() {
     authCompatibilityNote, authOptional,
     extendedScopeWrap, operatorInput, experimentInput,
     maxCommandsInput, durationInput, authorizeAck, authorizeAckText,
+    peakShavingScopeInput, peakShavingScopeWrap,
     authorizeStart, authorizeRestore, startSession, cancelAuth, authStatusDetail,
     authTechnical, authTechnicalBody, authValidityDetail,
     settingsStatus, modeHeading, modeActual: document.getElementById("control-mode-actual"),
@@ -1851,7 +1869,7 @@ function mountSkeleton() {
     input.addEventListener("change", () => updateAuthorizationButtons());
   }
   for (const input of [extendedScopeInput, feedInScopeInput,
-                       remoteOnOffScopeInput]) {
+                       remoteOnOffScopeInput, peakShavingScopeInput]) {
     input.addEventListener("change", () => {
       updateAuthorizationButtons();
       queueRender();
@@ -1882,6 +1900,9 @@ function resetWorkspaceForDevice(deviceId) {
   state.authDialogOpen = false;
   state.authDialogDismissed = false;
   if (state.elements?.authorizeAck) state.elements.authorizeAck.checked = false;
+  if (state.elements?.peakShavingScopeInput) {
+    state.elements.peakShavingScopeInput.checked = false;
+  }
   state.samples = [];
   state.lastSampleKey = null;
   state.eventSignature = null;
@@ -1991,6 +2012,7 @@ function renderAuthorization(payload, manual, session) {
     if (e.extendedScopeInput) e.extendedScopeInput.checked = false;
     if (e.feedInScopeInput) e.feedInScopeInput.checked = false;
     if (e.remoteOnOffScopeInput) e.remoteOnOffScopeInput.checked = false;
+    if (e.peakShavingScopeInput) e.peakShavingScopeInput.checked = false;
     state.authFormInitialized = true;
   }
   const limits = setup.limits || {};
@@ -2039,8 +2061,25 @@ function renderAuthorization(payload, manual, session) {
   }
   const remoteOnOffSelected = Boolean(remoteOnOffOffered &&
     e.remoteOnOffScopeInput?.checked === true);
+  const peakShavingCap = setup.peak_shaving_thresholds || {};
+  const restorationRetainsPeak = Boolean(
+    peakShavingCap.restoration_classification &&
+    String(peakShavingCap.restoration_classification).startsWith("B_"));
+  const peakShavingAvailable = Boolean(
+    peakShavingCap.available === true && !compatibility.incompatible);
+  const peakShavingOffered = Boolean(
+    peakShavingAvailable && !restoreOnly);
+  if (e.peakShavingScopeWrap) {
+    e.peakShavingScopeWrap.hidden = !peakShavingOffered;
+  }
+  if (!peakShavingOffered && e.peakShavingScopeInput) {
+    e.peakShavingScopeInput.checked = false;
+  }
+  const peakShavingSelected = Boolean(peakShavingOffered &&
+    e.peakShavingScopeInput?.checked === true);
   const anyOptionalOffered = Boolean(
-    extendedOffered || feedInOffered || remoteOnOffOffered);
+    extendedOffered || feedInOffered || remoteOnOffOffered ||
+    peakShavingOffered);
   if (e.authOptional) {
     e.authOptional.hidden = !anyOptionalOffered;
   }
@@ -2077,7 +2116,9 @@ function renderAuthorization(payload, manual, session) {
     const rows = manual.restoration_renewal_available
       ? [
           ["Restore original configuration",
-           "Exact captured overall mode, Grid/Battery Passive schedule and Inverter AC/feed-in block when used. No experimental changes."],
+           restorationRetainsPeak
+             ? "Captured overall mode, Grid/Battery Passive schedule and Inverter AC/feed-in block when used; accepted classification B restores the original mode only and retains configured persistent Peak Shaving thresholds. No experimental changes."
+             : "Exact captured overall mode, Grid/Battery Passive schedule and Inverter AC/feed-in block when used. No experimental changes."],
         ]
       : [
           ["Operating mode", "Overall energy management · Self-use 0 / Passive 3 — scope 0x1110 (selects mode only)"],
@@ -2096,6 +2137,12 @@ function renderAuthorization(payload, manual, session) {
              : remoteOnOffAvailable
                ? `Inverter AC · optional 0x1104/1 opt-in below · Self-use${remoteOnOffCommissioned ? " · commissioned" : " · not commissioned"}`
                : "Inverter AC · requires deployed 0x1104/1 gateway rule and explicit opt-in"],
+          ["Peak Shaving thresholds (persistent)",
+           peakShavingSelected
+             ? `Persistent NVM configuration · Scope 0x1130/4 included by opt-in · Self-use${peakShavingCap.persistent_configuration_accepted ? " · classification B accepted" : ""}`
+             : peakShavingAvailable
+               ? `Persistent NVM configuration · optional 0x1130/4 opt-in below · Self-use${peakShavingCap.persistent_configuration_accepted ? " · classification B accepted" : ""}`
+               : "Persistent configuration · requires accepted device decision, commissioned command, deployed 0x1130/4 gateway rule and explicit opt-in"],
         ];
     for (const [label, detail] of rows) {
       const row = el("div", {className: "control-auth-scope-row"});
@@ -2136,6 +2183,11 @@ function renderAuthorization(payload, manual, session) {
             ? ` Remote on/off 0x1104/1 explicit opt-in included (${remoteOnOffCommissioned ? "commissioned Self-use; not electrical isolation" : "not commissioned"}).`
             : ` Remote on/off 0x1104/1 available by opt-in (${remoteOnOffCommissioned ? "commissioned Self-use; not electrical isolation" : "not commissioned"}).`)
           : " Remote on/off 0x1104/1 unavailable without deployed gateway rule.") +
+        (peakShavingAvailable
+          ? (peakShavingSelected
+            ? ` Persistent Peak Shaving 0x1130/4 explicit opt-in included${peakShavingCap.persistent_configuration_accepted ? " (classification B accepted; original mode restored with thresholds retained)" : ""}.`
+            : ` Persistent Peak Shaving 0x1130/4 available by opt-in${peakShavingCap.persistent_configuration_accepted ? " (classification B accepted)" : ""}.`)
+          : " Persistent Peak Shaving thresholds unavailable without accepted device decision, deployment and opt-in.") +
         ` Bounded session up to ` +
         `${formatRemaining(limits.max_session_duration_s ?? 7200)} and ` +
         `${limits.max_commands ?? 30} commands including reserved restoration.`
@@ -2143,10 +2195,16 @@ function renderAuthorization(payload, manual, session) {
   sameText(e.authorizeAckText,
     manual.restoration_renewal_available
       ? "I am on site, an independent electrical shutdown is ready, and I authorize restoration " +
-        "ONLY of this session's immutable captured original settings. No experimental adjustments " +
-        "are permitted."
+        "ONLY of this session's immutable captured original settings" +
+        (restorationRetainsPeak
+          ? " (accepted classification B: original mode only; configured persistent Peak Shaving thresholds are retained)."
+          : ". No experimental adjustments are permitted.")
       : "I am on site, an independent electrical shutdown is ready, and I authorize bounded " +
-        "physical writes within the displayed control scope. No physical write is sent until I press Apply.");
+        "physical writes within the displayed control scope." +
+        (peakShavingSelected
+          ? " I understand Peak Shaving thresholds are persistent NVM configuration and may not be exactly recoverable."
+          : "") +
+        " No physical write is sent until I press Apply.");
   const policyLabel = meta.label || policyId;
   sameText(e.authSummary, auth.granted
     ? `${auth.purpose === "restore_only" ? "Restoration only" : "Authorization active"} · ` +
@@ -2190,6 +2248,11 @@ function renderAuthorization(payload, manual, session) {
     e.remoteOnOffScopeInput.disabled = Boolean(busy || !allowed ||
       ((session || auth.granted) && !manual.restoration_renewal_available) ||
       !setup.configured || compatibility.incompatible || !remoteOnOffAvailable);
+  }
+  if (e.peakShavingScopeInput) {
+    e.peakShavingScopeInput.disabled = Boolean(busy || !allowed ||
+      ((session || auth.granted) && !manual.restoration_renewal_available) ||
+      !setup.configured || compatibility.incompatible || !peakShavingAvailable);
   }
   updateAuthorizationButtons();
   const sessionAuth = payload.session?.authorization || {};
@@ -2799,12 +2862,22 @@ function renderStatus(payload, manual, session) {
 
   e.restoreFinish.hidden = !session;
   e.restoreFinish.disabled = Boolean(!allowed || !session || state.busy);
+  const restoreRetainsPeak = Boolean(
+    restoration.persistent_thresholds_retained ||
+    restoration.peak_restoration_classification &&
+    String(restoration.peak_restoration_classification).startsWith("B_"));
   e.restoreFinish.title = session
     ? (restoration.required
       ? (manual.restoration_renewal_available
-        ? "Confirm restoration-only authorization, restore exact original settings and close the session"
-        : "Restore exact original settings, verify readback and close the session")
-      : "Verify original configuration, end session and remove authorization")
+        ? (restoreRetainsPeak
+          ? "Confirm restoration-only authorization, restore the original mode only (persistent Peak Shaving thresholds retained) and close the session"
+          : "Confirm restoration-only authorization, restore exact original settings and close the session")
+        : (restoreRetainsPeak
+          ? "Restore the original mode only (persistent Peak Shaving thresholds retained), verify readback and close the session"
+          : "Restore exact original settings, verify readback and close the session"))
+      : (restoreRetainsPeak
+        ? "Verify original mode, retain persistent Peak Shaving thresholds, end session and remove authorization"
+        : "Verify original configuration, end session and remove authorization"))
     : "No active session";
 
   const latestAvailable = latestCommand.available === true ||
@@ -3220,7 +3293,7 @@ function renderSettings(payload, manual, session) {
     e.scheduleHint.hidden = true;
   }
 
-  // Peak Shaving compact area (reused mode selector, neutral labels).
+  // Peak Shaving compact area (reused mode selector; resolved import/export labels).
   const peak = payload.peak_shaving_control || {};
   const peakVisible = Boolean(selectedMode === 4 || Number(verifiedMode) === 4);
   const peakCapability = capabilityFunction(payload, "peak_shaving_thresholds") || {};
@@ -3274,11 +3347,31 @@ function renderSettings(payload, manual, session) {
     }
     if (e.peakValidation) {
       sameText(e.peakValidation, anyInvalid
-        ? "Enter whole numbers from 100 to 65535 W for both thresholds." : "");
+        ? "Enter whole numbers from 100 to 65535 W for both Import and Export limits." : "");
       e.peakValidation.hidden = !anyInvalid;
     }
     const restoration = peak.restoration || {};
     const restorationLabel = peakRestorationLabel(restoration);
+    if (e.peakWarning) {
+      const persistentAccepted = peak.persistent_configuration_accepted === true;
+      const decision = peak.persistent_configuration_decision_reference;
+      const classification = String(
+        peak.restoration_classification || restoration.classification || "");
+      const classB = classification.startsWith("B_") ||
+        peak.persistent_thresholds_retained_on_restore ||
+        restoration.retains_configured_thresholds;
+      sameText(e.peakWarning,
+        "Persistent configuration (distinct from temporary experimental commands): " +
+        "applied thresholds remain stored after restart." +
+        (classB
+          ? " Accepted classification B: restore returns to the original mode only and retains these thresholds" +
+            (decision ? ` (${decision})` : "") + "."
+          : classification.startsWith("A_")
+            ? " Captured original thresholds are restorable exactly by restoring the original mode first."
+            : persistentAccepted && decision
+              ? ` Device acceptance configured (${decision}).`
+              : " Returning to Self-use does not clear stored thresholds."));
+    }
     if (e.peakCurrentMode) {
       sameText(e.peakCurrentMode,
         `Current verified mode: ${verifiedMode === null
@@ -3287,32 +3380,47 @@ function renderSettings(payload, manual, session) {
     }
     if (e.peakTag) {
       sameText(e.peakTag, !peak.software_implemented ? "Not implemented"
-        : peakWritesAvailable ? "Ready for supervised commissioning"
+        : peakWritesAvailable ? "Persistent · ready for supervised commissioning"
           : "Not commissioned");
       e.peakTag.dataset.status = !peak.software_implemented
         ? "unavailable" : peakWritesAvailable ? "ready" : "unavailable";
     }
     if (e.peakRangeNote) {
       sameText(e.peakRangeNote,
-        `Registers: Threshold 1 0x1130/2 · Threshold 2 0x1132/2 · atomic write ` +
-        `0x1130/4 (high-word-first U32 pair, W). ` +
+        `Registers: Import limit 0x1130/2 · Export limit 0x1132/2 · atomic write ` +
+        `0x1130/4 (high-word-first U32 pair, W; persistent NVM configuration). ` +
         (peak.manufacturer_safe_range_note ||
          `Validated range: ${peak.visible_min_w ?? 100}..` +
          `${peak.visible_max_w ?? 65535} W per threshold.`));
     }
     if (e.peakDirectionNote) {
       sameText(e.peakDirectionNote, peak.direction_sign_note ||
-        "Direction/sign labels are neutral; 2021 and V1.41/V1.43 names conflict.");
+        "Direction reconciled: Import limit 0x1130 is grid import/purchase " +
+        "(battery discharge); Export limit 0x1132 is grid export/sell " +
+        "(battery charge). Electrical transient timing remains subject to " +
+        "supervised verification.");
     }
     if (e.peakCapabilityNote) {
+      const decision = peak.persistent_configuration_decision_reference;
+      const classification = String(
+        peak.restoration_classification || restoration.classification || "");
+      const classB = classification.startsWith("B_") ||
+        restoration.mode_only_restore ||
+        restoration.retains_configured_thresholds;
       sameText(e.peakCapabilityNote,
         `${peak.persistence_note || "Thresholds persist in non-volatile memory; mode restore does not clear thresholds."} ` +
+        (classB && peak.persistent_configuration_accepted
+          ? `Accepted classification B device decision${decision ? ` (${decision})` : ""}: ` +
+            "restoration restores the captured original mode only and intentionally retains configured persistent thresholds; original captured values remain preserved in audit history. "
+          : "") +
         `Restoration: ${restorationLabel}. ${restoration.note || ""}`.trim());
     }
     if (e.peakOrderingNote) {
       sameText(e.peakOrderingNote, peak.mode_threshold_ordering_note ||
         "Configure thresholds in verified Self-use (mode 0) before entering Peak Shaving (mode 4); " +
-        "restore original mode before restoring thresholds.");
+        (restoration.mode_only_restore
+          ? "restore the original mode only and retain configured persistent thresholds."
+          : "restore original mode before restoring thresholds."));
     }
     let peakReason = "";
     if (!canControl) {
@@ -3339,7 +3447,10 @@ function renderSettings(payload, manual, session) {
       sameText(e.peakStatus, !peak.software_implemented
         ? "Not commissioned — threshold writes are not implemented."
         : peakReason ||
-          "Supervised commissioning required — writes apply only in verified Self-use mode.");
+          "Supervised commissioning required — persistent thresholds apply only in verified Self-use mode; " +
+          (restoration.mode_only_restore
+            ? "restore returns to the original mode and retains them."
+            : "restore the original mode before restoring thresholds."));
       e.peakStatus.dataset.status = peakReason ? "unavailable" : "idle";
     }
     const lastApply = session?.last_apply || {};
@@ -4908,6 +5019,9 @@ async function authorizeAndStart() {
   if (setup.remote_on_off?.available) {
     body.remote_on_off = e.remoteOnOffScopeInput?.checked === true;
   }
+  if (setup.peak_shaving_thresholds?.available) {
+    body.peak_shaving_thresholds = e.peakShavingScopeInput?.checked === true;
+  }
   state.busy = true;
   state.message = "Creating short-lived owner-only authorization and starting session…";
   render();
@@ -5091,7 +5205,7 @@ async function applyPeakShaving() {
     const value = raw === "" || raw === null || raw === undefined ? NaN : Number(raw);
     if (!Number.isInteger(value) || value < 100 || value > 65535) {
       state.message = `${spec.title} must be a whole number from 100 to 65535 W ` +
-        "(both thresholds are applied together).";
+        "(both persistent thresholds are applied together).";
       render();
       return;
     }
@@ -5099,8 +5213,8 @@ async function applyPeakShaving() {
     state.peakShavingDrafts[spec.key] = value;
   }
   await runPhysicalSequence(values,
-    `Peak Shaving thresholds ${values.peak_shaving_threshold_1_w} W / ` +
-    `${values.peak_shaving_threshold_2_w} W`);
+    `Persistent Peak Shaving Import limit ${values.peak_shaving_threshold_1_w} W / ` +
+    `Export limit ${values.peak_shaving_threshold_2_w} W`);
 }
 
 async function applyMode() {
@@ -5450,7 +5564,9 @@ async function restoreAndFinish() {
     state.authDialogOpen = false;
     state.authDialogDismissed = false;
     e.authorizeAck.checked = false;
-    state.message = `Original configuration restored and verified (${restored.status}); session finished and authorization removed.` +
+    state.message = (restored.persistent_thresholds_retained
+      ? `Original operating mode restored and verified; configured persistent Peak Shaving thresholds retained under accepted classification B (${restored.status}); session finished and authorization removed.`
+      : `Original configuration restored and verified (${restored.status}); session finished and authorization removed.`) +
       (ended.authorization_revoked ? "" : " · authorization file was already absent.");
   } catch (error) {
     if (deviceId === state.deviceId) state.message = `Restoration response unavailable — verify outcome · ${error?.message || error}`;

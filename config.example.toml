@@ -146,6 +146,14 @@ catalogue = "sofar_hyd_g3"
 # Physical writes also require an active verified remote_rtu gateway channel,
 # short-lived device-bound authorization and exact deployed gateway command rules.
 # Enable only after reviewing applicability on this specific device.
+# Peak Shaving 0x1130/4 thresholds are persistent NVM configuration. Only after
+# a separate documented operator decision accepting restoration classification B
+# (restore original mode only; retain configured thresholds; observed original
+# [0,0] not exactly recoverable) may a specific device set both:
+#   peak_shaving_persistent_configuration_accepted = true
+#   peak_shaving_decision_reference = "<operator-decision-reference>"
+# under [devices.control] (or as control_* flat keys). Keep this false on all
+# other inverters; acceptance never inherits across devices.
 # metadata_catalogue = "registers/sofar_g3_aux_122_candidate4.toml"
 # metadata_interval_s = 3600
 # Optional read-only BMS/battery metadata discovery; requires the assigned

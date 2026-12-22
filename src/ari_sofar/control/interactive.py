@@ -55,6 +55,7 @@ from ari_sofar.command.unbalanced_support import (
     PEAK_SHAVING_ADDRESS, PEAK_SHAVING_WIDTH, PEAK_SHAVING_FIELDS,
     PEAK_SHAVING_MAX_BOUNDS, PEAK_SHAVING_MIN_W, PEAK_SHAVING_MAX_W,
     PEAK_SHAVING_COMMAND_ID, PEAK_SHAVING_COMMAND_TYPE,
+    PEAK_SHAVING_FIELD_SEMANTICS,
     PhysicalCommandClient, PhysicalCommandError,
     PhysicalCommandTransportError, authorization_path, authorization_path_for,
     build_physical_command_plan, build_remote_power_block_plan,
@@ -2752,6 +2753,24 @@ def _session_original_feed_in_limit(
     return values if ok else None
 
 
+def _peak_shaving_complete_integer_values(values: Any) -> bool:
+    if not isinstance(values, Mapping):
+        return False
+    return all(
+        isinstance(values.get(field), int) and
+        not isinstance(values.get(field), bool)
+        for field in PEAK_SHAVING_KEYS)
+
+
+def _session_peak_shaving_class_b(session: Mapping[str, Any] | None) -> bool:
+    if not isinstance(session, Mapping):
+        return False
+    return bool(
+        session.get("peak_shaving_persistent_configuration_accepted") and
+        str(session.get("peak_restoration_classification") or "").startswith(
+            "B_"))
+
+
 def _session_uses_peak_shaving_thresholds(
         session: Mapping[str, Any]) -> bool:
     if session.get("peak_shaving_thresholds_used"):
@@ -2772,6 +2791,10 @@ def _session_original_peak_shaving_thresholds(
         session: Mapping[str, Any] | None) -> dict[str, int] | None:
     if not isinstance(session, Mapping) or \
             not _session_uses_peak_shaving_thresholds(session):
+        return None
+    if _session_peak_shaving_class_b(session):
+        # Accepted classification B intentionally retains configured thresholds;
+        # no threshold restoration write is included in restore-only grants.
         return None
     original = session.get("original") or {}
     values = {field: original.get(field) for field in PEAK_SHAVING_KEYS}
@@ -2839,7 +2862,8 @@ def _session_restoration_exact(session: Mapping[str, Any]) -> dict[str, int]:
 
 
 def _restoration_step_kinds(original: Mapping[str, Any],
-                            current: Mapping[str, Any]) -> list[str]:
+                            current: Mapping[str, Any], *,
+                            peak_class_b_restore: bool = False) -> list[str]:
     """Ordered restoration step kinds including a required temporary Passive step.
 
     A schedule write requires verified Passive mode. If a session was switched
@@ -2879,9 +2903,11 @@ def _restoration_step_kinds(original: Mapping[str, Any],
                 kinds.append("operating_mode")
     elif mode_changed:
         kinds.append("operating_mode")
-    if any(original.get(field) != current.get(field)
-           for field in PEAK_SHAVING_KEYS):
-        # Threshold restoration is ordered after any mode restoration.
+    if (not peak_class_b_restore and
+            any(original.get(field) != current.get(field)
+                for field in PEAK_SHAVING_KEYS)):
+        # Exact threshold restoration (classification A) is ordered after any
+        # mode restoration. Classification B intentionally retains thresholds.
         kinds.append("peak_shaving_thresholds")
     if original.get("unbalanced_support") != current.get("unbalanced_support"):
         kinds.append("unbalanced_support")
@@ -3023,6 +3049,8 @@ def _public_peak_shaving_control(
         capabilities: Mapping[str, Any] | None = None,
         *, physical_writes_enabled: bool = False,
         current_mode: int | None = None,
+        persistent_configuration_accepted: bool = False,
+        decision_reference: str | None = None,
 ) -> dict[str, Any]:
     config = evidence.get("configuration_readback") or {}
     actual = peak_shaving_values_from_config(config)
@@ -3055,9 +3083,13 @@ def _public_peak_shaving_control(
     for index, field in enumerate(PEAK_SHAVING_KEYS):
         record = config.get(field)
         record = record if isinstance(record, Mapping) else {}
+        semantics = PEAK_SHAVING_FIELD_SEMANTICS.get(field, {})
         fields.append({
             "key": field,
-            "label": f"Threshold {index + 1} (0x{PEAK_SHAVING_ADDRESS + index * 2:04X}/2)",
+            "label": f"{semantics.get('short_label', f'Threshold {index + 1}')} "
+                     f"(0x{PEAK_SHAVING_ADDRESS + index * 2:04X}/2)",
+            "short_label": semantics.get("short_label"),
+            "semantic": dict(semantics),
             "register": f"0x{PEAK_SHAVING_ADDRESS + index * 2:04X}/2",
             "address": PEAK_SHAVING_ADDRESS + index * 2,
             "width": 2,
@@ -3074,11 +3106,13 @@ def _public_peak_shaving_control(
         })
     complete = all(isinstance(actual.get(field), int)
                    for field in PEAK_SHAVING_KEYS)
-    original_complete = all(isinstance(original.get(field), int)
-                            for field in PEAK_SHAVING_KEYS)
+    original_complete = _peak_shaving_complete_integer_values(original)
     original_valid = bool(
         original_complete and
         peak_shaving_values_in_manufacturer_range(original))
+    class_b_restore = bool(
+        persistent_configuration_accepted and original_complete and
+        not original_valid)
     if original_valid:
         restoration_classification = (
             "A_exact_mode_and_thresholds_restorable_if_mode_also_restored")
@@ -3094,6 +3128,21 @@ def _public_peak_shaving_control(
         restoration_note = (
             "Original thresholds were not captured from persisted readback; "
             "no restoration value is fabricated.")
+    elif class_b_restore:
+        restoration_classification = (
+            "B_persistent_threshold_change_accepted_mode_only_restore")
+        exact_restoration_possible = False
+        restoration_note = (
+            "Documented operator decision "
+            f"({decision_reference or 'accepted'}) accepts persistent Peak "
+            "Shaving threshold configuration under classification B: restoration "
+            "restores the captured original operating mode only and intentionally "
+            "retains the configured thresholds. Original captured thresholds "
+            + ", ".join(f"{field}={original.get(field)}"
+                        for field in PEAK_SHAVING_KEYS)
+            + " W are preserved in session and audit history; exact threshold "
+              "restoration is not performed/claimed and no threshold write is "
+              "performed during mode restoration.")
     else:
         restoration_classification = (
             "C_not_established_observed_original_outside_writable_range")
@@ -3153,11 +3202,16 @@ def _public_peak_shaving_control(
             "Internal firmware comparison accepts up to 655000 W, which is not "
             "a manufacturer-safe UI/write bound."),
         "direction_sign_note": (
-            "Direction/sign semantics are intentionally neutral: 2021 protocol "
-            "names Threshold 1/2 as Peak_Shaving_Discharge_Threshold / "
-            "Charge_Threshold while V1.41/V1.43 describe max grid import / max "
-            "grid export; no import/export mapping is asserted until physically "
-            "confirmed."),
+            "Direction reconciled from firmware/documents: Threshold 1 "
+            "(0x1130/2) is the grid import/purchase (buy) limit and triggers "
+            "battery discharge when import exceeds it; Threshold 2 (0x1132/2) "
+            "is the grid export/sell limit and triggers battery charge when "
+            "export exceeds it. 2021 Peak_Shaving_Discharge_Threshold / "
+            "Charge_Threshold names describe those battery actions; "
+            "V1.41/V1.43 max grid import/export and HYD manual V13.2 section "
+            "7.3.5 maximum purchase power agree on grid direction. Actual "
+            "electrical transient timing/response remains supervised-test "
+            "subject."),
         "persistence_note": (
             "Thresholds persist in redundant NVM (0xB30 and 0x2B30). Mode 0 "
             "restoration clears runtime P4/P5 only and does not clear stored "
@@ -3167,7 +3221,10 @@ def _public_peak_shaving_control(
         "mode_threshold_ordering_note": (
             "Configure thresholds in verified Self-use (mode 0) before "
             "entering Peak Shaving (mode 4). Do not write 0x1130/4 while mode 4 "
-            "is active. Restore original mode before restoring thresholds."),
+            "is active. Under accepted classification B restore the original "
+            "operating mode only and retain configured thresholds; exact "
+            "threshold restoration is not claimed for the observed original "
+            "zero thresholds."),
         "current_mode": current_mode,
         "physical_readback_complete": complete,
         "original_snapshot_complete": original_complete,
@@ -3191,6 +3248,15 @@ def _public_peak_shaving_control(
         "physical_threshold_writes_available": physical_available,
         "physical_threshold_writes_enabled_by_operator_decision": bool(
             physical_writes_enabled),
+        "persistent_configuration_accepted": bool(
+            persistent_configuration_accepted),
+        "persistent_configuration_decision_reference": decision_reference,
+        "restoration_classification": restoration_classification,
+        "restoration_scope": (
+            "original_operating_mode_only_persistent_thresholds_retained"
+            if class_b_restore else
+            "original_operating_mode_and_thresholds"),
+        "persistent_thresholds_retained_on_restore": bool(class_b_restore),
         "threshold_write_unavailable_reason": unavailable_reason,
         "restoration": {
             "classification": restoration_classification,
@@ -3198,8 +3264,17 @@ def _public_peak_shaving_control(
             "note": restoration_note,
             "original": {field: original.get(field)
                          for field in PEAK_SHAVING_KEYS},
+            "configured": {field: current.get(field)
+                           for field in PEAK_SHAVING_KEYS},
+            "mode_restore_exact": True,
+            "threshold_restore_exact": bool(original_valid),
+            "mode_only_restore": bool(class_b_restore),
+            "retains_configured_thresholds": bool(class_b_restore),
+            "persistent_configuration_accepted": bool(
+                persistent_configuration_accepted),
+            "decision_reference": decision_reference,
             "mode_restore_does_not_clear_thresholds": True,
-            "ordered_after_mode_restore": True,
+            "ordered_after_mode_restore": not bool(class_b_restore),
         },
         "physical_executable": False,
         "status": (
@@ -3769,6 +3844,25 @@ class InteractiveControlManager:
         self.physical_recovery_poll_s = 0.5
         self._load_unresolved_recovery_sessions()
 
+    @staticmethod
+    def _peak_shaving_decision(device) -> dict[str, Any]:
+        accepted = bool(getattr(
+            device, "control_peak_shaving_persistent_configuration_accepted",
+            False))
+        reference = str(getattr(
+            device, "control_peak_shaving_decision_reference", "") or "").strip()
+        return {
+            "persistent_configuration_accepted": bool(accepted and reference),
+            "accepted_flag": accepted,
+            "decision_reference": reference or None,
+        }
+
+    def _peak_shaving_writes_enabled(self, device) -> bool:
+        if bool(getattr(self, "allow_peak_shaving_threshold_writes", False)):
+            return True
+        return bool(self._peak_shaving_decision(device)[
+            "persistent_configuration_accepted"])
+
     def _recovery_capture_paths(self):
         private_dir = Path(self.runtime.queries.path).parent / "control-recovery-snapshots"
         paths = list(private_dir.glob("*.json")) if private_dir.is_dir() else []
@@ -3833,7 +3927,15 @@ class InteractiveControlManager:
                         key: original.get(key) for key in AC_PROPOSAL_KEYS},
                     "feed_in_limit_used": bool(capture.get("feed_in_limit_used")),
                     "remote_on_off_used": bool(capture.get("remote_on_off_used")),
+                    "peak_shaving_thresholds_used": bool(
+                        capture.get("peak_shaving_thresholds_used")),
                     "extended_schedule_used": bool(capture.get("extended_schedule_used")),
+                    "peak_shaving_persistent_configuration_accepted": bool(
+                        capture.get("peak_shaving_persistent_configuration_accepted")),
+                    "peak_shaving_decision_reference": capture.get(
+                        "peak_shaving_decision_reference"),
+                    "peak_restoration_classification": capture.get(
+                        "peak_restoration_classification"),
                     "snapshot_complete": True,
                     "snapshot_integrity_sha256": capture["snapshot_integrity_sha256"],
                     "physical_snapshot": capture["physical_snapshot"],
@@ -4340,8 +4442,12 @@ class InteractiveControlManager:
             "peak_shaving_control": _public_peak_shaving_control(
                 evidence, session, physical_authorization, proposed_values,
                 capabilities,
-                physical_writes_enabled=self.allow_peak_shaving_threshold_writes,
-                current_mode=verified_mode_for_capabilities),
+                physical_writes_enabled=self._peak_shaving_writes_enabled(device),
+                current_mode=verified_mode_for_capabilities,
+                persistent_configuration_accepted=self._peak_shaving_decision(
+                    device)["persistent_configuration_accepted"],
+                decision_reference=self._peak_shaving_decision(
+                    device)["decision_reference"]),
             "ac_power_regulation_note": (
                 "AC Power Regulation settings from manual V13.2 and protocol "
                 "revisions. ARI and Labor actual readbacks are shown separately. "
@@ -4424,10 +4530,13 @@ class InteractiveControlManager:
     def _restoration_differences(self, session: Mapping[str, Any]) -> dict[str, Any]:
         original = session.get("original") or {}
         current = session.get("current_verified") or original
+        retained = set(PEAK_SHAVING_KEYS) if _session_peak_shaving_class_b(
+            session) else set()
         return {key: {"original": original.get(key),
                       "current_verified": current.get(key)}
                 for key in RESEARCH_RESTORATION_TRACKED_KEYS
-                if original.get(key) != current.get(key)}
+                if key not in retained and
+                original.get(key) != current.get(key)}
 
     @staticmethod
     def _uncertain_writes(session: Mapping[str, Any] | None) -> list[dict[str, Any]]:
@@ -4539,7 +4648,9 @@ class InteractiveControlManager:
     def _restoration_steps_needed(self, session: Mapping[str, Any]) -> int:
         original = session.get("original") or {}
         current = session.get("current_verified") or original
-        return len(_restoration_step_kinds(original, current))
+        return len(_restoration_step_kinds(
+            original, current,
+            peak_class_b_restore=_session_peak_shaving_class_b(session)))
 
     def _command_budget_breakdown(self, session: Mapping[str, Any] | None,
                                   authorization) -> dict[str, Any]:
@@ -5486,7 +5597,10 @@ class InteractiveControlManager:
         gateway_status = command.get("gateway_capability_status")
         gateway_reason = command.get("gateway_capability_reason")
         gateway_observed_at = command.get("gateway_capability_observed_at")
-        if not self.allow_peak_shaving_threshold_writes:
+        decision = self._peak_shaving_decision(device) if device is not None else {
+            "persistent_configuration_accepted": False,
+            "decision_reference": None}
+        if not self._peak_shaving_writes_enabled(device):
             reasons.append(
                 "physical_peak_shaving_threshold_writes_unavailable_pending_operator_decision")
         elif device is None:
@@ -5527,6 +5641,14 @@ class InteractiveControlManager:
             "physical_commissioning_completed": commissioned,
             "active_authorization_available": bool(
                 command.get("active_authorization_available")),
+            "persistent_configuration_accepted": bool(
+                decision["persistent_configuration_accepted"]),
+            "persistent_configuration_decision_reference": (
+                decision["decision_reference"]),
+            "restoration_classification": (
+                "B_persistent_threshold_change_accepted_mode_only_restore"
+                if decision["persistent_configuration_accepted"] else
+                "A_or_C_per_captured_original"),
             "available": available,
             "offered": available,
             "status": "available" if available else "unavailable",
@@ -5537,9 +5659,10 @@ class InteractiveControlManager:
                 "physical_commissioning_status"),
             "semantics_note": (
                 "One atomic four-word 0x1130/4 block; manufacturer-safe range "
-                "100..65535 W per threshold. Physical threshold writes remain "
-                "unavailable pending a separate documented operator decision; "
-                "observed original [0,0,0,0] is not restorable via V120005."),
+                "100..65535 W per threshold. Persistent configuration under "
+                "accepted classification B restores the original operating "
+                "mode and retains configured thresholds; original observed "
+                "[0,0,0,0] is preserved in audit history and is not written back."),
         }
 
     def _authorization_setup_status(self, device=None, *,
@@ -6457,6 +6580,16 @@ class InteractiveControlManager:
                 "original_values": dict(original),
                 "renewal_available": renewal_available,
                 "renewal_reason": renewal_reason,
+                "persistent_configuration_accepted": bool(
+                    session.get("peak_shaving_persistent_configuration_accepted")),
+                "persistent_configuration_decision_reference": session.get(
+                    "peak_shaving_decision_reference"),
+                "peak_restoration_classification": session.get(
+                    "peak_restoration_classification"),
+                "persistent_thresholds_retained": bool(
+                    _session_peak_shaving_class_b(session) and
+                    any(current.get(field) != original.get(field)
+                        for field in PEAK_SHAVING_KEYS)),
             }
         command_budget = self._command_budget_breakdown(session, authorization)
         if authorization is not None:
@@ -6645,6 +6778,12 @@ class InteractiveControlManager:
             "remote_on_off_used": bool(session.get("remote_on_off_used")),
             "peak_shaving_thresholds_used": bool(
                 session.get("peak_shaving_thresholds_used")),
+            "peak_shaving_persistent_configuration_accepted": bool(
+                session.get("peak_shaving_persistent_configuration_accepted")),
+            "peak_shaving_decision_reference": session.get(
+                "peak_shaving_decision_reference"),
+            "peak_restoration_classification": session.get(
+                "peak_restoration_classification"),
             "extended_schedule_used": bool(session.get("extended_schedule_used")),
             "snapshot_complete": bool(session.get("snapshot_complete")),
             "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
@@ -6792,6 +6931,23 @@ class InteractiveControlManager:
                 remote_on_off_record.get("observed_at")
                 if isinstance(remote_on_off_record, Mapping) else None)
             peak_original = peak_shaving_values_from_config(config_readback)
+            peak_persistent_decision = self._peak_shaving_decision(device)
+            peak_original_complete = _peak_shaving_complete_integer_values(
+                peak_original)
+            peak_original_valid = bool(
+                peak_original_complete and
+                peak_shaving_values_in_manufacturer_range(peak_original))
+            peak_class_b_restore = bool(
+                peak_persistent_decision["persistent_configuration_accepted"] and
+                peak_original_complete and not peak_original_valid)
+            peak_restoration_classification = (
+                "A_exact_mode_and_thresholds_restorable_if_mode_also_restored"
+                if peak_original_valid else
+                ("B_persistent_threshold_change_accepted_mode_only_restore"
+                 if peak_class_b_restore else
+                 ("C_original_threshold_readback_missing"
+                  if not peak_original_complete else
+                  "C_not_established_observed_original_outside_writable_range")))
             for field in PEAK_SHAVING_KEYS:
                 original[field] = peak_original.get(field)
                 record = config_readback.get(field)
@@ -6947,11 +7103,37 @@ class InteractiveControlManager:
                             "expected_readback": dict(peak_original_values),
                             "ordered_after_mode_restore": True,
                             "physical_threshold_writes_enabled_by_operator_decision": bool(
-                                self.allow_peak_shaving_threshold_writes),
+                                self._peak_shaving_writes_enabled(device)),
                             "firmware_write_applicability": f"unverified for {_device_firmware(device)}/{_device_protocol_version(device)}",
                             "executable": False, "physical_transmission": False,
                             "order_physically_unverified": True,
                         })
+                    elif peak_class_b_restore:
+                        restoration_plan["peak_shaving_thresholds_restoration"] = {
+                            "register_address": PEAK_SHAVING_ADDRESS,
+                            "register_width": PEAK_SHAVING_WIDTH,
+                            "register_hex": "0x1130",
+                            "original": dict(peak_original_values),
+                            "configured": dict(peak_original_values),
+                            "classification": peak_restoration_classification,
+                            "exact_restoration_possible": False,
+                            "mode_only_restore": True,
+                            "retain_configured_thresholds": True,
+                            "persistent_configuration_accepted": True,
+                            "decision_reference": peak_persistent_decision[
+                                "decision_reference"],
+                            "threshold_restoration_performed": False,
+                            "note": ("Accepted operator decision classifies this "
+                                     "configuration as B: restore the original "
+                                     "operating mode only and retain configured "
+                                     "persistent Peak Shaving thresholds. "
+                                     "Original captured values remain preserved "
+                                     "in the session and audit history; no "
+                                     "threshold write is planned."),
+                            "executable": False,
+                            "physical_transmission": False,
+                            "supervised_recovery_required": True,
+                        }
                     else:
                         restoration_plan["peak_shaving_thresholds_restoration"] = {
                             "register_address": PEAK_SHAVING_ADDRESS,
@@ -7081,6 +7263,13 @@ class InteractiveControlManager:
                 "experimental_policy": experimental_policy,
                 "status": "active_preparation_only",
                 "started_at": started_at,
+                "peak_shaving_persistent_configuration_accepted": bool(
+                    peak_persistent_decision[
+                        "persistent_configuration_accepted"]),
+                "peak_shaving_decision_reference": (
+                    peak_persistent_decision["decision_reference"]),
+                "peak_restoration_classification": (
+                    peak_restoration_classification),
                 "original": original,
                 "original_raw_words": original_raw,
                 "original_observed_at": original_observed,
@@ -7148,6 +7337,13 @@ class InteractiveControlManager:
                     "feed_in_limit_used": False,
                     "remote_on_off_used": False,
                     "peak_shaving_thresholds_used": False,
+                    "peak_shaving_persistent_configuration_accepted": bool(
+                        peak_persistent_decision[
+                            "persistent_configuration_accepted"]),
+                    "peak_shaving_decision_reference": (
+                        peak_persistent_decision["decision_reference"]),
+                    "peak_restoration_classification": (
+                        peak_restoration_classification),
                     "original_values": dict(original),
                     "original_raw_words": dict(original_raw),
                     "original_observed_at": dict(original_observed),
@@ -7375,6 +7571,17 @@ class InteractiveControlManager:
         original = session["original"]
         current_verified = session.get("current_verified") or dict(original)
         proposed = session["proposed"]
+        peak_decision = self._peak_shaving_decision(device)
+        peak_writes_enabled = self._peak_shaving_writes_enabled(device)
+        peak_original_snapshot = {
+            field: original.get(field) for field in PEAK_SHAVING_KEYS}
+        peak_original_in_range = bool(
+            _peak_shaving_complete_integer_values(peak_original_snapshot) and
+            peak_shaving_values_in_manufacturer_range(peak_original_snapshot))
+        peak_class_b_restore = bool(
+            peak_decision["persistent_configuration_accepted"] and
+            _peak_shaving_complete_integer_values(peak_original_snapshot) and
+            not peak_original_in_range)
         commands = []
         firmware = _device_firmware(device)
         protocol = _device_protocol_version(device)
@@ -7681,7 +7888,9 @@ class InteractiveControlManager:
             try:
                 plan = build_peak_shaving_thresholds_plan(
                     device.id, firmware, proposed=peak_proposed,
-                    current=peak_current, **identity_kwargs)
+                    current=peak_current, **identity_kwargs,
+                    persistent_configuration_accepted=bool(
+                        peak_decision["persistent_configuration_accepted"]))
             except PhysicalCommandError as exc:
                 commands.append({
                     "command_id": str(uuid.uuid4()),
@@ -7699,15 +7908,23 @@ class InteractiveControlManager:
                     "restrictions": [str(exc)],
                 })
             else:
+                peak_extra_restrictions = [
+                    "exact_four_word_peak_shaving_thresholds_scope",
+                    "peak_shaving_mode_threshold_ordering_self_use_before_mode4"]
+                if not peak_writes_enabled:
+                    peak_extra_restrictions.append(
+                        "peak_shaving_threshold_writes_unavailable_pending_operator_decision")
+                if peak_class_b_restore:
+                    peak_extra_restrictions.append(
+                        "peak_shaving_class_b_restore_original_mode_retain_persistent_thresholds")
+                elif not peak_original_in_range:
+                    peak_extra_restrictions.append(
+                        "peak_shaving_threshold_restoration_not_established_for_observed_zero")
                 add_plan(
                     plan,
                     width_candidate="four_word_peak_shaving_thresholds_block_fc16",
                     command_category="ac_power_regulation",
-                    extra_restrictions=[
-                        "exact_four_word_peak_shaving_thresholds_scope",
-                        "peak_shaving_threshold_writes_unavailable_pending_operator_decision",
-                        "peak_shaving_threshold_restoration_not_established_for_observed_zero",
-                        "peak_shaving_mode_threshold_ordering_self_use_before_mode4"])
+                    extra_restrictions=peak_extra_restrictions)
         if proposed.get("unbalanced_support") != current_verified.get("unbalanced_support"):
             value = proposed.get("unbalanced_support")
             command = {
@@ -7940,8 +8157,14 @@ class InteractiveControlManager:
             peak_bounds_ok, peak_bounds_reason = \
                 peak_scope.validate_peak_shaving_scope_values(proposed_peak)
         peak_values_ok = validate_peak_shaving_values(proposed_peak)[0]
-        peak_original_valid = peak_shaving_values_in_manufacturer_range({
-            field: current_verified.get(field) for field in PEAK_SHAVING_KEYS})
+        peak_current_snapshot = {
+            field: current_verified.get(field) for field in PEAK_SHAVING_KEYS}
+        peak_current_in_range = peak_shaving_values_in_manufacturer_range(
+            peak_current_snapshot)
+        peak_state_allowed = bool(
+            peak_current_in_range or
+            (peak_class_b_restore and
+             peak_current_snapshot == peak_original_snapshot))
         peak_profile = resolve_firmware_profile(device)
         peak_firmware_supported = bool(
             peak_profile.command_profile_supported and
@@ -7955,11 +8178,11 @@ class InteractiveControlManager:
             peak_gateway_capability.get("available") is True)
         exact_peak_shaving = bool(
             physical_authorization is not None and only_peak_shaving and
-            self.allow_peak_shaving_threshold_writes and
+            peak_writes_enabled and
             peak_firmware_supported and peak_gateway_available and
             peak_scope is not None and
             peak_scope.kind == "peak_shaving_thresholds" and
-            peak_bounds_ok and peak_values_ok and peak_original_valid and
+            peak_bounds_ok and peak_values_ok and peak_state_allowed and
             len(peak_commands) == 1 and
             peak_commands[0].get("function_code") == COMMAND_FUNCTION_CODE)
         physical_executable = bool(
@@ -8029,7 +8252,7 @@ class InteractiveControlManager:
                     non_executable_reasons.append(
                         "Remote on/off command is not in the exact reviewed scope.")
             elif only_peak_shaving:
-                if not self.allow_peak_shaving_threshold_writes:
+                if not peak_writes_enabled:
                     non_executable_reasons.append(
                         "Peak Shaving physical threshold writes are unavailable "
                         "pending a separate documented operator decision; "
@@ -8054,12 +8277,12 @@ class InteractiveControlManager:
                     non_executable_reasons.append(
                         "Proposed 0x1130/4 values are outside the active "
                         f"authorization bounds ({peak_bounds_reason}).")
-                elif not peak_original_valid:
+                elif not peak_state_allowed:
                     non_executable_reasons.append(
                         "Observed/captured original 0x1130/4 thresholds are "
                         "outside manufacturer-safe 100..65535 W; exact "
-                        "restoration is not established, so threshold writes "
-                        "are refused.")
+                        "restoration is not established and no accepted "
+                        "classification B decision covers this device.")
                 elif len(peak_commands) != 1:
                     non_executable_reasons.append(
                         "Proposal did not resolve to one exact four-word "
@@ -8196,15 +8419,28 @@ class InteractiveControlManager:
                         "mode_peak_shaving_behavior_unverified",
                     )
                 ]
-                target_command["command_specific_note"] = (
-                    "Exact authorized physical command candidate: FC16 0x1130/4 "
-                    "atomic two-high-word-first-U32 threshold block within "
-                    "manufacturer-safe 100..65535 W; must be written in verified "
-                    "Self-use mode 0 before entering Peak Shaving mode 4; fresh "
-                    "0x1130/4 readback and immediate readback verification "
-                    "required; restore original mode before thresholds. Separate "
-                    "documented operator decision remains required before real "
-                    "physical enablement.")
+                if peak_class_b_restore:
+                    target_command["command_specific_note"] = (
+                        "Exact authorized persistent configuration candidate: "
+                        "FC16 0x1130/4 atomic import/export threshold block "
+                        "within manufacturer-safe 100..65535 W; 0x1130 is grid "
+                        "import (buy) limit and 0x1132 is grid export (sell) "
+                        "limit. Must be written in verified Self-use mode 0 "
+                        "before entering Peak Shaving mode 4; restore the "
+                        "original operating mode only and intentionally retain "
+                        "configured thresholds under accepted classification B. "
+                        "Original observed values remain in audit history.")
+                else:
+                    target_command["command_specific_note"] = (
+                        "Exact authorized physical command candidate: FC16 0x1130/4 "
+                        "atomic import/export threshold block within "
+                        "manufacturer-safe 100..65535 W; 0x1130 is grid import "
+                        "(buy) limit and 0x1132 is grid export (sell) limit. "
+                        "Must be written in verified Self-use mode 0 before "
+                        "entering Peak Shaving mode 4; fresh 0x1130/4 readback "
+                        "and immediate readback verification required; restore "
+                        "exact original configuration when original thresholds "
+                        "are within the writable range.")
             elif exact_remote_on_off:
                 ari_remote_verified = bool(
                     str(getattr(device, "id", "") or "") == ARI_DEVICE_ID and
@@ -8942,8 +9178,11 @@ class InteractiveControlManager:
                 current_value=current_value,
                 current_verified_at=session.get("current_verified_at"),
                 action=action,
-                physical_threshold_writes_enabled=bool(
-                    self.allow_peak_shaving_threshold_writes))
+                physical_threshold_writes_enabled=self._peak_shaving_writes_enabled(
+                    device),
+                persistent_configuration_accepted=bool(
+                    self._peak_shaving_decision(device)[
+                        "persistent_configuration_accepted"]))
         else:
             preflight = evaluate_unbalanced_support_preflight(
                 frame=frame, evidence=evidence, device_id=device.id,
@@ -9769,7 +10008,8 @@ class InteractiveControlManager:
                 projected["energy_storage_mode"] = proposed_value
             original_snapshot = session["original"]
             reserve = len(_restoration_step_kinds(
-                original_snapshot, projected))
+                original_snapshot, projected,
+                peak_class_b_restore=_session_peak_shaving_class_b(session)))
             if count + 1 + reserve > limit_commands:
                 return refused(
                     "REFUSED_RESTORATION_BUDGET_RESERVED",
@@ -10158,7 +10398,20 @@ class InteractiveControlManager:
                 current_block_ok, _reason = validate_peak_shaving_values(
                     current_block)
                 if not current_block_ok:
-                    valid_words = False
+                    original_peak = {
+                        field: (session.get("original") or {}).get(field)
+                        for field in PEAK_SHAVING_KEYS}
+                    current_verified_peak = (
+                        {field: current_value.get(field)
+                         for field in PEAK_SHAVING_KEYS}
+                        if isinstance(current_value, Mapping) else None)
+                    accepted_original_seed = bool(
+                        action == "apply" and
+                        _session_peak_shaving_class_b(session) and
+                        current_block == original_peak and
+                        current_block == current_verified_peak)
+                    if not accepted_original_seed:
+                        valid_words = False
             except (PhysicalCommandError, ValueError):
                 valid_words = False
         elif valid_words:
@@ -11306,6 +11559,99 @@ class InteractiveControlManager:
                     "executable": False,
                     "order_physically_unverified": True,
                 }
+            peak_class_b_retention_only = bool(
+                _session_peak_shaving_class_b(session) and
+                not self._restoration_differences(session) and
+                not self._has_uncertain_writes(session) and
+                any((current_verified_snapshot.get(field) !=
+                     original_snapshot.get(field))
+                    for field in PEAK_SHAVING_KEYS))
+            if peak_class_b_retention_only:
+                peak_original_snapshot = {
+                    field: original_snapshot.get(field)
+                    for field in PEAK_SHAVING_KEYS}
+                peak_current_snapshot = {
+                    field: current_verified_snapshot.get(field)
+                    for field in PEAK_SHAVING_KEYS}
+                persistent_payload = {
+                    "classification": (
+                        session.get("peak_restoration_classification") or
+                        "B_persistent_threshold_change_accepted_mode_only_restore"),
+                    "persistent_configuration_accepted": True,
+                    "decision_reference": session.get(
+                        "peak_shaving_decision_reference"),
+                    "mode_restoration_performed": False,
+                    "original_mode_verified": True,
+                    "original_thresholds": dict(peak_original_snapshot),
+                    "retained_thresholds": dict(peak_current_snapshot),
+                    "threshold_restoration_performed": False,
+                    "threshold_write_issued": False,
+                    "persistent_configuration_distinct_from_experimental_commands": True,
+                }
+                outcome = {
+                    "request_status": "success",
+                    "error_category": None,
+                    "status": "ORIGINAL_MODE_VERIFIED_PERSISTENT_THRESHOLDS_RETAINED",
+                    "requested_at": iso_now(),
+                    "executed": False,
+                    "applied": False,
+                    "physical_transmission": False,
+                    "physical_write_authorized": False,
+                    "command_category": "configuration_restoration",
+                    "restoration_plan": plan,
+                    "restoration_verified": True,
+                    "result_classification": (
+                        "persistent_configuration_retained_mode_already_original"),
+                    "restoration_scope": (
+                        "original_operating_mode_only_persistent_thresholds_retained"),
+                    "persistent_thresholds_retained": True,
+                    "retained_threshold_values": dict(peak_current_snapshot),
+                    "original_threshold_values": dict(peak_original_snapshot),
+                    "persistent_threshold_configuration": persistent_payload,
+                    "steps": [],
+                    "current_verified_values": dict(current_verified_snapshot),
+                    "original_values": dict(original_snapshot),
+                    "recovery_wait_s": recovery_wait_s,
+                    "uncertain_write_reconciliation": {
+                        "attempted": False, "reconciled": True, "entries": []},
+                    "blockers": [],
+                    "message": (
+                        "Original operating mode is verified; configured "
+                        "persistent Peak Shaving thresholds are intentionally "
+                        "retained under accepted classification B and no "
+                        "physical write or authorization renewal was required."),
+                    "no_automatic_retry": True,
+                }
+                with self._lock:
+                    session["last_restore"] = outcome
+                self._record_event(session, "interactive_control_restore_requested", {
+                    "status": outcome["status"],
+                    "executed": False,
+                    "result_classification": outcome["result_classification"],
+                    "physical_transmission": False,
+                    "restoration_scope": outcome["restoration_scope"],
+                    "persistent_thresholds_retained": True,
+                    "retained_threshold_values": dict(peak_current_snapshot),
+                    "original_threshold_values": dict(peak_original_snapshot),
+                    "persistent_threshold_configuration": persistent_payload,
+                    "blocker_codes": [],
+                    "summary": ("Classification B restore: original mode "
+                                "verified; persistent thresholds retained"),
+                    "display_label": "Persistent thresholds retained",
+                })
+                self._physical_audit_event(
+                    session, "persistent_peak_shaving_thresholds_retained", {
+                        **persistent_payload,
+                        "restoration_verified": True,
+                        "physical_transmission": False,
+                        "summary": ("Classification B restoration: original "
+                                    "mode verified and persistent thresholds "
+                                    "retained without physical write"),
+                        "display_label": "Persistent thresholds retained",
+                        "execution_classification":
+                            COMMAND_EXECUTION_CLASSIFICATION,
+                    })
+                return {**outcome, "state": self.state(device_id)}
             if zero_transmission_closure:
                 # A session with demonstrably zero physical transmissions and
                 # no uncertain/changed state needs no authorization validation,
@@ -11682,10 +12028,17 @@ class InteractiveControlManager:
                         "proposed_value": original_unbalanced,
                         "current_value": current_verified.get("unbalanced_support"),
                     })
-                peak_changed = any(
-                    current_verified.get(field) != original.get(field)
-                    for field in PEAK_SHAVING_KEYS)
-                if peak_changed:
+                peak_original_snapshot = {
+                    field: original.get(field) for field in PEAK_SHAVING_KEYS}
+                peak_current_snapshot = {
+                    field: current_verified.get(field)
+                    for field in PEAK_SHAVING_KEYS}
+                peak_class_b_restore = _session_peak_shaving_class_b(session)
+                peak_changed = (
+                    peak_current_snapshot != peak_original_snapshot)
+                peak_retained_class_b = bool(
+                    peak_class_b_restore and peak_changed)
+                if peak_changed and not peak_class_b_restore:
                     peak_scope_for_restore = authorization.scope_for(
                         PEAK_SHAVING_ADDRESS, PEAK_SHAVING_WIDTH)
                     original_peak = {
@@ -11810,6 +12163,88 @@ class InteractiveControlManager:
                     steps_plan.insert(insert_at, remote_on_off_step)
 
                 if not steps_plan:
+                    if peak_retained_class_b:
+                        persistent_payload = {
+                            "classification": (
+                                session.get("peak_restoration_classification") or
+                                "B_persistent_threshold_change_accepted_mode_only_restore"),
+                            "persistent_configuration_accepted": True,
+                            "decision_reference": session.get(
+                                "peak_shaving_decision_reference"),
+                            "mode_restoration_performed": False,
+                            "original_mode_verified": True,
+                            "original_thresholds": dict(peak_original_snapshot),
+                            "retained_thresholds": dict(peak_current_snapshot),
+                            "threshold_restoration_performed": False,
+                            "threshold_write_issued": False,
+                            "persistent_configuration_distinct_from_experimental_commands": True,
+                        }
+                        outcome = {
+                            "request_status": "success",
+                            "error_category": None,
+                            "status": ("ORIGINAL_MODE_VERIFIED_PERSISTENT_THRESHOLDS_RETAINED"
+                                       if not reconciliation.get("attempted") else
+                                       "ORIGINAL_MODE_VERIFIED_PERSISTENT_THRESHOLDS_RETAINED_RECONCILED"),
+                            "requested_at": iso_now(),
+                            "executed": False,
+                            "applied": False,
+                            "physical_transmission": False,
+                            "physical_write_authorized": True,
+                            "command_category": "configuration_restoration",
+                            "restoration_plan": plan,
+                            "restoration_verified": True,
+                            "result_classification": (
+                                "persistent_configuration_retained_mode_already_original"),
+                            "restoration_scope": (
+                                "original_operating_mode_only_persistent_thresholds_retained"),
+                            "persistent_thresholds_retained": True,
+                            "retained_threshold_values": dict(peak_current_snapshot),
+                            "original_threshold_values": dict(peak_original_snapshot),
+                            "persistent_threshold_configuration": persistent_payload,
+                            "steps": [],
+                            "current_verified_values": dict(current_verified),
+                            "original_values": dict(original),
+                            "recovery_wait_s": recovery_wait_s,
+                            "uncertain_write_reconciliation": reconciliation,
+                            "message": (
+                                "Original operating mode already matches captured "
+                                "original; configured persistent Peak Shaving "
+                                "thresholds are intentionally retained under "
+                                "accepted classification B and no physical write "
+                                "was required."),
+                            "no_automatic_retry": True,
+                        }
+                        with self._lock:
+                            session["last_restore"] = outcome
+                        self._record_event(session, "interactive_control_restore_requested", {
+                            "status": outcome["status"],
+                            "executed": False,
+                            "result_classification": outcome.get(
+                                "result_classification"),
+                            "physical_transmission": False,
+                            "restoration_scope": outcome["restoration_scope"],
+                            "persistent_thresholds_retained": True,
+                            "retained_threshold_values": dict(peak_current_snapshot),
+                            "original_threshold_values": dict(peak_original_snapshot),
+                            "persistent_threshold_configuration": persistent_payload,
+                            "summary": ("Persistent Peak Shaving thresholds "
+                                        "retained; original operating mode "
+                                        "already verified; no write transmitted"),
+                            "display_label": "Persistent thresholds retained",
+                        })
+                        self._physical_audit_event(
+                            session, "persistent_peak_shaving_thresholds_retained", {
+                                **persistent_payload,
+                                "restoration_verified": True,
+                                "physical_transmission": False,
+                                "summary": ("Classification B restoration: "
+                                            "original mode verified and "
+                                            "persistent thresholds retained"),
+                                "display_label": "Persistent thresholds retained",
+                                "execution_classification":
+                                    COMMAND_EXECUTION_CLASSIFICATION,
+                            })
+                        return {**outcome, "state": self.state(device_id)}
                     outcome = {
                         "request_status": "success",
                         "error_category": None,
@@ -12094,6 +12529,35 @@ class InteractiveControlManager:
                 outcome["partial_restore"] = False
                 outcome["restoration_verified"] = True
                 outcome["restored_original_values"] = dict(original)
+                outcome["original_values"] = dict(original)
+                persistent_payload = None
+                if peak_retained_class_b:
+                    persistent_payload = {
+                        "classification": (
+                            session.get("peak_restoration_classification") or
+                            "B_persistent_threshold_change_accepted_mode_only_restore"),
+                        "persistent_configuration_accepted": True,
+                        "decision_reference": session.get(
+                            "peak_shaving_decision_reference"),
+                        "mode_restoration_performed": any(
+                            item.get("kind") == "operating_mode" and
+                            item.get("executed") is True
+                            for item in step_outcomes),
+                        "original_mode_verified": True,
+                        "original_thresholds": dict(peak_original_snapshot),
+                        "retained_thresholds": dict(peak_current_snapshot),
+                        "threshold_restoration_performed": False,
+                        "threshold_write_issued": False,
+                        "persistent_configuration_distinct_from_experimental_commands": True,
+                    }
+                    outcome.update({
+                        "restoration_scope": (
+                            "original_operating_mode_only_persistent_thresholds_retained"),
+                        "persistent_thresholds_retained": True,
+                        "retained_threshold_values": dict(peak_current_snapshot),
+                        "original_threshold_values": dict(peak_original_snapshot),
+                        "persistent_threshold_configuration": persistent_payload,
+                    })
                 if reconciliation.get("attempted"):
                     outcome["uncertain_write_reconciliation"] = reconciliation
                 with self._lock:
@@ -12114,9 +12578,13 @@ class InteractiveControlManager:
                 if not any(item.get("executed") for item in step_outcomes):
                     outcome["result_classification"] = "already_original_no_write"
                 outcome["message"] = (
-                    f"Ordered restoration sequence verified ({len(step_outcomes)} step(s)): "
-                    "exact original remote-power/scheduling/mode words restored with "
-                    "readback verification.")
+                    f"Ordered restoration sequence verified ({len(step_outcomes)} step(s)): " +
+                    ("original operating mode restored with readback verification; "
+                     "configured persistent Peak Shaving thresholds retained under "
+                     "accepted classification B with original values preserved in audit history."
+                     if peak_retained_class_b else
+                     "exact original remote-power/scheduling/mode words restored with "
+                     "readback verification."))
                 with self._lock:
                     session["last_restore"] = outcome
                 self._record_event(session, "interactive_control_restore_requested", {
@@ -12135,13 +12603,37 @@ class InteractiveControlManager:
                         "result_classification"),
                     "timing": outcome.get("timing"),
                     "recovery_wait_s": recovery_wait_s,
+                    "restoration_scope": outcome.get("restoration_scope"),
+                    "persistent_thresholds_retained": bool(
+                        outcome.get("persistent_thresholds_retained")),
+                    "retained_threshold_values": outcome.get(
+                        "retained_threshold_values"),
+                    "persistent_threshold_configuration": outcome.get(
+                        "persistent_threshold_configuration"),
                     "summary": (f"Physical restore {outcome.get('status')}; "
                                 f"physical_transmission={bool(outcome.get('physical_transmission'))}"),
-                    "display_label": ("Physical restore verified"
-                                      if outcome.get("executed") else
-                                      "Already original"),
+                    "display_label": (
+                        "Original mode restored · thresholds retained"
+                        if outcome.get("persistent_thresholds_retained") else
+                        "Physical restore verified"
+                        if outcome.get("executed") else
+                        "Already original"),
                     "physical_transmission": False,
                 })
+                if persistent_payload is not None:
+                    self._physical_audit_event(
+                        session, "persistent_peak_shaving_thresholds_retained", {
+                            **persistent_payload,
+                            "restoration_verified": True,
+                            "physical_transmission": bool(
+                                outcome.get("physical_transmission")),
+                            "summary": ("Classification B restoration: original "
+                                        "operating mode restored and configured "
+                                        "persistent thresholds retained"),
+                            "display_label": "Persistent thresholds retained",
+                            "execution_classification":
+                                COMMAND_EXECUTION_CLASSIFICATION,
+                        })
                 self._physical_audit_event(
                     session, "physical_restoration_sequence_completed", {
                         "status": outcome.get("status"),
@@ -12682,13 +13174,26 @@ class InteractiveControlManager:
                 "physical_transmission": False,
                 "summary": "Worker FC03 readbacks equal immutable captured originals",
             })
+            retained_peak = {}
+            if _session_peak_shaving_class_b(session):
+                prior = session.get("current_verified") or {}
+                retained_peak = {
+                    field: prior.get(field) for field in PEAK_SHAVING_KEYS
+                    if isinstance(prior.get(field), int) and
+                    not isinstance(prior.get(field), bool)}
             with self._lock:
-                session["current_verified"] = dict(original)
+                updated = dict(original)
+                updated.update(retained_peak)
+                session["current_verified"] = updated
                 session["current_verified_at"] = iso_now()
                 session["recovery_requires_reconciliation"] = False
-                session["status"] = "recovered_original_verified"
+                session["status"] = (
+                    "recovered_original_mode_persistent_thresholds_retained"
+                    if retained_peak else "recovered_original_verified")
             return {"request_status": "success",
                     "restoration_verified": True,
+                    "persistent_thresholds_retained": bool(retained_peak),
+                    "retained_threshold_values": retained_peak or None,
                     "physical_transmission": False,
                     "state": self.state(device_id)}
 

@@ -76,3 +76,26 @@ quantity = 4
 slave_id = 1
 address = 0x06CC
 quantity = 1
+
+# Optional [command] section (exact reviewed FC16 rules, separate owner-only
+# command token). Peak Shaving 0x1130/4 is persistent NVM configuration and is
+# only enabled on a device after explicit operator acceptance of restoration
+# classification B (restore original operating mode only; retain configured
+# thresholds). Example rule (commented; deployment requires operator approval):
+#
+# [command]
+# token_file = "/etc/ari-sofar-gateway/command.token"
+# channel = "inverter_1"
+# slave_id = 1
+# device_id = "inverter_home"
+# firmware = "V120005"
+# protocol_version = "01.36"
+# expected_serial_path = "/dev/serial/by-id/usb-FTDI_PLACEHOLDER-if00-port0"
+#
+# [[command.rules]]
+# register_address = 0x1130
+# width = 4
+# function_code = 16
+# [command.rules.field_bounds]
+# peak_shaving_threshold_1_w = [100, 65535]
+# peak_shaving_threshold_2_w = [100, 65535]

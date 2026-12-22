@@ -342,6 +342,10 @@ class GatewayChannel:
                     return "value_not_allowed", (
                         "FC16 five-word remote power block is outside the exact "
                         f"authorized flags/field bounds for 0x{register_address:04X}")
+                if rule.kind == "peak_shaving_thresholds":
+                    return "value_not_allowed", (
+                        "FC16 four-word Peak Shaving thresholds block is outside "
+                        f"the exact authorized bounds for 0x{register_address:04X}")
                 return "value_not_allowed", (
                     f"FC16 value is outside the exact "
                     f"{set(rule.allowed_values)} allowlist for "

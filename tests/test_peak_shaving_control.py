@@ -24,14 +24,17 @@ from ari_sofar.command.unbalanced_support import (
 from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.control.evidence import read_persisted_control_evidence
 from ari_sofar.control.simulated_transport import SimulatedRegisterBank
+from ari_sofar.devices import load_settings
+from ari_sofar.gateway.config import GatewayConfigurationError, load_gateway_config
 from ari_sofar.storage import Store
 from ari_sofar.web.keys import RUNTIME
 
 from test_interactive_control import _add_aux
 from test_unbalanced_support_physical import (
-    DummyOwnership, RecordingAcquisitionControl, _gateway_status_rules,
-    _make_physical_service, _seed_energy_storage_mode, _seed_zero_schedule,
-    _write_authorization,
+    CommandSerial, CommandSerialFactory, DummyOwnership,
+    RecordingAcquisitionControl, _gateway_config_files,
+    _gateway_status_rules, _http, _make_physical_service,
+    _seed_energy_storage_mode, _seed_zero_schedule, _write_authorization,
 )
 
 
@@ -191,6 +194,225 @@ def _service(tmp_path, *, first=500, second=600, gate=True,
     return app, home, production, manager, fake_client, auth_path
 
 
+def _peak_b_authorization(tmp_path, *, auth_id="peak-b-auth"):
+    path = _write_authorization(
+        tmp_path, authorization_id=auth_id,
+        allowed_commands=[
+            {"kind": "peak_shaving_thresholds",
+             "register_address": 0x1130, "width": 4, "function_code": 16,
+             "field_bounds": {
+                 "peak_shaving_threshold_1_w": [100, 1000],
+                 "peak_shaving_threshold_2_w": [100, 1000]}},
+            {"kind": "operating_mode",
+             "register_address": 0x1110, "width": 1, "function_code": 16,
+             "allowed_values": [0, 3]},
+        ])
+    data = json.loads(path.read_text())
+    data["max_commands"] = 6
+    data["max_session_duration_s"] = 600
+    path.write_text(json.dumps(data))
+    path.chmod(0o600)
+    return path
+
+
+def _enable_peak_class_b(manager, reference="ARI-DEC-PEAK-20261222"):
+    from dataclasses import replace
+    settings = manager.runtime.settings
+    devices = []
+    for device in settings.devices:
+        if device.id == "inverter_home":
+            device = replace(
+                device,
+                control_peak_shaving_persistent_configuration_accepted=True,
+                control_peak_shaving_decision_reference=reference)
+        devices.append(device)
+    manager.runtime.settings = replace(settings, devices=tuple(devices))
+
+
+class FakePeakModeClient(FakePeakClient):
+    def __init__(self, first=0, second=0):
+        super().__init__(first=first, second=second)
+        self.registers[0x1110] = [0]
+
+    def readback(self, *, register_address=None, register_width=None,
+                 request_id=None, **kwargs):
+        if (register_address, register_width) == (0x1110, 1):
+            self.readbacks += 1
+            return {
+                "request_status": "success", "operation": "readback",
+                "register_address": 0x1110, "quantity": 1,
+                "raw_words": list(self.registers[0x1110]),
+                "physical_transmission": False,
+            }
+        return super().readback(
+            register_address=register_address, register_width=register_width,
+            request_id=request_id, **kwargs)
+
+    def write_words(self, words, *, register_address=None, register_width=None,
+                    nonce=None, request_id=None):
+        if (register_address, register_width) == (0x1110, 1):
+            words = list(words)
+            self.writes.append((0x1110, words))
+            self.registers[0x1110] = list(words)
+            return {
+                "request_status": "success", "operation": "write",
+                "request_id": request_id, "gateway_session_id": "fake",
+                "device_id": "inverter_home", "firmware": "V120005",
+                "protocol_version": "01.36", "channel": "inverter_1",
+                "slave_id": 1, "register_address": 0x1110, "quantity": 1,
+                "function_code": 16, "words": words,
+                "write_acknowledged": True, "applied": True,
+                "physical_transmission": True, "serial_transmission": True,
+                "readback_address": 0x1110, "readback_quantity": 1,
+                "readback_raw_words": list(words), "readback_match": True,
+                "outcome": "write_acknowledged_readback_verified",
+                "outcome_unknown": False,
+            }
+        return super().write_words(
+            words, register_address=register_address,
+            register_width=register_width, nonce=nonce, request_id=request_id)
+
+
+def test_peak_shaving_gateway_config_and_device_acceptance_validation(tmp_path):
+    rule = {
+        "register_address": 0x1130, "width": 4, "function_code": 16,
+        "field_bounds": {
+            "peak_shaving_threshold_1_w": [100, 1000],
+            "peak_shaving_threshold_2_w": [100, 1000]}}
+    config_path, _, _, _ = _gateway_config_files(tmp_path, rules=[rule])
+    config = load_gateway_config(config_path)
+    gateway_rule = config.command.rule_for(0x1130, 4)
+    assert gateway_rule is not None
+    assert gateway_rule.kind == "peak_shaving_thresholds"
+    assert gateway_rule.validate_words([0, 100, 0, 1000]) is True
+    assert gateway_rule.validate_words([0, 99, 0, 1000]) is False
+    assert gateway_rule.validate_words([0, 100, 0, 1001]) is False
+    assert gateway_rule.validate_words([0, 100, 0]) is False
+    public = gateway_rule.to_public_dict()
+    assert public["fields"] == [
+        "peak_shaving_threshold_1_w", "peak_shaving_threshold_2_w"]
+    assert public["field_bounds"] == rule["field_bounds"]
+    assert public["word_order"] == "high_word_first_u32_pair"
+    assert public["manufacturer_safe_range_w"] == [100, 65535]
+    import uuid
+    for bad_rule in (
+            {**rule, "width": 2},
+            {**rule, "register_address": 0x1132},
+            {**rule, "field_bounds": {
+                "peak_shaving_threshold_1_w": [0, 1000],
+                "peak_shaving_threshold_2_w": [100, 1000]}},
+            {**rule, "field_bounds": {
+                "peak_shaving_threshold_1_w": [100, 70000],
+                "peak_shaving_threshold_2_w": [100, 1000]}},
+            {**rule, "field_bounds": {
+                "peak_shaving_threshold_1_w": [100, 1000]}},
+            {**rule, "allowed_values": [100, 200]}):
+        bad_dir = tmp_path / uuid.uuid4().hex
+        bad_dir.mkdir()
+        bad, _, _, _ = _gateway_config_files(bad_dir, rules=[bad_rule])
+        with pytest.raises(GatewayConfigurationError):
+            load_gateway_config(bad)
+
+    # Gateway endpoint accepts the exact block and rejects out-of-bounds values.
+    from ari_sofar.gateway.server import create_gateway_app
+    from ari_sofar.gateway.protocol import PROTOCOL_VERSION, WRITE_ENDPOINT
+    import threading
+    import time
+    fake_serial = CommandSerial()
+    app = create_gateway_app(
+        config, token="read-token", command_token="write-token",
+        serial_factories={"inverter_1": CommandSerialFactory(fake_serial)})
+    loop = asyncio.new_event_loop()
+    ready = {}
+
+    def run_server():
+        asyncio.set_event_loop(loop)
+
+        async def start():
+            runner = TestServer(app)
+            await runner.start_server()
+            ready["port"] = runner.port
+            ready["runner"] = runner
+        loop.run_until_complete(start())
+        loop.run_forever()
+
+    thread = threading.Thread(target=run_server, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if "port" in ready:
+            break
+        time.sleep(0.02)
+    base = {
+        "protocol": PROTOCOL_VERSION, "device_id": "inverter_home",
+        "firmware": "V120005", "protocol_version": "01.36",
+        "channel": "inverter_1", "slave_id": 1,
+        "register_address": 0x1130, "quantity": 4, "function_code": 16,
+    }
+    try:
+        status, envelope = _http(
+            ready["port"], "POST", WRITE_ENDPOINT, token="write-token",
+            body={**base, "request_id": "peak-w-1", "nonce": "peak-n-1",
+                  "words": [0, 300, 0, 400]})
+        assert status == 200 and envelope["request_status"] == "success"
+        assert envelope["readback_match"] is True
+        status, envelope = _http(
+            ready["port"], "POST", WRITE_ENDPOINT, token="write-token",
+            body={**base, "request_id": "peak-w-2", "nonce": "peak-n-2",
+                  "words": [0, 99, 0, 400]})
+        assert envelope["request_status"] == "failure"
+        assert envelope["error_category"] == "value_not_allowed"
+        assert "Peak Shaving thresholds" in envelope["error_message"]
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.run_until_complete(ready["runner"].close())
+        loop.close()
+
+    # Per-device acceptance requires reference, control and commissioned command.
+    base_config = '''
+database = "db.sqlite"
+catalogue = "registers/sofar_hyd_g3.toml"
+
+[[devices]]
+id = "inverter_home"
+name = "ARI"
+transport = "solarman_v5"
+address = "SET_LOCALLY"
+enabled = false
+firmware = "V120005"
+protocol_version = "01.36"
+control_enabled = true
+control_commissioned_commands = ["operating_mode", "peak_shaving_thresholds"]
+
+[devices.control]
+peak_shaving_persistent_configuration_accepted = true
+peak_shaving_decision_reference = "ARI-DEC-PEAK-20261222"
+'''
+    config_file = tmp_path / "acceptance.toml"
+    config_file.write_text(base_config)
+    settings = load_settings(config_file)
+    device = next(item for item in settings.devices
+                  if item.id == "inverter_home")
+    assert device.control_peak_shaving_persistent_configuration_accepted is True
+    assert device.control_peak_shaving_decision_reference == (
+        "ARI-DEC-PEAK-20261222")
+    for bad_text in (
+            base_config.replace(
+                'control_commissioned_commands = ["operating_mode", "peak_shaving_thresholds"]',
+                'control_commissioned_commands = ["operating_mode"]'),
+            base_config.replace('control_enabled = true', 'control_enabled = false'),
+            base_config.replace(
+                'peak_shaving_decision_reference = "ARI-DEC-PEAK-20261222"',
+                'peak_shaving_decision_reference = "   "')):
+        bad_file = tmp_path / "bad-acceptance.toml"
+        bad_file.write_text(bad_text)
+        bad_settings = load_settings(bad_file)
+        assert not any(item.id == "inverter_home"
+                       for item in bad_settings.devices)
+        assert any(item[0] == "inverter_home"
+                   for item in bad_settings.invalid_devices)
+
+
 def test_peak_shaving_codec_scope_plan_and_virtual_bench():
     # Exact high-word-first four-word atomic block.
     values = {"peak_shaving_threshold_1_w": 100,
@@ -317,9 +539,13 @@ def test_peak_shaving_viewer_gate_and_restoration_class_for_observed_zero(tmp_pa
             }
             assert peak["visible_min_w"] == 100
             assert peak["visible_max_w"] == 65535
-            assert "neutral" in peak["direction_sign_note"].lower()
+            assert "direction reconciled" in peak["direction_sign_note"].lower()
+            assert "import" in peak["direction_sign_note"].lower()
+            assert "export" in peak["direction_sign_note"].lower()
             assert "2021" in peak["direction_sign_note"]
             assert "V1.41/V1.43" in peak["direction_sign_note"]
+            assert [field["short_label"] for field in peak["fields"]] == [
+                "Import limit (buy)", "Export limit (sell)"]
             assert "NVM" in peak["persistence_note"]
             assert peak["restoration"]["classification"].startswith("C")
             assert peak["restoration"]["exact_restoration_possible"] is False
@@ -462,6 +688,131 @@ def test_peak_shaving_enabled_synthetic_apply_readback_restore_audit(tmp_path):
                 json={"revoke_authorization": True})).json()
             assert ended["request_status"] == "success", ended
             assert not auth_path.exists()
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_peak_shaving_class_b_accepted_device_persistent_apply_mode_restore_audit(tmp_path):
+    auth_path = _peak_b_authorization(tmp_path)
+    fake = FakePeakModeClient(first=0, second=0)
+    app, home, production, manager, _, _ = _service(
+        tmp_path, first=0, second=0, gate=False, auth=auth_path, fake=fake)
+    _enable_peak_class_b(manager, "ARI-DEC-PEAK-20261222")
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            peak = state["peak_shaving_control"]
+            assert peak["physical_threshold_writes_available"] is True
+            assert peak["persistent_configuration_accepted"] is True
+            assert peak["persistent_configuration_decision_reference"] == (
+                "ARI-DEC-PEAK-20261222")
+            assert peak["restoration"]["classification"].startswith("B")
+            assert peak["restoration"]["mode_only_restore"] is True
+            assert peak["restoration"]["retains_configured_thresholds"] is True
+            assert peak["restoration"]["threshold_restore_exact"] is False
+            assert peak["persistent_thresholds_retained_on_restore"] is True
+            assert "accepts persistent Peak Shaving" in peak["restoration"][
+                "note"]
+
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op", "experiment_id": "peak-b"})).json()
+            assert session["request_status"] == "success", session
+            audit_id = session["session"]["audit_session_id"]
+            assert session["session"]["peak_restoration_classification"].startswith("B")
+            assert session["session"]["peak_shaving_persistent_configuration_accepted"] is True
+
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"peak_shaving_threshold_1_w": 300,
+                                 "peak_shaving_threshold_2_w": 400}})).json()
+            assert proposed["request_status"] == "success", proposed
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert reviewed["review"]["executable"] is True, reviewed
+            command = next(item for item in reviewed["review"]["commands"]
+                           if item["command_type"] == PEAK_SHAVING_COMMAND_TYPE)
+            assert command["raw_encoded_words"] == [0, 300, 0, 400]
+            assert command.get("restoration_action", {}).get(
+                "restoration_classification", "").startswith("B_")
+            assert "peak_shaving_class_b_restore_original_mode_retain_persistent_thresholds" in command.get(
+                "restrictions", [])
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert applied["request_status"] == "success", applied
+            assert applied["readback"]["raw_words"] == [0, 300, 0, 400]
+            assert fake.writes == [(0x1130, [0, 300, 0, 400])]
+
+            # Enter allowed Passive mode 3 after thresholds are configured.
+            mode = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})).json()
+            assert mode["request_status"] == "success", mode
+            mode_review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert mode_review["review"]["executable"] is True, mode_review
+            mode_applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply",
+                json={"recovery_wait_s": 0})).json()
+            assert mode_applied["request_status"] == "success", mode_applied
+            assert mode_applied["readback"]["raw_words"] == [3]
+            assert fake.writes[-1] == (0x1110, [3])
+
+            # Classification B restore: original mode 0 only, no threshold write.
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert [step["kind"] for step in restored["restoration_steps"]] == [
+                "operating_mode"]
+            assert restored["persistent_thresholds_retained"] is True
+            assert restored["retained_threshold_values"] == {
+                "peak_shaving_threshold_1_w": 300,
+                "peak_shaving_threshold_2_w": 400}
+            assert restored["original_threshold_values"] == {
+                "peak_shaving_threshold_1_w": 0,
+                "peak_shaving_threshold_2_w": 0}
+            assert fake.writes[-1] == (0x1110, [0])
+            assert not any(address == 0x1130 for address, _ in fake.writes[1:])
+            assert len([item for item in fake.writes if item[0] == 0x1130]) == 1
+            assert restored["current_verified_values"][
+                "peak_shaving_threshold_1_w"] == 300
+
+            audit = ControlAuditStore(
+                tmp_path / "ari-sofar-control-audit.sqlite")
+            try:
+                assert audit.verify_chain(audit_id) is True
+                events = audit.physical_events(audit_id)
+                retained_events = [
+                    event["payload"] for event in events
+                    if event["event_type"] ==
+                    "persistent_peak_shaving_thresholds_retained"]
+                assert retained_events
+                payload = retained_events[-1]
+                assert payload["persistent_configuration_accepted"] is True
+                assert payload["decision_reference"] == "ARI-DEC-PEAK-20261222"
+                assert payload["threshold_restoration_performed"] is False
+                assert payload["original_thresholds"] == {
+                    "peak_shaving_threshold_1_w": 0,
+                    "peak_shaving_threshold_2_w": 0}
+                assert payload["retained_thresholds"] == {
+                    "peak_shaving_threshold_1_w": 300,
+                    "peak_shaving_threshold_2_w": 400}
+            finally:
+                audit.close()
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
         finally:
             await client.close()
     asyncio.run(run())
