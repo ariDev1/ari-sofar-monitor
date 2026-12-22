@@ -1995,7 +1995,7 @@ function renderPreset(payload, manual, session) {
     const liveBattery = manual.live?.values?.battery_power_w;
     const battery = Number.isFinite(Number(liveBattery)) && liveBattery !== null &&
       liveBattery !== undefined ? Number(liveBattery) :
-      (Number.isFinite(Number(execution.battery_power_w)) ? Number(execution.battery_power_w) : null);
+      (Number.isFinite(execution.battery_power_w) ? execution.battery_power_w : null);
     sameText(e.presetBattery, `Actual battery power ${battery === null ? "—" : formatSigned(battery, "W")}`);
     const readback = execution.readback || null;
     if (readback) {
@@ -2011,7 +2011,12 @@ function renderPreset(payload, manual, session) {
     if (running) {
       outcomeParts.push(`Activation running${execution.cancel_requested ? " · cancel requested; finishing current bounded step" : ""}`);
     } else if (execution.status === "succeeded") {
-      outcomeParts.push("SUCCESS — charging activation successful and battery charging stabilized near 100 W");
+      const grid = execution.response?.reported_grid_import_mean_w;
+      const exchange = !Number.isFinite(grid) ? "unavailable"
+        : grid === 0 ? "0 W reported"
+        : `${Math.abs(grid).toFixed(1)} W ${grid > 0 ? "import" : "export"}`;
+      outcomeParts.push("BATTERY SUCCESS — charging activation successful",
+        `SOFAR PCC during final verification: ${exchange}`);
     } else if (execution.status === "cancelled") {
       outcomeParts.push("CANCELLED — no further stage was transmitted");
     } else if (execution.status === "failed") {

@@ -6284,6 +6284,43 @@ class InteractiveControlManager:
             }
         return out
 
+    def _preset_sample(self, live, now):
+        """Require one completed acquisition with independent source timestamps."""
+        start = parse_timestamp(live.get("cycle_started_at"))
+        end = parse_timestamp(live.get("cycle_completed_at"))
+        cycle = live.get("cycle_id")
+        if not cycle or start is None or end is None or not start <= end <= now:
+            return None, "preset_stale_telemetry"
+        channels = live.get("normalized") or {}
+
+        def value(name):
+            item = channels.get(name) or {}
+            stamp = parse_timestamp(item.get("observed_at"))
+            if (item.get("cycle_id") != cycle or stamp is None or
+                    item.get("quality") not in ("valid", "derived") or
+                    not start <= stamp <= end or
+                    (now - stamp).total_seconds() > self.preset_telemetry_max_age_s):
+                return None
+            return _finite_number_or_none(item.get("value"))
+
+        pv = [value(key) for key in ("pv1_power_w", "pv2_power_w", "pv_power_w")]
+        if any(w is not None and abs(w) > 0.1 for w in pv):
+            return None, "preset_pv_not_zero"
+        if None in pv or value("battery_power_w") is None:
+            return None, "preset_stale_telemetry"
+        grid = value("pcc_active_power_total_w")
+        inverter = value("inverter_active_power_total_w")
+        return {
+            "cycle_started_at": start.isoformat(),
+            "cycle_id": cycle,
+            "pv_observed_at": channels["pv_power_w"]["observed_at"],
+            "reported_grid_import_w": grid,
+            "pcc_observed_at": (channels.get("pcc_active_power_total_w") or {}).get("observed_at"),
+            "inverter_ac_w": inverter,
+            # Normalized PCC is import-positive. D = inverter - raw PCC.
+            "signed_difference_w": None if grid is None or inverter is None else inverter + grid,
+        }, None
+
     @classmethod
     def _preset_event_safe(cls, value: Any) -> Any:
         """Recursively remove nested physical_transmission flags for software audit."""
@@ -6727,6 +6764,11 @@ class InteractiveControlManager:
             execution = session.get("preset_execution")
             if not isinstance(execution, dict):
                 return
+            if final_status == "succeeded" and session.get("preset_cancel_requested"):
+                final_status = "cancelled"
+                event_type = "interactive_control_preset_cancelled"
+                error_category = "preset_cancelled_by_operator"
+                message = "Cancelled after final verification."
             if stage_id:
                 for stage in execution.get("stages") or []:
                     if stage.get("stage_id") == stage_id:
@@ -6778,7 +6820,7 @@ class InteractiveControlManager:
 
     def _wait_for_preset_response(self, device, session, stage: Mapping[str, Any],
                                   response_def: Mapping[str, Any], *,
-                                  baseline_observed_at: datetime | None,
+                                  baseline_observed_at: datetime,
                                   token: str) -> dict[str, Any]:
         timeout_s = self.preset_response_timeout_s
         if timeout_s is None:
@@ -6790,7 +6832,8 @@ class InteractiveControlManager:
         stable: list[dict[str, Any]] = []
         samples: list[dict[str, Any]] = []
         fresh_cycles = 0
-        last_observed: datetime | None = None
+        seen_cycles = set()
+        last_observed = baseline_observed_at
         required = max(1, int(response_def.get("stable_cycles") or 1))
         while True:
             with self._lock:
@@ -6812,22 +6855,28 @@ class InteractiveControlManager:
             pv_value = pv.get("value")
             observed = parse_timestamp(battery.get("observed_at"))
             quality = battery.get("quality")
-            pv_quality = pv.get("quality")
             now = datetime.now(timezone.utc)
-            age = ((now - observed).total_seconds() if observed is not None else None)
-            fresh = bool(
-                observed is not None and battery_value is not None and
-                quality in ("valid", "derived") and
-                age is not None and -1.0 <= age <= max_age and
-                (baseline_observed_at is None or observed > baseline_observed_at) and
-                (not response_def.get("require_pv_zero") or
-                 (pv_value is not None and pv_quality in ("valid", "derived"))))
-            if fresh and (last_observed is None or observed > last_observed):
+            evidence, problem = self._preset_sample(live, now)
+            if problem:
+                return {
+                    "verified": False, "error_category": problem,
+                    "message": ("Reported PV input is nonzero." if problem == "preset_pv_not_zero"
+                                else "Missing, inconsistent or stale battery/PV cycle."),
+                    "samples": samples[-10:], "fresh_cycles": fresh_cycles,
+                }
+            age = (now - observed).total_seconds()
+            started = parse_timestamp(evidence["cycle_started_at"])
+            if (evidence["cycle_id"] not in seen_cycles and
+                    started > baseline_observed_at and observed > last_observed and
+                    time.monotonic() < deadline):
+                seen_cycles.add(evidence["cycle_id"])
+                if (observed - last_observed).total_seconds() > max_age:
+                    stable.clear()
                 last_observed = observed
                 fresh_cycles += 1
                 sample = {
                     "observed_at": battery.get("observed_at"),
-                    "cycle_id": battery.get("cycle_id"),
+                    **evidence,
                     "battery_power_w": battery_value,
                     "battery_current_a": measured["battery_current_a"].get("value"),
                     "pv_power_w": pv_value,
@@ -6850,16 +6899,6 @@ class InteractiveControlManager:
                             "samples_observed": len(samples),
                             "latest_sample": sample,
                         }
-                if response_def.get("require_pv_zero") and pv_value is not None and \
-                        abs(float(pv_value)) > 0.1:
-                    return {
-                        "verified": False,
-                        "error_category": "preset_pv_not_zero",
-                        "message": (f"Reported PV input {pv_value} W is not zero; "
-                                    "preset aborted without advancing."),
-                        "samples": samples[-10:],
-                        "fresh_cycles": fresh_cycles,
-                    }
                 qualifies = False
                 if response_def.get("require_positive_charge") and battery_value <= 0:
                     qualifies = False
@@ -6888,9 +6927,13 @@ class InteractiveControlManager:
                         if abs(mean - target) > tolerance:
                             stable = []
                             continue
+                    grid = [item["reported_grid_import_w"] for item in stable]
+                    grid_mean = None if None in grid else round(sum(grid) / len(grid), 3)
                     return {
                         "verified": True,
                         "stable_cycles": required,
+                        "verified_after": baseline_observed_at.isoformat(),
+                        "reported_grid_import_mean_w": grid_mean,
                         "stable_mean_w": round(mean, 3),
                         "stable_min_w": round(min(values), 3),
                         "stable_max_w": round(max(values), 3),
@@ -6992,10 +7035,14 @@ class InteractiveControlManager:
                     "display_label": "Preset stage started",
                     "physical_transmission": False,
                 })
-                live_before = _live_payload(self.runtime, device)
-                before_measurements = self._preset_live_measurements(live_before)
-                baseline_observed = parse_timestamp(
-                    before_measurements["battery_power_w"].get("observed_at"))
+                _, problem = self._preset_sample(
+                    _live_payload(self.runtime, device), datetime.now(timezone.utc))
+                if problem:
+                    self._finish_preset(
+                        device_id, session_id, token, "failed", error_category=problem,
+                        message="Fresh battery and zero PV on both inputs required before stage.",
+                        stage_id=stage_id, stage_status="failed")
+                    return
                 values = dict(stage.get("values") or {})
                 already_at_target = all(current.get(key) == value
                                         for key, value in values.items())
@@ -7036,6 +7083,15 @@ class InteractiveControlManager:
                                 "blockers": review_payload.get("applicable_blockers") or [],
                             })
                         return
+                    with self._lock:
+                        cancelled = session.get("preset_cancel_requested")
+                    if cancelled:
+                        self._finish_preset(
+                            device_id, session_id, token, "cancelled",
+                            error_category="preset_cancelled_by_operator",
+                            message="Cancelled after review before dispatch.",
+                            stage_id=stage_id, stage_status="cancelled")
+                        return
                     apply_result = self.apply(device_id, {})
                     readback = apply_result.get("readback") if isinstance(
                         apply_result.get("readback"), Mapping) else None
@@ -7044,6 +7100,14 @@ class InteractiveControlManager:
                         readback is not None and readback.get("match") is True and
                         apply_result.get("physical_transmission") is True)
                     if not applied:
+                        if (apply_result.get("error_category") == "preset_cancelled_by_operator"
+                                and not apply_result.get("physical_transmission")):
+                            self._finish_preset(
+                                device_id, session_id, token, "cancelled",
+                                error_category="preset_cancelled_by_operator",
+                                message="Cancelled before dispatch.",
+                                stage_id=stage_id, stage_status="cancelled")
+                            return
                         error_category = str(apply_result.get("error_category") or
                                              apply_result.get("status") or
                                              "preset_command_failed")
@@ -7064,18 +7128,9 @@ class InteractiveControlManager:
                             })
                         return
                 else:
-                    raw_words = list(stage.get("raw_encoded_words") or [])
-                    decoded = values if stage.get("register_width", 1) > 1 else next(iter(values.values()))
-                    readback = {
-                        "register_address": stage.get("register_address"),
-                        "raw_words": raw_words,
-                        "value": decoded,
-                        "decoded": decoded if stage.get("register_width", 1) > 1 else None,
-                        "match": True,
-                        "source": "session_current_verified_already_at_target",
-                        "physical_transmission": False,
-                        "observed_at": iso_now(),
-                    }
+                    # An existing session value is not a new physical readback.
+                    readback = None
+                baseline_observed = datetime.now(timezone.utc)
                 with self._lock:
                     session = self._sessions.get(device_id)
                     if session is None:
@@ -7087,10 +7142,10 @@ class InteractiveControlManager:
                         if isinstance(after.get("battery_power_w"), (int, float)):
                             execution["battery_power_w"] = after["battery_power_w"]
                     execution["readback"] = json.loads(
-                        json.dumps(dict(readback or {}), default=str))
+                        json.dumps(readback, default=str))
                     stage_state = execution["stages"][index]
                     stage_state["readback"] = json.loads(
-                        json.dumps(dict(readback or {}), default=str))
+                        json.dumps(readback, default=str))
                     stage_state["status"] = "command_verified"
                     if already_at_target:
                         stage_state["message"] = "Already at target in verified session state; no duplicate write transmitted."
@@ -7149,12 +7204,13 @@ class InteractiveControlManager:
                     stage_state["response"] = (
                         json.loads(json.dumps(dict(response_result), default=str))
                         if stage.get("response") else None)
-                    stage_state["message"] = str(
-                        stage.get("success_label") or stage.get("label"))
+                    if not already_at_target:
+                        stage_state["message"] = str(
+                            stage.get("success_label") or stage.get("label"))
                     execution["completed_stages"] = index + 1
                     execution["response"] = stage_state["response"]
                     execution["message"] = (
-                        f"Stage {index + 1}/{len(stages)} completed: {stage.get('success_label') or stage['label']}")
+                        f"Stage {index + 1}/{len(stages)} completed: {stage_state['message']}")
                 self._record_event(session, "interactive_control_preset_stage_completed", {
                     "preset_id": preset["preset_id"],
                     "stage_id": stage_id,
@@ -7168,11 +7224,12 @@ class InteractiveControlManager:
                     "readback": self._preset_event_safe(readback),
                     "response": self._preset_event_safe(stage_state["response"]),
                     "status": "verified",
-                    "result_classification": "verified_readback",
+                    "result_classification": ("session_already_at_target" if already_at_target
+                                              else "verified_readback"),
                     "execution_classification": EXECUTION_CLASSIFICATION,
                     "summary": (
                         f"Preset stage {index + 1}/{len(stages)} completed: "
-                        f"{stage.get('success_label') or stage['label']}"),
+                        f"{stage_state['message']}"),
                     "display_label": "Preset stage verified",
                     "physical_transmission": False,
                 })
@@ -10445,8 +10502,17 @@ class InteractiveControlManager:
         nonce = str(uuid.uuid4())
         request_id = str(uuid.uuid4())
         progress.stage("Capturing pre-write telemetry")
-        attempt_before = self._electrical_snapshot(
-            _live_payload(self.runtime, device))
+        live_attempt = _live_payload(self.runtime, device)
+        attempt_before = self._electrical_snapshot(live_attempt)
+        preset_apply = (action == "apply" and session.get("preset_active")
+                        and self._preset_context_allows(session))
+        if preset_apply:
+            _, problem = self._preset_sample(live_attempt, datetime.now(timezone.utc))
+            if problem:
+                release_gate()
+                return refused("REFUSED_PRESET_TELEMETRY", problem,
+                               "Fresh battery and zero PV required before preset write.",
+                               blockers=[{"code": problem}], preflight=preflight)
         progress.stage("Recording command attempt")
         self._physical_audit_event(session, "physical_command_attempt_prepared", {
             "action": action,
@@ -10466,8 +10532,18 @@ class InteractiveControlManager:
             "physical_transmission": False,
             "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
         })
+        # Dispatch boundary. Cancellation after this point finishes the
+        # admitted command and its readback, never another stage.
         with self._lock:
-            physical_state["command_count"] = count + 1
+            cancelled = preset_apply and session.get("preset_cancel_requested")
+            if not cancelled:
+                physical_state["command_count"] = count + 1
+        if cancelled:
+            release_gate()
+            return refused("REFUSED_PRESET_CANCELLED", "preset_cancelled_by_operator",
+                           "Cancelled before dispatch.",
+                           blockers=[{"code": "preset_cancelled_by_operator"}],
+                           preflight=preflight)
         envelope = None
         error = None
         progress.stage("Transmitting command · acknowledgement and readback")

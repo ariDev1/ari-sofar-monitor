@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -14,6 +14,8 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from ari_sofar.command.bench_slave import VirtualSerialBench
 from ari_sofar.command.unbalanced_support import PhysicalCommandTransportError
+from ari_sofar.control import interactive
+from ari_sofar.control.presets import get_preset
 from ari_sofar.control.simulated_transport import SimulatedRegisterBank
 from ari_sofar.ems.simulator import decode_i32, encode_passive_setpoints
 from ari_sofar.transport.errors import TransportError
@@ -22,7 +24,7 @@ from ari_sofar.web.keys import RUNTIME
 
 from test_unbalanced_support_physical import (
     DummyOwnership, RecordingAcquisitionControl, _gateway_status_rules,
-    _make_physical_service, _refresh_telemetry_timestamps,
+    _make_physical_service,
     _seed_zero_schedule, _write_authorization,
 )
 
@@ -66,15 +68,39 @@ def _update_telemetry_from_bench(production, device_id, bench):
         "pv2_current": 0,
         "active_power_load_system_reported": 0,
     }
-    now = datetime.now(timezone.utc).isoformat()
+    # Append a completed cycle, preserving the previous rows for concurrent
+    # readers. Re-stamping one cycle cannot represent distinct samples.
     with sqlite3.connect(production) as db:
-        db.execute(
-            "UPDATE cycles SET started_at=?,completed_at=? WHERE device_id=?",
-            (now, now, device_id))
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE")
+        db.row_factory = sqlite3.Row
+        now = datetime.now(timezone.utc).isoformat()
+        cycle = dict(db.execute(
+            "SELECT * FROM cycles WHERE device_id=? AND completed_at IS NOT NULL "
+            "AND communication_outcome != 'paused' ORDER BY started_at DESC, "
+            "cycle_id DESC LIMIT 1", (device_id,)).fetchone())
+        previous = cycle["cycle_id"]
+        cycle.update(cycle_id=now, started_at=now, completed_at=now)
+
+        def insert(table, record):
+            columns = ", ".join(record)
+            marks = ", ".join("?" for _ in record)
+            return db.execute(f"INSERT INTO {table} ({columns}) VALUES ({marks})",
+                              tuple(record.values())).lastrowid
+
+        insert("cycles", cycle)
+        ids = {}
         for table in ("blocks", "measurements"):
-            db.execute(
-                f"UPDATE {table} SET request_started_at=?,response_received_at=? "
-                "WHERE device_id=?", (now, now, device_id))
+            for row in db.execute(f"SELECT * FROM {table} WHERE cycle_id=?", (previous,)):
+                record = dict(row)
+                record.update(cycle_id=now, request_started_at=now, response_received_at=now)
+                if table == "blocks":
+                    old_id = record.pop("block_id")
+                    ids[old_id] = insert(table, record)
+                else:
+                    record.pop("measurement_id")
+                    record["block_id"] = ids.get(record["block_id"])
+                    insert(table, record)
         db.execute(
             "UPDATE auxiliary_blocks SET request_started_at=?,response_received_at=? "
             "WHERE snapshot_id IN (SELECT snapshot_id FROM auxiliary_snapshots "
@@ -94,8 +120,8 @@ def _update_telemetry_from_bench(production, device_id, bench):
             db.execute(
                 "UPDATE measurements SET value=?, raw_words_json=?, "
                 "request_started_at=?,response_received_at=? "
-                "WHERE device_id=? AND name=?",
-                (value, json.dumps([word]), now, now, device_id, name))
+                "WHERE cycle_id=? AND name=?",
+                (value, json.dumps([word]), now, now, now, name))
         db.commit()
 
 
@@ -253,7 +279,7 @@ def _make_preset_service(tmp_path, bench, *, max_commands=12,
     manager.physical_authorization_path = auth_path
     manager.physical_post_write_wait_s = 0.0
     manager.preset_poll_s = 0.01
-    manager.preset_response_timeout_s = 0.35
+    manager.preset_response_timeout_s = 1.5  # allow five distinct SQLite cycles on CI
     manager.gateway_command_capability_probe = (
         lambda device: _gateway_status_rules(device, feed_in=False))
     client = VirtualBenchPhysicalClient(
@@ -262,6 +288,8 @@ def _make_preset_service(tmp_path, bench, *, max_commands=12,
     manager.physical_client_factory = lambda auth: client
     runtime.ownership = DummyOwnership()
     acquisition_control = RecordingAcquisitionControl()
+    # Only the bench producer may advance acquisition timestamps.
+    acquisition_control._telemetry_database = None
     runtime.controls[home.id] = acquisition_control
     _update_telemetry_from_bench(production, home.id, bench)
 
@@ -367,6 +395,14 @@ def test_charging_preset_virtual_bench_preview_confirmation_success_and_restore(
                         client, service["home"].id)
                     assert execution["status"] == "succeeded", execution
                     assert execution["completed_stages"] == 4
+                    for stage in execution["stages"][1:]:
+                        response = stage["response"]
+                        samples = response["samples"]
+                        assert len({x["cycle_id"] for x in samples}) == response["stable_cycles"]
+                        assert all(x["cycle_started_at"] > response["verified_after"]
+                                   for x in samples)
+                        assert response["reported_grid_import_mean_w"] == -300.0
+                        assert all(x["signed_difference_w"] == -250.0 for x in samples)
                     assert all(stage["status"] == "completed"
                                for stage in execution["stages"])
                     criteria = execution["success_criteria"]
@@ -712,3 +748,103 @@ def test_charging_preset_activity_and_system_log_mapping():
     assert mapped["severity"] == "SUCCESS"
     assert mapped["verification_status"] == "preset_verified"
     assert "Charging preset succeeded" in mapped["message"]
+
+
+@pytest.mark.parametrize("condition", ["pv", "stale", "missing", "mixed", "cancel", "late_pv"])
+def test_preset_refusal_before_dispatch(tmp_path, monkeypatch, condition):
+    with VirtualSerialBench(register_bank=ReferenceChargingBank()) as bench:
+        service = _make_preset_service(tmp_path, bench)
+        manager = service["manager"]
+        original = interactive._live_payload
+        review = manager.review
+        reviewed = threading.Event()
+
+        def hook(*args, **kwargs):
+            result = review(*args, **kwargs)
+            reviewed.set()
+            if condition == "cancel":
+                manager.cancel_preset(service["home"].id, PRESET_ID)
+            return result
+
+        def inject(*args, **kwargs):
+            frame = original(*args, **kwargs)
+            pv = frame["normalized"]["pv1_power_w"]
+            if condition == "pv" or (condition == "late_pv" and reviewed.is_set()):
+                pv["value"] = 20.0  # Combined channel remains zero.
+            if condition == "stale":
+                pv["observed_at"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+            if condition == "missing":
+                pv["value"] = None
+            if condition == "mixed":
+                pv["cycle_id"] = "previous-cycle"
+            return frame
+
+        async def run():
+            home = service["home"].id
+            prefix = f"/api/v1/ems/devices/{home}/control"
+            async with TestClient(TestServer(service["app"])) as client:
+                await client.post(prefix + "/session", json={"operator": "test-op"})
+                monkeypatch.setattr(manager, "review", hook)
+                monkeypatch.setattr(interactive, "_live_payload", inject)
+                await client.post(prefix + f"/presets/{PRESET_ID}/activate",
+                                  json={"confirmed": True})
+                _, execution = await _wait_preset(client, home)
+                assert _writes(bench) == []
+                assert execution["status"] == ("cancelled" if condition == "cancel" else "failed")
+                expected = {"pv": "preset_pv_not_zero", "late_pv": "preset_pv_not_zero",
+                            "cancel": "preset_cancelled_by_operator"}
+                assert execution["error_category"] == expected.get(condition, "preset_stale_telemetry")
+
+        try:
+            asyncio.run(run())
+        finally:
+            service["stop"]()
+
+
+def test_preset_window_ignores_repeats_and_prewrite_samples(tmp_path, monkeypatch):
+    with VirtualSerialBench(register_bank=ReferenceChargingBank()) as bench:
+        service = _make_preset_service(tmp_path, bench, pump=False)
+        manager = service["manager"]
+        home = service["home"]
+        session = {"session_id": "test", "preset_token": "local"}
+        manager._sessions[home.id] = session
+        baseline = datetime.now(timezone.utc) - timedelta(seconds=1)
+        stage = get_preset(PRESET_ID)["stages"][-1]
+        # Prior cycle straddles the write. A refreshed timestamp on ID 1
+        # must not count twice. ID 3 interrupts a partial qualifying streak.
+        sequence = iter([(0, 100), (1, 100), (1, 100), (2, 100), (3, 150),
+                         (4, 100), (5, 100), (6, 100), (7, 100), (8, 100)])
+        template = interactive._live_payload(manager.runtime, home)
+
+        def sample(*args):
+            cycle, watts = next(sequence)
+            stamp = datetime.now(timezone.utc).isoformat()
+            template.update(cycle_id=str(cycle), cycle_completed_at=stamp,
+                            cycle_started_at=stamp if cycle else baseline.isoformat())
+            for item in template["normalized"].values():
+                item.update(cycle_id=str(cycle), observed_at=stamp)
+            template["normalized"]["battery_power_w"]["value"] = watts
+            template["normalized"]["pcc_active_power_total_w"]["value"] = 155.0
+            template["normalized"]["inverter_active_power_total_w"]["value"] = -84.0
+            if cycle == 7:
+                template["normalized"]["pcc_active_power_total_w"]["quality"] = "missing"
+            return template
+
+        monkeypatch.setattr(interactive, "_live_payload", sample)
+        try:
+            result = manager._wait_for_preset_response(
+                home, session, stage, stage["response"],
+                baseline_observed_at=baseline, token="local")
+            assert result["fresh_cycles"] == 8
+            assert [x["cycle_id"] for x in result["samples"]] == list("45678")
+            assert result["reported_grid_import_mean_w"] is None
+            assert result["samples"][0]["signed_difference_w"] == 71.0
+            assert result["samples"][-1]["signed_difference_w"] is None
+        finally:
+            manager._sessions.pop(home.id)
+            service["stop"]()
+
+
+def test_preset_adjacent_bands_do_not_overlap():
+    high, middle, final = [s["response"] for s in get_preset(PRESET_ID)["stages"][1:]]
+    assert high["min_w"] > middle["max_w"] > middle["min_w"] > final["max_w"]

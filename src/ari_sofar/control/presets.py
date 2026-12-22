@@ -114,9 +114,9 @@ CHARGING_100W_PRESET: dict[str, Any] = {
             "raw_encoded_words": _schedule_words(-100, 150, 400),
             "response": {
                 "type": "battery_power_band",
-                "label": "Confirming intermediate charging response (100–250 W)",
-                "min_w": 100.0,
-                "max_w": 250.0,
+                "label": "Confirming intermediate charging response (130–190 W)",
+                "min_w": 130.0,
+                "max_w": 190.0,
                 "stable_cycles": 3,
                 "timeout_s": 12.0,
                 "require_pv_zero": True,

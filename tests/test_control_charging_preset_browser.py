@@ -17,7 +17,6 @@ from test_control_charging_preset import (
 from test_interactive_control_browser import (
     _authorize_ui, _open_control_workspace,
 )
-from test_unbalanced_support_physical import _refresh_telemetry_timestamps
 
 
 def _start_browser_service(tmp_path, bench):
@@ -34,7 +33,7 @@ def _start_browser_service(tmp_path, bench):
     }))
     template_path.chmod(0o600)
     service["manager"].physical_authorization_template_path = template_path
-    service["manager"].preset_response_timeout_s = 1.0
+    service["manager"].preset_response_timeout_s = 2.0
 
     app = service["app"]
     loop = asyncio.new_event_loop()
@@ -61,24 +60,9 @@ def _start_browser_service(tmp_path, bench):
     thread.start()
     assert ready.wait(10)
 
-    stop_refresh = threading.Event()
-
-    def refresh_loop():
-        while not stop_refresh.wait(0.5):
-            try:
-                _refresh_telemetry_timestamps(
-                    service["production"], service["home"].id)
-            except Exception:
-                pass
-
-    refresh_thread = threading.Thread(target=refresh_loop, daemon=True)
-    refresh_thread.start()
-
     original_stop = service["stop"]
 
     def stop():
-        stop_refresh.set()
-        refresh_thread.join(2)
         original_stop()
         loop.call_soon_threadsafe(loop.stop)
         thread.join(5)
@@ -131,6 +115,7 @@ def test_charging_preset_browser_preview_confirm_success_and_restore(tmp_path):
                         timeout=25000)
                     outcome = page.locator("#control-preset-outcome").inner_text()
                     assert "SUCCESS" in outcome
+                    assert "SOFAR PCC during final verification: 300.0 W export" in outcome
                     assert "charging activation successful" in outcome
                     assert "stabilized near 100 W: yes" in outcome
                     assert "Grid-power optimization / zero-grid charging: not evaluated or claimed" in outcome

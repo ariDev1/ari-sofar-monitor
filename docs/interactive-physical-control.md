@@ -1897,11 +1897,27 @@ preset adds only orchestration:
   added: a communication failure/refusal/uncertain outcome/readback mismatch
   stops the preset immediately, and an uncertain write blocks restoration
   until existing fresh-readback reconciliation completes.
-* Before advancing from each charging stage, fresh persisted telemetry must
-  report near-zero PV and the expected measured battery charging band
-  (activation 200–450 W; intermediate 100–250 W; final 100 W ± 20 W over five
-  consecutive fresh cycles). Stale/missing fresh telemetry, non-zero PV,
-  absent charging response or unexpected response stops without advancing.
+* Each stage checks fresh battery, PV1, PV2 and combined PV in the same
+  completed cycle before proceeding and again before dispatch. Each PV
+  power must be within 0.1 W of zero. These checks do not gate restoration.
+  Cancellation before dispatch prevents the write. A command admitted for
+  dispatch completes its bounded transaction and readback.
+* A stage already at target uses the existing verified session state and
+  records a null readback. Only cycles started after the verified command
+  returns or the skipped stage is recognized count toward stabilization.
+  Each cycle ID counts once. Invalid telemetry stops progression. A gap
+  beyond the freshness window resets the streak.
+* Activation requires three qualifying observations at 200–450 W, then
+  three at 130–190 W and five at 80–120 W. The intermediate band leaves
+  a 10 W register step between adjacent bands so a constant response
+  cannot qualify twice. These are verification criteria only.
+* The response contains the signed SOFAR PCC mean (positive import,
+  negative export) over the qualifying observations. Missing or stale
+  PCC makes the mean unavailable. Each sample records D as inverter
+  output plus normalized import when both are available. This arithmetic
+  diagnostic cannot establish the energy source. The UI shows the final
+  verification mean separately from live battery power. It is neither
+  a continuous measurement nor a grid regulation command.
 * Success criteria are explicitly separate: `charging_activation_successful`
   (all staged commands acknowledged/read back plus activation/intermediate
   responses verified), `battery_charging_stabilized_near_100w` (final
