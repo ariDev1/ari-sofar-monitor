@@ -6562,3 +6562,21 @@ Key mechanism findings:
   calibrated AC/PCC or DC battery energy balance; unique causal hidden-state
   identity. No production software, device, gateway, firmware, electrical or
   configuration change was made by this investigation.
+
+**Post-window supplemental observation (15:05:30–15:09:59 UTC).** Because the
+operator resumed Viewer control after the 10-minute follow-up snapshot, a third
+separate read-only snapshot
+(`ari-live-operating-point-20261222T150959Z-supplemental`, SHA-256 verified)
+preserved the new session and its telemetry without interfering. New session
+`054ff3bb-7983-4d2e-a41a-d066a7102ade` started 15:07:47.476 UTC; six verified
+commands followed through 15:09:48.697 UTC: mode 0→3 (15:07:50), schedule
+0/0/0→0/100/400 (15:08:00), Blo 100→338 (15:08:36), Blo→100 (15:08:49),
+Blo→304 (15:09:26), and Gdes 0→−100 with Blo→100 (15:09:48). Through the
+15:09:59 cutoff there was still **no sustained candidate** (0 strict/relaxed
+intervals; only the same single isolated pre-session relaxed cycle earlier at
+14:43:47 UTC). The new post-high-Blo Gdes step at 15:09:48 produced
+battery +100 W, inverter −105.7 W, PCC −155.7 W in the short 10.4 s observed
+tail—still far from near-zero PCC. The session was still active with an
+outstanding restoration obligation at the cutoff and was intentionally left
+untouched; this supplemental snapshot is supplementary to the primary sealed
+window and does not alter §9.23's findings.
