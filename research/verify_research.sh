@@ -47,6 +47,8 @@ RUN_TEST_FAVOURABLE=0
 RUN_FAVOURABLE=0
 RUN_TEST_REPRODUCTION=0
 RUN_REPRODUCTION=0
+RUN_TEST_REPRODUCTION_2148=0
+RUN_REPRODUCTION_2148=0
 RUN_CHANNEL_EVIDENCE=0
 RUN_TEST_INVENTORY=0
 RUN_TEST_FIRMWARE=0
@@ -91,6 +93,7 @@ enable_public() {
   RUN_TEST_CHANNEL_TRANSITION=1
   RUN_TEST_FAVOURABLE=1
   RUN_TEST_REPRODUCTION=1
+  RUN_TEST_REPRODUCTION_2148=1
   RUN_TEST_INVENTORY=1
   RUN_TEST_FIRMWARE=1
   RUN_TEST_COMPARE=1
@@ -115,6 +118,7 @@ enable_all() {
   RUN_CHANNEL_EVIDENCE=1
   RUN_FAVOURABLE=1
   RUN_REPRODUCTION=1
+  RUN_REPRODUCTION_2148=1
 }
 
 if [[ $# -eq 0 ]]; then
@@ -156,10 +160,12 @@ while [[ $# -gt 0 ]]; do
       RUN_TEST_CHANNEL_TRANSITION=1
       RUN_TEST_FAVOURABLE=1
       RUN_TEST_REPRODUCTION=1
+      RUN_TEST_REPRODUCTION_2148=1
       RUN_TEST_INVENTORY=1
       RUN_TEST_COMPARE=1
       RUN_FAVOURABLE=1
       RUN_REPRODUCTION=1
+      RUN_REPRODUCTION_2148=1
       RUN_MEASUREMENT_BASIC=1
       RUN_CORRELATIONS=1
       RUN_PASSIVE_MIN=1
@@ -267,6 +273,9 @@ if [[ "$MODE_CHANGED" = 1 ]]; then
       research/measurement/analyze_ari_reproduction_20261223.py)
         RUN_TEST_REPRODUCTION=1; RUN_REPRODUCTION=1 ;;
       research/measurement/test_ari_reproduction_20261223.py) RUN_TEST_REPRODUCTION=1 ;;
+      research/measurement/analyze_ari_reproduction_2148_20261223.py)
+        RUN_TEST_REPRODUCTION_2148=1; RUN_REPRODUCTION_2148=1 ;;
+      research/measurement/test_ari_reproduction_2148_20261223.py) RUN_TEST_REPRODUCTION_2148=1 ;;
       research/measurement/compare_grid_intervals.py|research/measurement/test_compare_grid_intervals.py)
         RUN_TEST_COMPARE=1
         ;;
@@ -379,6 +388,9 @@ if [ "$RUN_TEST_FAVOURABLE" = 1 ]; then
 fi
 if [ "$RUN_TEST_REPRODUCTION" = 1 ]; then
   PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_reproduction_20261223.py
+fi
+if [ "$RUN_TEST_REPRODUCTION_2148" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_reproduction_2148_20261223.py
 fi
 if [ "$RUN_TEST_INVENTORY" = 1 ]; then
   PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_restriction_inventory.py
@@ -1084,6 +1096,56 @@ print('  restoration/direct-reapply reproduction checks passed')
 PYREPRO
   else
     echo "  skipped restoration/direct-reapply reproduction check: private bundles not present"
+  fi
+fi
+
+if [ "$RUN_REPRODUCTION_2148" = 1 ]; then
+  REPRO2148_BUNDLE="$EVIDENCE_ROOT/observation-20261223T2148Z-ari-reproduction"
+  if [ -f "$REPRO2148_BUNDLE/SHA256SUMS" ]; then
+    echo "[reproduction-2148-20261223] Preserved-evidence Bup=300 reproduction, chronology and screenshot geometry"
+    (cd "$REPRO2148_BUNDLE" && sha256sum -c SHA256SUMS >/dev/null)
+    python3 research/measurement/analyze_ari_reproduction_2148_20261223.py \
+      --evidence-root "$EVIDENCE_ROOT" --output-dir "$TMP/reproduction2148" >/dev/null
+    python3 - "$TMP/reproduction2148/summary.json" <<'PYREPRO2148'
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j['contract'] == 'ari_reproduction_2148_20261223_v1'
+assert j['read_only'] is True and j['physical_control'] is False
+aux = j['auxiliary']
+assert aux['mode_values_observed'] == ['3']
+assert aux['mode_changes_since_2015'] == [{'time_utc': '2026-12-23T20:15:00.319194+00:00', 'mode': 3}]
+assert len(j['chronology']['sessions']) == 3
+assert [c['proposed_value'] for c in j['chronology']['physical_commands'][-4:]] == [
+    {'blo_w': 0, 'bup_w': 0, 'gdes_w': 0},
+    {'blo_w': 100, 'bup_w': 400, 'gdes_w': 0},
+    {'blo_w': 0, 'bup_w': 0, 'gdes_w': 0},
+    {'blo_w': 100, 'bup_w': 300, 'gdes_w': 0}]
+t = j['key_transitions']
+assert t['intermediate_5c1b_apply_0_100_400']['first_100w_battery']['battery_power_w'] == 100.0
+assert abs(t['intermediate_5c1b_apply_0_100_400']['first_100w_battery']['dt_s'] - 2.435) < 1e-3
+assert t['new_06634157_apply_0_100_300']['readback_raw_words'] == [0, 0, 0, 100, 0, 300]
+assert t['new_06634157_apply_0_100_300']['readback_match'] is True
+assert t['new_06634157_apply_0_100_300']['first_100w_battery']['battery_power_w'] == 100.0
+assert abs(t['new_06634157_apply_0_100_300']['first_100w_battery']['dt_s'] - 2.452) < 1e-3
+w = j['windows']
+assert w['reproduction_2148_settled']['n_cycles'] == 122
+assert w['reproduction_2148_settled']['metrics']['battery1_power']['mean'] == 100.0
+assert w['reproduction_2148_settled']['metrics']['pv1_power']['mean'] == 0.0
+assert abs(w['reproduction_2148_settled']['derived']['residual_p_bat_plus_inv_minus_pv_w'] - 17.377) < 0.01
+cases = j['three_reproduction_comparison']['summary']
+assert all(cases[k]['battery_power_w'] == 100.0 for k in cases)
+assert cases['2148_direct_restore_bup300']['schedule'] == {'gdes_w': 0, 'blo_w': 100, 'bup_w': 300}
+geo = j['screenshot_geometry']
+assert abs(geo['2031']['difference_sofar_import_minus_emonio_active_w'] - 151.1358) < 1e-6
+assert abs(geo['2148']['difference_sofar_import_minus_emonio_active_w'] - 150.9996) < 1e-6
+assert abs(geo['2148']['equivalent_phase_angle_deg_at_emonio_q'] - 1.024025) < 1e-5
+assert abs(geo['comparison']['difference_2148_minus_2031_w'] - (-0.1362)) < 1e-5
+assert j['evidence']['emonio']['snapshots'][0]['covers_2148z'] is False
+assert j['evidence']['emonio']['snapshots'][0]['last_record_utc'].startswith('2026-12-23T20:53:08')
+print('  2148 reproduction chronology/geometry checks passed')
+PYREPRO2148
+  else
+    echo "  skipped 2148 reproduction check: private bundle not present"
   fi
 fi
 

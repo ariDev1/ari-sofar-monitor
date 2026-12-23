@@ -3,6 +3,63 @@
 This is a concise index of current conclusions; authoritative derivations,
 addresses and evidence classifications remain in `docs/research/`.
 
+## Passive charging reproduction at ~21:48 UTC with Bup=300 W (2026-12-23)
+
+Full report: [`docs/research/ari-passive-reproduction-2148-20261223.md`](../docs/research/ari-passive-reproduction-2148-20261223.md);
+analyzer/test `research/measurement/analyze_ari_reproduction_2148_20261223.py`
+/ `test_ari_reproduction_2148_20261223.py`.
+
+- **Preserved evidence:** read-only SHA-256-verified bundle
+  `.private-evidence/observation-20261223T2148Z-ari-reproduction` (21:15–latest
+  telemetry: 2,679 cycles, 143,353 measurements, 22,816 blocks, 4,932 aux
+  snapshots, 8,002 aux blocks, 7,996 aux values; full audit/System Log/recovery
+  snapshots; available Emonio snapshot) plus follow-up
+  `observation-20261223T2148Z-ari-reproduction-followup-20261223T215216Z`
+  (181 cycles through 21:52:15.715). No active-session interruption, command,
+  deployment, restoration or service change was made by this investigation.
+- **Chronology/config:** old `c45a` session restored `0/0/0` at
+  `21:45:54.086840`; intermediate `5c1b340c…` applied `0/100/400` at
+  `21:47:31.507400`, battery `+100 W` by `21:47:33.942542` (+2.435 s) for
+  24 samples, then restored `0/0/0` at `21:47:54.138034`; active 120-minute
+  session `06634157…` applied `0/100/300` at `21:48:27.950274` raw
+  `[0,0,0,100,0,300]` (match=true), battery `20 W` at `21:48:28.402304`,
+  `+100.0 W` at `21:48:30.402029` (+2.452 s), all 302 settled samples
+  `21:48:31–21:52:15.715` at `+100.0 W` (224.667 s; session still in progress).
+- **Mode/activation:** mode readbacks `[3]` continuously throughout
+  `21:15–21:50`; no mode command after `20:03:03.835310`; **no new high-`Blo`
+  activation** in intermediate/new session; last high-`Blo` was `Blo=250` at
+  `20:27:13.581107` in the same continuous mode-3 entry. Tracking survived
+  session transitions, schedule restores and an intermediate schedule pass.
+- **Three-case comparison:** 20:31 (`−100/100/400`, triggered after high-`Blo`),
+  21:15 (`−100/100/400`, direct restore, no new high-`Blo`) and 21:48
+  (`0/100/300`, direct after intermediate/restore, no new high-`Blo`) all give
+  battery `+100.0 W`, current `0.26 A`, 7 °C, SOC 70 %, PCC import
+  `160/153.6/152.5 W`, inverter `−86.6/−79.9/−82.6 W`, calculated reactive
+  magnitude `7341/7369/7407 var`, residual `+13.4/+20.1/+17.4 W`. `Blo=100`
+  alone governed the sustained battery plateau across `Gdes −100/0` and `Bup
+  400/300`; `Bup` is a ceiling and `Gdes` a grid target, not the sustained
+  charge setpoint. Historical fresh mode-3 low-branch cases show direct
+  schedule activation alone is not generally sufficient; persistent
+  activation/history is further favoured, while the exact internal state
+  remains unresolved.
+- **Emonio/SOFAR ~151 W discrepancy:** 20:31 screenshot difference `151.1358 W`
+  (`0.995034°` at Q −8701.7881 var); 21:48 difference `150.9996 W`
+  (`1.024025°` at Q −8447.7646 var). Despite Emonio P falling `9.8638 W` and
+  reactive magnitude `254.02 var`, the discrepancy changed only `−0.1362 W`
+  while SOFAR import fell 10 W — arithmetically consistent with a near-fixed
+  ~1° phase-angle/CT/boundary error at ~8.4–8.7 kvar (1° tangent equals
+  ~147–152 W). The ~20 W MacBook/Omarchy adapter operator estimate is inside
+  the boundary note, not measured/subtracted and no disconnection experiment
+  was requested. Available raw Emonio recording still ends `20:53:08` and does
+  not cover 21:48; both screenshots are operator-supplied external evidence.
+- **Sustained energy:** over `21:48:31–21:52:15.715` (302 cycles, 224.667 s),
+  battery `+100 W` → `6.24 Wh`, inverter draw `5.43 Wh`, `0x04AF` load
+  `4.37 Wh`, PCC import `9.83 Wh`, PV 0, residual `+13.05 W` (V×I `+17.19 W`),
+  AC partition residual `+0.46 W`. The instantaneous Emonio `9.0004 W` for
+  89.6 s (~0.224 Wh) cannot supply inverter+load energy; no net energy gain
+  established. Decisive unresolved test remains fresh mode-3 entry with direct
+  `0/100/300` or `−100/100/400` without prior high-`Blo`; no commands sent.
+
 ## Passive charging reproduction after restoration (~21:15 UTC, 2026-12-23)
 
 Full separate-case report:

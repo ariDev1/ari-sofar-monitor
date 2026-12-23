@@ -378,4 +378,5 @@ exists for this window.
 - [V120005 vs V112351 DS regulation sign regions and internal variables 2026-12-23](ds-regulation-sign-regions-20261223.md)
 - [Register `0x04AF` origin and ARI DC-supported condition 2026-12-23](register-0x04af-origin-control-relevance-20261223.md)
 - [Passive autonomy, direct-step evidence and persistent Self-use alternatives](passive-autonomy-direct-step-20261223.md)
+- [ARI Passive charging reproduction at ~21:48 UTC with Bup=300 W](ari-passive-reproduction-2148-20261223.md)
 - [Consolidated research conclusions](../../research/CONCLUSIONS.md)

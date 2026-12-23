@@ -45,6 +45,18 @@ From the preserved bundle
    high-`Blo` command was `Blo=250 W` at `20:27:13.580223 UTC`, 47 min
    51.8 s earlier in the same continuous mode-3 entry.
 
+> **Update from the ~21:48 UTC reproduction:** see
+> [ARI Passive charging reproduction at ~21:48 UTC](ari-passive-reproduction-2148-20261223.md).
+> After an intermediate session `0/100/400` and a second restore, the active
+> 120-minute session directly applied `0/100/300` with no new high-`Blo` and
+> resumed `+100 W` within 2.452 s; all 302 settled samples through
+> `21:52:15.715 UTC` stayed `+100 W`. This confirms tracking survival across
+> another session transition/restore and shows that `Bup` 400→300 and `Gdes`
+> −100→0 did not change the `Blo=100` battery plateau. Historical fresh
+> mode-3 direct low-branch cases show the direct schedule step alone is not
+> generally sufficient; persistent activation/history is further favoured,
+> while the internal latch/state variable remains unproven.
+
 ## 2. Historical review of direct simultaneous `0/0/0 → −100/100/400`
 
 ### 2.1 Scope and method

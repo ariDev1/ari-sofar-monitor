@@ -30,6 +30,7 @@ under `.private-evidence/` (ignored by Git).
 | `analyze_ds_regulation_regions.py` | Offline DS `87BA5`/`88507` sign-region math: exact closed forms, 70/441 decomposition (40 strict + 30 boundary), `3BD@16` sensitivity, Passive `Blo=50/100/200/Bup=400` control sweep, and conditional map of preserved ARI/Labor windows onto `x=3B7@00` proxy regions; synthetic test `test_ds_regulation_regions.py` | Same preserved historical/current bundles as above plus documented Labor Phase C means; optional private read only, no live database/device/network access |
 | `analyze_favourable_charging_20261223.py` | Read-only 2026-12-23 ~20:31 UTC ARI favourable-charging case analyzer: observation settled metrics/energy, full command/aux transitions, Emonio P3 recording overlap and low-PF phase-angle/scale check, identical `-100/100/400` history (12 tracked vs 3 low-branch 2026-12-22 intervals + observation), context PV transition/zero-PV windows, selected historical comparisons and sanitized JSON/CSV outputs; synthetic test `test_favourable_charging_20261223.py` | Private `observation-20261223T2031Z-ari-favourable-charging` and `observation-20261223T2031Z-ari-context-1500Z-1945Z` bundles plus earlier preserved Dec19/21/22/23 bundles; no device/network access |
 | `analyze_ari_reproduction_20261223.py` | Separate 2026-12-23 ~21:15 UTC ARI reproduction analyzer: exact schedule-only restore / direct no-high-Blo re-apply frames and readbacks, mode/schedule readback timeline, zero-battery idle and transition latencies, transition-variable table, equal-120 s operating-point comparison, Emonio coverage check and qualified high-Blo/retention hypothesis; sanitized JSON/CSV outputs; synthetic test `test_ari_reproduction_20261223.py` | Private `observation-20261223T2115Z-ari-reproduction` + follow-up plus reference `observation-20261223T2031Z-ari-favourable-charging` bundle; also reviews full preserved audit direct 0/0/0→−100/100/400 transitions; no device/network access |
+| `analyze_ari_reproduction_2148_20261223.py` | 2026-12-23 ~21:48 UTC ARI reproduction analyzer: previous restore/intermediate/new-session command chronology, mode-3 continuity, transition latencies, three-case comparison (20:31/21:15/21:48), operator screenshot ~151 W Emonio/SOFAR phase-angle geometry, available Emonio coverage and sustained-energy tables; synthetic test `test_ari_reproduction_2148_20261223.py` | Private `observation-20261223T2148Z-ari-reproduction` + follow-up plus earlier reference bundles; no device/network access |
 
 
 Every script accepts explicit paths:
@@ -80,6 +81,9 @@ python3 research/measurement/test_favourable_charging_20261223.py
 python3 research/measurement/analyze_ari_reproduction_20261223.py \
   --evidence-root .private-evidence --output-dir /tmp/research-output/ari-reproduction
 python3 research/measurement/test_ari_reproduction_20261223.py
+python3 research/measurement/analyze_ari_reproduction_2148_20261223.py \
+  --evidence-root .private-evidence --output-dir /tmp/research-output/ari-reproduction-2148
+python3 research/measurement/test_ari_reproduction_2148_20261223.py
 python3 research/measurement/test_sofar_matched_feedback.py
 python3 research/models/simulate_ds_passive.py --channel-state
 ```

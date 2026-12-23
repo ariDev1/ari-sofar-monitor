@@ -253,6 +253,38 @@ publication; both RS485 gateways remain running.
   measurement, not subtracted from any value, no disconnection experiment
   requested/performed.
 
+- **21:48 UTC reproduction (Bup=300 W) and sustained energy:** report
+  [ARI Passive charging reproduction at ~21:48 UTC with Bup=300 W](../../docs/research/ari-passive-reproduction-2148-20261223.md),
+  analyzer/test `research/measurement/analyze_ari_reproduction_2148_20261223.py`
+  / `test_ari_reproduction_2148_20261223.py`, private bundles
+  `.private-evidence/observation-20261223T2148Z-ari-reproduction` and
+  `...-followup-20261223T215216Z` (SHA-256 verified; active session not
+  interrupted). Chronology: `c45a` restored `0/0/0` at `21:45:54.086840`;
+  intermediate `5c1b340c` applied `0/100/400` at `21:47:31.507400`, battery
+  `+100 W` at `21:47:33.942542` (+2.435 s, 24 samples), restored `0/0/0` at
+  `21:47:54.138034`; new 120-minute session `06634157` started
+  `21:48:18.251779` and applied `0/100/300` at `21:48:27.950274` raw
+  `[0,0,0,100,0,300]`, battery `+100 W` at `21:48:30.402029` (+2.452 s), all
+  302 settled samples through `21:52:15.715` `+100 W`. Mode `[3]` continuously
+  (no mode command after `20:03:03.835310`), no new high-`Blo` (last `Blo=250`
+  at `20:27:13.581107` same mode-3 entry); tracking survived session
+  transition, restore and intermediate pass. Three reproductions at
+  20:31/21:15/21:48 all battery `+100 W` with Gdes `−100/−100/0`, Bup
+  `400/400/300`; Blo=100 governs sustained charging once activated, Bup is a
+  ceiling and Gdes grid target (tested range). Screenshot Emonio discrepancy:
+  20:31 `151.1358 W` = `0.995034°` at Q −8701.79 var; 21:48 `150.9996 W` =
+  `1.024025°` at Q −8447.76 var (delta only `−0.1362 W` despite Emonio P
+  `−9.8638 W` and Q `−254 var`), consistent with ~1° phase-angle/CT/boundary
+  error at ~8.4–8.7 kvar; ~20 W MacBook/Omarchy adapter operator estimate in
+  Emonio boundary not measured/subtracted, no disconnection test. Available
+  Emonio recording still ends `20:53:08`, no coverage of 21:48 screenshot.
+  Sustained energy 21:48:31–21:52:15.715 (302 cycles, 224.7 s): battery
+  `6.24 Wh`, inverter `5.43 Wh`, load `4.37 Wh`, PCC import `9.83 Wh`, PV 0,
+  residual `+13.05 W`; instantaneous 9.0004 W (`~0.224 Wh` over 89.6 s) cannot
+  supply inverter+load; no net energy gain; historical fresh mode-3 direct
+  commands often low branch so direct step alone not generally sufficient;
+  persistent history favoured, exact internal latch still unresolved.
+
 ## 2. Workstation-specific configuration / EMS / commissioning checklist for ARI
 
 These are sanitized field-level checks; do not copy private config files,
